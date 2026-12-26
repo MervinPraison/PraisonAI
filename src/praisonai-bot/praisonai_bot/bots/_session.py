@@ -490,6 +490,9 @@ class BotSessionManager:
         # (model + optional provider/base_url), never bare strings, so a switch
         # can rebuild the client instead of only renaming the model.
         self._model_overrides: dict[str, ModelOverride] = {}
+        # Switches for the next turn only (/model --once), same keys. chat()
+        # pops them; they are never persisted.
+        self._model_override_once: dict[str, ModelOverride] = {}
         # Rebuilt clients for active overrides, per (agent, storage_key), so a
         # warm shared agent builds one client per switch instead of one per
         # turn. Restored/never leaked across users by chat()'s finally block.
@@ -965,8 +968,8 @@ class BotSessionManager:
     # in a rebuilt client when the provider/endpoint changed, and restores the
     # shared agent afterwards. The non-secret parts are written through the
     # session store's existing metadata surface so a gateway restart keeps the
-    # switch; the API key is re-resolved from the agent/environment, never
-    # stored.
+    # switch (except a --once switch, which stays in memory); the API key is
+    # re-resolved from the agent/environment, never stored.
 
     def _remember_agent_config(self, agent: Agent) -> None:
         """Capture the agent's unchanged configured LLM settings."""
@@ -1017,8 +1020,12 @@ class BotSessionManager:
         override: Any,
         *,
         agent: Agent | None = None,
+        once: bool = False,
     ) -> tuple[ModelOverride, bool]:
         """Store a runtime model switch and persist its non-secret parts.
+
+        With *once* the switch applies to the next turn only: it stays in
+        memory and leaves a saved switch untouched.
 
         When *agent* is given the switch is validated (and its client built)
         up front, so an unusable provider/base_url fails at the command rather
@@ -1038,7 +1045,11 @@ class BotSessionManager:
                     agent, storage_key, resolved, kind, client,
                     settings_key=getattr(view, "_snapshot_key", None),
                 )
+        if once:
+            self._model_override_once[storage_key] = resolved
+            return resolved, False
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             self._model_overrides[storage_key] = resolved
             self._mark_model_override_loaded(storage_key)
             persisted = self._persist_model_override(storage_key, resolved)
@@ -1101,6 +1112,7 @@ class BotSessionManager:
         """
         storage_key = self._storage_key(user_id)
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             override = self._model_overrides.pop(storage_key, None)
             if (
                 override is None
@@ -2338,14 +2350,21 @@ class BotSessionManager:
                             # installs a rebuilt client; a model-only switch
                             # invalidates the cached dispatcher so the next turn
                             # rebuilds against the new name (Issue #7486).
-                            _override = self.get_model_override(user_id)
-                            if _override is not None and route:
+                            # A one-time switch (/model --once) is taken here, so
+                            # exactly one turn uses it even if that turn fails.
+                            _override = None
+                            for _candidate in (
+                                self._model_override_once.pop(storage_key, None),
+                                self.get_model_override(user_id),
+                            ):
+                                if _candidate is None:
+                                    continue
                                 # A per_chat/group transcript is shared across
                                 # participants: only let an override keep the
                                 # approved connection (model-only) or a trusted
                                 # operator-approved endpoint receive it.
-                                if not override_allowed_in_shared_session(
-                                    self._configured_agent_view(agent), _override
+                                if route and not override_allowed_in_shared_session(
+                                    self._configured_agent_view(agent), _candidate
                                 ):
                                     logger.warning(
                                         "Skipping model override for shared session %s: "
@@ -2353,7 +2372,9 @@ class BotSessionManager:
                                         "this transcript",
                                         storage_key,
                                     )
-                                    _override = None
+                                    continue
+                                _override = _candidate
+                                break
                             if _override is not None:
                                 _restore_model = self._apply_model_override(
                                     agent, storage_key, _override
@@ -3570,6 +3591,7 @@ class BotSessionManager:
                 else:
                     self._model_override_pending_clear.add(storage_key)
                 self._model_overrides.pop(storage_key, None)
+        self._model_override_once.clear()
         self._model_override_clients.clear()
         return count
 

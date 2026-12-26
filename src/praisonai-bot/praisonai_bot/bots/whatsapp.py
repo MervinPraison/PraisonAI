@@ -499,7 +499,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     return
                 # An inbound DM is the sender's own chat, whichever form its JID has.
                 elif not is_web_sender_allowed(
-                    self, sender_num,
+                    self, "" if is_from_me else sender_num,  # for its own message, the chat decides
                     canonical_chat_jid if is_group or is_from_me else sender_num,
                 ):
                     logger.debug(
