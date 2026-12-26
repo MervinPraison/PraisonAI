@@ -880,7 +880,7 @@ For every feature/change, verify:
 - [ ] **Tests pass**: `npm test`
 - [ ] **TypeScript compiles**: `npm run build`, and with the tests `npx tsc -p tsconfig.test.json`
 - [ ] **Lint clean**: `npm run lint`
-- [ ] **Package shape**: `npm run verify:dist` after a build; `npm run check:examples` when examples change
+- [ ] **Package shape**: `npm run verify:dist` after a build; `npm run check:examples` when examples change; `npm run check:docs -- README.md ../PraisonAIDocs/docs/js` when a public name or option changes
 - [ ] **Parity gates pass** (§25): exports, signatures, behaviour
 - [ ] **No heavy imports at top-level**: Check lazy loading
 - [ ] **Async-safe**: Proper Promise handling
