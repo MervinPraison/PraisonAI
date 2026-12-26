@@ -387,8 +387,8 @@ def _outside_workspace_line(request: ApprovalRequest) -> Optional[str]:
         if not isinstance(command, str):
             return None
         root = os.environ.get("PRAISONAI_WORKSPACE") or working_folder()
-        folders = PermissionManager(
-            agent_name=request.agent_name, workspace_root=root).outside_workspace(command, args.get("cwd"))
+        folders = PermissionManager(agent_name=request.agent_name, workspace_root=root).outside_workspace(
+            command, args.get("cwd"), args.get("env"))
         if folders is None:
             return "Could not work out which folders this command touches."
         # A line break or escape code in a name must not look like part of the prompt.

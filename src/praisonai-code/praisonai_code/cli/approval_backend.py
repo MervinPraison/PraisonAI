@@ -320,7 +320,7 @@ class InteractiveCLIApprovalBackend:
         try:
             view = copy.copy(self.permission_manager)
             view.workspace_root = os.path.realpath(workspace)
-            folders = view.outside_workspace(command, args.get("cwd"))
+            folders = view.outside_workspace(command, args.get("cwd"), args.get("env"))
             if folders is None:
                 return "Could not work out which folders this command touches."
             # A line break or escape code in a name must not look like part of the prompt.

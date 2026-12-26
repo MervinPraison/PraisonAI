@@ -192,6 +192,13 @@ class TestOutsideWorkspace:
         assert manager.outside_workspace("rm a", cwd=str(tmp_path)) == [
             os.path.join(os.path.realpath(tmp_path), "*")]
 
+    def test_variables_of_the_call(self, manager, tmp_path):
+        folder = os.path.realpath(tmp_path)
+        expected = [os.path.join(folder, "*")]
+        assert manager.outside_workspace("rm a", cwd="$T", env={"T": folder}) == expected
+        assert manager.outside_workspace("rm a", cwd="$HOME/", env={"HOME": folder}) == expected
+        assert manager.outside_workspace("ls", env="not a mapping") == []
+
     def test_no_workspace_root(self, tmp_path):
         manager = PermissionManager(storage_dir=str(tmp_path))
         assert manager.outside_workspace("cp a /etc/x") == []

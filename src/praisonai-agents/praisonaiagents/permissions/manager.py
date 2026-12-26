@@ -1196,13 +1196,16 @@ class PermissionManager:
                 found += self._external_dirs(path, run.of(path))
         return found + self._moved_outside(run)
 
-    def outside_workspace(self, command: str, cwd: Optional[str] = None) -> Optional[List[str]]:
+    def outside_workspace(
+        self, command: str, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None
+    ) -> Optional[List[str]]:
         """The folders outside ``workspace_root`` that a shell *command* touches, such as ``/etc/*``.
 
         For showing to a person: it reads no rules and uses up no approval. Empty
         if there are none or no ``workspace_root`` is set, ``None`` if the command
         cannot be read. Relative paths start from *cwd*, itself relative to the
-        workspace, and a *cwd* outside counts too. A hint, not protection: reading a
+        workspace, and a *cwd* outside counts too. *env* holds the variables that the
+        call sets for the command. A hint, not protection: reading a
         command cannot show all that a shell does. ``external_dir:`` rules and the
         sandboxed shell enforce the boundary.
         """
@@ -1216,8 +1219,9 @@ class PermissionManager:
         if has_parse_error(command) or has_unresolvable_expansion(command):
             return None
         root = self.workspace_root
-        start = _run_context({"cwd": start_folder(root, cwd)})[0] if cwd else root
-        found = [self._external_dir_target(os.path.join(start, "_")), *self._named_outside(command, start)]
+        env = _run_context({"env": env})[1]  # only text, as the tool passes it on
+        start = _run_context({"cwd": start_folder(root, cwd, env), "env": env})[0] if cwd else root
+        found = [self._external_dir_target(os.path.join(start, "_")), *self._named_outside(command, start, env)]
         folders = [target.partition(":")[2] for target in dict.fromkeys(filter(None, found))]
         return ["/*" if folder == "//*" else folder for folder in folders]
 
