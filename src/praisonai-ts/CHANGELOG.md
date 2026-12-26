@@ -70,6 +70,13 @@ What changed in each release of the `praisonai` npm package.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

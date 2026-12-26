@@ -583,7 +583,9 @@ async def deliver_with_retry(
         policy: Backoff configuration (defaults to BackoffPolicy())
         is_recoverable: Function to check if error is transient (defaults to is_recoverable_error)
         platform: Platform name for error classification
-        parked_store: Optional outbound DLQ for failed sends
+        parked_store: Optional outbound DLQ. It holds the reply from before the
+            first attempt until the platform took it; a store without
+            ``begin_outbound`` gets it only after the last failure
         reply_data: Optional metadata about the reply for DLQ storage
         
     Returns:
@@ -602,24 +604,40 @@ async def deliver_with_retry(
     
     if _outbox_managed_send.get():
         parked_store = None
+    if reply_data is None:
+        parked_store = None
     attempt = 0
+    row_id: Optional[int] = None  # the stored reply; -1: a resend, whose caller keeps the row
 
-    async def park(error: Exception) -> None:
-        if parked_store is None or reply_data is None:
-            return
+    # Asked of the type, because a mock has every attribute.
+    if hasattr(type(parked_store), "begin_outbound"):
         try:
-            await parked_store.enqueue_outbound(
-                platform=platform, error=f"{type(error).__name__}: {error}", **reply_data
-            )
+            row_id = await parked_store.begin_outbound(platform=platform, **reply_data)
+        except Exception as dlq_exc:
+            logger.error(f"[{platform}] Failed to store outbound message before its send: {dlq_exc}")
+
+    async def park(error: BaseException) -> None:
+        if parked_store is None or row_id == -1:
+            return
+        reason = f"{type(error).__name__}: {error}"
+        try:
+            if row_id is None:
+                await parked_store.enqueue_outbound(platform=platform, error=reason, **reply_data)
+            else:
+                await parked_store.release_outbound(row_id, reason)
             logger.info(f"[{platform}] Parked failed outbound message for later replay")
         except Exception as dlq_exc:
             logger.error(f"Failed to park outbound message: {dlq_exc}")
-    
+
     # Handle unlimited retries when max_attempts is 0
     while True:
         attempt += 1
         try:
-            return await send_func()
+            result = await send_func()
+        except asyncio.CancelledError:
+            if row_id is not None:  # the platform may or may not have the reply
+                await park(asyncio.CancelledError("stopped during the send"))
+            raise
         except Exception as e:
             # Not worth a retry, or no attempts left: keep it for later replay.
             if not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
@@ -639,10 +657,22 @@ async def deliver_with_retry(
             )
             
             try:
+                if row_id is not None and row_id != -1:
+                    try:  # so that nobody else sends the reply during the wait
+                        await parked_store.extend_outbound(row_id, delay)
+                    except Exception as dlq_exc:
+                        logger.warning(f"[{platform}] Could not extend the stored outbound message: {dlq_exc}")
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 await park(e)  # the bot stops before the retry
                 raise
+        else:
+            if row_id is not None and row_id != -1:
+                try:
+                    await parked_store.finish_outbound(row_id)
+                except Exception as dlq_exc:
+                    logger.error(f"[{platform}] Failed to remove sent message from the store: {dlq_exc}")
+            return result
 
 
 def __getattr__(name: str) -> Any:

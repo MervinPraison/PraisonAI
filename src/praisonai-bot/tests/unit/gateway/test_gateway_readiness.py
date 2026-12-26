@@ -89,7 +89,11 @@ RETRIED = ChannelStatus(state=ChannelState.RUNNING, next_retry_at=1.0)
     ({"a": (FAILED, False), "b": (PAUSED, True)}, ["channel:a"], []),
     ({"a": (FAILED, False), "b": (STOPPED, False)}, ["channel:a"], []),
     ({"a": (FAILED, False), "b": (STOPPED_AFTER_ERROR, True)}, ["channel:a"], []),
-    ({"a": (FAILED, False), "b": (RUNNING, False)}, ["channel:a"], []),
+    ({"a": (FAILED, False), "b": (RUNNING, False)}, ["channel:a"], ["channel:b"]),
+    # Not connected: named, but the other channel keeps the gateway ready.
+    ({"a": (RUNNING, True), "b": (RUNNING, False)}, [], ["channel:b"]),
+    ({"a": (RUNNING, True), "b": (STOPPED_AFTER_ERROR, False)}, [], ["channel:b"]),
+    ({"a": (RUNNING, True), "b": (STOPPED, False)}, [], []),
     ({"a": (FAILED, False), "b": (BACKOFF, True)}, ["channel:a"], ["channel:b"]),
     ({"a": (FAILED, False), "b": (REJECTED, True)}, ["channel:a"], ["channel:b"]),
     # Channels that can recover never block on their own.

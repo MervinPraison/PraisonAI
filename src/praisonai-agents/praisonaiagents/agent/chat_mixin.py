@@ -31,7 +31,7 @@ from ..utils.turn_limit import (
 )
 from .tool_execution import (
     MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
-    _permission_rules, _server_name_check,
+    _offered_first, _permission_rules, _server_name_check,
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
@@ -2100,8 +2100,8 @@ class ChatMixin:
         """The tool of this Agent that ``name`` stands for, or None."""
         # Only declared tools: never globals() or __main__, which execution
         # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == name:
+        for tool in _offered_first(self.tools, name):
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
                 return tool
         return None
 

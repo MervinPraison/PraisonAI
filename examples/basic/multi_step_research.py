@@ -9,8 +9,8 @@ from praisonaiagents.tools import (
 )
 
 try:
-    from praisonaiagents.tools import web_search
-    tools = [web_search, write_file, read_file, execute_command,
+    from praisonaiagents.tools import search_web
+    tools = [search_web, write_file, read_file, execute_command,
              list_files, get_system_info]
 except ImportError:
     tools = [write_file, read_file, execute_command,

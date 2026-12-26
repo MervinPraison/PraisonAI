@@ -342,9 +342,11 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
     assert bot._send_response_with_media.await_args.kwargs["send_text"] is False
 
 
-def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
+def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb, monkeypatch, tmp_path):
     from functools import partial
     from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
     async def run():
         bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc"))
