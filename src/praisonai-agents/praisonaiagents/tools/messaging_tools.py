@@ -191,14 +191,22 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
         return message, None
 
     media: List[str] = []
-    remaining = message
-    for m in _MEDIA_RE.finditer(message):
-        path = m.group(1).strip()
-        if path:
-            media.append(path)
-        remaining = remaining.replace(m.group(0), "", 1)
+    lines: List[str] = []
+    for line in message.split("\n"):
+        if "MEDIA:" not in line:
+            lines.append(line)
+            continue
+        for m in _MEDIA_RE.finditer(line):
+            path = m.group(1).strip()
+            if path:
+                media.append(path)
+        # Only tidy the whitespace the removed directive leaves behind; other
+        # lines keep their line breaks and indentation.
+        cleaned = " ".join(_MEDIA_RE.sub("", line).split())
+        if cleaned:
+            lines.append(cleaned)
 
-    text = " ".join(remaining.split()).strip()
+    text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "\n".join(lines)).strip()
     return text, (media or None)
 
 
