@@ -157,11 +157,8 @@ class WebSocketTransport:
         subprotocols.append("mcp")
         
         # websockets>=14 renamed extra_headers to additional_headers
-        headers_kwarg = (
-            "additional_headers"
-            if int(websockets.__version__.split(".")[0]) >= 14
-            else "extra_headers"
-        )
+        major = int(websockets.__version__.split(".")[0])
+        headers_kwarg = "additional_headers" if major >= 14 else "extra_headers"
 
         # Connect with retry logic
         last_error = None
@@ -272,7 +269,6 @@ class _OwnedContext:
     async def __aexit__(self, *exc_info):
         self._exit.set()
         await self._task
-
 
 class WebSocketMCPTool(RemoteMCPTool):
     """
@@ -415,7 +411,12 @@ class WebSocketMCPClient:
                 try:
                     while not self._closed:
                         message = await self.transport.receive()
-                        await incoming.send(SessionMessage(JSONRPCMessage.model_validate(message)))
+                        try:
+                            parsed = JSONRPCMessage.model_validate(message)
+                        except ValueError:
+                            logger.warning("Skipping invalid JSON-RPC message")
+                            continue
+                        await incoming.send(SessionMessage(parsed))
                 except Exception as e:
                     if not self._closed:
                         logger.error(f"Read error: {e}")

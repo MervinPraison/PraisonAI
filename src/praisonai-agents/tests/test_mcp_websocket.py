@@ -326,6 +326,7 @@ def ws_server():
             else:
                 text = msg["params"]["arguments"]["text"]
                 result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
+            ws.send('{"jsonrpc": "2.0"}')  # invalid frame; the client must skip it
             ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
 
     # recorded before the handshake response, so the client cannot outrun it
