@@ -92,6 +92,13 @@ What changed in each release of the `praisonai` npm package.
   `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
   budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ### Behaviour changes in 1.15.0
 
 - **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
