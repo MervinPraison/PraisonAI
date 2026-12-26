@@ -25,6 +25,10 @@ async def _run_integrated_gateway_async(
         static_dir=static_dir,
         ui_config=ui_config or {},
     )
+    # start() sets a new provider that knows only the agents of the gateway, so
+    # the agents of configure_host() must be registered here too.
+    for agent in configure_kwargs.get("agents") or []:
+        gateway.register_agent(agent, agent_id=getattr(agent, "name", None))
     await gateway.start()
 
 
