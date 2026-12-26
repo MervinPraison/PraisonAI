@@ -1824,7 +1824,8 @@ class ChatMixin:
             if not tool_turns and self._turn_has_stop_notice():
                 self._remove_unanswered_prompt(prompt)
                 return
-            self._persist_messages([{**prompt, "_staged_at": staged_at}])
+            if self._persist_messages([{**prompt, "_staged_at": staged_at}]) is False:
+                persist = False  # Keep the reply in memory without saving an orphan.
         turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
         self._append_to_chat_history(*turns)
         if deferred is not None:
@@ -7255,6 +7256,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             return None
 
                         response_format = None
+                        tool_turns = []
                         if tools:
                             effective_tool_choice = tool_choice or getattr(self, '_yaml_tool_choice', None)
                             tool_call_kwargs = dict(
@@ -7269,8 +7271,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response = await self._anative_request(
                                 **tool_call_kwargs
                             )
-                            response_text = await self._achat_completion(response, tools, messages=messages)
+                            response_text = await self._achat_completion(
+                                response, tools, messages=messages, tool_turns=tool_turns,
+                            )
                             if response_text is None:
+                                self._rollback_unanswered_prompt()
                                 self._execute_callback_and_display(
                                     original_prompt, None, time.time() - start_time, task_name, task_description, task_id,
                                 )
@@ -7386,11 +7391,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             validated_response = await self._aapply_guardrail_with_retry(
                                 response_text, original_prompt, temperature, tools, task_name,
                                 task_description, task_id, messages=messages,
-                                response_format=response_format,
+                                response_format=response_format, tool_turns=tool_turns,
                             )
                             if response_format and output_pydantic:
                                 validated_response = self._coerce_structured_output(validated_response, output_pydantic)
-                            await commit_reply(validated_response)
+                            await commit_reply(validated_response, tool_turns=tool_turns)
                             # Execute callback after validation
                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -7451,7 +7456,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # the except blocks above already read ownership before this runs.
             self._clear_turn_tracking()
 
-    async def _achat_completion(self, response, tools, reasoning_steps=False, messages=None):
+    async def _achat_completion(self, response, tools, reasoning_steps=False, messages=None, *, tool_turns=None):
         """Async version of _chat_completion method.
 
         ``messages`` is the conversation that produced ``response``; it is kept in
@@ -7497,12 +7502,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             success=False,
                             agent_name=self.name,
                         )
-                        results.append(
-                            tool_parse_error_message(
-                                function_name,
-                                getattr(tool_call, "id", None),
-                            )["content"]
-                        )
+                        error = tool_parse_error_message(function_name, getattr(tool_call, "id", None))
+                        results.append((tool_call, error["content"]))
                         continue
 
                     # Find the matching tool by comparing every supported identifier:
@@ -7539,14 +7540,26 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # ``None`` marks a failed call below; this one succeeded.
                         from ..tools.result_encoding import EMPTY_TOOL_RESULT
                         result = EMPTY_TOOL_RESULT
-                    results.append(result)
+                    results.append((tool_call, str(result)))
                 except Exception as e:
                     _get_display_functions()['display_error'](f"Error executing tool {function_name}: {e}")
-                    results.append(None)
 
             # If we have results, format them into a response
             if results:
-                formatted_results = "\n".join([str(r) for r in results if r is not None])
+                # Preserve call IDs for guardrail retries and resume. The legacy
+                # follow-up itself still consumes the combined text.
+                if tool_turns is not None:
+                    linked = [(call, text) for call, text in results if getattr(call, "id", None)]
+                    if linked:
+                        tool_turns.append({
+                            "role": "assistant", "content": getattr(message, "content", None) or "",
+                            "tool_calls": [call for call, _ in linked],
+                        })
+                        tool_turns.extend(
+                            {"role": "tool", "tool_call_id": call.id, "content": text}
+                            for call, text in linked
+                        )
+                formatted_results = "\n".join(text for _, text in results)
                 if formatted_results:
                     if messages:
                         follow_up_messages = list(messages)

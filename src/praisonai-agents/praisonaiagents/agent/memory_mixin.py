@@ -915,8 +915,7 @@ class MemoryMixin:
     def _persist_messages(self, messages):
         """Persist one reply's messages in order, as one write where the store allows."""
         if self._db is None and not self._is_ephemeral():
-            self._store_messages(messages)
-            return
+            return self._store_messages(messages)
         for message in messages:
             self._persist_message(
                 message["role"], message.get("content") or "",
@@ -1425,12 +1424,16 @@ class MemoryMixin:
             self._auto_save_lock = lock
         with lock:
             try:
-                # Filter out history markers before saving
-                clean_history = [
-                    {k: v for k, v in msg.items() if k != "_from_history"}
-                    for msg in self.chat_history
-                ]
-                
+                # The cursor describes a contiguous prefix. Don't advance it past
+                # a staged prompt that a concurrent turn can still roll back.
+                with self._history_lock:
+                    live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
+                    clean_history = []
+                    for msg in self.chat_history:
+                        if msg.get("role") == "user" and id(msg) in live:
+                            break
+                        clean_history.append({k: v for k, v in msg.items() if k != "_from_history"})
+
                 # Issue 1 FIX: Only save NEW messages since last save
                 # Track last saved index to avoid duplicates
                 last_saved = getattr(self, '_auto_save_last_index', 0)
