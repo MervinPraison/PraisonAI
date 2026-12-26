@@ -69,6 +69,11 @@ RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minut
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
 
+# How often a run asks a shared turn lock for a /stop sent to another replica.
+_REMOTE_STOP_POLL_SECONDS = 1.0
+# A stalled connection must not keep the task of such a request alive.
+_REMOTE_STOP_TIMEOUT_SECONDS = 5.0
+
 
 class _AgentTurnLock(asyncio.Lock):
     """Serialize a shared Agent while shedding waiters when its worker drains."""
@@ -513,6 +518,8 @@ class BotSessionManager:
         # Background cleanups for timed-out/cancelled executor turns that still
         # hold the shared agent lock until their worker actually stops.
         self._deferred_turn_cleanups: set = set()
+        # Watchers and requests for a /stop across gateway replicas.
+        self._remote_stop_tasks: set = set()
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -2393,6 +2400,10 @@ class BotSessionManager:
                                 self._run_origins[id(controller)] = (
                                     controller, str(user_id), str(chat_id)
                                 )
+                                if hasattr(self._locks, "take_stop"):
+                                    self._start_remote_stop_task(
+                                        self._watch_remote_stop(controller, user_id)
+                                    )
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -3424,6 +3435,57 @@ class BotSessionManager:
             controller.request(reason)
             return True
         return False
+
+    def request_remote_stop(self, user_id: str, chat_id: str = "") -> bool:
+        """Ask the other gateway replicas to cancel the user's run.
+
+        Returns ``True`` when a request is on its way, which does not say that a
+        run exists. ``False`` without a shared turn lock, while that lock is
+        degraded, or outside an event loop.
+        """
+        request_stop = getattr(self._locks, "request_stop", None)
+        if request_stop is None or getattr(self._locks, "_degraded", False):
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def send() -> None:
+            try:
+                await asyncio.wait_for(
+                    request_stop(self._remote_stop_scope(user_id), str(chat_id)),
+                    _REMOTE_STOP_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                logger.warning("Failed to send a stop request to other replicas: %r", e)
+
+        self._start_remote_stop_task(send())
+        return True
+
+    def _remote_stop_scope(self, user_id: str) -> str:
+        # Not the session key: the replica that gets /stop does not know the run's route.
+        return f"{self._platform}:{self._bot_key}:{user_id}"
+
+    def _start_remote_stop_task(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._remote_stop_tasks.add(task)
+        task.add_done_callback(self._remote_stop_tasks.discard)
+
+    async def _watch_remote_stop(self, controller: Any, user_id: str) -> None:
+        """Apply a /stop that another replica received while this run is active."""
+        take_stop, scope = self._locks.take_stop, self._remote_stop_scope(user_id)
+        old_dropped = False  # a request from before this run is not for it
+        # A cancelled run may take long to end; it must not take a later run's stop.
+        while id(controller) in self._run_origins and not controller.is_set():
+            try:
+                chat_id = await asyncio.wait_for(take_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
+                if old_dropped and chat_id is not None and id(controller) in self._run_origins:
+                    self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
+                old_dropped = True
+            except Exception as e:
+                logger.debug("Failed to read a stop request: %r", e)
+            await asyncio.sleep(_REMOTE_STOP_POLL_SECONDS)
 
     def cancel_runs_where(
         self, should_cancel: Callable[[str, str], bool], reason: str = "user_cancel"
