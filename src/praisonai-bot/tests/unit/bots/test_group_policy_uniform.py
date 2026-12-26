@@ -170,7 +170,7 @@ def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other
 
     bot, events = _slack_handlers(monkeypatch, "respond_all")
     bot._debouncer = InboundDebouncer(debounce_ms=40)
-    bot._ack = AckReactor(ack_emoji="hourglass", scope="all")
+    bot._ack = AckReactor(ack_emoji="⏳", scope="all")  # as the setup wizard writes it
     bot._client.reactions_add = AsyncMock()
     bot._client.reactions_remove = AsyncMock()
     should_reply = AsyncMock()
@@ -195,6 +195,7 @@ def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other
         (other_route["channel"], other_route["thread_ts"]): "another conversation",
     }
     assert bot._session.chat.await_count == bot._send_response_with_media.await_count == 2
+    bot._client.reactions_add.assert_any_await(channel="C1", timestamp="10.1", name="hourglass")
     bot._client.reactions_remove.assert_any_await(channel="C1", timestamp="10.1", name="hourglass")
 
 

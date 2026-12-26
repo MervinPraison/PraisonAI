@@ -801,7 +801,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     async def _slack_react(emoji, **kw):
                         try:
                             # Slack uses emoji names without colons
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_add(
                                 channel=channel_id,
                                 timestamp=msg_ts,
@@ -811,7 +811,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                             pass  # Reactions may fail silently
                     async def _slack_unreact(emoji, **kw):
                         try:
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_remove(
                                 channel=channel_id,
                                 timestamp=msg_ts,
