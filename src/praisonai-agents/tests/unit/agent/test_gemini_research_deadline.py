@@ -208,7 +208,7 @@ def test_poll_errors_only_become_timeouts_at_the_deadline(dropped_stream, delay)
 
 
 @pytest.mark.parametrize("vertex", [False, True])
-def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatch, vertex):
+def test_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatch, vertex):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
     import httpx
@@ -240,8 +240,10 @@ def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, mon
     assert clock.now == 8
 
 
-@pytest.mark.parametrize("retry_after, delay", [(None, 1), ("invalid", 1), ("5", 5), ("30", None)])
-def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
+@pytest.mark.parametrize("retry_after, delay", [
+    (None, 1), ("invalid", 1), ("Wed, 21 Oct 9999999999 07:28:00 GMT", 1), ("5", 5), ("30", None),
+])
+def test_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
     dropped_stream, monkeypatch, retry_after, delay
 ):
     genai = pytest.importorskip("google.genai")

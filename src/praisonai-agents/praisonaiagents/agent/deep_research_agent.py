@@ -1046,9 +1046,7 @@ You are a professional research analyst. When conducting research:
             if interaction_id and not is_complete:
                 if self.verbose:
                     print(f"\n⚠️ Connection interrupted, attempting to resume...")
-                return self._resume_gemini_stream(
-                    interaction_id, last_event_id, final_text, reasoning_steps, deadline
-                )
+                return self._resume_gemini_stream(interaction_id, last_event_id, final_text, reasoning_steps, deadline)
             raise
         
         # Fallback: construct response from streamed content
@@ -1067,7 +1065,8 @@ You are a professional research analyst. When conducting research:
         reasoning_steps: List[ReasoningStep],
         deadline: float,
     ) -> DeepResearchResponse:
-        """Resume a Gemini stream within the original research deadline."""
+        """Resume a Gemini stream after connection interruption."""
+        from copy import copy
 
         def remaining() -> float:
             seconds = deadline - time.monotonic()
@@ -1078,17 +1077,20 @@ You are a professional research analyst. When conducting research:
         max_retries = 3
         poll_retries = 0
         interactions = self.gemini_client.interactions
-        # Legacy google-genai reuses the full timeout per attempt. A shallow
-        # copy keeps the Vertex routing that with_options() drops.
-        if type(interactions).__module__.startswith("google.genai._interactions."):
-            from copy import copy
-
+        # Disable fixed-timeout retries on a local copy, keeping Vertex routing and the transport.
+        module = type(interactions).__module__
+        if module.startswith("google.genai._interactions."):
             client = copy(interactions._client)
             poll_retries = min(max_retries, client.max_retries)
             client.max_retries = 0
             interactions = type(interactions)(client)
+        elif module == "google.genai._gaos.google_genai":
+            interactions = copy(interactions)
+            config = copy(interactions.sdk_configuration)
+            poll_retries = min(max_retries, getattr(config.retry_config, "max_retries", 0) or 0)
+            config.retry_config = None
+            interactions.sdk_configuration = config
 
-        # A resumed stream can end without a completion event or an exception.
         saw_completion = False
         for retry_count in range(1, max_retries + 1):
             time.sleep(min(2, remaining()))
@@ -1125,7 +1127,6 @@ You are a professional research analyst. When conducting research:
                     if chunk.event_type == "interaction.complete":
                         saw_completion = True
                         break
-
             except Exception as e:
                 remaining()
                 if self.verbose:
@@ -1140,7 +1141,6 @@ You are a professional research analyst. When conducting research:
             if saw_completion:
                 break
 
-        # A completion event can precede the final status returned by GET.
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
