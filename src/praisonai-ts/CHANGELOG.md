@@ -2,6 +2,15 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
+  there with "undefined is not a function".
+- A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
+  engine there keeps no parameter names, so the model was told of an input `a0`, and the function
+  ran without its values. A function that takes one object now gets what the model sends. A call
+  that lacks the values, or a function that takes several, is an error instead of a wrong answer.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
