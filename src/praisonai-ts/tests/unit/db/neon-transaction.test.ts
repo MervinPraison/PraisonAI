@@ -1,6 +1,6 @@
 /**
  * A transaction of NeonPostgresAdapter: over one connection, not one HTTP request per statement.
- * Also against a real server when PRAISONAI_TEST_POSTGRES_URL is set and `pg` is installed.
+ * Also against a real server when PRAISONAI_TEST_POSTGRES_URL is set.
  */
 import { NeonPostgresAdapter } from '../../../src/db/postgres';
 
@@ -27,7 +27,7 @@ describe('NeonPostgresAdapter.transaction()', () => {
           return { rows: [{ n: 1 }], rowCount: 3, command: sql === 'COMMIT' && broken ? 'ROLLBACK' : sql };
         }
       },
-    }), { virtual: true });
+    }));
   });
   afterEach(() => { jest.dontMock('pg'); });
   afterAll(() => { fetched.mockRestore(); });
@@ -51,7 +51,7 @@ describe('NeonPostgresAdapter.transaction()', () => {
 
   it('names the package it needs', async () => {
     jest.resetModules();
-    jest.doMock('pg', () => { throw new Error("Cannot find module 'pg'"); }, { virtual: true });
+    jest.doMock('pg', () => { throw new Error("Cannot find module 'pg'"); });
     await expect(adapter().transaction(async () => 1)).rejects.toThrow(/npm install pg/);
   });
 });

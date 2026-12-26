@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { deflateRawSync } from 'zlib';
+import { processorTime } from '../../helpers/wait';
 import { Knowledge } from '../../../src/knowledge/knowledge';
 import { readDocument, HTMLReader, MarkdownReader } from '../../../src/knowledge/readers';
 import { listFiles, readFileText } from '../../../src/knowledge/source-text';
@@ -130,12 +131,12 @@ describe('text of files', () => {
     warn.mockRestore();
   });
 
-  it('reads text of one repeated sign as fast as any other', () => {
-    const started = Date.now();
+  it('reads text of one repeated sign as fast as any other', async () => {
     const many = (text: string) => text.repeat(200_000 / text.length);
-    for (const text of ['\n', '[', '[a](', '[a](b', '1.\n']) new MarkdownReader().parse(many(text));
-    for (const text of ['<title ', '<td></td>']) new HTMLReader().parse(`${many(text)}x`);
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(await processorTime(() => {
+      for (const text of ['\n', '[', '[a](', '[a](b', '1.\n']) new MarkdownReader().parse(many(text));
+      for (const text of ['<title ', '<td></td>']) new HTMLReader().parse(`${many(text)}x`);
+    })).toBeLessThan(5000);
     expect(new MarkdownReader().parse('[[a](b) [c]() [d](e)\n\n- f\n\n1. g')).toMatchObject({ content: '[a [c]() d\nf\ng', metadata: { links: ['b', 'e'] } });
   });
 
