@@ -232,6 +232,14 @@ def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
         return False
 
 
+def _scope_of(scope, ids) -> bool:
+    """Whether *scope* belongs to an agent in *ids*.
+
+    An answer given in a handoff belongs to two: ``(target, agent that was asked)``.
+    """
+    return any(one in ids for one in scope) if type(scope) is tuple else scope in ids
+
+
 class ApprovalRegistry:
     """Per-agent approval configuration.
 
@@ -527,7 +535,7 @@ class ApprovalRegistry:
         if key in current and not dead:
             return
         if isinstance(current, dict):
-            fresh = {k: v for k, v in current.items() if v[0] not in dead} if dead else dict(current)
+            fresh = {k: v for k, v in current.items() if not _scope_of(v[0], dead)} if dead else dict(current)
         else:  # tolerate a plain set written by older code or tests
             # Keys are "{scope}:{tool}:{hash}" and scope ids themselves contain
             # a colon ("{name}:{uuid}"), so strip the last two fields.
@@ -773,7 +781,7 @@ class ApprovalRegistry:
                 scopes.add(self._pending_scope_releases.pop())
             for key in [k for k in self._agent_tool_auto_approve if k[0] in scopes]:
                 self._agent_tool_auto_approve.pop(key, None)
-            for entry in [t for t in self._session_scoped_targets if t[0] in scopes]:
+            for entry in [t for t in self._session_scoped_targets if _scope_of(t[0], scopes)]:
                 self._session_scoped_targets.discard(entry)
         finally:
             self._scope_lock.release()
@@ -789,7 +797,7 @@ class ApprovalRegistry:
         try:
             approved = self._approved_context.get(None)
             if isinstance(approved, dict) and approved:
-                remaining = {k: v for k, v in approved.items() if v[0] != scope_id}
+                remaining = {k: v for k, v in approved.items() if not _scope_of(v[0], (scope_id,))}
                 if len(remaining) != len(approved):
                     self._approved_context.set(remaining)
             elif approved:  # a plain set written by older code or tests

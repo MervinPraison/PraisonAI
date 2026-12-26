@@ -1,15 +1,16 @@
 """In a handoff, the approval backend of the agent that handed over answers for a target without one."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
 
-from praisonaiagents import Agent
+from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.agent.handoff import Handoff, TypedHandoff, _handoff_sources_var
-from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+from praisonaiagents.approval import ApprovalDecision, get_approval_registry, require_approval
 from praisonaiagents.approval.backends import AgentApproval
 from praisonaiagents.approval.protocols import ApprovalConfig
-from praisonaiagents.permissions import PermissionMode
+from praisonaiagents.permissions import PermissionAction, PermissionMode, PermissionRule
 
 MODES = pytest.mark.parametrize("mode", ["sync", "async"])
 
@@ -68,8 +69,13 @@ def _agent(name, **kwargs):
         ran.append(text)
         return "noted"
 
+    def read_file(filepath: str) -> str:
+        """Read a file."""
+        ran.append(filepath)
+        return "text"
+
     agent = Agent(name=name, instructions="x", llm="gpt-4o-mini", output="silent",
-                  tools=[write_file, execute_command, note], **kwargs)
+                  tools=[write_file, execute_command, note, read_file], **kwargs)
     agent.ran, agent.results = ran, []
     return agent
 
@@ -219,16 +225,17 @@ def test_a_tool_that_runs_unasked_gets_no_prompt(mode):
 
 @MODES
 @pytest.mark.parametrize("fails", [False, True])
-def test_after_the_handoff_the_parent_is_not_asked(fails, mode, console):
+@pytest.mark.parametrize("content", ["a", "later"])
+def test_after_the_handoff_neither_the_parent_nor_its_answer_counts(content, fails, mode, console):
     child, backend = _calls(_agent("child"), fails=fails), Backend()
     parent = _agent("parent", approval=backend, handoffs=[child])
 
     async def hand_over_and_call():
         result = await parent.handoff_to_async(child, "do it")
-        return result, await child.execute_tool_async(*_write("later"))
+        return result, await child.execute_tool_async(*_write(content))
 
     if mode == "sync":
-        result, later = parent.handoff_to(child, "do it"), child.execute_tool(*_write("later"))
+        result, later = parent.handoff_to(child, "do it"), child.execute_tool(*_write(content))
     else:
         result, later = asyncio.run(hand_over_and_call())
     assert result.success is not fails
@@ -236,14 +243,197 @@ def test_after_the_handoff_the_parent_is_not_asked(fails, mode, console):
     assert len(backend.requests) == 1 and console.asked_by == ["child"]
 
 
-def test_background_work_that_outlives_the_handoff_does_not_ask_the_parent(console):
+def _uses(child, helper, how):
+    """Replace the turn of *child* with a tool that runs *helper*, alone or in a team."""
+    def ask_helper() -> str:
+        """Ask a helper."""
+        if how == "agent":
+            return helper.chat("help")
+        task = Task(description="help", expected_output="x", agent=helper)
+        return str(AgentTeam(agents=[helper], tasks=[task], output="silent").start())
+
+    child.tools.append(ask_helper)
+    return _calls(child, ("ask_helper", {}))
+
+
+@MODES
+@pytest.mark.parametrize("own", [True, False])
+@pytest.mark.parametrize("how", ["agent", "team", "agent that hands over"])
+def test_the_parent_does_not_answer_for_an_agent_it_did_not_hand_to(how, own, mode, console):
+    helper, backend = _calls(_agent("helper")), Backend()
+    asks = "helper"
+    if how == "agent that hands over":
+        specialist, asks = _calls(_agent("specialist")), "specialist"
+        helper = _hands_over(_agent("helper", handoffs=[specialist]), specialist)
+    refuses = Backend(approved=False) if own else None
+    child = _uses(_agent("child", approval=refuses), helper, "team" if how == "team" else "agent")
+    assert _handoff(mode, _agent("parent", approval=backend, handoffs=[child]), child).success
+    assert console.asked_by == [asks] and not backend.requests
+    assert not helper.ran and not (refuses and refuses.requests)
+
+
+def _read():
+    return "read_file", {"filepath": "a.txt"}
+
+
+class AllUses(Backend):
+    """Answers "always allow all uses", which a backend with rules saves as one."""
+
+    def request_approval_sync(self, request):
+        decision = super().request_approval_sync(request)
+        decision.metadata = {"persistent": True}
+        return decision
+
+    def get_permission_manager(self):
+        rule = PermissionRule(pattern="read_file:*", action=PermissionAction.ALLOW, agent_name="child")
+        return SimpleNamespace(get_rules=lambda agent_name: [rule])
+
+
+class Scoped(Backend):
+    def __init__(self, scope, **attributes):
+        super().__init__(**attributes)
+        self.scope = scope
+
+    def request_approval_sync(self, request):
+        decision = super().request_approval_sync(request)
+        decision.scope = self.scope
+        return decision
+
+
+@MODES
+@pytest.mark.parametrize("scope", ["once", "session", "always", "all uses"])
+def test_an_answer_counts_only_where_the_same_agent_hands_over(scope, mode, monkeypatch):
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_required_tools", {*registry._required_tools, "read_file"})
+    first = AllUses() if scope == "all uses" else Scoped(scope)
+    child = _calls(_agent("child"), _read() if scope == "all uses" else None)
+    parents = [_agent("one", approval=first), _agent("two", approval=Backend(approved=False))]
+
+    async def in_one_context():
+        for parent in (parents[0], parents[0], parents[1]):
+            if mode == "sync":
+                assert parent.handoff_to(child, "do it").success
+            else:
+                assert (await parent.handoff_to_async(child, "do it")).success
+
+    asyncio.run(in_one_context())
+    assert child.results[2]["approval_denied"] and len(child.ran) == 2
+    assert parents[1]._approval_backend.asked_by == ["child"]
+    # The first one gave its answer for later calls too; "once" holds where the context is the same.
+    assert len(first.requests) == (2 if scope == "once" and mode == "sync" else 1)
+
+
+@MODES
+def test_all_uses_allowed_by_the_parent_covers_secret_files_too(mode):
+    child = _calls(_agent("child", approval=ApprovalConfig(permissions={"read:*": "allow"})),
+                   ("read_file", {"filepath": ".env"}))
+    first, second = AllUses(), Backend(approved=False)
+    parents = [_agent("one", approval=first), _agent("two", approval=second)]
+    for parent in (parents[0], parents[0], parents[1]):
+        assert _handoff(mode, parent, child).success
+    assert child.ran == [".env"] * 2 and len(first.requests) == len(second.requests) == 1
+
+
+@MODES
+def test_a_tool_that_asks_itself_finds_the_answer_of_the_parent(mode, console):
+    ran = []
+
+    @require_approval(risk_level="high")
+    def send_report(text: str) -> str:
+        """Send a report."""
+        ran.append(text)
+        return "sent"
+
+    child, backend = _agent("child"), Backend()
+    child.tools.append(send_report)
+    _calls(child, ("send_report", {"text": "a"}))
+    try:
+        assert _handoff(mode, _agent("parent", approval=backend, handoffs=[child]), child).success
+    finally:
+        get_approval_registry().remove_requirement("send_report")
+    assert ran == ["a"] and backend.asked_by == ["child"] and not console.requests
+
+
+@MODES
+def test_what_a_skill_allows_the_child_is_not_asked(mode):
+    child, backend, ran = _agent("child"), Backend(approved=False), []
+
+    def schedule_pause(name: str) -> str:
+        """Pause a job."""
+        ran.append(name)
+        return "paused"
+
+    child.tools.append(schedule_pause)
+    _calls(child, ("schedule_pause", {"name": "a"}))
+    get_approval_registry().auto_approve_tool("schedule_pause", child._approval_scope_id)
+    assert _handoff(mode, _agent("parent", approval=backend, handoffs=[child]), child).success
+    assert ran == ["a"] and not backend.requests
+
+
+@pytest.mark.parametrize("from_finalizer", [False, True])
+@pytest.mark.parametrize("closed", ["parent", "child"])
+def test_the_answers_of_a_handoff_go_with_either_agent(closed, from_finalizer):
+    registry = get_approval_registry()
+    child, other = _calls(_agent("child")), _calls(_agent("other"))
+    parent = _agent("parent", approval=Scoped("session"))
+    keeps = _agent("keeps", approval=Scoped("session"))
+
+    async def run():
+        await parent.handoff_to_async(child, "do it")
+        await keeps.handoff_to_async(other, "do it")
+        gone = parent if closed == "parent" else child
+        registry.release_scope(gone._approval_scope_id, from_finalizer=from_finalizer)
+        if from_finalizer:  # the cache is cleaned at the next write
+            registry.mark_approved("note", {}, "someone")
+        return {scope for scope, _ in registry._approved_context.get().values()} - {"someone"}
+
+    kept = {(other._approval_scope_id, keeps._approval_scope_id)}
+    assert asyncio.run(run()) == kept
+    assert {scope for scope, _ in registry._session_scoped_targets} == kept
+
+
+@MODES
+def test_a_nearer_agent_whose_backend_is_set_by_name_answers(mode, console):
+    grandchild = _calls(_agent("grandchild"))
+    child = _hands_over(_agent("child", handoffs=[grandchild]), grandchild)
+    parent, named = _agent("parent", approval=Backend(), handoffs=[child]), Backend()
+    get_approval_registry().set_backend(named, agent_name="child")
+    assert _handoff(mode, parent, child).success
+    assert named.asked_by == ["grandchild"] and grandchild.ran == ["a"]
+    assert not parent._approval_backend.requests and not console.requests
+
+
+@MODES
+@pytest.mark.parametrize("as_approver", [True, False])
+def test_an_approver_that_hands_over_is_not_asked_for_its_target(as_approver, mode, console):
+    """It waits for that target, so it could not answer before the time limit."""
+    specialist, turns = _calls(_agent("specialist")), []
+    reviewer = _agent("reviewer", handoffs=[specialist])
+
+    async def achat(prompt, tools=None, **kwargs):
+        turns.append(prompt)
+        assert len(turns) == 1, "asked while it waits"
+        await reviewer.handoff_to_async(specialist, "look at it")
+        return "APPROVE"
+
+    reviewer.achat, reviewer.chat = achat, lambda prompt, tools=None, **kwargs: asyncio.run(achat(prompt))
+    target = _calls(_agent("child")) if as_approver else reviewer
+    parent = _agent("parent", approval=AgentApproval(approver_agent=reviewer), handoffs=[target])
+    assert _handoff(mode, parent, target).success
+    assert console.asked_by == ["specialist"] and not specialist.ran and len(turns) == 1
+    assert not as_approver or target.ran == ["a"]
+
+
+@pytest.mark.parametrize("who", ["child", "helper"])
+def test_background_work_that_outlives_the_handoff_does_not_ask_the_parent(who, console):
     from praisonaiagents.background.runner import BackgroundRunner
 
-    child, helper, backend, jobs = _agent("child"), _agent("helper"), Backend(), []
+    child, backend, jobs = _agent("child"), Backend(), []
+    worker = child if who == "child" else _agent("helper")
     parent = _agent("parent", approval=backend, handoffs=[child])
 
     async def work():
-        return await helper.execute_tool_async(*_write())
+        return await worker.execute_tool_async(*_write())
 
     async def achat(prompt, tools=None, **kwargs):
         jobs.append(await BackgroundRunner().submit(work))
@@ -255,7 +445,7 @@ def test_background_work_that_outlives_the_handoff_does_not_ask_the_parent(conso
 
     child.achat = achat
     assert asyncio.run(run())["approval_denied"]
-    assert console.asked_by == ["helper"] and not backend.requests
+    assert console.asked_by == [who] and not backend.requests
 
 
 @MODES

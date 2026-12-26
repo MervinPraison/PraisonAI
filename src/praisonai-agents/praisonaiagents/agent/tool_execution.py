@@ -317,6 +317,7 @@ _loop_tool_pools_lock = threading.Lock()
 _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
 
 _ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
+_ANSWER_SCOPE = object()  # with the tool name, the key of the scope its answers are kept under
 # Arguments an approver chose for the running tool call, by tool name. Approval runs on
 # each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
 _approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
@@ -330,6 +331,12 @@ def approver_edits_scope():
         yield
     finally:
         _approved_call.reset(token)
+
+
+def _answer_scope(agent, function_name):
+    """The scope that the approval of the running tool call was recorded under."""
+    scope = (_approved_call.get() or {}).get((_ANSWER_SCOPE, function_name))
+    return scope or getattr(agent, "_approval_scope_id", None) or getattr(agent, "name", None)
 
 
 def _attempt_arguments(function_name, arguments):
@@ -3166,15 +3173,18 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
+        own_scope = scope_id = getattr(self, '_approval_scope_id', None) or getattr(self, 'name', None)
         if getattr(backend, "attached_by_default", False) is True or (backend is None and (
                 manager_forces_approval or mcp_risk or own_name_risk
                 or get_approval_registry().is_required(tool_name, getattr(self, "name", None)))):
             # Nobody was named to answer for this agent. A call that runs unasked stays so.
-            inherited = self._handoff_source_backend()
-            backend = backend if inherited is None else inherited
+            inherited, scope = self._handoff_source_backend()
+            if inherited is not None:
+                backend, scope_id = inherited, scope
         attempts = _approved_call.get()
         if attempts is not None:
             attempts[_ASKED_BACKEND, tool_name] = backend  # None: the registry asks its own
+            attempts[_ANSWER_SCOPE, tool_name] = scope_id
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -3206,7 +3216,6 @@ class ToolExecutionMixin:
                 # identical calls), a YAML approval was ignored, and an
                 # "approve for this session" grant was never remembered.
                 agent_name_for_registry = getattr(self, 'name', None)
-                scope_id = getattr(self, '_approval_scope_id', None) or agent_name_for_registry
                 try:
                     standing_grant = (
                         (approval_registry.is_env_auto_approve()
@@ -3217,7 +3226,7 @@ class ToolExecutionMixin:
                                   and self._resolve_default_deny_set().intersection(
                                       (tool_name, *_server_names(self, tool_name, remote=True)))))
                         or approval_registry.is_yaml_approved(tool_name)
-                        or approval_registry._skill_grant_covers(tool_name, scope_id)
+                        or approval_registry._skill_grant_covers(tool_name, own_scope)
                         or (sticky and approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
                         ))
@@ -3439,32 +3448,43 @@ class ToolExecutionMixin:
                 )
 
     def _handoff_source_backend(self):
-        """The approval backend of the nearest agent in the running handoffs that has one to ask.
+        """The approval backend of the nearest agent that handed over and has one to ask, and the scope of its answers.
 
-        ``None`` if none has, outside a handoff, and where the registry or
-        ``PRAISONAI_AUTO_APPROVE`` answers.
+        They do not count where another agent hands over, so the scope names both agents. Only
+        handoffs that lead to this agent count, not one that it merely runs inside of, as an agent
+        used by a tool does. ``(None, None)`` if none has a backend, outside a handoff, and where
+        the registry or ``PRAISONAI_AUTO_APPROVE`` answers.
         """
         from .handoff import _handoff_sources_var
-        sources = _handoff_sources_var.get()
-        if not sources:
-            return None
+        handoffs = _handoff_sources_var.get()
+        if not handoffs or handoffs[-1][1] is not self:
+            return None, None
         from ..approval import get_approval_registry
         from ..approval.backends import AutoApproveBackend
         registry = get_approval_registry()
         if registry.is_env_auto_approve() or registry._configured_backend(getattr(self, "name", None)) is not None:
-            return None
-        for source in reversed(sources):
+            return None, None
+        waiting = [self, *(source for source, _ in handoffs)]
+        agent = self
+        for source, target in reversed(handoffs):
+            if target is not agent:
+                break
+            agent = source
             backend = getattr(source, "_approval_backend", None)
             if backend is None or getattr(backend, "attached_by_default", False) is True:
+                backend = registry._configured_backend(getattr(source, "name", None))
+            if backend is None or getattr(backend, "attached_by_default", False) is True:
                 continue
-            # One that approves everything does not answer for another agent. An approver, which
-            # runs inside the handoff too, is not asked about its own calls.
+            # One that approves everything does not answer for another agent. An approver that
+            # waits for this very handoff cannot answer.
+            approver = getattr(backend, "_approver_agent", None)
             if (isinstance(backend, AutoApproveBackend)
                     or getattr(backend, "permission_mode", None) == "bypass_permissions"
-                    or getattr(backend, "_approver_agent", None) is self):
+                    or any(approver is one for one in waiting)):
                 continue
-            return backend
-        return None
+            return backend, tuple(
+                getattr(one, "_approval_scope_id", None) or getattr(one, "name", None) for one in (self, source))
+        return None, None
 
     def _in_declared_order(self, tool_name, arguments):
         """*arguments* in the order of the tool's parameters: some rules name the first one."""
@@ -3731,6 +3751,9 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         from ..approval.utils import READ_CONTENT_TOOLS
         scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None or getattr(backend, "attached_by_default", False) is True:
+            scope = self._handoff_source_backend()[1] or scope
         return {"read_file": function_name.endswith("read_file"),
                 "contents": function_name in READ_CONTENT_TOOLS,
                 "ask_secrets": not get_approval_registry().allows_all_uses(function_name, scope)}
@@ -4296,7 +4319,7 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         registry, name = get_approval_registry(), getattr(self, "name", None)
         registry.mark_approved(
-            function_name, arguments, agent_name=name, scope_id=getattr(self, "_approval_scope_id", None),
+            function_name, arguments, agent_name=name, scope_id=_answer_scope(self, function_name),
         )
         attempts = _approved_call.get()
         if not edited or attempts is None:
@@ -5113,7 +5136,7 @@ class ToolExecutionMixin:
                     return value
 
                 from ..approval import get_approval_registry
-                _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+                _approval_scope = _answer_scope(self, function_name)
 
                 from ..tools.path_safety import read_filter_scope
                 _read_filter = self._read_filter_for(function_name, arguments)
