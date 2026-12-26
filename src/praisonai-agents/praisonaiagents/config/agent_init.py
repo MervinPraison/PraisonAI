@@ -1156,6 +1156,20 @@ def _same_tool(first, second):
                for file, load in loads(first) for other_file, other in loads(second))
 
 
+def _warn_if_settings_differ(kept, dropped, name, agent_name):
+    """Say so when ``tool(f)`` and ``tool(f, input_guardrails=...)`` are one tool: only the first runs."""
+    from ..tools.schema import _TOOL_SETTINGS
+
+    if (getattr(kept, "_func", None) or kept) != (getattr(dropped, "_func", None) or dropped):
+        return  # another load of the file: its settings are copies
+    settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
+    different = [key.strip("_") for key in settings if vars(kept).get(key) != vars(dropped).get(key)]
+    if different:
+        logger.warning(
+            "Tool %r is listed more than once for agent %r with different settings (%s). Only the first one is used.",
+            name, agent_name, ", ".join(different))
+
+
 def _deduplicate_python_tools(tools, agent_name):
     """Name nameless callables, and check names that both the native and LiteLLM formatters advertise."""
     from inspect import isfunction, ismethod
@@ -1183,10 +1197,12 @@ def _deduplicate_python_tools(tools, agent_name):
                     f"Duplicate tool name {name!r} for agent {agent_name!r}. "
                     "Rename one of the tools before registering both, for example with tool(func, name=...)."
                 )
-            repeated = bool(previous)
-            previous[identity] = tool
-            if repeated:
+            if previous:
+                if identity not in previous:
+                    _warn_if_settings_differ(next(iter(previous.values())), tool, name, agent_name)
+                previous[identity] = tool
                 continue
+            previous[identity] = tool
         unique.append(tool)
     return unique
 

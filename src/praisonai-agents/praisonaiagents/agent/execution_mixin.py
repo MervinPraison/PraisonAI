@@ -2358,7 +2358,7 @@ Write the complete compiled report:"""
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
             _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _goes_by_another_name,
-            _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
+            _offered_first, _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2443,7 +2443,7 @@ Write the complete compiled report:"""
                 tools_to_search = self.tools
             from ..tools.base import BaseTool
             plugin_owners = getattr(self, "_plugin_tool_owners", None)
-            for tool in tools_to_search:
+            for tool in _offered_first(tools_to_search, function_name):
                 if plugin_owners and not self._is_plugin_tool_active(tool):
                     continue
                 if isinstance(tool, BaseTool) and getattr(tool, 'name', None) == function_name:

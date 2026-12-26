@@ -109,6 +109,25 @@ def test_the_same_tool_object_twice_is_kept_once(tool_registry):
     assert names(agent.tools) == ["search", "add"]
 
 
+def test_dropped_tool_with_other_settings_is_logged(tool_registry, caplog):
+    def guard(*_args, **_kwargs):
+        return True
+
+    search = _plain_search()
+    guarded = tool(search, input_guardrails=[guard])
+    for tools in ([search, guarded], [guarded, search], [tool(search, restart_safe=True), guarded]):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            assert make(tools=tools).tools == tools[:1]
+        assert "'search' is listed more than once" in caplog.text and "input_guardrails" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        make(tools=[search, tool(search), tool(search), search])
+        make(tools=[guarded, guarded])
+    assert "more than once" not in caplog.text
+
+
 TOOL_FILE = """
 from praisonaiagents import tool
 from praisonaiagents.tools import BaseTool
@@ -404,6 +423,56 @@ def test_named_partial_does_not_take_the_calls_of_its_function(tool_registry):
     assert agent.execute_tool("add", dict(arguments)) == 8
     assert asyncio.run(agent.execute_tool_async("add", dict(arguments))) == 8
     assert agent.execute_tool("add_one", {"b": 3}) == 4
+
+
+def _says(answer, parameter):
+    """A function named ``search`` with one parameter."""
+    scope = {}
+    exec(f"def search({parameter}: str) -> str:\n    return {answer!r}", scope)
+    return scope["search"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "turn", "async override"])
+@pytest.mark.parametrize("wrap_second", [False, True])
+def test_renamed_tool_does_not_take_the_calls_of_another_one(tool_registry, mode, wrap_second):
+    """What the duplicate error recommends: ``tool(func, name=...)`` for one of two ``search``."""
+    guard = [lambda *_args, **_kwargs: True]
+    renamed = tool(_says("first", "a"), name="search_a", input_guardrails=guard)
+    other = _says("second", "b")
+    other = tool(other) if wrap_second else other
+    tools = [renamed, other]
+    agent = make(tools=[] if mode in ("turn", "async override") else tools)
+
+    def call(name, arguments):
+        if mode == "sync":
+            return agent.execute_tool(name, arguments)
+        if mode == "async":
+            return asyncio.run(agent.execute_tool_async(name, arguments))
+        if mode == "async override":
+            return asyncio.run(agent.execute_tool_async(name, arguments, tools_override=tools))
+        scope = agent._enter_turn_tool_scope(tools)
+        try:
+            return agent.execute_tool(name, arguments)
+        finally:
+            agent._exit_turn_tool_scope(scope)
+
+    assert call("search", {"b": "x"}) == "second"
+    assert call("search_a", {"a": "x"}) == "first"
+    # The checks look at the tool that runs.
+    for given in (None, tools) if agent.tools else (tools,):
+        assert agent._canonical_tool_name("search", given) == "search"
+        assert agent._find_declared_tool("search", given) is other
+    if agent.tools:
+        assert agent._declared_tool("search") is other
+    llm = LLM(model="ollama/llama3")
+    assert llm._validate_and_filter_ollama_arguments("search", {"a": "1", "b": "2"}, tools) == {"b": "2"}
+
+
+def test_function_name_still_finds_a_renamed_tool(tool_registry):
+    agent = make(tools=[tool(_says("first", "a"), name="search_a")])
+    assert agent.execute_tool("search", {"a": "x"}) == "first"
+    assert asyncio.run(agent.execute_tool_async("search", {"a": "x"})) == "first"
+    assert agent._canonical_tool_name("search") == "search_a"
 
 
 def test_partial_still_asks_for_the_approval_of_its_tool():
