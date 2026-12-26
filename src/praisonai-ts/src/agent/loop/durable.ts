@@ -17,7 +17,7 @@
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
-import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/journal';
+import { RunJournal, type JournalEvent, type JournalKind, type RunMeta } from '../../runtime/journal';
 import { Logger } from '../../utils/logger';
 import type { DbAdapter } from '../../db/types';
 import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
@@ -60,6 +60,12 @@ const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 /** The run that a piece of work belongs to. */
 const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
 
+/** Do `work` as a part of `run`: a `durable` agent or team that it calls writes no run of its own. */
+export const inside = <T>(run: DurableRun, work: () => Promise<T>): Promise<T> => around.run(run, work);
+
+/** Whether this is called by the work of a run that is not over. */
+export const isInside = (): boolean => around.getStore()?.over === false;
+
 /**
  * `run`, written down in the journal of `agent`. An agent that a tool or a handoff of a durable
  * run calls does not write a run of its own, as in Python: it is part of that tool call.
@@ -69,13 +75,12 @@ const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
 export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
 ): Promise<string> {
-  const outer = around.getStore();
   const { resumeRunId } = options ?? {};
-  if (outer && !outer.over && resumeRunId === undefined) return run(options);
+  if (isInside() && resumeRunId === undefined) return run(options);
   const durable = new DurableRun(agent, task);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
-    const answer = await around.run(durable, () => run(withRunMark(options, { durable })));
+    const answer = await inside(durable, () => run(withRunMark(options, { durable })));
     await durable.close('succeeded');
     return answer;
   } catch (error) {
@@ -88,12 +93,17 @@ export class DurableRun {
   runId: string = randomUUID();
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
-  private readonly journal: RunJournal;
+  protected journal: RunJournal;
+  protected metadata: Record<string, unknown> = { version: 1, explicit_resume: false };
+  /** Who speaks in the messages. */
+  protected who: string;
   private signal?: AbortSignal;
   private beginning?: Promise<void>;
   private release?: (over: boolean) => void;
   /** The calls of this round that have no result yet, with their numbers. */
   private readonly open = new Map<string, number>();
+  /** The number of its first call: a turn of a team's member has a part of the numbers of the team's run. */
+  protected first = 0;
   private seq = 0;
   private round = 0;
   /** Set when the run goes on: what it did before. The last round may have calls without a result. */
@@ -104,7 +114,8 @@ export class DurableRun {
   /** The calls that have their result from before, for who reports the steps of the run. */
   readonly restored: RunToolCall[] = [];
 
-  constructor(private readonly agent: Agent, private readonly task: string) {
+  constructor(private readonly agent: Pick<Agent, 'name' | 'journalPath' | 'lastDurableRunId'>, private readonly task: string) {
+    this.who = `Agent ${agent.name}`;
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -115,7 +126,7 @@ export class DurableRun {
     if (this.earlier) return this;
     await (this.beginning = this.write('so the run did not begin', async () => {
       this.release = await this.journal.claim(this.runId);
-      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: { version: 1, explicit_resume: false } });
+      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: this.metadata });
     }));
     return this;
   }
@@ -127,6 +138,7 @@ export class DurableRun {
     const check = async () => {
       const meta = await read(() => journal.runMeta(runId));
       if (!meta) throw new Error(`Cannot resume unknown durable run '${runId}'`);
+      this.fits(meta);
       if (meta.status !== 'running') throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')`);
       if (meta.task !== this.task) {
         throw new Error(`Resume prompt does not match the prompt recorded for durable run '${runId}'; resume with (await journal.runMeta('${runId}')).task`);
@@ -139,12 +151,21 @@ export class DurableRun {
     }
     // It may have ended before this program had it.
     await check();
-    const events = await read(() => journal.events(runId));
-    this.round = ((await read(() => journal.lastIteration(runId))) ?? -1) + 1;
-    this.seq = events.reduce((last, { seq }) => Math.max(last, seq), -1) + 1;
-    this.earlier = roundsOf(events);
+    this.goOn(await read(() => journal.events(runId)));
     this.agent.lastDurableRunId = this.runId = runId;
     await read(() => journal.openRun(runId));
+  }
+
+  /** Throws when `run` is not one that this can go on with. */
+  protected fits({ runId, metadata }: RunMeta): void {
+    if (metadata.team) throw new Error(`Cannot resume durable run '${runId}' with an agent: it is the run of a team. Resume it with team.start()`);
+  }
+
+  /** Go on after `events`. */
+  protected goOn(events: readonly JournalEvent[]): void {
+    this.round = events.reduce((last, { kind, payload }) => (kind === 'iteration' ? Math.max(last, Number(payload.index ?? -1)) : last), -1) + 1;
+    this.seq = events.reduce((last, { seq }) => Math.max(last, seq), this.first - 1) + 1;
+    this.earlier = roundsOf(events);
   }
 
   /** The run goes on. */
@@ -263,7 +284,7 @@ export class DurableRun {
     this.open.delete(id);
     const events = [this.event(seq, 'tool_result', { tool_call_id: id, result, ok })];
     if (this.open.size === 0) {
-      events.push(this.event(this.round, 'iteration', { index: this.round }));
+      events.push(this.event(this.first + this.round, 'iteration', { index: this.round }));
       this.round++;
     }
     await this.write('so the run ends here: a tool has ended whose result is not on the disk', () => this.journal.append(events, true));
@@ -286,25 +307,25 @@ export class DurableRun {
       if (outcome && this.release) await this.journal.closeRun(this.runId, outcome);
     } catch (error) {
       outcome = undefined;
-      await Logger.warnAlways(`Agent ${this.agent.name}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
+      await Logger.warnAlways(`${this.who}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
     }
     this.release?.(outcome !== undefined);
     await this.journal.close().catch(() => undefined);
   }
 
-  private event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
+  protected event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
     return { runId: this.runId, seq, kind, payload };
   }
 
   /** `work`, or an error that ends the run, because the next step must not be taken. */
-  private async write<T>(consequence: string, work: () => Promise<T>): Promise<T> {
+  protected async write<T>(consequence: string, work: () => Promise<T>): Promise<T> {
     try {
       return await work();
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // Python does not know the lock of a run.
       const why = /UNIQUE constraint/i.test(message) ? 'another program is writing this run' : message;
-      throw Object.assign(new Error(`Agent ${this.agent.name}: the journal ${this.journal.path} could not be written, ${consequence}. ${why}`), {
+      throw Object.assign(new Error(`${this.who}: the journal ${this.journal.path} could not be written, ${consequence}. ${why}`), {
         code: 'JOURNAL_NOT_WRITTEN', cause: error,
       });
     }

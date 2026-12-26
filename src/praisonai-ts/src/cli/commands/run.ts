@@ -80,6 +80,9 @@ async function readRun(runId: string) {
 /** The task of the run to go on with, when it is one of the agent `name`. */
 async function taskOf(runId: string, name: string): Promise<string | undefined> {
   const meta = await readRun(runId);
+  if (meta?.metadata.team) {
+    throw new Error(`The run ${runId} is one of the team '${meta.agent}'. Go on with it in its own program: team.start(input, { resumeRunId }).`);
+  }
   if (meta && meta.agent !== name) {
     throw new Error(`The run ${runId} is one of the agent '${meta.agent}', and this one is '${name}'. ` +
       'Give its file with --agent, or go on with it in its own program: agent.start(task, { resumeRunId }).');

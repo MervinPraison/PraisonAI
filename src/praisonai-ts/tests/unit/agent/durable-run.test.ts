@@ -251,7 +251,7 @@ it('loads nothing for an agent without it', async () => {
     const { out, err, code } = await programs.start(`
       const { Agent } = sdk('agent/simple');
       const { mockModel, toolCall } = sdk('testing');
-      const loaded = () => Object.keys(require.cache).filter((file) => /durable|runtime.(journal|run-claim)|sqlite/.test(file)).map((file) => file.replace(/.*src./, '')).sort();
+      const loaded = () => Object.keys(require.cache).map((file) => file.replace(/.*src./, '')).filter((file) => /durable|runtime.(journal|run-claim)|sqlite/.test(file)).sort();
       function add() { return 'x'; }
       const make = (more) => new Agent({ instructions: 'x', llm: mockModel([toolCall('add'), 'ok']), tools: [add], verbose: false, ...more });
       (async () => {

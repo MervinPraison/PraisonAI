@@ -25,6 +25,8 @@ export interface HandlerContext {
     task?: Task;
     /** Aborts when the run is cancelled. Pass it on to `fetch` and the like. */
     signal?: AbortSignal;
+    /** The handler had begun when a `durable` team was cut off, and runs again: it may have done some of its work. */
+    resumed?: true;
 }
 
 /** Python `StepResult`. */

@@ -15,7 +15,7 @@
 import { jsonIn } from '../schema/json-in-text';
 import { Logger } from '../utils/logger';
 import type { CoordinatorModel } from './team-model';
-import type { Agent } from './simple';
+import type { Agent, AgentChatOptions } from './simple';
 import type { TeamTaskStatus } from './team-options';
 import type { AgentUsageDetails } from './features/budget';
 
@@ -52,6 +52,9 @@ export const MANAGER_INSTRUCTIONS_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+/** Asks the manager or the planner of a team, or gives what it said before the run was cut off. */
+export type CoordinatorTurn = (agent: Agent, prompt: string, ask: (options?: AgentChatOptions) => Promise<string>) => Promise<string>;
+
 /** Everything the loop needs from the team, so this module never touches team state directly. */
 export interface HierarchicalOptions {
   /** Model the Manager agent runs on, and how it signs in. Python parity: manager_llm. */
@@ -76,6 +79,8 @@ export interface HierarchicalOptions {
   ask?: (prompt: string) => Promise<string>;
   /** Told what the Manager agent has used, when the run ends. */
   onManagerUsage?: (name: string, usage: AgentUsageDetails) => void;
+  /** Set with `durable`: what the manager said is written down. */
+  coordinate?: CoordinatorTurn;
 }
 
 /** Why the loop stopped. Useful to callers and to tests. */
@@ -88,7 +93,7 @@ function managerFailed(reason: string, cause?: unknown): Error {
 
 /** Build the Manager agent Python creates for a hierarchical run. */
 async function createManagerAsk(
-  { manager: model, verbose, signal }: HierarchicalOptions,
+  { manager: model, verbose, signal, coordinate = (_agent, _prompt, ask) => ask() }: HierarchicalOptions,
 ): Promise<{ ask: (prompt: string) => Promise<string>; manager: Agent }> {
   const { Agent } = await import('./simple');
   const manager = new Agent({
@@ -102,9 +107,10 @@ async function createManagerAsk(
     markdown: true,
     stream: false,
   });
-  const ask = (prompt: string) => manager.chat(prompt, undefined, signal, { outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> })
-    // parseManagerInstructions() also reads a reply that only comes close to the schema.
-    .catch((error) => { if (error?.code === 'INVALID_OUTPUT') return error.partialText; throw error; });
+  const ask = (prompt: string) => coordinate(manager, prompt, (options) =>
+    manager.chat(prompt, undefined, signal, { ...options, outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> })
+      // parseManagerInstructions() also reads a reply that only comes close to the schema.
+      .catch((error) => { if (error?.code === 'INVALID_OUTPUT') return error.partialText; throw error; }));
   return { ask, manager };
 }
 

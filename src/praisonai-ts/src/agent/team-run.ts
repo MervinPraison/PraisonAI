@@ -5,6 +5,7 @@
 
 import type { Agent, AgentChatOptions, AgentEvent } from './simple';
 import type { Task } from './types';
+import type { DurableTeam } from './team-durable';
 import type { TeamTaskStatus } from './team-options';
 import { answerOf } from './engine/task-output';
 import { linkAbortSignal } from '../utils/abort-link';
@@ -96,6 +97,8 @@ export interface TeamRun<Entry> {
   emit?: (event: TeamEvent) => void;
   /** Why the run ended early without an error to throw. */
   problem?: string;
+  /** Writes the run down, with `durable`. */
+  durable?: DurableTeam;
 }
 
 export const messageOf = (error: unknown): string => (error as Error | undefined)?.message || String(error);

@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { RunJournal } from '../../../src/runtime';
 import { execute, type RunOptions } from '../../../src/cli/commands/run';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 
@@ -63,6 +64,10 @@ it('does not go on with the run of another agent, or one that nobody knows', asy
   up();
   expect(await run('', { resume: id })).toContain("is one of the agent 'Shop', and this one is 'CLI Agent'");
   expect(await run('', { resume: id, agent: file, output: 'text' })).toBe('Paris\n');
+  const journal = new RunJournal();
+  await journal.openRun('t1', { agent: 'Shop', task: 'Sell it', metadata: { team: {} } });
+  await journal.close();
+  expect(await run('', { resume: 't1', agent: file })).toContain("is one of the team 'Shop'");
   expect(await run('', { resume: 'x' })).toContain("Cannot resume unknown durable run 'x'");
   expect(await run('')).toContain('Please provide a task');
 });

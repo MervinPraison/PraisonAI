@@ -18,6 +18,12 @@ What changed in each release of the `praisonai` npm package.
   nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
   done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- A whole team goes on after a crash: `new AgentTeam({ name, agents, tasks, durable: true })`, then
+  `team.start(input, { resumeRunId })`, also with `chat()` and `streamEvents()`. Tasks that had ended do not run
+  again, and the one that was at work goes on inside its agent, where finished tools do not run again. It works with
+  every `process`, with routes and loops, `planning`, `guardrails`, typed answers, `context` and `setState()`; what the
+  manager and the planner had decided is not asked again. A `handler` that was at work runs again, and sees
+  `context.resumed`. In the journal it is one run, `team.lastDurableRunId`, not one for each member.
 - `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
   goes on with one.
 

@@ -10,6 +10,7 @@
  */
 
 import { Logger } from '../utils/logger';
+import { Memory } from '../memory/memory';
 import { MemorySource, resolveMemory, type AgentMemoryConfig } from '../memory/source';
 import { notYetHonoured } from '../utils/parity-notice';
 import type { MemoryProtocol } from '../memory/adapters';
@@ -122,11 +123,16 @@ export class TeamMemory {
     return owner === undefined || owner === null || owner === this.userId;
   }
 
-  /** Write a finished task back to the shared store. */
-  async remember(prompt: string, result: string, taskName: string): Promise<void> {
+  /**
+   * Write a finished task back to the shared store.
+   *
+   * @param again - it was finished before a `durable` run was cut off. Only a store that ended with the program lacks it.
+   */
+  async remember(prompt: string, result: string, taskName: string, again = false): Promise<void> {
     if (!this.store) return;
     try {
       const store = await this.opened();
+      if (again && (!(store instanceof Memory) || store.getAll().some(({ content, metadata }) => content === prompt && metadata?.task === taskName))) return;
       await store.add(prompt, 'user', { task: taskName, userId: this.userId });
       if (result) await store.add(result, 'assistant', { task: taskName, userId: this.userId });
     } catch (error) {
