@@ -43,7 +43,7 @@ export interface RunMeta {
   attachments?: number;
   /**
    * What the Agent answered, once the run has `succeeded`: the text or, when the call had a schema as `output`, the
-   * JSON that the model gave, for the schema to read (`Person.parse(answer)`).
+   * JSON that the model gave, for the schema to read (`Person.parse(answer)`). Python does not write it.
    */
   answer?: unknown;
   /** Everything else that was noted, and the four above as they are in the file. */
@@ -83,18 +83,19 @@ const REPLACE = `${INSERT} ON CONFLICT(run_id, seq, kind) DO UPDATE SET payload 
  *
  * @example Go on with the runs of `agent`, at the start of the program
  * for (const id of await journal.interruptedRuns()) {
- *   const { agent: name, task, attempts, lastError } = (await journal.runMeta(id))!;
- *   if (name !== agent.name) continue;
- *   if (attempts >= 3) {
+ *   const run = await journal.runMeta(id);
+ *   // Another program may have gone on with it while this one was busy.
+ *   if (run?.agent !== agent.name || !(await journal.interruptedRuns()).includes(id)) continue;
+ *   if (run.attempts >= 3) {
  *     // An error that stays would cost money at every start.
- *     console.error(`Gave up on ${id}: ${lastError}`);
+ *     console.error(`Gave up on ${id}: ${run.lastError}`);
  *     await journal.closeRun(id, 'failed');
  *     continue;
  *   }
  *   try {
- *     console.log(await agent.start(task, { resumeRunId: id }));
+ *     console.log(await agent.start(run.task, { resumeRunId: id }));
  *   } catch (error) {
- *     console.error(id, error); // it stays in the list, and the next one has its turn
+ *     console.error(id, error); // it stays in the list, unless it failed for good. The next one has its turn
  *   }
  * }
  */
@@ -210,7 +211,7 @@ export class RunJournal {
   }
 
   /**
-   * Ids of the runs that have ended, the first to end first. One that `succeeded` has its `answer`: a program
+   * Ids of the runs that have ended, the first to end first. One of this SDK that `succeeded` has its `answer`: a program
    * that takes it from here and then calls `deleteRun()` misses none, also when it is killed as a run ends.
    */
   async endedRuns(): Promise<string[]> {

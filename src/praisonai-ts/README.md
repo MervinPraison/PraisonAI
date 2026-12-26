@@ -256,18 +256,19 @@ const agent = new Agent({ name: 'Cashier', instructions: 'You pay invoices.', to
 // At the start of the program: go on with what was cut off.
 const journal = new RunJournal();
 for (const id of await journal.interruptedRuns()) {
-  const { agent: name, task, attempts, lastError } = (await journal.runMeta(id))!;
-  if (name !== agent.name) continue;
-  if (attempts >= 3) {
+  const run = await journal.runMeta(id);
+  // Another program may have gone on with it while this one was busy.
+  if (run?.agent !== agent.name || !(await journal.interruptedRuns()).includes(id)) continue;
+  if (run.attempts >= 3) {
     // An error that stays would cost money at every start.
-    console.error(`Gave up on ${id}: ${lastError}`);
+    console.error(`Gave up on ${id}: ${run.lastError}`);
     await journal.closeRun(id, 'failed');
     continue;
   }
   try {
-    console.log(await agent.start(task, { resumeRunId: id }));
+    console.log(await agent.start(run.task, { resumeRunId: id }));
   } catch (error) {
-    console.error(id, error); // the run stays in the list, and the next one has its turn
+    console.error(id, error); // it stays in the list, unless it failed for good. The next one has its turn
   }
 }
 ```
@@ -278,14 +279,18 @@ What to know:
   before it could use it: `(await journal.runMeta(id)).answer`, with the id from `agent.lastDurableRunId` or
   `journal.endedRuns()`. After a call with a schema as `output` it is the JSON that the model gave: `Person.parse(answer)`.
   `journal.deleteRun(id)` removes a run that you are done with, and `journal.deleteEndedRuns()` or
-  `praisonai-ts run --delete-ended` all that have ended.
-- **The turns before the run** are not in the journal. Give the agent a `sessionId` or a `db`; without one, a second turn
-  that is resumed does not know the first.
+  `praisonai-ts run --delete-ended` all that have ended, of every agent that writes to this file.
+- **A tool that was at work** when the program was killed runs again only when it says `restartSafe: true`, or says nothing
+  and its name begins with `get`, `read`, `list` or `search` and has no word such as `update`. Else the model is told that
+  it may have done its work.
+- **The turns before the run** are not in the journal. Give the agent a `sessionId` (a `db` alone is not enough: the next
+  program would not find the conversation in it); without one, a second turn that is resumed does not know the first.
 - **Pictures** are not in the journal. `runMeta(id).attachments` says how many the prompt had, and `resumeRunId` is refused
   until the call gives as many `attachments`. Give the other options of the call again too, such as `output`.
-- **An agent behind a tool or a handoff** has no run of its own. The outer agent does not call it a second time after a
-  crash, unless the tool says `restartSafe: true`. Then it begins anew: its tools get the same `idempotencyKey` for a call
-  with the same prompt, name and arguments, and a new one for a call that its model words differently this time.
+- **An agent behind a tool or a handoff** has no run of its own. When it was at work, a handoff or an `asTool()` is not
+  called a second time after a crash, whatever its name, unless the tool says `restartSafe: true`. Then it begins anew: its
+  tools get the same `idempotencyKey` for a call with the same prompt, name and arguments, and a new one for a call that
+  its model words differently this time.
 
 ## Async Jobs API
 
