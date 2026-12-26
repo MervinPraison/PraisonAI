@@ -171,6 +171,13 @@ describe('Chunking', () => {
     expect(chunks.map(({ startOffset, endOffset }) => text.slice(startOffset, endOffset))).toEqual(chunks.map(({ content }) => content));
   });
 
+  it.each([['\n'], ['\r\n']])('gives the place of a paragraph without the spaces around it: %j', (end) => {
+    const text = ['  One. ', '', '', '\tTwo.', ' ', '', 'One.  '].join(end);
+    const chunks = new Chunking({ strategy: 'paragraph' }).chunkByParagraph(text);
+    expect(chunks.map(({ content }) => content)).toEqual(['One.', 'Two.', 'One.']);
+    for (const { content, startOffset, endOffset } of chunks) expect(text.slice(startOffset, endOffset)).toBe(content);
+  });
+
   it.each([[100, 10], [7, 3], [5, 4], [2, 1], [1, 0]])('never cuts an emoji in half: size %i, overlap %i', (chunkSize, overlap) => {
     const text = `a${'🎉b👩‍👧'.repeat(60)}`;
     const chunks = new Chunking({ strategy: 'size', chunkSize, overlap }).chunk(text);
