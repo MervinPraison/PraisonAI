@@ -62,6 +62,7 @@ it('does not go on with the run of another agent, or one that nobody knows', asy
   const id = /--resume (\S+)/.exec(await run('Sell it', { durable: true, agent: file }))![1];
   up();
   expect(await run('', { resume: id })).toContain("is one of the agent 'Shop', and this one is 'CLI Agent'");
+  expect(await run('Sell it', { resume: id })).toContain("is one of the agent 'Shop'");
   expect(await run('', { resume: id, agent: file, output: 'text' })).toBe('Paris\n');
   expect(await run('', { resume: 'x' })).toContain("Cannot resume unknown durable run 'x'");
   expect(await run('')).toContain('Please provide a task');

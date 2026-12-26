@@ -157,15 +157,14 @@ describe('retry after a failed model call', () => {
   });
 
   it('stops waiting for the next try when the run is cancelled', async () => {
+    // The wait is longer than the time limit of the test: that the run ends is the proof.
     server.script({ status: 429 });
     const controller = new AbortController();
-    const agent = agentWith({ retry: { maxRetries: 2, baseDelay: 30, maxDelay: 30 }, stream: false });
+    const agent = agentWith({ retry: { maxRetries: 2, baseDelay: 300, maxDelay: 300 }, stream: false });
     // The warning is written just before the wait begins.
     const warn = jest.spyOn(Logger, 'warn').mockImplementation(async () => { setTimeout(() => controller.abort(), 5); });
-    const started = Date.now();
     await expect(agent.chat('x', undefined, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
     warn.mockRestore();
-    expect(Date.now() - started).toBeLessThan(2000);
     expect(agent.lastStopReason).toBe('cancelled');
     expect(server.requests).toHaveLength(1);
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);

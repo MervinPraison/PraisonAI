@@ -103,7 +103,7 @@ export class RunJournal {
 
   /** Remove the run and all its events. Not for one that is still at work: what it does after that is written again. */
   async deleteRun(runId: string): Promise<void> {
-    await this.remove([runId]);
+    await this.remove(() => [runId]);
   }
 
   /**
@@ -114,14 +114,16 @@ export class RunJournal {
    * @returns how many
    */
   async deleteEndedRuns(before = new Date()): Promise<number> {
-    const ended = (await this.open()).all("SELECT run_id FROM runs WHERE status <> 'running' AND updated_at <= ?", before.getTime() / 1000);
-    await this.remove(ended.map((row) => row.run_id));
-    return ended.length;
+    // Looked up in the transaction that removes them: another program may go on with a run in between.
+    return this.remove((journal) =>
+      journal.all("SELECT run_id FROM runs WHERE status <> 'running' AND updated_at <= ?", before.getTime() / 1000).map((row) => row.run_id));
   }
 
-  private async remove(runIds: readonly string[]): Promise<void> {
+  private async remove(find: (journal: OpenJournal) => string[]): Promise<number> {
     const journal = await this.open();
+    let runIds: string[] = [];
     journal.together(() => {
+      runIds = find(journal);
       for (const id of runIds) {
         journal.run('DELETE FROM journal WHERE run_id = ?', id);
         journal.run('DELETE FROM runs WHERE run_id = ?', id);
@@ -129,6 +131,7 @@ export class RunJournal {
     });
     const { forgetClaim } = await file();
     if (journal.file) for (const id of runIds) forgetClaim(journal.file, id);
+    return runIds.length;
   }
 
   async runMeta(runId: string): Promise<RunMeta | undefined> {

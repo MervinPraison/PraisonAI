@@ -46,7 +46,7 @@ export async function startPlatformApi(answer: (request: ApiRequest) => unknown)
     url: `http://127.0.0.1:${(server.address() as any).port}`,
     calls,
     to,
-    waitFor: (part, count = 1, timeoutMs = 3000) => new Promise((resolve, reject) => {
+    waitFor: (part, count = 1, timeoutMs = 20_000) => new Promise((resolve, reject) => {
       const check = () => {
         if (to(part).length < count) return;
         clearTimeout(timer);

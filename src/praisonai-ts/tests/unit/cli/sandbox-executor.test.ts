@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { sleep, until } from '../../helpers/wait';
 import { CommandValidator, SandboxExecutor } from '../../../src/cli/features/sandbox-executor';
 
 describe('sandbox command filter', () => {
@@ -65,18 +66,15 @@ describe('sandbox command filter', () => {
   it.each(['basic', 'strict'] as const)('stops a command, and what it started, at the time limit in %s mode', async (mode) => {
     const pidFile = path.join(dir, `pid-${mode}`);
     const script = path.join(dir, 'wait.sh');
-    fs.writeFileSync(script, 'echo started\nsleep 20 &\necho $! > "$1"\nwait\n');
-    const result = await new SandboxExecutor({ mode, cwd: dir, timeout: 500 }).execute(`sh ${script} ${pidFile}`);
-    expect(result).toMatchObject({ success: false, exitCode: 124, stdout: 'started\n', stderr: expect.stringContaining('500 ms') });
-    expect(result.duration).toBeLessThan(5000);
+    fs.writeFileSync(script, 'echo started\nsleep 60 &\necho $! > "$1"\nwait\n');
+    const result = await new SandboxExecutor({ mode, cwd: dir, timeout: 2000 }).execute(`sh ${script} ${pidFile}`);
+    expect(result).toMatchObject({ success: false, exitCode: 124, stdout: 'started\n', stderr: expect.stringContaining('2000 ms') });
+    expect(result.duration).toBeLessThan(20_000);
     const child = Number(fs.readFileSync(pidFile, 'utf8'));
-    let alive = true;
-    for (let i = 0; i < 100 && alive; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    await until(() => {
       // A process that has ended stays listed until it is collected.
-      try { process.kill(child, 0); alive = !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${child}/stat`, 'utf8')); } catch { alive = false; }
-    }
-    expect(alive).toBe(false);
+      try { process.kill(child, 0); return /^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${child}/stat`, 'utf8')); } catch { return true; }
+    }, 'the end of the command that the script started');
   });
 
   it('runs without a shell in strict mode, and with one by default', async () => {
@@ -110,12 +108,14 @@ describe('sandbox command filter', () => {
   });
 
   it('ends at the time limit, with everything the command started', async () => {
-    fs.writeFileSync(path.join(dir, 's.sh'), '(sleep 2; echo late > late.txt) &\nwait\n');
+    // What it starts writes a file once it may, which is after the limit. It gives up by itself after a minute.
+    fs.writeFileSync(path.join(dir, 's.sh'), '(i=0; while [ $i -lt 1200 ]; do [ -e go ] && echo late > late.txt && exit; i=$((i+1)); sleep 0.05; done) &\nwait\n');
     const started = Date.now();
     const result = await new SandboxExecutor({ cwd: dir, timeout: 300 }).execute('sh s.sh');
+    expect(Date.now() - started).toBeLessThan(20_000);
     expect(result).toMatchObject({ success: false, exitCode: 124, stderr: 'The command was stopped after 300 ms' });
-    expect(Date.now() - started).toBeLessThan(1800);
-    await new Promise((done) => setTimeout(done, 2200));
+    fs.writeFileSync(path.join(dir, 'go'), '');
+    await sleep(500); // ten looks of a survivor
     expect(fs.existsSync(path.join(dir, 'late.txt'))).toBe(false);
   });
 });

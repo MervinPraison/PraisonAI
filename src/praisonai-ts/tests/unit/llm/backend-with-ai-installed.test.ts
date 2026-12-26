@@ -4,6 +4,7 @@
  * requests, unless the AI SDK is asked for.
  */
 import { startModelServer, type ModelServer, type ScriptedReply } from '../../helpers/http-model-server';
+import { alarm } from '../../helpers/wait';
 
 let server: ModelServer;
 const savedEnv = process.env;
@@ -187,10 +188,15 @@ describe.each(MODELS)('%s', (llm, baseURL) => {
     server.setScript([{ hang: true }]);
     const { providers } = sdk;
     const provider = providers.createProvider(llm, { apiKey: 'k', baseUrl: baseURL(), timeout: 40, maxRetries: 0 });
-    await expect(provider.generateText({ messages: [{ role: 'user', content: 'hi' }] }))
+    const time = alarm(40);
+    const run = expect(provider.generateText({ messages: [{ role: 'user', content: 'hi' }] }))
       // The second is openai 6 in jest, where it does not recognise the abort error.
       .rejects.toThrow(/timed out|connection error/i);
-    await server.waitForRequests(1).then(() => { expect(server.inFlight).toBeLessThanOrEqual(1); });
+    await server.waitForRequests(1);
+    await time.ring();
+    time.restore();
+    await run;
+    await server.waitForAborts(1);
   });
 });
 
