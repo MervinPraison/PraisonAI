@@ -58,7 +58,7 @@ from ._commands import (
 )
 from . import _automations
 from ._session import RESTART_NOTICE, BotSessionManager
-from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
+from ._debounce import ArrivalOrder, InboundDebouncer, join_burst, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
     resolve_album_window_ms,
@@ -811,10 +811,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         message.content, has_media=not update.message.text
                     )
                 ):
-                    batch = await self._debouncer.debounce(
-                        (message.sender.user_id if message.sender else "unknown",
-                         update.message.chat_id, message.thread_id, burst),
+                    sender_id = message.sender.user_id if message.sender else "unknown"
+                    batch = await join_burst(
+                        self._debouncer, self._session,
+                        (sender_id, update.message.chat_id, message.thread_id, burst),
                         message.content, item=message,
+                        user_id=sender_id, chat_id=str(update.message.chat_id or ""),
+                        message_id=str(update.message.message_id),
+                        account=getattr(self.config, "account", "default"),
                     )
                     if batch is None:
                         return
@@ -912,7 +916,12 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         has_media=bool(attachments) or _native_media,
                     ):
                         key = (user_id, chat_id, message.thread_id, burst)
-                        batch = await self._debouncer.debounce(key, message_text)
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, message_text,
+                            user_id=user_id, chat_id=str(chat_id),
+                            message_id=str(update.message.message_id),
+                            account=getattr(self.config, "account", "default"),
+                        )
                         if batch is None:
                             # Superseded by a later message in the same burst:
                             # that caller's single turn already carries this
@@ -1129,6 +1138,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {safe_log_message(e)}")
+                    if ack_ctx:
+                        await self._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     await update.message.reply_text(failure_reply_text(e))
                 finally:
                     # Inbound media is cached to temp files for this turn only;
@@ -2877,13 +2888,16 @@ async def process_inbound_telegram_message(
         # every channel. A reply to the bot is an implicit mention (#5029).
         bot_username = bot._bot_user.username.lower() if bot._bot_user and bot._bot_user.username else ""
         mention_handle = f"@{bot_username}" if bot_username else ""
+        mention = MentionFacts(
+            explicit=bool(mention_handle and mention_handle in message.content.lower()),
+            reply_to_bot=_is_reply_to_bot(update, bot),
+        )
+        # For the ack scope, which the standalone and gateway handlers check later.
+        message._addresses_bot = mention.explicit or mention.reply_to_bot
         admission = decide_group_admission(
             bot.config,
             chat_type=message.channel.channel_type,
-            mention=MentionFacts(
-                explicit=bool(mention_handle and mention_handle in message.content.lower()),
-                reply_to_bot=_is_reply_to_bot(update, bot),
-            ),
+            mention=mention,
             is_command=message.message_type == MessageType.COMMAND,
         )
         if not admission.admit:

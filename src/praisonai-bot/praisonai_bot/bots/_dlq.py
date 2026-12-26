@@ -227,6 +227,7 @@ class InboundDLQ(_DeadLetterStore[DLQEntry]):
     Example::
 
         from praisonai_bot.bots import InboundDLQ, BotSessionManager
+        from praisonai_bot.bots._turn_outcome import may_repeat
 
         dlq = InboundDLQ(path="~/.praisonai/dlq.sqlite")
         mgr = BotSessionManager(platform="telegram", dlq=dlq)
@@ -236,8 +237,8 @@ class InboundDLQ(_DeadLetterStore[DLQEntry]):
             try:
                 await mgr.chat(agent, entry.user_id, entry.prompt)
                 return True
-            except Exception:
-                return False
+            except Exception as exc:
+                return not may_repeat(exc)  # keep it, unless a tool has run
         await dlq.replay(my_handler)
     """
 
