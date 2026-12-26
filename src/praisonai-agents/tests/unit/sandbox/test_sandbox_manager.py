@@ -275,7 +275,9 @@ class TestSetupHints:
         assert self.hint("docker") == expected
 
     def test_sandlock_without_landlock(self):
-        assert self.hint("sandlock") == "needs Linux with Landlock support"
+        assert self.hint("sandlock") == (
+            "needs Linux with Landlock support, run from a project folder (not / or home)"
+        )
 
     def test_plugin_backend(self, monkeypatch):
         assert self.hint("boxd") == "see the setup notes of the plugin that provides it"

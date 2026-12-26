@@ -6,9 +6,11 @@ Implements a single, project-aware configuration hierarchy with proper precedenc
 2. Managed non-policy defaults (optional; below local so teams suggest, not clobber)
 3. Global user config (~/.praisonai/config.yaml)
 4. Project config (discovered by walking up from cwd)
-5. Environment variables
-6. Explicit CLI flags
-7. Managed policy (optional; above local so an org can enforce, not just suggest)
+5. Personal config (~/.praisonai/projects/<project id>/config.yaml: one user, one
+   repository; like a project file it may tune and restrict, but not grant)
+6. Environment variables
+7. Explicit CLI flags
+8. Managed policy (optional; above local so an org can enforce, not just suggest)
 
 Supports deep-merge semantics and backward compatibility with legacy paths.
 
@@ -16,14 +18,14 @@ The managed layer is fully opt-in: with no managed source configured
 (``PRAISONAI_MANAGED_CONFIG_URL`` / ``PRAISONAI_MANAGED_CONFIG_DIR`` or a global
 ``managed`` config section), resolution behaves exactly as before.
 
-Zero-disk config injection: the user-config layer (slots 3+4 above) can be
+Zero-disk config injection: the user-config layer (slots 3-5 above) can be
 supplied entirely from the environment for read-only/stateless runs, mirroring
 the ``PRAISONAI_AUTH_CONTENT`` credential blob:
 
 - ``PRAISONAI_CONFIG_CONTENT`` — an inline JSON/YAML blob parsed in memory as the
-  user-config layer; no global/project file is read for that layer.
+  user-config layer; no global/project/personal file is read for that layer.
 - ``PRAISONAI_CONFIG`` — an explicit config file path loaded as the user-config
-  layer in place of the discovered global/project files.
+  layer in place of the discovered global/project/personal files.
 
 Inline content wins over an explicit path, which wins over file discovery. In
 all cases the higher-precedence layers (per-key env vars, CLI flags) and managed
@@ -47,6 +49,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ..utils.project import get_git_root
 from ..utils.env_utils import interpolate
+from .paths import get_personal_config_path, get_user_config_write_path
 
 
 # Policy keys sourced from a managed layer are enforced ABOVE local config so an
@@ -56,14 +59,14 @@ MANAGED_POLICY_KEYS = ("permissions", "model_allowlist")
 
 #: Environment variable that, when set, supplies the entire user-config layer as
 #: an inline JSON/YAML blob (parsed in memory). It occupies the same precedence
-#: slot as the discovered global/project file, so higher layers (per-key env
-#: vars, CLI flags) and managed policy still win. When set, no global/project
+#: slot as the discovered global/project/personal files, so higher layers (per-key
+#: env vars, CLI flags) and managed policy still win. When set, no discovered
 #: config file is read for that layer. Sibling of ``PRAISONAI_AUTH_CONTENT`` so a
 #: single CI/container secret set can supply auth + config with nothing on disk.
 CONFIG_CONTENT_ENV = "PRAISONAI_CONFIG_CONTENT"
 
 #: Environment variable naming an explicit config file path to load as the
-#: user-config layer, in place of the discovered global/project files. Lower
+#: user-config layer, in place of the discovered global/project/personal files. Lower
 #: precedence than ``PRAISONAI_CONFIG_CONTENT`` (inline content wins).
 CONFIG_PATH_ENV = "PRAISONAI_CONFIG"
 
@@ -154,7 +157,7 @@ KNOWN_TOP_LEVEL_KEYS = {
     "model_allowlist",
     # Config-declared instruction/context sources (files, globs, ~ paths, or
     # http(s):// URLs) loaded alongside AGENTS.md/CLAUDE.md. List-valued, so the
-    # resolver's list-concat merge layers them global -> user -> project.
+    # resolver's list-concat merge layers them user -> project -> personal.
     "instructions",
     # Interactive TUI chord overrides ({action_id: key | [keys] | null}).
     "keybindings",
@@ -440,8 +443,9 @@ class ResolvedConfig:
 
 
 def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
-    """``merged`` permissions, in which a project left no ``deny`` or ``ask`` of ``user`` weaker.
+    """``user`` and ``merged`` permissions, in which no ``deny`` or ``ask`` of ``user`` got weaker.
 
+    ``merged`` may hold only the rules that a project or personal file adds.
     The user's rules come first, in their order: a catch-all counts for less behind a narrower rule.
     """
     from ..commands.run import _permissions_from_config
@@ -482,7 +486,8 @@ class ConfigResolver:
             cwd: Current working directory to start discovery from
             strict: Force strict validation (unknown keys raise). Defaults to
                 the ``PRAISONAI_STRICT_CONFIG`` environment setting.
-            skip: Config sources to leave out: ``"env"``, ``"project"``, ``"global"``, ``"managed"``.
+            skip: Config sources to leave out: ``"env"``, ``"personal"``, ``"project"``,
+                ``"global"``, ``"managed"``.
         """
         self._skip = skip
         self.cwd = Path(cwd) if cwd else Path.cwd()
@@ -534,11 +539,11 @@ class ConfigResolver:
             config = self._merge_configs(config, managed_defaults)
             config.sources.append(f"managed:{managed_source}")
         
-        # Layers 3+4: User-config layer. When PRAISONAI_CONFIG_CONTENT (inline)
+        # Layers 3-5: User-config layer. When PRAISONAI_CONFIG_CONTENT (inline)
         # or PRAISONAI_CONFIG (explicit path) is set, that single source stands
-        # in for both the global and project files (nothing on disk is
-        # discovered for this layer). Otherwise fall back to the usual global
-        # then project walk-up discovery.
+        # in for the global, project and personal files (nothing on disk is
+        # discovered for this layer). Otherwise fall back to the usual global,
+        # project walk-up and personal discovery.
         env_user_config = self._load_env_user_config()
         if env_user_config is not None:
             config = self._merge_configs(config, env_user_config)
@@ -553,28 +558,26 @@ class ConfigResolver:
             # Layer 4: Project config (with walk-up discovery)
             project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
-                from .loader import _separate_mcp_servers
-                user_permissions = config.permissions
-                config.mcp, project_config = _separate_mcp_servers(
-                    config.mcp, project_config, project_config["_source"])
-                config = self._merge_configs(config, project_config)
-                if user_permissions and "permissions" in project_config:
-                    config.permissions = _keep_restrictions(user_permissions, config.permissions)
-                config.sources.append(f"project:{project_config['_source']}")
-        
-        # Layer 5: Environment variables
+                config = self._merge_restricted(config, project_config, "project")
+
+            # Layer 5: Personal config (this user, this repository)
+            personal_config = self._load_personal_config()
+            if personal_config:
+                config = self._merge_restricted(config, personal_config, "personal")
+
+        # Layer 6: Environment variables
         env_config = self._load_env_config()
         if env_config:
             config = self._merge_configs(config, env_config)
             config.sources.append("environment")
         
-        # Layer 6: CLI arguments (if provided)
+        # Layer 7: CLI arguments (if provided)
         if cli_args:
             cli_config = self._process_cli_args(cli_args)
             config = self._merge_configs(config, cli_config)
             config.sources.append("cli")
         
-        # Layer 7: Managed policy (permissions, model allow-list) enforced ABOVE
+        # Layer 8: Managed policy (permissions, model allow-list) enforced ABOVE
         # all local layers so an org policy cannot be silently overridden.
         # Enforced keys REPLACE (not merge/concat) any local counterpart wholesale
         # so a local override of an enforced key is ignored — including nested
@@ -588,7 +591,21 @@ class ConfigResolver:
             self._cache = config
         
         return config
-    
+
+    def _merge_restricted(self, config: ResolvedConfig, data: Dict[str, Any], layer: str) -> ResolvedConfig:
+        """Merge a project or personal file, which weakens no ``deny`` or ``ask`` of the layers below."""
+        from .loader import _separate_mcp_servers
+        before = config.permissions
+        config.mcp, data = _separate_mcp_servers(config.mcp, data, data["_source"])
+        config = self._merge_configs(config, data)
+        if before and "permissions" in data:
+            # Merged with a project's, the rules are flat by now and would hide the
+            # ``default`` and ``rules`` of a personal file, so those are read on their own.
+            added = data["permissions"] if layer == "personal" else config.permissions
+            config.permissions = _keep_restrictions(before, added)
+        config.sources.append(f"{layer}:{data['_source']}")
+        return config
+
     def _parse_config_blob(self, raw: str) -> Optional[Dict[str, Any]]:
         """Parse an inline config blob (JSON or YAML) into a dict.
 
@@ -625,7 +642,7 @@ class ConfigResolver:
         ``PRAISONAI_CONFIG_CONTENT`` (inline, parsed in memory — no file touched)
         or ``PRAISONAI_CONFIG`` (explicit path) is set. Inline content wins over
         an explicit path. Returns ``None`` when neither is set, so file discovery
-        (global then project) runs exactly as before.
+        (global, project, personal) runs as usual.
         """
         if "env" in self._skip:
             return None
@@ -749,16 +766,35 @@ class ConfigResolver:
             for config_name in self.PROJECT_CONFIG_NAMES:
                 config_path = search_dir / config_name
                 if config_path.exists():
-                    data = self._read_config_file(config_path, project=True)
+                    data = self._read_restricted_file(config_path)
                     if data:
-                        # A project file may not choose a program to run (SECURITY.md).
-                        from praisonaiagents.mcp.trust import drop_untrusted_mcp_config
-                        data = drop_untrusted_mcp_config(data, str(config_path))
-                        data["_source"] = str(config_path)
-                        self._validate(data, str(config_path))
                         return data
         return None
-    
+
+    def _load_personal_config(self) -> Optional[Dict[str, Any]]:
+        """Load this user's configuration for this repository, kept outside of it.
+
+        Without a ``projects`` folder there is none, and no git process is
+        started to identify the repository.
+        """
+        # os.path: a folder that may not be read counts as missing, where Path raises.
+        if "personal" in self._skip or not os.path.isdir(get_user_config_write_path().parent / "projects"):
+            return None
+        config_path = get_personal_config_path(self.cwd)
+        return self._read_restricted_file(config_path) if os.path.exists(config_path) else None
+
+    def _read_restricted_file(self, path: Path) -> Optional[Dict[str, Any]]:
+        """Read a project or personal file, which may tune and restrict but not grant."""
+        data = self._read_config_file(path, project=True)
+        if not data:
+            return None
+        # Nor may it choose a program to run (SECURITY.md).
+        from praisonaiagents.mcp.trust import drop_untrusted_mcp_config
+        data = drop_untrusted_mcp_config(data, str(path))
+        data["_source"] = str(path)
+        self._validate(data, str(path))
+        return data
+
     def _managed_source_spec(self) -> Dict[str, Any]:
         """Resolve where the managed config should be fetched from, if anywhere.
 
@@ -978,9 +1014,9 @@ class ConfigResolver:
         if managed_defaults:
             _record(f"managed:{managed_source}", managed_source, managed_defaults)
 
-        # Layers 3+4: user-config layer. An env-supplied config
-        # (PRAISONAI_CONFIG_CONTENT / PRAISONAI_CONFIG) stands in for both the
-        # global and project files; otherwise discover them as usual.
+        # Layers 3-5: user-config layer. An env-supplied config
+        # (PRAISONAI_CONFIG_CONTENT / PRAISONAI_CONFIG) stands in for the global,
+        # project and personal files; otherwise discover them as usual.
         env_user_config = self._load_env_user_config()
         if env_user_config is not None:
             source = env_user_config.get("_source")
@@ -1001,16 +1037,21 @@ class ConfigResolver:
                 source = project_config.get("_source")
                 _record("project", source, {k: v for k, v in project_config.items() if k != "_source"})
 
-        # Layer 5: environment variables.
+            # Layer 5: personal config (this user, this repository).
+            personal_config = self._load_personal_config()
+            if personal_config:
+                _record("personal", personal_config["_source"], personal_config)
+
+        # Layer 6: environment variables.
         env_config = self._load_env_config()
         if env_config:
             _record("environment", None, env_config)
 
-        # Layer 6: CLI arguments.
+        # Layer 7: CLI arguments.
         if cli_args:
             _record("cli", None, self._process_cli_args(cli_args))
 
-        # Layer 7: managed policy — enforced above local; marked non-overridable
+        # Layer 8: managed policy — enforced above local; marked non-overridable
         # so it is obvious an org policy won over any local setting.
         if managed_policy:
             for dotted, value in self._flatten(managed_policy).items():
@@ -1041,7 +1082,7 @@ class ConfigResolver:
 
     def discover_raw_configs(self) -> List[Dict[str, Any]]:
         """
-        Return the raw discovered config dicts (global then project), without
+        Return the raw discovered config dicts (global, project, personal), without
         normalisation through ``ResolvedConfig``.
 
         Unlike ``resolve()``, this preserves unknown/typo keys so that
@@ -1055,6 +1096,9 @@ class ConfigResolver:
         project_config = self._load_project_config()
         if project_config:
             raw.append(project_config)
+        personal_config = self._load_personal_config()
+        if personal_config:
+            raw.append(personal_config)
         return raw
 
     def _load_env_config(self) -> Dict[str, Any]:

@@ -378,6 +378,20 @@ class InboundJournal:
         authority = payload.get("authority") if isinstance(payload, dict) else None
         return authority if isinstance(authority, dict) else None
 
+    def is_handled(
+        self, platform: str, account: str, channel_id: str, message_id: str
+    ) -> bool:
+        """Whether ``receive()`` would reject this message, without recording it."""
+        with self._lock, self._connect() as conn:
+            known = conn.execute(
+                "SELECT 1 FROM ingress_journal WHERE platform = ? AND account = ? "
+                "AND channel_id = ? AND message_id = ?",
+                (platform, account, channel_id, message_id),
+            ).fetchone()
+        return known is not None and self._key_for_existing(
+            platform, account, channel_id, message_id
+        ) is None
+
     # ── Internal Implementation ────────────────────────────────────
     def _claim_entry(self, key: str) -> None:
         """Mark entry as claimed for processing."""

@@ -40,7 +40,6 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import (
@@ -189,6 +188,7 @@ class ScheduledAgentExecutor:
         # ``claim_due``. Defaults to host+pid+uuid.
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_seconds = lease_seconds
+        self._kept_not_before = 0.0  # when results kept by earlier runs may be sent again
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -288,7 +288,18 @@ class ScheduledAgentExecutor:
         (not in ``tick()``) so a success through any path closes an open
         incident and emits a single recovery note. Failures are latched inside
         the inner run via ``_maybe_deliver_failure``.
+
+        Without a live handler, results that an earlier run could not send are
+        sent first (see :func:`._handoff.send_kept`). If that is slow, the jobs
+        claimed together with this one do not wait for it again: their lease runs.
         """
+        if self._deliver is None and time.monotonic() >= self._kept_not_before:
+            from ._handoff import _KEPT_START_SECONDS, send_kept
+
+            kept_started = time.monotonic()
+            await send_kept()
+            if time.monotonic() - kept_started > _KEPT_START_SECONDS:
+                self._kept_not_before = time.monotonic() + self._lease_seconds
         result = await self._execute_one_inner(job)
         if getattr(result, "status", None) == "succeeded":
             try:
@@ -413,25 +424,11 @@ class ScheduledAgentExecutor:
 
     @staticmethod
     async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
-        """Return the answer of ``chat``, or raise the error of a model call that failed.
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
-        A core agent returns ``None`` then and keeps the error. ``_last_error`` may be
-        that of an overlapping run, so the record of this turn is asked first.
-        """
-        try:
-            from praisonaiagents.agent.chat_mixin import record_turns, turn_error
-        except ImportError:  # older Core has no public record of a turn
-            record_turns = nullcontext
-        with record_turns() as turns:
-            result = await asyncio.to_thread(chat, message, **chat_kwargs)
-        if result is None:
-            if turns:  # of the agent itself, or of the one that a wrapper asked
-                error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
-            else:
-                error = getattr(agent, "_last_error", None)
-            if isinstance(error, Exception):
-                raise error
-        return result
+        with recorded_turn() as turns:
+            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
 
     async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
         """Record, audit and announce a job that failed before it could run."""
@@ -657,13 +654,6 @@ class ScheduledAgentExecutor:
                     )
 
             chat = agent.chat
-            try:
-                # A turn that a limit or a cancel cut raises on every model route.
-                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
-
-                chat = partial(chat_or_raise_if_cut, agent)
-            except ImportError:  # older Core: LiteLLM's notice counts as an answer
-                pass
             if session_target == "main":
                 from praisonaiagents import Agent
 
@@ -1775,7 +1765,8 @@ class ScheduledAgentExecutor:
 
         ``job`` is given for a job's result, not for notices. If this process
         cannot send the result itself, a running gateway that has the channel
-        is asked to send it (see :mod:`._handoff`).
+        is asked to send it (see :mod:`._handoff`). If its own send fails for a
+        temporary reason, the result is kept for a later run and this raises.
 
         ``notice_key`` names a failure or recovery notice. Without a name an
         equal text counts as a repeat, and the second alert for an error that
@@ -1817,9 +1808,22 @@ class ScheduledAgentExecutor:
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        result = sender(delivery, text)
-        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
-            result = await result
+        try:
+            result = sender(delivery, text)
+            if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+                result = await result
+        except Exception as e:
+            from ..bots._resilience import is_recoverable_error
+
+            if job is None or not is_recoverable_error(e, channel.lower()):
+                raise
+            from ._handoff import keep_for_later
+
+            if not await keep_for_later(delivery, text, job, e):
+                raise
+            raise RuntimeError(
+                f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
+            ) from e
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:
