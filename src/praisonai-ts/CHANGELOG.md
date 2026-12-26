@@ -2,6 +2,12 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
+  new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
+  language reads what the other wrote.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
