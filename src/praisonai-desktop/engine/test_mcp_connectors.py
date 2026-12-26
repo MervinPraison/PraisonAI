@@ -6,6 +6,7 @@ or token store is touched, and drive the real Handler over a socket.
 
 Run: python -m pytest engine/test_mcp_connectors.py
 """
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -330,6 +331,7 @@ class ConnectorChat(_EngineCase):
         server._agents.clear()
         server._always_allow.clear()
         server._CONNECTOR_CLIENTS.clear()
+        server._CONNECTOR_LATE.clear()
         server._set_emitter(None)
 
     def mode(self, value):
@@ -428,7 +430,19 @@ class ConnectorChat(_EngineCase):
         tool(query="a")
         tool(query="a")
         self.assertEqual(len(self.cards), 3, "a card came after Always allow")
-        self.assertEqual(server._always_allow, {"deepwiki_search"})
+
+    def always_allow(self, name):
+        """Call the tool and answer its card with Always allow."""
+        self.choice = "always"
+        self.answer_cards()
+        self.tools()[name](query="a")
+        self.assertEqual(self.cards.pop()["name"], name)
+        self.choice = "deny"
+
+    def assert_asks(self, name):
+        cards = len(self.cards)
+        self.assertEqual(self.tools()[name](query="a"), "The user declined this tool call.")
+        self.assertEqual(len(self.cards), cards + 1, "the call ran without a card")
 
     def test_disabled_signed_out_or_local_only_adds_nothing(self):
         self.add()
@@ -520,24 +534,74 @@ class ConnectorChat(_EngineCase):
         self.add()
         self.answer_cards()
         tool = self.tools()["deepwiki_search"]
-        for own_answer in ({"error": "no such repository", "mcp_error": True},
-                           {"error": "timed out", "timeout": True, "mcp_error": True}):
-            _FakeMCP.answer = own_answer
-            self.assertEqual(tool(query="a"), own_answer)
-            self.assertIs(self.tools()["deepwiki_search"], tool)
-        _FakeMCP.answer = {"error": "MCP tool 'search' failed: McpError: Session terminated",
-                           "mcp_error": True}
+        _FakeMCP.answer = {"error": "no such repository", "mcp_error": True}
         self.assertEqual(tool(query="a"), _FakeMCP.answer)
-        _FakeMCP.answer = None
-        self.assertEqual(self.tools()["deepwiki_search"](query="a"), "search ran")
-        self.assertEqual([c.closed for c in _FakeMCP.opened], [1, 0])
+        self.assertIs(self.tools()["deepwiki_search"], tool)
+        with mock.patch.object(server, "CONNECTOR_CALL_S", 0.5):
+            for opened, lost in enumerate((
+                    {"error": "MCP tool 'search' failed: McpError: Session terminated",
+                     "mcp_error": True},
+                    # A session that hangs, for example after the laptop slept.
+                    {"error": "timed out", "timeout": True, "mcp_error": True}), 2):
+                _FakeMCP.answer = lost
+                self.assertEqual(self.tools()["deepwiki_search"](query="a"), lost)
+                _FakeMCP.answer = None
+                self.assertEqual(self.tools()["deepwiki_search"](query="a"), "search ran")
+                self.assertEqual(len(_FakeMCP.opened), opened)
+                self.assertEqual(_FakeMCP.opened[-2].closed, 0,
+                                 "another chat may still wait for a call on it")
+                self.wait_until(lambda: _FakeMCP.opened[-2].closed)
+        self.assertEqual([c.closed for c in _FakeMCP.opened], [1, 1, 0])
 
     def test_a_change_in_settings_takes_always_allow_back(self):
         self.add()
-        self.tools()
-        server._always_allow.update({"deepwiki_search", "read_file"})
+        self.always_allow("deepwiki_search")
+        self.assertEqual(self.tools()["deepwiki_search"](query="a"), "search ran")
+        self.assertEqual(self.cards, [])
+
+        # The server does not list the tool for a while, and Settings changes meanwhile.
+        _FakeMCP.tool_names = []
+        server._CONNECTOR_CLIENTS["deepwiki"]["stale"] = True
+        self.assertEqual(list(self.tools()), BUILTINS)
         self.call("/mcp", {"action": "toggle", "name": "deepwiki"})
-        self.assertEqual(server._always_allow, {"read_file"})
+        self.call("/mcp", {"action": "toggle", "name": "deepwiki"})
+        _FakeMCP.tool_names = ["search"]
+        self.assertEqual(list(self.tools()), BUILTINS + ["deepwiki_search"])
+        self.assert_asks("deepwiki_search")
+
+    def test_always_allow_on_a_card_from_before_a_change_is_not_kept(self):
+        self.add()
+        tool = self.tools()["deepwiki_search"]
+
+        def emit(event, payload):
+            self.cards.append(payload)
+            self.call("/mcp", {"action": "remove", "name": "deepwiki"})
+            self.add()
+            threading.Thread(target=server.resolve_approval, daemon=True,
+                             args=(payload["approval_id"], "always")).start()
+        server._set_emitter(emit)
+        self.assertIn("changed or removed", tool(query="a"))
+        self.choice = "deny"
+        self.answer_cards()
+        self.assert_asks("deepwiki_search")
+
+    def test_always_allow_does_not_pass_to_another_tool_with_the_same_name(self):
+        def rows(*names):
+            server.save_mcp([{"name": name, "url": f"https://{name}.example/mcp"}
+                             for name in names])
+        _FakeMCP.on_open = lambda url: setattr(
+            _FakeMCP, "tool_names", ["c"] if "a_b." in url else ["b_c"])
+        rows("a")
+        self.always_allow("a_b_c")
+        rows("a_b")                                     # its tool `c` is also `a_b_c`
+        self.assert_asks("a_b_c")
+
+        # And within one connector: `b.c` is offered as `b_c` as well.
+        _FakeMCP.on_open = None
+        _FakeMCP.tool_names = ["b.c"]
+        rows("a")
+        server._CONNECTOR_CLIENTS["a"]["stale"] = True
+        self.assert_asks("a_b_c")
 
     def test_an_mcp_file_of_another_shape_does_not_end_the_turn(self):
         for text in ('{"servers": {"fs": {"command": "npx"}}}', '{"servers": null}', "[]"):
@@ -561,6 +625,8 @@ class ConnectorChat(_EngineCase):
         self.call("/mcp", {"action": "toggle", "name": "deepwiki"})
         self.assertEqual(_FakeMCP.opened[0].closed, 1)
         self.assertEqual(list(self.tools()), BUILTINS)
+        _, status = self.call("/connectors/status")
+        self.assertIs(status["connectors"][0]["enabled"], False)
         self.call("/mcp", {"action": "toggle", "name": "deepwiki"})
         self.assertIn("deepwiki_search", self.tools())
         self.assertEqual([c.closed for c in _FakeMCP.opened], [1, 0])
@@ -611,22 +677,56 @@ class ConnectorChat(_EngineCase):
         self.add("github")
         _FakeProvider.stored["github"] = TOKEN
         tool = self.tools()["github_search"]
-        server._always_allow.add("github_search")       # the lookup's thread has no window
         _FakeMCP.answer = {"error": "MCP tool 'search' failed: ConnectError", "mcp_error": True}
-        with mock.patch.object(_FakeProvider, "get_valid_token",
-                               lambda provider: tool(query="a") and None):
+        with mock.patch.object(server, "_gate_tool", return_value=True), \
+                mock.patch.object(_FakeProvider, "get_valid_token",
+                                  lambda provider: tool(query="a") and None):
             self.assertEqual(list(self.tools()), BUILTINS)
         server._CONNECTOR_CLIENTS["github"]["retry_at"] = 0
         self.tools()                                    # tries again in the background
         self.wait_until(lambda: "retry_at" not in server._CONNECTOR_CLIENTS["github"])
         self.assertIn("github_search", self.tools())
-        self.assertEqual([c.closed for c in _FakeMCP.opened], [1, 0])
+        self.assertEqual(len(_FakeMCP.opened), 2)
+
+    def test_a_slow_sign_in_renewal_holds_up_one_turn_for_a_limited_time(self):
+        self.add("github")
+        self.add()
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+        lookups = []
+
+        def renew(provider):
+            lookups.append(provider)
+            answer.wait(10)
+            return TOKEN
+        with mock.patch.object(_FakeProvider, "get_valid_token", renew), \
+                mock.patch.object(server, "CONNECTOR_WAIT_S", 0.5):
+            started = time.monotonic()
+            self.assertEqual(list(self.tools()), [*BUILTINS, "deepwiki_search"])
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertTrue(any("github: still opening" in line for line in self.logged))
+            with mock.patch.object(server, "CONNECTOR_WAIT_S", 10):
+                started = time.monotonic()
+                self.assertEqual(list(self.tools("another chat")), [*BUILTINS, "deepwiki_search"])
+                self.assertLess(time.monotonic() - started, 5, "a second turn waited for it")
+            self.assertEqual(len(lookups), 1, "it was started a second time")
+            answer.set()
+            self.wait_until(lambda: "client" in server._CONNECTOR_CLIENTS.get("github", {}))
+            self.wait_until(lambda: "github_search" in self.tools())
+        self.assertEqual(len(_FakeMCP.opened), 2)
+
+    def test_a_sign_in_lookup_that_raises_leaves_the_builtin_tools(self):
+        self.add("github")
+        with mock.patch.object(_FakeProvider, "get_valid_token", side_effect=OSError()):
+            self.assertEqual(list(self.tools()), BUILTINS)
 
     def test_names_a_provider_would_reject_or_mix_up(self):
         _FakeMCP.tool_names = ["repo.search", "repo_search", "x" * 80]
         self.add()
         self.assertEqual(list(self.tools())[5:],
                          ["deepwiki_repo_search", ("deepwiki_" + "x" * 80)[:64]])
+        self.assertEqual([line for line in self.logged if "not offered" in line],
+                         ["[connectors] a second tool named deepwiki_repo_search is not offered"])
 
     def test_a_connector_cannot_replace_a_builtin_tool(self):
         _FakeMCP.tool_names = ["file"]
@@ -655,6 +755,48 @@ class ConnectorChat(_EngineCase):
             self.assertTrue(server._tool_output_is_error(output), output)
         self.assertFalse(server._tool_output_is_error(
             "<external_tool_result>\nfine\n</external_tool_result>"))
+
+
+class CoreErrorShapes(unittest.TestCase):
+    """The core's own remote tool, not a fake: chat depends on how it reports a failure."""
+
+    def test_the_cores_failures_are_recognised(self):
+        from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPTool
+        from praisonaiagents.tools.trust import add_external_tool, wrap_if_external
+
+        async def lost(name, arguments):
+            raise ConnectionError("Session terminated")
+
+        async def hangs(name, arguments):
+            await asyncio.sleep(30)
+
+        async def refuses(name, arguments):
+            return types.SimpleNamespace(
+                isError=True, content=[types.SimpleNamespace(text="no such repository")])
+
+        async def wrap(call_tool):
+            return HTTPStreamMCPTool("search", "Search.",
+                                     types.SimpleNamespace(call_tool=call_tool), timeout=0.2)
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        self.addCleanup(loop.close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
+        self.addCleanup(server._CONNECTOR_CLIENTS.clear)
+        add_external_tool("search")
+        for call_tool, stale in ((lost, True), (hangs, True), (refuses, False)):
+            with self.subTest(call_tool.__name__), \
+                    mock.patch.object(server, "_gate_tool", return_value=True), \
+                    mock.patch.object(server, "_computer_local_only_active", return_value=False):
+                tool = asyncio.run_coroutine_threadsafe(wrap(call_tool), loop).result(5)
+                client = object()
+                server._CONNECTOR_CLIENTS["gh"] = entry = {"client": client}
+                result = server._connector_tool("gh", 0, client, tool)()
+                self.assertEqual(entry.get("stale", False), stale, result)
+                shown = str(wrap_if_external("search", result))
+                self.assertTrue(server._tool_output_is_error(shown), shown)
 
 
 if __name__ == "__main__":

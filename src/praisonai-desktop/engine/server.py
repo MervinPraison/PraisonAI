@@ -589,7 +589,7 @@ _agents = {}
 # the moment that stops being true.
 _approval_lock = threading.Condition()
 _approvals = {}          # approval_id -> {"call_id","name","args","decision"}
-_always_allow = set()    # tool names the user granted for this process
+_always_allow = set()    # what the user granted for this process, see _gate_tool
 
 APPROVAL_TIMEOUT_S = 300
 
@@ -618,7 +618,7 @@ def resolve_approval(approval_id: str, choice: str) -> bool:
         if entry is None or entry["decision"] is not None:
             return False
         if choice == "always":
-            _always_allow.add(entry["name"])
+            _always_allow.add(entry.get("grant") or entry["name"])
             choice = "allow"
         entry["decision"] = "allow" if choice == "allow" else "deny"
         _approval_lock.notify_all()
@@ -848,15 +848,16 @@ def _ensure_callbacks():
         pass
 
 
-def _gate_tool(name, args, low_risk=False, always_ask=False):
+def _gate_tool(name, args, low_risk=False, always_ask=False, grant=None):
     """Ask the user before a tool runs. Returns True when allowed.
 
     "smart" mode waves `low_risk` reads through and prompts for the rest, so a
     new tool is guarded by default rather than silently trusted. `always_ask`
     ignores the mode, because "Never ask" was described as reading files only;
-    the card's own "Always allow" still skips it.
+    the card's own "Always allow" still skips it. That is remembered under
+    `grant`, for a tool whose name does not say for certain which tool it is.
     """
-    if name in _always_allow:
+    if (grant or name) in _always_allow:
         return True
     if not always_ask:
         mode = load_settings().get("approval_mode", "ask")
@@ -872,7 +873,8 @@ def _gate_tool(name, args, low_risk=False, always_ask=False):
     cid = f"c_{secrets.token_urlsafe(6)}"
     aid = f"ap_{secrets.token_urlsafe(12)}"
     with _approval_lock:
-        _approvals[aid] = {"call_id": cid, "name": name, "args": args, "decision": None}
+        _approvals[aid] = {"call_id": cid, "name": name, "args": args, "grant": grant,
+                           "decision": None}
     _emit_now("approval_request",
               {"approval_id": aid, "call_id": cid, "name": name, "args": args})
     return _await_decision(aid) == "allow"
@@ -1273,10 +1275,12 @@ def connector_status() -> list:
 # turn after the pause.
 CONNECTOR_RETRY_S = 60
 CONNECTOR_CALL_S = 60               # the core's default; opening gets 10 seconds
+CONNECTOR_WAIT_S = 15               # for a turn: opening, and renewing the sign-in before it
 _CONNECTOR_CLIENTS: dict = {}
 _CONNECTOR_REVISIONS: dict = {}     # name -> how often Settings changed it
 _CONNECTOR_OPEN_LOCK = threading.Lock()
 _CONNECTOR_POOL = None              # made for the first connector
+_CONNECTOR_LATE: dict = {}          # (name, revision) -> an attempt no turn waits for now
 
 
 def _close_connector_client(client) -> None:
@@ -1293,15 +1297,12 @@ def _drop_connector_client(name: str) -> None:
     with _CONNECTOR_LOCK:
         _CONNECTOR_REVISIONS[name] = _CONNECTOR_REVISIONS.get(name, 0) + 1
         entry = _CONNECTOR_CLIENTS.pop(name, {})
-    with _approval_lock:
-        # "Always allow" was given to the connector as it was.
-        _always_allow.difference_update(tool.__name__ for tool in entry.get("tools", []))
     with _agent_lock:
         _agents.clear()
     _close_connector_client(entry.get("client"))
 
 
-def _connector_tool(connector: str, client, tool):
+def _connector_tool(connector: str, revision: int, client, tool):
     """A plain function for one connector tool that asks before it calls.
 
     Not the `MCP` object itself: the agent would call its tools directly and
@@ -1309,6 +1310,9 @@ def _connector_tool(connector: str, client, tool):
     """
     # Providers reject a whole request over one name outside this alphabet.
     name = re.sub(r"[^A-Za-z0-9_-]", "_", tool.__name__)[:64]
+    # "Always allow" is for this tool of the connector as it is now. The name
+    # above can also be that of another tool, or of another connector's tool.
+    grant = (connector, revision, tool.name)
 
     def refusal() -> str:
         if _computer_local_only_active():
@@ -1322,14 +1326,15 @@ def _connector_tool(connector: str, client, tool):
         refused = refusal()
         if refused:
             return refused
-        if not _gate_tool(name, kwargs, always_ask=True):
+        if not _gate_tool(name, kwargs, always_ask=True, grant=grant):
             return "The user declined this tool call."
         # Again: Settings may have changed while the card waited for an answer.
         result = refusal() or tool(**kwargs)
-        if isinstance(result, dict) and str(result.get("error")).startswith(
-                f"MCP tool '{tool.name}' failed"):
-            # Not the server's own answer: the session may be gone, and the
-            # client does not reconnect. The next turn opens a new one.
+        if isinstance(result, dict) and (
+                result.get("timeout") or str(result.get("error")).startswith(
+                    f"MCP tool '{tool.name}' failed")):
+            # Not the server's own answer: the session may be gone or hang, and
+            # the client does not reconnect. The next turn opens a new one.
             with _CONNECTOR_LOCK:
                 entry = _CONNECTOR_CLIENTS.get(connector, {})
                 if entry.get("client") is client:
@@ -1362,8 +1367,11 @@ def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
                 return False        # Settings changed it after `row` was read
             replaced = _CONNECTOR_CLIENTS.get(name, {}).get("client")
             _CONNECTOR_CLIENTS[name] = entry
-        if replaced is not entry.get("client"):
-            _close_connector_client(replaced)
+        if replaced is not None and replaced is not entry.get("client"):
+            # Later: another chat may still wait for a call on it.
+            timer = threading.Timer(CONNECTOR_CALL_S, _close_connector_client, [replaced])
+            timer.daemon = True
+            timer.start()
         return True
 
     with _CONNECTOR_LOCK:
@@ -1396,7 +1404,7 @@ def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
         client.with_tool_prefix(name)
         for tool in client:
             tool.timeout = CONNECTOR_CALL_S     # a search or a question can take a while
-        tools = [_connector_tool(name, client, tool) for tool in client]
+        tools = [_connector_tool(name, revision, client, tool) for tool in client]
         for tool in tools:
             # What a remote server returns is data, not instructions. The
             # core sees this only for MCP objects, so say it for functions.
@@ -1404,10 +1412,7 @@ def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
     except Exception as exc:  # noqa: BLE001 - a dead server must not end the turn
         # The type only: the text of an HTTP error may quote its headers.
         failure = type(exc).__name__
-    # The old tools stay listed so that a change in Settings can take back
-    # what "Always allow" gave them.
-    current = store({"tools": old.get("tools", []),
-                     "retry_at": time.monotonic() + CONNECTOR_RETRY_S} if failure
+    current = store({"retry_at": time.monotonic() + CONNECTOR_RETRY_S} if failure
                     else {"client": client, "tools": tools})
     if failure or not current:
         _close_connector_client(client)
@@ -1423,7 +1428,7 @@ def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
 
 def _connector_tools() -> list:
     """Tools of the connectors that are enabled and signed in. May wait on the network."""
-    global _CONNECTOR_POOL
+    global _CONNECTOR_LATE, _CONNECTOR_POOL
     with _CONNECTOR_LOCK:
         revisions = dict(_CONNECTOR_REVISIONS)      # before the file, see _open_connector
     try:
@@ -1433,16 +1438,19 @@ def _connector_tools() -> list:
         return []
     if not rows:
         return []
+    from concurrent.futures import ThreadPoolExecutor, wait
+
     with _CONNECTOR_OPEN_LOCK:
         if _CONNECTOR_POOL is None:
-            from concurrent.futures import ThreadPoolExecutor
-
             # Together, so that several dead servers cost one timeout. And on
             # threads that stay: the core keeps an event loop for each thread
             # that opens a client, and every request has a new thread.
             _CONNECTOR_POOL = ThreadPoolExecutor(8, thread_name_prefix="connector")
-        opened = []
+        opened = {}
         for row in rows:
+            key = row["name"], revisions.get(row["name"], 0)
+            if key in _CONNECTOR_LATE and not _CONNECTOR_LATE[key].done():
+                continue
             now = time.monotonic()
             with _CONNECTOR_LOCK:
                 entry = _CONNECTOR_CLIENTS.get(row["name"], {})
@@ -1450,10 +1458,18 @@ def _connector_tools() -> list:
                 if retry:       # also keeps the next turns from trying it as well
                     entry["retry_at"] = now + CONNECTOR_RETRY_S
             future = _CONNECTOR_POOL.submit(
-                _open_connector, row, revisions.get(row["name"], 0), retry)
+                _open_connector, row, key[1], retry)
             if not retry:
-                opened.append(future)
-        return [tool for future in opened for tool in future.result()]
+                opened[key] = future
+        # Every other chat waits for the lock, so this must end. An attempt that
+        # goes on still stores its client, and a later turn has the tools.
+        done = wait(opened.values(), timeout=CONNECTOR_WAIT_S).done
+        _CONNECTOR_LATE = {key: future for key, future in {**_CONNECTOR_LATE, **opened}.items()
+                           if not future.done()}
+        for (name, _), future in opened.items():
+            if future not in done:
+                log(f"[connectors] {name}: still opening, this turn goes on without it")
+        return [tool for future in opened.values() if future in done for tool in future.result()]
 
 
 # --- Connect hub ------------------------------------------------------------
@@ -3038,9 +3054,11 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                 # must not add a second definition for it.
                 taken = {_tool_callable_name(tool) for tool in agent_tools}
                 for tool in connector_tools:
-                    if tool.__name__ not in taken:
-                        taken.add(tool.__name__)
-                        agent_tools.append(tool)
+                    if tool.__name__ in taken:
+                        log(f"[connectors] a second tool named {tool.__name__} is not offered")
+                        continue
+                    taken.add(tool.__name__)
+                    agent_tools.append(tool)
             # Not Agent(memory=...): that would also store the full prompt, which
             # can hold project text and document excerpts.
             if cfg.get("memory"):
