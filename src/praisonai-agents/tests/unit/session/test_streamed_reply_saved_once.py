@@ -8,6 +8,7 @@ import pytest
 from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.session import get_default_session_store
 from praisonaiagents.session.store import DefaultSessionStore
+from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
 
 
 class _Model(BaseHTTPRequestHandler):
@@ -25,6 +26,8 @@ class _Model(BaseHTTPRequestHandler):
         # An image from a tool comes as a user message too, with a list as content.
         turn = [m for m in body["messages"] if m["role"] != "user" or isinstance(m["content"], str)]
         prompt = [m["content"] for m in turn if m["role"] == "user"][-1]
+        if turn[-1]["content"] == '"wait"':  # the job of the tool ends while the model answers
+            get_deferred_resolver().resolve("streamed-job", "found")
         message, finish = {"role": "assistant", "content": f"re: {prompt}"}, "stop"
         if prompt == "fail":
             self.send_error(400)
@@ -56,6 +59,7 @@ def bodies(monkeypatch, tmp_path):
     http = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
     http.bodies = []
     threading.Thread(target=http.serve_forever, daemon=True).start()
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
@@ -125,3 +129,13 @@ def test_reply_after_a_tool_that_returns_an_image_is_stored_once(bodies, tmp_pat
     session = tmp_path.name
     list(_agent(session, tools=[lookup]).iter_stream("one"))
     assert _stored(session) == ["one", "", "pic", "re: one"]
+
+
+def test_late_result_of_a_deferred_tool_is_stored(bodies, tmp_path):
+    def lookup():
+        """Look something up."""
+        return DeferredToolResult("streamed-job", note="wait")
+
+    session = tmp_path.name
+    list(_agent(session, tools=[lookup]).iter_stream("one"))
+    assert _stored(session) == ["one", "", '"wait"', "re: one", "[deferred:lookup] found"]
