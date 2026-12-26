@@ -7,6 +7,7 @@
  * requests) must not collect one.
  */
 import { startTinyChatServer, talk, type TinyChatServer } from '../../helpers/tiny-chat-server';
+import { sleep, until } from '../../helpers/wait';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { AgentTeam } from '../../../src/agent/team';
 import { Heartbeat } from '../../../src/agent/heartbeat';
@@ -145,7 +146,7 @@ describe('conversation memory', () => {
       server = await startTinyChatServer(() => {
         if (step !== 'model') return { text: 'a' };
         began();
-        return { text: 'a', delayMs: 400 };
+        return { text: 'a', waitFor: released };
       });
       const db = new SqliteDbAdapter({ filename: ':memory:' });
       const memory = { search: async () => [], add: jest.fn(async () => undefined) };
@@ -163,7 +164,8 @@ describe('conversation memory', () => {
       if (way === BY_LEAVING['leaving stream()'] || way === BY_LEAVING['leaving streamEvents()']) await outcome;
       release();
       const error = await outcome;
-      await new Promise((done) => setTimeout(done, 20)); // a reader that left does not wait for the turn
+      await until(() => a.lastStopReason); // a reader that left does not wait for the turn
+      await sleep(20);
       return { a, error, completed, rows: await db.getMessages('s'), remembered: memory.add.mock.calls.length };
     }
 
@@ -248,7 +250,8 @@ describe('conversation memory', () => {
       const db = new SqliteDbAdapter({ filename: ':memory:' });
       const a = agent({ backend, db, sessionId: 's' } as any);
       for await (const _ of a.stream('q')) break;
-      await new Promise((done) => setTimeout(done, 40));
+      await until(() => a.lastStopReason);
+      await sleep(20);
       expect(a.lastStopReason).toBe('cancelled');
       expect(a.getHistory()).toEqual([]);
       expect(await db.getMessages('s')).toEqual([]);
@@ -277,10 +280,12 @@ describe('conversation memory', () => {
 
   it('saves overlapping turns one after the other, in the order the agent remembers them', async () => {
     await server.close();
-    server = await startTinyChatServer((body) => ({ text: `re ${lastUser(body)}`, delayMs: lastUser(body) === 'slow' ? 120 : 20 }));
+    let answer!: () => void;
+    const waitFor = new Promise<void>((done) => { answer = done; });
+    server = await startTinyChatServer((body) => ({ text: `re ${lastUser(body)}`, waitFor: lastUser(body) === 'slow' ? waitFor : undefined }));
     const db = new SqliteDbAdapter({ filename: ':memory:' });
     const a = agent({ db, sessionId: 's' });
-    await Promise.all([a.chat('slow'), a.chat('quick')]);
+    await Promise.all([a.chat('slow'), a.chat('quick').then(answer)]);
     expect((await db.getMessages('s')).map((r) => r.content)).toEqual(['quick', 're quick', 'slow', 're slow']);
     expect(a.getHistory().map((m) => m.content)).toEqual(['quick', 're quick', 'slow', 're slow']);
   });
@@ -293,7 +298,7 @@ describe('conversation memory', () => {
     const answers: Array<() => void> = [];
     (a as any).runTurn = (prompt: string) => new Promise((done) => { answers.push(() => done(`re ${prompt}`)); });
     const turns = Promise.all([a.chat('one'), a.chat('two')]);
-    await new Promise((done) => setTimeout(done, 20));
+    await until(() => answers.length === 2);
     for (const answer of answers) answer();
     await turns;
     expect((await db.getMessages('s')).map((r) => r.content)).toEqual(['one', 're one', 'two', 're two']);

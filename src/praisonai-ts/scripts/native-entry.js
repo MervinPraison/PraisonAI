@@ -21,8 +21,9 @@ const ABSENT = `function __absent(name) {
 const onlyDependencies = {
   name: 'only-dependencies',
   setup(build) {
-    build.onResolve({ filter: /^[^./]/ }, ({ path: name }) =>
-      (packageOf(name) in dependencies ? { path: name, external: true } : { path: name, namespace: 'absent' }));
+    // The entry is a file, also when Windows writes it as `C:\...`.
+    build.onResolve({ filter: /^[^./]/ }, ({ path: name, kind }) => (kind === 'entry-point' ? undefined
+      : packageOf(name) in dependencies ? { path: name, external: true } : { path: name, namespace: 'absent' }));
     build.onLoad({ filter: /.*/, namespace: 'absent' }, ({ path: name }) => ({ contents: `__absent(${JSON.stringify(name)});` }));
   },
 };
@@ -51,4 +52,4 @@ async function buildNativeEntry(
   fs.writeFileSync(outfile, text.replace(/(?<![.\w])require\((?!["'])/g, '__absent('));
 }
 
-module.exports = { buildNativeEntry };
+module.exports = { buildNativeEntry, onlyDependencies };

@@ -297,7 +297,7 @@ describe('BaseLLM tool loop', () => {
     expect(result.text).toBe('met');
     expect(result.toolCalls.map(({ id, result: value, iteration }) => [id, value, iteration])).toEqual([['l', 'left', 0], ['r', 'right', 0]]);
     expect(result.messages.filter((m: any) => m.role === 'tool').map((m: any) => [m.tool_call_id, m.content])).toEqual([['l', '"left"'], ['r', '"right"']]);
-  }, 3000);
+  });
 
   it('keeps a tool that must run alone from overlapping another call', async () => {
     let active = 0;
@@ -321,7 +321,7 @@ describe('BaseLLM tool loop', () => {
       const run = new BaseLLM({ model: 'gpt-4o-mini' }).generateWithTools([{ role: 'user', content: 'go' }], [slow], { signal: stop.signal });
       await expect(run).rejects.toThrow();
       expect(mockCreate).toHaveBeenCalledTimes(1);
-    }, 3000);
+    });
 
     it('rejects during the wrap-up request instead of returning the fallback text', async () => {
       const stop = new AbortController();

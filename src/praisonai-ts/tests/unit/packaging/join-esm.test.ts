@@ -7,6 +7,7 @@ import * as esbuild from 'esbuild';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { runNpm } from '../../helpers/run-npm';
 
 const SCRIPT = path.resolve(__dirname, '..', '..', '..', 'scripts', 'join-esm.js');
 
@@ -23,13 +24,16 @@ const ESM: Record<string, string> = {
 };
 
 describe('joining the ES modules', () => {
-  const dist = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-join-'));
+  // Reached by a link, as the temporary folder of macOS always is.
+  const real = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-join-'));
+  const dist = `${real}-link`;
   const esm = path.join(dist, 'esm');
   const read = (file: string): string => fs.readFileSync(path.join(esm, file), 'utf8');
   const run = (code: string): unknown =>
     JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code], { cwd: esm, encoding: 'utf8' }));
 
   beforeAll(() => {
+    fs.symlinkSync(real, dist, 'junction');
     fs.mkdirSync(esm);
     fs.writeFileSync(path.join(esm, 'package.json'), '{"type":"module","sideEffects":false}');
     for (const [file, code] of Object.entries(ESM)) fs.writeFileSync(path.join(esm, file), code);
@@ -37,7 +41,10 @@ describe('joining the ES modules', () => {
     for (const file of ['index.js', 'core.js']) fs.writeFileSync(path.join(dist, file), '');
     execFileSync(process.execPath, [SCRIPT, esm]);
   });
-  afterAll(() => fs.rmSync(dist, { recursive: true }));
+  afterAll(() => {
+    fs.unlinkSync(dist);
+    fs.rmSync(real, { recursive: true });
+  });
 
   it('puts each module in the file of the smallest entry that needs it', () => {
     expect(read('joined/agent.js')).toContain('// agent.js');
@@ -90,11 +97,11 @@ describe('npm run build:esm alone', () => {
 
   it('works without a CommonJS build, and has whole types', () => {
     for (const name of ['package.json', 'tsconfig.json', 'tsconfig.esm.json', 'scripts']) fs.cpSync(path.join(own, name), path.join(root, name), { recursive: true });
-    fs.symlinkSync(path.join(own, 'node_modules'), path.join(root, 'node_modules'));
+    fs.symlinkSync(path.join(own, 'node_modules'), path.join(root, 'node_modules'), 'junction');
     fs.mkdirSync(path.join(root, 'src'));
     fs.writeFileSync(path.join(root, 'src', 'agent.ts'), 'export class Agent { name = "a"; }\n');
     for (const entry of ['index', 'core', 'mobile']) fs.writeFileSync(path.join(root, 'src', `${entry}.ts`), "export { Agent } from './agent';\n");
-    execFileSync('npm', ['run', 'build:esm'], { cwd: root, stdio: 'pipe' });
+    runNpm(['run', 'build:esm'], { cwd: root, stdio: 'pipe' });
 
     expect(fs.readdirSync(path.join(root, 'dist')).sort()).toEqual(['esm', 'mobile.native.js']);
     expect(fs.readFileSync(path.join(root, 'dist', 'esm', 'agent.d.ts'), 'utf8')).toContain('class Agent');
