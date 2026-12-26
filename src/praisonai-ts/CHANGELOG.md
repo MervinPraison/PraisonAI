@@ -16,6 +16,8 @@ What changed in each release of the `praisonai` npm package.
   or in the file you name.
 - An async `onIteration` or `onError` of a loop or repeat that fails no longer ends the program:
   the failure is logged, and the flow goes on.
+- Two commands that waited for the lock of a killed one could both get it, and the later one
+  then wrote over what the other had saved.
 
 ## 1.14.0 (December 2026)
 
