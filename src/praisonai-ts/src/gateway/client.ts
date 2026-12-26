@@ -247,7 +247,10 @@ export class GatewayClient {
       const silent = setTimeout(() => quit(new Error(`The gateway at ${target.host} did not answer.`)), GREETING_MS);
       signal.addEventListener('abort', closed);
       if (signal.aborted) closed();
-      socket.onerror = () => undefined; // A close event always follows.
+      // No close event follows when the connection could not be opened, at least up to Node 22.20.
+      socket.onerror = () => {
+        if (socket.readyState !== 1) socket.onclose({});
+      };
       socket.onopen = () => socket.send(JSON.stringify({
         type: 'hello', agent_id: agentId, protocol_min: 1, protocol_max: 1, capabilities: ['streaming'],
         ...(role ? { role } : {}),
