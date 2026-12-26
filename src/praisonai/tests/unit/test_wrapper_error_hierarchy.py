@@ -9,6 +9,7 @@ from praisonai.api.agent_invoke import AgentConfigError
 from praisonai.auto import MergeConflictError
 from praisonai.integrations.base import CLIExecutionError
 from praisonai.integrations.managed_agents import ManagedSandboxRequired
+from praisonai.integrations.openai_hosted_agent import OpenAIHostedAgentError
 from praisonai.jobs.executor import JobQueueFull
 from praisonai.recipe.exceptions import RecipeError, RecipeNotFoundError
 from praisonai.recipe.history import RunHistoryError, RunNotFoundError
@@ -28,6 +29,7 @@ from praisonai.templates.tool_override import SecurityError as ToolSecurityError
         (MergeConflictError("bad"), Exception),
         (CLIExecutionError(["claude"], 1, "boom"), RuntimeError),
         (ManagedSandboxRequired("need sandbox"), RuntimeError),
+        (OpenAIHostedAgentError("busy"), RuntimeError),
         (JobQueueFull(2.0), Exception),
         (RecipeError("x", recipe="r"), Exception),
         (RecipeNotFoundError("x"), Exception),
