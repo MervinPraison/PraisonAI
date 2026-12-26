@@ -43,7 +43,7 @@ test('every setting names a section that exists', () => {
   const keys = [...html.matchAll(/\{ key: "(\w+)", section: "(\w+)"/g)];
   // A lower bound, so a truncated block is caught; raise it when adding
   // settings rather than letting it decay.
-  assert.ok(keys.length >= 29, `only ${keys.length} settings found`);
+  assert.ok(keys.length >= 36, `only ${keys.length} settings found`);
   for (const [, key, section] of keys) {
     assert.ok(sections.includes(section), `${key} is in unknown section "${section}"`);
   }

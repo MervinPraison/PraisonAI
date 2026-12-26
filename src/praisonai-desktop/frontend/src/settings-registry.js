@@ -114,6 +114,10 @@ const SETTINGS = [
       { value: 4000, label: "4,000 characters" }, { value: 8000, label: "8,000 characters" },
     ]}, default: 4000 },
 
+  { key: "memory", section: "chat", label: "Remember facts about me",
+    description: "Keeps names and preferences you mention on this computer and sends them to the model in new chats.",
+    control: { kind: "toggle" }, default: false },
+
   // ---- Appearance ---------------------------------------------------------
   { key: "theme", section: "appearance", label: "Theme",
     control: { kind: "segmented", options: [
@@ -187,6 +191,13 @@ const SETTINGS = [
     control: { kind: "action", verb: "Delete all", danger: true }, action: "clear",
     confirm: { when: () => true,
                message: "Delete every conversation? This cannot be undone." } },
+
+  { key: "clear_memory", section: "data", label: "Forget what it remembers",
+    description: "Removes the remembered facts. Conversations stay.",
+    keywords: ["memory", "reset", "wipe", "clear"],
+    control: { kind: "action", verb: "Forget", danger: true }, action: "clear_memory",
+    confirm: { when: () => true,
+               message: "Forget everything it remembers about you? This cannot be undone." } },
 
   // ---- About --------------------------------------------------------------
   { key: "version", section: "about", label: "PraisonAI Desktop",
