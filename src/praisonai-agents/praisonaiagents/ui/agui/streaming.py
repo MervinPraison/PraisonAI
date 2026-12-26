@@ -8,6 +8,7 @@ import asyncio
 import contextvars
 import json
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Set
 
@@ -588,13 +589,15 @@ async def async_stream_agent_response(
         # to the chat task and never leaks into the caller's context.
         _RUN_OWNER.set(owner)
         try:
+            # chat()/achat() return None when the model call fails; these raise the cause.
+            from praisonaiagents.agent.chat_mixin import _achat_or_raise, _chat_or_raise
             if hasattr(agent, "achat"):
-                return await agent.achat(user_input, stream=True)
+                return await _achat_or_raise(agent, user_input, stream=True)
             if hasattr(agent, "chat"):
                 # run_in_executor does not copy ContextVars; carry the owner.
                 ctx = contextvars.copy_context()
                 return await loop.run_in_executor(
-                    None, lambda: ctx.run(agent.chat, user_input, stream=True)
+                    None, lambda: ctx.run(_chat_or_raise, agent, user_input, stream=True)
                 )
             raise ValueError("Agent must have 'chat' or 'achat' method")
         finally:
@@ -674,6 +677,13 @@ async def async_stream_agents_response(
             result = await loop.run_in_executor(None, agents.start, user_input)
         else:
             raise ValueError("Agents must have 'start' or 'astart' method")
+        
+        # A team returns this summary instead of an answer when a task failed.
+        if isinstance(result, dict):
+            task_status = result.get("task_status")
+            if isinstance(task_status, Mapping) and "failed" in task_status.values():
+                yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
+                return
         
         # Emit text message events with result
         yield TextMessageStartEvent(message_id=message_id, role="assistant")
