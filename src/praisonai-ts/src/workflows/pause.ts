@@ -142,6 +142,8 @@ export class Pauses {
         + 'because something before it changed or failed, or is not in the cache. Call run() to see where the flow is now.',
       ), { cause: failure });
     }
-    if (paused && (await this.waiting())?.id !== paused.id) await this.store.set(this.key, { output: { ...paused }, variables: {} });
+    if (!paused || (await this.waiting())?.id === paused.id) return;
+    // Unless it was answered while this run was at work: another run may be further.
+    if (!(await this.store.get(paused.id))) await this.store.set(this.key, { output: { ...paused }, variables: {} });
   }
 }
