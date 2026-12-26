@@ -419,11 +419,13 @@ def launch_tools_mcp_server(
     # Load and register tools by name
     if tool_names:
         from praisonaiagents import tools as praison_tools
+        from praisonaiagents.tools.resolver import get_builtin_tool
         
         for tool_name in tool_names:
             if hasattr(praison_tools, tool_name):
-                tool_func = getattr(praison_tools, tool_name)
-                if callable(tool_func):
+                tool_func = get_builtin_tool(tool_name)
+                # register_tool() needs a name, which a tool object like clarify has not.
+                if callable(tool_func) and hasattr(tool_func, "__name__"):
                     server.register_tool(tool_func)
                 else:
                     logger.warning(f"Tool '{tool_name}' is not callable")
