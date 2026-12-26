@@ -7,7 +7,7 @@ import { createHmac } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Agent, Bot, BotOS } from '../../../src/index';
+import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
@@ -157,6 +157,37 @@ describe('Telegram', () => {
     await model.waitForAborts(1);
     await api.waitFor('/sendMessage', 5);
     expect(answers()[4][1]).toBe('Current task cancelled.');
+  });
+
+  it('with autoApproveTools: false, an agent that got a tool later does not answer', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const plain = makeAgent();
+    await bot({ agent: plain, autoApproveTools: false }).start();
+    push({ ...from(1), text: 'hi' });
+    await api.waitFor('/sendMessage', 1);
+    plain.registerToolFunction('clock', () => 'noon');
+    push({ ...from(1), text: 'time' });
+    await api.waitFor('/sendMessage', 2);
+    expect(answers().map((a) => a[1])).toEqual(['heard: hi', 'Sorry, something went wrong. Please try again.']);
+    expect(errors.mock.calls.flat().join(' ')).toContain('autoApproveTools: false needs an agent that asks');
+    expect(model.requests).toHaveLength(1);
+    errors.mockRestore();
+  });
+
+  it('with autoApproveTools: false, the approval of the agent decides about each call', async () => {
+    const ran: string[] = [];
+    const clock = { name: 'clock', description: 'The time', parameters: { type: 'object', properties: {} }, execute: async () => (ran.push('clock'), 'noon') };
+    let answer = false;
+    const approval = new ApprovalManager();
+    approval.onApprovalRequest(async () => answer);
+    await bot({ agent: new Agent({ llm: 'openai/gpt-6-luna', baseURL: model.url, apiKey: 'dummy', verbose: false, tools: [clock], approval }), autoApproveTools: false }).start();
+    for (const [i, expected] of [[], ['clock']].entries()) {
+      answer = i === 1;
+      model.setScript([{ tools: [{ name: 'clock', args: {} }] }, { text: 'done' }]);
+      push({ ...from(1), text: 'time' });
+      await api.waitFor('/sendMessage', 1 + i);
+      expect(ran).toEqual(expected);
+    }
   });
 
   it('sends markdown as HTML, and splits a long answer', async () => {

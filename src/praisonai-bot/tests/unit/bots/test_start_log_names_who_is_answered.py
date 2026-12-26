@@ -41,6 +41,53 @@ def test_the_log_agrees_with_the_message_handler(
         assert not any(text in caplog.text for text in DROPPED)
 
 
+LATER = "In a later release this channel answers only listed users by default. To keep " \
+        "answering everyone, set unknown_user_policy: allow for it in bot.yaml, gateway.yaml or BotConfig."
+GROUPS = "In a later release it answers only in listed groups by default."
+
+
+@pytest.mark.parametrize("settings, told", [
+    ({}, True), ({"blocklist": ["15550001"]}, True), ({"allowed_channels": ["15550001"]}, False),
+    ({"unknown_user_policy": "allow"}, False), ({"allowed_users": ["15550001"]}, False),
+])
+@pytest.mark.parametrize("platform", ["whatsapp", "signal"])
+@pytest.mark.parametrize("start", STARTS)
+def test_a_phone_channel_says_once_that_its_default_will_change(
+        start, platform, settings, told, tmp_path, monkeypatch, caplog):
+    bot = start(platform, {"token": "t", **settings}, tmp_path, monkeypatch)
+    if start is routes._started_as_relay:
+        bot._session = None
+        bot._ensure_session()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"{platform}: ")]
+    assert sum(LATER in line for line in lines) == told
+
+
+@pytest.mark.parametrize("settings, told, group", [
+    ({}, False, True),  # the notice above says it
+    ({"allowed_users": ["15550001"]}, True, True),
+    ({"unknown_user_policy": "deny"}, True, True),
+    ({"unknown_user_policy": "pair"}, True, True),
+    ({"allowed_users": ["15550001"], "unknown_user_policy": "allow"}, False, True),
+    ({"allowed_users": ["15550001"], "allowed_channels": ["g1="]}, False, False),
+])
+@pytest.mark.parametrize("start", [*routes.ROUTES[:3], *routes.DIRECT_ROUTES])
+def test_signal_says_once_who_is_answered_in_groups(
+        start, settings, told, group, tmp_path, monkeypatch, caplog):
+    bot = start("signal", {"token": "t", **settings}, tmp_path, monkeypatch)
+    assert routes._reaches_agent(bot, STRANGER, group="g2=") is group
+    assert caplog.text.count(GROUPS) == told
+
+
+def test_web_mode_does_not_announce_the_change(tmp_path, monkeypatch, caplog):
+    routes._started_by_cli(
+        "whatsapp", {"whatsapp_mode": "web", "respond_to_all": True}, tmp_path, monkeypatch)
+    assert _open(caplog, "whatsapp") and LATER not in caplog.text
+    web = {"platform": "whatsapp", "token": "t", "whatsapp_mode": "web"}
+    note = access_note(ChannelConfigSchema(**web, respond_to_all=True), "whatsapp")
+    assert OPEN in note and LATER not in note
+    assert not access_note(ChannelConfigSchema(**web, unknown_user_policy="allow"), "whatsapp")
+
+
 @pytest.mark.parametrize("start", STARTS[:2])
 @pytest.mark.parametrize("platform", ["telegram", "slack", "email"])
 def test_channels_that_refuse_unknown_users_keep_their_text(
@@ -66,7 +113,7 @@ def test_channels_without_a_sender_check_say_so(
     {}, {"respond_to_all": False}, {"respond_to": ["15550001"]}, {"allowed_users": ["15550001"]},
     {"respond_to_groups": ["g1@g.us"]}, {"unknown_user_policy": "deny"},
     {"respond_to": ["15550001"], "respond_to_all": True}, {"blocklist": ["15550001"]},
-    {"blocklist": ["15550001"], "respond_to_all": True},
+    {"blocklist": ["15550001"], "respond_to_all": True}, {"respond_to_all": True},
 ])
 def test_whatsapp_web_from_a_bot_file(channel, tmp_path, monkeypatch, caplog):
     bot = routes._started_by_cli("whatsapp", {"whatsapp_mode": "web", **channel}, tmp_path, monkeypatch)

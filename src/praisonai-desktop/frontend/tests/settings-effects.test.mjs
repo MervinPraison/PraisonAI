@@ -43,7 +43,8 @@ function sseReader(frames) {
 }
 
 async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMotion = false,
-                                failSettingsWrite = false, connectClients, connectors = [] } = {}) {
+                                failSettingsWrite = false, connectClients, connectors = [],
+                                failToggle = false } = {}) {
   const calls = [];
   const bodies = [];
   const settings = {
@@ -65,8 +66,14 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
     if ((opts.method || 'GET') === 'POST' && u.includes('/settings') && opts.body) {
       try { Object.assign(settings, JSON.parse(opts.body)); } catch {}
     }
+    // POST /mcp flips `enabled` by name, and /connectors/status then reports it.
+    if (path === '/mcp' && opts.method === 'POST' && !failToggle) {
+      const { action, name } = JSON.parse(opts.body);
+      for (const c of connectors) if (action === 'toggle' && c.name === name) c.enabled = !c.enabled;
+    }
     const body =
-      u.includes('/settings') ? settings
+      path === '/mcp' && opts.method === 'POST' && failToggle ? { ok: false, error: 'mcp.json is read-only' }
+      : u.includes('/settings') ? settings
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
       : u.includes('/connect/clients') ? connectClients
@@ -427,16 +434,70 @@ test('Connect lists clients and copies a snippet without writing config', async 
   }
 });
 
-test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
-  const b = await boot({}, { connectors: [
-    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false },
-  ] });
-  t.after(() => b.window.close());
+/** Open Settings -> Integrations -> MCP servers and wait for the connector rows. */
+async function openConnectors(b) {
   await openSettings(b, 'Integrations');
   const row = [...b.doc.querySelectorAll('#setbody .srow')]
     .find((element) => element.textContent.includes('MCP servers'));
   click(row.querySelector('button'));
   await until(() => b.doc.querySelector('#connlist .srow'));
+}
+
+test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
   assert.match(b.doc.querySelector('#connlist .srow').textContent, /Connection verified · 3 tool/);
-  assert.match(b.doc.getElementById('panel').textContent, /Desktop chat uses its built-in tools/);
+  assert.match(b.doc.getElementById('panel').textContent,
+    /Chat can use the tools of enabled connectors\. Each call asks you first\./);
+  assert.match(b.doc.getElementById('panel').textContent, /does not launch these yet/,
+    'the hint for local stdio servers must stay');
+});
+
+test('the switch of a connector row turns it off and on for chat', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+    { name: 'other', label: 'Other', state: 'untested', tools: 0, oauth: false, enabled: false },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
+  const states = () => [...b.doc.querySelectorAll('#connlist .sw')]
+    .map((s) => `${s.getAttribute('aria-checked')}/${s.classList.contains('on')}`).join(' ');
+  assert.equal(states(), 'true/true false/false');
+  const first = b.doc.querySelector('#connlist .sw');
+  assert.equal(first.getAttribute('role'), 'switch');
+  assert.equal(first.getAttribute('aria-label'), 'Use Example in chat');
+
+  click(first);
+  await until(() => states() === 'false/false false/false');
+  assert.equal(states(), 'false/false false/false');
+  assert.deepEqual(b.bodies.filter((x) => x && x.action), [{ action: 'toggle', name: 'example' }]);
+
+  click(b.doc.querySelector('#connlist .sw'));
+  await until(() => states() === 'true/true false/false');
+  assert.equal(states(), 'true/true false/false');
+});
+
+test('a connector switch the engine rejects says why and stays as it was', async (t) => {
+  const b = await boot({}, { failToggle: true, connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
+  click(b.doc.querySelector('#connlist .sw'));
+  await until(() => b.doc.body.textContent.includes('mcp.json is read-only'));
+  assert.ok(b.doc.body.textContent.includes('mcp.json is read-only'), 'the error was not shown');
+  await answerConfirm(b, true);
+  const after = b.doc.querySelector('#connlist .sw');
+  assert.equal(after.getAttribute('aria-checked'), 'true');
+  assert.equal(after.disabled, false, 'the switch cannot be tried again');
+});
+
+test('the approval timeout stays visible in "Never ask": connector tools still ask', async (t) => {
+  const b = await boot({ approval_mode: 'never' });
+  t.after(() => b.window.close());
+  await openSettings(b, 'Safety');
+  assert.match(b.doc.getElementById('setbody').textContent, /Approval timeout/);
 });

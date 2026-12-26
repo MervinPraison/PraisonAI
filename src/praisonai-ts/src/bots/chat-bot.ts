@@ -19,6 +19,7 @@ import { startWebhookServer, type WebhookContext, type WebhookHandler, type Webh
 import { PairingStore } from './pairing';
 import { ChatCommandInfo, type ChatCommandProtocol } from './protocols';
 import { pause } from './socket';
+import { requireToolApproval } from './tool-approval';
 
 /** One message a person sent, in the same shape for every platform. */
 export interface IncomingChatMessage {
@@ -81,7 +82,7 @@ export interface BotStartOptions {
 
 /** Settings of BotConfig that the JavaScript bots do not act on. Asking for one is said out loud. */
 const NOT_SUPPORTED: Array<keyof BotConfigOptions> = [
-  'pollingInterval', 'defaultTools', 'autoApproveTools', 'debounceMs', 'ackEmoji', 'doneEmoji', 'ackScope', 'busyAck', 'threadThreshold',
+  'pollingInterval', 'defaultTools', 'debounceMs', 'ackEmoji', 'doneEmoji', 'ackScope', 'busyAck', 'threadThreshold',
   'workspaceDir', 'workspaceAccess', 'workspaceScope', 'streaming', 'streamEditIntervalMs',
 ];
 
@@ -153,8 +154,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (!['queue', 'interrupt'].includes(config.busyMode)) {
       throw new Error(`busyMode must be 'queue' or 'interrupt'. '${config.busyMode}' is not available in JavaScript yet.`);
     }
+    requireToolApproval(config, options.agent, options.routes?.dm, options.routes?.group);
     this.maxRetries = config.retryAttempts;
-    const ignored = NOT_SUPPORTED.filter((name) => written[name] !== undefined && written[name] !== false && written[name] !== 0);
+    // Of a BotConfig object, what differs from the default was written.
+    const plain = options.config instanceof BotConfig ? new BotConfig() : config;
+    const ignored = NOT_SUPPORTED.filter((name) => config[name] !== false && config[name] !== 0
+      && (written[name] !== undefined || String(config[name]) !== String(plain[name])));
     if (ignored.length) void Logger.warnAlways(`Bot: these settings have no effect in JavaScript yet: ${ignored.join(', ')}.`);
     this.addBuiltInCommands();
   }
@@ -297,6 +302,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Give the bot another agent. Conversations start again. */
   setAgent(agent: BotAgent): void {
+    requireToolApproval(this.config, agent);
     this.agent = agent;
   }
 
@@ -457,6 +463,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     try {
       reply = await this.sessions.run(agent as ChatAgent, key, (own) => {
         turn.signal.throwIfAborted();
+        // Checked for each answer, because an agent can get tools at any time.
+        requireToolApproval(this.config, own);
         // A team's second argument is a settings object, so only an Agent gets the signal.
         return isSdkAgent(own) ? own.chat(message.text, undefined, turn.signal) : (own as BotAgent).chat(message.text);
       });

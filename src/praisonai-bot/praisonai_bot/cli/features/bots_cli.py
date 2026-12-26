@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, user_ids,
-    whatsapp_filter,
+    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, is_sender_blocked, split_ids,
+    user_ids, web_responds_to_all, whatsapp_filter,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -374,11 +374,7 @@ class BotHandler:
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
-                **{**only, "respond_to_all": not (
-                    channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy in ("deny", "pair")
-                ) and (not (only["allowed_numbers"] or only["allowed_groups"])
-                       if only["respond_to_all"] is None else only["respond_to_all"])},
+                **{**only, "respond_to_all": web_responds_to_all(channel)},
             )
         elif platform == "email":
             self.start_email(
@@ -776,14 +772,14 @@ class BotHandler:
                 _fail(
                     "Error: WhatsApp access token required (Cloud mode)",
                     "Provide via --token or WHATSAPP_ACCESS_TOKEN environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
             
             if not phone_number_id:
                 _fail(
                     "Error: WhatsApp phone number ID required (Cloud mode)",
                     "Provide via --phone-id or WHATSAPP_PHONE_NUMBER_ID environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
         # Set auto-approve if enabled
@@ -824,25 +820,35 @@ class BotHandler:
             chats = bot.config.allowed_channels
             numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
             groups = split_ids(allowed_groups)
+            everyone = bot.config.unknown_user_policy == "allow" and not chats
+            answers_owner = bot.config.owner_user_id and not is_sender_blocked(
+                bot.config, bot.config.owner_user_id, "whatsapp")
+            owner = " + the owner" if answers_owner and not everyone else ""
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
             elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
                 listed = f"numbers: {', '.join(numbers)} + " if numbers else ""
-                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}")
-            elif numbers or groups:
+                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}{owner}")
+            elif everyone or numbers or groups:
                 parts = []
-                if numbers:
+                if everyone:
+                    blocked = split_ids(access_setting(bot.config, "blocklist"))
+                    parts.append("everyone in direct messages"
+                                 + (" (except users on the blocklist)" if blocked else ""))
+                elif numbers:
                     parts.append(f"numbers: {', '.join(numbers)}")
                 if groups:
                     parts.append(f"groups: {', '.join(groups)}")
-                print(f"Filtering: self + {' + '.join(parts)}")
+                print(f"Filtering: self + {' + '.join(parts)}{owner}")
             elif (denies_unknown(bot.config)
-                  or bot.config.unknown_user_policy == "pair"):
+                  or bot.config.unknown_user_policy == "pair"
+                  or (answers_owner and not chats)):
                 print("Filtering: self + the owner and paired users")
             elif chats:
-                print(f"Filtering: self + everyone in chats: {', '.join(chats)}")
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")
             else:
-                print("Filtering: self-only (message yourself to interact)")
+                print("Filtering: self-only (message yourself to interact). To answer others, list them "
+                      "in allowed_users, or set respond_to_all: true, in the bot file.")
         else:
             self._print_startup_info("WhatsApp", capabilities)
             print(f"Webhook server on port {webhook_port}")
