@@ -82,6 +82,9 @@ ACCOUNT = "15557777"
 @pytest.mark.parametrize("settings, stranger, group", [
     ({}, False, False),
     ({"allowed_users": []}, False, False),
+    ({"allowed_channels": []}, False, False),
+    ({"allowed_channels": [" "]}, False, False),
+    ({"allowed_channels": ["${UNSET_CHAT}"]}, False, False),
     ({"owner_user_id": LISTED}, False, False),
     ({"respond_to_all": False}, False, False),
     ({"respond_to_all": "${UNSET_ANSWER}"}, False, False),

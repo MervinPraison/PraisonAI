@@ -842,7 +842,7 @@ class BotHandler:
                 print(f"Filtering: self + {' + '.join(parts)}{owner}")
             elif (denies_unknown(bot.config)
                   or bot.config.unknown_user_policy == "pair"
-                  or (bot.config.owner_user_id and not chats)):
+                  or (answers_owner and not chats)):
                 print("Filtering: self + the owner and paired users")
             elif chats:
                 print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")

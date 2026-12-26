@@ -195,7 +195,7 @@ def web_responds_to_all(channel: Any) -> bool:
     only = _own_filter(channel)
     if only["respond_to_all"] is not None:
         return bool(only["respond_to_all"])
-    opened = policy == "allow" or bool(getattr(channel, "allowed_channels", None))
+    opened = policy == "allow" or bool(split_ids(getattr(channel, "allowed_channels", None)))
     return opened and not (only["allowed_numbers"] or only["allowed_groups"])
 
 
