@@ -3,6 +3,7 @@
  */
 
 import { Agent } from '../../agent';
+import { isSuspended } from '../../agent/run-suspended';
 import * as fs from 'fs';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
@@ -163,7 +164,7 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   } catch (error) {
     await extras?.close();
     const runId = agent?.lastDurableRunId;
-    if (runId && outputFormat !== 'json' && (await readRun(runId).catch(() => undefined))?.status === 'running') await Logger.warnAlways(`The run did not end. Go on with it: praisonai-ts run --resume ${runId}`);
+    if (runId && outputFormat !== 'json' && !isSuspended(error) && (await readRun(runId).catch(() => undefined))?.status === 'running') await Logger.warnAlways(`The run did not end. Go on with it: praisonai-ts run --resume ${runId}`);
     await exitWithNormalizedError(outputFormat, error, { verbose, ...(runId && { details: { runId } }) });
   }
 }
