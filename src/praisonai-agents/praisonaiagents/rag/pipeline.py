@@ -11,7 +11,7 @@ import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
-from .context import DefaultContextBuilder, _extract_value, build_context, deduplicate_chunks, search_knowledge
+from .context import DefaultContextBuilder, _extract_metadata_value, _extract_value, build_context, deduplicate_chunks, search_knowledge
 
 logger = get_logger(__name__)
 
@@ -59,9 +59,9 @@ class DefaultCitationFormatter:
                     
             score = result.get("score", 0.0) if is_dict else getattr(result, "score", 0.0)
             
-            # Extract source info
-            source = metadata.get("source", "")
-            filename = metadata.get("filename", "")
+            # Match build_context for stores that return top-level provenance.
+            source = _extract_metadata_value(result, metadata, "source")
+            filename = _extract_metadata_value(result, metadata, "filename")
             
             if is_dict:
                 doc_id = result.get("id") or metadata.get("doc_id", "")
