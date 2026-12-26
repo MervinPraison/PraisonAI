@@ -10,6 +10,18 @@ base="${POLICY_SHA:-${GITHUB_SHA:?missing main commit}}"
 [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive issue or PR number" >&2; exit 1; }
 [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a main commit SHA" >&2; exit 1; }
 
+# The fork review timer names the commit it wants reviewed in EXPECTED_HEAD.
+automatic_review() {
+  [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' || -n "${EXPECTED_HEAD:-}" ]]
+}
+
+# Bodies of the workflow's own reviews of one commit. The commit is matched by
+# GitHub's record, because the review text itself can quote anything.
+own_reviews() {
+  gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
+    --jq ".[] | select(.user.login == \"github-actions[bot]\" and .commit_id == \"$1\") | .body"
+}
+
 skip_automatic_run() {
   printf '::notice::%s\n' "$1"
   printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
@@ -175,9 +187,12 @@ PROMPT
       local pr head_sha base_sha reviews
       pr=$(gh api "repos/$repo/pulls/$number")
       head_sha=$(jq -er 'select(.state == "open") | .head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
-      if [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' ]]; then
-        reviews=$(gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
-          --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+      if [[ -n "${EXPECTED_HEAD:-}" && "$EXPECTED_HEAD" != "$head_sha" ]]; then
+        skip_automatic_run "PR #$number moved to $head_sha. The next timer run reviews the new commit."
+        return
+      fi
+      if automatic_review; then
+        reviews=$(own_reviews "$head_sha")
         if grep -F ":$head_sha -->" <<< "$reviews" > /dev/null; then
           skip_automatic_run "PR #$number commit $head_sha was already reviewed. Skipping duplicate review."
           return
@@ -292,7 +307,7 @@ read_pr_meta() {
 }
 
 run_claude() {
-  local tools="" workdir="$handoff" model="claude-opus-5-6" limit=1600 status=0
+  local tools="" workdir="$handoff/empty" model="claude-opus-5-6" limit=1600 status=0
   if [[ "$mode" == fix-issue ]]; then
     # Sub-agents get the same tools and folder limits as the main agent.
     tools="Read,Edit,Write,Glob,Grep,Agent"
@@ -313,6 +328,8 @@ run_claude() {
     GIT_INDEX_FILE="$handoff/checkout.idx" git checkout-index --all --prefix="$workdir/"
     rm -f "$handoff/checkout.idx"
   fi
+  # Without tools Claude needs no files, so it starts in an empty directory.
+  mkdir -p "$handoff/empty"
   # A fresh config directory keeps host settings out while preserving OAuth.
   mkdir -p "$handoff/claude-config"
   (
@@ -320,6 +337,8 @@ run_claude() {
     export CLAUDE_CONFIG_DIR="$handoff/claude-config"
     export CLAUDE_CODE_SUBAGENT_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1
     export CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1
+    # An @path in an issue or diff is text, not a request to attach a file.
+    export CLAUDE_CODE_DISABLE_FILE_MENTIONS=1
     # Wait for sub-agents, so that there is one final answer.
     export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
     timeout "$limit" claude -p --restricted --strict-mcp-config \
@@ -422,18 +441,23 @@ publish_review() {
   [[ "$current" == "${REVIEW_HEAD:?missing reviewed SHA}" ]] ||
     { echo "PR head changed or closed. Dispatch a new review." >&2; exit 1; }
   marker="<!-- claude-owner-review:$GITHUB_RUN_ID:$REVIEW_HEAD -->"
-  reviews=$(gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
-    --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+  reviews=$(own_reviews "$REVIEW_HEAD")
   if grep -F "$marker" <<< "$reviews" > /dev/null; then
     return
   fi
-  if [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' ]] && grep -F ":$REVIEW_HEAD -->" <<< "$reviews" > /dev/null; then
+  if automatic_review && grep -F ":$REVIEW_HEAD -->" <<< "$reviews" > /dev/null; then
     return
   fi
   validate_grade "$publish/review.md"
   {
     printf "Reviewed commit \`%s\` using AGENTS.md from main at \`%s\`.\n\n" "$REVIEW_HEAD" "$base"
-    cat "$publish/review.md"
+    if [[ -n "${EXPECTED_HEAD:-}" ]]; then
+      printf 'This pull request comes from a fork. Claude read the diff as text and ran none of its code. The author can influence this text, so it is not an approval or a security check.\n\n'
+      # Outside text must not notify people, start other bots or hide comments.
+      sed $'s/@/@\xe2\x80\x8b/g; s/&\\(#\\|commat\\)/\\&\xe2\x80\x8b\\1/g; s/<!--/<!\xe2\x80\x8b--/g' "$publish/review.md"
+    else
+      cat "$publish/review.md"
+    fi
     printf '\n\n%s\n' "$marker"
   } > "$handoff/review-body.md"
   gh api --method POST "repos/$repo/pulls/$number/reviews" \

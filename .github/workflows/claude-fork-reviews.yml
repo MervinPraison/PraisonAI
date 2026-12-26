@@ -1,0 +1,38 @@
+name: Claude Fork Reviews
+
+# Pull requests from forks get no secrets, so claude.yml cannot review them on
+# their own events. This timer starts its read-only `review-pr` mode for them.
+# No step here may fetch, build or run code from a fork.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: claude-fork-reviews
+
+jobs:
+  start-reviews:
+    if: github.repository == 'MervinPraison/PraisonAI' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Start a review for each new fork commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_MAX_DAILY_FORK_REVIEWS: ${{ vars.CLAUDE_MAX_DAILY_FORK_REVIEWS }}
+          CLAUDE_MAX_DAILY_FORK_REVIEWS_PER_AUTHOR: ${{ vars.CLAUDE_MAX_DAILY_FORK_REVIEWS_PER_AUTHOR }}
+        run: python3 .github/scripts/claude-fork-reviews.py
