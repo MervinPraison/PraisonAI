@@ -10,7 +10,7 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
   console.log('AI SDK Streaming Example\n');
@@ -30,7 +30,6 @@ async function main() {
       { role: 'system', content: 'You are a helpful assistant.' },
       { role: 'user', content: 'Write a short poem about programming.' }
     ],
-    temperature: 0.8,
     maxTokens: 1000,
     onToken: (token) => {
       // This callback is called for each token

@@ -1,4 +1,4 @@
-import { ArxivSearchTool, ArxivDownloadTool } from '../../src/tools/arxivTools';
+import { ArxivSearchTool, ArxivDownloadTool } from 'praisonai/tools/arxivTools';
 import * as fs from 'fs';
 import * as path from 'path';
 

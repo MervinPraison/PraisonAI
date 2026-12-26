@@ -21,7 +21,7 @@ npx ts-node examples/concepts/multi-agent.ts
 npx ts-node examples/concepts/task-based-agent.ts
 ```
 
-> **Note**: These examples assume you have installed the `praisonai` package from npm. If you're running these examples from within the package source code, the imports will automatically use the local package code.
+> **Note**: These examples assume you have installed the `praisonai` package from npm. If you're running these examples from within the package source code, run `npm run build` first: the imports then use the package you built.
 
 ## Examples
 

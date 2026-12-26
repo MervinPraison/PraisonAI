@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/features/skills.ts
  */
 
-import { Agent, SkillManager, type Skill } from '../../src';
+import { Agent, SkillManager, type Skill } from 'praisonai';
 
 async function main() {
   // Create a skill manager

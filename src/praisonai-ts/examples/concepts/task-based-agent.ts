@@ -38,9 +38,6 @@ The blog post should:
 4. Include tips for meal planning and preparation
 5. End with a conclusion encouraging healthy eating habits
 
-Use the following recipes as input:
-{recipes}
-
 Format your response in markdown.`
     });
 
@@ -58,7 +55,7 @@ Format your response in markdown.`
         name: "Write Blog Post",
         description: "Write an engaging blog post about the provided recipes",
         expected_output: "A well-structured blog post discussing the recipes and their health benefits",
-        dependencies: [recipeTask],
+        dependencies: [recipeTask],  // The recipes are passed on to this task
         agent: blogAgent
     });
 

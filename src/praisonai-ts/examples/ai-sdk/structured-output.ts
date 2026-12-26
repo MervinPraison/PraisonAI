@@ -10,7 +10,7 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 // Define the schema for structured output
 const recipeSchema = {
@@ -91,7 +91,6 @@ async function main() {
       }
     ],
     schema: recipeSchema,
-    temperature: 0.7,
   });
 
   console.log('Generated Recipe:');

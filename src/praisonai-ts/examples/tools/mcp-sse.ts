@@ -1,5 +1,5 @@
-import { Agent } from '../../src/agent';
-import { MCP } from '../../src/tools/mcpSse';
+import { Agent } from 'praisonai/agent';
+import { MCP } from 'praisonai/tools/mcpSse';
 
 async function main() {
   // Connect to the running SSE server

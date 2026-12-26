@@ -11,8 +11,8 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
-import type { AttributionContext } from '../../src/llm/providers/ai-sdk/types';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
+import type { AttributionContext } from 'praisonai/llm/providers/ai-sdk/types';
 
 // Simulate multiple agents running in parallel
 async function runAgent(
@@ -35,7 +35,6 @@ async function runAgent(
       { role: 'system', content: `You are agent ${agentId}. Be concise.` },
       { role: 'user', content: task }
     ],
-    temperature: 0.7,
     maxTokens: 1000,
   });
 

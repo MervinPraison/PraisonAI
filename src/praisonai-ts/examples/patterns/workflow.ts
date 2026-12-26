@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/patterns/workflow.ts
  */
 
-import { Agent, Workflow } from '../../src';
+import { Agent, Workflow } from 'praisonai';
 
 // Create agents for the workflow
 const researcher = new Agent({

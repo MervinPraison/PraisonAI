@@ -28,7 +28,7 @@ import {
   createAISpan,
   // MCP
   createMCP,
-} from '../../src';
+} from 'praisonai';
 
 // ============================================================================
 // Example 1: Tool with Approval

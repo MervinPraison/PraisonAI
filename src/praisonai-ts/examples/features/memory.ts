@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/features/memory.ts
  */
 
-import { Agent, Memory } from '../../src';
+import { Agent, Memory } from 'praisonai';
 
 async function main() {
   // Create a memory instance

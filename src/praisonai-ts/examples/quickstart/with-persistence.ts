@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/quickstart/with-persistence.ts
  */
 
-import { Agent, db } from '../../src';
+import { Agent, db } from 'praisonai';
 
 const agent = new Agent({
   instructions: "You are a helpful assistant with memory",

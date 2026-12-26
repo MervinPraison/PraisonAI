@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/features/observability.ts
  */
 
-import { Agent, setObservabilityAdapter, ConsoleObservabilityAdapter } from '../../src';
+import { Agent, setObservabilityAdapter, ConsoleObservabilityAdapter } from 'praisonai';
 
 async function main() {
   // Set up console observability (logs all traces)

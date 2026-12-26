@@ -12,12 +12,12 @@
  *   GOOGLE_API_KEY - Your Google API key
  */
 
-import { createAISDKBackend, validateProviderApiKey } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend, validateProviderApiKey } from 'praisonai/llm/providers/ai-sdk';
 
 const PROVIDERS = [
   { id: 'openai', model: 'gpt-6-luna' },
-  { id: 'anthropic', model: 'claude-3-haiku-20240307' },
-  { id: 'google', model: 'gemini-1.5-flash' },
+  { id: 'anthropic', model: 'claude-haiku-5-5' },
+  { id: 'google', model: 'gemini-3.5-flash-lite' },
 ];
 
 async function main() {
@@ -49,7 +49,6 @@ async function main() {
         messages: [
           { role: 'user', content: prompt }
         ],
-        temperature: 0,
         maxTokens: 1000,
       });
       const duration = Date.now() - startTime;

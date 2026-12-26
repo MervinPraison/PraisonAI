@@ -31,8 +31,8 @@ const searchTool = new ArxivSearchTool();
 const downloadTool = new ArxivDownloadTool();
 
 // Search for papers
-const papers = await searchTool.execute('your search query', 5);
+const papers = await searchTool.execute({ query: 'your search query', maxResults: 5 });
 
 // Download a paper
-const pdfBuffer = await downloadTool.execute(papers[0].id);
+const pdfBuffer = await downloadTool.execute({ paperId: papers[0].id });
 ```

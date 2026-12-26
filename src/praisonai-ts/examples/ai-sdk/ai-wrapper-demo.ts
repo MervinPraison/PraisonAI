@@ -35,10 +35,10 @@ import {
   // Agent loop
   createAgentLoop,
   stopWhenNoToolCalls,
-} from '../../src';
+} from 'praisonai';
 
 // Also import the Agent class for comparison
-import { Agent } from '../../src';
+import { Agent } from 'praisonai';
 
 async function main() {
   console.log('=== PraisonAI TypeScript - AI SDK Wrapper Demo ===\n');

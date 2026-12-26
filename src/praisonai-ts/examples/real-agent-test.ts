@@ -5,7 +5,7 @@
  * Run with: npx ts-node examples/real-agent-test.ts
  */
 
-import { Agent, tool } from '../src';
+import { Agent, tool } from 'praisonai';
 
 async function testBasicAgent() {
   console.log('\n🔹 Test 1: Basic Agent with simple prompt');

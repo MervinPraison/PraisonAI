@@ -10,8 +10,8 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
-import type { ToolDefinition, Message } from '../../src/llm/providers/types';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
+import type { ToolDefinition, Message } from 'praisonai/llm/providers/types';
 
 // Define tools
 const tools: ToolDefinition[] = [

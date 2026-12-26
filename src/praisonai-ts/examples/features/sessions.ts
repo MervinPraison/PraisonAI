@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/features/sessions.ts
  */
 
-import { Agent, db } from '../../src';
+import { Agent, db } from 'praisonai';
 
 async function main() {
   // Create an agent with session persistence

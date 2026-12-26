@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/quickstart/with-tools.ts
  */
 
-import { Agent } from '../../src';
+import { Agent } from 'praisonai';
 
 // Define a simple tool as a plain function
 const getWeather = (city: string) => `Weather in ${city}: 22°C, Sunny`;

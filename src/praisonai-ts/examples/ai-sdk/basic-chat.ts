@@ -10,7 +10,7 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
   console.log('AI SDK Basic Chat Example\n');
@@ -30,7 +30,6 @@ async function main() {
       { role: 'system', content: 'You are a helpful assistant.' },
       { role: 'user', content: 'What is the capital of France? Answer in one sentence.' }
     ],
-    temperature: 0.7,
     maxTokens: 1000,
   });
 

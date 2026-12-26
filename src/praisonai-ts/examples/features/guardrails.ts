@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/features/guardrails.ts
  */
 
-import { Agent, LLMGuardrail } from '../../src';
+import { Agent, LLMGuardrail } from 'praisonai';
 
 async function main() {
   // Create an LLM-based guardrail

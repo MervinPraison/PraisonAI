@@ -4,7 +4,7 @@
  * Run: npx ts-node examples/patterns/streaming.ts
  */
 
-import { Agent } from '../../src';
+import { Agent } from 'praisonai';
 
 // Create an agent with streaming enabled
 const agent = new Agent({

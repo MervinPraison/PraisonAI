@@ -5,7 +5,7 @@
  * Run with: TAVILY_API_KEY=your-key npx ts-node examples/tools/tavily-test.ts
  */
 
-import { tavilySearch } from '../../src/tools/builtins/tavily';
+import { tavilySearch } from 'praisonai/tools/builtins/tavily';
 
 async function main() {
   console.log('Testing Tavily Search Tool...\n');
