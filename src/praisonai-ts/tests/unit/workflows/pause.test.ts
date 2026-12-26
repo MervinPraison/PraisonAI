@@ -471,12 +471,35 @@ steps:
     expect(took()).toEqual(['draft', 'send']);
   });
 
-  it.each([['- pause: check', 'x'], ['- name: check\n    pause: { message: "Ok?" }', 'Ok?'], ['- name: check\n    pause:', 'x']])('knows %j', async (written, message) => {
+  it.each([['- pause: check', 'x'], ['- name: check\n    pause: { message: "Ok?" }', 'Ok?'], ['- name: check\n    pause:', 'x'], ['- name: check\n    pause: { name: check }', 'x']])('knows %j', async (written, message) => {
     expect((await parse(`steps:\n  ${written}\n`).run('x')).paused).toMatchObject({ step: 'check', message });
   });
 
   it('a pause without a name is refused', () => {
     expect(() => parse('steps:\n  - pause: { message: "Ok?" }\n')).toThrow('pause() needs a name.');
+  });
+
+  // Each of these would run without the question, or ask another one than is written.
+  it.each([
+    ['- agent: w\n    pause: check', 'agent'],
+    ['- parallel:\n      - agent: w\n        pause: check', 'agent'],
+    ['- loop: { over: items }\n    step: { agent: w, pause: check }', 'agent'],
+    ['- repeat: { until: ok }\n    agent: w\n    pause: check', 'repeat'],
+    ['- if: { condition: "1 == 1", then: [] }\n    pause: check', 'if'],
+    ['- pause: { name: check, mesage: "Ok?" }', 'mesage'],
+    ['- pause: { name: check }\n    output: { ok: boolean }', 'output'],
+    ['- pause: check\n    condition: { a: 1 }', 'condition'],
+    ['- name: check\n    pause: "Send this?"', 'name'],
+    ['- name: check\n    pause: 30', '30'],
+  ])('%j is refused, with the name of what is wrong', (written, wrong) => {
+    const parser = new YAMLWorkflowParser();
+    parser.registerAgent('w', { chat: async () => 'ran' } as any);
+    expect(() => parser.parseString(`steps:\n  ${written}\n`)).toThrow(`'${wrong}'`);
+  });
+
+  it('a `condition:` decides whether it asks', async () => {
+    expect((await parse('steps:\n  - pause: check\n    condition: "{{input}} == y"\n').run('x')).paused).toBeUndefined();
+    expect((await parse('steps:\n  - pause: check\n    condition: "{{input}} == x"\n').run('x')).paused).toMatchObject({ step: 'check' });
   });
 
   it('praisonai-ts workflow asks, and goes on with --answer', async () => {

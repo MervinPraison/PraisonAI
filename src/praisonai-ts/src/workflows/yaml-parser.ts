@@ -1172,13 +1172,13 @@ export class YAMLWorkflowParser {
         }
       }
     }
+    if ('pause' in stepData) return this.parsePauseStep(stepData);
     if ('route' in stepData) return this.parseRouteStep(stepData);
     if ('parallel' in stepData) return this.parseParallelStep(stepData);
     if ('loop' in stepData) return this.parseLoopStep(stepData);
     if ('repeat' in stepData) return this.parseRepeatStep(stepData);
     if ('include' in stepData) return this.parseIncludeStep(stepData);
     if ('if' in stepData) return this.parseIfStep(stepData);
-    if ('pause' in stepData) return this.parsePauseStep(stepData);
     if ('agent' in stepData) return this.parseAgentStep(stepData);
     return this.parseGenericStep(stepData);
   }
@@ -1190,6 +1190,7 @@ export class YAMLWorkflowParser {
    * in several steps with different actions.
    */
   private agentTask(agent: AgentLikeStep, agentId: string, stepData: Record<string, any>): Task {
+    if ('pause' in stepData) this.parsePauseStep(stepData); // Refuses it: the agent would run without the question.
     const action: string | undefined = stepData.action ?? stepData.description ?? stepData.task ?? undefined;
     const outputJson = Boolean(onOff(stepData.output_json));
     // As an AgentTeam says it.
@@ -1275,12 +1276,21 @@ export class YAMLWorkflowParser {
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
   }
 
-  /** `pause: {name, message, output}`, `pause: name`, or `name:` next to it. `output` is written as `output_json` of an agent step. */
+  /**
+   * `pause: {name, message, output}`, `pause: name`, or `name:` next to it. `output` is written as `output_json` of an agent step.
+   * Throws for any other key: a flow must not go past a question, or ask another one, because of a slip.
+   */
   parsePauseStep(stepData: Record<string, any>): Pause {
-    const cfg = typeof stepData.pause === 'string' ? { name: stepData.pause } : stepData.pause ?? {};
-    return new Pause({
-      name: cfg.name ?? stepData.name, message: cfg.message ?? undefined, output: answerSchema(cfg.output) ?? cfg.output ?? undefined,
-    });
+    // These two only warn, as on every pattern.
+    const { pause, on_error: _onError, timeout: _timeout, ...beside } = stepData;
+    const written: Record<string, any> = typeof pause === 'string' ? { name: pause } : pause ?? {};
+    const { name = beside.name, message, output, ...inside } = written;
+    if (beside.name === name) delete beside.name;
+    const wrong = typeof written === 'object' ? [...Object.keys(beside), ...Object.keys(inside)][0] : String(pause);
+    if (wrong !== undefined) {
+      throw new Error(`'${wrong}' does not belong to the pause '${name}'. Write 'pause:' with a 'name', a 'message' and an 'output' under it, and anything else as a step of its own`);
+    }
+    return new Pause({ name, message: message ?? undefined, output: answerSchema(output) ?? output ?? undefined });
   }
 
   /** Python: _parse_route_step — values are agent ids (or lists of ids). */
