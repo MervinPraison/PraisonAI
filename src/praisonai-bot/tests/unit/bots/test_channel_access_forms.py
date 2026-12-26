@@ -227,7 +227,7 @@ def test_shell_approval_goes_to_the_bare_owner_id(platform, monkeypatch):
     agent = SimpleNamespace()
     _wire_shell_approval_backend(
         agent, channel_type=platform, config=BotConfig(token="t", owner_user_id=f"{platform}:U7"),
-        ch_cfg={}, allowed_approvers=["U7"])
+        ch_cfg={})
     backend = agent._approval_backend
     assert (backend._target if platform == "telegram" else backend._channel) == "U7"
 

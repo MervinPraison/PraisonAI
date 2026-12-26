@@ -156,11 +156,23 @@ async def probe_channels_from_config(
     return await probe_channels(channels, timeout=timeout)
 
 
+def _gateway_channels(config_path: str, channels: dict) -> dict:
+    """The channel blocks as the gateway reads them: variables, groups and defaults filled in."""
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    try:
+        return {**channels, **WebSocketGateway.load_gateway_config(config_path)["channels"]}
+    except ValueError:  # not a complete gateway file, such as one without agents
+        return channels
+
+
 def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
     """Offline validation of ``allow_shell`` wiring (no LLM, no network)."""
     from praisonaiagents import Agent
     from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.approval.backends import CallbackBackend
     from praisonaiagents.bots.config import BotConfig
+    from praisonai_bot.bots._channel_access import channel_access_kwargs
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
 
     cfg = load_composed_yaml(config_path) or {}
@@ -178,12 +190,13 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
         )
 
     issues: List[str] = []
-    bot_config = BotConfig()
+    channels = _gateway_channels(config_path, channels)
 
     for channel_name in shell_channels:
         ch_cfg = dict(channels[channel_name] or {})
         ch_cfg.setdefault("platform", channel_name)
         platform = str(ch_cfg.get("platform") or channel_name).lower()
+        bot_config = BotConfig(**channel_access_kwargs(ch_cfg))
 
         routing = ch_cfg.get("routing") or cfg.get("routing") or {}
         agent_id = routing.get("default") or next(iter(agents_cfg), None)
@@ -206,8 +219,14 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
         if "execute_command" not in tool_names:
             issues.append(f"{channel_name}: execute_command not in agent tools")
 
-        if getattr(agent, "_approval_backend", None) is None:
+        backend = getattr(agent, "_approval_backend", None)
+        if backend is None:
             issues.append(f"{channel_name}: no approval backend on agent")
+        elif isinstance(backend, CallbackBackend):  # wired where nobody can answer
+            issues.append(
+                f"{channel_name}: nobody may answer approvals, so commands are refused; "
+                "set approval_users"
+            )
 
         reg = get_approval_registry()
         agent_name = getattr(agent, "name", None)
@@ -243,6 +262,7 @@ async def run_turn_test(
     """
     from praisonaiagents import Agent
     from praisonaiagents.bots.config import BotConfig
+    from praisonai_bot.bots._channel_access import channel_access_kwargs
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
     from praisonai_bot.bots._session import BotSessionManager
 
@@ -291,7 +311,12 @@ async def run_turn_test(
     agent = apply_bot_smart_defaults(agent, bot_config)
     platform = str(ch_cfg.get("platform") or channel_name).lower()
     if ch_cfg.get("allow_shell"):
-        agent = enable_shell_tools(agent, bot_config, ch_cfg, channel_type=platform)
+        # The gateway's view of the channel, except that a default group policy does
+        # not make this test turn wait for an approval.
+        loaded = {**_gateway_channels(config_path, channels)[channel_name],
+                  "group_policy": ch_cfg.get("group_policy")}
+        agent = enable_shell_tools(
+            agent, BotConfig(**channel_access_kwargs(loaded)), loaded, channel_type=platform)
 
     mgr = (
         BotSessionManager(platform=platform, run_timeout=run_timeout)

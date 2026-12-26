@@ -93,11 +93,7 @@ class SlackApproval(DurableApprovalMixin):
         self._channel = channel or os.environ.get("SLACK_CHANNEL", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("SLACK_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "SLACK_APPROVERS")
         self._init_store(store)
 
     def __repr__(self) -> str:
