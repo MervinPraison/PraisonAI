@@ -112,6 +112,7 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
     apply_probe_ca_bundle()
 
     from praisonai_bot.bots import Bot
+    from praisonai_bot.bots._channel_access import whatsapp_mode
     from praisonaiagents.bots import ProbeResult
 
     async def _probe_one(name: str, ch_cfg: dict):
@@ -122,6 +123,8 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
             for k, v in ch_cfg.items()
             if k not in ("platform", "token")
         }
+        if str(platform).lower() == "whatsapp":
+            extras["mode"] = whatsapp_mode(extras)
         try:
             bot = Bot(platform, token=token, **extras)
             result = await asyncio.wait_for(bot.probe(), timeout=timeout)

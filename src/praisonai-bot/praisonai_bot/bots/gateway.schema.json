@@ -212,6 +212,7 @@
         },
         "mode": {
           "default": "poll",
+          "description": "One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.",
           "title": "Mode",
           "type": "string"
         },

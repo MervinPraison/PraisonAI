@@ -557,7 +557,10 @@ class ChannelConfigSchema(BaseModel):
     # resolver and the resolved value is registered for log redaction.
     token: Union[str, Dict[str, Any]] = ""
     app_token: Optional[Union[str, Dict[str, Any]]] = None  # For Slack Socket Mode
-    mode: str = "poll"  # poll | ws | webhook | hybrid
+    mode: str = Field(
+        default="poll",
+        description='One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.',
+    )
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only, observe (record unmentioned msgs as context)
     system_prompt_hint: Optional[str] = Field(
         default=None,
@@ -658,12 +661,35 @@ class ChannelConfigSchema(BaseModel):
     @classmethod
     def validate_mode(cls, v: str) -> str:
         allowed = {"poll", "ws", "webhook", "hybrid"}
-        if v not in allowed:
+        # "cloud" and "web" are for WhatsApp only: ``_check_platform_mode`` decides.
+        if v not in allowed and v.strip().lower() not in ("cloud", "web"):
             raise ValueError(
-                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}"
+                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}, "
+                "or for WhatsApp: cloud, web"
             )
         return v
-    
+
+    @model_validator(mode="after")
+    def check_mode_of_named_platform(self):
+        if self.platform:  # else ``GatewayConfigSchema`` sets it and then checks
+            self._check_platform_mode()
+        return self
+
+    def _check_platform_mode(self) -> None:
+        """WhatsApp runs in mode "cloud" or "web"; no other platform has these."""
+        from ._channel_access import whatsapp_mode
+
+        if self.platform.lower() == "whatsapp":
+            mode = whatsapp_mode(vars(self))
+            if mode not in ("cloud", "web"):
+                raise ValueError(f"Invalid whatsapp_mode '{self.whatsapp_mode}'. Must be cloud or web")
+            self.mode = self.whatsapp_mode = mode
+        elif self.mode.strip().lower() in ("cloud", "web"):
+            raise ValueError(
+                f"Invalid mode '{self.mode}' for {self.platform}. "
+                "Must be one of: hybrid, poll, webhook, ws"
+            )
+
     @model_validator(mode="before")
     @classmethod
     def deny_when_user_list_names_nobody(cls, data):
@@ -1556,8 +1582,10 @@ class GatewayConfigSchema(BaseModel):
 
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
-            if not channel.platform:
-                channel.platform = name
+            unnamed = not channel.platform
+            channel.platform = channel.platform or name
+            channel._check_platform_mode()
+            if unnamed:
                 channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
