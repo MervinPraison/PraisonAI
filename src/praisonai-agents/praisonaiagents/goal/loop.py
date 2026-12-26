@@ -10,12 +10,14 @@ byte-for-byte unchanged. Set it via :meth:`GoalLoopMixin.run_goal` (or the
 ``goal=``/``goal_criteria=`` params on ``start``).
 """
 
-from typing import Any, Optional, Tuple, TYPE_CHECKING
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple, Union, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
 
 
 if TYPE_CHECKING:
+    from ..agent.autonomy import AutonomyResult
     from .models import GoalCriteria, GoalState
 
 logger = get_logger(__name__)
@@ -23,6 +25,29 @@ logger = get_logger(__name__)
 # Fail-open safety valve: after this many consecutive unparseable judge
 # responses, auto-pause so a weak judge cannot silently burn the whole budget.
 _MAX_CONSECUTIVE_PARSE_FAILURES = 3
+
+
+def _parse_deadline(value: Any) -> datetime:
+    """Return ``value`` (aware datetime or ISO 8601 string) as a UTC datetime.
+
+    Raises:
+        ValueError: If it cannot be parsed or has no time zone.
+    """
+    parsed = value
+    try:
+        if isinstance(value, str):
+            # Python 3.10 cannot parse a final "Z".
+            parsed = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith("Z") else value
+            )
+        if isinstance(parsed, datetime) and parsed.utcoffset() is not None:
+            return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid goal deadline {value!r}: {exc}") from exc
+    raise ValueError(
+        f"Invalid goal deadline {value!r}: use a datetime with a time zone, or an "
+        "ISO 8601 string with an offset or 'Z', such as '2030-01-31T17:00:00Z'"
+    )
 
 
 class GoalLoopMixin:
@@ -61,16 +86,20 @@ class GoalLoopMixin:
         except Exception as exc:  # pragma: no cover - persistence is best-effort
             logger.debug("Persisting goal state failed: %s", exc)
 
-    def _load_goal_state(self) -> Optional["GoalState"]:
-        """Load a persisted GoalState from the session store, if any."""
-        # The store is created lazily on the first chat(); a fresh Agent in a
-        # new process would otherwise see no store and restart the goal.
+    def _ensure_goal_session_store(self) -> None:
+        """Create the session store now instead of on the first chat()."""
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
             try:
                 init_store()
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.debug("Initialising session store failed: %s", exc)
+
+    def _load_goal_state(self) -> Optional["GoalState"]:
+        """Load a persisted GoalState from the session store, if any."""
+        # The store is created lazily on the first chat(); a fresh Agent in a
+        # new process would otherwise see no store and restart the goal.
+        self._ensure_goal_session_store()
         store = getattr(self, "_session_store", None) or getattr(
             self, "session_store", None
         )
@@ -254,14 +283,19 @@ class GoalLoopMixin:
         criteria: Optional["GoalCriteria"],
         max_turns: int,
         resume: bool,
+        deadline: Optional[Union[str, datetime]] = None,
     ) -> "GoalState":
         """Resume a persisted paused/active state for the same goal, else start fresh.
 
         A saved ``active`` state means the previous process died mid-run, so
-        it is resumed like a ``paused`` one.
+        it is resumed like a ``paused`` one. A saved deadline is kept unless a
+        new one is given.
         """
         from .models import GoalState
 
+        deadline_utc = (
+            None if deadline is None else _parse_deadline(deadline).isoformat()
+        )
         if resume:
             saved = self._load_goal_state()
             if (
@@ -273,13 +307,56 @@ class GoalLoopMixin:
                 saved.status = "active"
                 if criteria is not None:
                     saved.criteria = criteria
+                if deadline_utc is not None:
+                    saved.deadline = deadline_utc
                 saved.max_turns = max_turns
                 saved.consecutive_parse_failures = 0
                 self._goal_state = saved
                 return saved
-        state = GoalState(goal=goal, criteria=criteria, max_turns=max_turns)
+        state = GoalState(
+            goal=goal, criteria=criteria, max_turns=max_turns, deadline=deadline_utc
+        )
         self._goal_state = state
         return state
+
+    def _apply_goal_deadline(
+        self, kwargs: Dict[str, Any]
+    ) -> Optional["AutonomyResult"]:
+        """Limit ``kwargs["timeout_seconds"]`` to the time left for the goal.
+
+        Saves the state first, so a crash in the first turn keeps the deadline.
+        Returns the ``timeout`` result when no time is left, otherwise ``None``.
+        Does nothing for a goal without a deadline.
+        """
+        state = self._goal_state
+        if state is None or state.deadline is None:
+            return None
+        try:
+            deadline = _parse_deadline(state.deadline)
+        except ValueError as exc:
+            logger.warning("Ignoring the saved goal deadline: %s", exc)
+            state.deadline = None
+            return None
+        self._ensure_goal_session_store()  # not created yet with resume=False
+        self._persist_goal_state()
+        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+        if remaining <= 0:
+            from ..agent.autonomy import AutonomyResult
+
+            # The caller's ``finally`` saves this.
+            state.status = "paused"
+            state.last_reason = "deadline reached"
+            return AutonomyResult(
+                success=False,
+                output="Goal deadline reached",
+                completion_reason="timeout",
+                iterations=0,
+            )
+        # 0 and None both mean "no limit" in the autonomous loop.
+        kwargs["timeout_seconds"] = min(
+            remaining, kwargs.get("timeout_seconds") or remaining
+        )
+        return None
 
     def run_goal(
         self,
@@ -290,6 +367,7 @@ class GoalLoopMixin:
         max_turns: int = 20,
         judge_model: Optional[str] = None,
         resume: bool = True,
+        deadline: Optional[Union[str, datetime]] = None,
         **kwargs: Any,
     ):
         """Run a goal-gated autonomous loop.
@@ -307,14 +385,29 @@ class GoalLoopMixin:
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.
+            deadline: Moment at which the goal must stop, as a datetime with a
+                time zone or an ISO 8601 string with an offset or ``Z``. It is
+                saved with the goal in the agent's session, so a resumed run
+                keeps it; pass a new one to replace it. Once it has passed, the
+                result has ``completion_reason="timeout"`` and no model is
+                called. ``timeout_seconds`` alone still counts from each call;
+                with both, the earlier limit applies.
 
         Returns:
             :class:`~praisonaiagents.agent.autonomy.AutonomyResult`.
+
+        Raises:
+            ValueError: If ``deadline`` has no time zone or cannot be parsed.
         """
+        if deadline is not None:  # reject a bad value before changing the agent
+            deadline = _parse_deadline(deadline)
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(kwargs)
+            if expired is not None:
+                return expired
             return self.run_autonomous(task, **kwargs)
         finally:
             # Persist a terminal/paused state before clearing so a later call
@@ -342,13 +435,27 @@ class GoalLoopMixin:
         max_turns: int = 20,
         judge_model: Optional[str] = None,
         resume: bool = True,
+        deadline: Optional[Union[str, datetime]] = None,
         **kwargs: Any,
     ):
-        """Async variant of :meth:`run_goal`."""
+        """Async variant of :meth:`run_goal`.
+
+        ``deadline`` works the same: it is saved with the goal and kept on
+        resume, while ``timeout_seconds`` alone still counts from each call.
+        """
+        if deadline is not None:
+            import asyncio
+
+            deadline = _parse_deadline(deadline)
+            # Opening the store is blocking file I/O; achat() offloads it too.
+            await asyncio.to_thread(self._ensure_goal_session_store)
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(kwargs)
+            if expired is not None:
+                return expired
             return await self.run_autonomous_async(task, **kwargs)
         finally:
             self._persist_goal_state()
