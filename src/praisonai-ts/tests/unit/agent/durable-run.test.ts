@@ -257,12 +257,16 @@ it('loads nothing for an agent without it', async () => {
       (async () => {
         await make({}).run('Go');
         console.log(JSON.stringify(loaded()));
+        // An ES module has to load the class with \`import 'praisonai'\`, but not the rest.
+        sdk('runtime/journal');
+        console.log(JSON.stringify(loaded()));
         await make({ durable: true, journalPath: process.env.FILE }).run('Go');
         console.log(JSON.stringify(loaded()));
       })();`, { FILE: journalPath }).ended;
     expect({ code, err }).toEqual({ code: 0, err: '' });
-    const [without, withIt] = out.trim().split('\n').map((line) => JSON.parse(line));
+    const [without, named, withIt] = out.trim().split('\n').map((line) => JSON.parse(line));
     expect(without).toEqual([]);
+    expect(named).toEqual(['runtime/journal.js']);
     expect(withIt).toEqual(expect.arrayContaining(['agent/loop/durable.js', 'runtime/journal.js', 'runtime/run-claim.js']));
   } finally {
     await programs.close();

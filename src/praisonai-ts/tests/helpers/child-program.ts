@@ -35,6 +35,8 @@ export function childPrograms(): Programs {
   buildSync({
     entryPoints: files.map((name) => join(root, 'src', name)), outbase: join(root, 'src'), outdir: join(dir, 'src'),
     format: 'cjs', platform: 'node', target: 'node18', logLevel: 'error', tsconfigRaw: {},
+    // As tsc writes it: `import('./x')` without an ending is for require() only.
+    supported: { 'dynamic-import': false },
   });
   // `version.ts` reads it.
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'praisonai', version: '0.0.0' }));

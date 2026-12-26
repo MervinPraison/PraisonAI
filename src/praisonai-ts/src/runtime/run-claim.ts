@@ -22,10 +22,11 @@ const lockFile = (journal: string, runId: string): string =>
 
 const isTaken = (error: any): boolean => /SQLITE_BUSY|SQLITE_LOCKED|database is locked/.test(`${error?.code} ${error?.message}`);
 
-async function lock(file: string, waitMs: number): Promise<SqliteConnection | undefined> {
+async function lock(file: string): Promise<SqliteConnection | undefined> {
   const { connection } = await openWithAnyDriver(file);
   try {
-    connection.exec(`PRAGMA busy_timeout = ${waitMs}`);
+    // `isClaimed` in another process holds a lock for a moment as well.
+    connection.exec('PRAGMA busy_timeout = 100');
     connection.exec('BEGIN EXCLUSIVE');
     return connection;
   } catch (error) {
@@ -50,8 +51,7 @@ export async function claimRun(journal: string, runId: string): Promise<((over: 
   const file = lockFile(journal, runId);
   const connection = await insist(() => {
     makePrivateFile(file);
-    // `isClaimed` holds a lock for a moment as well.
-    return lock(file, 100);
+    return lock(file);
   });
   if (!connection) return undefined;
   held.add(connection);
@@ -67,9 +67,18 @@ export async function isClaimed(journal: string, runId: string): Promise<boolean
   const file = lockFile(journal, runId);
   return insist(async () => {
     if (!existsSync(file)) return false;
-    const connection = await lock(file, 0);
-    connection?.close();
-    return !connection;
+    const { connection } = await openWithAnyDriver(file);
+    try {
+      connection.exec('PRAGMA busy_timeout = 0');
+      // A shared lock, so that two who look do not take each other for the owner. Nothing is awaited while it is held.
+      connection.exec('BEGIN; SELECT * FROM sqlite_master; COMMIT');
+      return false;
+    } catch (error) {
+      if (isTaken(error)) return true;
+      throw error;
+    } finally {
+      connection.close();
+    }
   });
 }
 
