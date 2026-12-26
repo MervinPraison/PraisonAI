@@ -4,6 +4,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from praisonaiagents import Agent
@@ -93,8 +94,46 @@ def test_a_room_whose_members_all_fail_has_failed(provider):
     assert (result["ok"], sent) == (False, [])
 
 
+def test_a_room_with_one_silent_member_has_not_failed(provider):
+    failing = _agent()
+
+    class Room:
+        async def achat(self, prompt, **_):
+            return "\n".join(filter(None, [await failing.achat(prompt), "the other one answers"]))
+
+    assert _hook(Room())[1] == ["the other one answers"]
+
+
+@pytest.mark.parametrize("tool_ran, codes", [(False, [500, 500]), (True, [500, 200])])
+def test_a_webhook_sent_twice_runs_again_only_if_no_tool_ran(provider, monkeypatch, tool_ran, codes):
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "t")
+    calls, app = [], {}
+    provider.answers = [TOOL_CALL] if tool_ran else []
+
+    async def serve(server):
+        app["app"] = server.config.app
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.check_port_available", lambda *_a: (True, None))
+
+    async def twice():
+        gw = WebSocketGateway(config=GatewayConfig(auth_token="t"))
+        gw._agents = {"a": _agent(calls)}
+        gw.register_hook(HookConfig(path="p", action="agent", agent="a", message="{text}", idempotency_key="{id}"))
+        await gw.start()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(**app), base_url="http://gateway",
+                                     headers={"Authorization": "Bearer t"}) as client:
+            return [await client.post("/hooks/p", json={"id": 1, "text": "hi"}) for _ in range(2)]
+
+    first, second = asyncio.run(twice())
+    assert ([first.status_code, second.status_code], calls) == (codes, ["book"] if tool_ran else [])
+    assert second.json().get("deduplicated", False) is tool_ran
+
+
 def test_a_webhook_without_an_answer_sends_nothing():
     class Silent:
+        _last_error = ValueError("of an earlier turn")
+
         async def achat(self, _prompt, **_):
             return None
 
@@ -117,6 +156,20 @@ def test_a_passing_failure_may_be_tried_again():
 
     response = asyncio.run(_api(Down()).openai_chat(_post(CHAT)))
     assert response.status_code == 500 and "x-should-retry" not in response.headers
+
+
+@pytest.mark.parametrize("wait, retry", [(30, None), (7200, "false")])
+def test_the_api_passes_on_how_long_the_provider_wants_to_wait(wait, retry):
+    class Busy:
+        async def achat(self, _prompt, **_):
+            raise Exception(f"429 rate limit exceeded, retry after {wait} seconds")
+
+    async def both():
+        api = _api(Busy())
+        return await asyncio.gather(*(api.openai_chat(_post(CHAT, "k")) for _ in range(2)))
+
+    for response in asyncio.run(both()):  # the second one waits for the first
+        assert (response.headers["retry-after"], response.headers.get("x-should-retry")) == (str(wait), retry)
 
 
 def test_a_request_that_waits_for_the_same_key_gets_the_error(provider):
@@ -163,9 +216,9 @@ def test_a_background_run_is_failed(provider):
     assert (entry["status"], entry["error"]) == ("failed", REJECTED)
 
 
-def test_the_websocket_client_gets_an_error(provider):
+def _final_frame(agent, **config):
     async def run():
-        gw, frames, agent = WebSocketGateway(), [], _agent()
+        gw, frames = WebSocketGateway(config=GatewayConfig(**config)), []
         gw._agents = {"a": agent}
         session = gw.create_session("a")
 
@@ -178,6 +231,19 @@ def test_the_websocket_client_gets_an_error(provider):
         return [f for f in frames if f.get("status") == "final"]
 
     (frame,) = asyncio.run(run())
+    return frame
+
+
+def test_a_timeout_of_the_turn_itself_is_an_error():
+    class Slow:
+        async def achat(self, _prompt, **_):
+            raise asyncio.TimeoutError("the provider did not answer")
+
+    assert _final_frame(Slow(), per_turn_timeout=30)["outcome"]["status"] == "error"
+
+
+def test_the_websocket_client_gets_an_error(provider):
+    frame = _final_frame(_agent())
     assert (frame["outcome"]["status"], frame["outcome"]["error"]["code"]) == ("error", "auth")
     assert frame["content"] == f"Error: {REJECTED}"  # not the text of the provider
 

@@ -5933,6 +5933,8 @@ class WebSocketGateway:
                 try:
                     return await asyncio.wait_for(task, timeout=timeout)
                 except asyncio.TimeoutError:
+                    if task.done() and not task.cancelled():
+                        raise  # the error of the turn itself, not this limit
                     await self._settle_cancelled_turn(task, controller, "timeout")
                     return self._finalise_aborted_turn(controller, "timeout")
             return await task
@@ -8091,7 +8093,7 @@ class WebSocketGateway:
                 raise  # Don't log a possible payload or infer that no effect occurred.
             from ..bots._turn_outcome import may_repeat
 
-            logger.error("Hook '%s' agent run failed: %s", hook.path, e)
+            logger.error("Hook '%s' agent run failed: %s", hook.path, e, exc_info=True)
             return {
                 "ok": False, "error": _turn_error_payload(e)["message"], "session": session_key,
                 **({} if may_repeat(e) else {"state": "uncertain"}),

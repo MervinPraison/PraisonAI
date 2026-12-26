@@ -30,9 +30,9 @@ def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the turn was cut or its model call failed.
 
     A core agent returns ``None`` for a failed call, and a room of agents ``""``.
-    ``_last_error`` may be that of an overlapping run, so ``turns`` is asked first.
+    ``_last_error`` may be that of another run: it is asked only without a record.
     """
-    if turns:
+    if turns is not None:
         from praisonaiagents.agent.chat_mixin import raise_if_cut, turn_error
 
         result = raise_if_cut(turns, agent, result)
@@ -40,11 +40,11 @@ def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
         error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
     else:
         error = getattr(agent, "_last_error", None)
-    if isinstance(error, Exception) and (result is None or (turns and result == "")):
+    if isinstance(error, Exception) and (result is None or (turns is not None and result == "")):
         raise error
     return result
 
 
 def may_repeat(exc: BaseException) -> bool:
-    """Whether the message may be sent again: no tool of the failed turn has run."""
+    """Whether the message may be sent again: no tool of the failed turn is known to have run."""
     return not (isinstance(exc, InterruptedError) or getattr(exc, "_turn_used_tools", False))

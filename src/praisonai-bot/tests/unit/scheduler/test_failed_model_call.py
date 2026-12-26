@@ -83,26 +83,28 @@ def test_a_failed_or_cut_turn_fails_the_run_of_botos(provider, monkeypatch, cut)
 
 
 class _Reply:
-    """An agent that keeps the error of its last turn, but has no record of each turn."""
+    """An agent without a record of its turns: it answers, raises, or keeps the error like an older core."""
 
     def __init__(self, reply, error=None):
         self.reply, self._last_error = reply, error
 
     def chat(self, message, **_):
+        if isinstance(self.reply, Exception):
+            raise self.reply
         return self.reply
 
 
-def _rate_limited():
+def _rate_limited(older_core=False):
     error = RuntimeError("429 rate limit reached")
     error.retry_after = 7200
-    return _Reply(None, error)
+    return _Reply(None, error) if older_core else _Reply(error)
 
 
 @pytest.mark.parametrize("older_core", [False, True])
 def test_a_rate_limit_parks_the_job(tmp_path, monkeypatch, older_core):
     if older_core:
         monkeypatch.delattr("praisonaiagents.agent.chat_mixin.record_turns")
-    result, sent, job = _run(tmp_path, _rate_limited())
+    result, sent, job = _run(tmp_path, _rate_limited(older_core))
     assert result.status == "failed"
     assert job.hold_until > time.time() + 7000
     assert len(sent) == 1 and "held until" in sent[0]
@@ -128,14 +130,15 @@ def test_a_job_that_does_not_run_again_is_not_held(tmp_path, fields):
     assert alert == "⚠️ Scheduled job 'brief' failed: 429 rate limit reached"
 
 
-def test_no_answer_and_no_error_sends_nothing(tmp_path):
-    result, sent, _ = _run(tmp_path, _Reply(None))
+@pytest.mark.parametrize("earlier", [None, RuntimeError("old")])
+def test_no_answer_and_no_error_sends_nothing(tmp_path, earlier):
+    result, sent, _ = _run(tmp_path, _Reply(None, earlier))
     assert (result.status, result.result, sent) == ("succeeded", "", [])
 
 
 @pytest.mark.parametrize("reply", ["fine", "None"])
 def test_an_answer_is_sent(tmp_path, reply):
-    """Also next to the old error of a turn that recovered."""
+    """Also next to the error of an earlier turn."""
     result, sent, _ = _run(tmp_path, _Reply(reply, RuntimeError("old")))
     assert (result.status, sent) == ("succeeded", [reply])
 

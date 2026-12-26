@@ -715,7 +715,12 @@ class GatewayApiEndpoints:
 
         logger.exception("Turn of agent %s failed", agent_id)
         obj = self._turn_error(exc)
-        headers = None if _turn_error_payload(exc)["retryable"] else {"x-should-retry": "false"}
+        failure = _turn_error_payload(exc)
+        wait, headers = failure["retry_after_seconds"], {}
+        if wait:
+            headers["Retry-After"] = str(wait)
+        if not failure["retryable"] or (wait or 0) > 60:  # many ignore a longer Retry-After and ask at once
+            headers["x-should-retry"] = "false"
         self._idem_record(idem_key, body, response_id, obj, 500, headers)  # also for a request that waits
         if may_repeat(exc):
             self._idem_release(idem_key)
