@@ -60,7 +60,7 @@ jobs:
       - uses: ./.github/actions/install-monorepo-packages
         with:
           use-uv: "true"
-          agents-extras: ".[llm,knowledge]"
+          agents-extras: ".[llm,knowledge,api]"
       - name: Remove the wrapper's build copy
         # Guard tests scan src/praisonai; uv leaves a second copy in build/.
         run: rm -rf src/praisonai/build

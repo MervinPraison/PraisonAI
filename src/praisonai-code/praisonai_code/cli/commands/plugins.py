@@ -95,6 +95,66 @@ def plugins_list(
         raise typer.Exit(1)
 
 
+@app.command("search")
+def plugins_search(
+    query: str = typer.Argument(..., help="Text to find in plugin names and descriptions"),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """Search installed plugins and show where each one comes from.
+
+    Trust is 'official' (PraisonAI packages), 'local' (a plugin file) or
+    'third-party' (everything else). Plugin code is not loaded.
+
+    Examples:
+        praisonai plugins search guardrail
+        praisonai plugins search guardrail --json
+    """
+    try:
+        from praisonai_code.cli.extension_catalogue import (
+            PLUGIN_PACKAGE, _canonical_name, plugin_distributions, trust_level,
+        )
+
+        distributions = plugin_distributions()
+        needle = query.strip().lower()
+        matches = [
+            {**p, "trust": trust_level(distributions.get(p["name"], ""), p.get("source") or "")}
+            for p in _get_available_plugins()
+            if needle in f"{p['name']} {p.get('description') or ''}".lower()
+        ]
+        if json_output:
+            import json
+            print(json.dumps(matches, indent=2))
+            return
+
+        from rich.console import Console
+        from rich.markup import escape
+        from rich.table import Table
+
+        console = Console()
+        if matches:
+            table = Table(title=f"Plugins matching '{escape(query)}'")
+            table.add_column("Name", style="cyan", no_wrap=True)
+            table.add_column("Trust", no_wrap=True)
+            for column in ("Hooks", "Status", "Description"):
+                table.add_column(column)
+            for p in matches:
+                table.add_row(
+                    escape(p["name"]),
+                    p["trust"],
+                    escape(", ".join(p.get("hooks") or []) or "-"),
+                    "[green]enabled[/green]" if p.get("enabled") else "[dim]disabled[/dim]",
+                    escape(p.get("description") or "-"),
+                )
+            console.print(table)
+        else:
+            console.print(f"[yellow]No plugins matching '{escape(query)}'.[/yellow]")
+        if PLUGIN_PACKAGE not in map(_canonical_name, distributions.values()):
+            typer.echo(f"Install the official plugins with: praisonai plugins add {PLUGIN_PACKAGE}")
+    except Exception as e:
+        typer.echo(f"Error searching plugins: {e}", err=True)
+        raise typer.Exit(1) from e
+
+
 @app.command("info")
 def plugins_info(
     plugin_id: str = typer.Argument(..., help="Plugin ID"),
@@ -524,20 +584,77 @@ def plugins_create(
         raise typer.Exit(1)
 
 
-@app.command("install")  
+def _is_plugin_path(source: str) -> bool:
+    """Whether ``source`` is a plugin file rather than a plugin name."""
+    import os.path
+
+    return (
+        source.endswith(".py")
+        or "/" in source
+        or "\\" in source
+        or source.startswith("~")
+        or not source.strip(". ")
+        or os.path.isfile(source)
+    )
+
+
+def _install_plugin_by_name(name: str, dry_run: bool) -> None:
+    """Install the official plugin pack for ``name`` unless it is there already."""
+    from praisonai_code.cli.extension_catalogue import (
+        PLUGIN_PACKAGE, plugin_distributions, trust_level,
+    )
+
+    distributions = plugin_distributions()
+    if name in distributions:
+        origin = distributions[name]
+        typer.echo(f"{name} -> {origin or 'unknown package'}\nTrust: {trust_level(origin)}")
+        typer.echo("Already installed.")
+    else:
+        typer.echo(f"{name} -> {PLUGIN_PACKAGE}\nTrust: {trust_level(PLUGIN_PACKAGE)}")
+        if dry_run:
+            return
+        from .tools import _run_installer
+
+        _run_installer(PLUGIN_PACKAGE, upgrade=False, global_env=False)
+        if name not in plugin_distributions():
+            typer.echo(
+                f"Error: '{PLUGIN_PACKAGE}' is installed, but plugin '{name}' was not found.\n"
+                "Run 'praisonai plugins search <query>', or 'praisonai plugins add <package>'.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        typer.echo("Installed.")
+    typer.echo(f"Enable it with: praisonai plugins enable {name}")
+
+
+@app.command("install")
 def plugins_install(
-    source: str = typer.Argument(..., help="Path to plugin file to install"),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing plugin"),
+    source: str = typer.Argument(..., help="Plugin name, or path to a plugin file"),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing plugin file"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Plugin names only: show the package without installing"
+    ),
 ):
-    """Install a single-file plugin.
-    
-    Copies a plugin file to the user's plugin directory (~/.praison/plugins/).
-    
+    """Install a plugin by name, or a single-file plugin.
+
+    A name installs the official plugin package and changes no plugin setting;
+    use 'plugins enable' afterwards. A path copies the plugin file to the
+    user's plugin directory (~/.praisonai/plugins/).
+
     Examples:
+        praisonai plugins install pii_guardrail
+        praisonai plugins install pii_guardrail --dry-run
         praisonai plugins install ./my_weather_plugin.py
         praisonai plugins install ./my_weather_plugin.py --force
     """
+    is_path = _is_plugin_path(source)
+    if is_path and dry_run:
+        raise typer.BadParameter("only works with a plugin name", param_hint="--dry-run")
     try:
+        if not is_path:
+            _install_plugin_by_name(source, dry_run)
+            return
+
         from pathlib import Path
         import shutil
         from praisonaiagents.plugins.discovery import ensure_plugin_dir
@@ -761,6 +878,8 @@ Manage plugins with: praisonai plugins <command>
 
 [bold]Commands:[/bold]
   [green]list[/green]        List available plugins
+  [green]search[/green]      Search plugins and show their trust level
+  [green]install[/green]     Install a plugin by name or from a .py file
   [green]add[/green]         Install a plugin package and verify it registers
   [green]info[/green]        Show plugin details
   [green]enable[/green]      Enable a plugin
@@ -770,6 +889,8 @@ Manage plugins with: praisonai plugins <command>
 
 [bold]Examples:[/bold]
   praisonai plugins list
+  praisonai plugins search guardrail
+  praisonai plugins install pii_guardrail
   praisonai plugins add praisonai-my-plugin
   praisonai plugins info my-plugin
   praisonai plugins enable my-plugin

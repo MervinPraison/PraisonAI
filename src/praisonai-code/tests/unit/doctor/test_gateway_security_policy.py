@@ -92,8 +92,8 @@ NO_CHECK = "this channel does not check senders"
     ("signal", {}, EVERYONE),
     ("support", {"platform": "whatsapp"}, EVERYONE),
     ("whatsapp", {"blocklist": ["1"]}, f"{EVERYONE}, except users on the blocklist"),
-    ("whatsapp", {"whatsapp_mode": "web"}, "(on the gateway, only the account itself)"),
     ("whatsapp", {"whatsapp_mode": "web", "respond_to_all": True}, f"{EVERYONE}. To limit it"),
+    ("whatsapp", {"respond_to": ["1"], "respond_to_all": True}, f"{EVERYONE}. To limit it"),
     ("linear", {}, NO_CHECK),
     ("webhook", {"allowed_users": ["1"]}, NO_CHECK),
 ])
@@ -107,6 +107,9 @@ def test_channels_that_answer_unknown_users_are_named(monkeypatch, tmp_path, nam
 @pytest.mark.parametrize("settings", [
     {"unknown_user_policy": "deny"},
     {"respond_to": ["+1 555-0001"]},
+    {"allowed_numbers": ["+1 555-0001"]},
+    {"whatsapp_mode": "web"},
+    {"whatsapp_mode": " Web "},
     {"whatsapp_mode": "web", "respond_to_all": False},
 ])
 def test_a_limited_whatsapp_channel_is_not_called_open(monkeypatch, tmp_path, settings):
