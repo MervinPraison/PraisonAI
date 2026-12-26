@@ -42,12 +42,13 @@ def test_approval_dialog_shows_literal_text_and_menu_keys(monkeypatch):
         assert f"[{choice}]" in rendered
 
 
-def _ask_about_command(monkeypatch, tmp_path, command, **arguments):
+def _ask_about_command(monkeypatch, tmp_path, command, started_in="ws", **arguments):
     from praisonaiagents.permissions import manager
 
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     monkeypatch.setenv("PRAISONAI_WORKSPACE", str(workspace))
+    monkeypatch.chdir(tmp_path / started_in)
     monkeypatch.setattr(manager, "DEFAULT_PERMISSIONS_DIR", str(tmp_path / "store"))
     output = StringIO()
     console = Console(file=output, width=400, no_color=True)
@@ -76,6 +77,18 @@ def test_command_shows_folders_outside_the_workspace(monkeypatch, tmp_path):
     assert "Could not work out which folders this command touches." in rendered
 
     assert "Outside the workspace" not in _ask_about_command(monkeypatch, tmp_path, "ls")
+
+
+def test_command_that_starts_outside_the_workspace(monkeypatch, tmp_path):
+    # The tool starts in the current folder, whatever PRAISONAI_WORKSPACE says.
+    outside = tmp_path.resolve() / "other"
+    (outside / "sub").mkdir(parents=True)
+
+    rendered = _ask_about_command(monkeypatch, tmp_path, "rm a", started_in="other")
+    assert f"Outside the workspace: {outside}/*" in rendered
+
+    rendered = _ask_about_command(monkeypatch, tmp_path, "rm a", started_in="other", cwd="$T", env={"T": "sub"})
+    assert f"Outside the workspace: {outside}/sub/*" in rendered
 
 
 def test_folder_names_are_shown_on_one_line(monkeypatch, tmp_path):

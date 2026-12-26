@@ -379,16 +379,17 @@ def _outside_workspace_line(request: ApprovalRequest) -> Optional[str]:
     try:
         import os
 
-        from ..permissions.manager import PermissionManager, working_folder
+        from ..permissions.manager import PermissionManager, _run_context
         from .utils import fold_argument_names
 
         args = fold_argument_names(request.arguments)
         command = args.get("command")
         if not isinstance(command, str):
             return None
-        root = os.environ.get("PRAISONAI_WORKSPACE") or working_folder()
-        folders = PermissionManager(agent_name=request.agent_name, workspace_root=root).outside_workspace(
-            command, args.get("cwd"), args.get("env"))
+        start, env = _run_context(args)  # the tool starts in the current folder, also if the workspace is another
+        root = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
+        folders = PermissionManager(
+            agent_name=request.agent_name, workspace_root=root).outside_workspace(command, start, env)
         if folders is None:
             return "Could not work out which folders this command touches."
         # A line break or escape code in a name must not look like part of the prompt.

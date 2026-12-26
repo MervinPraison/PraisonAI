@@ -158,6 +158,10 @@ class TestOutsideWorkspace:
     ETC = os.path.join(os.path.realpath("/etc"), "*")
     OPT = os.path.join(os.path.realpath("/opt"), "*")
 
+    @pytest.fixture(autouse=True)
+    def _no_cdpath(self, monkeypatch):
+        monkeypatch.delenv("CDPATH", raising=False)
+
     def test_folders_in_order_without_duplicates(self, manager):
         assert manager.outside_workspace("cp a /etc/x") == [self.ETC]
         assert manager.outside_workspace("cp /etc/a /etc/b") == [self.ETC]
