@@ -54,8 +54,9 @@ export interface Reader {
     parse(content: string, source?: string): ParsedDocument;
 }
 
-/** The name at the end of a path or an address. A path of Windows has backslashes. */
-const fileName = (source?: string): string | undefined => source?.split(/[\\/]/).pop();
+/** The name at the end of a path or an address. In a path of Windows `\` separates too, elsewhere it can be part of a name. */
+const fileName = (source?: string): string | undefined =>
+    source?.split(/^[A-Za-z]:\\|^\\\\/.test(source) || globalThis.process?.platform === 'win32' ? /[\\/]/ : '/').pop();
 
 /** A reader of files that hold text. */
 abstract class TextFileReader implements Reader {
