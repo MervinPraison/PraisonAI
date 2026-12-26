@@ -106,6 +106,13 @@ export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+let checkRetry: (() => void) | undefined;
+
+/** `check` runs before a request is sent again, and throws to refuse it: another call may have spent a shared budget meanwhile. */
+export function checkBeforeRetry(check: () => void): void {
+  checkRetry = check;
+}
+
 /** Run `send`, and again after each transient failure that is not a time-out. Aborting `signal` ends the wait too. */
 export async function withRetries<T>(
   send: () => Promise<T>,
@@ -119,6 +126,7 @@ export async function withRetries<T>(
       if (attempt >= maxRetries || !worthRetrying(error)) throw error;
       await wait(retryDelayMs(error, attempt), signal);
       if (signal?.aborted) throw cancelledOr(error, signal);
+      checkRetry?.();
     }
   }
 }

@@ -295,6 +295,8 @@ describe('access', () => {
     expect(allowed).toMatchObject({ status: 204, headers: { 'access-control-allow-origin': 'https://app.example.com', 'access-control-allow-headers': 'mcp-session-id' } });
     expect((await send(server, 'POST', rpc('ping'), { origin: 'https://app.example.com' })).status).toBe(200);
     expect((await send(server, 'POST', rpc('ping'), { origin: 'https://example.com' })).status).toBe(403);
+    expect((await send(server, 'POST', rpc('ping'), { host: 'app.example.com' })).status).toBe(200);
+    expect((await send(server, 'POST', rpc('ping'), { host: 'example.com' })).status).toBe(403);
   });
 
   it('applies the policies of `security`', async () => {

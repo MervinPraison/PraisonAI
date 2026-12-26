@@ -210,6 +210,20 @@ describe('what counts', () => {
     }
   });
 
+  test('a routed answer that misses its schema, at the price of its model, also when another model answers then', async () => {
+    const server = await serve(['no json', '{"n":1}', 'no json', 'no json'].map((text) => ({ text })));
+    const { agent } = new RouterAgent({
+      name: 'R', instructions: 'x', models: ['anthropic/claude-haiku-5-5', 'anthropic/claude-sonnet-5-6'], routingStrategy: 'manual',
+      primaryModel: 'anthropic/claude-sonnet-5-6', fallbackModel: 'anthropic/claude-haiku-5-5', apiKey: 'k', baseURL: server.url, verbose: false,
+    });
+    const output = { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] } as const;
+    await expect(agent!.start('Count', { output })).resolves.toEqual({ n: 1 });
+    const calls = () => Object.fromEntries(Object.entries(agent!.usageDetails.models).map(([model, one]: [string, any]) => [model, one.calls]));
+    expect(calls()).toEqual({ 'anthropic/claude-sonnet-5-6': 1, 'anthropic/claude-haiku-5-5': 1 });
+    await expect(agent!.start('Count', { output })).rejects.toThrow();
+    expect(calls()).toEqual({ 'anthropic/claude-sonnet-5-6': 2, 'anthropic/claude-haiku-5-5': 2 });
+  });
+
   test('reflection, and the guardrail of an agent', async () => {
     const server = await serve();
     for (const extra of [{ reflection: true }, { guardrails: 'It is polite' }]) {
@@ -240,6 +254,47 @@ describe('what counts', () => {
     expect(result.tasks[0].error).toMatch(new RegExp(`^Team '${name}' exceeded budget`));
     expect(server.requests).toHaveLength(1);
     if (outer) expect(result.usage).toMatchObject({ llmCalls: 1 });
+  });
+
+  test('a handler that is stopped ends the run, whatever `onError` says', async () => {
+    const server = await serve();
+    const inside = teamOf(server, 1, { name: 'Inner' });
+    const task = new Task({ name: 'both', description: 'both', onError: 'continue', handler: async () => (await inside.start()).join() } as any);
+    const after = jest.fn(() => 'x');
+    const tasks = [task, new Task({ name: 'after', description: 'after', handler: after } as any)];
+    await expect(teamOf(server, 0.0005, { name: 'Outer', tasks }).start()).rejects.toMatchObject({ name: 'BudgetExceededError', agentName: 'Outer' });
+    expect(after).not.toHaveBeenCalled();
+  });
+
+  test('the built-in runtime, whose turn is stopped in the middle', async () => {
+    const server = await serve((request) => (request.toolMessages.length ? { text: 'done' } : { tools: [{ name: 'look', args: {} }] }));
+    const ann = member(server, 'Ann', { runtime: true, tools: [function look() { return 'x'; }] });
+    await expect(teamOf(server, 0.0005, { agents: [ann], tasks: ['one'] }).start()).rejects.toMatchObject({ name: 'BudgetExceededError', agentName: 'AgentTeam' });
+    expect(server.requests).toHaveLength(1);
+  });
+
+  test('a hook that spends the rest, before the call goes elsewhere', async () => {
+    const server = await serve();
+    const execute = jest.fn(async () => 'from afar');
+    const far = new Agent({ name: 'Far', instructions: 'x', backend: { execute }, verbose: false,
+      hooks: { agent_start: async () => { await member(server, 'Bob').start('hi'); } } } as any);
+    await expect(teamOf(server, 0.0005, { agents: [far], tasks: ['one'] }).start()).rejects.toMatchObject({ name: 'BudgetExceededError' });
+    expect(server.requests).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  test('a request that would be sent again after another one spent the rest', async () => {
+    let failed!: () => void;
+    const refused = new Promise<void>((done) => { failed = done; });
+    const server = await serve(async (request) => {
+      if (/one/.test(lastPrompt(request))) { failed(); return { status: 429 } as any; }
+      await refused;
+      return { text: 'done' };
+    });
+    const agents = ['Ann', 'Bob'].map((name) => member(server, name));
+    const result = await teamOf(server, 0.0005, { agents, tasks: ['one', 'two'], process: 'parallel' }).start(undefined, { returnResult: true });
+    expect(server.requests).toHaveLength(2);
+    expect(result.tasks[0].error).toMatch(/exceeded budget/);
   });
 
   test('an agent that makes its calls elsewhere is not begun over the limit, and is named when it cannot be counted', async () => {
@@ -403,7 +458,7 @@ describe('a run that goes on from a checkpoint', () => {
     await same.restoreSessionState('desk');
     // Saved again before it has gone on: the checkpoint keeps what was spent.
     await same.saveSessionState('desk');
-    const refused = await same.start(undefined, { returnResult: true });
+    const refused = await same.start('x', { returnResult: true });
     expect(server.requests).toHaveLength(0);
     expect(statuses(refused)).toEqual(['completed', 'completed', 'failed']);
     expect(refused.usage).toMatchObject({ llmCalls: 2 });

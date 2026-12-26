@@ -177,9 +177,10 @@ export abstract class TeamState {
         userId: team.userId,
         process: team.process,
         state: this.getAllState(),
-        content: team.runContent,
-        variables: team.runVariables,
-        usage: this._resume ? this._resume.usage : team._run.usage,
+        // Restored, and not started yet: the input and the cost are still those of the saved run.
+        ...(this._resume
+          ? { content: this._resume.content, variables: this._resume.variables, usage: this._resume.usage }
+          : { content: team.runContent, variables: team.runVariables, usage: team._run.usage }),
         tasks: team.givenTasks.map((entry): SavedTask => ({
           name: entry.name,
           status: entry.status,
