@@ -1600,6 +1600,11 @@ class WebSocketGateway:
         # Issue #6123: systemd READY=1/WATCHDOG=1 notifier; only started when
         # running under a ``Type=notify`` unit (``$NOTIFY_SOCKET`` set).
         self._sd_notify_task: Optional[asyncio.Task] = None
+        # Issue #8519: opt-in tunnel program that gives a public address. The
+        # CLI ``--tunnel`` (override) wins over ``gateway.tunnel`` in YAML.
+        self._tunnel = None
+        self._tunnel_provider: Optional[str] = None
+        self._tunnel_override: Optional[str] = None
         # Issue #2798/#3911: application-level connection-liveness heartbeat +
         # half-open reaper. The background task emits ``PING`` at the configured
         # interval and closes any session whose ``last_activity`` exceeds the
@@ -1950,6 +1955,10 @@ class WebSocketGateway:
         self.config.port = self._port
         self.config.bind_host = self._host
         assert_external_bind_safe(self.config)
+        self._tunnel_provider = self._tunnel_override or self._tunnel_provider
+        if self._tunnel_provider:
+            from .tunnel import assert_tunnel_safe
+            assert_tunnel_safe(self._tunnel_provider, self.config)
 
         # Import origin checking functionality
         from .origin_check import check_origin, is_loopback, GatewayStartupError
@@ -2005,7 +2014,11 @@ class WebSocketGateway:
             Used by both ``_check_auth`` (auth bypass) and scope resolution so
             the two stay consistent — a loopback request that bypasses auth is
             also granted all operator scopes.
+
+            Never with a tunnel: its program connects from ``127.0.0.1`` too.
             """
+            if self._tunnel_provider:
+                return False
             bind_host = getattr(self.config, "bind_host", None) or self.config.host
             client_host = getattr(request.client, 'host', None) if request.client else None
             return _should_bypass_loopback_auth(bind_host, client_host, request.headers)
@@ -2428,7 +2441,9 @@ class WebSocketGateway:
             _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
                 websocket.headers
             )
-            if not _direct_local and not is_loopback(self._host):
+            # With a tunnel, a loopback bind serves remote clients as well.
+            _local_bind = is_loopback(self._host) and not self._tunnel_provider
+            if not _direct_local and not _local_bind:
                 if not _ws_upgrade_rate.allow("ws_upgrade", client_ip):
                     retry = _ws_upgrade_rate.time_until_allowed("ws_upgrade", client_ip)
                     await _reject_connection(
@@ -2449,7 +2464,7 @@ class WebSocketGateway:
             # once so a hostile client cannot park many half-open connections up
             # to max_connections. Loopback is exempt so local CLIs are never
             # locked out. The slot is released on auth-success or on close.
-            _ip_is_loopback = _direct_local or is_loopback(self._host)
+            _ip_is_loopback = _direct_local or _local_bind
             _released = {"done": False}
 
             def _release_budget():
@@ -3399,6 +3414,9 @@ class WebSocketGateway:
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
             await self._announce_drain()
+            # Not only in the ``finally`` of ``serve()``: uvicorn then raises the
+            # signal again, and an unhandled SIGTERM ends the process at once.
+            await self._close_tunnel()
             await uvicorn.Server.shutdown(server, sockets)
 
         server.shutdown = announce_and_shutdown
@@ -3491,8 +3509,11 @@ class WebSocketGateway:
             # Lock cleanup on failure is handled by ``start()``.
             if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
                 self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
+            if self._tunnel_provider:
+                await self._open_tunnel()
             await self._server.serve()
         finally:
+            await self._close_tunnel()
             self._disarm_watchdog()
             if self._hook_coalescer is not None:
                 # SIGTERM can unwind serve() without ever calling stop().
@@ -3526,6 +3547,44 @@ class WebSocketGateway:
                     logger.debug(
                         "Failed to mark clean exit in lifecycle ledger (serve)"
                     )
+
+    async def _open_tunnel(self) -> None:
+        """Open the tunnel and print its address; without one, serve locally."""
+        from .tunnel import GatewayTunnel
+
+        tunnel = GatewayTunnel(self._tunnel_provider, self._port)
+        starting = asyncio.create_task(tunnel.start())
+        try:
+            # A stop request only sets ``should_exit``, so look at it meanwhile.
+            while not starting.done() and not self._server.should_exit:
+                await asyncio.wait({starting}, timeout=0.2)
+        finally:
+            if not starting.done():
+                starting.cancel()
+                await asyncio.wait({starting})
+                await tunnel.close()
+        if starting.cancelled():
+            return
+        try:
+            address = starting.result()
+        except Exception as exc:
+            logger.error(
+                "No public address, serving locally only: %s", str(exc) or type(exc).__name__
+            )
+            return
+        self._tunnel = tunnel
+        # A browser page served from the public address sends it as its Origin.
+        self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
+        print(f"Public URL: {address}", flush=True)
+
+    async def _close_tunnel(self) -> None:
+        """End the tunnel program, if one runs (idempotent)."""
+        tunnel, self._tunnel = self._tunnel, None
+        if tunnel is not None:
+            try:
+                await tunnel.close()
+            except Exception as exc:
+                logger.warning("Could not close the tunnel: %s", exc)
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""
@@ -12096,8 +12155,12 @@ class WebSocketGateway:
         carry the gateway's bind host; it lives on the gateway's own server
         config (``self.config.bind_host`` / ``self._host``). Passing it through
         lets the exposure-aware auto-approve downgrade see an externally-bound
-        (``0.0.0.0``) gateway that would otherwise be invisible.
+        (``0.0.0.0``) gateway that would otherwise be invisible. A tunnel makes
+        a loopback bind public as well. Channels start before the server, so
+        the CLI override has not been merged yet.
         """
+        if getattr(self, "_tunnel_override", None) or getattr(self, "_tunnel_provider", None):
+            return "0.0.0.0"
         host = getattr(self.config, "bind_host", None) or getattr(self, "_host", None)
         return str(host) if host else None
 
@@ -14227,19 +14290,20 @@ class WebSocketGateway:
     def _check_reloaded_auth_token(self, gw_cfg: Any) -> None:
         """The token rule of :func:`assert_external_bind_safe`, for a reload.
 
-        Raises ``ValueError`` when a gateway on an external interface would
-        adopt a placeholder token. An empty one keeps the running token.
+        Raises ``ValueError`` when a gateway on an external interface, or with a
+        tunnel, would adopt a placeholder token. An empty one keeps the running token.
         """
         from .auth import is_loopback, is_weak_secret
 
         token = self._yaml_auth_token(gw_cfg) if isinstance(gw_cfg, dict) else None
         if (
-            token and token != self.config.auth_token and is_weak_secret(token)
-            and not is_loopback(getattr(self.config, "bind_host", None) or self._host)
+            token and token != self.config.auth_token and is_weak_secret(token.strip())
+            and (self._tunnel_provider
+                 or not is_loopback(getattr(self.config, "bind_host", None) or self._host))
         ):
             raise ValueError(
                 "gateway.auth_token is a known placeholder value; the gateway listens on an "
-                "external interface and needs a strong one (openssl rand -hex 16)"
+                "external interface or has a tunnel, and needs a strong one (openssl rand -hex 16)"
             )
 
     async def _apply_auth_secret_rotation(self, new_cfg: Dict[str, Any]) -> int:
@@ -14580,6 +14644,7 @@ class WebSocketGateway:
         if gw_cfg.get("ssl_cert") == "" == gw_cfg.get("ssl_key"):
             logger.warning("gateway: ssl_cert and ssl_key are set but empty (is an "
                            "environment variable unset?), so HTTPS is off")
+        self._tunnel_provider = gw_cfg.get("tunnel")
         # Issue #5312: resolve the operator-declared trusted-proxy set. CLI
         # ``--trusted-proxy`` (``_trusted_proxies_override``) wins over the YAML
         # ``gateway.trusted_proxies``. Stamp the resolved set onto ``self.config``
