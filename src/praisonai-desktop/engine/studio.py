@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from media import export_vertex_env
+from media import vertex_sign_in
 
 DEFAULT_MODELS = [
     {
@@ -218,8 +218,7 @@ def _generate_video_litellm(
     except ImportError as exc:
         raise RuntimeError("litellm video support is required for studio video") from exc
 
-    if model.startswith("vertex_ai/"):
-        export_vertex_env()
+    sign_in = vertex_sign_in() if model.startswith("vertex_ai/") else {}
     params: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,
@@ -227,17 +226,17 @@ def _generate_video_litellm(
     }
     if ref_path:
         params["input_reference"] = ref_path
-    created = video_generation(**params)
+    created = video_generation(**params, **sign_in)
     video_id = _video_field(created, "id")
     if not video_id:
         raise RuntimeError("video generation returned no id")
 
     start = time.time()
     while time.time() - start < max_wait:
-        st = video_status(video_id=video_id)
+        st = video_status(video_id=video_id, **sign_in)
         status = _video_field(st, "status", "")
         if status == "completed":
-            return video_content(video_id=video_id)
+            return video_content(video_id=video_id, **sign_in)
         if status == "failed":
             err = _video_field(st, "error") or "video generation failed"
             raise RuntimeError(str(err))

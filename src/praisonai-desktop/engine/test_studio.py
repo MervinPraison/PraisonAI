@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import media  # noqa: E402
 import studio  # noqa: E402
 
 
@@ -43,20 +42,18 @@ class BuildImageKwargsTests(unittest.TestCase):
 
 class VertexSetupTests(unittest.TestCase):
     def test_vertex_video_uses_praison_env(self):
-        self.addCleanup(media._VERTEX_BEFORE.clear)
         seen = []
 
-        def create(**params):
-            seen.append([
-                os.environ.get(name)
-                for name in studio.credential_hints()["vertex"]["env"]
-            ])
-            return {"id": "video_1"}
+        def call(answer):
+            def run(**params):
+                seen.append([params.get("vertex_credentials"), params.get("vertex_project")])
+                return answer
+            return run
 
         videos = SimpleNamespace(
-            video_generation=create,
-            video_status=lambda video_id: {"status": "completed"},
-            video_content=lambda video_id: b"mp4",
+            video_generation=call({"id": "video_1"}),
+            video_status=call({"status": "completed"}),
+            video_content=call(b"mp4"),
         )
         fakes = {"litellm": SimpleNamespace(videos=videos), "litellm.videos": videos}
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,7 +70,7 @@ class VertexSetupTests(unittest.TestCase):
                     "vertex_ai/veo-3.1-generate-001", "a cat", "8"
                 )
         self.assertEqual(clip, b"mp4")
-        self.assertEqual(seen, [["/keys/google.json", "demo"]])
+        self.assertEqual(seen, [["/keys/google.json", "demo"]] * 3)
 
 
 class StudioProjectTests(unittest.TestCase):

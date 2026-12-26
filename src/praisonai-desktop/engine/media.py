@@ -88,9 +88,9 @@ class MediaSupervisor:
             if m["provider"] == "yir":
                 configured = bool(self._yir_key())
             elif m["provider"] == "vertex_ai":
-                configured = all(_vertex_env().values())
+                configured = all(map(_first_key, m["env"]))
             else:
-                configured = bool(_first_key(m["env"]))
+                configured = bool(_first_key(*m["env"]))
             models.append(
                 {
                     "id": m["id"],
@@ -105,7 +105,7 @@ class MediaSupervisor:
         return {
             "image": True,
             "image_models": ["gpt-image-2.5-flare", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
-            "video": bool(_first_key(REPLICATE_ENV)),
+            "video": bool(_first_key(*REPLICATE_ENV)),
             "video_models": self.list_video_models(),
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
@@ -420,27 +420,26 @@ class MediaSupervisor:
                 "Install with: pip install 'praisonaiagents[llm]'"
             ) from exc
 
-        export_vertex_env()
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
+        sign_in = vertex_sign_in()
         try:
             agent = VideoAgent(llm=model, verbose=False)
-            # On success start() returns the video bytes and writes `output`.
-            # On a failed/incomplete generation it returns the status object
-            # WITHOUT writing the file, so we must inspect the result and the
-            # file before reporting success — otherwise a failed job would show
-            # a "saved" notification pointing at a nonexistent path.
-            result = agent.start(prompt, wait=True, output=str(local_path))
+            # Not start(): it polls and downloads without these options, and a
+            # job can only be read with the sign-in that created it.
+            video_id = agent.generate(prompt, **sign_in).id
+            status = agent.wait_for_completion(video_id, **sign_in).status
+            clip = agent.content(video_id, **sign_in) if status == "completed" else b""
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(str(exc)) from exc
 
-        if not isinstance(result, (bytes, bytearray)):
-            status = getattr(result, "status", "failed")
+        if status != "completed":
             raise RuntimeError(
                 f"Video generation did not complete (status: {status})"
             )
-        if not local_path.is_file() or local_path.stat().st_size == 0:
-            raise RuntimeError("Video generation reported success but wrote no file")
+        if not clip:
+            raise RuntimeError("Video generation reported success but sent no file")
+        local_path.write_bytes(clip)
 
         # SDK providers return no hosted URL, so the file is the only artifact.
         # Mirror generate_image()'s data_url so the Video tab can preview it in
@@ -449,7 +448,7 @@ class MediaSupervisor:
         # base64 pattern keeps this lightweight: no new route or job store.
         data_url = (
             "data:video/mp4;base64,"
-            + base64.b64encode(local_path.read_bytes()).decode()
+            + base64.b64encode(clip).decode()
         )
 
         return {
@@ -472,7 +471,7 @@ class MediaSupervisor:
                 "model": model, "prompt": prompt, "provider_job_id": job_id}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
-        token = _first_key(REPLICATE_ENV)
+        token = _first_key(*REPLICATE_ENV)
         if not token:
             raise ValueError(
                 "Video generation needs REPLICATE_API_TOKEN in ~/.praisonai/.env"
@@ -547,7 +546,7 @@ def _dotenv_key(name: str) -> str:
     return key
 
 
-def _first_key(names: tuple[str, ...]) -> str:
+def _first_key(*names: str) -> str:
     """The first of these keys set in ~/.praisonai/.env, else in the engine
     environment. The file wins, as it does in bots.load_dotenv_file()."""
     for read in (_dotenv_key, os.environ.get):
@@ -557,24 +556,12 @@ def _first_key(names: tuple[str, ...]) -> str:
     return ""
 
 
-# What the engine environment held before export_vertex_env() wrote to it.
-_VERTEX_BEFORE: dict[str, str] = {}
-
-
-def _vertex_env() -> dict[str, str]:
-    for name in VERTEX_ENV:
-        _VERTEX_BEFORE.setdefault(name, os.environ.get(name, ""))
-    return {name: _dotenv_key(name) or _VERTEX_BEFORE[name] for name in VERTEX_ENV}
-
-
-def export_vertex_env() -> None:
-    """Put Vertex AI's variables in the process environment, the only place
-    where LiteLLM and Google's sign-in read them."""
-    for name, value in _vertex_env().items():
-        if value:
-            os.environ[name] = value
-        else:
-            os.environ.pop(name, None)
+def vertex_sign_in() -> dict[str, str]:
+    """Vertex AI's variables as LiteLLM's request options, for every call of a
+    job. The process environment would be shared by all running jobs."""
+    credentials, project = map(_first_key, VERTEX_ENV)
+    options = {"vertex_credentials": credentials, "vertex_project": project}
+    return {name: value for name, value in options.items() if value}
 
 
 def _yir_call(

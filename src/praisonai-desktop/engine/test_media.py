@@ -25,7 +25,6 @@ class MediaSupervisorTests(unittest.TestCase):
         home = patch("pathlib.Path.home", return_value=self.home)
         home.start()
         self.addCleanup(home.stop)
-        self.addCleanup(media._VERTEX_BEFORE.clear)
         self.sup = media.MediaSupervisor(self.home)
 
     def _write_praison_env(self, *lines):
@@ -114,7 +113,6 @@ class MediaSupervisorTests(unittest.TestCase):
             (["GOOGLE_APPLICATION_CREDENTIALS"], False),
             (["GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"], True),
         ):
-            media._VERTEX_BEFORE.clear()
             with patch.dict(os.environ, dict.fromkeys(keys, "test"), clear=True):
                 vertex = [
                     m["configured"]
@@ -135,34 +133,46 @@ class MediaSupervisorTests(unittest.TestCase):
         self.assertEqual(ready, {"replicate", "vertex_ai"})
         self.assertTrue(caps["video"])
 
-    def test_vertex_video_follows_praison_env(self):
-        """Each request uses the file as it is then; without a line, what the engine started with."""
-        seen = []
+    def test_vertex_clip_keeps_the_sign_in_it_started_with(self):
+        """A changed ~/.praisonai/.env counts from the next clip on."""
+        write, seen = self._write_praison_env, []
+        key = "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json"
 
         class FakeAgent:
             def __init__(self, **kwargs):
                 pass
 
-            def start(self, prompt, wait, output):
-                seen.append([os.environ.get(name) for name in media.VERTEX_ENV])
-                Path(output).write_bytes(b"mp4")
+            def generate(self, prompt, **options):
+                seen.append(options)
+                write(key, "VERTEXAI_PROJECT=second")
+                return SimpleNamespace(id="video_1")
+
+            def wait_for_completion(self, video_id, **options):
+                seen.append(options)
+                return SimpleNamespace(status="completed")
+
+            def content(self, video_id, **options):
+                seen.append(options)
                 return b"mp4"
 
+        write(key, "VERTEXAI_PROJECT=first")
         fake_sdk = SimpleNamespace(VideoAgent=FakeAgent)
-        key = "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json"
-        with patch.dict(os.environ, {"VERTEXAI_PROJECT": "from-the-shell"}, clear=True), \
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.dict(sys.modules, {"praisonaiagents": fake_sdk}):
-            for lines in ([key, "VERTEXAI_PROJECT=mistyped"], [key, "VERTEXAI_PROJECT=demo"], [key], []):
-                self._write_praison_env(*lines)
+            for _ in range(2):
                 self.sup.generate_video("a cat", settings={}, model="vertex_ai/veo-3.1-generate-001")
-            ready = [m["configured"] for m in self.sup.list_video_models() if m["provider"] == "vertex_ai"]
-        self.assertEqual(seen, [
-            ["/keys/google.json", "mistyped"],
-            ["/keys/google.json", "demo"],
-            ["/keys/google.json", "from-the-shell"],
-            [None, "from-the-shell"],
-        ])
-        self.assertEqual(ready, [False, False])
+            self.assertEqual(dict(os.environ), {})
+        first, second = (
+            {"vertex_credentials": "/keys/google.json", "vertex_project": project}
+            for project in ("first", "second")
+        )
+        self.assertEqual(seen, [first] * 3 + [second] * 3)
+
+    def test_vertex_sign_in_falls_back_to_the_engine_environment(self):
+        with patch.dict(os.environ, {"VERTEXAI_PROJECT": "from-the-shell"}, clear=True):
+            self.assertEqual(media.vertex_sign_in(), {"vertex_project": "from-the-shell"})
+            self._write_praison_env("VERTEXAI_PROJECT=from-the-file")
+            self.assertEqual(media.vertex_sign_in(), {"vertex_project": "from-the-file"})
 
     def test_replicate_video_prefers_praison_env_and_forgets_a_removed_key(self):
         self._write_praison_env("REPLICATE_API_KEY=r8-file")
@@ -205,8 +215,13 @@ class MediaSupervisorTests(unittest.TestCase):
             def __init__(self, *a, **k):
                 pass
 
-            def start(self, prompt, wait=True, output=None, **k):
-                Path(output).write_bytes(payload)
+            def generate(self, prompt, **k):
+                return SimpleNamespace(id="video_1")
+
+            def wait_for_completion(self, video_id, **k):
+                return SimpleNamespace(status="completed")
+
+            def content(self, video_id, **k):
                 return payload
 
         fake_mod = types.ModuleType("praisonaiagents")
@@ -231,15 +246,15 @@ class MediaSupervisorTests(unittest.TestCase):
         import sys
         import types
 
-        class _Status:
-            status = "failed"
-
         class _FakeAgent:
             def __init__(self, *a, **k):
                 pass
 
-            def start(self, prompt, wait=True, output=None, **k):
-                return _Status()
+            def generate(self, prompt, **k):
+                return SimpleNamespace(id="video_1")
+
+            def wait_for_completion(self, video_id, **k):
+                return SimpleNamespace(status="failed")
 
         fake_mod = types.ModuleType("praisonaiagents")
         fake_mod.VideoAgent = _FakeAgent
