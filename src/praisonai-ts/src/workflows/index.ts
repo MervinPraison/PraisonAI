@@ -469,13 +469,15 @@ export interface AgentFlowConfig {
    * `set()` (Python: `cache`). Default: off.
    *
    * A step is the same when its place in the flow, its name and what it does are the same
-   * (the text of a function; the role, goal, instructions, model and tool names of an
-   * agent; the task), and so are its input, the input of the flow, the variables, the
+   * (the text of a function; the role, goal, instructions, model, tool names, `sessionId`
+   * and `memory.userId` of an agent; the task), and so are its input, the input of the flow, the variables, the
    * outputs of the steps before it and what its agent was told before. The flow itself is
    * known by its `name`. Then its output, the variables it wrote and its turn in the
    * conversation of its agent are put back. **What else it did is not done again**: an
    * e-mail that a tool sent is not sent a second time. A `condition` is asked every time.
-   * Only steps that completed are kept, and only results that JSON can hold.
+   * Only steps that completed are kept, and only results that JSON can hold. A step that
+   * changes a list or object which other branches use too is not kept: let each branch
+   * return what it adds.
    *
    * What a function reads from outside is not seen: two functions with the same name, text
    * and place but another captured value, or a changed agent that a function calls, count

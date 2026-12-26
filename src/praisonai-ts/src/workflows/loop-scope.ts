@@ -24,6 +24,8 @@ interface Fork {
   shared?: ReadonlySet<object>;
   /** The run belongs to one of many callers: see {@link separateRun}. */
   separate?: boolean;
+  /** The variables outside: an object in them is the same one in every iteration or branch. */
+  outside?: Record<string, any>;
   parent?: Fork;
 }
 
@@ -153,6 +155,16 @@ export async function conversationOf(agent: unknown, context?: WorkflowContext):
   return () => (agent as Agent)['messages'];
 }
 
+/**
+ * All that was saved of the conversation that `agent` goes on with in `context`. In memory it
+ * has only the last messages of a long one (`historyLimit`).
+ */
+export async function savedConversation(agent: unknown, context?: WorkflowContext): Promise<any[]> {
+  const { dbAdapter, autoRestore, sessionId } = agent as any;
+  if (!dbAdapter || !autoRestore || (await forkedHistory(agent, context))?.separate) return [];
+  return dbAdapter.getMessages(sessionId);
+}
+
 /** Note which agent a step made by `AgentFlow.agent()` runs, for {@link sharedAgents}. */
 export function noteStepAgent(step: object, agent: object): void {
   agentsOfTasks.set(step, agent);
@@ -236,6 +248,12 @@ export function noteWrite(context: WorkflowContext, key: string): void {
 /** The names that {@link noteWrite} noted so far. */
 export const writtenIn = (context: WorkflowContext): ReadonlySet<string> | undefined => forks.get(context)?.written;
 
+/** Whether other iterations or branches work on the same object as this one when they use the variable `name`. */
+export function sharedVariable(context: WorkflowContext, name: string): boolean {
+  const value = context.metadata[name];
+  return typeof value === 'object' && value !== null && forks.get(context)?.outside?.[name] === value;
+}
+
 /** Write the variables of an included flow that finished back to the context that included it. */
 export function mergeIncluded(context: WorkflowContext, included: WorkflowContext | undefined): void {
   if (!included) return;
@@ -285,7 +303,7 @@ export function forkContext(parent: WorkflowContext, shared?: ReadonlySet<object
     set: (key: string, value: any) => { metadata[key] = value; written.add(key); },
   };
   setWatch(fork, watchOf(parent));
-  forks.set(fork, { histories: new Map(), written, shared, parent: forks.get(parent) });
+  forks.set(fork, { histories: new Map(), written, shared, outside: parent.metadata, parent: forks.get(parent) });
   return fork;
 }
 

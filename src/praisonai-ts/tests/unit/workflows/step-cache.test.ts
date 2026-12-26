@@ -334,6 +334,47 @@ describe('what is not kept', () => {
 describe('InMemoryStepCache', () => {
   const entry = (output: unknown): StepCacheEntry => ({ output, variables: {} });
 
+  it('a list that several branches add to, which loses nothing', async () => {
+    const cache = new InMemoryStepCache();
+    const add = (name: string, wait: Promise<void>, then: () => void) => step(name, async (_i, context) => { await wait; context.get('list').push(name); then(); return name; });
+    const run = async (list: string[]) => {
+      let next!: () => void;
+      const second = new Promise<void>((resolve) => { next = resolve; });
+      const branches = new Parallel([add('late', second, () => undefined), add('early', Promise.resolve(), next)]);
+      const { context } = await new AgentFlow({ name: 'f', cache, steps: [branches] }).run('x', { variables: { list } });
+      return context.metadata.list;
+    };
+    expect([await run([]), await run([])]).toEqual([['early', 'late'], ['early', 'late']]);
+    expect(messages()[0]).toContain('is not kept, because its variable "list" is one object for several branches or items');
+  });
+
+  it('but a list that a branch made itself, or a step after the branches changes', async () => {
+    const cache = new InMemoryStepCache();
+    const run = async () => {
+      const own = [step('make', (_i, context) => { context.set('own', []); }), step('add', (_i, context) => { context.get('own').push(1); })];
+      const after = step('after', (_i, context) => { context.get('list').push(2); });
+      const { context } = await new AgentFlow({ name: 'f', cache, steps: [new Loop(own as any, { over: 'list', parallel: true }), after] }).run('x', { variables: { list: [1, 1] } });
+      return [context.metadata.own, context.metadata.list];
+    };
+    expect([await run(), took().length, await run(), took().length]).toEqual([[[1], [1, 1, 2]], 5, [[1], [1, 1, 2]], 0]);
+    expect(messages()).toEqual([]);
+  });
+
+  it('a variable that cannot be read, which does not fail the step', async () => {
+    const steps = [step('one', (_i, context) => { context.set('v', { get x() { throw new Error('closed'); } }); return 1; }), step('two', () => 2)];
+    const { output, results } = await new AgentFlow({ name: 'f', cache: true, steps }).run('x');
+    expect([output, results.map(({ status }) => status), took()]).toEqual([2, ['completed', 'completed'], ['one', 'two']]);
+    expect(messages()[0]).toContain('its variable "v" cannot be read: closed');
+  });
+
+  it('a variable that leads to very many objects, without a long wait', async () => {
+    let v: object = {};
+    for (let i = 0; i < 40; i++) v = { a: v, b: v };
+    const { output } = await new AgentFlow({ name: 'f', cache: true, steps: [step('one')] }).run('x', { variables: { v } });
+    expect(output).toBe('one(x)');
+    expect(messages()).toEqual([expect.stringContaining('its variable "v" cannot be read: it holds more than')]);
+  });
+
   it('keeps 128 entries, and drops the one that was not used the longest', () => {
     const cache = new InMemoryStepCache();
     for (let i = 0; i < 128; i++) cache.set(`${i}`, entry(i));
@@ -380,10 +421,12 @@ describe('a cache of one\'s own', () => {
     expect([output, results[0].cached, context.metadata]).toEqual(['ran', undefined, {}]);
   });
 
-  it('that holds something else is not believed', async () => {
-    const cache = { get: () => 'nonsense' as any, set: () => undefined };
-    expect((await new AgentFlow({ cache, steps: [step('one')] }).run('x')).output).toBe('one(x)');
-  });
+  it.each([['nonsense'], [{ variables: 'a' }], [{ variables: {}, deleted: 5 }], [{ variables: {}, conversation: {} }]])(
+    'that holds something else is not believed: %j', async (entry) => {
+      const cache = { get: () => entry as any, set: () => undefined };
+      expect((await new AgentFlow({ cache, steps: [step('one')] }).run('x')).output).toBe('one(x)');
+      expect((await new AgentFlow({ cache, steps: [agent('W')] }).run('x')).output).toBe('W 1');
+    });
 });
 
 describe('an agent', () => {
@@ -454,6 +497,38 @@ describe('an agent', () => {
     };
     expect(await run('a', 'b')).toHaveLength(2);
     expect(await run('a', 'b', 'c')).toEqual([['a', 'W 1', 'b', 'W 2', 'c']]);
+  });
+
+  it.each([[1], [4], [6]])('goes on when its saved session is longer than its `historyLimit` of %i', async (historyLimit) => {
+    const cache = new InMemoryStepCache();
+    const db = new MemoryDbAdapter();
+    let broken = true;
+    const run = async () => {
+      const writer = agent('W', { db, sessionId: 's', historyLimit });
+      const mend = new Task({ name: 'mend', execute: () => { if (broken) throw new Error('no'); return 'mended'; } });
+      await new AgentFlow({ cache, steps: [writer, step('two'), writer, step('three'), writer, mend, writer] }).run('x');
+      return writer.asked.length;
+    };
+    // It had talked before, so that the first run does not see all of it either.
+    await agent('W', { db, sessionId: 's' }).chat('hello');
+    await agent('W', { db, sessionId: 's' }).chat('hello again');
+    expect(await run()).toBe(3);
+    broken = false;
+    expect(await run()).toBe(1);
+    expect(await run()).toBe(0);
+  });
+
+  it.each([
+    ['session', (who: string) => ({ sessionId: who, db: new MemoryDbAdapter() })],
+    ['memory', (who: string) => ({ memory: { userId: who, backend: 'memory' } })],
+  ])('with the %s of somebody else is asked again', async (_what, options) => {
+    const cache = new InMemoryStepCache();
+    const run = async (who: string) => {
+      const writer = agent('W', options(who));
+      await new AgentFlow({ cache, steps: [writer] }).run('What did I buy?');
+      return writer.asked.length;
+    };
+    expect([await run('ana'), await run('bob'), await run('bob'), await run('ana')]).toEqual([1, 1, 0, 0]);
   });
 
   it('that branches share knows in each branch what was said in it', async () => {

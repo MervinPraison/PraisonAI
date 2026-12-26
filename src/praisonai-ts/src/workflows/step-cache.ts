@@ -12,7 +12,7 @@ import { isSchema, isSchemaObject, jsonSchemaOf } from '../schema/to-json-schema
 import { Logger } from '../utils/logger';
 import { nodeBuiltin } from '../utils/node-builtin';
 import type { StepResult, Task, WorkflowContext } from './index';
-import { agentOfStep, childSteps, contentsOf, conversationOf, isTeamTask, reporterOf, writtenIn } from './loop-scope';
+import { agentOfStep, childSteps, contentsOf, conversationOf, isTeamTask, reporterOf, savedConversation, sharedVariable, writtenIn } from './loop-scope';
 import type { FlowStep } from './patterns';
 import { routedBy, textOf } from './step-prompt';
 
@@ -27,6 +27,7 @@ export interface StepCacheEntry {
   /** Of an agent: the conversation it had, as a hash, and the messages that the step added to it. */
   conversation?: { before: string; turns: number; said: Array<Record<string, unknown>> };
 }
+type Conversation = NonNullable<StepCacheEntry['conversation']>;
 
 /** A cache for the steps of an {@link AgentFlow}. Any object with these two will do; they may be async. */
 export interface StepCacheProtocol {
@@ -91,6 +92,7 @@ export class CachedRun {
   private readonly seen: Map<number, number>;
   private readonly places = new Map<unknown, string>();
   private readonly agents = new Set<unknown>();
+  private readonly sessions = new Map<unknown, Promise<any[]>>();
 
   /** @param warned - what the user was told already, by any run of this flow. */
   constructor(private readonly name: string, steps: readonly FlowStep[], private readonly warned: Set<string>, scope: CacheScope) {
@@ -166,19 +168,24 @@ export class CachedRun {
       const output = await task.execute(given, scope);
       if (key && start && attempt === attempts) {
         const { talk, turns, said, variables, written } = start;
-        const now = variablesOf(scope);
-        const changed = [...now.keys()].filter((name) => now.get(name) !== variables.get(name) || (writtenIn(scope)?.has(name) && !written.has(name)));
-        const deleted = [...variables.keys()].filter((name) => !now.has(name));
-        const messages = talk?.().slice(said) ?? [];
-        messages.forEach((message) => saidInFlows.add(message));
-        const before = turnsText(turns);
         // Copied now: a later step may change what this one returned.
-        made = attemptTo(() => ({
-          ...(output !== undefined && { output: plain(output, '') }),
-          variables: Object.fromEntries(changed.map((name) => [name, plain(scope.metadata[name], `its variable "${name}"`)])),
-          ...(deleted.length > 0 && { deleted }),
-          ...(talk && { conversation: { before: this.nameless(before), turns: turns.length, said: plain(messages, 'its conversation') as any[] } }),
-        }));
+        made = attemptTo(() => {
+          const now = variablesOf(scope);
+          const other = [...now.keys()].filter((name) => now.get(name) !== variables.get(name));
+          // What each branch added to one list cannot be told apart, and the last list put back would win.
+          const shared = other.find((name) => sharedVariable(scope, name));
+          if (shared) throw new Error(`its variable "${shared}" is one object for several branches or items, and one of them changed it. Let each return what it adds`);
+          const changed = [...now.keys()].filter((name) => other.includes(name) || (writtenIn(scope)?.has(name) && !written.has(name)));
+          const deleted = [...variables.keys()].filter((name) => !now.has(name));
+          const messages = talk?.().slice(said) ?? [];
+          messages.forEach((message) => saidInFlows.add(message));
+          return {
+            ...(output !== undefined && { output: plain(output, '') }),
+            variables: Object.fromEntries(changed.map((name) => [name, plain(scope.metadata[name], `its variable "${name}"`)])),
+            ...(deleted.length > 0 && { deleted }),
+            ...(talk && { conversation: { before: this.nameless(turnsText(turns)), turns: turns.length, said: plain(messages, 'its conversation') as any[] } }),
+          };
+        });
       }
       return output;
     });
@@ -193,7 +200,8 @@ export class CachedRun {
 
   private async keep(key: string, made: { value: StepCacheEntry } | { error: unknown }, step: string): Promise<void> {
     if ('error' in made) {
-      return this.warnOnce(`kept ${step}`, `the result of step "${step}" is not kept, because it is no plain data (${messageOf(made.error)}).`);
+      const why = messageOf(made.error);
+      return this.warnOnce(`kept ${step}`, `the result of step "${step}" is not kept, because ${made.error instanceof TypeError ? `it is no plain data (${why})` : why}.`);
     }
     const { conversation } = made.value;
     try {
@@ -208,7 +216,7 @@ export class CachedRun {
   private async read(key: string): Promise<StepCacheEntry | undefined> {
     try {
       const entry = await this.store.get(key);
-      return entry?.variables ? plain(entry, '') as StepCacheEntry : undefined;
+      return entry && isEntry(entry) ? plain(entry, '') as StepCacheEntry : undefined;
     } catch (error) {
       await this.warnOnce('get', `the step cache could not be read: ${messageOf(error)}`);
       return undefined;
@@ -222,13 +230,13 @@ export class CachedRun {
     const { conversation, output } = entry;
     let toSay: any[] = [];
     if (talk) {
-      if (!conversation || turns.length < conversation.turns) return false;
-      if (await digest(this.nameless(turnsText(turns.slice(0, conversation.turns)))) !== conversation.before) return false;
-      const since = turns.slice(conversation.turns);
+      if (!conversation) return false;
       const said = turnsIn(conversation.said);
-      if (since.length === 0) toSay = conversation.said;
+      if (turns.length === conversation.turns && await this.fits(conversation, turns, turns.length)) toSay = conversation.said;
       // The conversation goes on after this turn when the same process, or a saved session, had it already.
-      else if (said.length > 0 ? turnsText(since.slice(0, said.length)) !== turnsText(said) : !since.every((message) => saidInFlows.has(message))) return false;
+      else if (said.length > 0) {
+        if (!(await this.holds(turns, conversation, said) || await this.holds(await this.saved(agentIn(step), context), conversation, said))) return false;
+      } else if (!(await this.fits(conversation, turns, conversation.turns)) || !turns.slice(conversation.turns).every((message) => saidInFlows.has(message))) return false;
     }
     if (isTeamTask(step) && !(await restoreTask(step, textOf(output), onValue))) return false;
 
@@ -240,6 +248,27 @@ export class CachedRun {
     for (const name of entry.deleted ?? []) delete context.metadata[name];
     if (agentIn(step) && output) reporterOf(context)?.({ type: 'text', delta: textOf(output) });
     return true;
+  }
+
+  /** Whether the agent was told the same before the turn at `end` as before the turn that is kept. */
+  private async fits({ turns, before }: Conversation, all: readonly any[], end: number): Promise<boolean> {
+    return end >= turns && await digest(this.nameless(turnsText(all.slice(end - turns, end)))) === before;
+  }
+
+  /** Whether `all` has what was `said`, after the same turns. A long conversation may have been read from its middle. */
+  private async holds(all: readonly any[], conversation: Conversation, said: readonly any[]): Promise<boolean> {
+    const text = turnsText(said);
+    for (let at = all.length - said.length; at >= conversation.turns; at--) {
+      if (all[at].content === said[0].content && turnsText(all.slice(at, at + said.length)) === text && await this.fits(conversation, all, at)) return true;
+    }
+    return false;
+  }
+
+  /** What was asked and answered in the saved session of `agent`, read once in a run. */
+  private saved(agent: object | undefined, context: WorkflowContext): Promise<any[]> {
+    let reading = this.sessions.get(agent);
+    if (!reading) this.sessions.set(agent, reading = savedConversation(agent, context).then(turnsIn).catch(() => []));
+    return reading;
   }
 
   /** All that the answer of a step may depend on, as far as it can be seen. */
@@ -284,6 +313,10 @@ function attemptTo<T>(make: () => T): { value: T } | { error: unknown } {
     return { error };
   }
 }
+
+/** A file may hold something else, for example after somebody has edited it. */
+const isEntry = ({ variables, deleted = [], conversation }: Partial<StepCacheEntry>): boolean =>
+  typeof variables === 'object' && variables !== null && Array.isArray(deleted) && (!conversation || Array.isArray(conversation.said));
 
 /** The first half of a SHA-256. Where a page has no crypto, the text itself, which does as well in memory. */
 async function digest(text: string): Promise<string> {
@@ -344,18 +377,18 @@ const agentIn = (step: any): object | undefined =>
 const namesOf = (tools: unknown): string[] =>
   (Array.isArray(tools) ? tools : []).map((tool) => (typeof tool === 'string' ? tool : tool?.function?.name ?? tool?.name ?? '')).sort();
 
-/** The tools an agent was made with. Its first turn may add some, such as those that read its skills. */
-const toolsMadeWith = new WeakMap<object, string[]>();
+/** The tools and the session an agent was made with. Its first turn may add tools, such as those that read its skills, and the id of a session. */
+const madeWith = new WeakMap<object, { tools: string[]; session?: string }>();
 
 function agentParts(agent: any): unknown {
   if (!agent) return undefined;
   // Of an object of one's own only the settings: what it notes while it works must not make it another one.
   if (!supportsRunScope(agent)) return [sourceOf(agent.chat), ...['name', 'role', 'goal', 'instructions', 'llm', 'model'].map((key) => typeof agent[key] === 'string' && agent[key])];
-  let tools = toolsMadeWith.get(agent);
-  if (!tools) toolsMadeWith.set(agent, tools = [...new Set([...namesOf(agent['tools']), ...agent['_toolsetToolNames']])].sort());
+  let made = madeWith.get(agent);
+  if (!made) madeWith.set(agent, made = { tools: [...new Set([...namesOf(agent['tools']), ...agent['_toolsetToolNames']])].sort(), session: agent['_sessionId'] });
   const { name, role, goal, backstory, reasoningEffort, handoffs } = agent as Agent;
   return {
-    name, role, goal, backstory, reasoningEffort, tools, instructions: agent['instructions'], persona: agent['_persona'], model: agent['llm'],
+    name, role, goal, backstory, reasoningEffort, ...made, user: agent['_memorySource']?.userId, instructions: agent['instructions'], persona: agent['_persona'], model: agent['llm'],
     temperature: agent['defaultTemperature'], maxTokens: agent['defaultMaxTokens'], schema: agent['outputSchema'], templates: agent['_templates'],
     handoffs: handoffs.map(({ targetAgent }) => targetAgent),
   };
@@ -363,19 +396,34 @@ function agentParts(agent: any): unknown {
 
 /** The variables of the run by name, each as {@link stable} text. */
 function variablesOf({ metadata }: WorkflowContext): Map<string, string> {
-  return new Map(Object.keys(metadata).sort().filter((name) => metadata[name] !== undefined).map((name) => [name, stable(metadata[name])]));
+  return new Map(Object.keys(metadata).sort().filter((name) => metadata[name] !== undefined).map((name) => [name, textOfVariable(name, metadata[name])]));
+}
+
+function textOfVariable(name: string, value: unknown): string {
+  try {
+    return stable(value);
+  } catch (error) {
+    throw new Error(`its variable "${name}" cannot be read: ${messageOf(error)}`);
+  }
+}
+
+/** A value with more objects is not written out: a client or a page of a browser leads to all of a program. */
+const MOST_OBJECTS = 200_000;
+class Inside extends Set<unknown> {
+  seen = 0;
 }
 
 /**
  * `value` as a text that is the same in every process, and another one for another value
  * or type. JSON does neither: it keeps the order of keys, and writes a `Map` as `{}`.
  */
-function stable(value: unknown, inside: Set<unknown> = new Set()): string {
+function stable(value: unknown, inside = new Inside()): string {
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'bigint') return `${value}n`;
   if (typeof value === 'function') return isSchemaObject(value) ? schemaText(value, inside) : `function ${JSON.stringify([value.name, sourceOf(value)])}`;
   if (typeof value !== 'object' || value === null) return String(value);
   if (inside.has(value)) return 'circular';
+  if (++inside.seen > MOST_OBJECTS) throw new Error(`it holds more than ${MOST_OBJECTS} objects`);
   inside.add(value);
   try {
     return objectText(value, inside);
@@ -384,7 +432,7 @@ function stable(value: unknown, inside: Set<unknown> = new Set()): string {
   }
 }
 
-function objectText(value: any, inside: Set<unknown>): string {
+function objectText(value: any, inside: Inside): string {
   const text = (item: unknown) => stable(item, inside);
   const list = (items: unknown[]) => `[${Array.from(items, text).join()}]`;
   if (Array.isArray(value)) return list(value);
@@ -406,7 +454,7 @@ function objectText(value: any, inside: Set<unknown>): string {
   return `${prefix}{${parts}}`;
 }
 
-function schemaText(schema: any, inside: Set<unknown>): string {
+function schemaText(schema: any, inside: Inside): string {
   const json = attemptTo(() => jsonSchemaOf(schema));
   return `schema ${'value' in json ? stable(json.value, inside) : ''}`;
 }
