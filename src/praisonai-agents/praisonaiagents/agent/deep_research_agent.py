@@ -1077,12 +1077,14 @@ You are a professional research analyst. When conducting research:
 
         interactions = self.gemini_client.interactions
         # Legacy google-genai retries each GET with the full timeout. Its
-        # resource exposes with_options only on the backing client. The copy
-        # shares the transport but loses Vertex project and location settings.
+        # with_options() drops Vertex routing. Bind a fresh resource to a
+        # shallow copy so the shared transport and original retry policy stay intact.
         if type(interactions).__module__.startswith("google.genai._interactions."):
-            client = getattr(interactions, "_client", None)
-            if hasattr(client, "with_options") and not getattr(client, "_is_vertex", False):
-                interactions = client.with_options(max_retries=0).interactions
+            from copy import copy
+
+            client = copy(interactions._client)
+            client.max_retries = 0
+            interactions = type(interactions)(client)
 
         # A resumed stream can end without a completion event or an exception.
         max_retries = 3
@@ -1141,13 +1143,22 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
+        # A transient result GET failure can use the remaining reconnect
+        # attempts without replaying the completed stream.
+        retries_left = max_retries - retry_count if saw_completion else 0
         while True:
             timeout = remaining()
             try:
                 interaction = interactions.get(interaction_id, timeout=timeout)
-            except Exception:
-                remaining()
-                raise
+            except Exception as exc:
+                delay = min(2, remaining())
+                status = getattr(exc, "status_code", None)
+                if not retries_left or (isinstance(status, int) and 400 <= status < 500
+                                        and status not in (408, 409, 429)):
+                    raise
+                retries_left -= 1
+                time.sleep(delay)
+                continue
             remaining()
             if interaction.status == "completed":
                 if self.verbose and saw_completion:

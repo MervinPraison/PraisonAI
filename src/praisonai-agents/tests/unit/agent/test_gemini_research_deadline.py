@@ -115,6 +115,46 @@ def test_recovery_uses_the_latest_cursor_and_keeps_the_report(dropped_stream):
     assert [call.kwargs["last_event_id"] for call in calls[:3]] == ["e1", "e2", "e2"]
 
 
+def test_resumed_completion_retries_the_result_without_reopening_the_stream(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    interactions.get.side_effect = [
+        [SimpleNamespace(event_type="interaction.complete")],
+        ConnectionError("temporary"),
+        SimpleNamespace(id="i1", status="completed", outputs=[SimpleNamespace(text="full report")]),
+    ]
+
+    assert agent.research("question").report == "full report"
+    calls = interactions.get.call_args_list
+    assert [call.kwargs.get("stream", False) for call in calls] == [True, False, False]
+    assert [call.kwargs["timeout"] for call in calls] == [6, 6, 4]
+    assert clock.now == 4
+
+
+def test_completion_get_errors_share_the_remaining_retries(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    interactions.get.side_effect = [
+        ConnectionError("first reconnect failed"),
+        [SimpleNamespace(event_type="interaction.complete")],
+        ConnectionError("temporary"),
+        ConnectionError("still unavailable"),
+    ]
+
+    with pytest.raises(ConnectionError, match="still unavailable"):
+        agent.research("question")
+    assert clock.now == 6
+
+
+def test_completion_does_not_retry_a_permanent_request_error(dropped_stream):
+    agent, interactions, _ = dropped_stream
+    denied = PermissionError("forbidden")
+    denied.status_code = 403
+    interactions.get.side_effect = [[SimpleNamespace(event_type="interaction.complete")], denied]
+
+    with pytest.raises(PermissionError, match="forbidden"):
+        agent.research("question")
+    assert interactions.get.call_count == 2
+
+
 @pytest.mark.parametrize("status", ["failed", "cancelled"])
 def test_resumed_completion_propagates_terminal_status(dropped_stream, status):
     agent, interactions, _ = dropped_stream
@@ -167,7 +207,8 @@ def test_poll_errors_only_become_timeouts_at_the_deadline(dropped_stream, delay)
         agent.research("question")
 
 
-def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatch):
+@pytest.mark.parametrize("vertex", [False, True])
+def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatch, vertex):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
     import httpx
@@ -181,11 +222,19 @@ def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, mon
         raise httpx.ReadTimeout("no response headers", request=request)
 
     options = {"client_args": {"transport": httpx.MockTransport(stalled)}}
-    with genai.Client(api_key="test-key", http_options=options) as client:
+    if vertex:
+        from google.oauth2.credentials import Credentials
+        config = dict(vertexai=True, project="test-project", location="us-central1",
+                      credentials=Credentials(token="test-token"))
+    else:
+        config = dict(api_key="test-key")
+    with genai.Client(**config, http_options=options) as client:
         monkeypatch.setattr(client.interactions, "create", interactions.create)
         agent._gemini_client = client
         with pytest.raises(TimeoutError, match="8s"):
             agent.research("question")
 
     assert len(requests) == 1
+    if vertex:
+        assert requests[0].url.path.endswith("/projects/test-project/locations/us-central1/interactions/i1")
     assert clock.now == 8
