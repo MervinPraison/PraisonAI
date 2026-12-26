@@ -783,7 +783,11 @@ You are a professional research analyst. When conducting research:
             self._raise_openai_failure(status, exc, run_id=run_id)
         finally:
             if hasattr(stream, "close"):
-                stream.close()
+                try:
+                    stream.close()
+                except Exception:
+                    # Cleanup must not replace a completed report or the original research error.
+                    self.logger.warning("Failed to close the OpenAI research stream")
 
         # A completion without a response object still confirms the streamed text.
         return DeepResearchResponse(

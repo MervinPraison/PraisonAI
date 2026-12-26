@@ -187,6 +187,31 @@ def test_stream_failure_without_a_response_stops_partial_output(research_agent, 
         assert "server_error" in str(caught.value)
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_stream_close_error_preserves_research_outcome(research_agent, caplog, failed):
+    def stream():
+        try:
+            yield SimpleNamespace(type="response.created", response=SimpleNamespace(id="resp_1"))
+            if failed:
+                yield SimpleNamespace(type="error", code="server_error")
+            else:
+                response = _make_reasoning_then_message_response("complete report")
+                yield SimpleNamespace(type="response.completed", response=response)
+        finally:
+            raise OSError("private transport details")
+
+    research_agent.openai_client.responses.create.return_value = stream()
+    if failed:
+        with pytest.raises(LLMError, match="server_error") as caught:
+            research_agent.research("question")
+        assert caught.value.run_id == "resp_1"
+        assert caught.value.is_retryable
+    else:
+        assert research_agent.research("question").report == "complete report"
+    assert "Failed to close" in caplog.text
+    assert "private transport details" not in caplog.text
+
+
 def test_completed_event_with_cancelled_status_does_not_announce_success(research_agent, capsys):
     research_agent.verbose = True
     response = Response.model_construct(status="cancelled", output=[])
