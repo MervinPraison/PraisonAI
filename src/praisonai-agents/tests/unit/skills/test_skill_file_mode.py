@@ -35,7 +35,10 @@ def umask_022():
 
 
 @pytest.fixture
-def skill(tmp_path, umask_022):
+def skill(tmp_path, umask_022, monkeypatch):
+    # Some tests propose more than one pending change; don't let a small
+    # SKILL_MAX_PENDING from the environment cap the store.
+    monkeypatch.setenv("SKILL_MAX_PENDING", "100")
     skill_dir = tmp_path / "demo"
     (skill_dir / "scripts").mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
