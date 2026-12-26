@@ -1,7 +1,7 @@
 /** The tool loop: what the model is told, and what reaches a tool. */
 import { z as zod3 } from 'zod';
 import { z as zod4 } from 'zod/v4';
-import { contractCase, outcome, PATHS, sdk, sleep } from './support';
+import { contractCase, outcome, PATHS, sdk, together } from './support';
 
 /** Calls the tools on the first request, then answers with what it was told. */
 const callThenReport = (...tools: Array<{ name: string; args?: unknown }>) => (request: any) =>
@@ -29,9 +29,10 @@ contractCase('Tools asked for in one round run together', async ({ serve, agent 
   const server = await serve(callThenReport(...[1, 2, 3].map((n) => ({ name: 'slow', args: { n } }))));
   let running = 0;
   let most = 0;
+  const all = together(3);
   const slow = async (n: number) => {
     most = Math.max(most, ++running);
-    await sleep(20);
+    await all();
     running--;
     return n;
   };

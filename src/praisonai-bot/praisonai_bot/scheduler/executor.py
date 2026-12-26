@@ -112,6 +112,48 @@ class _IncidentRecord:
     timestamp: float
 
 
+def _bind_to_session(agent: Any, session_id: str) -> Any:
+    """Return a copy of ``agent`` for one turn in ``session_id``, or ``None`` if it has no copy method.
+
+    Raises when the agent refuses to be copied. The copy is not closed after
+    the turn: it shares its tools, such as MCP clients, with ``agent``.
+    """
+    # Asked of the class: a wrapper that forwards attributes would otherwise
+    # give a copy of the agent inside it, without what the wrapper adds.
+    cls = type(agent)
+    if not callable(getattr(cls, "_clone_for_bound_channel", None)):
+        return None
+    from praisonaiagents import Agent
+
+    # Core rebuilds a copy from the options of ``Agent`` alone. A RouterAgent,
+    # for example, would come back with other models than the configured ones.
+    if (
+        cls.__init__ is not Agent.__init__
+        and getattr(cls, "clone_for_channel", None) is Agent.clone_for_channel
+    ):
+        raise TypeError(f"a copy would lose the settings of {cls.__name__}")
+    cloned = agent._clone_for_bound_channel(session_id)
+    backend = getattr(agent, "llm_instance", None)
+    if backend is not None:
+        # Keep endpoint and provider settings, but not the history callback.
+        configured = copy.deepcopy(backend, {id(agent): cloned})
+        if configured is backend:
+            raise TypeError("agent backend cannot be copied")
+        cloned.llm_instance = configured
+        cloned._using_custom_llm = agent._using_custom_llm
+        # The setter above clears these; fallback models take the endpoint from them.
+        cloned._llm_init_params = copy.copy(agent._llm_init_params)
+    # A host may set these on a built agent, so the copy lacks them. The usage
+    # totals are shared, so that ``max_budget`` also counts these runs.
+    for name in (
+        "_session_store", "_approval_backend", "_approve_all_tools", "_approval_timeout",
+        "_yaml_tool_choice", "_workspace", "_cost_lock", "_usage_totals",
+    ):
+        if hasattr(agent, name):
+            setattr(cloned, name, getattr(agent, name))
+    return cloned
+
+
 class ScheduledAgentExecutor:
     """Bridges ScheduleRunner + agent resolution for any consumer.
 
@@ -645,13 +687,27 @@ class ScheduledAgentExecutor:
                 elif current_session is None:
                     current_session = getattr(agent, "_session_id", None)
                 if session_id != current_session:
-                    raise RuntimeError(
-                        f"Session '{session_id}' is unavailable: agent "
-                        f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "
-                        "sessions. Use an agent configured with "
-                        "memory=MemoryConfig(session_id=...) for that session, or "
-                        "set session_target='isolated'."
-                    )
+                    # Copy the agent with all its tools, because an emptied list
+                    # would bring default tools back, and limit the copy instead.
+                    if _restore_tools is not None:
+                        _restore_tools()
+                        _restore_tools = None
+                    bound = cause = None
+                    try:
+                        bound = await asyncio.to_thread(_bind_to_session, agent, session_id)
+                    except Exception as e:
+                        logger.debug("Job '%s': no copy of the agent", job.id, exc_info=True)
+                        cause = e
+                    if bound is None:
+                        raise RuntimeError(
+                            f"Session '{session_id}' is unavailable: agent "
+                            f"'{getattr(job, 'agent_id', None) or 'default'}' cannot be "
+                            "copied for another session. Use an agent configured with "
+                            "memory=MemoryConfig(session_id=...) for that session, or "
+                            "set session_target='isolated'."
+                        ) from cause
+                    agent = bound
+                    self._apply_toolset_scope(agent)
 
             chat = agent.chat
             if session_target == "main":

@@ -16,10 +16,10 @@ CAPABILITIES = inspect.signature(bot._build_capabilities).parameters
 
 @pytest.mark.parametrize("command, handler, count", [
     ("run", "start_generic", 20),
-    ("telegram", "start_telegram", 30),
-    ("discord", "start_discord", 28),
-    ("slack", "start_slack", 25),
-    ("whatsapp", "start_whatsapp", 25),
+    ("telegram", "start_telegram", 31),
+    ("discord", "start_discord", 29),
+    ("slack", "start_slack", 26),
+    ("whatsapp", "start_whatsapp", 26),
     ("linear", "start_linear", 19),
     ("email", "start_email", 6),
     ("agentmail", "start_agentmail", 6),
@@ -40,6 +40,9 @@ def test_every_capability_option_is_handed_on(command, handler, count):
         elif "List" in str(param.annotation):
             args += [flag, name, flag, "other"]
             value = [name, "other"]
+        elif name == "voice_mode":  # takes only its own values
+            args += [flag, "match_inbound"]
+            value = "match_inbound"
         else:
             args += [flag, name]
             value = name

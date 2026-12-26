@@ -12,6 +12,7 @@ import type { Agent } from '../agent/simple';
 import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
 import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
@@ -124,6 +125,10 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare readonly lastUsed: Map<string, number>;
   private declare readonly work: Set<Promise<unknown>>;
   private declare store: PairingStore | undefined;
+  /** Fires when the bot stops, so that a failed answer is not sent again. */
+  private declare stopping: AbortController;
+  /** Ends each wait of {@link sleep}. One listener per wait on the signal makes Node 18 and 20 warn of a leak. */
+  private declare readonly waits: Set<() => void>;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
   private declare identified: Promise<void> | undefined;
@@ -138,8 +143,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     setHidden(this, {
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
-      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true,
+      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), stopping: new AbortController(), waits: new Set(),
+      finish: undefined, finished: undefined, identified: undefined, server: undefined, ownServer: true,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -212,9 +217,15 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (!this.finished) return;
     const finish = this.finish;
     this.finished = undefined;
-    await this.disconnect();
-    for (const key of [...this.active.keys()]) this.cancelTurns(key);
-    await this.idle();
+    this.stopping.abort();
+    for (const end of [...this.waits]) end();
+    try {
+      await this.disconnect();
+      for (const key of [...this.active.keys()]) this.cancelTurns(key);
+      await this.idle();
+    } finally {
+      this.stopping = new AbortController();
+    }
     finish?.();
   }
 
@@ -520,7 +531,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       replyTo: message.isGroup ? message.id : null,
       metadata: message.threadId ? { threadId: message.threadId } : null,
     });
-    if (!result.ok) void Logger.error(`${this.platform} bot: an answer could not be sent: ${result.error}`);
+    if (!result.ok) void Logger.error(`${this.platform} bot: an answer to chat ${message.chatId} could not be sent: ${result.error}`);
   }
 
   /** Python parity: `maxMessageLength` can lower the platform's own limit, not raise it. */
@@ -528,6 +539,23 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const limit = super.maxMessageLength;
     const own = this.config?.maxMessageLength ?? limit;
     return limit > 0 ? Math.min(limit, own > 0 ? own : limit) : own;
+  }
+
+  /** A platform can ask for minutes, which {@link stop} must not wait for. */
+  protected sleep(seconds: number): Promise<void> {
+    return new Promise((resolve) => {
+      const end = () => {
+        clearTimeout(timer);
+        this.waits.delete(end);
+        resolve();
+      };
+      const timer = setTimeout(end, timerDelay(seconds * 1000));
+      this.waits.add(end);
+    });
+  }
+
+  protected get stopSignal(): AbortSignal {
+    return this.stopping.signal;
   }
 
   classifyError(error: unknown): SendResult {
