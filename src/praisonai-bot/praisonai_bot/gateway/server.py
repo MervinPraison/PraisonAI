@@ -10494,11 +10494,24 @@ class WebSocketGateway:
             # that waits for a timeout must not delay a job, nor a long job a send.
             drains: Set[asyncio.Task] = set()
 
+            async def _send_kanban_outcomes() -> None:
+                try:
+                    from .kanban_delivery import deliver_outcomes
+
+                    await deliver_outcomes(self)
+                except Exception:
+                    logger.exception("Could not send kanban outcomes")
+
             async def _keep_draining() -> None:
+                kanban: Optional[asyncio.Task] = None
                 while True:
                     task = asyncio.create_task(self._drain_scheduled_outbox())
                     drains.add(task)
                     task.add_done_callback(drains.discard)
+                    if kanban is None or kanban.done():  # never two at the same time
+                        kanban = asyncio.create_task(_send_kanban_outcomes())
+                        drains.add(kanban)
+                        kanban.add_done_callback(drains.discard)
                     await asyncio.sleep(interval)
 
             drainer = asyncio.create_task(_keep_draining())
