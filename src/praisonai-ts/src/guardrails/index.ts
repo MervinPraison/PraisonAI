@@ -4,6 +4,7 @@
  * Python parity with praisonaiagents/guardrails module
  */
 
+import { setHidden } from '../utils/hidden';
 import { matchesRegex } from '../utils/matches-regex';
 
 export type GuardrailStatus = 'passed' | 'failed' | 'warning';
@@ -194,12 +195,16 @@ export class Guardrail {
     // Called on its own object: the check of an LLMGuardrail or another class needs `this`.
     this.check = (content, context) => config.check(content, context);
     this.onFail = config.onFail || 'block';
+    // What tells it from another one (`workflows/step-cache.ts`).
+    setHidden(this, { given: [config.check, (config as { criteria?: unknown }).criteria] });
   }
 
   async run(content: string, context?: GuardrailContext): Promise<GuardrailResult> {
     try {
       return readResult(await this.check(content, context), this.name);
     } catch (error: any) {
+      // No verdict: a spent budget ends the run, not only this answer.
+      if (error?.name === 'BudgetExceededError' && this.onFail === 'block') throw error;
       return {
         status: 'failed',
         message: `Guardrail error: ${error.message}`,

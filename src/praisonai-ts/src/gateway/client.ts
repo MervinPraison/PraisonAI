@@ -13,6 +13,7 @@
  * connects again, continues the session and receives what it missed.
  */
 import { backoff, openWebSocket, pause } from '../bots/socket';
+import { callAndForget } from '../utils/callback';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
@@ -25,8 +26,12 @@ export interface GatewayClientOptions {
   token?: string;
   /** Continue this session. */
   sessionId?: string;
-  /** `'viewer'` only watches the session `sessionId`, if the gateway lets others watch. */
-  role?: 'viewer';
+  /**
+   * How to take part in the session `sessionId` of somebody else, if the gateway lets others in:
+   * `'viewer'` only watches, `'member'` writes too. Questions of the others come to `onFrame` as
+   * `{ type: 'message', data: { content, sender } }`.
+   */
+  role?: 'viewer' | 'member';
   /**
    * A tool asks for approval, and this client's token may answer. Return true to allow it, false to
    * refuse. Anything else, or an error, leaves the answer to other operators, until the time is up.
@@ -51,6 +56,8 @@ export interface GatewayApprovalRequest {
   /** `low`, `medium`, `high` or `critical`. */
   riskLevel: string;
   sessionId?: string;
+  /** Asked before the gateway was restarted: the answer is recorded, and starts nothing. */
+  orphaned?: boolean;
   /** All of it in one sentence. */
   prompt: string;
 }
@@ -84,8 +91,12 @@ interface Request {
 export class GatewayClient {
   /** Known after `connect()`. Pass it to a new client to continue the conversation. */
   sessionId: string | undefined;
+  /** What this client is called in the frames of a session that several write in, such as `member-2`. */
+  sender: string | undefined;
   private declare readonly options: GatewayClientOptions;
   private declare socket: any;
+  /** Gets a member its place back after a dropped connection. */
+  private declare memberKey: string | undefined;
   private declare stopped: AbortController | undefined;
   /** Requests without an answer yet; turns of a session run in this order. */
   private readonly requests = new Map<string, Request>();
@@ -97,7 +108,7 @@ export class GatewayClient {
   private declare lost: Error | undefined;
 
   constructor(options: GatewayClientOptions) {
-    setHidden(this, { options, socket: undefined, stopped: undefined, lost: undefined });
+    setHidden(this, { options, socket: undefined, memberKey: undefined, stopped: undefined, lost: undefined });
     this.sessionId = options.sessionId;
   }
 
@@ -173,9 +184,9 @@ export class GatewayClient {
   }
 
   private async onApproval(request: Record<string, any>): Promise<void> {
-    const { request_id: requestId, tool_name: toolName = '', agent_name: agentName = '', risk_level: riskLevel = 'medium', session_id: sessionId, prompt } = request;
+    const { request_id: requestId, tool_name: toolName = '', agent_name: agentName = '', risk_level: riskLevel = 'medium', session_id: sessionId, orphaned, prompt } = request;
     try {
-      const allow = await this.options.onApproval?.({ requestId, toolName, agentName, riskLevel, sessionId, prompt, arguments: request.arguments ?? {} });
+      const allow = await this.options.onApproval?.({ requestId, toolName, agentName, riskLevel, sessionId, prompt, arguments: request.arguments ?? {}, ...(orphaned ? { orphaned } : {}) });
       if (typeof allow === 'boolean') this.approve(requestId, allow);
     } catch (error) {
       void Logger.error('Gateway client: onApproval failed, so the request was not answered:', error);
@@ -210,7 +221,12 @@ export class GatewayClient {
     this.stopped = undefined;
     this.lost = error;
     this.failAll(error);
-    if (error instanceof GatewayConnectError) this.options.onReconnectPaused?.(error.code, error.nextStep);
+    if (error instanceof GatewayConnectError) this.tell('onReconnectPaused', () => this.options.onReconnectPaused?.(error.code, error.nextStep));
+  }
+
+  /** A callback that fails must not end the program, or keep an answer from its request. */
+  private tell(name: string, callback: () => unknown): void {
+    callAndForget(callback, (error) => void Logger.error(`Gateway client: ${name} failed:`, error));
   }
 
   private failAll(error: Error): void {
@@ -235,6 +251,7 @@ export class GatewayClient {
       socket.onopen = () => socket.send(JSON.stringify({
         type: 'hello', agent_id: agentId, protocol_min: 1, protocol_max: 1, capabilities: ['streaming'],
         ...(role ? { role } : {}),
+        ...(this.memberKey ? { member_key: this.memberKey } : {}),
         ...(this.sessionId ? { session_id: this.sessionId, since: this.cursor } : {}),
       }));
       socket.onclose = (event: { code?: number }) => {
@@ -271,6 +288,8 @@ export class GatewayClient {
           greeted = Date.now();
           this.maxPayload = Number(frame.policy?.max_payload) || 0;
           this.sessionId = frame.session_id;
+          this.sender = frame.sender;
+          this.memberKey = frame.member_key;
           if (!frame.resumed) this.cursor = frame.cursor ?? 0;
           if (frame.resync_required) this.failAll(new Error('The connection was lost for too long, and the answer with it.'));
           this.socket = socket;
@@ -304,12 +323,14 @@ export class GatewayClient {
       if (cursor <= this.cursor) return;
       this.cursor = cursor;
     }
-    this.options.onFrame?.(event);
+    this.tell('onFrame', () => this.options.onFrame?.(event));
     if (event.type === 'server_request' && event.request?.kind === 'approval') void this.onApproval(event.request);
     if (event.type === 'token_stream') {
       // Python does not say which request it is: the first that waits is the one the agent works on.
-      const { content, request_id: id } = event.data;
-      (id ? this.requests.get(id) : this.requests.values().next().value)?.onToken?.(content);
+      // A sender says that several write here, so without an id it is somebody else's.
+      const { content, request_id: id, sender } = event.data;
+      const request: Request | undefined = id || sender ? this.requests.get(id) : this.requests.values().next().value;
+      this.tell('onToken', () => request?.onToken?.(content));
     }
     if (event.type === 'error') this.settle(event.request_id, new Error(`The gateway refused the message: ${event.message}`));
     if (event.type === 'aborted' || event.type === 'no_active_turn') this.onStopped(event);

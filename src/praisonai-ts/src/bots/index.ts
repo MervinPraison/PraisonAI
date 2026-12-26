@@ -14,3 +14,7 @@ export * from './protocols';
 export * from './base';
 export * from './config';
 export * from './bot';
+export {
+  DiscordApproval, SlackApproval, TelegramApproval,
+  type DiscordApprovalOptions, type SlackApprovalOptions, type TelegramApprovalOptions,
+} from './approvals';

@@ -76,7 +76,7 @@ contractCase('An answer cut at the token limit says so, with tools and without',
     for (const stream of [true, false]) {
       for (const tools of [[], [(function look(q: string) { return q; })]]) {
         const server = await serve(() => ({ text: 'Once upon', finish: 'length' }));
-        const a = agent(server, { llm, stream, tools });
+        const a = agent(server, { llm, stream, tools, outputContinuation: false });
         const answer = await a.chat('go');
         expect({ path, stream, tools: tools.length, answer, stop: a.lastStopReason }).toEqual({
           path, stream, tools: tools.length, answer: 'Once upon', stop: 'length_truncated',
