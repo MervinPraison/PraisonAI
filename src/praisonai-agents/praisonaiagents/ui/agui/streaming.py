@@ -8,6 +8,7 @@ import asyncio
 import contextvars
 import json
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Set
 
@@ -678,9 +679,11 @@ async def async_stream_agents_response(
             raise ValueError("Agents must have 'start' or 'astart' method")
         
         # A team returns this summary instead of an answer when a task failed.
-        if isinstance(result, dict) and "failed" in (result.get("task_status") or {}).values():
-            yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
-            return
+        if isinstance(result, dict):
+            task_status = result.get("task_status")
+            if isinstance(task_status, Mapping) and "failed" in task_status.values():
+                yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
+                return
         
         # Emit text message events with result
         yield TextMessageStartEvent(message_id=message_id, role="assistant")

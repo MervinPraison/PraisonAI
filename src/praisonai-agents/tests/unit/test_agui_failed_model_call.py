@@ -90,3 +90,18 @@ def test_a_refused_model_call_of_a_team_is_a_run_error(refusing_model):
     text, types = _post(AGUI(agents=AgentTeam(agents=[agent], tasks=[task])))
     assert types[-1] == "RUN_ERROR" and "RUN_FINISHED" not in types
     assert "host-7" not in text
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_custom_team_with_scalar_status_finishes(use_async):
+    class SyncTeam:
+        def start(self, _prompt):
+            return {"output": "all done", "task_status": "completed"}
+
+    class AsyncTeam:
+        async def astart(self, _prompt):
+            return {"output": "all done", "task_status": "completed"}
+
+    text, types = _post(AGUI(agents=AsyncTeam() if use_async else SyncTeam()))
+    assert types[-1] == "RUN_FINISHED" and "RUN_ERROR" not in types
+    assert "all done" in text
