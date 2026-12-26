@@ -1,0 +1,127 @@
+"""A streamed reply is stored once when auto_save names the agent's own session."""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.session import get_default_session_store
+from praisonaiagents.session.store import DefaultSessionStore
+
+
+class _Model(BaseHTTPRequestHandler):
+    """Answers "re: <prompt>", after one call of ``lookup`` if tools are offered."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.path.endswith("/chat/completions"):
+            self.send_error(404)  # LiteLLM may try /responses first
+            return
+        self.server.bodies.append(body)
+        # An image from a tool comes as a user message too, with a list as content.
+        turn = [m for m in body["messages"] if m["role"] != "user" or isinstance(m["content"], str)]
+        prompt = [m["content"] for m in turn if m["role"] == "user"][-1]
+        message, finish = {"role": "assistant", "content": f"re: {prompt}"}, "stop"
+        if prompt == "fail":
+            self.send_error(400)
+            return
+        if body.get("tools") and turn[-1]["role"] != "tool":
+            message, finish = {"role": "assistant", "content": None, "tool_calls": [
+                {"index": 0, "id": f"c{len(self.server.bodies)}", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{}"}}]}, "tool_calls"
+        base = {"id": "r", "created": 1, "model": body["model"]}
+        if body.get("stream"):
+            kind, chunks = "text/event-stream", [
+                {**base, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": end}]}
+                for delta, end in ((message, None), ({}, finish))]
+            data = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        else:
+            kind, data = "application/json", json.dumps({
+                **base, "object": "chat.completion",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+
+@pytest.fixture
+def bodies(monkeypatch, tmp_path):
+    http = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
+    http.bodies = []
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{http.server_address[1]}/v1")
+    yield http.bodies
+    http.shutdown()
+    http.server_close()
+
+
+def lookup() -> str:
+    """Look something up."""
+    return "found"
+
+
+def _agent(session, auto_save=None, llm="gpt-4o-mini", **kwargs):
+    return Agent(name="a", instructions="x", llm=llm, output="silent",
+                 memory=MemoryConfig(session_id=session, auto_save=auto_save or session), **kwargs)
+
+
+def _stored(session):
+    return [m["content"] for m in get_default_session_store().get_chat_history(session)]
+
+
+@pytest.mark.parametrize("llm", ["gpt-4o-mini", "openai/gpt-4o-mini"])
+@pytest.mark.parametrize("tools", [None, [lookup]], ids=["plain", "tool"])
+def test_each_streamed_turn_is_stored_once(bodies, tmp_path, llm, tools):
+    session = tmp_path.name
+    agent = _agent(session, llm=llm, tools=tools)
+    for prompt in ("one", "two"):
+        list(agent.iter_stream(prompt))
+    middle = ["", '"found"'] if tools else []  # the tool call and its result
+    assert _stored(session) == ["one", *middle, "re: one", "two", *middle, "re: two"]
+
+
+def test_streamed_and_plain_turns_mix_and_resume(bodies, tmp_path):
+    session = tmp_path.name
+    agent = _agent(session)
+    list(agent.start("one", stream=True))
+    agent.start("two")
+    list(agent.iter_stream("three"))
+    turns = ["one", "re: one", "two", "re: two", "three", "re: three"]
+    assert _stored(session) == turns
+    list(_agent(session).iter_stream("four"))  # a restarted agent sends every message once
+    assert [m["content"] for m in bodies[-1]["messages"] if m["role"] != "system"] == [*turns, "four"]
+
+
+def test_auto_save_still_writes_what_the_stream_did_not_store(bodies, tmp_path, monkeypatch):
+    session = tmp_path.name
+    list(_agent(session, auto_save=f"{session}-copy").iter_stream("one"))
+    assert _stored(session) == _stored(f"{session}-copy") == ["one", "re: one"]
+
+    session += "-refused"
+    agent = _agent(session)
+    list(agent.iter_stream("fail"))  # its prompt leaves the history again
+    list(agent.iter_stream("one"))
+    monkeypatch.setattr(DefaultSessionStore, "upsert_partial_assistant_message", lambda *a, **k: False)
+    list(agent.iter_stream("two"))
+    assert _stored(session) == ["fail", "one", "re: one", "two", "re: two"]
+
+
+def test_reply_after_a_tool_that_returns_an_image_is_stored_once(bodies, tmp_path):
+    def lookup() -> list:
+        """Take a picture."""
+        return [{"type": "text", "text": "pic"},
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}]
+
+    session = tmp_path.name
+    list(_agent(session, tools=[lookup]).iter_stream("one"))
+    assert _stored(session) == ["one", "", "pic", "re: one"]
