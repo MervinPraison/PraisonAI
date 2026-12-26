@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -54,6 +55,7 @@ from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._outbound_resilience import OutboundResilienceMixin
 from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
@@ -278,6 +280,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             done_emoji=self.config.done_emoji,
             scope=getattr(self.config, "ack_scope", "group-mentions"),
         )
+        self._debouncer = InboundDebouncer(debounce_ms=self.config.debounce_ms)
+        self._arrivals = itertools.count()  # Order in which messages came in
+        self._held_ids: Dict[str, None] = {}  # Latest messages that entered a burst
 
         # Web mode adapter (lazy initialized)
         self._web_adapter: Any = None
@@ -670,6 +675,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 await self._web_adapter.disconnect()
             except Exception as e:
                 logger.warning(f"Web adapter disconnect error: {e}")
+        self._debouncer.cancel_all()
         # Cancel pending background tasks
         for task in self._background_tasks:
             task.cancel()
@@ -753,6 +759,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
     async def _process_webhook_data(self, data: dict) -> None:
         """Process webhook data and route to appropriate handler."""
+        together: List[List[tuple]] = [[]]  # With debounce on: texts that can join, beside all else in order
         try:
             entry = data.get("entry", [])
             for e in entry:
@@ -764,14 +771,31 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
                     for msg in messages:
                         contact = contacts[0] if contacts else {}
-                        await self._handle_incoming_message(msg, contact, value)
+                        if self.config.debounce_ms > 0:
+                            text = (msg.get("text") or {}).get("body") or ""
+                            if msg.get("type", "text") == "text" and should_debounce_inbound(text):
+                                together.append([(msg, contact, value)])
+                            else:
+                                together[0].append((msg, contact, value))
+                        else:
+                            await self._handle_incoming_message(msg, contact, value)
         except Exception as e:
             logger.error(f"Error processing webhook data: {e}")
+
+        async def handle(messages: List[tuple]) -> None:
+            for args in messages:
+                try:
+                    await self._handle_incoming_message(*args)
+                except Exception as e:
+                    logger.error(f"Error processing webhook data: {e}")
+
+        await asyncio.gather(*map(handle, together))
 
     async def _handle_incoming_message(
         self, msg: dict, contact: dict, value: dict
     ) -> None:
         """Handle a single incoming WhatsApp message."""
+        arrival = next(self._arrivals)
         msg_type = msg.get("type", "text")
         sender_id = msg.get("from", "")
         msg_id = msg.get("id", "")
@@ -926,26 +950,63 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
         # Route to agent
         if self._agent and (content or attachments):
-            # Ack reaction - show processing indicator
-            # (scope-gated: quiet on ambient group chatter)
-            ack_ctx = None
-            if self._ack.enabled and self._ack.should_ack_message(bot_message):
-                async def _wa_react(emoji, **kw):
-                    try:
-                        await self.send_reaction(sender_id, msg_id, emoji)
-                    except Exception:
-                        pass
-                async def _wa_unreact(emoji, **kw):
-                    try:
-                        # WhatsApp doesn't have unreact, send empty reaction to clear
-                        await self.send_reaction(sender_id, msg_id, "")
-                    except Exception:
-                        pass
-                ack_ctx = await self._ack.ack(react_fn=_wa_react)
-            
+            hold = self.config.debounce_ms > 0 and should_debounce_inbound(
+                content, has_media=bool(attachments) or msg_type != "text"
+            )
+            if hold and msg_id:
+                # A turn records only the id of its burst's last message, so a
+                # redelivered one would run again, or take a new text down with it.
+                if msg_id in self._held_ids:
+                    return
+                self._held_ids[msg_id] = None
+                if len(self._held_ids) > 1024:
+                    del self._held_ids[next(iter(self._held_ids))]
+            async def _wa_react(emoji, **kw):
+                try:
+                    await self.send_reaction(sender_id, msg_id, emoji)
+                except Exception:
+                    pass
+            async def _wa_unreact(emoji, **kw):
+                try:
+                    # WhatsApp doesn't have unreact, send empty reaction to clear
+                    await self.send_reaction(sender_id, msg_id, "")
+                except Exception:
+                    pass
+            async def _start_ack():
+                # Ack reaction - show processing indicator
+                # (scope-gated: quiet on ambient group chatter)
+                if self._ack.enabled and self._ack.should_ack_message(bot_message):
+                    return await self._ack.ack(react_fn=_wa_react)
+                return None
+
+            held: List[str] = []
             try:
+                # Quoted before a burst is merged, so each message keeps its referent.
+                prompt = self._with_quote(bot_message, content)
+                if hold:
+                    # Side by side: a slow reaction must not keep a text out of its burst.
+                    ack_ctx, batch = await asyncio.gather(
+                        _start_ack(),
+                        join_burst(
+                            self._debouncer, self._session_mgr, (sender_id,), prompt,
+                            item=(arrival, prompt, msg_id),
+                            user_id=sender_id, chat_id=sender_id, message_id=msg_id,
+                            account=getattr(self.config, "account", "default"),
+                        ),
+                    )
+                    if batch is None:
+                        # A later message of the burst carries this text in its turn.
+                        if ack_ctx:
+                            await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
+                        return
+                    # A slow message handler may have let a later text pass.
+                    items = sorted(batch.items)
+                    prompt = "\n".join(text for _, text, _ in items)
+                    held = [held_id for *_, held_id in items]
+                else:
+                    ack_ctx = await _start_ack()
                 response = await self._session_mgr.chat(
-                    self._agent, sender_id, self._with_quote(bot_message, content),
+                    self._agent, sender_id, prompt,
                     chat_id=sender_id,
                     user_name=sender.display_name or "",
                     message_id=msg_id,
@@ -965,6 +1026,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
             except Exception as e:
                 logger.error(f"Agent chat error: {e}")
+                # Like without debounce, a message delivered again after this may retry.
+                for held_id in held:
+                    self._held_ids.pop(held_id, None)
                 await self.send_message(sender_id, failure_reply_text(e))
             finally:
                 # Inbound media is cached to temp files for this turn only;

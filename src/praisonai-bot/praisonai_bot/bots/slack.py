@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ from ._streaming import (
     DraftStreamer,
     build_streaming_config,
 )
-from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._ack import AckReactor
 from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
 from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
@@ -150,18 +151,31 @@ def _slack_conversation_id(event: Dict[str, Any]) -> str:
     return f"{channel}:{thread}" if channel and thread else channel
 
 
+# Without the variation selector (U+FE0F) that some of them are typed with.
 _SLACK_EMOJI_NAMES = {
-    "🤔": "thinking_face",
-    "⏳": "hourglass",
-    "🔧": "wrench",
-    "✅": "white_check_mark",
-    "❌": "x",
+    "🤔": "thinking_face", "⏳": "hourglass", "⌛": "hourglass", "🔧": "wrench",
+    "✅": "white_check_mark", "✔": "heavy_check_mark", "☑": "ballot_box_with_check",
+    "❌": "x", "⚠": "warning", "🚫": "no_entry_sign", "🛑": "octagonal_sign",
+    "👀": "eyes", "👍": "+1", "👎": "-1", "👌": "ok_hand", "👋": "wave", "🙏": "pray",
+    "👏": "clap", "🙌": "raised_hands", "💪": "muscle", "🤝": "handshake", "🫡": "saluting_face",
+    "🤖": "robot_face", "🧠": "brain", "💭": "thought_balloon", "💬": "speech_balloon",
+    "🔍": "mag", "🔎": "mag_right", "⚙": "gear", "🛠": "hammer_and_wrench", "✍": "writing_hand",
+    "📝": "memo", "🔄": "arrows_counterclockwise", "⏱": "stopwatch", "🕐": "clock1",
+    "⚡": "zap", "🔥": "fire", "🚀": "rocket", "✨": "sparkles", "⭐": "star", "💡": "bulb",
+    "🎉": "tada", "🏁": "checkered_flag", "💯": "100", "❤": "heart", "😊": "blush",
+    "🟡": "large_yellow_circle", "🟢": "large_green_circle", "🔴": "red_circle",
 }
 
 
+@lru_cache(maxsize=256)  # so an emoji without a name is reported once, not per message
 def _slack_emoji_name(emoji: str) -> str:
     """Slack's name for a common Unicode emoji, or *emoji* without its colons."""
-    return _SLACK_EMOJI_NAMES.get(emoji) or emoji.strip(":")
+    name = _SLACK_EMOJI_NAMES.get(emoji.replace("\ufe0f", "")) or emoji.strip(":")
+    if re.search(r"[^\w:+-]", name):
+        logger.warning(
+            "Slack may refuse the reaction %r: write its Slack name instead, for example eyes for 👀", emoji
+        )
+    return name
 
 
 class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
@@ -800,6 +814,8 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 record_passive_group_message(self, bot_message)
 
             if should_respond and self._agent:
+                if self.config.debounce_ms > 0 and not self._slack_claim_turn(event):
+                    return
                 channel_id = event.get("channel", "")
                 msg_ts = event.get("ts", "")
                 
@@ -828,7 +844,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     async def _slack_react(emoji, **kw):
                         try:
                             # Slack uses emoji names without colons
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_add(
                                 channel=channel_id,
                                 timestamp=msg_ts,
@@ -838,7 +854,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                             pass  # Reactions may fail silently
                     async def _slack_unreact(emoji, **kw):
                         try:
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_remove(
                                 channel=channel_id,
                                 timestamp=msg_ts,
@@ -855,7 +871,12 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         text, has_media=bool(event.get("files"))
                     ):
                         key = (user_id, channel_id, event.get("thread_ts"))
-                        batch = await self._debouncer.debounce(key, text)
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, text,
+                            user_id=user_id, chat_id=str(channel_id),
+                            message_id=event.get("ts", ""),
+                            account=getattr(self.config, "account", "default"),
+                        )
                         if batch is None:
                             # Superseded by a later message in the same
                             # burst: that caller's single turn already
@@ -980,6 +1001,13 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             if not admission.admit:
                 logger.debug(f"@mention not run: {admission.reason_code}")
                 return
+
+            if self._agent and self.config.debounce_ms > 0:
+                # The ``message`` event of this mention joins the burst. This one
+                # answers only when that event does not come.
+                await asyncio.sleep(self.config.debounce_ms / 1000)
+                if not self._slack_claim_turn(event):
+                    return
 
             if self._agent:
                 try:
@@ -1583,6 +1611,21 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             seen[key] = None
             if len(seen) > 1024:
                 del seen[next(iter(seen))]
+
+    def _slack_claim_turn(self, event: Dict[str, Any]) -> bool:
+        """Whether this is the first event for its message.
+
+        With debounce on, the session sees only the id of a burst's last
+        message, so it cannot tell that an earlier one was already answered.
+        """
+        key = _slack_message_key(event)
+        seen = self.__dict__.setdefault("_slack_turns_seen", {})
+        if key[1] and key in seen:
+            return False
+        seen[key] = None
+        if len(seen) > 1024:
+            del seen[next(iter(seen))]
+        return True
 
     def _slack_bot_turn_allowed(self, event: Dict[str, Any]) -> bool:
         """Admit a bot-authored event, counting each Slack message once.
