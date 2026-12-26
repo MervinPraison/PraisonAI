@@ -5,6 +5,7 @@
  * streamable HTTP, and the older SSE at `/sse`. A plain JSON-RPC POST without a
  * session is answered with one JSON document.
  */
+import { webcrypto } from 'crypto';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -127,6 +128,8 @@ export async function startHttpHost(options: HttpHostOptions): Promise<HttpHost>
 
   async function startSession(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
     if (full(res)) return;
+    // The SDK's transport uses the global `crypto`, which Node 18 does not have.
+    globalThis.crypto ??= webcrypto as Crypto;
     const { StreamableHTTPServerTransport: Transport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
     const transport = new Transport({
       sessionIdGenerator: () => randomUUID(),

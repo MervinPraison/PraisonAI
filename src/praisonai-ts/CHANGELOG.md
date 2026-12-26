@@ -2,6 +2,10 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- `MCPServer` and `serveAgents()` over HTTP work on Node 18: clients got `crypto is not defined`.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
