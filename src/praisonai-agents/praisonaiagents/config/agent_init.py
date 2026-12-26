@@ -1127,17 +1127,19 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
     """Raised when distinct Python callables share an advertised tool name."""
 
 
-def _tool_code(tool):
-    """The code object that *tool* runs, also behind ``tool()``, a partial or a callable object."""
+def _tool_function(tool):
+    """The function that *tool* runs, also behind ``tool()``, a partial or a callable object, and what partials bind."""
     from functools import partial
     from inspect import unwrap
 
     run = unwrap(getattr(tool, "_func", None) or getattr(type(tool), "run", None) or tool)
+    bound = []
     while isinstance(run, partial):
+        bound += run.args, run.keywords
         run = unwrap(run.func)
     if not hasattr(run, "__code__"):
         run = unwrap(type(run).__call__)
-    return getattr(run, "__code__", None)
+    return run, bound
 
 
 def _same_tool(first, second):
@@ -1146,14 +1148,25 @@ def _same_tool(first, second):
     ``f`` and ``tool(f)`` with equal settings do, and so does a tool of a file that the command
     line loads twice: its code is equal then, but not the same object.
     """
+    import re
+
     from ..tools.schema import _TOOL_SETTINGS
 
+    settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
     if (getattr(first, "_func", None) or first) == (getattr(second, "_func", None) or second):
-        settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
         one, other = (getattr(tool, "__dict__", {}) for tool in (first, second))
         return all(one.get(key) == other.get(key) for key in settings)
-    one, other = _tool_code(first), _tool_code(second)
-    return one is not other and one == other and one.co_filename == other.co_filename
+
+    def configuration(tool):
+        # As text without addresses and the module's name: objects of two loads are never equal.
+        run, bound = _tool_function(tool)
+        values = [getattr(tool, "__dict__", {}).get(key) for key in settings]
+        text = repr([values, run.__defaults__, run.__kwdefaults__, bound])
+        return re.sub(r" at 0x\w+", "", text).replace(str(run.__module__), "")
+
+    one, other = (getattr(_tool_function(tool)[0], "__code__", None) for tool in (first, second))
+    return (one is not other and one == other and one.co_filename == other.co_filename
+            and configuration(first) == configuration(second))
 
 
 def _deduplicate_python_tools(tools, agent_name):
@@ -1206,7 +1219,7 @@ def _deduplicate_python_tools(tools, agent_name):
                 unique[index] = tool
     for name in sorted(clashes):
         kept = names[name][1]
-        code = _tool_code(kept)
+        code = getattr(_tool_function(kept)[0], "__code__", None)
         logger.warning(
             "Agent %r has more than one tool named %r. Only one of them runs: the %s%s. Rename the others, for "
             "example with tool(func, name=...): a later release will refuse two tools with one name.",

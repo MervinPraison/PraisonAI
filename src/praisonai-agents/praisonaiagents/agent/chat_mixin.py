@@ -2101,7 +2101,7 @@ class ChatMixin:
         # Only declared tools: never globals() or __main__, which execution
         # refuses too (see ToolExecutionMixin._execute_tool_impl).
         for tool in _offered_first(self.tools, name):
-            if callable(tool) and getattr(tool, '__name__', '') == name:
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
                 return tool
         return None
 

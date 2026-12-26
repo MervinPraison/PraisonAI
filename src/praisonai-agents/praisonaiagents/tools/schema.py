@@ -534,29 +534,36 @@ def _named_function(tool: Any) -> Any:
     except Exception as e:  # noqa: BLE001 - evaluates the author's text; the signature has the raw ones
         logger.debug("Could not resolve the type hints of tool %r: %s", name, e)
         annotations = {}
+    # The model names every argument, also one that the callable takes by position only.
+    by_position = any(p.kind is p.POSITIONAL_ONLY for p in signature.parameters.values())
     signature = signature.replace(parameters=[
-        p.replace(annotation=annotations.get(p.name, p.annotation))
+        p.replace(annotation=annotations.get(p.name, p.annotation),
+                  kind=p.POSITIONAL_OR_KEYWORD if p.kind is p.POSITIONAL_ONLY else p.kind)
         for p in signature.parameters.values() if p.name not in fixed
     ])
 
-    def check(args, kwargs):
-        signature.bind(*args, **kwargs)
+    def checked(args, kwargs):
+        given = signature.bind(*args, **kwargs)
+        if by_position:
+            given.apply_defaults()  # one that is left out would end the arguments by position
+            args, kwargs = given.args, given.kwargs
         if not fixed:
-            return
+            return args, kwargs
         # bind() lets these through when the function takes **kwargs. Approval reads "Action=" as "action".
         from ..approval.utils import match_name
         bound = {match_name(name) for name in fixed}
         for name in kwargs:
             if name not in signature.parameters and match_name(name) in bound:
                 raise TypeError(f"got an unexpected keyword argument {name!r}")
+        return args, kwargs
 
     if inspect.iscoroutinefunction(owner):
         async def call(*args, **kwargs):
-            check(args, kwargs)
+            args, kwargs = checked(args, kwargs)
             return await tool(*args, **kwargs)
     else:
         def call(*args, **kwargs):
-            check(args, kwargs)
+            args, kwargs = checked(args, kwargs)
             return tool(*args, **kwargs)
 
     function = getattr(inner, "__func__", inner)

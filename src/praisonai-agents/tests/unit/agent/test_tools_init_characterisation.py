@@ -11,6 +11,8 @@ import functools
 import gc
 import importlib.util
 import logging
+import operator
+import shutil
 import sys
 import weakref
 from typing import Optional
@@ -183,6 +185,42 @@ def test_tools_of_a_file_loaded_twice_are_kept_once(tool_registry, tmp_path, cap
     agent = make(tools=["search", first.notes, first.upper, second.search, second.notes, second.upper])
     assert agent.tools == [first.search, first.notes, first.upper]
     assert not _clashes(caplog)
+
+
+CONFIGURED_FILE = """
+import enum
+import functools
+from praisonaiagents import tool
+
+class Mode(enum.Enum):
+    FAST = 1
+
+class Limits:
+    pass
+
+def guard(*args, **kwargs):
+    return True
+
+@tool(input_guardrails=[guard], availability=lambda: (True, ""), restart_safe={restart_safe})
+def search(query: str, mode=Mode.FAST, limits=Limits(), missing=object(), kind=Limits, *, limit={limit}) -> str:
+    return query
+
+bound = functools.partial(search._func, {bound!r})
+"""
+
+
+@pytest.mark.parametrize("name, changed", [
+    ("search", {}), ("bound", {}),
+    ("search", {"limit": 2}), ("search", {"restart_safe": True}), ("bound", {"bound": "b"}),
+])
+def test_other_defaults_or_settings_in_a_second_load_are_logged(tool_registry, tmp_path, caplog, name, changed):
+    path, tools = tmp_path / "local_tools.py", []
+    for load, values in enumerate(({}, changed)):
+        path.write_text(CONFIGURED_FILE.format(**{"limit": 1, "restart_safe": False, "bound": "a", **values}))
+        shutil.rmtree(tmp_path / "__pycache__", ignore_errors=True)  # it would hide a change in the same second
+        tools.append(getattr(_load(path, f"userload::{load}"), name))
+    assert len(make(tools=tools).tools) == 1
+    assert len(_clashes(caplog)) == (1 if changed else 0)
 
 
 @pytest.mark.parametrize("name", ["search", "notes", "upper"])
@@ -361,6 +399,24 @@ def test_named_partial_does_not_take_the_calls_of_its_function(tool_registry):
     assert agent.execute_tool("add_one", {"b": 3}) == 4
 
 
+@pytest.mark.parametrize("wrap", [lambda func: func, lambda func: tool(func, name="scale")], ids=["plain", "tool()"])
+def test_parameters_by_position_only_can_be_called_by_name(tool_registry, wrap):
+    def scale(factor: int, value: int = 5, extra: int = 7, /, *, plus: int = 0, **more):
+        return factor, value, extra, plus, more
+
+    agent, offered = _both_formats([wrap(functools.partial(scale, 2)), functools.partial(operator.add, 1)])
+    assert list(offered["scale"]["parameters"]["properties"]) == ["value", "extra", "plus"]
+    for name, arguments, expected in (
+        ("add", {"b": 3}, 4),
+        ("scale", {"value": 3}, (2, 3, 7, 0, {})),
+        ("scale", {"extra": "3", "plus": 1}, (2, 5, 3, 1, {})),
+    ):
+        agent = make(tools=agent.tools)  # an agent refuses a call that it has seen too often
+        assert agent.execute_tool(name, dict(arguments)) == expected
+        assert asyncio.run(agent.execute_tool_async(name, dict(arguments))) == expected
+    assert "factor" in agent.execute_tool("scale", {"factor": 9})["error"]
+
+
 def _says(answer, parameter):
     """A function named ``search`` with one parameter."""
     scope = {}
@@ -406,8 +462,23 @@ def test_renamed_tool_does_not_take_the_calls_of_another_one(tool_registry, mode
     assert llm._validate_and_filter_ollama_arguments("search", {"b": "2", "c": "3"}, [definition, *tools]) == {"c": "3"}
 
 
+@pytest.mark.parametrize("offered_first", [False, True])
+def test_schema_for_a_name_is_of_the_tool_that_runs(tool_registry, offered_first):
+    def find(b: str) -> str:
+        return "second"
+
+    tools = [tool(_says("first", "a"), name="search_a"), tool(find, name="search")]
+    agent = make(tools=tools[::-1] if offered_first else tools)
+    (offered,) = agent._format_tools_for_completion(["search"])
+    assert offered["function"]["name"] == "search"
+    assert list(offered["function"]["parameters"]["properties"]) == ["b"]
+    assert agent.execute_tool("search", {"b": "x"}) == "second"
+
+
 def test_function_name_still_finds_a_renamed_tool(tool_registry):
     agent = make(tools=[tool(_says("first", "a"), name="search_a")])
+    (offered,) = agent._format_tools_for_completion(["search"])
+    assert list(offered["function"]["parameters"]["properties"]) == ["a"]
     assert agent.execute_tool("search", {"a": "x"}) == "first"
     assert asyncio.run(agent.execute_tool_async("search", {"a": "x"})) == "first"
     assert agent._canonical_tool_name("search") == "search_a"
@@ -446,7 +517,7 @@ def test_setting_given_to_tool_wins_over_the_one_of_the_object(tool_registry):
     assert "stricter" in str(make(tools=[strict]).execute_tool("Guarded", {"b": 3}))
 
 
-def test_function_keeps_its_own_settings_unless_tool_is_given_others():
+def test_function_keeps_its_own_settings_unless_tool_is_given_others(tool_registry):
     def ping() -> str:
         return "pong"
 
