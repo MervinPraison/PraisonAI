@@ -892,6 +892,20 @@ class TestPromptFileRouting(unittest.TestCase):
                 self.assertIn("legacy engine", notice)
                 self.assertNotIn("None", notice)
 
+    def test_jsonl_or_resume_with_a_file_stays_on_legacy(self):
+        # ``run`` would answer in plain text, and refuse ``--resume`` with a file.
+        for argv in (
+            ["read this", "-f", "input.txt", "--output", "jsonl"],
+            ["read this", "--file", "input.txt", "--output=jsonl"],
+            ["--file", "input.txt", "--output", "jsonl"],
+            ["read this", "-f", "input.txt", "--resume", "abc"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._dispatch(argv, self.VALUE_OPTS | {"--resume"}),
+                    ("legacy", argv),
+                )
+
     def test_run_without_file_option_keeps_legacy(self):
         # An older praisonai-code: ``run`` has no ``--file``.
         older = self.VALUE_OPTS - {"--file"}

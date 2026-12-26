@@ -439,6 +439,14 @@ def _looks_like_bare_prompt(argv, first_cmd):
     colliding = _LEGACY_COLLIDING_SHORT_OPTS
     if "--file" in supported:
         colliding = colliding - {"-f"}
+        # Two options with a file work only on legacy: ``--resume <session>``, which
+        # on ``run`` is a durable run, and ``--output jsonl``, which ``run`` ignores.
+        if _has_prompt_file(argv) and (
+            "--resume" in flags
+            or "--output=jsonl" in argv
+            or ("--output", "jsonl") in zip(argv, argv[1:])
+        ):
+            return False
     if any(flag in colliding for flag in flags):
         return False
     # All flags must be run-supported; a single unrecognised flag → legacy.
