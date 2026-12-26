@@ -175,7 +175,11 @@ class BotCapabilities:
     session_id: Optional[str] = None
     user_id: Optional[str] = None
     streaming_config: Optional[StreamingConfig] = None
-    
+
+    # Voice replies
+    voice_mode: Optional[str] = None  # off, always, match_inbound; wins over auto_tts
+    voice: Optional[Any] = None  # The channel's ``voice:`` block; wins over the options
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         return {
@@ -200,6 +204,8 @@ class BotCapabilities:
             "tts_voice": self.tts_voice,
             "tts_model": self.tts_model,
             "auto_tts": self.auto_tts,
+            "voice_mode": self.voice_mode,
+            "voice": self.voice,
             "stt": self.stt,
             "stt_model": self.stt_model,
             "stream": self.stream,
@@ -321,8 +327,12 @@ class BotHandler:
             access={k: v for k in ACCESS_KEYS if (v := getattr(channel, k, None)) not in (None, [])},
             allow_bots=bool(getattr(channel, "allow_bots", False)),
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
+            # Only the written keys: the default ``enabled: False`` would switch
+            # off a block that sets just ``mode``.
+            voice=channel.voice.model_dump(exclude_unset=True) if channel.voice is not None
+            else (channel.model_extra or {}).get("tts"),
         )
-        
+
         streaming = channel.streaming
         if capabilities.stream and streaming and (
             platform in ("telegram", "discord", "slack")
@@ -1054,6 +1064,14 @@ class BotHandler:
             kwargs["bot_loop_protection"] = dict(capabilities.bot_loop_protection)
         if capabilities.stt_model:  # --stt-model also picks the voice note model
             kwargs.setdefault("metadata", {})["stt"] = {"model": capabilities.stt_model}
+        voice = capabilities.voice
+        mode = capabilities.voice_mode or ("always" if capabilities.auto_tts else None)
+        if voice is None and mode:
+            voice = {"mode": mode, "voice": capabilities.tts_voice}
+            if capabilities.tts_model:
+                voice["model"] = capabilities.tts_model
+        if voice is not None:  # read by ``resolve_tts_config``
+            kwargs.setdefault("metadata", {})["voice"] = voice
         return kwargs
 
     @classmethod
@@ -1429,6 +1447,8 @@ class BotHandler:
 
 def _add_capability_args(parser) -> None:
     """Add capability arguments to a parser."""
+    from praisonai_bot.bots._tts import MODE_ALWAYS, MODE_MATCH_INBOUND, MODE_OFF, _coerce_mode
+
     # Agent configuration
     parser.add_argument("--agent", help="Path to agent YAML configuration file")
     parser.add_argument("--recipe", help="Recipe name to execute as the bot")
@@ -1473,6 +1493,9 @@ def _add_capability_args(parser) -> None:
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
     parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
+    parser.add_argument("--voice-mode", type=lambda v: _coerce_mode(v, v),
+                        choices=[MODE_OFF, MODE_ALWAYS, MODE_MATCH_INBOUND],
+                        help="When to also reply by voice (overrides --auto-tts)")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
 
@@ -1501,6 +1524,7 @@ def _build_capabilities_from_args(args) -> BotCapabilities:
         tts_voice=getattr(args, "tts_voice", "alloy"),
         tts_model=getattr(args, "tts_model", None),
         auto_tts=getattr(args, "auto_tts", False),
+        voice_mode=getattr(args, "voice_mode", None),
         stt=getattr(args, "stt", False),
         stt_model=getattr(args, "stt_model", None),
         session_id=getattr(args, "session_id", None),
