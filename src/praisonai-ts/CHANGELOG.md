@@ -157,6 +157,13 @@ What changed in each release of the `praisonai` npm package.
 - A second `praisonai-ts gateway start` on the same address names the process that has it. In a
   folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ### Behaviour changes in 1.15.0
 
 - **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
