@@ -2798,6 +2798,11 @@ class ToolExecutionMixin:
                         break
         return final
 
+    def _turn_has_stop_notice(self):
+        """Use the guardrail's verdict, not the wording of a possible model reply."""
+        turn = _active_turn_cancel.get()
+        return bool(turn and turn[0] is self and len(turn) > 2 and turn[2].get("notice"))
+
     def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True):
         """Run loop-agnostic after-agent side effects (no ``await`` inside).
 
@@ -2807,7 +2812,7 @@ class ToolExecutionMixin:
         boundary.
         """
         # Auto-memory extraction (opt-in via MemoryConfig(auto_memory=True))
-        if response and process_auto_memory:
+        if response and process_auto_memory and not self._turn_has_stop_notice():
             prompt_str = _memory_prompt_text(prompt)
             if getattr(self, "_auto_memory", False):
                 self._process_auto_memory(prompt_str, str(response))
@@ -2917,7 +2922,7 @@ class ToolExecutionMixin:
             results = await self._hook_runner.execute(HookEvent.AFTER_AGENT, after_agent_input)
             response = self._apply_after_agent_results(response, after_agent_input, results)
 
-        if response and getattr(self, '_memory_instance', None):
+        if response and getattr(self, '_memory_instance', None) and not self._turn_has_stop_notice():
             prompt_str = _memory_prompt_text(prompt)
             if getattr(self, '_auto_memory', False):
                 await asyncio.to_thread(self._process_auto_memory, prompt_str, str(response))

@@ -133,6 +133,42 @@ def test_sync_tool_preserves_normalized_caller_key(decorated):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sync-error", "async-error", "cancel"])
+async def test_unanswered_prompt_is_not_replayed_on_resume(tmp_path, outcome):
+    entered = asyncio.Event()
+
+    class InterruptedClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if messages[-1]["content"] == "Discard this":
+                if outcome == "cancel":
+                    entered.set()
+                    await asyncio.Event().wait()
+                raise RuntimeError("model failed")
+            return await super().acreate_completion(messages, **kwargs)
+
+    as_async = outcome != "sync-error"
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(InterruptedClient(_response("Saved")), "resume", store)
+    assert await _chat(agent, "Keep this", as_async) == "Saved"
+    if outcome == "cancel":
+        pending = asyncio.create_task(_chat(agent, "Discard this", True))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        assert await _chat(agent, "Discard this", as_async) is None
+    assert [m["content"] for m in agent.chat_history] == ["Keep this", "Saved"]
+
+    client = _ScriptedClient(_response("Done"))
+    resumed = _agent(client, "resume", DefaultSessionStore(session_dir=str(tmp_path)))
+    assert await _chat(resumed, "Continue", as_async) == "Done"
+    assert [m["content"] for m in client.requests[-1] if m["role"] == "user"] == [
+        "Keep this", "Continue",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
 async def test_tool_history_survives_followup_and_resume(tmp_path, as_async):
     client = _ScriptedClient(
