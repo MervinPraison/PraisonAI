@@ -43,6 +43,10 @@ _SESSION_STOPS = {
     "agent.session.failed": "failed",
     "agent.session.expired": "expired",
     "agent.session.budget_reached": "reached its budget",
+}
+# Events after which the prompt gets no answer, but the turn may still be running.
+_RUN_STOPS = {
+    "agent.session.environment.failed": "lost its environment",
     "error": "reported an error",
 }
 
@@ -58,7 +62,7 @@ def _get(source: Any, name: str) -> Any:
 
 def _reason(event: Any) -> str:
     """Return ``": <why>"`` for an event that ends a run, or an empty string."""
-    for source in (event, _get(event, "turn"), _get(event, "session")):
+    for source in (event, *(_get(event, name) for name in ("turn", "session", "environment"))):
         error = _get(source, "error")
         if error:
             return f": {_get(error, 'message') or error}"
@@ -174,7 +178,10 @@ class OpenAIHostedAgent(ManagedBackendBase):
         session_id = self._session_id
         if session_id:
             return session_id
-        sessions = self._sessions()
+        self._sessions()  # reports an SDK without the Agents API
+        # No retry: OpenAI does not deduplicate this call, so a retry could leave a
+        # second, billed session behind.
+        sessions = self._get_client().with_options(max_retries=0).beta.agents.sessions
         with self._resource_lock:
             session_id = self._session_id
             if not session_id:
@@ -211,6 +218,7 @@ class OpenAIHostedAgent(ManagedBackendBase):
                 raise self._busy(session_id, status)
             # Streams do not replay: open it before sending.
             with sessions.events.stream(session_id) as stream:
+                events = iter(stream)
                 yield ""
                 running = True
                 self._send(session_id, {
@@ -219,15 +227,14 @@ class OpenAIHostedAgent(ManagedBackendBase):
                 })
                 main_turn = None
                 answered: Set[tuple] = set()
-                for event in stream:
+                for event in events:
                     kind = _get(event, "type")
                     turn_id = _get(event, "turn_id") or _get(_get(event, "turn"), "id")
                     text = ""
-                    if kind in _SESSION_STOPS:
-                        running = False
-                        raise OpenAIHostedAgentError(
-                            f"OpenAI session {session_id} {_SESSION_STOPS[kind]}{_reason(event)}"
-                        )
+                    if kind in _SESSION_STOPS or kind in _RUN_STOPS:
+                        running = kind in _RUN_STOPS
+                        why = _SESSION_STOPS.get(kind) or _RUN_STOPS[kind]
+                        raise OpenAIHostedAgentError(f"OpenAI session {session_id} {why}{_reason(event)}")
                     if kind == "agent.session.requires_action":
                         for action in _get(_get(event, "session"), "required_actions") or []:
                             key = (_get(action, "type"), _get(action, "turn_id"),
@@ -245,9 +252,11 @@ class OpenAIHostedAgent(ManagedBackendBase):
                     elif main_turn is not None and turn_id == main_turn:
                         if kind == "agent.session.turn.completed":
                             running = False
+                            self._wait_until_idle(events)
                             return
                         if kind in ("agent.session.turn.failed", "agent.session.turn.cancelled"):
                             running = False
+                            self._wait_until_idle(events)
                             raise OpenAIHostedAgentError(
                                 f"OpenAI turn {turn_id} was {kind.rsplit('.', 1)[1]}{_reason(event)}"
                             )
@@ -262,6 +271,21 @@ class OpenAIHostedAgent(ManagedBackendBase):
                 self._cancel(session_id)
             with self._resource_lock:
                 self._active.discard(session_id)
+
+    @staticmethod
+    def _wait_until_idle(events: Iterator[Any]) -> None:
+        """Read on after the main turn ended, until the session takes a new prompt.
+
+        The session turns idle a moment after its turn ends. The result of the turn is
+        known by now, so a lost connection does not change it.
+        """
+        try:
+            for event in events:
+                kind = _get(event, "type")
+                if kind in ("agent.session.idle", "agent.session.requires_action") or kind in _SESSION_STOPS:
+                    return
+        except Exception as exc:
+            logger.debug("[openai-hosted] stream ended before the session was idle: %s", exc)
 
     def _cancel(self, session_id: str) -> None:
         """Best-effort cancel, for a run that has already failed or lost its caller."""

@@ -86,7 +86,9 @@ class FakeSessions:
 
 def _agent(sessions, **kwargs):
     managed = OpenAIHostedAgent(api_key="test-key", **kwargs)
-    managed._client = Event(beta=Event(agents=Event(sessions=sessions)))
+    client = Event(beta=Event(agents=Event(sessions=sessions)), options=[])
+    client.with_options = lambda **options: client.options.append(options) or client
+    managed._client = client
     return managed
 
 
@@ -174,6 +176,13 @@ def test_option_that_would_have_no_effect_is_refused(config):
 
 
 # -- Sessions ----------------------------------------------------------------
+
+def test_session_is_created_without_retries():
+    managed = _agent(FakeSessions(_answer(), _answer()))
+    _run("execute", managed)
+    _run("execute", managed)
+    assert managed._client.options == [{"max_retries": 0}]
+
 
 @both
 def test_new_session_then_continued(how):
@@ -375,6 +384,48 @@ def test_run_that_did_not_complete_raises(ending, reason):
     with pytest.raises(OpenAIHostedAgentError, match=reason):
         _run("execute", managed)
     assert _run("execute", managed) == "done"  # the failed run no longer blocks the session
+
+
+@pytest.mark.parametrize("ending, reason", [
+    (Event(type="agent.session.environment.failed", turn_id="main",
+           environment=Event(error=Event(message="setup failed"))), "lost its environment: setup failed"),
+    (Event(type="error", error=Event(message="server")), "reported an error: server"),
+])
+def test_run_without_an_answer_is_cancelled(ending, reason):
+    sessions = FakeSessions([_turn("created"), ending, _text("never read")])
+    with pytest.raises(OpenAIHostedAgentError, match=reason):
+        _run("execute", _agent(sessions))
+    assert sessions.replies() == [{"type": CANCEL}]
+
+
+@pytest.mark.parametrize("ending", ["completed", "failed", "cancelled"])
+def test_run_ends_when_the_session_is_idle_again(ending):
+    def events():
+        sessions.status = "in_progress"
+        yield from [_turn("created"), _text("one"), _turn(ending), _text("late")]
+        sessions.status = "idle"
+        yield Event(type="agent.session.idle")
+        raise AssertionError("read past the end of the run")
+
+    sessions = FakeSessions(events(), _answer("two"))
+    managed = _agent(sessions)
+    if ending == "completed":
+        assert _run("execute", managed) == "one"
+    else:
+        with pytest.raises(OpenAIHostedAgentError, match=ending):
+            _run("execute", managed)
+    assert _run("execute", managed) == "two"
+    assert sessions.replies() == []
+
+
+def test_answer_survives_a_connection_lost_after_the_turn():
+    def events():
+        yield from _answer()
+        raise ConnectionError("reset")
+
+    sessions = FakeSessions(events())
+    assert _run("execute", _agent(sessions)) == "done"
+    assert sessions.replies() == []
 
 
 def test_lost_connection_cancels_the_run():
