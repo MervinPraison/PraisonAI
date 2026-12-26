@@ -1330,6 +1330,30 @@ class TestRunTyperArgvRestoration(unittest.TestCase):
         self.assertNotEqual(sys.argv[0], "praisonai")
 
 
+class TestExitTextIsKept(unittest.TestCase):
+    """``SystemExit("text")`` must reach the user: Python prints it, exit code 1."""
+
+    def run_main(self, argv):
+        with mock.patch.object(sys, "argv", ["praisonai", *argv]), \
+             self.assertRaises(SystemExit) as cm:
+            dispatcher.main()
+        return cm.exception.code
+
+    def test_serve_agents_on_a_public_host_without_a_key_says_why(self):
+        with mock.patch.dict(os.environ), mock.patch("uvicorn.run") as run:
+            os.environ.pop("PRAISONAI_SERVE_API_KEY", None)
+            code = self.run_main(["serve", "agents", "--host", "0.0.0.0"])
+        run.assert_not_called()
+        self.assertIn("--api-key", str(code))
+
+    def test_legacy_command_keeps_its_exit_text(self):
+        fake = mock.MagicMock()
+        fake.main.side_effect = SystemExit("no such file")
+        with mock.patch("praisonai.cli.main.PraisonAI", return_value=fake):
+            code = self.run_main(["agents.yaml", "--serve"])
+        self.assertEqual(code, "no such file")
+
+
 class TestTyperRegistrationFailureFailsLoud(unittest.TestCase):
     """``_run_typer`` must NOT swallow ``register_commands()`` exceptions.
 
