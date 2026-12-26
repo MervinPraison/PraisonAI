@@ -9,8 +9,13 @@
  * import { SQLiteKanbanStore } from 'praisonai/kanban';
  *
  * const board = new SQLiteKanbanStore();
- * const { id } = await board.createTask({ title: 'Write the release notes', status: 'ready' });
- * await board.moveTask(id, 'done');
+ * await board.createTask({ title: 'Write the release notes', status: 'ready' });
+ *
+ * for (const { id, title } of await board.listTasks({ claimable: true })) {
+ *   if (!(await board.claimTask(id, 'writer-1'))) continue; // another worker was faster
+ *   await doTheWork(title);
+ *   await board.moveTask(id, 'done', { workerId: 'writer-1' });
+ * }
  * ```
  */
 export * from './protocols';

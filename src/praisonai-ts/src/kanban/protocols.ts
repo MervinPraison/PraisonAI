@@ -98,3 +98,21 @@ export interface KanbanStoreProtocol {
   /** The newest 100, newest first. `since` is in seconds since 1970. */
   listEvents(options?: { since?: number; board?: string }): Promise<KanbanEvent[]>;
 }
+
+// --- claims
+
+/** A store whose tasks are worked on by several processes. */
+export interface KanbanReclaimProtocol {
+  /**
+   * Take a `ready` task for `ttlSeconds`. True for one worker only.
+   * `workerPid`: the process that does the work, by default this one. `null`
+   * when there is none to look at: then the task goes back as soon as its time is over.
+   */
+  claimTask(id: string, workerId: string, options?: { ttlSeconds?: number; workerPid?: number | null }): Promise<boolean>;
+  /** Say that the worker is alive, and with `ttlSeconds` keep the task longer. False when the task is no longer its own. */
+  heartbeat(id: string, workerId: string, options?: { ttlSeconds?: number }): Promise<boolean>;
+  /** Give the task back: one that is still `running` becomes `ready`. False when it is no longer its own. */
+  releaseClaim(id: string, workerId: string): Promise<boolean>;
+  /** Give back the tasks of workers that are gone, and name them. */
+  reclaimStaleClaims(options?: { staleTimeoutSeconds?: number }): Promise<string[]>;
+}

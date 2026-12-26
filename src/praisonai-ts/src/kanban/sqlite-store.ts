@@ -15,6 +15,7 @@ import {
   VALID_KANBAN_STATUSES,
   type KanbanBoard,
   type KanbanEvent,
+  type KanbanReclaimProtocol,
   type KanbanStatus,
   type KanbanStoreProtocol,
   type KanbanTask,
@@ -107,6 +108,22 @@ function checkStatus(status: string): void {
   if (!STATUSES.includes(status)) throw new Error(`Unknown status "${status}". Use one of: ${VALID_KANBAN_STATUSES.join(', ')}`);
 }
 
+function leaseEnd(ttlSeconds: number): string {
+  if (!(ttlSeconds > 0)) throw new Error(`ttlSeconds has to be a number above 0, not ${ttlSeconds}`);
+  return timeText(Date.now() + ttlSeconds * 1000);
+}
+
+/** Whether the process is there. One of another user is there too. */
+function isRunning(pid: number | null): boolean {
+  if (!pid || pid < 1) return false;
+  try {
+    process.kill(pid, 0); // signal 0 only asks
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 const isBusy = (error: any) => /SQLITE_BUSY|database is locked/.test(`${error?.code} ${error?.message}`);
 
 /** Run a statement. Gives the number of rows it changed. */
@@ -141,7 +158,7 @@ function move(db: SqliteConnection, id: string, status: KanbanStatus): void {
   setStatus(db, id, status);
 }
 
-export class SQLiteKanbanStore implements KanbanStoreProtocol {
+export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProtocol {
   readonly path: string;
   readonly board: string;
   private opened?: Promise<SqliteConnection>;
@@ -288,8 +305,15 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol {
     });
   }
 
-  moveTask(id: string, status: KanbanStatus): Promise<KanbanTask> {
+  /**
+   * Give a task another status.
+   *
+   * `workerId`: only while this worker has the task. A worker that says so cannot
+   * finish a task that went to another one in the meantime.
+   */
+  moveTask(id: string, status: KanbanStatus, { workerId }: { workerId?: string } = {}): Promise<KanbanTask> {
     return this.write((db) => {
+      if (workerId !== undefined && taskOf(db, id).claim_lock !== workerId) throw new Error(`Task ${id} is no longer with worker ${workerId}`);
       move(db, id, status);
       return taskOf(db, id);
     });
@@ -312,5 +336,56 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol {
     return this.read((db) => db.prepare(`SELECT * FROM task_events AS event WHERE created_at >= ? ${where} ORDER BY created_at DESC, rowid DESC LIMIT 100`)
       .all(from, ...(board === undefined ? [] : [board]))
       .map((row) => ({ ...row, data: readObject(row.data), created_at: readTime(row.created_at) })));
+  }
+
+  // ------------------------------------------------------------------ claims
+
+  async claimTask(id: string, workerId: string, { ttlSeconds = 900, workerPid = process.pid }: { ttlSeconds?: number; workerPid?: number | null } = {}): Promise<boolean> {
+    if (!workerId) throw new Error('claimTask() needs the name of the worker');
+    return this.write((db) => {
+      const now = timeText();
+      const claim_expires = leaseEnd(ttlSeconds);
+      const claimed = change(db, `UPDATE tasks SET claim_lock = ?, claim_expires = ?, worker_pid = ?, last_heartbeat_at = ?, updated_at = ?,
+        status = 'running', version = version + 1 WHERE id = ? AND status = 'ready' AND (claim_lock IS NULL OR claim_lock = '')`,
+      workerId, claim_expires, workerPid, now, now, id) > 0;
+      if (claimed) log(db, id, 'claimed', { worker_id: workerId, worker_pid: workerPid, claim_expires });
+      return claimed;
+    });
+  }
+
+  heartbeat(id: string, workerId: string, { ttlSeconds }: { ttlSeconds?: number } = {}): Promise<boolean> {
+    return this.write((db) => change(db, `UPDATE tasks SET last_heartbeat_at = ?, claim_expires = COALESCE(?, claim_expires), version = version + 1
+      WHERE id = ? AND claim_lock = ?`, timeText(), ttlSeconds === undefined ? null : leaseEnd(ttlSeconds), id, workerId) > 0);
+  }
+
+  releaseClaim(id: string, workerId: string): Promise<boolean> {
+    return this.write((db) => {
+      const released = change(db, `UPDATE tasks SET ${NO_CLAIM}, updated_at = ?, version = version + 1,
+        status = CASE WHEN status = 'running' THEN 'ready' ELSE status END WHERE id = ? AND claim_lock = ?`, timeText(), id, workerId) > 0;
+      if (released) log(db, id, 'released', { worker_id: workerId });
+      return released;
+    });
+  }
+
+  /**
+   * A task goes back to `ready` when its time is over, unless its worker is still
+   * there: the process runs, and gave a sign of life within `staleTimeoutSeconds`.
+   */
+  reclaimStaleClaims({ staleTimeoutSeconds = 1800 }: { staleTimeoutSeconds?: number } = {}): Promise<string[]> {
+    return this.write((db) => {
+      const now = Date.now();
+      const age = (time: string | null) => (time ? now - Date.parse(readTime(time)) : NaN);
+      const reclaimed: string[] = [];
+      for (const row of db.prepare("SELECT * FROM tasks WHERE status = 'running' AND claim_lock != ''").all()) {
+        if (age(row.claim_expires) < 0) continue;
+        const alive = isRunning(row.worker_pid);
+        if (alive && age(row.last_heartbeat_at) < staleTimeoutSeconds * 1000) continue;
+        const reason = alive ? 'stale_heartbeat' : 'dead';
+        change(db, `UPDATE tasks SET ${NO_CLAIM}, status = 'ready', current_run_id = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, timeText(now), row.id);
+        log(db, row.id, 'reclaimed', { worker_id: row.claim_lock, worker_pid: row.worker_pid, reason });
+        reclaimed.push(row.id);
+      }
+      return reclaimed;
+    });
   }
 }
