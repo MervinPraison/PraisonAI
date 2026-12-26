@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { Agent } from '../../../src/agent/simple';
 import { Logger } from '../../../src/utils/logger';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const LEARNED = 'Prefers metric units';
 
@@ -29,7 +30,7 @@ describe('learn over a real model connection', () => {
   });
   afterEach(() => {
     if (before === undefined) delete process.env.PRAISONAI_HOME; else process.env.PRAISONAI_HOME = before;
-    fs.rmSync(home, { recursive: true, force: true });
+    removeFolder(home);
   });
   const agent = (learn: any, more: object = {}) => new Agent({ name: 'Learner', instructions: 'Assist', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, stream: false, learn, ...more });
 
