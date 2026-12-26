@@ -2,6 +2,12 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
