@@ -59,7 +59,9 @@ def test_broken_arguments_still_fail():
 
 
 def test_repair_check_accepts_call_without_arguments():
-    llm = LLM(model="ollama/llama3.2")
+    # _validate_tool_call reads no instance state; skip __init__ so the
+    # test does not touch provider setup or global config.
+    llm = LLM.__new__(LLM)
     for raw in ("", None, "{}"):
         call = {"id": "call_1", "function": {"name": "get_time", "arguments": raw}}
         assert llm._validate_tool_call(call, TOOLS) is None
