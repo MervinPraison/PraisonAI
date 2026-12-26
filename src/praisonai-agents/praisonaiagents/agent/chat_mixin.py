@@ -144,6 +144,35 @@ raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
     _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
 
 
+def _raise_if_failed(turns, agent, reply):
+    """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
+    reply = _raise_if_cut(turns, agent, reply)
+    reason = getattr(reply, "completion_reason", None)  # an autonomous run says so in its result
+    if reason in ("timeout", "interrupted"):
+        raise InterruptedError(reply.output)
+    if reason == "error":
+        raise _turn_error(turns, agent) or RuntimeError(reply.error)
+    if reply is None and (error := _turn_error(turns, agent)) is not None:
+        raise error
+    return reply
+
+
+def _chat_or_raise(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)`` for callers that report success: a failed or cut turn raises.
+
+    ``None`` without an error, such as a turn that a hook blocked, is returned. An
+    autonomous run reports such a turn as an error, so that raises.
+    """
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise`."""
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+
+
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)

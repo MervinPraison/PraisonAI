@@ -45,6 +45,8 @@ def test_structured_output_pydantic(stub, monkeypatch):
 
     assert isinstance(result, City), f"got {type(result).__name__}: {result!r}"
     assert result == City(name="Paris", population=2100000)
+    # The stub always answers with JSON, so check that the model was told the fields.
+    assert "population" in json.dumps(contract.REQUESTS[0][1])
 
 
 def test_single_tool_invocation(stub):
