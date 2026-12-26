@@ -390,7 +390,8 @@ function agentParts(agent: any): unknown {
   return {
     name, role, goal, backstory, reasoningEffort, ...made, user: agent['_memorySource']?.userId, instructions: agent['instructions'], persona: agent['_persona'], model: agent['llm'],
     temperature: agent['defaultTemperature'], maxTokens: agent['defaultMaxTokens'], schema: agent['outputSchema'], templates: agent['_templates'],
-    handoffs: handoffs.map(({ targetAgent }) => targetAgent),
+    handoffs: handoffs.map(({ targetAgent }) => targetAgent), retries: agent['maxGuardrailRetries'],
+    guardrails: agent['guardrails'].map((one: any) => [one.name, one.description, one.onFail, one.given]),
   };
 }
 

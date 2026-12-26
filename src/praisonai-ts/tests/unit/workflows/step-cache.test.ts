@@ -110,6 +110,10 @@ describe('a step is another one with', () => {
     expect(await run(`${task}tea`, { tools: [tool('a'), tool('b')] })).toEqual([1, expect.any(Number)]);
     expect(await run(`${task}tea`, { tools: [tool('b'), tool('a')] })).toEqual([0, 0]);
     expect(await run(`${task}tea`, {}, { model: 'scripted/other' })).toEqual([1, expect.any(Number)]);
+    const [short, long] = [(text: string) => text.length < 1e6, (text: string) => text.length > 0];
+    expect(await run(`${task}tea`, { guardrails: short })).toEqual([1, expect.any(Number)]);
+    expect(await run(`${task}tea`, { guardrails: short })).toEqual([0, 0]);
+    expect(await run(`${task}tea`, { guardrails: long })).toEqual([1, expect.any(Number)]);
     expect(await run(`${task}tea`)).toEqual([0, 0]);
   });
 

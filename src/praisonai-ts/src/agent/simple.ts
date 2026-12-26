@@ -1194,7 +1194,7 @@ export class Agent {
         let judge: Promise<LLMGuardrail> | undefined;
         const name = `llm_guardrail_${i + 1}`;
         const ask = (prompt: string, options?: { signal?: AbortSignal }) => this.completeOnce([{ role: 'user', content: prompt }], options);
-        this.guardrails.push(new Guardrail({ name, onFail, check: async (content, context) => {
+        this.guardrails.push(new Guardrail({ name, description: entry, onFail, check: async (content, context) => {
           judge ??= import('../guardrails/llm-guardrail').then((m) => new m.LLMGuardrail({ name, criteria: entry, complete: ask }));
           return (await judge).run(content, context);
         } }));

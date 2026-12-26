@@ -233,8 +233,14 @@ describe('praisonai-ts workflow --cache', () => {
     expect(asked()).toEqual(['First', 'Second']);
   });
 
+  it('may stand before the file', async () => {
+    broken = false;
+    expect((await runCli('workflow', '--cache', 'flow.yaml')).code).toBe(0);
+    expect((await runCli('workflow', '--cache', 'run.json', 'flow.yaml')).code).toBe(0);
+    expect(fs.existsSync('run.json')).toBe(true);
+  });
+
   it('says what is wrong', async () => {
-    expect(await runCli('workflow', 'flow.yaml', '--cache', 'tea')).toMatchObject({ code: 2, err: expect.stringContaining('--cache takes the path of a .json file, not "tea"') });
     fs.writeFileSync('tasks.yaml', 'steps:\n  - {name: one, task: hi}\n');
     const { code, err } = await runCli('workflow', 'tasks.yaml', '--cache');
     expect(code).not.toBe(0);

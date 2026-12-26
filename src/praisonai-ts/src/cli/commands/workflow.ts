@@ -81,9 +81,6 @@ export async function readFlowFile(content: string, model?: string, input?: stri
 
 /** Where `--cache` keeps the finished steps of the workflow `name`. */
 async function openCache(given: string | true, name: string) {
-  if (given !== true && !/\.json$/i.test(given)) {
-    throw createError(ERROR_CODES.INVALID_ARGS, `--cache takes the path of a .json file, not "${given}". Write the input before --cache.`, EXIT_CODES.INVALID_ARGUMENTS);
-  }
   const [{ FileStepCache }, { getDataDir }, { cacheFileName }] = await Promise.all([
     import('../../workflows/file-step-cache'), import('../../utils/data-dir'), import('../../cache/file-key'),
   ]);
