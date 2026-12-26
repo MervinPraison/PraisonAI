@@ -18,6 +18,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'http';
 import type { Socket } from 'net';
 import { isSdkAgent } from '../agent/fork';
 import type { AgentEvent } from '../agent/simple';
+import type { ApprovalStoreProtocol } from '../approval/store';
 import type { Bot } from '../bots/bot';
 import type { BotAgent } from '../bots/chat-bot';
 import { answerNodeRequest, readRawBody } from '../bots/http';
@@ -56,6 +57,11 @@ export interface WebSocketGatewayOptions {
   sessionVisibility?: 'private' | 'read_only';
   /** Seconds a tool waits for an operator's approval before it is refused. Default: 120. */
   approvalTimeout?: number;
+  /**
+   * Keeps open approvals through a restart and records every decision, such as `new ApprovalStore()` of
+   * `praisonai/approval/sqlite-store`. Default: they are in memory only.
+   */
+  approvalStore?: ApprovalStoreProtocol;
   /** Agents by the id clients ask for, or a list that is known by name. */
   agents?: Record<string, BotAgent> | BotAgent[];
   /** Bots to run here. One without an agent answers with the first agent. */
@@ -150,7 +156,7 @@ export class WebSocketGateway {
     if (!['private', 'read_only', undefined].includes(options.sessionVisibility)) {
       throw new Error("sessionVisibility must be 'private' or 'read_only'.");
     }
-    this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120);
+    this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120, options.approvalStore);
     setHidden(this, {
       options, server: undefined, sockets: undefined, beat: undefined,
       store: options.pairingStore,
@@ -269,7 +275,7 @@ export class WebSocketGateway {
     if (!server) return;
     this.server = undefined;
     clearInterval(this.beat);
-    this.approvals.close();
+    const recorded = this.approvals.close();
     for (const client of this.clients) client.socket.close(1001, 'gateway stopped');
     for (const session of this.sessions.values()) this.abort(session, true);
     this.hooks.stop();
@@ -281,6 +287,7 @@ export class WebSocketGateway {
       for (const client of this.clients) client.socket.terminate();
     });
     this.sessions.clear();
+    await recorded;
   }
 
   health(): Record<string, unknown> {
@@ -420,16 +427,19 @@ export class WebSocketGateway {
   }
 
   private async onApproval(action: string, operator: Operator, req: IncomingMessage, send: Send): Promise<void> {
-    if (req.method === 'GET' && action === 'pending') return send(200, { pending: this.approvals.list(operator) });
+    if (req.method === 'GET' && action === 'pending') {
+      await this.approvals.refresh();
+      return send(200, { pending: this.approvals.list(operator) });
+    }
     if (req.method !== 'POST' || action !== 'resolve') return send(404, { error: 'not found' });
     const body = await readJson(req, send);
     if (!body) return;
     const approved = body.approved === true;
     // An approval for these arguments only cannot be remembered, so it counts once.
     const always = approved && body.allow_always === true && body.scope_to_args !== true;
-    const found = this.approvals.answer(operator, String(body.request_id ?? ''), { approved, always, reason: String(body.reason ?? '') });
+    const found = await this.approvals.answer(operator, String(body.request_id ?? ''), { approved, always, reason: String(body.reason ?? '') });
     if (!found) return send(404, { error: 'Request not found, already resolved, or not yours to resolve' });
-    send(200, { resolved: true, request_id: body.request_id, approved, allow_always: always });
+    send(200, { resolved: true, request_id: body.request_id, approved, allow_always: always, ...(found === true ? {} : found) });
   }
 
   // ---- WebSocket ------------------------------------------------------------------

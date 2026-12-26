@@ -46,6 +46,11 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
   const { file, notes, ...config } = await read(options);
   const { makeGateway } = await import('../../gateway/config');
   const gateway = makeGateway(config);
+  if (config.options.approvalStore) {
+    // Without this the tools ask on the terminal, and the store stays empty.
+    const { setApprovalBackend } = await import('../../approval');
+    setApprovalBackend(gateway.approvals);
+  }
   for (const note of notes) console.error(`Note: ${note}`);
 
   // Log lines are short here (`shortLogLines`). What fails while the gateway runs is said nowhere else, so it keeps its reason.
