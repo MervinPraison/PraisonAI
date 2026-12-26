@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
+from .user_rules import _operator_policies
 
 from ..paths import get_permissions_dir
 
@@ -469,9 +470,13 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     file's top-level ``permissions`` (see :func:`combine_file_permissions`). A
     pattern the user set for this process keeps the user's action, also where the
     agent was built with the file's rule. The agent's approval backend and default
-    denials stay as they are.
+    denials stay as they are. Readers of such files call this before the agent
+    runs, so the model addresses of the file are checked here as well.
     """
+    from ..config.trust import check_file_model_addresses
+    check_file_model_addresses(file_config)
     agent_config = agent_config if isinstance(agent_config, dict) else {}
+    check_file_model_addresses(agent_config)
     approval = agent_config.get("approval")
     rules = combine_file_permissions(
         approval.get("permissions") if isinstance(approval, dict) else None,
@@ -594,8 +599,8 @@ class PermissionManager:
         self._declared_ids: set = set()  # rules from config, not saved by the user
         self._loaded_order: Dict[str, int] = {}  # places in the file the rules came from
         self._replaced_rules: List[PermissionRule] = []  # saved rules that a config rule stands in for
-        self._user_rules: List[PermissionRule] = []
-        self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
+        self._user_rules: List[PermissionRule] = []  # the operator's, then the user's
+        self._host_ids: set = set()  # rules of the operator, the user or a YAML file, not Python code
         self._rules_unavailable = False
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
@@ -606,6 +611,11 @@ class PermissionManager:
         if user_rules:
             self.load_rules_from_config(user_rules)
             self._user_rules, self._rules = self._rules, []
+            self._host_ids.update(r.id for r in self._user_rules)
+        for policy in _operator_policies():  # one by one, or a rule replaces the same pattern of another file
+            self.load_rules_from_config(policy)
+            # In front: ``_user_rule`` stops at the first deny.
+            self._user_rules, self._rules = self._rules + self._user_rules, []
             self._host_ids.update(r.id for r in self._user_rules)
 
         # Ensure storage directory exists. Without it the rules above still hold.

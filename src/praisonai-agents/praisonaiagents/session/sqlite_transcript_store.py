@@ -81,6 +81,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         self._db_lock = threading.RLock()
         self._conn = None
         self._db_ready = False
+        # An in-memory database ends with its store, so no other one may claim its spills.
+        self._memory_owner = f":memory:{os.urandom(8).hex()}"
 
     # ── connection / schema ───────────────────────────────────────────
 
@@ -294,13 +296,30 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
 
+    def _spill_owner(self) -> str:
+        return self._memory_owner if self.db_path == ":memory:" else self._spill_relative(self.db_path)
+
+    def _recover_spill(self, session_id: str) -> bool:
+        """Write turns spilled by a failed write back into the row (Issue #8285).
+
+        Returns False while the database still refuses them.
+        """
+        return not self._collect_spill(session_id) or self._modify_session_locked(
+            session_id, lambda session: None, error_label="recover spilled messages"
+        )
+
     def _read_session_fresh(self, session_id: str) -> SessionData:
+        stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
+        if not stored:
+            self._fold_spill(session_id, session)  # show them, as the JSON stores do
+            self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
         return session
 
     def _load_session(self, session_id: str) -> SessionData:
+        self._recover_spill(session_id)
         data = self._read_row(session_id)
         if data is not None:
             session = SessionData.from_dict(data)
@@ -405,6 +424,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     if data is not None
                     else SessionData(session_id=session_id)
                 )
+                recovered = self._fold_spill(session_id, session)
                 if mutator(session) is False:
                     conn.execute("ROLLBACK")
                     return False
@@ -428,6 +448,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     )
                 logger.error("Failed to %s %s: %s", error_label, session_id, exc)
                 return False
+            self._settle_spill(session, recovered)
             with self._lock:
                 self._cache[session_id] = session
             return True
@@ -464,6 +485,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 conn.execute(
                     "DELETE FROM sessions WHERE session_id = ?", (session_id,)
                 )
+                self._discard_spill(self._collect_spill(session_id))
             return True
         except Exception as exc:
             logger.error("Failed to delete session %s: %s", session_id, exc)
@@ -475,7 +497,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1", (session_id,)
             ).fetchone()
-        return row is not None
+        return row is not None or bool(self._collect_spill(session_id, owned=True))
 
     # ── indexed listings / lookups (replace directory scans) ──────────
 

@@ -3,6 +3,7 @@
  */
 import { Heartbeat, HeartbeatConfig, parseHeartbeatSchedule, HeartbeatAgent } from '../../../src/agent/heartbeat';
 import { Logger } from '../../../src/utils/logger';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 function makeAgent(impl: (prompt: string) => unknown = () => 'ok'): HeartbeatAgent & { start: jest.Mock } {
     return { name: 'monitor', start: jest.fn(impl) };
@@ -248,5 +249,43 @@ describe('Heartbeat (parity: heartbeat.Heartbeat)', () => {
         } finally {
             setTimeoutSpy.mockRestore();
         }
+    });
+});
+
+describe('callbacks that fail', () => {
+    let logged: jest.SpyInstance;
+    beforeEach(() => {
+        logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        jest.useFakeTimers();
+    });
+    afterEach(() => {
+        jest.useRealTimers();
+        logged.mockRestore();
+    });
+
+    it.each([
+        ['throws', () => { throw new Error('no network'); }],
+        ['rejects', async () => { throw new Error('no network'); }],
+    ])('keeps beating when onError %s', async (_how, onError) => {
+        const agent = makeAgent(() => { throw new Error('model down'); });
+        const heartbeat = new Heartbeat(agent, { schedule: 'every 1m', onError });
+        await heartbeat.start(false);
+        await jest.advanceTimersByTimeAsync(61_000);
+        heartbeat.stop();
+        expect(agent.start).toHaveBeenCalledTimes(2);
+        expect(logged.mock.calls.flat().join('\n')).toContain('no network');
+        await reportUnhandledRejections();
+    });
+
+    it('treats an onResult that rejects like one that throws', async () => {
+        const errors: unknown[] = [];
+        const heartbeat = new Heartbeat(makeAgent(), {
+            schedule: 'every 1m', onResult: async () => { throw new Error('no network'); }, onError: (error) => { errors.push(error); },
+        });
+        await heartbeat.start(false);
+        await jest.advanceTimersByTimeAsync(1_000);
+        heartbeat.stop();
+        expect(errors).toEqual([new Error('no network')]);
+        await reportUnhandledRejections();
     });
 });
