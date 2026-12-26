@@ -99,10 +99,9 @@ def test_none_without_an_error_is_returned():
 
 
 def test_a_streamed_request_that_failed_raises(server):
-    """The streaming client only logs a 500 and returns None."""
     server.answer = lambda body: _fails(body, status=500)
     agent = _agent(output="stream")
-    with pytest.raises(LLMError, match="no response"):
+    with pytest.raises(LLMError, match=REASON):
         _chat_or_raise(agent, "q")
     assert agent.chat("q") is None
 

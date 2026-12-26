@@ -6203,11 +6203,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         # tool calls keep executing.
                         with _capture_tool_turns() as captured, _bind_native_call_options(self, tool_choice, seed):
                             response = self._chat_completion(messages, temperature=temperature, tools=tools, reasoning_steps=reasoning_steps, stream=stream, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format, cancel_token=cancel_token)
-                        # As in achat(): the streaming client logs a failed request and returns None.
-                        if response is None and not (cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()):
-                            from ..errors import LLMError
-                            raise LLMError("The model call returned no response; the log has the cause.",
-                                           model_name=self.llm, agent_id=self.name, is_retryable=None)  # not known
                         if not response:
                             # Rollback chat history on response failure
                             self._rollback_chat_history_to(chat_history_length)
