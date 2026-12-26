@@ -4,6 +4,7 @@
  * Demonstrates using Tavily search with PraisonAI agents.
  * 
  * Run with: 
+ *   npm install @tavily/ai-sdk
  *   TAVILY_API_KEY=your-key node examples/tools/tavily-search.mjs
  */
 

@@ -597,8 +597,10 @@ class TestAgentFile:
         assert stopped.value.code == 1
         agent_class.assert_not_called()
 
-    @pytest.mark.parametrize("block", ["", "agent: {}\n"])
-    def test_dlq_replay_takes_a_bot_file_without_an_agent(self, tmp_path, block):
+    @pytest.mark.parametrize("block, name", [
+        ("", "assistant"), ("agent: {}\n", "assistant"), ("agents: {ada: {name: Ada}}\n", "Ada"), ("name: Ada\n", "Ada"),
+    ])
+    def test_dlq_replay_uses_the_agent_of_the_bot_file_if_it_names_one(self, tmp_path, block, name):
         from typer.testing import CliRunner
         from praisonai_bot.cli.commands.bot import app
 
@@ -606,4 +608,171 @@ class TestAgentFile:
         with patch("praisonaiagents.Agent") as agent_class:
             result = CliRunner().invoke(app, ["dlq", "replay", "--config", path, "--path", str(tmp_path / "dlq.sqlite")])
         assert result.exit_code == 0, result.output
-        assert agent_class.call_args.kwargs["name"] == "assistant"
+        assert agent_class.call_args.kwargs["name"] == name
+
+
+def _resolved_voice(**options):
+    """The voice policy an adapter resolves for a bot with these capabilities."""
+    from praisonai_bot.bots._tts import resolve_tts_config
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+    from praisonaiagents.bots import BotConfig
+
+    kwargs = BotHandler._policy_kwargs(BotCapabilities(**options))
+    return resolve_tts_config(BotConfig(token="x", **kwargs))
+
+
+class TestVoiceReplyWiring:
+    """Issue #8513: the voice reply options must reach the bot's config."""
+
+    def test_auto_tts_always_replies_with_chosen_voice_and_model(self):
+        voice = _resolved_voice(auto_tts=True, tts_voice="nova", tts_model="openai/tts-1")
+
+        assert (voice.enabled, voice.mode) == (True, "always")
+        assert (voice.voice, voice.model) == ("nova", "openai/tts-1")
+
+    @pytest.mark.parametrize("mode, auto_tts, enabled", [
+        ("match_inbound", False, True),
+        ("match_inbound", True, True),
+        ("always", False, True),
+        ("off", True, False),
+    ])
+    def test_voice_mode_wins_over_auto_tts(self, mode, auto_tts, enabled):
+        voice = _resolved_voice(voice_mode=mode, auto_tts=auto_tts)
+
+        assert (voice.enabled, voice.mode) == (enabled, mode)
+
+    def test_yaml_block_wins_over_options(self):
+        assert _resolved_voice(voice={"mode": "always"}, voice_mode="off").enabled
+        assert not _resolved_voice(voice=False, auto_tts=True).enabled
+
+    def test_voice_stands_beside_other_metadata(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        metadata = BotHandler._policy_kwargs(BotCapabilities(
+            stt_model="openai/whisper-1", auto_tts=True, access={"admin_users": ["7"]},
+        ))["metadata"]
+
+        assert metadata["stt"] == {"model": "openai/whisper-1"}
+        assert metadata["voice"] == {"mode": "always", "voice": "alloy"}
+        assert metadata["admin_users"] == ["7"]
+
+    @pytest.mark.parametrize("options", [
+        {}, {"tts": True}, {"tts_voice": "nova"}, {"tts_model": "openai/tts-1"},
+    ])
+    def test_no_voice_setting_without_a_mode(self, options):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        assert BotHandler._policy_kwargs(BotCapabilities(**options)) == {}
+
+    def test_to_dict_has_voice_settings(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        settings = BotCapabilities(voice_mode="off", voice={"mode": "always"}).to_dict()
+
+        assert settings["voice_mode"] == "off"
+        assert settings["voice"] == {"mode": "always"}
+
+
+class TestVoiceReplyYaml:
+    """Issue #8513: ``bot start`` must honour the channel's ``voice:`` block."""
+
+    @pytest.fixture
+    def start(self, tmp_path, monkeypatch):
+        """Start a bot from a file, and return the config its adapter was given."""
+        import praisonai_bot.bots as bots
+        import yaml
+        from praisonai_bot.cli.features import bots_cli
+
+        monkeypatch.chdir(tmp_path)
+        for name in ("HOME", "PRAISONAI_HOME"):
+            monkeypatch.setenv(name, str(tmp_path))
+        monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / ".env"))
+        monkeypatch.setattr(bots_cli.BotHandler, "_load_dotenv", lambda *a: None)
+        monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", lambda *a, **k: None)
+        monkeypatch.setattr(bots_cli, "_run_bot", lambda bot: None)
+
+        def _start(platform, **channel):
+            adapter = {"telegram": "TelegramBot", "discord": "DiscordBot",
+                       "slack": "SlackBot", "whatsapp": "WhatsAppBot"}[platform]
+            bot_class = MagicMock()
+            monkeypatch.setattr(bots, adapter, bot_class, raising=False)
+            path = tmp_path / "bot.yaml"
+            path.write_text(yaml.safe_dump({
+                "agent": {"instructions": "x", "model": "gpt-4o-mini"},
+                "channels": {platform: {
+                    "token": "t", "app_token": "xapp-t", "phone_number_id": "1", **channel}},
+            }))
+            bots_cli.BotHandler().start_from_config(str(path))
+            return bot_class.call_args.kwargs["config"]
+
+        return _start
+
+    @pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "whatsapp"])
+    @pytest.mark.parametrize("key", ["voice", "tts"])
+    def test_block_reaches_bot_config(self, start, platform, key):
+        from praisonai_bot.bots._tts import resolve_tts_config
+
+        voice = resolve_tts_config(start(platform, **{key: {"mode": "always", "voice": "nova"}}))
+
+        assert (voice.enabled, voice.mode, voice.voice) == (True, "always", "nova")
+
+    def test_voice_wins_over_tts_and_explicit_disable_is_kept(self, start):
+        from praisonai_bot.bots._tts import resolve_tts_config
+
+        config = start("telegram", voice={"enabled": False, "mode": "always"}, tts=True)
+
+        assert not resolve_tts_config(config).enabled
+
+    def test_no_block_adds_no_metadata(self, start):
+        assert "voice" not in start("telegram").metadata
+
+
+class TestVoiceModeOption:
+    """Issue #8513: both command-line parsers check ``--voice-mode``."""
+
+    @staticmethod
+    def _parse(value):
+        from argparse import ArgumentParser
+
+        from praisonai_bot.cli.features.bots_cli import (
+            _add_capability_args, _build_capabilities_from_args,
+        )
+
+        parser = ArgumentParser()
+        _add_capability_args(parser)
+        return _build_capabilities_from_args(parser.parse_args(["--voice-mode", value]))
+
+    @staticmethod
+    def _invoke(command, value):
+        from praisonai_bot.cli.commands import bot
+        from praisonai_bot.cli.features.bots_cli import BotHandler
+        from typer.testing import CliRunner
+
+        with patch.object(BotHandler, f"start_{command}") as start:
+            result = CliRunner().invoke(bot.app, [command, "--voice-mode", value])
+        return result, start
+
+    @pytest.mark.parametrize("value", ["match_inbound", "match-inbound"])
+    def test_accepts_match_inbound(self, value):
+        result, start = self._invoke("telegram", value)
+
+        assert result.exit_code == 0, result.output
+        assert start.call_args.kwargs["capabilities"].voice_mode == "match_inbound"
+        assert self._parse(value).voice_mode == "match_inbound"
+
+    @pytest.mark.parametrize("command", ["telegram", "discord", "slack", "whatsapp"])
+    @pytest.mark.parametrize("value", ["shout", ""])
+    def test_typer_refuses_unknown_value(self, command, value):
+        result, start = self._invoke(command, value)
+
+        assert result.exit_code == 2
+        assert "match_inbound" in result.output  # names the allowed values
+        start.assert_not_called()
+
+    @pytest.mark.parametrize("value", ["shout", ""])
+    def test_argparse_refuses_unknown_value(self, value, capsys):
+        with pytest.raises(SystemExit) as error:
+            self._parse(value)
+
+        assert error.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err

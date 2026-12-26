@@ -1,0 +1,41 @@
+{
+  "$source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/text",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100000000000900",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550100001",
+              "phone_number_id": "100000000000001"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Bo Example",
+                  "username": "bo.example"
+                },
+                "user_id": "US.10000000000000000123"
+              }
+            ],
+            "messages": [
+              {
+                "from_user_id": "US.10000000000000000123",
+                "id": "wamid.MADEUP0002==",
+                "timestamp": "1793610002",
+                "type": "text",
+                "text": {
+                  "body": "Do you deliver?"
+                }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}
