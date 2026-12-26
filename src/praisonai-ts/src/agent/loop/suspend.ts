@@ -5,8 +5,9 @@
  * One `approval` row belongs to one call of the model. It holds the arguments that were shown, and the tool runs
  * with those, or with the ones of the answer; a yes for one call says nothing about another.
  *
- * Something else that brings an answer (a button in a chat that is pressed after a restart, the operators of a
- * gateway) needs {@link resolveApproval}, with the run and the id of the question, and then a resume of the run.
+ * Something else that brings an answer (a button in a chat that is pressed after a restart) needs
+ * {@link resolveApproval}, with the run and the id of the question, and then a resume of the run. The operators of a
+ * gateway do that in gateway/suspended-runs.ts.
  */
 import { isDeepStrictEqual } from 'util';
 import { getApprovalManager } from '../../ai/tool-approval';
@@ -77,7 +78,8 @@ async function needsApproval(run: Function | undefined, { id, args }: Question['
 
 // ------------------------------------------------------------------ the answer
 
-const notOpen = (id: string, why: string) => Object.assign(new Error(`The approval '${id}' cannot be answered: ${why}.`), { code: 'APPROVAL_NOT_OPEN' });
+const notOpen = (id: string, why: string, answered?: unknown) =>
+  Object.assign(new Error(`The approval '${id}' cannot be answered: ${why}.`), { code: 'APPROVAL_NOT_OPEN', answered });
 
 /** Write down the answer to a question of the run, or of a run that it waits for. The first answer counts, and another one throws. */
 export async function resolveApproval(journalPath: string | undefined, runId: string, id: string, answer: ApprovalResolution): Promise<void> {
@@ -90,13 +92,13 @@ export async function resolveApproval(journalPath: string | undefined, runId: st
   }
   const found = await within(journalPath, async (journal) => {
     const status = (await journal.runMeta(runId))?.status;
-    if (!status) throw notOpen(id, `there is no durable run '${runId}' in ${journal.path}`);
+    if (!status) throw Object.assign(notOpen(id, `there is no durable run '${runId}' in ${journal.path}`), { code: 'RUN_NOT_FOUND' });
     if (status !== 'running') throw notOpen(id, `the run '${runId}' has ended (${status})`);
     return find(journal, runId, id);
   });
   if (!found) throw notOpen(id, `the run '${runId}' has no such question`);
   await within(found.journal, (journal) => journal.change(found.runId, found.seq, 'approval', (row, status) => {
-    if (row?.status !== 'pending') throw notOpen(id, `it was already ${row?.status ?? 'removed'}`);
+    if (row?.status !== 'pending') throw notOpen(id, `it was already ${row?.status ?? 'removed'}`, row?.status);
     if (status !== 'running') throw notOpen(id, `the run '${found.runId}' has ended (${status ?? 'removed'})`);
     return {
       ...row, status: approved ? 'approved' : 'denied', ...(reason && { reason: String(reason) }),

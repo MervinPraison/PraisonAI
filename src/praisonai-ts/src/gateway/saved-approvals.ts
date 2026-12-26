@@ -147,9 +147,8 @@ export class SavedApprovals {
     const found: SavedQuestion[] = [];
     for (const [id, request] of pending.value) {
       const owner = ownerOf(request);
-      if (owner?.id === this.me.id) continue;
       open.add(id);
-      if (isKnown(id)) continue;
+      if (owner?.id === this.me.id || isKnown(id)) continue;
       const alive = isRunning(owner);
       // Its own operators are asked there, and the answer starts something there only.
       if (alive) continue;
@@ -167,19 +166,18 @@ export class SavedApprovals {
 
   /**
    * Record the answer to a question that `orphans()` gave. False: it was decided or expired before.
-   * Undefined: the store failed, so nothing is recorded.
-   *
-   * This is the place to continue the run `durableRunOf(request)` once durable runs can be resumed.
+   * Undefined: the store failed, so nothing is recorded. `goesOn`: the answer starts the run again (suspended-runs.ts).
    */
-  decide(id: string, decision: ApprovalBackendDecision): Promise<boolean | undefined> {
+  decide(id: string, decision: ApprovalBackendDecision, goesOn = false): Promise<boolean | undefined> {
     return this.track(async () => {
+      this.written.delete(id);
       if (decision.approver !== 'gateway') {
         // A store closes a row also after its time, so that is looked at here.
         const pending = await this.ask(() => this.store.listPending());
         if (!pending) return undefined;
         if (!pending.value.some(([one]) => one === id)) return false;
         // The gateway that asked may run on another machine, and must know what was approved here.
-        decision = { ...decision, metadata: { ...decision.metadata, orphaned: true } };
+        if (!goesOn) decision = { ...decision, metadata: { ...decision.metadata, orphaned: true } };
       }
       const done = await this.ask(() => this.store.resolve(id, withEnd(decision)));
       return done && done.value !== false;

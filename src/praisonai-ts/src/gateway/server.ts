@@ -17,6 +17,7 @@
 import type { IncomingMessage, Server, ServerResponse } from 'http';
 import type { Socket } from 'net';
 import { isSdkAgent } from '../agent/fork';
+import { isSuspended } from '../agent/run-suspended';
 import type { AgentEvent } from '../agent/simple';
 import type { ApprovalStoreProtocol } from '../approval/store';
 import type { Bot } from '../bots/bot';
@@ -36,6 +37,7 @@ import { GatewayApprovals } from './approvals';
 import { GatewayHooks, type GatewayHook } from './hooks';
 import { GatewayEventType } from './index';
 import { GatewayMetrics } from './metrics';
+import type { SuspendedTurn } from './suspended-runs';
 
 export type { OperatorGrant, OperatorScope } from './access';
 
@@ -59,7 +61,8 @@ export interface WebSocketGatewayOptions {
   approvalTimeout?: number;
   /**
    * Keeps open approvals through a restart and records every decision, such as `new ApprovalStore()` of
-   * `praisonai/approval/sqlite-store`. Default: they are in memory only.
+   * `praisonai/approval/sqlite-store`. A turn of an agent with `onApproval: 'suspend'` goes on after an answer
+   * that comes after a restart. Default: they are in memory only.
    */
   approvalStore?: ApprovalStoreProtocol;
   /** Agents by the id clients ask for, or a list that is known by name. */
@@ -84,7 +87,8 @@ export interface WebSocketGatewayOptions {
 
 type Frame = Record<string, any>;
 type Send = (status: number, body: unknown) => void;
-interface Turn { content: string; requestId?: string }
+/** `resumeRunId`: it goes on after an approval. */
+interface Turn { content: string; requestId?: string; resumeRunId?: string }
 
 interface Client {
   id: string;
@@ -257,6 +261,9 @@ export class WebSocketGateway {
     this.startedAt = Date.now();
     this.approvals.open((frame, may) => {
       for (const client of this.clients) if ((client.session || client.watching) && may(client.operator)) this.send(client, frame);
+    }, {
+      agent: (id) => { const agent = this.agents.get(id); return isSdkAgent(agent) ? agent : undefined; },
+      goOn: (turn) => this.goOn(turn),
     });
     this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
     await Promise.all([...this.channels].map(async ([name, bot]) => {
@@ -682,10 +689,10 @@ export class WebSocketGateway {
       session.turn = new AbortController();
       session.turnRequest = next.requestId;
       const startedAt = Date.now();
-      for (const viewer of session.viewers) {
+      if (!next.resumeRunId) for (const viewer of session.viewers) {
         this.send(viewer, { type: T.MESSAGE, data: { content: next.content, session_id: session.id }, source: 'user', target: session.agentId });
       }
-      const outcome = await this.runTurn(session, next.content, session.turn.signal);
+      const outcome = await this.runTurn(session, next, session.turn.signal);
       this.countTurn('websocket', startedAt, outcome.status);
       this.deliver(session, {
         type: 'response', status: 'final', content: outcome.content, session_id: session.id,
@@ -696,16 +703,35 @@ export class WebSocketGateway {
     }
   }
 
-  private async runTurn(session: Session, content: string, signal: AbortSignal): Promise<{ status: string; content: string }> {
+  /** Somebody has answered: the turn goes on in its session, which is made again when it is gone. */
+  private goOn({ sessionId, agentId, owner, task, requestId, runId }: SuspendedTurn): void {
+    const known = this.sessions.get(sessionId);
+    const isIts = known?.agentId === agentId && known.owner === owner;
+    // Its client has seen frames with small numbers. It is told that some may be lost, and gets the answer.
+    const session: Session = isIts ? known : {
+      id: sessionId, agentId, owner, viewers: new Set(), events: [], cursor: Date.now(), queue: [], requests: new Map(), leftAt: Date.now(),
+    };
+    if (!known) this.sessions.set(sessionId, session);
+    session.queue.push({ content: task, requestId, resumeRunId: runId });
+    if (!session.turn) void this.runQueue(session);
+  }
+
+  private async runTurn(session: Session, turn: Turn, signal: AbortSignal): Promise<{ status: string; content: string }> {
     const agent = this.agents.get(session.agentId);
     if (!agent) return { status: 'error', content: 'Agent not available' };
     try {
       // With several operators, a conversation belongs to the token that started it, also after its session is gone.
       const conversation = session.owner ? `${session.owner}:${session.id}` : session.id;
       const text = await this.approvals.during({ sessionId: session.id, agentId: session.agentId, signal }, () =>
-        this.conversations.run(agent as ChatAgent, conversation, (own) => this.ask(session, own, content, signal)));
+        this.conversations.run(agent as ChatAgent, conversation, (own) => this.ask(session, own, turn, signal)));
       if (!signal.aborted) return { status: 'ok', content: text };
     } catch (error) {
+      if (!signal.aborted && isSuspended(error) && isSdkAgent(agent)) {
+        await this.approvals.suspended(error, {
+          runId: error.runId, task: turn.content, sessionId: session.id, agentId: session.agentId, owner: session.owner, requestId: turn.requestId,
+        });
+        return { status: 'suspended', content: 'This waits for an approval. The answer comes when somebody has decided.' };
+      }
       if (!signal.aborted) {
         // The reason can hold internal detail, so it goes to the log only.
         void Logger.error(`Gateway: agent '${session.agentId}' failed:`, redactError(error));
@@ -716,10 +742,10 @@ export class WebSocketGateway {
     return { status: 'aborted', content: 'Stopped.' };
   }
 
-  private async ask(session: Session, agent: any, content: string, signal: AbortSignal): Promise<string> {
+  private async ask(session: Session, agent: any, { content, resumeRunId }: Turn, signal: AbortSignal): Promise<string> {
     if (!isSdkAgent(agent)) return replyText(await agent.chat(content));
     let answer = '';
-    for await (const event of agent.streamEvents(content, { signal }) as AsyncIterable<AgentEvent>) {
+    for await (const event of agent.streamEvents(content, { signal, ...(resumeRunId && { resumeRunId }) }) as AsyncIterable<AgentEvent>) {
       if (event.type === 'text') this.stream(session, T.TOKEN_STREAM, { content: event.delta });
       if (event.type === 'retry') this.stream(session, T.RETRY_STREAM, { metadata: { reason: event.reason, text: event.text } });
       if (event.type === 'tool_call') {

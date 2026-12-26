@@ -12,18 +12,25 @@
  * With an `approvalStore` each question is written down before it is asked, and
  * so is the decision. After a restart the operators still see what was open.
  *
+ * A turn that ended at a question (`onApproval: 'suspend'` of the agent) goes on after the answer.
+ *
  * Python parity: praisonai_bot/gateway/{gateway_approval,exec_approval}.py and
  * the `server_request` / `server_reply` messages of server.py.
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { createAsyncStore } from '../agent/run-scope';
 import { approvalDecision, type ApprovalBackend, type ApprovalBackendDecision, type ApprovalBackendRequest } from '../approval/backends';
+import type { Agent } from '../agent';
+import type { RunSuspendedError } from '../agent/run-suspended';
 import type { ApprovalStoreProtocol } from '../approval/store';
+import { redactError } from '../observability/redact';
 import { printable } from '../ai/tool-approval';
+import { Logger } from '../utils/logger';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
 import type { Operator } from './access';
 import type { SavedApprovals, SavedQuestion } from './saved-approvals';
+import { answerRun, questionsOf, turnOf, type SuspendedTurn } from './suspended-runs';
 
 /** The turn a tool call belongs to. */
 interface ApprovalTurn { sessionId: string; agentId: string; signal: AbortSignal }
@@ -37,8 +44,10 @@ interface Question {
   orphaned?: string;
 }
 
+/** A question that nobody waits for in this process. */
 interface Orphan extends Question {
-  orphaned: string;
+  /** The turn that goes on after the answer. */
+  run?: SuspendedTurn;
   expiresAt: number;
   timer?: ReturnType<typeof setTimeout>;
 }
@@ -55,10 +64,16 @@ interface Pending extends Question {
 export interface ApprovalAnswer { approved: boolean; reason?: string; always?: boolean }
 
 /** What came of an answer. False: the request is not open any more, or not for this operator. */
-export type ApprovalAnswered = boolean | { orphaned: true; allow_always: false; message: string };
+export type ApprovalAnswered = boolean | { orphaned?: true; allow_always: false; message: string };
 
 type Frame = Record<string, unknown>;
 type Tell = (frame: Frame, to: (operator: Operator) => boolean) => void;
+/** What the gateway does for turns that wait. */
+interface Turns { agent(id: string): Agent | undefined; goOn(turn: SuspendedTurn): void }
+
+/** A question of a run that can go on waits as long as it takes. A store wants a time. */
+const NO_LIMIT_MS = 100 * 365 * 86_400_000;
+const CLOSING_MS = 1000;
 
 const refused = (reason: string, feedback: string | null = null) => approvalDecision({ approved: false, reason, feedback, approver: 'gateway' });
 
@@ -66,12 +81,15 @@ export class GatewayApprovals implements ApprovalBackend {
   private readonly pending = new Map<string, Pending>();
   private readonly turns = createAsyncStore<ApprovalTurn>(AsyncLocalStorage);
   private tell: Tell | undefined;
+  private waiting: Turns | undefined;
   /** The questions in the store, once the file for it is loaded. */
   private saved: Promise<SavedApprovals> | undefined;
   private loaded: SavedApprovals | undefined;
   private refreshing: Promise<void> | undefined;
   /** Questions from before a restart. */
   private readonly orphans = new Map<string, Orphan>();
+  /** Those whose answer is being written. */
+  private readonly answering = new Set<Orphan>();
   /** Those that were closed here, which a list read a moment earlier still has. */
   private readonly closed = new Set<string>();
 
@@ -84,8 +102,9 @@ export class GatewayApprovals implements ApprovalBackend {
   }
 
   /** @internal The gateway runs, and passes messages to its operators with `tell`. */
-  open(tell: Tell): void {
+  open(tell: Tell, turns?: Turns): void {
     this.tell = tell;
+    this.waiting = turns;
     if (!this.store) return;
     const { store } = this;
     this.saved = import('./saved-approvals').then(({ SavedApprovals }) => (this.loaded = new SavedApprovals(store)));
@@ -118,16 +137,29 @@ export class GatewayApprovals implements ApprovalBackend {
   }
 
   private async look(saved: Promise<SavedApprovals>, tell: Tell | undefined): Promise<void> {
+    const before = [...this.orphans.values()];
     const listed = await (await saved).orphans((id) => this.orphans.has(id) || this.closed.has(id));
     if (!listed || !tell || this.tell !== tell) return;
-    for (const one of this.orphans.values()) if (!listed.open.has(one.id)) this.drop(one);
+    for (const one of before) if (this.orphans.has(one.id) && !listed.open.has(one.id)) this.drop(one);
     for (const one of listed.found) if (!this.orphans.has(one.id) && !this.closed.has(one.id)) this.adopt(one);
   }
 
   private adopt({ id, request, createdAt, expiresAt = Date.now() + this.timeout * 1000, agentId, note }: SavedQuestion): void {
-    const one: Orphan = { id, request, createdAt, expiresAt, turn: { sessionId: request.sessionId ?? undefined, agentId }, orphaned: note };
+    const run = turnOf(request);
+    const one: Orphan = { id, request, createdAt, expiresAt, run, turn: { sessionId: request.sessionId ?? undefined, agentId: run?.agentId ?? agentId }, orphaned: run ? undefined : note };
     this.keep(one);
     this.tell?.(serverRequest(one), (operator) => this.mayAnswer(operator, one));
+  }
+
+  /** @internal A turn ended at these questions. Resolves once they are written and asked. */
+  async suspended(error: RunSuspendedError, turn: SuspendedTurn): Promise<void> {
+    const saved = await this.saved;
+    const expiresAt = Date.now() + NO_LIMIT_MS;
+    for (const [id, request] of questionsOf(error, turn)) {
+      if (this.orphans.has(id)) continue;
+      await saved?.persist(id, request, turn, expiresAt, () => true);
+      if (this.tell) this.adopt({ id, request, createdAt: Date.now(), expiresAt, note: '' });
+    }
   }
 
   /** Until it is answered, or its time is over. */
@@ -256,7 +288,9 @@ export class GatewayApprovals implements ApprovalBackend {
     clearTimeout(one.timer);
     this.orphans.delete(one.id);
     this.closed.add(one.id);
-    const recorded = await this.loaded?.decide(one.id, decision);
+    this.answering.add(one);
+    const recorded = await (one.run ? this.answerRun(one, one.run, decision) : this.loaded?.decide(one.id, decision));
+    this.answering.delete(one);
     if (this.tell !== tell) return recorded === true;
     if (recorded === undefined) {
       // The store failed, so the question is as open as before.
@@ -265,8 +299,40 @@ export class GatewayApprovals implements ApprovalBackend {
       tell?.({ type: 'server_reply_ack', request_id: one.id, status: 'unknown_request' }, (other) => other === operator);
       return false;
     }
-    this.drop(one, recorded ? { status: 'resolved', orphaned: true, message: one.orphaned } : undefined);
-    return recorded && { orphaned: true, allow_always: false, message: one.orphaned };
+    const { run } = one;
+    const waits = run && [...this.orphans.values(), ...this.answering].some((other) => other.run?.runId === run.runId);
+    const told = {
+      ...(run ? {} : { orphaned: true as const }),
+      message: one.orphaned ?? (waits ? 'The run goes on when its other questions are answered.' : 'The run goes on.'),
+    };
+    this.drop(one, recorded ? { status: 'resolved', ...told } : undefined);
+    if (recorded && run && !waits) this.waiting?.goOn(run);
+    return recorded && { ...told, allow_always: false };
+  }
+
+  /** As `SavedApprovals.decide()`, for a run that goes on: its journal says which answer counts. */
+  private async answerRun({ id }: Orphan, run: SuspendedTurn, decision: ApprovalBackendDecision): Promise<boolean | undefined> {
+    const { tell } = this;
+    try {
+      const agent = this.waiting?.agent(run.agentId);
+      if (!agent) throw new Error(`the gateway has no agent '${run.agentId}' that can go on`);
+      const stands = await answerRun(agent, run, id, decision);
+      // The gateway stopped: the question is there again after the start, and the run goes on then.
+      if (this.tell !== tell) return stands === 'written';
+      if (stands === 'written') {
+        await this.loaded?.decide(id, decision, true);
+        return true;
+      }
+      // Another gateway on the same store closes the question right after its answer.
+      await new Promise((done) => setTimeout(done, CLOSING_MS));
+      if (this.tell !== tell) return false;
+      const wasOpen = await this.loaded?.decide(id, refused('There was an answer before, or the run has ended.'), true);
+      // Answered in a process that was killed before the run went on. A no never lets the tool run.
+      return wasOpen === true && (stands === 'denied' || (stands === 'approved' && decision.approved));
+    } catch (error) {
+      void Logger.error(`Gateway: the answer for the run '${run.runId}' could not be written, so the question stays open:`, redactError(error));
+      return undefined;
+    }
   }
 }
 

@@ -35,6 +35,11 @@ What changed in each release of the `praisonai` npm package.
   days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. The first answer
   counts, but a refusal always refuses. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
   instead of the terminal.
+- The gateway goes on with a turn that ended at an approval, for agents with `durable` and `onApproval: 'suspend'`.
+  The client gets a final `response` with `outcome.status: 'suspended'`, and `GatewayClient.send()` throws an error
+  that says so. The operators see the question until one of them answers, with an `approvalStore` also after a
+  restart. Then the run goes on in its session, and the answer comes as a `response` with the same `request_id`
+  (`onFrame` of the client). Not for webhooks and chat bots.
 - The gateway asks about arguments that JSON cannot hold, such as a `BigInt`; until now the call failed.
 
 ## 1.14.0 (December 2026)
