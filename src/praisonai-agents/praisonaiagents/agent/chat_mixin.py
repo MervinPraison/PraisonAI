@@ -9417,6 +9417,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         client, token = self._openai_client.sync_client, self._turn_token()
 
         def send(**sent):
+            _acquire_slot(self._rate_limiter, token)
             return self._count_reflection(
                 _send_natively(client, client.beta.chat.completions.parse, token, sent), model)
         response = send(**params) if middleware is None else middleware.completion(send, **params)
@@ -9435,6 +9436,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         parse, token = self._openai_client.async_client.beta.chat.completions.parse, self._turn_token()
 
         async def send(**sent):
+            await _aacquire_slot(self._rate_limiter, token)
             return self._count_reflection(await _asend_natively(parse, token, sent), model)
         response = await (send(**params) if middleware is None else middleware.acompletion(send, **params))
         await self._aemit_after_llm_hook(params["messages"], response, start_time,

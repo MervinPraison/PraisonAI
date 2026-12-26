@@ -5,7 +5,6 @@ Tests that AutoAgents correctly maps legacy params to consolidated params
 and passes them through to Agent instances.
 """
 import pytest
-from unittest.mock import patch, MagicMock
 
 
 class TestAutoAgentsLegacyParamMapping:
@@ -88,10 +87,6 @@ class TestAutoAgentsParamPrecedence:
         # This tests the mapping logic once implemented
         pass  # Placeholder - will be implemented after AutoAgents is updated
     
-    def test_consolidated_reflection_overrides_legacy_self_reflect(self):
-        """Consolidated reflection param should override legacy self_reflect."""
-        pass  # Placeholder
-    
     def test_consolidated_caching_overrides_legacy_cache(self):
         """Consolidated caching param should override legacy cache."""
         pass  # Placeholder
@@ -99,15 +94,108 @@ class TestAutoAgentsParamPrecedence:
 
 class TestAutoAgentsAgentCreation:
     """Test that AutoAgents creates Agent instances with correct params."""
-    
-    @patch('praisonaiagents.agents.autoagents.AutoAgents._generate_config')
-    @patch('praisonaiagents.agents.autoagents.AutoAgents._create_agents_and_tasks')
-    def test_agent_receives_consolidated_params(self, mock_create, mock_config):
-        """Agents created by AutoAgents should receive consolidated params."""
-        # Setup mocks to avoid LLM calls
-        mock_config.return_value = MagicMock()
-        mock_create.return_value = ([], [])
-        
-        # This test verifies the param passing logic
-        # Will be more detailed once implementation is done
-        pass
+
+    @pytest.fixture
+    def build(self, monkeypatch, tmp_path):
+        from praisonaiagents.agents.autoagents import AutoAgents, AutoAgentsConfig
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        plan = AutoAgentsConfig(
+            main_instruction="Prepare an article",
+            process_type="sequential",
+            agents=[
+                dict(
+                    name=name, role=name, goal="Write", backstory="Writes", tools=[],
+                    tasks=[dict(name=name, description="Write", expected_output="Text", tools=[])],
+                )
+                for name in ("Writer", "Editor")
+            ],
+        )
+        monkeypatch.setattr(AutoAgents, "_generate_config", lambda self: plan)
+
+        def create(**kwargs):
+            return AutoAgents(instructions=plan.main_instruction, memory=False, llm="gpt-4o", **kwargs)
+
+        return create
+
+    @pytest.mark.parametrize("options, expected", [
+        ({}, (False, 1, 3, "gpt-4o")),
+        ({"self_reflect": "false"}, (False, 1, 3, "gpt-4o")),
+        ({"self_reflect": True}, (True, 2, 4, "gpt-4o-mini")),
+        ({"self_reflect": True, "reflection": False}, (False, 1, 3, "gpt-4o")),
+        ({"self_reflect": True, "reflection": {"max_iterations": 1}}, (True, 1, 1, "gpt-4o")),
+    ])
+    def test_member_reflection_settings(self, build, options, expected):
+        team = build(min_reflect=2, max_reflect=4, reflect_llm="gpt-4o-mini", **options)
+        for agent in team.agents:
+            assert (agent.self_reflect, agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
+
+    @pytest.mark.parametrize("options, expected", [
+        ({}, (2, 5, "gpt-4o-mini")),
+        ({"min_reflect": 1, "max_reflect": 3}, (1, 3, "gpt-4o-mini")),
+        ({"reflect_llm": "gpt-4o"}, (2, 5, "gpt-4o")),
+    ])
+    def test_self_reflect_keeps_unspecified_project_settings(self, build, tmp_path, options, expected):
+        from praisonaiagents.config.loader import clear_config_cache
+
+        (tmp_path / "praisonai.toml").write_text(
+            '[defaults.reflection]\nenabled = true\nllm = "gpt-4o-mini"\n'
+            'prompt = "Check the sources"\nmin_iterations = 2\nmax_iterations = 5\n'
+        )
+        clear_config_cache()
+        try:
+            for agent in build(self_reflect=True, **options).agents:
+                assert agent.self_reflect
+                assert (agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
+                assert agent.reflect_prompt == "Check the sources"
+        finally:
+            clear_config_cache()
+
+    def test_legacy_limits_apply_to_each_member(self, build):
+        team = build(max_iter=3, max_rpm=5, max_execution_time=9)
+        assert len(team.agents) == 2
+        for agent in team.agents:
+            assert agent.max_iter == 3
+            assert agent._rate_limiter.requests_per_minute == 5
+            assert agent._ensure_loop_guard().config.max_time_per_turn == 9
+
+    @pytest.mark.parametrize("options, expected", [
+        ({}, (3, 5, 9, True)),
+        ({"self_reflect": False}, (3, 5, 9, False)),
+        ({"max_iter": 20}, (20, 5, 9, True)),
+        ({"max_execution_time": 0}, (3, 5, 0, True)),
+        ({"execution": False, "reflection": False}, (20, None, None, False)),
+    ])
+    def test_member_file_defaults(self, build, tmp_path, options, expected):
+        from praisonaiagents.config.loader import clear_config_cache
+
+        (tmp_path / "praisonai.toml").write_text(
+            "[defaults.execution]\nenabled = true\nmax_iter = 3\nmax_rpm = 5\nmax_execution_time = 9\n"
+            "[defaults.reflection]\nenabled = true\n"
+        )
+        clear_config_cache()
+        try:
+            agent = build(**options).agents[0]
+            assert (agent.max_iter, agent.max_rpm, agent.max_execution_time, agent.self_reflect) == expected
+        finally:
+            clear_config_cache()
+
+    def test_defaults_are_unchanged(self, build):
+        agent = build().agents[0]
+        assert (agent.max_iter, agent.max_rpm, agent.max_execution_time) == (20, None, None)
+
+    @pytest.mark.parametrize("execution, expected", [({"max_iter": 7}, 7), (False, 20)])
+    def test_agent_receives_consolidated_params(self, build, execution, expected):
+        agent = build(execution=execution, max_iter=3, max_rpm=5, max_execution_time=9).agents[0]
+        assert (agent.max_iter, agent.max_rpm, agent.max_execution_time) == (expected, None, None)
+
+    def test_zero_timeout_preserves_legacy_code_settings(self, build):
+        agent = build(max_execution_time=0, allow_code_execution=True, code_execution_mode="isolated").agents[0]
+        assert agent._ensure_loop_guard().config.max_time_per_turn == float("inf")
+        assert agent.execution.code_execution
+        assert agent.execution.code_mode == "isolated"
+
+    def test_zero_rpm_uses_agent_validation(self, build):
+        with pytest.raises(ValueError, match="max_rpm"):
+            build(max_rpm=0)

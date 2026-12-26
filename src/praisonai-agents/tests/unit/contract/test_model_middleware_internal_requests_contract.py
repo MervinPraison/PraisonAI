@@ -70,6 +70,32 @@ def _assert_covered(steps, count):
     assert len(steps) == count
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_native_reflection_shares_the_answer_rate_limit(stub, mode):  # noqa: F811
+    from praisonaiagents import ExecutionConfig
+    from praisonaiagents.llm import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=5, burst=1)
+    clock = limiter._last_update
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    async def advance_async(seconds):
+        advance(seconds)
+
+    limiter._get_time = lambda: clock
+    limiter._sleep = advance
+    limiter._async_sleep = advance_async
+    agent = _agent("openai_client", stub, execution=ExecutionConfig(rate_limiter=limiter),
+                   reflection=ReflectionConfig(min_iterations=1, max_iterations=1))
+    start = clock
+    assert _turn(agent, mode, stream=False) == "answer s3cret"
+    assert len(REQUESTS) == 2
+    assert clock - start == pytest.approx(12)
+
+
 @pytest.mark.parametrize("unified", [True, False], ids=["unified", "direct"])
 @pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_reflection_requests_pass_through_the_hooks(stub, mode, route, unified):  # noqa: F811

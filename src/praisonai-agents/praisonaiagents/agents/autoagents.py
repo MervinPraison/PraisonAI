@@ -71,9 +71,9 @@ class AutoAgents(AgentManager):
         allow_code_execution: bool = False,
         memory: bool = True,
         markdown: bool = True,
-        self_reflect: bool = False,
-        max_reflect: int = 3,
-        min_reflect: int = 1,
+        self_reflect: Optional[bool] = None,
+        max_reflect: Optional[int] = None,
+        min_reflect: Optional[int] = None,
         llm: Optional[str] = None,
         code_execution_mode: str = "safe",
         embedder_config: Optional[Dict[str, Any]] = None,
@@ -87,7 +87,7 @@ class AutoAgents(AgentManager):
         response_template: Optional[str] = None,
         max_rpm: Optional[int] = None,
         max_execution_time: Optional[int] = None,
-        max_iter: int = 20,
+        max_iter: Optional[int] = None,
         reflect_llm: Optional[str] = None,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -502,6 +502,42 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
         # This should never be reached due to the raise statements above
         raise RuntimeError(f"Failed to generate valid configuration after {max_retries} attempts")
 
+    def _member_execution(self):
+        if self._execution is not None:
+            return self._execution
+        overrides = {}
+        if self.max_iter is not None:
+            overrides["max_iter"] = self.max_iter
+        if self.max_rpm is not None:
+            overrides["max_rpm"] = self.max_rpm
+        if self.max_execution_time is not None:
+            overrides["max_execution_time"] = self.max_execution_time
+        if self.allow_code_execution or self.code_execution_mode != "safe":
+            overrides.update(code_execution=bool(self.allow_code_execution), code_mode=self.code_execution_mode)
+        if not overrides:
+            return None
+
+        # Passing an explicit config bypasses Agent's file defaults, so overlay only supplied limits.
+        from ..config.feature_configs import ExecutionConfig
+        from ..config.loader import apply_config_defaults
+        defaults = apply_config_defaults("execution", None, dict) or {}
+        return ExecutionConfig(**{**defaults, **overrides})
+
+    def _legacy_reflection_config(self):
+        # Omission lets Agent read project defaults. Only True explicitly opts into extra calls.
+        if self.self_reflect is not True:
+            return None if self.self_reflect is None else False
+        from ..config.feature_configs import ReflectionConfig
+        from ..config.loader import apply_config_defaults
+        settings = apply_config_defaults("reflection", None, dict) or {}
+        if self.min_reflect is not None:
+            settings["min_iterations"] = self.min_reflect
+        if self.max_reflect is not None:
+            settings["max_iterations"] = self.max_reflect
+        if self.reflect_llm is not None:
+            settings["llm"] = self.reflect_llm
+        return ReflectionConfig(**settings)
+
     def _create_agents_and_tasks(self, config: AutoAgentsConfig) -> Tuple[List[Agent], List[Task]]:
         """Create agents and tasks from configuration"""
         agents = []
@@ -516,15 +552,6 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             # Use consolidated knowledge if provided, else fall back to legacy knowledge_sources
             effective_knowledge = self._knowledge if self._knowledge is not None else self.knowledge_sources
             
-            # Build execution config merging legacy code_execution params
-            _effective_execution = self._execution
-            if _effective_execution is None and (self.allow_code_execution or self.code_execution_mode != "safe"):
-                from ..config.feature_configs import ExecutionConfig
-                _effective_execution = ExecutionConfig(
-                    code_execution=bool(self.allow_code_execution),
-                    code_mode=self.code_execution_mode,
-                )
-            
             agent = Agent(
                 name=agent_config.name,
                 role=agent_config.role,
@@ -537,10 +564,10 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 api_key=self.api_key,
                 # Consolidated params (new SDK contract)
                 output=self._output,  # Overrides verbose/markdown
-                reflection=self._reflection,  # Overrides self_reflect/max_reflect/min_reflect/reflect_llm
+                reflection=self._reflection if self._reflection is not None else self._legacy_reflection_config(),
                 caching=self._caching,  # Overrides cache
                 knowledge=effective_knowledge,  # Overrides knowledge_sources/embedder_config
-                execution=_effective_execution,  # Overrides max_iter + code execution
+                execution=self._member_execution(),
                 guardrails=self._guardrails,
                 web=self._web,
                 hooks=self._hooks,
