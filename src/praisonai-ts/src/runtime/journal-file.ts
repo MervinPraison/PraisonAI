@@ -82,7 +82,7 @@ function useWriteAheadLog(connection: SqliteConnection): void {
 // ----------------------------------------------------------------------- values
 
 /** `value` as far as JSON can hold it. Never throws. */
-function toJson(value: unknown): string {
+export function toJson(value: unknown): string {
   try {
     return JSON.stringify(value, (_, inner) => (typeof inner === 'bigint' ? String(inner) : inner)) ?? '{}';
   } catch {

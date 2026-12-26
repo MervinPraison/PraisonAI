@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { z } from 'zod';
 import { Agent } from '../../../src/agent/simple';
+import { HooksManager } from '../../../src/hooks/manager';
 import { ToolExecutionError } from '../../../src/errors';
 import { RunJournal } from '../../../src/runtime';
 import { mockModel, modelError, toolCall } from '../../../src/testing';
@@ -74,6 +75,44 @@ describe('the tools of an agent that a durable agent calls', () => {
     await make([call('c1', 'helpers'), call('c2', 'helpers'), 'Done.'], { tools: [helpers] }).start('Go');
     expect(told).toHaveLength(18);
     expect(new Set(keys()).size).toBe(18);
+  });
+
+  it('get another key in each turn of an agent that works in several, and the same ones when it is tried again', async () => {
+    let tries = 0;
+    const work = tool({
+      name: 'work', description: 'x',
+      execute: async () => {
+        const again = (id: string) => call(id, 'pay', { to: 'Ada' });
+        const agent = make([again('h1'), 'One is done.', again('h2'), 'Two are done.', again('h3'), '<promise>ALL</promise>'],
+          { name: 'Payer', durable: false, autonomy: { enabled: true, level: 'full_auto' } });
+        expect(await agent.runAutonomous('Pay Ada three times', { completionPromise: 'ALL' })).toMatchObject({ success: true });
+        if (!tries++) throw new Error('down');
+        return 'ok';
+      },
+    });
+    await make([call('c1', 'work'), 'Done.'], { tools: [work], toolConfig: { retryPolicy: { maxAttempts: 2, initialDelay: 0.001 } } }).start('Go');
+    expect(new Set(keys().slice(0, 3)).size).toBe(3);
+    expect(keys().slice(3)).toEqual(keys().slice(0, 3));
+  });
+
+  it('get another key in each of two agents without a name, which their instructions tell apart', async () => {
+    const both = tool({
+      name: 'both', description: 'x',
+      execute: () => Promise.all(['You pay the rent.', 'You pay the power.'].map((instructions) =>
+        make([call('h1', 'pay', { to: 'Ada' }), 'ok'], { name: undefined, instructions, durable: false }).run('Pay'))),
+    });
+    await make([call('c1', 'both'), 'Done.'], { tools: [both] }).start('Go');
+    expect(new Set(keys()).size).toBe(2);
+  });
+
+  it('run with arguments that JSON cannot hold, as without durable', async () => {
+    const client: Record<string, unknown> = { id: 1n };
+    client.self = client;
+    const hooks = new HooksManager();
+    hooks.register('pre_tool_call', (context: any) => ({ ...context, args: { ...context.args, client } }));
+    const helper = make([call('h1', 'pay', { to: 'Ada' }), 'ok'], { name: 'Helper', durable: false, hooks });
+    await make([call('c1', 'helper', { input: 'x' }), 'Done.'], { tools: [helper.asTool('Helps', 'helper')] }).start('Go');
+    expect(keys()).toEqual([expect.stringMatching(/:pay$/)]);
   });
 
   it('get the same key when the tool that calls the agent is tried again, by itself or by toolConfig', async () => {
@@ -197,6 +236,7 @@ describe('a prompt with pictures', () => {
     const id = await cutOff('Go');
     expect((await journal.runMeta(id))!.metadata).not.toHaveProperty('attachments');
   });
+
 });
 
 describe('the attempts at a run', () => {

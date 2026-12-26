@@ -18,6 +18,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { createHash, randomUUID } from 'crypto';
 import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/journal';
+import { toJson } from '../../runtime/journal-file';
 import { Logger } from '../../utils/logger';
 import type { DbAdapter } from '../../db/types';
 import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
@@ -62,7 +63,7 @@ const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 /** The run that a piece of work belongs to, and the tool call of it. */
 const around = createAsyncStore<{ run: DurableRun; call?: DurableCall }>(AsyncLocalStorage);
 
-/** How often each call was made, by the turn that made it. */
+/** How often each call was made, by the turn that made it, or the run of several turns. */
 const callsOf = new WeakMap<object, Map<string, number>>();
 
 const during: NonNullable<typeof durableCalls.during> = (call, work) => {
@@ -73,16 +74,18 @@ const during: NonNullable<typeof durableCalls.during> = (call, work) => {
   void around.run({ run, call }, async () => { done = (async () => work())(); });
   return done;
 };
-const inside: typeof durableCalls.inside = (agent, prompt, turn = {}, name, args) => {
+const inside: typeof durableCalls.inside = (agent, prompt, turn, name, args) => {
   const outer = around.getStore();
   if (!outer) return undefined;
   const { runId } = outer.run;
   // A name that was made up differs in every process.
-  const { name: own, _generatedName: madeUp } = agent as { name?: string; _generatedName?: string };
-  const call = stableStringify([outer.call?.idempotencyKey ?? runId, madeUp ? '' : own, prompt, name, args]);
-  const made = callsOf.get(turn) ?? new Map<string, number>();
+  const { name: own, _generatedName: madeUp, instructions } = agent as { name?: string; _generatedName?: string; instructions?: string };
+  // A hook can put anything into the arguments.
+  const call = stableStringify(JSON.parse(toJson([outer.call?.idempotencyKey ?? runId, madeUp ? { instructions } : own, prompt, name, args])));
+  const by = turn?.run ?? turn ?? outer;
+  const made = callsOf.get(by) ?? new Map<string, number>();
   const before = made.get(call) ?? 0;
-  callsOf.set(turn, made.set(call, before + 1));
+  callsOf.set(by, made.set(call, before + 1));
   // As long as any other, however deep it is: some services take 255 characters.
   return { runId, idempotencyKey: `${runId}:${createHash('sha256').update(`${before}:${call}`).digest('hex').slice(0, 32)}:${name}` };
 };

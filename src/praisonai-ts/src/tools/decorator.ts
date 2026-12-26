@@ -125,8 +125,9 @@ export interface ToolContext {
    * An Agent that works for a tool or a handoff of a `durable` one is not in the journal. When that tool runs again (in
    * another attempt, or after a crash when it says `restartSafe`), such an Agent begins anew, and its model decides anew.
    * A call has its old key then when it is the same call: same tool, same arguments, same prompt, and as often before in
-   * that turn. One that differs in any of them has a new key and is a new request to the service. The other way round, a
-   * tool that gives one Agent the same prompt twice on purpose has the same keys both times.
+   * that run. One that differs in any of them has a new key and is a new request to the service. The other way round, a
+   * tool that gives one Agent the same prompt twice on purpose has the same keys both times: say in the prompt what is
+   * different. An Agent is known by its `name`, and one without a name by its instructions.
    */
   idempotencyKey?: string;
   /**
