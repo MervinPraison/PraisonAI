@@ -652,8 +652,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
 @media(max-width:56rem){
   #ws{position:absolute;top:0;right:0;bottom:0;width:min(22rem,88vw);max-width:88vw;z-index:30;box-shadow:var(--shadow-md)}
 }
-.ws-hd{display:flex;gap:.4rem;align-items:center;padding:.5rem .6rem;border-bottom:1px solid var(--rule);flex:none}
-.ws-root{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
+.ws-hd{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:.5rem .6rem;border-bottom:1px solid var(--rule);flex:none}
+.ws-root{flex:1 1 100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
 #wsTree{flex:1 1 40%;min-height:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:.3rem 0;list-style:none}
 #wsTree:empty::before{content:"Open a folder to browse files.";display:block;padding:.65rem .75rem;font-size:.76rem;color:var(--mute)}
 #wsTree li{padding:.22rem .7rem;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:.25rem}
@@ -1176,6 +1176,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
       <span class="ws-root" id="wsRoot">No folder open</span>
       <button class="ghost" id="wsUp" type="button" aria-label="Parent folder">↑</button>
       <button class="ghost" id="wsOpen" type="button">Open folder…</button>
+      <button class="ghost" id="wsTerminal" type="button" disabled>Open terminal here</button>
     </div>
     <ul id="wsTree" role="tree" aria-label="Workspace files"></ul>
     <pre id="wsPreview" tabindex="0" aria-label="File preview"></pre>
@@ -3234,7 +3235,12 @@ document.getElementById('logsBtn').addEventListener('click',openEngineLog);
 // textContent, so a previewed file can never run script in the webview.
 const wsPane=document.getElementById('ws'), wsTree=document.getElementById('wsTree');
 const wsPreview=document.getElementById('wsPreview'), wsRootEl=document.getElementById('wsRoot');
+const wsTerminal=document.getElementById('wsTerminal');
 let wsPath='';
+function wsSetRoot(root){
+  wsRootEl.textContent=root||'No folder open'; wsRootEl.title=root||'';
+  wsTerminal.disabled=!root;
+}
 async function wsCall(path, body){
   const opts=body===undefined ? {} : {method:'POST', headers:{'content-type':'application/json'},
                                        body:JSON.stringify(body)};
@@ -3271,7 +3277,7 @@ async function wsShow(on){
   if(!on||!requireEngine('The workspace')) return;
   try{
     const s=await wsCall('/workspace');
-    wsRootEl.textContent=s.root||'No folder open'; wsRootEl.title=s.root||'';
+    wsSetRoot(s.root);
     if(s.root) await wsLoad(wsPath);
   }catch(e){ wsPreview.textContent='The engine is not reachable.'; }
 }
@@ -3285,8 +3291,13 @@ document.getElementById('wsOpen').addEventListener('click',async()=>{
   if(!root) return;
   const r=await wsCall('/workspace',{root});
   if(!r.ok){ toast(r.error||'Cannot open that folder'); return; }
-  wsRootEl.textContent=r.root; wsRootEl.title=r.root; wsPath=''; wsPreview.textContent='';
+  wsSetRoot(r.root); wsPath=''; wsPreview.textContent='';
   await wsLoad('');
+});
+// The shell opens the system's own terminal and reads the folder itself.
+wsTerminal.addEventListener('click',async()=>{
+  try{ await invoke('open_workspace_terminal'); }
+  catch(e){ toast(String(e && e.message ? e.message : e)); }
 });
 document.getElementById('wsInsert').addEventListener('click',()=>{
   const selection=window.getSelection();

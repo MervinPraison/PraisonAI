@@ -160,7 +160,8 @@ export interface AgentOptions {
   cacheTTL?: number;
   /**
    * Learn from conversations: `true` or `'agentic'` stores what was learned, `'propose'` queues it for your review; or
-   * settings, which need a `mode`. Kept under the agent's `name`. Default: off.
+   * settings, which need a `mode`. Kept under the agent's `name`, for each `userId` of `memory` on its own;
+   * `scope: 'shared'` shares it between the users, and all of a `storePath` or database. Default: off.
    */
   learn?: boolean | 'agentic' | 'propose' | (string & {}) | Record<string, unknown>;
 
