@@ -8,8 +8,9 @@ Default Search Provider Priority:
 2. Brave (requires BRAVE_API_KEY + requests)
 3. Exa (requires EXA_API_KEY + exa_py)
 4. You.com (requires YDC_API_KEY + youdotcom)
-5. DuckDuckGo (requires ddgs package, no API key)
-6. SearxNG (requires requests + running SearxNG instance)
+5. Context.dev (requires CONTEXT_DEV_API_KEY + requests)
+6. DuckDuckGo (requires ddgs package, no API key)
+7. SearxNG (requires requests + running SearxNG instance)
 
 Parallel Search MCP is available when explicitly selected.
 
@@ -74,6 +75,14 @@ def _check_brave() -> tuple[bool, Optional[str]]:
     """Check if Brave Search is available."""
     if not os.environ.get("BRAVE_API_KEY"):
         return False, "BRAVE_API_KEY not set"
+    if util.find_spec("requests") is None:
+        return False, "requests package not installed"
+    return True, None
+
+def _check_context() -> tuple[bool, Optional[str]]:
+    """Check if Context.dev Search is available."""
+    if not (os.environ.get("CONTEXT_DEV_API_KEY") or os.environ.get("CONTEXT_API_KEY")):
+        return False, "CONTEXT_DEV_API_KEY not set"
     if util.find_spec("requests") is None:
         return False, "requests package not installed"
     return True, None
@@ -336,12 +345,65 @@ def _search_searxng(query: str, max_results: int = 5, searxng_url: Optional[str]
     
     return [{**result, "provider": "searxng"} for result in _searxng_request(url, query, max_results)]
 
+
+def _search_context(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+    """Search using Context.dev Web Search API."""
+    import requests
+
+    if max_results <= 0:
+        return []
+
+    api_key = os.environ.get("CONTEXT_DEV_API_KEY") or os.environ.get("CONTEXT_API_KEY")
+    if not api_key:
+        raise ValueError("CONTEXT_DEV_API_KEY not set")
+
+    url = os.environ.get("CONTEXT_DEV_BASE_URL", "https://api.context.dev/v1/search").strip()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "query": str(query)[:500],
+        "index": {"id": "web"},
+        "limit": min(int(max_results), 100),
+    }
+
+    # search_web checked only the host above against the egress policy, so do not follow a redirect to another one.
+    response = requests.post(url, headers=headers, json=payload, timeout=20, allow_redirects=False)
+    if 300 <= response.status_code < 400:
+        raise RuntimeError(f"Context.dev Search answered with a redirect ({response.status_code})")
+    response.raise_for_status()
+    data = response.json()
+
+    results = []
+    for r in data.get("results", []):
+        if not isinstance(r, dict):
+            continue
+        href = r.get("url") or r.get("href") or ""
+        if not href:
+            continue
+        highlights = r.get("highlights")
+        if isinstance(highlights, list) and highlights:
+            snippet = "\n".join(str(h) for h in highlights if h)
+        else:
+            snippet = r.get("description") or r.get("snippet") or r.get("content") or ""
+        results.append({
+            "title": r.get("title", "") or "",
+            "url": href,
+            "snippet": str(snippet).strip(),
+            "provider": "context",
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
 # Provider configuration: (name, check_func, search_func)
 SEARCH_PROVIDERS = [
     ("tavily", _check_tavily, _search_tavily),
     ("brave", _check_brave, _search_brave),
     ("exa", _check_exa, _search_exa),
     ("youdotcom", _check_youdotcom, _search_youdotcom),
+    ("context", _check_context, _search_context),
     ("duckduckgo", _check_duckduckgo, _search_duckduckgo),
     ("searxng", _check_searxng, _search_searxng),
 ]
@@ -356,6 +418,7 @@ _PROVIDER_HOSTS = {
     "brave": "api.search.brave.com",
     "exa": "api.exa.ai",
     "youdotcom": "ydc-index.io",
+    "context": "api.context.dev",
     "duckduckgo": "html.duckduckgo.com",
     "parallel": "search.parallel.ai",
 }
@@ -373,6 +436,8 @@ def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None
             host = urlsplit(searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)).hostname
         elif provider_name == "exa" and os.environ.get("EXA_BASE_URL", "").strip():
             host = urlsplit(os.environ["EXA_BASE_URL"].strip()).hostname
+        elif provider_name == "context" and os.environ.get("CONTEXT_DEV_BASE_URL", "").strip():
+            host = urlsplit(os.environ["CONTEXT_DEV_BASE_URL"].strip()).hostname
     except (AttributeError, TypeError, ValueError):  # malformed URL: refuse it, so the next provider runs
         host = None
     if not host:
@@ -399,7 +464,7 @@ def search_web(
 ) -> List[Dict[str, Any]]:
     """Search the web using one or more providers with automatic fallback.
     
-    VALID PROVIDER NAMES: tavily, brave, exa, youdotcom, duckduckgo, searxng, parallel
+    VALID PROVIDER NAMES: tavily, brave, exa, youdotcom, context, duckduckgo, searxng, parallel
     Parallel is opt-in and does not change the existing automatic provider order.
     
     Args:
