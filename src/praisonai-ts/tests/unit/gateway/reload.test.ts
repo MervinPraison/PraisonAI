@@ -409,3 +409,21 @@ it('removes a channel by hand', async () => {
   await reload(file({ agents: { helper: agent('three') }, channels: { tg: telegram() } }));
   expect(gateway.health().channels).toEqual({});
 });
+
+it('has one connection of a bot that is stopped and started again while the platform is slow', async () => {
+  let release = () => {};
+  getMe = new Promise<void>((resolve) => (release = resolve));
+  gateway = await gatewayFromConfig(file({ channels: { tg: telegram() } }));
+  const first = gateway.start();
+  await api.waitFor('getMe');
+  await gateway.stop();
+  const second = gateway.start();
+  release();
+  await Promise.all([first, second]);
+  expect(gateway.health()).toMatchObject({ status: 'healthy', channels: { tg: { running: true } } });
+  expect(clashes).toBe(0);
+  await gateway.stop();
+  const polls = api.to('getUpdates').length;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(api.to('getUpdates')).toHaveLength(polls);
+});

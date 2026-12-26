@@ -142,6 +142,8 @@ export class WebSocketGateway {
   /** How the last `reload()` went, also in `health()`. */
   readonly reloadStatus: ReloadStatus = { watcher: 'disabled', last_result: 'never', last_at: null, changed_paths: [], error: null };
   private declare starting: Promise<void> | undefined;
+  /** Settles when the port is open, or cannot be opened. */
+  private declare listening: Promise<void> | undefined;
   /** The configuration it was made from, set by `makeGateway()`. */
   private declare loaded: GatewayConfig | undefined;
   private declare reloads: Promise<GatewayReloads> | undefined;
@@ -163,7 +165,7 @@ export class WebSocketGateway {
     this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120);
     setHidden(this, {
       options, server: undefined, sockets: undefined, beat: undefined,
-      store: options.pairingStore, starting: undefined, loaded: undefined, reloads: undefined, counted: new WeakMap(),
+      store: options.pairingStore, starting: undefined, listening: undefined, loaded: undefined, reloads: undefined, counted: new WeakMap(),
     });
     const { agents = [] } = options;
     if (Array.isArray(agents)) agents.forEach((agent) => this.registerAgent(agent));
@@ -251,8 +253,13 @@ export class WebSocketGateway {
 
   /** Listen, and start the bots. A bot that cannot start is logged; the gateway runs without it. */
   start(): Promise<void> {
-    this.starting ??= this.open().finally(() => (this.starting = undefined));
-    return this.starting;
+    if (this.starting) return this.starting;
+    if (this.server) return Promise.resolve();
+    this.listening = this.listen();
+    const starting = this.starting = this.listening.then(() => this.startChannels()).finally(() => {
+      if (this.starting === starting) this.starting = undefined;
+    });
+    return starting;
   }
 
   /**
@@ -274,8 +281,7 @@ export class WebSocketGateway {
     return (await this.reloads).reload(next);
   }
 
-  private async open(): Promise<void> {
-    if (this.server) return;
+  private async listen(): Promise<void> {
     if (!this.access.needsToken) requireBindToken(this.host, undefined, { server: 'The gateway', hint: 'Pass authToken or set GATEWAY_AUTH_TOKEN' });
     // @ts-ignore - optional dependency
     const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' });
@@ -298,6 +304,10 @@ export class WebSocketGateway {
       for (const client of this.clients) if ((client.session || client.watching) && may(client.operator)) this.send(client, frame);
     });
     this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
+  }
+
+  private async startChannels(): Promise<void> {
+    if (!this.server) return;
     await Promise.all([...this.channels].map(async ([name, bot]) => {
       try {
         if (!bot.hasAgent && this.agents.size) bot.setAgent(this.agents.values().next().value as BotAgent);
@@ -310,9 +320,12 @@ export class WebSocketGateway {
 
   /** Cancel running turns, stop the bots and close every connection. */
   async stop(): Promise<void> {
+    // A port that is just being opened is closed again.
+    if (!this.server) await this.listening?.catch(() => undefined);
     const { server } = this;
     if (!server) return;
-    this.server = undefined;
+    // Bots may still be connecting. The next start does not wait for them.
+    this.server = this.starting = undefined;
     clearInterval(this.beat);
     this.approvals.close();
     for (const client of this.clients) client.socket.close(1001, 'gateway stopped');

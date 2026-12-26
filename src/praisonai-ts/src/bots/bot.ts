@@ -65,6 +65,8 @@ export class Bot<P extends string = string> {
   private declare loading: Promise<ChatBot> | undefined;
   private declare loaded: ChatBot | undefined;
   private declare readonly setup: Array<(bot: ChatBot) => void>;
+  /** How often `stop()` was called. */
+  private declare stops: number;
 
   constructor(platform: P, options: P extends keyof BotPlatforms ? BotPlatforms[P] : ChatBotOptions & Record<string, unknown> = {} as any) {
     this.platform = platform.toLowerCase() as P;
@@ -73,7 +75,7 @@ export class Bot<P extends string = string> {
     }
     const { agent, routes } = options as ChatBotOptions;
     requireToolApproval(options as ChatBotOptions, agent, routes?.dm, routes?.group);
-    setHidden(this, { options, loading: undefined, loaded: undefined, setup: [] });
+    setHidden(this, { options, loading: undefined, loaded: undefined, setup: [], stops: 0 });
   }
 
   /** The adapter of the platform, for calls that only this platform has. */
@@ -105,7 +107,9 @@ export class Bot<P extends string = string> {
 
   /** Go online. Resolves once the bot receives messages. */
   async start(options?: BotStartOptions): Promise<void> {
-    await (await this.adapter()).start(options);
+    const { stops } = this;
+    const bot = await this.adapter();
+    if (stops === this.stops) await bot.start(options); // Else it was stopped while its code was loaded.
   }
 
   /** Start, and wait until the bot is stopped or Ctrl+C is pressed. */
@@ -115,6 +119,7 @@ export class Bot<P extends string = string> {
 
   /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */
   async stop(options?: BotStopOptions): Promise<void> {
+    this.stops++;
     await this.loaded?.stop(options);
   }
 

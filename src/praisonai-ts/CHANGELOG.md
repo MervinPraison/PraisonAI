@@ -19,6 +19,8 @@ What changed in each release of the `praisonai` npm package.
 
 - `onReconnectPaused`, `onFrame` or `onToken` of a `GatewayClient` that throws or rejects no longer
   ends the program. It is logged, and the answer still arrives.
+- `gateway.stop()` while `start()` opens the port closes it again. It did nothing.
+- A bot that is stopped while it starts stays offline, and when it is started again it connects once.
 
 ## 1.14.0 (December 2026)
 

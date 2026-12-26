@@ -134,6 +134,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare store: PairingStore | undefined;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
+  /** Settles when the last `start()` is over, also one that was stopped. */
+  private declare connecting: Promise<unknown> | undefined;
   private declare identified: Promise<void> | undefined;
   private declare server: WebhookServer | undefined;
   private declare ownServer: boolean;
@@ -149,7 +151,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
       warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true, leaving: false,
+      connecting: undefined, identified: undefined, server: undefined, ownServer: true, leaving: false,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -182,20 +184,13 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (this.finished) return;
     this.ownServer = options.server ?? true;
     this.leaving = false;
-    this.finished = new Promise<void>((resolve, reject) => {
+    const online = this.finished = new Promise<void>((resolve, reject) => {
       this.finish = (error) => (error === undefined ? resolve() : reject(error as Error));
     });
     // run() reports a later failure; without run() it was already logged.
-    this.finished.catch(() => undefined);
-    try {
-      await this.connect();
-      // Stopped while it was connecting.
-      if (!this.finished) return await this.disconnect();
-    } catch (error) {
-      this.finished = undefined;
-      await this.disconnect().catch(() => undefined);
-      throw error;
-    }
+    online.catch(() => undefined);
+    await (this.connecting = this.goOnline(online, this.connecting));
+    if (this.finished !== online) return;
     const c = this.config;
     if (this.agent && !this.openToNewUsers && !c.allowedUsers.length && !c.ownerUserId && c.unknownUserPolicy === 'deny'
       && !this.pairing().listPaired().some((p) => p.channelType === this.platform)) {
@@ -203,6 +198,20 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
         `${this.platform} bot: nobody may write to it yet. Set allowedUsers or ownerUserId, `
         + "unknownUserPolicy: 'pair' to approve people one by one, or unknownUserPolicy: 'allow' for everyone.",
       );
+    }
+  }
+
+  /** Connect, unless `online` is not wanted any more. An earlier start that was stopped is over first: they share one connection. */
+  private async goOnline(online: Promise<void>, before?: Promise<unknown>): Promise<void> {
+    await before?.catch(() => undefined);
+    if (this.finished !== online) return;
+    try {
+      await this.connect();
+      if (this.finished !== online) await this.disconnect();
+    } catch (error) {
+      if (this.finished === online) this.finished = undefined;
+      await this.disconnect().catch(() => undefined);
+      throw error;
     }
   }
 

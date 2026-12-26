@@ -406,6 +406,25 @@ it('runs without a bot that refuses the first agent', async () => {
   errors.mockRestore();
 });
 
+it('closes a port again that was just being opened when it is stopped', async () => {
+  gateway = new WebSocketGateway({ port: 0, agents: { helper: makeAgent() }, channels: [new Bot('telegram', { token: '1:a', apiUrl: 'http://127.0.0.1:1' })] });
+  const starting = gateway.start();
+  await gateway.stop();
+  await starting;
+  expect(gateway.isRunning).toBe(false);
+  expect(gateway.health()).toMatchObject({ status: 'stopped', channels: { telegram: { running: false } } });
+  // A start that fails leaves nothing to stop, and the next one works.
+  const blocker = new WebSocketGateway({ port: 0, agents: { helper: makeAgent() } });
+  await blocker.start();
+  const taken = new WebSocketGateway({ port: blocker.port, agents: { helper: makeAgent() } });
+  const refused = expect(taken.start()).rejects.toThrow(/EADDRINUSE/);
+  await taken.stop();
+  await refused;
+  await blocker.stop();
+  await gateway.start();
+  expect(await (await connect()).send('hi')).toBe('heard hi');
+});
+
 describe('a callback of the client that fails', () => {
   let logged: jest.SpyInstance;
   let rejections: unknown[];
