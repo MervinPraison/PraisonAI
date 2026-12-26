@@ -67,6 +67,8 @@ const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
 /** A call that hands work to another agent, which may wait for a person in a run of its own. */
 interface Handed {
+  /** Who gets the work. An agent that runs beside it, for a hook for example, has nothing to do with the call. */
+  agent?: object;
   /** That run, when it is there from before. */
   runId?: string;
   /** Notes in the outer run which one it is. */
@@ -86,7 +88,8 @@ export async function runDurably(
 ): Promise<string> {
   const outer = around.getStore();
   const isPart = outer && !outer.over && options?.resumeRunId === undefined;
-  const call = isPart ? handed.getStore() : undefined;
+  const given = isPart ? handed.getStore() : undefined;
+  const call = given?.agent === agent ? given : undefined;
   const resumeRunId = isPart ? call?.runId : options?.resumeRunId;
   if (isPart && agent.onApproval !== 'suspend' && resumeRunId === undefined) return run(options);
   const durable = new DurableRun(agent, task, isPart ? { outer: outer.runId, began: call?.began } : undefined);
@@ -247,11 +250,19 @@ export class DurableRun {
   }
 
   /** Run a call that hands work to another agent. The run of that one goes on with this one. */
-  handing<T>({ id, name, args }: Question['call'], work: () => Promise<T>): Promise<T> {
+  handing<T>({ id, name, args }: Question['call'], agent: object, work: () => Promise<T>): Promise<T> {
+    let runId = this.askedBefore(id)?.run?.id;
     return handed.run({
-      runId: this.askedBefore(id)?.run?.id,
-      began: (runId, journal) => this.changeRow(id, name, (row) => ({ ...(row ?? { tool_call_id: id, name, args }), run: { id: runId, journal } })),
-    }, work);
+      agent,
+      runId,
+      began: (its, journal) => {
+        runId = its;
+        return this.changeRow(id, name, (row) => ({ ...(row ?? { tool_call_id: id, name, args }), run: { id: its, journal } }));
+      },
+    }, work).catch((error) => {
+      // This run cannot wait for an agent that ran beside it: it does not know that one's questions.
+      throw isSuspended(error) && error.runId !== runId ? new Error(error.message) : error;
+    });
   }
 
   /** What the run throws when somebody has to answer first. */

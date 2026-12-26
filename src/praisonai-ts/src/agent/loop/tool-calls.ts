@@ -230,15 +230,15 @@ export async function runToolCalls(
         const noted = durable && await durable.begins({ id, name, args: input });
         let result: unknown;
         let content: string;
-        const passesOn = durable && (host.suspends || shown?.run) && agentBehind(toolFunction(host, name, turn));
+        const passesTo = durable && (host.suspends || shown?.run) && agentBehind(toolFunction(host, name, turn));
         const work = () => runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
           () => invokeTool(host, name, input, turn, signal, id, noted));
         try {
-          result = await (passesOn ? durable.handing({ id, name, args: input }, work) : work());
+          result = await (passesTo ? durable.handing({ id, name, args: input }, passesTo, work) : work());
           content = asText(result);
           if (host.config) content = truncateToolOutput(host.config, content);
         } catch (error) {
-          if (passesOn && isSuspended(error)) return void wait(call, error.pendingApprovals);
+          if (passesTo && isSuspended(error)) return void wait(call, error.pendingApprovals);
           return failed(call, error);
         }
         await answer(call, true, content);

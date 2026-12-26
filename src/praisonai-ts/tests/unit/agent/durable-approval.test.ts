@@ -461,6 +461,38 @@ describe('an agent of another agent', () => {
     expect(paid).toEqual([{ n: 7 }]);
   });
 
+  it('is not mixed up with an agent that a hook runs beside it', async () => {
+    const beside = make(['Noted.'], { name: 'Beside' });
+    const hooks = { post_tool_call: async (context: any) => { await beside.start('Note it'); return context; } };
+    const first = await suspended(boss([call('b1', 'payer', { input: 'Pay it' })], payer([call('p1', 'pay', { n: 7 })]), { hooks }).start('Go'));
+    const agent = boss(['All done.'], payer(['Paid.']));
+    await agent.resolveApproval(first.runId, first.pendingApprovals[0].id, { approved: true });
+    await agent.start('Go', { resumeRunId: first.runId });
+    expect(toolTexts(agent)).toEqual(['Paid.']);
+    expect(paid).toEqual([{ n: 7 }]);
+  });
+
+  it('is not mixed up with an agent that `onHandoff` runs, which may wait itself', async () => {
+    const hand = (note: any) => {
+      const target = payer(['Paid.']);
+      const beside = make([note], { name: 'Beside' });
+      return boss([call('b1', 'transfer_to_payer'), 'It waits.'], target, { tools: [], handoffs: [new Handoff({ agent: target, onHandoff: async () => { await beside.start('Note it'); } })] });
+    };
+    const agent = hand(call('n1', 'pay', { n: 1 }));
+    // Nobody could answer the question of an agent that this run does not know.
+    await expect(agent.start('Go')).resolves.toBe('It waits.');
+    expect(toolTexts(agent)).toEqual([expect.stringMatching(/^Error: Agent Beside waits/)]);
+    expect(paid).toEqual([]);
+  });
+
+  it('does not take the run of an agent below one that cannot wait for its own', async () => {
+    const low = payer([call('p1', 'pay', { n: 7 })]);
+    const middle = boss([call('m1', 'payer', { input: 'Pay it' }), 'I could not.'], low, { name: 'Middle', onApproval: undefined });
+    const top = boss([call('t1', 'middle', { input: 'Pay it' }), 'Done.'], middle, { name: 'Top', tools: [middle.asTool('x', 'middle')] });
+    await top.start('Go');
+    expect((await journal.events(top.lastDurableRunId!)).filter(({ kind }) => kind === 'approval')).toEqual([]);
+  });
+
   it.each([
     ['cannot wait itself', { onApproval: undefined }], ['keeps no journal', { onApproval: undefined, durable: false }],
   ])('tells the model of an agent that %s, and the tool does not run', async (_, more) => {
