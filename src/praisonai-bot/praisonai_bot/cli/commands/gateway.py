@@ -1854,6 +1854,8 @@ def _resolve_gateway_rest_url(
             scheme, _ = local_endpoint(resolved_host, resolved_port)
         except Exception:  # pragma: no cover — advisory only
             pass
+        if ":" in resolved_host and not resolved_host.startswith("["):  # IPv6 in a URL
+            resolved_host = f"[{resolved_host}]"
         parsed = urlparse(f"http://{resolved_host}:{resolved_port}")
 
     rest_url = urlunparse(
@@ -2387,8 +2389,14 @@ _HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent o
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
 
-def _approval_request(host: str, port: Optional[int], path: str, payload: Optional[dict] = None) -> dict:
-    """Call a gateway approval endpoint directly, without redirects or proxies."""
+def _approval_request(
+    host: str, port: Optional[int], path: str, payload: Optional[dict] = None,
+    *, method: Optional[str] = None, tls: Optional[dict] = None,
+) -> dict:
+    """Call a gateway operator endpoint directly, without redirects or proxies.
+
+    ``tls`` holds the extra connection arguments of a gateway that serves HTTPS.
+    """
     import http.client
     import json
     import os
@@ -2407,9 +2415,10 @@ def _approval_request(host: str, port: Optional[int], path: str, payload: Option
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-    connection = http.client.HTTPConnection(host, port, timeout=10)
+    connect = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+    connection = connect(host, port, timeout=10, **(tls or {}))
     try:
-        connection.request("POST" if data is not None else "GET", path, data, headers)
+        connection.request(method or ("POST" if data is not None else "GET"), path, data, headers)
         response = connection.getresponse()
         status = response.status
         raw = response.read()
@@ -2432,7 +2441,7 @@ def _approval_request(host: str, port: Optional[int], path: str, payload: Option
             print("Run the command on the gateway host to use its loopback credentials.")
         raise typer.Exit(1)
     if not isinstance(body, dict):
-        print("Gateway returned an invalid approval response.")
+        print("Gateway returned an invalid response.")
         raise typer.Exit(1)
     return body
 
@@ -2503,6 +2512,101 @@ def gateway_approvals_deny(
 ):
     """Deny a parked tool call."""
     _resolve_approval(host, port, request_id, False, reason)
+
+
+# ── Private links to local web services (CLI leg of /api/portals) ──
+portal_app = typer.Typer(
+    help="Publish a local web service through a running gateway with a private, expiring link.",
+    no_args_is_help=True,
+)
+app.add_typer(portal_app, name="portal")
+
+
+def _portal_request(host: str, port: Optional[int], method: str, path: str, payload: Optional[dict] = None):
+    """Call ``/api/portals`` of the running gateway; returns its address and answer."""
+    from urllib.parse import urlsplit
+
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    address = _resolve_gateway_rest_url(None, host=host, port=port).rstrip("/")
+    at = urlsplit(address)
+    tls = local_endpoint(at.hostname, at.port)[1] if at.scheme == "https" else None
+    return address, _approval_request(at.hostname, at.port, path, payload, method=method, tls=tls)
+
+
+@portal_app.command("open")
+def gateway_portal_open(
+    target_port: int = typer.Argument(..., metavar="PORT", help="Local port of the web service"),
+    name: str = typer.Option("app", "--name", help="Name shown in 'portal list'"),
+    ttl: int = typer.Option(3600, "--ttl", help="Seconds until the link expires (60 to 86400)"),
+    public_url: Optional[str] = typer.Option(
+        None, "--public-url", help="Public address of the gateway, for the printed link",
+    ),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Publish a local web service and print its private link.
+
+    Anyone who has the link can use whatever listens on that port until the
+    link expires, is closed, or the gateway stops. It is shown only once.
+
+    Publish a built app that uses relative addresses (for Vite: base './', then
+    'vite preview'). Development servers, WebSockets and browser storage do not
+    work.
+
+    Examples:
+        praisonai gateway portal open 4173 --name dashboard --ttl 3600
+        praisonai gateway portal open 4173 --public-url https://bots.example.com
+    """
+    import time
+
+    if public_url:
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(public_url)
+            scheme, hostname = parts.scheme, parts.hostname
+        except ValueError:  # such as an IPv6 address without its closing bracket
+            scheme, hostname = "", None
+        local = hostname in ("127.0.0.1", "localhost", "::1")
+        if not (scheme == "https" and hostname or scheme == "http" and local):
+            # The token is in the link, so it must not cross a network in the clear.
+            print("Error: --public-url must start with https://, or http:// for this computer")
+            raise typer.Exit(1)
+    address, portal = _portal_request(
+        host, port, "POST", "/api/portals", {"port": target_port, "name": name, "ttl": ttl},
+    )
+    print(f"{(public_url or address).rstrip('/')}{portal['path']}")
+    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(portal["expires_at"]))
+    at = (f" --host {host}" if host != "127.0.0.1" else "") + (f" --port {port}" if port else "")
+    print(f"Expires {until}. Close it with: praisonai gateway portal close {portal['id']}{at}")
+
+
+@portal_app.command("list")
+def gateway_portal_list(host: str = _HOST_OPT, port: Optional[int] = _PORT_OPT):
+    """List the open portals. The links themselves are not shown."""
+    import time
+
+    portals = _portal_request(host, port, "GET", "/api/portals")[1].get("portals")
+    if not portals:
+        print("No open portals.")
+        return
+    for portal in portals:
+        left = max(0, int(portal["expires_at"] - time.time()))
+        print(f"{portal['id']}  {portal['name']!a}  port={portal['target_port']}  expires in {left}s")
+
+
+@portal_app.command("close")
+def gateway_portal_close(
+    portal_id: str = typer.Argument(..., help="Portal id, from 'portal open' or 'portal list'"),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Close a portal, so its link stops working."""
+    from urllib.parse import quote
+
+    _portal_request(host, port, "DELETE", f"/api/portals/{quote(portal_id, safe='')}")
+    print(f"Closed portal {portal_id}.")
 
 
 def _resolve_outbox_path(path: Optional[str]) -> str:
@@ -3027,6 +3131,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
   [green]approvals[/green]   List / approve / deny parked tool approvals
   [green]pair[/green]        List / approve / revoke chat user pairings (list --pending: waiting requests)
+  [green]portal[/green]      Publish a local web service with a private, expiring link (open | list | close)
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N

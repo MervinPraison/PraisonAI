@@ -3644,6 +3644,8 @@ class WebSocketGateway:
             Route("/_wake", _guard(wake_handler, OperatorScope.ADMIN), methods=["POST"]),
             WebSocketRoute("/ws", websocket_endpoint),
         ]
+        from .portals import portal_routes
+        routes += portal_routes(self, _guard, _client_subject)
 
         # Issue #2715: additive, config-gated OpenAI-compatible / MCP protocol
         # surfaces on the SAME app and auth. Each request dispatches into the
@@ -3857,6 +3859,8 @@ class WebSocketGateway:
             # Uvicorn leaves the port open when ``serve()`` is cancelled.
             for listener in getattr(server, "servers", ()):
                 listener.close()
+            if self._portals is not None:  # SIGTERM ends here without ``stop()``
+                self._portals.close_all()
             await self._close_tunnel()
             self._disarm_watchdog()
             self._vitals.stop()
@@ -5125,7 +5129,9 @@ class WebSocketGateway:
         
         for session_id in list(self._sessions.keys()):
             self.close_session(session_id)
-        
+        if self._portals is not None:
+            self._portals.close_all()
+
         if self._server:
             self._server.should_exit = True
 
@@ -7692,6 +7698,26 @@ class WebSocketGateway:
             self._request_channel = _GatewayRequestChannel(self)
         return self._request_channel
 
+    # A class default, so a gateway built without ``__init__`` can close sessions.
+    _portals: Optional[Any] = None
+
+    @property
+    def portals(self) -> Any:
+        """Private links to local web services (``PortalRegistry``), made on first use."""
+        if self._portals is None:
+            from .portals import PortalRegistry
+
+            self._portals = PortalRegistry(self._bound_port)
+        return self._portals
+
+    def _bound_port(self) -> int:
+        """The port served now. With port 0 the system chose it at bind time."""
+        if not self._port:
+            for server in getattr(self._server, "servers", None) or ():
+                for sock in server.sockets:
+                    return sock.getsockname()[1]
+        return self._port
+
     def _session_client_id(self, session_id: str) -> Optional[str]:
         """Return the client_id currently bound to ``session_id`` (if any)."""
         session = self._sessions.get(session_id)
@@ -9039,7 +9065,9 @@ class WebSocketGateway:
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
-        
+        if self._portals is not None:
+            self._portals.close_session(session_id)
+
         logger.info(f"Session closed: {session_id}")
         return True
     
@@ -10705,6 +10733,9 @@ class WebSocketGateway:
                             # Remove from TTL tracking
                             self._session_ttls.pop(sid, None)
                             
+                            if self._portals is not None:  # also an evicted one
+                                self._portals.close_session(sid)
+
                             # Delete from persistent store
                             if self._session_store:
                                 self._session_store.delete_session(sid)

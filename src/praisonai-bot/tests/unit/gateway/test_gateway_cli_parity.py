@@ -34,7 +34,7 @@ def test_public_and_canonical_expose_same_gateway_surface():
     for cmd in (
         "start", "status", "stop", "restart", "doctor", "test", "channels",
         "pause", "resume", "reconnect", "install", "uninstall", "mint-link",
-        "logs", "send", "hooks", "sessions", "approvals", "pair",
+        "logs", "send", "hooks", "sessions", "approvals", "pair", "portal",
     ):
         assert cmd in surface, f"missing gateway subcommand: {cmd}"
 
