@@ -29,6 +29,8 @@ export interface IncomingChatMessage {
   /** Thread or topic inside the chat. It is a conversation of its own. */
   threadId?: string;
   userId: string;
+  /** Other ids of the same user on this platform. A list that has any of the ids has the user. */
+  otherIds?: string[];
   userName?: string;
   /** The text without the mention of the bot. Empty for a picture, voice note or file. */
   text: string;
@@ -377,13 +379,27 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return id.trim().replace(new RegExp(`^${this.platform}:`, 'i'), '').toLowerCase();
   }
 
-  private isListed(userId: string, list: Array<string | null | undefined>): boolean {
-    const key = this.userKey(userId);
+  private isListed(id: string, list: Array<string | null | undefined>): boolean {
+    const key = this.userKey(id);
     return key !== '' && list.some((entry) => entry && this.userKey(String(entry)) === key);
   }
 
-  private isOwner(userId: string): boolean {
-    return this.isListed(userId, [this.config.ownerUserId]);
+  /** Whether the list has the sender, under any of the ids that came with the message. */
+  protected isSenderListed({ userId, otherIds = [] }: IncomingChatMessage, list: Array<string | null | undefined>): boolean {
+    return [userId, ...otherIds].some((id) => this.isListed(id, list));
+  }
+
+  private isOwner(message: IncomingChatMessage): boolean {
+    return this.isSenderListed(message, [this.config.ownerUserId]);
+  }
+
+  private isBlocked(message: IncomingChatMessage): boolean {
+    return this.isSenderListed(message, this.options.blocklist ?? []);
+  }
+
+  /** Why a sender that no list has gets no answer although the bot is open to new users. */
+  protected notComparable(_message: IncomingChatMessage): string | undefined {
+    return undefined;
   }
 
   private get openToNewUsers(): boolean {
@@ -394,11 +410,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Python parity: is_sender_allowed. The block list wins over all, and the owner over the rest. */
   private mayWrite(message: IncomingChatMessage): boolean {
-    const { userId } = message;
-    if (!userId || this.isListed(userId, this.options.blocklist ?? [])) return false;
-    if (this.isOwner(userId)) return true;
+    const { userId, otherIds = [] } = message;
+    if (!userId || this.isBlocked(message)) return false;
+    if (this.isOwner(message)) return true;
     if (!this.isChatAllowed(message)) return false;
-    return this.openToNewUsers || this.isListed(userId, this.config.allowedUsers) || this.pairing().isPaired(userId, this.platform);
+    return (this.openToNewUsers && !this.notComparable(message)) || this.isSenderListed(message, this.config.allowedUsers)
+      || [userId, ...otherIds].some((id) => this.pairing().isPaired(id, this.platform));
   }
 
   protected isChatAllowed(message: IncomingChatMessage): boolean {
@@ -411,11 +428,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   private async askToPair(message: IncomingChatMessage): Promise<void> {
     const { userId } = message;
-    const blocked = this.isListed(userId, this.options.blocklist ?? []);
-    if (this.config.unknownUserPolicy !== 'pair' || blocked || !this.isChatAllowed(message)) {
+    const blocked = this.isBlocked(message);
+    const why = blocked ? undefined : this.notComparable(message);
+    if (this.config.unknownUserPolicy !== 'pair' || blocked || why || !this.isChatAllowed(message)) {
       if (this.warned.size < REMEMBERED_IDS && !this.warned.has(userId)) {
         this.warned.add(userId);
-        void Logger.warnAlways(`${this.platform} bot: user ${userId} in chat ${message.chatId} is not allowed to write, so the message was ignored.`);
+        void Logger.warnAlways(`${this.platform} bot: user ${userId} in chat ${message.chatId} ${why ?? 'is not allowed to write'}, so the message was ignored.`);
       }
       return;
     }
@@ -589,14 +607,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     add('whoami', 'Show your user id', (message) =>
       `User ID: ${message.userId}${message.userName ? `\nName: ${message.userName}` : ''}`);
     add('approve', 'Let a user in', async (message, code) => {
-      if (!this.isOwner(message.userId)) return 'Only the owner of this bot can do that.';
+      if (!this.isOwner(message)) return 'Only the owner of this bot can do that.';
       const paired = code ? await this.pairing().approve(this.platform, code) : null;
       if (!paired) return 'No request has this code. It may have expired.';
       await this.messageUser(paired.channelId, 'You have been approved. You can write to me now.');
       return `Approved ${paired.channelId}.`;
     }, true);
     add('deny', 'Refuse a user', async (message, code) => {
-      if (!this.isOwner(message.userId)) return 'Only the owner of this bot can do that.';
+      if (!this.isOwner(message)) return 'Only the owner of this bot can do that.';
       return (await this.pairing().reject(code)) ? 'Refused.' : 'No request has this code. It may have expired.';
     }, true);
   }
