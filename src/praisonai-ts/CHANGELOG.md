@@ -2,6 +2,18 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+### Fixed
+
+- These failures no longer end the program. They are logged, and the work goes on: a callback
+  of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
+  async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
+  checkpoint that cannot be saved, a log formatter that throws, circular data in a log line with
+  `Logger.setPretty(true)`, and a response that `pipeUIMessageStreamToResponse()` cannot write to.
+- `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
+  without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
