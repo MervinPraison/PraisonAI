@@ -245,20 +245,55 @@ async def test_legacy_tool_retry_keeps_the_result(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_empty_reply_allows_same_prompt_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["plain", "tools", "json"])
+@pytest.mark.parametrize("empty", [None, ""])
+async def test_legacy_empty_reply_allows_same_prompt_retry(tmp_path, monkeypatch, mode, empty):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     agent = _agent(_ScriptedClient(), "legacy", store)
     agent._use_unified_llm_dispatch = False
-    answers = iter([None, "Done"])
+    if mode != "tools":
+        agent.tools = []
+    answer = '{"answer":"Done"}' if mode == "json" else "Done"
+    answers = iter([empty, answer])
 
     async def complete(**kwargs):
         return _response(next(answers))
 
     monkeypatch.setattr(agent, "_anative_request", complete)
-    assert await agent.achat("Try this", stream=False) is None
+    options = {"stream": False, "output_json": dict if mode == "json" else None}
+    assert await agent.achat("Try this", **options) == empty
     assert agent.chat_history == []
-    assert await agent.achat("Try this", stream=False) == "Done"
-    assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", "Done"]
+    assert store.get_chat_history("legacy") == []
+    assert await agent.achat("Try this", **options) == answer
+    assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", answer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_blank_answer_is_not_sent_on_retry(tmp_path, as_async):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    client = _ScriptedClient(_response("  "), _response("Done"))
+    agent = _agent(client, "blank", store)
+    assert await _chat(agent, "Try this", as_async) == ""
+    assert store.get_chat_history("blank") == []
+    assert await _chat(agent, "Try this", as_async) == "Done"
+    prompts = [m["content"] for m in client.requests[-1] if m["role"] == "user"]
+    assert prompts == ["Try this"]
+    assert [m["content"] for m in store.get_chat_history("blank")] == ["Try this", "Done"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_achat_keeps_an_approved_empty_rewrite(tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(), "legacy", store, guardrails=lambda output: (True, ""))
+    agent._use_unified_llm_dispatch = False
+
+    async def complete(**kwargs):
+        return _response("Redact this")
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    assert await agent.achat("Try this", stream=False) == ""
+    assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", ""]
 
 
 @pytest.mark.asyncio

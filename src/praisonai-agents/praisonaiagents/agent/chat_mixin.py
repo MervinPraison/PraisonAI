@@ -1848,16 +1848,18 @@ class ChatMixin:
         reaches history, the session store or the next turn's context.
         ``deferred`` holds the deferred tool results that came before their calls.
         """
+        text = self._assistant_reply_text(reply)
         if session_prompt is not None:
             prompt, staged_at = session_prompt
-            if not tool_turns and self._turn_has_stop_notice():
+            outcome = self._turn_outcome()
+            missing = not text.strip() and not _emptied(outcome, text)
+            if not tool_turns and (outcome.get("notice") or missing):
                 self._remove_unanswered_prompt(prompt)
                 return
         turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
         self._append_to_chat_history(*turns)
         if deferred is not None:
             deferred.release()
-        text = self._assistant_reply_text(reply)
         turns.append({"role": "assistant", "content": text})
         self._append_to_chat_history(turns[-1])
         if session_prompt is not None:
