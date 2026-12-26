@@ -350,7 +350,7 @@ class TestOutboundRowInFlight:
         dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
         await dlq.enqueue_outbound(platform="slack", channel_id="C1", reply_text="answer", error="")
         with sqlite3.connect(dlq.path) as conn:
-            conn.execute("UPDATE outbound_entries SET owner_pid = ?, ts = ts - ?", (pids[owner], age))
+            conn.execute("UPDATE outbound_entries SET owner_pid = ?, owner_until = ts + 600 - ?", (pids[owner], age))
 
         assert await self._replay(dlq) == (["answer"] if resent else [])
         assert dlq.size() == (0 if resent else 1)

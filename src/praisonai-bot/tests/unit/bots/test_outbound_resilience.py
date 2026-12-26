@@ -306,6 +306,60 @@ async def test_reply_waiting_for_a_retry_is_parked_when_the_bot_stops(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later, resent", [
+    (700, []),  # the sender still waits, and sends it itself
+    (4300, ["the answer"]),  # long after the wait: its pid may be another program's
+])
+async def test_another_process_leaves_a_reply_that_waits_for_a_long_retry_after(
+    monkeypatch, tmp_path, later, resent,
+):
+    import asyncio
+    import os
+    import time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots import _dlq
+
+    class _Flood(ConnectionError):
+        retry_after = 3600
+
+    waiting = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay == 3600:
+            waiting.set()
+        await real_sleep(delay)
+
+    async def send():
+        raise _Flood("429 too many requests")
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sending = asyncio.create_task(adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer"))
+    await asyncio.wait_for(waiting.wait(), 10)
+
+    replayed = []
+
+    async def resend(entry):
+        replayed.append(entry.reply_text)
+        return True
+
+    # As another gateway at its start: another pid, and nothing in ``_sending``.
+    other_pid, now = os.getpid() + 1, time.time() + later
+    with monkeypatch.context() as other:
+        other.setattr(_dlq, "_sending", set())
+        other.setattr(_dlq.os, "getpid", lambda: other_pid)
+        other.setattr(_dlq, "time", SimpleNamespace(time=lambda: now))
+        await _dlq.OutboundDLQ(path=tmp_path / "dlq.sqlite").replay(resend)
+    assert replayed == resent
+
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+
+
+@pytest.mark.asyncio
 async def test_reply_is_stored_while_it_is_sent(tmp_path):
     """A process killed during the send or a retry wait must find the reply again."""
     adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))

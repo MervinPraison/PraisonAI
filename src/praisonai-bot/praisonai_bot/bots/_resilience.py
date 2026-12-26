@@ -657,6 +657,11 @@ async def deliver_with_retry(
             )
             
             try:
+                if row_id is not None and row_id != -1:
+                    try:  # so that nobody else sends the reply during the wait
+                        await parked_store.extend_outbound(row_id, delay)
+                    except Exception as dlq_exc:
+                        logger.warning(f"[{platform}] Could not extend the stored outbound message: {dlq_exc}")
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 await park(e)  # the bot stops before the retry

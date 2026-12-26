@@ -62,8 +62,8 @@ RECOVERED_NOTE = "\u267b\ufe0f Recovered after restart — this reply may be a d
 # two bots can open the same file.
 _sending: set[tuple[str, int]] = set()
 _sending_lock = threading.Lock()
-# A row of another running process counts as being sent for this long. After
-# that its pid may belong to an unrelated program.
+# A row of another running process counts as being sent for this long after its
+# last attempt or wait. After that its pid may belong to an unrelated program.
 _OWNER_TRUST_SECONDS = 600
 
 _EntryT = TypeVar("_EntryT")
@@ -453,15 +453,18 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                     reply_to TEXT DEFAULT '',
                     error TEXT DEFAULT '',
                     attempts INTEGER DEFAULT 0,
-                    owner_pid INTEGER DEFAULT 0
+                    owner_pid INTEGER DEFAULT 0,
+                    owner_until REAL DEFAULT 0
                 )
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbound_ts ON outbound_entries(ts)")
             cols = {r[1] for r in conn.execute("PRAGMA table_info(outbound_entries)")}
-            if "owner_pid" not in cols:  # migrate databases that only held failed replies
-                try:
-                    conn.execute("ALTER TABLE outbound_entries ADD COLUMN owner_pid INTEGER DEFAULT 0")
+            for name, kind in (("owner_pid", "INTEGER"), ("owner_until", "REAL")):
+                if name in cols:
+                    continue
+                try:  # migrate databases that only held failed replies
+                    conn.execute(f"ALTER TABLE outbound_entries ADD COLUMN {name} {kind} DEFAULT 0")
                 except sqlite3.OperationalError as e:  # another process migrated first
                     if "duplicate column" not in str(e).lower():
                         raise
@@ -507,6 +510,11 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 logger.warning("Could not release a reply cancelled before its send: %s", e)
             raise
 
+    async def extend_outbound(self, row_id: int, seconds: float) -> None:
+        """Keep the row of a reply whose next attempt comes in ``seconds``."""
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(
+            self._thread, self._extend_sync, row_id, seconds))
+
     async def finish_outbound(self, row_id: int) -> None:
         """Delete the row of a reply that was sent."""
         # Shielded: a caller cancelled now must not leave a sent reply stored.
@@ -522,6 +530,13 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         # If the delete fails the key stays, so this process does not resend it.
         self._delete(row_id)
         _sending.discard(self._key(row_id))
+
+    def _extend_sync(self, row_id: int, seconds: float) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE outbound_entries SET owner_until = ? WHERE id = ?",
+                (time.time() + seconds + _OWNER_TRUST_SECONDS, row_id),
+            )
 
     def _release_sync(self, row_id: int, error: str) -> None:
         try:
@@ -545,7 +560,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             # Read again: the row may have been sent since it was listed.
             with self._lock, self._connect() as conn:
                 row = conn.execute(
-                    "SELECT ts, COALESCE(owner_pid, 0) FROM outbound_entries WHERE id = ?", (row_id,)
+                    "SELECT owner_until, COALESCE(owner_pid, 0) FROM outbound_entries WHERE id = ?", (row_id,)
                 ).fetchone()
             claimed = row is not None and not self._sent_by_another_process(*row)
         finally:
@@ -554,10 +569,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         return claimed
 
     @staticmethod
-    def _sent_by_another_process(ts: float, owner_pid: int) -> bool:
+    def _sent_by_another_process(owner_until: float, owner_pid: int) -> bool:
         # Our own pid is a leftover here: containers reuse pids, and a row that
         # this process is sending is in ``_sending``.
-        if owner_pid in (0, os.getpid()) or time.time() - ts >= _OWNER_TRUST_SECONDS:
+        if owner_pid in (0, os.getpid()) or time.time() >= owner_until:
             return False
         from ..gateway.port_utils import is_process_running
 
@@ -618,12 +633,13 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 cur = conn.execute(
                     """
                     INSERT INTO outbound_entries(ts, platform, channel_id, reply_text,
-                                                 thread_id, reply_to, error, owner_pid)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                                 thread_id, reply_to, error, owner_pid, owner_until)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         time.time(), platform, channel_id, reply_text,
                         thread_id, reply_to, error, owner_pid,
+                        time.time() + _OWNER_TRUST_SECONDS if owner_pid else 0,
                     ),
                 )
                 self._evict_overflow_locked(conn)
