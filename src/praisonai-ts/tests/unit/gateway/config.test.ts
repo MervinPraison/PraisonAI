@@ -108,6 +108,9 @@ it('does not start without what a setting protects', async () => {
   await expect(load({ gateway: { auth_token: '${NOT_SET_ANYWHERE}' } })).rejects.toThrow(/auth_token is there but empty/);
   await expect(channel({ bindings: [{ agent: 'helper' }] })).rejects.toThrow(/bindings is not supported/);
   await expect(channel({ auto_approve_tools: false }, { agents: { helper: { tools: ['read_file'] } } })).rejects.toThrow(/auto_approve_tools/);
+  // The bot keeps the setting for an agent it gets later.
+  expect((await channel({ auto_approve_tools: false })).bot.config.autoApproveTools).toBe(false);
+  expect((await channel({})).bot.config.autoApproveTools).toBe(true);
   await expect(channel({ platform: 'telegrm' })).rejects.toThrow(/unknown platform 'telegrm'/);
   await expect(load({ channels: { slack: {} } })).rejects.toThrow(/has no token/);
   await expect(load({ agents: undefined })).rejects.toThrow(/no agents/);

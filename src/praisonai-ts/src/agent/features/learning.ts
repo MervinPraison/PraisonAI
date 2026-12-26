@@ -12,7 +12,7 @@ import { loadNodeOnly } from './node-only';
 /** The learning of one agent, over all its runs. */
 export interface Learning {
   config: LearnConfig;
-  /** Whom the learnings belong to, when that is not the agent's name. */
+  /** Whom the learnings belong to. Without it they are the agent's own. */
   userId?: string;
   /** The random name of an agent that was given none. What it learns under it is not found again. */
   generatedName?: string;
@@ -48,11 +48,15 @@ async function makeManager({ config, userId, generatedName }: Learning, agentNam
     saidNameless = true;
     await Logger.warnAlways('An agent without a `name` learns under a random one, so a later agent does not find it again. Give the agent a name, or its memory a userId.');
   }
+  // Nothing is found again under a random name: where an option names the place, such agents share it.
+  const shares = nameless && userId === undefined && (storePath || backend === 'sqlite');
   // `scope: 'global'` is one of Python's too; the manager reads it as text.
   return new mod.LearnManager(
-    config as unknown as ConstructorParameters<typeof mod.LearnManager>[0],
-    nameless ? userId ?? agentName : agentName,
+    (shares ? { ...config, scope: 'shared' } : config) as unknown as ConstructorParameters<typeof mod.LearnManager>[0],
+    userId,
     storePath ?? null,
+    null,
+    nameless && userId !== undefined ? undefined : agentName,
   );
 }
 
