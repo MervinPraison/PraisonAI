@@ -1,4 +1,6 @@
 {{- include "praisonai-gateway.validateAuth" . -}}
+{{- include "praisonai-gateway.validatePersistence" . -}}
+{{- $persistence := .Values.persistence | default dict -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,6 +10,11 @@ metadata:
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if $persistence.enabled }}
+  # The old pod must release the volume and the bot connections first.
+  strategy:
+    type: Recreate
   {{- end }}
   selector:
     matchLabels:
@@ -27,6 +34,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "praisonai-gateway.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ include "praisonai-gateway.terminationGracePeriodSeconds" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -49,10 +57,18 @@ spec:
           {{- end }}
           {{- if .Values.config }}
           args: ["--config", "/etc/praisonai/gateway.yaml"]
+          {{- end }}
+          {{- if or .Values.config $persistence.enabled }}
           volumeMounts:
+            {{- if .Values.config }}
             - name: config
               mountPath: /etc/praisonai
               readOnly: true
+            {{- end }}
+            {{- if $persistence.enabled }}
+            - name: state
+              mountPath: {{ $persistence.mountPath | quote }}
+            {{- end }}
           {{- end }}
           ports:
             - name: gateway
@@ -99,11 +115,18 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if .Values.config }}
+      {{- if or .Values.config $persistence.enabled }}
       volumes:
+        {{- if .Values.config }}
         - name: config
           configMap:
             name: {{ include "praisonai-gateway.fullname" . }}
+        {{- end }}
+        {{- if $persistence.enabled }}
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "praisonai-gateway.stateClaimName" . }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
