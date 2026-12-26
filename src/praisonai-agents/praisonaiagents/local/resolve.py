@@ -16,6 +16,7 @@ import os
 import threading
 import time
 import urllib.parse
+from dataclasses import replace
 
 from .capabilities import Cap, Evidence, LocalEngine, default_caps
 from .capabilities import (parse_llama_cpp_props, parse_lm_studio_models,
@@ -296,10 +297,21 @@ def _resolve_uncached(spec, per_request, total, transport):
     include = [engine] if engine else None
     results = discover(include=include, timeout=per_request, budget=total,
                        transport=transport)
-    if engine is not None:
-        # Discovery narrows ports, but a port can serve another engine.
-        results = tuple(d for d in results if d.engine in (engine, LocalEngine.UNKNOWN))
     usable = [d for d in results if not d.blocked]
+    if engine is not None and usable:
+        matches = [d for d in usable if d.engine in (engine, LocalEngine.UNKNOWN)]
+        if not matches:
+            # Health and model listings do not identify a server by themselves.
+            generic = next((d for d in usable if d.engine in
+                            (LocalEngine.MLX_LM, LocalEngine.TRANSFORMERS_SERVE)), None)
+            if generic is None:
+                wrong = usable[0]
+                raise NoLocalEngineError(
+                    f"Requested local runtime {engine.value!r}, but found "
+                    f"{wrong.engine.value!r} at {wrong.base_url}. Set {ENV_BASE_URL} "
+                    f"to the requested runtime's address.{skipped}")
+            matches = [replace(generic, engine=LocalEngine.UNKNOWN, evidence=Evidence.TABLE)]
+        usable = matches
     if usable:
         return _finish(usable[0], spec_model, model_evidence, per_request, transport)
     if results:

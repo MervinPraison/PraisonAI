@@ -30,10 +30,17 @@ class _Ollama(BaseHTTPRequestHandler):
 
 
 @pytest.fixture(autouse=True)
-def no_local_settings(monkeypatch):
+def no_local_settings(monkeypatch, tmp_path):
+    from praisonaiagents.config.loader import clear_config_cache
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     for name in ("PRAISONAI_LOCAL_BASE_URL", "PRAISONAI_LOCAL_ENGINE", "PRAISONAI_LOCAL_MODEL",
                  "OLLAMA_HOST", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 @pytest.fixture
@@ -68,9 +75,10 @@ def shared_port_transport(monkeypatch):
     monkeypatch.setenv("PRAISONAI_LOCAL_TTL", "0")
     monkeypatch.setenv("PRAISONAI_LOCAL_NEG_TTL", "0")
 
-    def make_transport(versions):
+    def make_transport(versions, health_status=404):
         responses = {
             "http://127.0.0.1:8000/version": versions,
+            "http://127.0.0.1:8000/health": HttpReply(health_status),
             "http://127.0.0.1:8000/v1/models": HttpReply(200, b'{"data": [{"id": "tiny"}]}'),
         }
         return lambda method, url, body, timeout: responses.get(url, HttpReply(404))
@@ -79,15 +87,16 @@ def shared_port_transport(monkeypatch):
 
 
 def test_automatic_discovery_rejects_a_different_engine_on_the_same_port(shared_port_transport):
-    transport = shared_port_transport(HttpReply(200, b'{"version": "0.12.0"}'))
+    transport = shared_port_transport(HttpReply(200, b'{"version": "0.12.0"}'), health_status=200)
 
     assert resolve("vllm", refresh=True, transport=transport).engine == LocalEngine.VLLM
-    with pytest.raises(NoLocalEngineError):
+    with pytest.raises(NoLocalEngineError, match="'transformers_serve'.*'vllm'.*8000"):
         resolve("transformers_serve", refresh=True, transport=transport)
 
 
-def test_automatic_discovery_preserves_unidentified_server_fallback(shared_port_transport):
-    transport = shared_port_transport(HttpReply(404))
+@pytest.mark.parametrize("health_status", [200, 404])
+def test_automatic_discovery_preserves_unidentified_server_fallback(shared_port_transport, health_status):
+    transport = shared_port_transport(HttpReply(404), health_status=health_status)
 
     target = resolve("transformers_serve", refresh=True, transport=transport)
 
