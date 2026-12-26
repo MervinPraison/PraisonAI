@@ -542,8 +542,8 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         except Exception:
             return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         
-        subscription_id = body.get("subscription_id")
-        if not subscription_id:
+        subscription_id = body.get("subscription_id") if isinstance(body, dict) else None
+        if not isinstance(subscription_id, str) or not subscription_id:
             return JSONResponse({"error": "subscription_id required"}, status_code=400)
         
         if bus.unsubscribe(subscription_id):

@@ -95,6 +95,14 @@ def test_a_wrong_subscribe_body_gives_400(base_url, body):
     assert error.value.code == 400
 
 
+
+@pytest.mark.parametrize("body", [[], {}, {"subscription_id": []}, {"subscription_id": 123}])
+def test_an_invalid_unsubscribe_body_gives_400(base_url, body):
+    with pytest.raises(urllib.error.HTTPError) as error:
+        _json(f"{base_url}/a2u/unsubscribe", body)
+    assert error.value.code == 400
+
+
 def _next_response(stream):
     while not (line := stream.readline()).startswith(b"data: "):
         assert line, "the stream ended"
