@@ -63,7 +63,7 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     // Without this the tools ask on the terminal, and the store stays empty.
     const { setApprovalBackend } = await import('../../approval');
     setApprovalBackend(gateway.approvals);
-    notes.push('Tools that need approval ask the operators connected to this gateway, not this terminal, because approval_store is set.');
+    console.error('Note: Tools that need approval ask the operators connected to this gateway, not this terminal, because approval_store is set.');
   }
   for (const note of notes) console.error(`Note: ${note}`);
 
