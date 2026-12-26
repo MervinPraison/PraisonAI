@@ -3,6 +3,10 @@
  * 
  * Demonstrates the new AI SDK wrapper functions in praisonai-ts.
  * These wrappers provide a stable interface over the AI SDK primitives.
+ * 
+ * Usage:
+ *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
+ *   npx tsx examples/ai-sdk/ai-wrapper-demo.ts
  */
 
 import {
@@ -35,10 +39,10 @@ import {
   // Agent loop
   createAgentLoop,
   stopWhenNoToolCalls,
-} from '../../src';
+} from 'praisonai';
 
 // Also import the Agent class for comparison
-import { Agent } from '../../src';
+import { Agent } from 'praisonai';
 
 async function main() {
   console.log('=== PraisonAI TypeScript - AI SDK Wrapper Demo ===\n');

@@ -1,6 +1,11 @@
 import { Agent } from '../../../src/agent/simple';
+import { sleep, until } from '../../helpers/wait';
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+/** Warnings come a little later: waits for as many as there have to be, and then for one too many. */
+const settle = async (count = 0) => {
+  await until(() => warned.length >= count);
+  await sleep(20);
+};
 let warned: string[];
 const silent = process.env.PRAISONAI_PARITY_SILENT;
 beforeEach(() => {
@@ -26,7 +31,7 @@ it.each([
   ['rules', 'Be polite', /rules has no effect.*instructions/],
 ])('says once that %s does nothing', async (name, value, text) => {
   for (let i = 0; i < 2; i++) new Agent({ [name]: value } as any);
-  await settle();
+  await settle(1);
   expect(warned).toEqual([expect.stringMatching(text)]);
 });
 

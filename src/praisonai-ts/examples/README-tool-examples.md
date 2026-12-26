@@ -108,5 +108,5 @@ python ../../praisonai-agents/tests/mcp-sse-direct-server.py --host 127.0.0.1 --
 
 2. Run the TypeScript example which connects to this server:
 ```bash
-npx ts-node examples/tools/mcp-sse.ts
+npx tsx examples/tools/mcp-sse.ts
 ```
