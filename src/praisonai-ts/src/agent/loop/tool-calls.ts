@@ -22,7 +22,7 @@ import { resolveUnderlyingCall } from '../features/tool-search-option';
 import type { Handoff } from '../handoff';
 import type { RunScope } from '../run-scope';
 import type { AgentEvent } from '../simple';
-import { handoffTools, toolObjects } from './tool-objects';
+import { durableCalls, handoffTools, toolObjects } from './tool-objects';
 import type { DurableCall, DurableRun } from './durable';
 import type { LoopMessage, LoopToolCall, RunToolCall } from './types';
 
@@ -317,15 +317,18 @@ function refuseLoop(turn: ToolTurn | undefined, name: string, args: Args): strin
 export function invokeTool(
   host: ToolHost, name: string, args: Args, turn?: ToolTurn, signal?: AbortSignal, callId?: string, noted?: DurableCall,
 ): Promise<unknown> {
+  // One for all attempts of `toolConfig`.
+  const key = noted ?? durableCalls.inside?.(host.agent, turn?.prompt, turn, name, args);
   return traced('tool', name, () => ({ input: args }), async () => {
     const { place, config } = host;
     const fn = toolFunction(host, name, turn)!;
     const tool = toolObjects.get(fn);
     const handoff = handoffTools.get(fn);
     const input = place ? await askBeforePlacing(name, tool, args, { agentName: host.agent.name, signal, toolCallId: callId }) : args;
-    const here = handoff
+    const run = handoff
       ? () => host.handOff(handoff, input, turn, signal)
-      : async () => (tool ? fn(input, contextOf(host, input, signal, callId, noted)) : fn(input));
+      : async () => (tool ? fn(input, contextOf(host, input, signal, callId, key)) : fn(input));
+    const here = key ? () => durableCalls.during!(key, run) : run;
     const placed = place ? () => place.runTool(name, input, here, tool) : here;
     return config ? executeWithToolConfig(config, name, placed, (ms) => wait(ms, signal), signal) : placed();
   });

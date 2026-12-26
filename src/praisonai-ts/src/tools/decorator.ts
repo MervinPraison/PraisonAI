@@ -114,12 +114,20 @@ export interface ToolConfig<TParams = any, TResult = any> {
 export interface ToolContext {
   agentName?: string;
   sessionId?: string;
-  /** Id of the run in the journal, when the Agent is `durable`. */
+  /** Id of the run in the journal, when the Agent is `durable`, or works for a tool or a handoff of one that is. */
   runId?: string;
   signal?: AbortSignal;
   /** The model's id for this call, when an Agent runs the tool. */
   toolCallId?: string;
-  /** Set with `durable`. The same for every attempt at this call: hand it to a service that can tell repeated requests. */
+  /**
+   * Set with `runId`. The same for every attempt at this call: hand it to a service that can tell repeated requests.
+   *
+   * An Agent that works for a tool or a handoff of a `durable` one is not in the journal. When that tool runs again (in
+   * another attempt, or after a crash when it says `restartSafe`), such an Agent begins anew, and its model decides anew.
+   * A call has its old key then when it is the same call: same tool, same arguments, same prompt, and as often before in
+   * that turn. One that differs in any of them has a new key and is a new request to the service. The other way round, a
+   * tool that gives one Agent the same prompt twice on purpose has the same keys both times.
+   */
   idempotencyKey?: string;
   /**
    * Set by a durable-resume caller when this call was in flight at the time

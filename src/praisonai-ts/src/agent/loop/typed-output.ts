@@ -81,6 +81,17 @@ export class TypedOutput {
     return checked.value;
   }
 
+  /** What {@link read} makes its value of: JSON can hold it, and the schema can read it again. */
+  async readJson(answer: string): Promise<unknown> {
+    await this.read(answer);
+    const { text } = this.checked!;
+    try {
+      // A string without its quotes can look like other JSON.
+      if ('text' in await checkAnswer(this.schema, text)) return JSON.parse(text);
+    } catch { /* it is a string */ }
+    return text;
+  }
+
   /** Whether a provider had decoded this text is not known any more. */
   private async checkAgain(answer: string): Promise<CheckedAnswer> {
     const checked = await this.check(answer);

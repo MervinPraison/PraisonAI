@@ -16,16 +16,18 @@
  * at again (loop/tool-calls.ts), without asking the model what it wanted.
  */
 import { AsyncLocalStorage } from 'async_hooks';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/journal';
 import { Logger } from '../../utils/logger';
 import type { DbAdapter } from '../../db/types';
 import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
 import type { AgentChatOptions } from '../options';
+import { stableStringify } from '../features/autonomy';
+import { typedOutputOf } from '../features/chat-options';
 import { createAsyncStore, withRunMark } from '../run-scope';
 import type { Agent } from '../simple';
 import { withOwnIds } from './run-loop';
-import { agentsAsTools, handoffTools, toolObjects } from './tool-objects';
+import { agentsAsTools, durableCalls, handoffTools, toolObjects } from './tool-objects';
 import type { LoopMessage, LoopToolCall, ModelReply, RunToolCall } from './types';
 
 /** What a tool is told about the call that it runs for. */
@@ -57,29 +59,59 @@ interface EarlierRound {
 /** Names that begin like that of a reader. Not `query_` or `fetch_`: those can be given an UPDATE or a POST. */
 const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 
-/** The run that a piece of work belongs to. */
-const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
+/** The run that a piece of work belongs to, and the tool call of it. */
+const around = createAsyncStore<{ run: DurableRun; call?: DurableCall }>(AsyncLocalStorage);
+
+/** How often each call was made, by the turn that made it. */
+const callsOf = new WeakMap<object, Map<string, number>>();
+
+const during: NonNullable<typeof durableCalls.during> = (call, work) => {
+  const { run } = around.getStore() ?? {};
+  if (!run) return work();
+  // The store is on as long as the run is, and not as long as a tool that never ends.
+  let done!: ReturnType<typeof work>;
+  void around.run({ run, call }, async () => { done = (async () => work())(); });
+  return done;
+};
+const inside: typeof durableCalls.inside = (agent, prompt, turn = {}, name, args) => {
+  const outer = around.getStore();
+  if (!outer) return undefined;
+  const { runId } = outer.run;
+  // A name that was made up differs in every process.
+  const { name: own, _generatedName: madeUp } = agent as { name?: string; _generatedName?: string };
+  const call = stableStringify([outer.call?.idempotencyKey ?? runId, madeUp ? '' : own, prompt, name, args]);
+  const made = callsOf.get(turn) ?? new Map<string, number>();
+  const before = made.get(call) ?? 0;
+  callsOf.set(turn, made.set(call, before + 1));
+  // As long as any other, however deep it is: some services take 255 characters.
+  return { runId, idempotencyKey: `${runId}:${createHash('sha256').update(`${before}:${call}`).digest('hex').slice(0, 32)}:${name}` };
+};
 
 /**
  * `run`, written down in the journal of `agent`. An agent that a tool or a handoff of a durable
- * run calls does not write a run of its own, as in Python: it is part of that tool call.
+ * run calls does not write a run of its own, as in Python: it is part of that tool call, and
+ * its tools get their keys from it (`durableCalls.inside`).
  *
  * @param task - the prompt as the caller gave it, before hooks and templates
  */
 export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
 ): Promise<string> {
-  const outer = around.getStore();
-  const { resumeRunId } = options ?? {};
+  // Not when this file is loaded: a bundler may drop a file that only does that.
+  Object.assign(durableCalls, { during, inside });
+  const outer = around.getStore()?.run;
+  const { resumeRunId, attachments } = options ?? {};
   if (outer && !outer.over && resumeRunId === undefined) return run(options);
-  const durable = new DurableRun(agent, task);
+  const durable = new DurableRun(agent, task, attachments?.length);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
-    const answer = await around.run(durable, () => run(withRunMark(options, { durable })));
-    await durable.close('succeeded');
+    const answer = await around.run({ run: durable }, () => run(withRunMark(options, { durable })));
+    const typed = typedOutputOf(options);
+    // One that does not fit throws where the caller reads it.
+    await durable.close('succeeded', { answer: typed ? await typed.readJson(answer).catch(() => answer) : answer });
     return answer;
   } catch (error) {
-    await durable.close(durable.outcomeOf(error));
+    await durable.close(durable.outcomeOf(error), { last_error: String((error as Error)?.message || error) });
     throw error;
   }
 }
@@ -104,7 +136,8 @@ export class DurableRun {
   /** The calls that have their result from before, for who reports the steps of the run. */
   readonly restored: RunToolCall[] = [];
 
-  constructor(private readonly agent: Agent, private readonly task: string) {
+  /** @param attachments - how many pictures the prompt has. They are not written down: a file grows large with them. */
+  constructor(private readonly agent: Agent, private readonly task: string, private readonly attachments = 0) {
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -115,7 +148,10 @@ export class DurableRun {
     if (this.earlier) return this;
     await (this.beginning = this.write('so the run did not begin', async () => {
       this.release = await this.journal.claim(this.runId);
-      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: { version: 1, explicit_resume: false } });
+      await this.journal.openRun(this.runId, {
+        agent: this.agent.name, task: this.task,
+        metadata: { version: 1, explicit_resume: false, attempts: 1, attachments: this.attachments || undefined },
+      });
     }));
     return this;
   }
@@ -127,10 +163,19 @@ export class DurableRun {
     const check = async () => {
       const meta = await read(() => journal.runMeta(runId));
       if (!meta) throw new Error(`Cannot resume unknown durable run '${runId}'`);
-      if (meta.status !== 'running') throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')`);
+      if (meta.status !== 'running') {
+        const answered = meta.answer === undefined ? '' : `; its answer is (await journal.runMeta('${runId}')).answer`;
+        throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')${answered}`);
+      }
       if (meta.task !== this.task) {
         throw new Error(`Resume prompt does not match the prompt recorded for durable run '${runId}'; resume with (await journal.runMeta('${runId}')).task`);
       }
+      // Without them the model would answer about pictures that it cannot see.
+      if (meta.attachments && meta.attachments !== this.attachments) {
+        throw new Error(`Cannot resume durable run '${runId}': its prompt had attachments (${meta.attachments}), which the journal does not keep, ` +
+          `and this call has ${this.attachments}. Give the same ones again: { resumeRunId, attachments: [...] }`);
+      }
+      return meta;
     };
     await check();
     this.release = await read(() => journal.claim(runId));
@@ -138,13 +183,14 @@ export class DurableRun {
       throw Object.assign(new Error(`Cannot resume durable run '${runId}': another program, or another call of this one, is working on it`), { code: 'RUN_IN_USE' });
     }
     // It may have ended before this program had it.
-    await check();
+    const { attempts } = await check();
     const events = await read(() => journal.events(runId));
     this.round = ((await read(() => journal.lastIteration(runId))) ?? -1) + 1;
     this.seq = events.reduce((last, { seq }) => Math.max(last, seq), -1) + 1;
     this.earlier = roundsOf(events);
     this.agent.lastDurableRunId = this.runId = runId;
     await read(() => journal.openRun(runId));
+    await read(() => journal.note(runId, { attempts: attempts + 1, last_error: undefined }));
   }
 
   /** The run goes on. */
@@ -276,17 +322,24 @@ export class DurableRun {
     return name === 'ToolExecutionError' && isRetryable === false ? 'failed' : undefined;
   }
 
-  /** Never throws: the answer is there, or a better error is on its way. */
-  async close(outcome: 'succeeded' | 'failed' | 'cancelled' | undefined): Promise<void> {
+  /**
+   * Never throws: the answer is there, or a better error is on its way.
+   *
+   * @param noted - how it ended, in the same step as the outcome, so that no run has succeeded without its answer
+   */
+  async close(outcome: 'succeeded' | 'failed' | 'cancelled' | undefined, noted: Record<string, unknown> = {}): Promise<void> {
     if (this.over) return;
     this.over = true;
     // Cancelled while the journal was being opened: nobody else would close it.
     await this.beginning?.catch(() => undefined);
     try {
-      if (outcome && this.release) await this.journal.closeRun(this.runId, outcome);
+      // Not one that another program ended before this one could go on with it.
+      if (this.release && (this.beginning || this.earlier)) {
+        await (outcome ? this.journal.closeRun(this.runId, outcome, noted) : this.journal.note(this.runId, noted));
+      }
     } catch (error) {
+      if (outcome) await Logger.warnAlways(`Agent ${this.agent.name}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
       outcome = undefined;
-      await Logger.warnAlways(`Agent ${this.agent.name}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
     }
     this.release?.(outcome !== undefined);
     await this.journal.close().catch(() => undefined);

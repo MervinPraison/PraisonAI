@@ -41,7 +41,7 @@ describe.each(drivers)('with the driver %s', (driver) => {
     const begun = (await one.runMeta('r1'))!;
     expect(begun).toEqual({
       runId: 'r1', agent: 'Shop', task: 'Pay the bill', status: 'running', outcome: undefined, checkpointId: undefined,
-      createdAt: expect.any(Number), updatedAt: begun.createdAt, metadata: { version: 1 },
+      createdAt: expect.any(Number), updatedAt: begun.createdAt, attempts: 1, metadata: { version: 1 },
     });
     // Seconds, as in Python.
     expect(Math.abs(begun.createdAt - Date.now() / 1000)).toBeLessThan(60);
@@ -58,6 +58,16 @@ describe.each(drivers)('with the driver %s', (driver) => {
     expect(await one.runMeta('r1')).toMatchObject({ status: 'running', agent: 'Shop', task: 'Pay the bill', checkpointId: 'abc', createdAt: begun.createdAt });
     await one.openRun('r1', { checkpointId: 'def' });
     expect(await one.runMeta('r1')).toMatchObject({ checkpointId: 'def' });
+
+    // What is noted is added to what is there, and is as well there when the run has ended.
+    await one.note('r1', { attempts: 2, last_error: 'down' });
+    expect(await one.runMeta('r1')).toMatchObject({ attempts: 2, lastError: 'down', metadata: { version: 1, attempts: 2 } });
+    await one.note('r1', { last_error: undefined });
+    await one.closeRun('r1', 'succeeded', { answer: null });
+    const { lastError, answer, metadata } = (await one.runMeta('r1'))!;
+    expect({ lastError, answer, metadata }).toEqual({ lastError: undefined, answer: null, metadata: { version: 1, attempts: 2, answer: null } });
+    await one.note('nobody', { x: 1 });
+    expect(await one.runMeta('nobody')).toBeUndefined();
   });
 
   it('gives the events by number, then in the order they were written', async () => {
@@ -173,7 +183,7 @@ describe.each(drivers)('with the driver %s', (driver) => {
     expect(await one.interruptedRuns()).toEqual(['p1']);
     expect(await one.runMeta('p1')).toEqual({
       runId: 'p1', agent: 'coder', task: 'Zürich', status: 'running', outcome: undefined, checkpointId: undefined,
-      createdAt: 1766700000.25, updatedAt: 1766700001.5, metadata: { version: 1, explicit_resume: false },
+      createdAt: 1766700000.25, updatedAt: 1766700001.5, attempts: 1, metadata: { version: 1, explicit_resume: false },
     });
     expect(steps(await one.events('p1'))).toEqual([
       [0, 'tool_call', { name: 'pay', args: { amount: 5, rate: null, note: 'NaN "is" text' } }], [0, 'tool_result', { result: ['ok'] }], [1, 'tool_call', {}],

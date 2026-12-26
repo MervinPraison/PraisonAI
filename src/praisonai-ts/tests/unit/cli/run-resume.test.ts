@@ -46,6 +46,7 @@ it('goes on with a run that did not end', async () => {
   expect(list).toMatch(/ What is the capital of France\? What is the capital of France\s*$/);
   const { data } = JSON.parse(await run('', { interrupted: true, json: true }));
   expect(data).toMatchObject({ count: 1, runs: [{ id, agent: 'CLI Agent', task: 'What is\nthe capital of France? '.repeat(5) }] });
+  expect(data.runs[0]).toMatchObject({ attempts: 1, lastError: expect.stringContaining('503') });
   expect(Math.abs(data.runs[0].startedAt - Date.now())).toBeLessThan(60_000);
 
   up();
@@ -53,6 +54,16 @@ it('goes on with a run that did not end', async () => {
   expect(JSON.parse(await run('', { resume: id, json: true })).data).toMatchObject({ result: 'Paris', runId: id });
   expect(await run('', { resume: id, output: 'text' })).toContain(`Cannot resume terminal durable run '${id}' (status='succeeded')`);
   expect(await run('', { interrupted: true })).toBe('No run was interrupted.\n');
+});
+
+it('removes the runs that have ended', async () => {
+  down();
+  const id = /--resume (\S+)/.exec(await run('Open', { durable: true, output: 'text' }))![1];
+  up();
+  await run('Done', { durable: true, output: 'text' });
+  expect(await run('', { deleteEnded: true })).toBe('Removed 1 ended run.\n');
+  expect(JSON.parse(await run('', { deleteEnded: true, json: true })).data).toEqual({ deleted: 0 });
+  expect(await run('', { interrupted: true })).toContain(id);
 });
 
 it('does not go on with the run of another agent, or one that nobody knows', async () => {

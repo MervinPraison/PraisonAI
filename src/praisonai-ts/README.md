@@ -236,6 +236,57 @@ await agent.chat('What is the weather in Paris?');
 expectToolCalled(model, 'getWeather', { city: 'Paris' });
 ```
 
+### 8. Runs That Survive a Crash
+
+With `durable: true` an agent writes each step to a file before it acts on it. When the program is killed, the next
+one goes on where it was, and a tool that had finished does not run twice. Needs Node.js.
+
+```typescript
+import { Agent, RunJournal, tool } from 'praisonai';
+
+const pay = tool({
+  name: 'pay',
+  description: 'Pay an invoice',
+  parameters: { type: 'object', properties: { invoice: { type: 'string' } }, required: ['invoice'] },
+  // The key is the same for every attempt at this call: give it to the payment service.
+  execute: async ({ invoice }: { invoice: string }, context) => `Paid ${invoice} (${context?.idempotencyKey})`,
+});
+const agent = new Agent({ name: 'Cashier', instructions: 'You pay invoices.', tools: [pay], durable: true });
+
+// At the start of the program: go on with what was cut off.
+const journal = new RunJournal();
+for (const id of await journal.interruptedRuns()) {
+  const { agent: name, task, attempts, lastError } = (await journal.runMeta(id))!;
+  if (name !== agent.name) continue;
+  if (attempts >= 3) {
+    // An error that stays would cost money at every start.
+    console.error(`Gave up on ${id}: ${lastError}`);
+    await journal.closeRun(id, 'failed');
+    continue;
+  }
+  try {
+    console.log(await agent.start(task, { resumeRunId: id }));
+  } catch (error) {
+    console.error(id, error); // the run stays in the list, and the next one has its turn
+  }
+}
+```
+
+What to know:
+
+- **The answer** is in the journal from the moment that a run has succeeded, so it is not lost when the program is killed
+  before it could use it: `(await journal.runMeta(id)).answer`, with the id from `agent.lastDurableRunId` or
+  `journal.endedRuns()`. After a call with a schema as `output` it is the JSON that the model gave: `Person.parse(answer)`.
+  `journal.deleteRun(id)` removes a run that you are done with, and `journal.deleteEndedRuns()` or
+  `praisonai-ts run --delete-ended` all that have ended.
+- **The turns before the run** are not in the journal. Give the agent a `sessionId` or a `db`; without one, a second turn
+  that is resumed does not know the first.
+- **Pictures** are not in the journal. `runMeta(id).attachments` says how many the prompt had, and `resumeRunId` is refused
+  until the call gives as many `attachments`. Give the other options of the call again too, such as `output`.
+- **An agent behind a tool or a handoff** has no run of its own. The outer agent does not call it a second time after a
+  crash, unless the tool says `restartSafe: true`. Then it begins anew: its tools get the same `idempotencyKey` for a call
+  with the same prompt, name and arguments, and a new one for a call that its model words differently this time.
+
 ## Async Jobs API
 
 Use `JobsClient` from TypeScript or JavaScript to call a running PraisonAI Jobs server. The default URL is `http://127.0.0.1:8005`. Set `baseUrl` to the server's public URL, including any reverse proxy path prefix before `/api/v1/runs`. If the server uses `PRAISONAI_JOBS_API_KEY`, pass the same key as `apiKey`.

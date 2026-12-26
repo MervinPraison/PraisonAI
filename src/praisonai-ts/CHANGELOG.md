@@ -18,8 +18,14 @@ What changed in each release of the `praisonai` npm package.
   nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
   done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
-- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
-  goes on with one.
+- The journal keeps the answer: `(await journal.runMeta(id)).answer` has it from the moment that the run has succeeded, as
+  the JSON of a call that gave a schema as `output`. `journal.endedRuns()` lists the runs that have ended. `attempts` and
+  `lastError` there say how often a run was tried and what ended it, so that a program can give up on one.
+- A run whose prompt had pictures says so when it is resumed without them, since the journal does not keep them.
+- An agent that a tool or a handoff of a `durable` one calls gives its tools `context.runId` and `context.idempotencyKey`
+  too. The key is the same when the outer tool is tried again and the inner agent makes the same call.
+- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, `run --resume <id>`
+  goes on with one, and `run --delete-ended` removes those that have ended.
 
 ## 1.14.0 (December 2026)
 

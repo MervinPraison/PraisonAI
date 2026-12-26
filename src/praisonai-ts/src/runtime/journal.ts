@@ -35,10 +35,30 @@ export interface RunMeta {
   /** Seconds since 1970, as `updatedAt`. */
   createdAt: number;
   updatedAt: number;
+  /** How often an Agent of this SDK has worked on the run: 1, and one more for each `resumeRunId`. */
+  attempts: number;
+  /** The error that ended the latest attempt. None when the program was killed. */
+  lastError?: string;
+  /** How many pictures the prompt had. They are not kept: a resume has to give them again, as `attachments`. */
+  attachments?: number;
+  /**
+   * What the Agent answered, once the run has `succeeded`: the text or, when the call had a schema as `output`, the
+   * JSON that the model gave, for the schema to read (`Person.parse(answer)`).
+   */
+  answer?: unknown;
+  /** Everything else that was noted, and the four above as they are in the file. */
   metadata: Record<string, unknown>;
 }
 
 const file = () => import('./journal-file');
+
+/** Python keeps what it does not know in there, and hands it on. */
+function addMetadata(journal: OpenJournal, runId: string, metadata: Record<string, unknown>): void {
+  if (!Object.keys(metadata).length) return;
+  const [row] = journal.all('SELECT metadata FROM runs WHERE run_id = ?', runId);
+  if (row) journal.run('UPDATE runs SET metadata = ? WHERE run_id = ?', journal.toJson({ ...journal.fromJson(row.metadata), ...metadata }), runId);
+}
+
 const seconds = () => Date.now() / 1000;
 
 const INSERT = 'INSERT INTO journal (run_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)';
@@ -60,6 +80,23 @@ const REPLACE = `${INSERT} ON CONFLICT(run_id, seq, kind) DO UPDATE SET payload 
  *   console.log((await journal.runMeta(id))?.task, await journal.events(id));
  * }
  * await journal.close();
+ *
+ * @example Go on with the runs of `agent`, at the start of the program
+ * for (const id of await journal.interruptedRuns()) {
+ *   const { agent: name, task, attempts, lastError } = (await journal.runMeta(id))!;
+ *   if (name !== agent.name) continue;
+ *   if (attempts >= 3) {
+ *     // An error that stays would cost money at every start.
+ *     console.error(`Gave up on ${id}: ${lastError}`);
+ *     await journal.closeRun(id, 'failed');
+ *     continue;
+ *   }
+ *   try {
+ *     console.log(await agent.start(task, { resumeRunId: id }));
+ *   } catch (error) {
+ *     console.error(id, error); // it stays in the list, and the next one has its turn
+ *   }
+ * }
  */
 export class RunJournal {
   /** The file, as a full path, or `':memory:'`. */
@@ -90,10 +127,26 @@ export class RunJournal {
     );
   }
 
-  /** The run is over, and nothing is left to go on with. Any other text than these four is kept as `outcome`, with the status `done`. */
-  async closeRun(runId: string, outcome: 'done' | 'succeeded' | 'failed' | 'cancelled' | (string & {}) = 'done'): Promise<void> {
+  /**
+   * The run is over, and nothing is left to go on with. Any other text than these four is kept as `outcome`, with the status `done`.
+   *
+   * @param metadata - added to that of the run in the same step
+   */
+  async closeRun(
+    runId: string, outcome: 'done' | 'succeeded' | 'failed' | 'cancelled' | (string & {}) = 'done', metadata: Record<string, unknown> = {},
+  ): Promise<void> {
     const status = ['done', 'succeeded', 'failed', 'cancelled'].includes(outcome) ? outcome : 'done';
-    (await this.open()).run('UPDATE runs SET status = ?, outcome = ?, updated_at = ? WHERE run_id = ?', status, outcome, seconds(), runId);
+    const journal = await this.open();
+    journal.together(() => {
+      addMetadata(journal, runId, metadata);
+      journal.run('UPDATE runs SET status = ?, outcome = ?, updated_at = ? WHERE run_id = ?', status, outcome, seconds(), runId);
+    });
+  }
+
+  /** Add to the metadata of a run. A name with the value `undefined` is removed. */
+  async note(runId: string, metadata: Record<string, unknown>): Promise<void> {
+    const journal = await this.open();
+    journal.together(() => addMetadata(journal, runId, metadata));
   }
 
   /** Note the latest checkpoint of the files that belong to the run. */
@@ -134,7 +187,9 @@ export class RunJournal {
   async runMeta(runId: string): Promise<RunMeta | undefined> {
     const journal = await this.open();
     const [row] = journal.all('SELECT * FROM runs WHERE run_id = ?', runId);
-    return row && {
+    if (!row) return undefined;
+    const metadata = journal.fromJson(row.metadata);
+    return {
       runId: row.run_id,
       agent: row.agent,
       task: row.task,
@@ -143,8 +198,20 @@ export class RunJournal {
       checkpointId: row.checkpoint_id ?? undefined,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      metadata: journal.fromJson(row.metadata),
+      attempts: Number(metadata.attempts ?? 1),
+      lastError: metadata.last_error as string | undefined,
+      attachments: metadata.attachments as number | undefined,
+      answer: metadata.answer,
+      metadata,
     };
+  }
+
+  /**
+   * Ids of the runs that have ended, the first to end first. One that `succeeded` has its `answer`: a program
+   * that takes it from here and then calls `deleteRun()` misses none, also when it is killed as a run ends.
+   */
+  async endedRuns(): Promise<string[]> {
+    return (await this.open()).all("SELECT run_id FROM runs WHERE status <> 'running' ORDER BY updated_at ASC, rowid ASC").map((row) => row.run_id);
   }
 
   /**

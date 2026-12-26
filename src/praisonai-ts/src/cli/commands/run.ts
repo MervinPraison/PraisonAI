@@ -25,6 +25,7 @@ export interface RunOptions extends ExtrasOptions {
   durable?: boolean;
   resume?: string;
   interrupted?: boolean;
+  deleteEnded?: boolean;
 }
 
 const TEXT_KEYS = ['name', 'instructions', 'role', 'goal', 'backstory'] as const;
@@ -55,17 +56,21 @@ function readAgentFile(file: string) {
   return { texts, model: (data.model ?? data.llm) as string | undefined, tools };
 }
 
-async function listInterrupted(outputFormat: string): Promise<void> {
+async function listInterrupted(outputFormat: string, deleteEnded?: boolean): Promise<void> {
   const { RunJournal } = await import('../../runtime/journal');
   const journal = new RunJournal();
   try {
+    if (deleteEnded) {
+      const deleted = await journal.deleteEndedRuns();
+      return outputFormat === 'json' ? outputJson(formatSuccess({ deleted })) : pretty.plain(`Removed ${deleted} ended ${deleted === 1 ? 'run' : 'runs'}.`);
+    }
     const metas = await Promise.all((await journal.interruptedRuns()).map((id) => journal.runMeta(id)));
-    const runs = metas.flatMap((meta) => (meta ? [{ id: meta.runId, agent: meta.agent, startedAt: meta.createdAt * 1000, task: meta.task }] : []));
+    const runs = metas.flatMap((meta) => (meta ? [{ id: meta.runId, agent: meta.agent, startedAt: meta.createdAt * 1000, attempts: meta.attempts, lastError: meta.lastError, task: meta.task }] : []));
     if (outputFormat === 'json') return outputJson(formatSuccess({ runs, count: runs.length }));
     if (runs.length === 0) return pretty.plain('No run was interrupted.');
     const oneLine = (text: string) => [...text.replace(/\s+/g, ' ').trim()].slice(0, 60).join('');
-    pretty.table(['ID', 'Agent', 'Started', 'Task'],
-      runs.map(({ id, agent, startedAt, task }) => [id, agent, new Date(startedAt).toLocaleString(), oneLine(task)]));
+    pretty.table(['ID', 'Agent', 'Started', 'Attempts', 'Task'],
+      runs.map(({ id, agent, startedAt, attempts, task }) => [id, agent, new Date(startedAt).toLocaleString(), String(attempts), oneLine(task)]));
   } finally {
     await journal.close();
   }
@@ -92,8 +97,8 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   const { resume } = options;
 
-  if (options.interrupted) {
-    return listInterrupted(outputFormat).catch((error) => exitWithNormalizedError(outputFormat, error, options));
+  if (options.interrupted || options.deleteEnded) {
+    return listInterrupted(outputFormat, options.deleteEnded).catch((error) => exitWithNormalizedError(outputFormat, error, options));
   }
   if (!task && resume === undefined) {
     return exitMissingArg(outputFormat, 'Please provide a task');
