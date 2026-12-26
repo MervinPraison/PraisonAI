@@ -209,7 +209,11 @@ class Process:
             next_task = next((t for t in tasks[tasks.index(previous) + 1:]
                               if t.name not in branches and t.status == "not started"), None)
         if not next_task:
-            return self._unfinished_loop(previous) or self._next_pending(pending)
+            waiting = self._unfinished_loop(previous) or self._next_pending(pending)
+            if not waiting and self._chooses(previous):
+                logger.info("The workflow ends here: %r chose no task. Not started: %s", previous.name,
+                            [t.name for t in self.tasks.values() if t.status == "not started"])
+            return waiting
         task = self._wait_for_branches(next_task, pending)
         if previous.name in task.previous_tasks:
             # The last of ``previous_tasks`` counts as the input of a task.
