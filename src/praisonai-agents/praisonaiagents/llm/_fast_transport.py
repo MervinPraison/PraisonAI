@@ -676,6 +676,11 @@ def _reusable(conn):
     if sock is None:
         return False
     try:
+        # select() rejects valid descriptors above FD_SETSIZE on Unix.
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(sock, select.POLLIN)
+            return not poller.poll(0)
         readable, _, _ = select.select([sock], [], [], 0)
     except (OSError, ValueError):
         return False
