@@ -26,6 +26,7 @@ def _isolated_home(monkeypatch, tmp_path, model_catalogue_cache):
     for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
                        "WHATSAPP_VERIFY_TOKEN": "v"}.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
 
 
 class _Session:
@@ -485,8 +486,16 @@ def test_a_written_deny_keeps_the_owner_and_paired_users(platform, tmp_path, mon
 
 
 @pytest.mark.parametrize("channel, everyone", [
-    ({}, True), ({"unknown_user_policy": "allow"}, True),
+    ({}, False), ({"unknown_user_policy": "allow"}, True), ({"respond_to_all": True}, True),
     ({"unknown_user_policy": "deny"}, False), ({"allowed_users": ""}, False),
+    ({"respond_to_all": True, "unknown_user_policy": "deny"}, False),
+    ({"respond_to_all": False, "unknown_user_policy": "allow"}, False),
+    ({"respond_to_all": True, "blocklist": ["1"]}, False),
+    ({"respond_to_all": ["15550001"]}, False),
+    ({"owner_user_id": "15550001", "unknown_user_policy": "allow"}, True),
+    ({"allowed_numbers": ["15550001"], "unknown_user_policy": "allow"}, False),
+    ({"allowed_groups": ["g1@g.us"], "unknown_user_policy": "allow"}, False),
+    ({"allowed_channels": ["g1@g.us"]}, True),  # ``allowed_channels`` still limits where
 ])
 def test_whatsapp_web_from_a_bot_file(channel, everyone, tmp_path, monkeypatch):
     bot = _started_by_cli("whatsapp", {"whatsapp_mode": "web", **channel}, tmp_path, monkeypatch)

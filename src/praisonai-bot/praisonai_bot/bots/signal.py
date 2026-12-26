@@ -47,7 +47,7 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._channel_access import user_ids, warn_if_nobody_matches
+from ._channel_access import access_note, user_ids, warn_if_nobody_matches
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
@@ -145,6 +145,12 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
         # handler can stage per-route tool policies on it (Issue #2298): that
         # handler looks up ``_session`` before the adapter's own ``chat()``.
         self._session = build_session_manager(self.config, platform="signal")
+        if not (self.config.allowed_channels or self.config.unknown_user_policy == "allow"
+                or access_note(self.config, "signal")):  # that note covers groups too
+            logger.warning(
+                "signal: allowed_users and unknown_user_policy decide about direct messages, so "
+                "the bot answers everyone in its groups. In a later release it answers only in "
+                "listed groups by default. To keep a group, list its id in allowed_channels.")
         self._message_handlers: List[Callable] = []
         self._http_session: Any = None
         self._background_tasks: set = set()
