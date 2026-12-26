@@ -50,6 +50,13 @@ _global_option_names_lock = threading.Lock()
 # there ``-f`` stays on legacy.
 _LEGACY_COLLIDING_SHORT_OPTS = frozenset({"-s", "-f"})
 
+# For a prompt with a file only, see ``_file_prompt_needs_legacy``: the values of
+# ``--output`` that ``run`` has, and the options of both parsers that do less there.
+_RUN_OUTPUT_MODES = frozenset(
+    {"actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"}
+)
+_LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+
 
 def _introspect_option_names(command):
     """Derive ``(all_opts, value_opts)`` from a Click command's parameters.
@@ -387,6 +394,39 @@ def _has_prompt_file(argv):
     )
 
 
+def _file_prompt_needs_legacy(argv, value_opts):
+    """True when a prompt with a file uses an option as only legacy can serve it.
+
+    Legacy served every prompt with a file until ``run`` got ``--file``, so what
+    ``run`` cannot do equally stays there:
+
+      - ``--output``: ``run`` answers in its default form for a value that it does
+        not have. Legacy has ``jsonl`` and ``editor`` and refuses the rest.
+      - ``--resume``: a session on legacy, a durable run on ``run``.
+      - ``--framework``: legacy checks it; ``run`` ignores it for a prompt.
+      - ``-q``: the bare answer; ``run`` adds a session line and prints it twice.
+      - ``-v`` twice: the debug view. ``run`` has one level.
+      - ``--image a.png,b.png``: ``run`` refuses the comma.
+      - ``-t=x``: Click reads the value as ``=x``.
+
+    A test compares the options of both parsers, so a new common one is noticed.
+    """
+    options = []
+    for arg, name, kind in _iter_argv_tokens(argv, value_opts):
+        if kind == "flag":
+            options.append((name, arg.partition("=")[2]))
+            if arg.startswith("-t="):
+                return True
+        elif kind == "value":
+            options[-1] = (options[-1][0], arg)
+    return sum(name in ("--verbose", "-v") for name, _value in options) > 1 or any(
+        name in _LEGACY_OPTS_WITH_FILE
+        or (name == "--output" and value not in _RUN_OUTPUT_MODES)
+        or (name == "--image" and "," in value)
+        for name, value in options
+    )
+
+
 def _looks_like_bare_prompt(argv, first_cmd):
     """Return True when argv is a bare free-text prompt for the modern `run` path.
 
@@ -409,7 +449,8 @@ def _looks_like_bare_prompt(argv, first_cmd):
     If ``run`` option discovery fails, the rule falls back to its original
     conservative behaviour: any flag present routes to legacy.
 
-    An attached file (``--file``/``-f``) without a prompt is a prompt too.
+    An attached file (``--file``/``-f``) without a prompt is a prompt too. With a
+    file, some options stay on legacy: see :func:`_file_prompt_needs_legacy`.
     """
     if not first_cmd and not _has_prompt_file(argv):
         return False
@@ -439,13 +480,7 @@ def _looks_like_bare_prompt(argv, first_cmd):
     colliding = _LEGACY_COLLIDING_SHORT_OPTS
     if "--file" in supported:
         colliding = colliding - {"-f"}
-        # Two options with a file work only on legacy: ``--resume <session>``, which
-        # on ``run`` is a durable run, and ``--output jsonl``, which ``run`` ignores.
-        if _has_prompt_file(argv) and (
-            "--resume" in flags
-            or "--output=jsonl" in argv
-            or ("--output", "jsonl") in zip(argv, argv[1:])
-        ):
+        if _has_prompt_file(argv) and _file_prompt_needs_legacy(argv, value_opts):
             return False
     if any(flag in colliding for flag in flags):
         return False
@@ -652,7 +687,9 @@ def main():
                                    accompanied only by ``run``-supported flags
                                    (``--model``, ``--continue``, ``--output`` …).
                                    ``-f`` is passed on as ``--file``, and a file
-                                   without a prompt is the prompt
+                                   without a prompt is the prompt. With a file,
+                                   an option that ``run`` cannot serve as legacy
+                                   does (``--output jsonl``, ``-q``) stays there
       6. Workflow YAML file      → Typer `run <file>` (modern engine), when
                                    accompanied only by ``run``-supported flags,
                                    so ``.yaml``/``.yml`` runs gain the same
