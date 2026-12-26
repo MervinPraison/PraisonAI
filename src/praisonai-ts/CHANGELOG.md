@@ -8,6 +8,9 @@ What changed in each release of the `praisonai` npm package.
   Python started. It finds the process in the file that Python uses,
   `~/.praisonai/gateway-<host>-<port>.pid`, and leaves a program alone that only got the
   process id of a gateway that crashed. `--force` ends a gateway that hangs.
+- `praisonai-ts gateway status` says whether the gateway answers, since when, and which agents and
+  bots run in it, also for a gateway of Python. With `--json` the names are the ones of Python. The exit code is 0
+  when the gateway is healthy. `GATEWAY_AUTH_TOKEN` is sent to this machine only.
 - A second `praisonai-ts gateway start` on the same address names the process that has it. In a
   folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
 

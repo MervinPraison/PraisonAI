@@ -12,11 +12,12 @@ export async function execute(args: string[], options: Record<string, unknown>):
   const isJson = Boolean(options.output === 'json' || options.json);
   const [subcommand = 'help', ...rest] = args;
   if (subcommand === 'help') return showHelp(isJson);
-  if (!['start', 'stop', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway stop, gateway doctor`);
-  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${subcommand === 'stop' ? 'Name the gateway with --host and --port' : `Name the file with --config ${rest[0]}`}`);
+  if (!['start', 'stop', 'status', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway stop, gateway status, gateway doctor`);
+  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${['stop', 'status'].includes(subcommand) ? 'Name the gateway with --host and --port' : `Name the file with --config ${rest[0]}`}`);
   try {
     if (subcommand === 'start') await start(options, isJson);
     else if (subcommand === 'stop') await (await import('../features/gateway-process')).stopGateway(options, isJson);
+    else if (subcommand === 'status') await (await import('../features/gateway-status')).gatewayStatus(options, isJson);
     else await doctor(options, isJson);
   } catch (error) {
     fail((error as Error).message, isJson);
@@ -137,6 +138,7 @@ function showHelp(isJson: boolean): void {
     subcommands: {
       start: 'Run the gateway until Ctrl+C or `gateway stop`',
       stop: 'End the gateway of --host (default: 127.0.0.1) and --port. On Windows it ends at once, without finishing its answers',
+      status: 'Say whether the gateway of --host and --port answers, since when, and which bots run. Exit code 0 when it is healthy',
       doctor: 'Check the file, the address and the token of each bot, without starting',
     },
     flags: {

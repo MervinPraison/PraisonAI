@@ -512,6 +512,7 @@ export const COMMANDS: Record<string, Command> = {
         description: 'End the running gateway',
         flags: [{ name: 'force', type: 'boolean', description: 'End it at once if it does not end by itself within 10 seconds' }]
       },
+      status: { description: 'Say whether the gateway answers, since when, and which bots run' },
       doctor: { description: 'Check the file, the address and the token of each bot' }
     },
     flags: [
