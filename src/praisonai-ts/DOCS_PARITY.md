@@ -93,7 +93,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Video | 4 | 1 | 246 |
 | ✅ Vision | 4 | 1 | 182 |
 | ✅ Voice | 1 | 2 | 391 |
-| ✅ Web | 8 | 1 | 194 |
+| ✅ Web | 8 | 1 | 250 |
 | ✅ Workflows | 11 | 4 | 1324 |
 
 ## Undocumented Categories (Need Documentation)

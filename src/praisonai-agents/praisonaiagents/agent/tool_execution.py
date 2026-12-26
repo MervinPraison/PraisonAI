@@ -257,7 +257,11 @@ _CALLER_ERROR_TYPES = (
 def leave_turn():
     """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
     from .chat_mixin import _run_loop_window, _run_stops, _turn_counters
+    from .handoff import _handoff_sources_var
     run_deadline.set(None)
+    _handoff_sources_var.set(())  # it outlives the handoff too: those agents no longer answer for it
+    from ..approval import get_approval_registry
+    get_approval_registry()._leave_handoff()
     _turn_counters.set(())  # its turns are not a result of whoever started it
     _run_loop_window.set(None)  # nor iterations of the autonomous run that started it
     # A team or parallel step sets its stop when it returns. The runner's own stop stays.
@@ -329,6 +333,7 @@ _loop_tool_pools_lock = threading.Lock()
 _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
 
 _ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
+_ANSWER_SCOPE = object()  # with the tool name, the key of the scope its answers are kept under
 # Arguments an approver chose for the running tool call, by tool name. Approval runs on
 # each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
 _approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
@@ -342,6 +347,12 @@ def approver_edits_scope():
         yield
     finally:
         _approved_call.reset(token)
+
+
+def _answer_scope(agent, function_name):
+    """The scope that the approval of the running tool call was recorded under."""
+    scope = (_approved_call.get() or {}).get((_ANSWER_SCOPE, function_name))
+    return scope or getattr(agent, "_approval_scope_id", None) or getattr(agent, "name", None)
 
 
 def _attempt_arguments(function_name, arguments):
@@ -3156,14 +3167,16 @@ class ToolExecutionMixin:
         own_name_risk = _server_name_risk(self, tool_name)
 
         backend = getattr(self, '_approval_backend', None)
+        own_scope = scope_id = getattr(self, '_approval_scope_id', None) or getattr(self, 'name', None)
         if asking and self not in asking and (
                 backend is None or getattr(backend, "attached_by_default", False) is True
         ) and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None:
             # Nobody was named to answer for this agent: ask whom the agent asks whose rule it is.
             # One that approves everything does not answer for the rule of another agent.
             from ..approval.backends import AutoApproveBackend
-            backends = [source._approval_backend for source in reversed(asking)]
-            backend = next((b for b in backends if not isinstance(b, AutoApproveBackend)), backends[0])
+            owners = asking[::-1]
+            owner = next((o for o in owners if not isinstance(o._approval_backend, AutoApproveBackend)), owners[0])
+            backend, scope_id = owner._approval_backend, self._scope_with(owner)
         approve_all = getattr(self, '_approve_all_tools', False)
         
         # Check tool trust level if available
@@ -3185,9 +3198,18 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
+        inherited = None
+        if getattr(backend, "attached_by_default", False) is True or (backend is None and (
+                manager_forces_approval or mcp_risk or own_name_risk
+                or get_approval_registry().is_required(tool_name, getattr(self, "name", None)))):
+            # Nobody was named to answer for this agent. A call that runs unasked stays so.
+            inherited, scope = self._handoff_source_backend()
+            if inherited is not None:
+                backend, scope_id = inherited, scope
         attempts = _approved_call.get()
         if attempts is not None:
             attempts[_ASKED_BACKEND, tool_name] = backend  # None: the registry asks its own
+            attempts[_ANSWER_SCOPE, tool_name] = scope_id
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -3209,7 +3231,8 @@ class ToolExecutionMixin:
                 or (trust_level == "external")  # External tools need approval
             )
             if needs_approval:
-                sticky = sticky and approval_registry._reuses_answers(backend, None)
+                sticky = (sticky and approval_registry._reuses_answers(backend, None)
+                          and not approval_registry._handoff_released(scope_id))
                 # Consult the registry's standing grants before prompting.
                 # This branch used to go straight to the backend, skipping
                 # is_env_auto_approve / is_yaml_approved / is_auto_approved /
@@ -3219,7 +3242,7 @@ class ToolExecutionMixin:
                 # identical calls), a YAML approval was ignored, and an
                 # "approve for this session" grant was never remembered.
                 agent_name_for_registry = getattr(self, 'name', None)
-                scope_id = getattr(self, '_approval_scope_id', None) or agent_name_for_registry
+                grant_scopes = self._grant_scopes(scope_id)
                 try:
                     standing_grant = (
                         (approval_registry.is_env_auto_approve()
@@ -3230,7 +3253,7 @@ class ToolExecutionMixin:
                                   and self._resolve_default_deny_set().intersection(
                                       (tool_name, *_server_names(self, tool_name, remote=True)))))
                         or approval_registry.is_yaml_approved(tool_name)
-                        or approval_registry._skill_grant_covers(tool_name, scope_id)
+                        or approval_registry._skill_grant_covers(tool_name, own_scope)
                         or (sticky and approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
                         ))
@@ -3241,12 +3264,12 @@ class ToolExecutionMixin:
                         # this check the attached backend re-prompts for a call
                         # the user already blessed for the session -- the exact
                         # re-prompting this PR set out to stop.
-                        or approval_registry._is_session_scoped(
-                            agent_name_for_registry, tool_name, tool_args, scope_id
-                        )
+                        or any(approval_registry._is_session_scoped(
+                            agent_name_for_registry, tool_name, tool_args, one
+                        ) for one in grant_scopes)
                         # "All uses of this tool"; an ``ask`` rule still asks.
                         or (not manager_forces_approval
-                            and approval_registry.allows_all_uses(tool_name, scope_id))
+                            and any(approval_registry.allows_all_uses(tool_name, one) for one in grant_scopes))
                     )
                 except Exception:  # noqa: BLE001 - a grant lookup must never
                     # block the call; fall through and ask, which is the safe
@@ -3269,6 +3292,9 @@ class ToolExecutionMixin:
                 # the existing argument summary.
                 from ..approval.utils import build_diff_preview
                 diff_preview = build_diff_preview(tool_name, tool_args)
+                context = {"diff": diff_preview} if diff_preview else {}
+                if manager_forces_approval and inherited is not None:
+                    context["ask_rule"] = True  # the backend does not know this rule
                 request = ApprovalRequest(
                     tool_name=tool_name,
                     arguments=self._in_declared_order(tool_name, tool_args),
@@ -3279,7 +3305,7 @@ class ToolExecutionMixin:
                         or DEFAULT_DANGEROUS_TOOLS.get(tool_name, "medium")
                     ),
                     agent_name=getattr(self, 'name', None),
-                    context={"diff": diff_preview} if diff_preview else {},
+                    context=context,
                     liveness=self._current_turn_liveness(),
                 )
                 
@@ -3450,6 +3476,57 @@ class ToolExecutionMixin:
                     **console,
                     **({} if sticky else {"sticky": False}),
                 )
+
+    def _handoff_source_backend(self):
+        """The approval backend of the nearest agent that handed over and has one to ask, and the scope of its answers.
+
+        They do not count where another agent hands over, so the scope names both agents. Only
+        handoffs that lead to this agent count, not one that it merely runs inside of, as an agent
+        used by a tool does. ``(None, None)`` if none has a backend, outside a handoff, and where
+        the registry or ``PRAISONAI_AUTO_APPROVE`` answers.
+        """
+        from .handoff import _handoff_sources_var
+        handoffs = _handoff_sources_var.get()
+        if not handoffs or handoffs[-1][1] is not self:
+            return None, None
+        from ..approval import get_approval_registry
+        from ..approval.backends import AutoApproveBackend
+        registry = get_approval_registry()
+        if registry.is_env_auto_approve() or registry._configured_backend(getattr(self, "name", None)) is not None:
+            return None, None
+        waiting = [self, *(source for source, _ in handoffs)]
+        agent = self
+        for source, target in reversed(handoffs):
+            if target is not agent:
+                break
+            agent = source
+            backend = getattr(source, "_approval_backend", None)
+            if backend is None or getattr(backend, "attached_by_default", False) is True:
+                backend = registry._configured_backend(getattr(source, "name", None))
+            if backend is None or getattr(backend, "attached_by_default", False) is True:
+                continue
+            # One that approves everything does not answer for another agent. An approver that
+            # waits for this very handoff cannot answer.
+            approver = getattr(backend, "_approver_agent", None)
+            if (isinstance(backend, AutoApproveBackend)
+                    or getattr(backend, "permission_mode", None) == "bypass_permissions"
+                    or source._is_bypass_mode()
+                    or any(approver is one for one in waiting)):
+                continue
+            return backend, self._scope_with(source)
+        return None, None
+
+    def _scope_with(self, other) -> tuple:
+        """The scope of the answers that the approver of *other* gives for this agent."""
+        return tuple(getattr(one, "_approval_scope_id", None) or getattr(one, "name", None) for one in (self, other))
+
+    def _grant_scopes(self, scope) -> tuple:
+        """The scopes whose answers for the session cover a call that is asked about under *scope*.
+
+        What the user allowed this agent itself counts too where the approver of another agent is asked.
+        """
+        own = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+        return (scope,) if scope == own else (scope, own)
 
     def _in_declared_order(self, tool_name, arguments):
         """*arguments* in the order of the tool's parameters: some rules name the first one."""
@@ -3717,9 +3794,13 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         from ..approval.utils import READ_CONTENT_TOOLS
         scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None or getattr(backend, "attached_by_default", False) is True:
+            scope = self._handoff_source_backend()[1] or scope
         return {"read_file": function_name.endswith("read_file"),
                 "contents": function_name in READ_CONTENT_TOOLS,
-                "ask_secrets": not get_approval_registry().allows_all_uses(function_name, scope)}
+                "ask_secrets": not any(get_approval_registry().allows_all_uses(function_name, one)
+                                       for one in self._grant_scopes(scope))}
 
     def _read_refusal_hint(self, function_name, arguments) -> str:
         """Name the paths that made a refused read ask and the rules that permit them.
@@ -4282,7 +4363,7 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         registry, name = get_approval_registry(), getattr(self, "name", None)
         registry.mark_approved(
-            function_name, arguments, agent_name=name, scope_id=getattr(self, "_approval_scope_id", None),
+            function_name, arguments, agent_name=name, scope_id=_answer_scope(self, function_name),
         )
         attempts = _approved_call.get()
         if not edited or attempts is None:
@@ -5113,7 +5194,7 @@ class ToolExecutionMixin:
                     return value
 
                 from ..approval import get_approval_registry
-                _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+                _approval_scope = _answer_scope(self, function_name)
 
                 from ..tools.path_safety import read_filter_scope
                 _read_filter = self._read_filter_for(function_name, arguments)

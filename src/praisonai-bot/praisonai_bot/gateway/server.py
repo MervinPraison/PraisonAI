@@ -443,6 +443,10 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     ``code``, ``retryable`` and provider ``retry_after_seconds`` instead of a
     bare ``"Error: <str>"``. Unknown failures map to ``"internal"``.
     """
+    carried = getattr(exc, "_turn_error_payload", None)
+    if carried is not None:  # made in the process where the turn ran (#8580)
+        return carried
+
     from praisonaiagents.errors import BudgetExceededError, PraisonAIError
     from praisonaiagents.llm.error_classifier import (
         ErrorCategory, classify_error, extract_retry_after,
@@ -846,6 +850,7 @@ class _QueuedTurn(str):
 
     request_id: Optional[str] = None
     receipt: Optional["_RequestReceipt"] = None
+    message_id: Optional[str] = None  # its entry in the session's messages (#8580)
     # Issue #7100: a snapshot saves only the text, so a restart drops these.
     attachments: Optional[List["_InlineFile"]] = None
 
@@ -1065,6 +1070,9 @@ class GatewaySession:
     # but its turn is not yet registered/dispatched (the race window). A SESSION
     # stop counts this in-flight-but-unstarted message toward ``pending_cancelled``.
     _inflight_unstarted: bool = False
+    # Issue #8580: ``message_id`` of the message whose turn runs, so an isolated
+    # turn gets the history before it and not the messages queued after it.
+    _turn_message_id: Optional[str] = None
     # Issue #3379: for channel-originated sessions (e.g. a Telegram user), the
     # ``"channel:target"`` address to proactively notify if an in-flight turn is
     # interrupted by a gateway restart. ``None`` for direct-client sessions,
@@ -6033,9 +6041,9 @@ class WebSocketGateway:
         client_id = session.client_id
         content = message.content if isinstance(message.content, str) else str(message.content)
         request_id = (getattr(message, "metadata", None) or {}).get("request_id")
-        if request_id is not None or attachments:
-            content = _QueuedTurn(content)
-            content.attachments = attachments
+        content = _QueuedTurn(content)
+        content.message_id = getattr(message, "message_id", None)
+        content.attachments = attachments
         if request_id is not None:
             content.request_id = request_id
             content.receipt = session._request_receipts.get(request_id)
@@ -6329,6 +6337,7 @@ class WebSocketGateway:
             # Existing webhook callbacks execute on this loop. Isolated turn
             # executors may replace the closure and cannot own durable claims.
             executor = InProcessTurnExecutor()
+        limits = getattr(self.config, "executor_limits", None)
 
         sid = session.session_id
         trace = getattr(self, "_trace", NULL_GATEWAY_TRACE_HOOK)
@@ -6341,6 +6350,24 @@ class WebSocketGateway:
         async def _invoke() -> Any:
             if hook_turn is not None:
                 return await hook_turn.invoke(controller)
+            # Issue #8580: an executor with ``run_request`` builds the turn elsewhere.
+            run_request = getattr(executor, "run_request", None)
+            can_run = getattr(executor, "can_run", None)
+            if run_request is not None and (can_run is None or can_run(session.agent_id)):
+                from .subprocess_executor import session_history
+
+                return await run_request(
+                    {
+                        "session_id": sid,
+                        "agent_id": session.agent_id,
+                        "content": content,
+                        "history": session_history(session, content),
+                        "attachments": attachments,
+                        "durable_runs": self._durable_runs_from_config(self._loaded_config),
+                    },
+                    cancel_token=controller,
+                    limits=limits,
+                )
             return await self._dispatch_agent_turn(
                 agent, content, interrupt=controller,
                 **({"attachments": attachments} if attachments else {}),
@@ -6361,7 +6388,6 @@ class WebSocketGateway:
                 return await _invoke()
 
         placement = await executor.place(sid if hook_turn is None else session._hook_placement_id)
-        limits = getattr(self.config, "executor_limits", None)
         task = asyncio.ensure_future(
             executor.execute_turn(
                 placement, _turn, cancel_token=controller, limits=limits
@@ -6398,7 +6424,7 @@ class WebSocketGateway:
             else:
                 await self._settle_cancelled_turn(task, controller, reason)
             return self._finalise_aborted_turn(controller, reason)
-        except WorkerWedgedError:
+        except WorkerWedgedError as exc:
             # Scope the blast radius to this session only: reclaim the wedged
             # worker and let the session be re-placed on its next turn, instead
             # of the process-wide ``os._exit`` a shared loop would force.
@@ -6409,14 +6435,18 @@ class WebSocketGateway:
                     "Executor teardown failed for wedged session %s", sid,
                     exc_info=True,
                 )
+            from ..bots._turn_outcome import may_repeat
+
+            repeat = may_repeat(exc)
             return _TerminalTurn(
                 "Turn cancelled: worker wedged; session will be re-placed.",
                 outcome_status="error",
                 error={
                     "code": "transient",
-                    "retryable": True,
+                    "retryable": repeat,
                     "retry_after_seconds": None,
-                    "message": _TURN_ERROR_MESSAGES["transient"],
+                    "message": _TURN_ERROR_MESSAGES["transient"] if repeat
+                    else "The agent failed to complete this turn.",
                 },
             )
         finally:
@@ -6583,6 +6613,7 @@ class WebSocketGateway:
                 # Issue #7100: files of this turn, on disk only while it runs.
                 files = getattr(content, "attachments", None)
                 file_paths: List[str] = []
+                session._turn_message_id = getattr(content, "message_id", None)
                 content = str(content)
 
                 # Issue #5129: snapshot the session stop epoch the instant this
@@ -6720,6 +6751,7 @@ class WebSocketGateway:
                     content=response,
                     sender_id=session.agent_id,
                     session_id=session.session_id,
+                    reply_to=session._turn_message_id,
                 )
                 session.add_message(response_message)
                 
@@ -15162,6 +15194,20 @@ class WebSocketGateway:
             self.config.turn_lock = core_config.TurnLockConfig.from_dict(gw_cfg["turn_lock"])
         if gw_cfg.get("liveness") is not None:
             self.config.liveness = core_config.LivenessConfig.from_dict(gw_cfg["liveness"])
+        # Issue #8580: an executor given in Python wins.
+        if gw_cfg.get("executor") is not None and getattr(self.config, "executor", None) is None:
+            from praisonaiagents.gateway.protocols import InProcessTurnExecutor
+            from ..bots._config_schema import GatewayExecutorSchema
+            from .subprocess_executor import SubprocessTurnExecutor
+
+            settings = GatewayExecutorSchema.model_validate(gw_cfg["executor"])
+            self._executor = (
+                SubprocessTurnExecutor(lambda: self._loaded_config)
+                if settings.kind == "subprocess" else InProcessTurnExecutor()
+            )
+            self.config.executor_limits = (
+                settings.limits.model_dump(exclude_none=True) if settings.limits else None
+            )
         for key in (
             "heartbeat_interval",
             "preauth_max_connections_per_ip",

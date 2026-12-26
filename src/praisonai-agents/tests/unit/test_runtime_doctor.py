@@ -69,6 +69,16 @@ class TestCliBackendMigrationRule(unittest.TestCase):
         self.assertIn("each role or agent", finding.fix_description)
         self.assertEqual(finding.context, {"field": "cli_backend", "value": "claude-code", "location": "root"})
 
+    def test_the_users_list_is_not_reported(self):
+        """``cli_backend.trusted`` in a user config is read, see config/trust.py."""
+        self.assertEqual(self.rule.collect_findings({"cli_backend": {"trusted": [{"id": "claude-code"}]}}), [])
+
+    def test_a_reported_block_is_named_by_its_id(self):
+        block = {"id": "claude-code", "overrides": {"env": {"TOKEN": "s3cret"}}}
+        finding, = self.rule.collect_findings({"cli_backend": block})
+        self.assertIn("cli_backend: claude-code", finding.message)
+        self.assertNotIn("s3cret", str(finding))
+
     def test_working_cli_backend_is_not_reported(self):
         """On a role or agent the setting works and has no replacement."""
         for section in ("roles", "agents"):
