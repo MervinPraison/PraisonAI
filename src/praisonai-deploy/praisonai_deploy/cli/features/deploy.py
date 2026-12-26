@@ -4,6 +4,7 @@ CLI handler for deploy commands.
 import json
 import sys
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
@@ -27,11 +28,17 @@ def _build_deploy_config_from_args(args):
     from praisonai_deploy.schema import validate_agents_yaml
 
     deploy_type = DeployType(args.type)
+    # A cloud section may leave out what the options give, as in `deploy fly --region ams`.
+    options = {key: getattr(args, key, None) for key in ('provider', 'region', 'service_name')}
     yaml_config = None
     try:
-        yaml_config = validate_agents_yaml(args.file)
-    except (FileNotFoundError, ValueError):
-        pass
+        yaml_config = validate_agents_yaml(
+            args.file, cloud_defaults={key: value for key, value in options.items() if value})
+    except FileNotFoundError:
+        pass  # the CLI flags alone are enough
+    except ValueError as e:
+        # Never deploy with defaults in place of the settings that the user wrote.
+        raise ValueError(f"The deploy section of {args.file} is not valid: {e}") from e
 
     if deploy_type == DeployType.API:
         api = yaml_config.api.model_copy() if yaml_config and yaml_config.api else APIConfig()
@@ -127,7 +134,7 @@ class DeployHandler:
             if getattr(args, 'json', False):
                 self._print_json({"success": False, "error": str(e)})
             else:
-                console.print(f"[bold red]❌ Deployment failed: {e}[/bold red]")
+                console.print(f"[bold red]❌ Deployment failed: {escape(str(e))}[/bold red]")
             sys.exit(1)
     
     def handle_doctor(self, args):
@@ -296,7 +303,7 @@ class DeployHandler:
             if args.json:
                 self._print_json({"valid": False, "error": str(e)})
             else:
-                console.print(f"[bold red]❌ Validation failed: {e}[/bold red]")
+                console.print(f"[bold red]❌ Validation failed: {escape(str(e))}[/bold red]")
             sys.exit(1)
         except Exception as e:
             if args.json:

@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch, MagicMock
 import tempfile
 import os
 
+import pytest
+
 
 @patch('praisonai_deploy.Deploy')
 def test_deploy_command_api(mock_deploy_class):
@@ -318,6 +320,54 @@ def test_build_deploy_config_from_args_merges_docker_yaml():
         assert config.docker.expose == [9000]
     finally:
         os.unlink(yaml_path)
+
+
+@pytest.mark.parametrize("command, section, typo", [
+    (["run", "--type", "docker"], "type: docker\n  docker: {image_name: shop, tagg: v3}", "tagg"),
+    (["run", "--type", "cloud", "--provider", "azure"],
+     "type: cloud\n  cloud: {provider: azure, region: westeurope, service_name: shop, max_instance: 2}",
+     "max_instance"),
+    (["docker"], "type: docker\n  dockerr: {image_name: shop}", "dockerr"),
+])
+def test_a_typo_in_the_deploy_section_stops_the_deploy(tmp_path, capsys, command, section, typo):
+    """With --type the section was ignored after a typo, and defaults were deployed."""
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"deploy:\n  {section}\n", encoding="utf-8")
+    with patch("praisonai_deploy.Deploy.deploy") as deploy:
+        code = handle_deploy_command([*command, "--file", str(path), "--json"])
+    deploy.assert_not_called()
+    assert code == 1
+    assert typo in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["docker"], ["validate"]])
+@pytest.mark.parametrize("docker, shown", [
+    ('{image_name: "[/shop]"}', "[/shop]"),  # looks like a closing tag of rich
+    ("{tag: 1.2}", "input_value=1.2"),       # a number without quotes is no text
+])
+def test_the_text_of_the_file_check_is_shown_as_it_is(tmp_path, capsys, command, docker, shown):
+    """An error with brackets ended in a MarkupError, or lost the text in brackets."""
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"deploy: {{type: docker, docker: {docker}}}\n", encoding="utf-8")
+    assert handle_deploy_command([*command, "--file", str(path)]) == 1
+    assert shown in capsys.readouterr().out.replace("\n", "")
+
+
+def test_an_option_fills_what_the_cloud_section_leaves_out(tmp_path):
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("deploy: {type: cloud, cloud: {service_name: shop, image: shop:v3}}\n", encoding="utf-8")
+    with patch("praisonai_deploy.Deploy") as deploy:
+        deploy.return_value.deploy.return_value = Mock(success=True, url=None, metadata=None)
+        assert handle_deploy_command(["fly", "--region", "ams", "--file", str(path)]) == 0
+        cloud = deploy.call_args.args[0].cloud
+        assert (cloud.provider.value, cloud.region, cloud.image) == ("fly", "ams", "shop:v3")
+        assert handle_deploy_command(["fly", "--file", str(path)]) == 1
 
 
 def test_build_deploy_config_from_args_api_yaml_wins_when_cli_unset():
