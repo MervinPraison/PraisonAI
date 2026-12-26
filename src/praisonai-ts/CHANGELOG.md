@@ -27,14 +27,15 @@ What changed in each release of the `praisonai` npm package.
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
   `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
   enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
-  `maxBudget`, the rest is asked for only when there is room for it.
+  `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
+  budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.
 
 ### Behaviour changes in 1.15.0
 
-- **An answer that the token limit cut off costs up to three more requests**, as in Python. Before,
-  the first part came back as the answer. `maxTokens` limits each request, not the whole
-  answer. For one request and the first part, use `outputContinuation: false`. An answer that has
-  to fit a schema is never continued.
+- **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
+  each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
+  each request, not the whole answer. For one request and the first part, use
+  `outputContinuation: false`. An answer that has to fit a schema is never continued.
 
 ## 1.14.0 (December 2026)
 
