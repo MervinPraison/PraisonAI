@@ -560,24 +560,38 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
                 raise _HandoffDeadlineExpired from err
             raise
 
-    task = asyncio.ensure_future(run)
-    try:
-        done, _ = await asyncio.wait((task,), timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
-        raise
-    if task in done:
-        return task.result()
+    # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
+    from ..hooks.middleware import _keep_changes
+    before, after = contextvars.copy_context(), []
 
-    task.cancel()
-    await asyncio.wait((task,))
-    if task.cancelled():
-        raise _HandoffDeadlineExpired
+    async def keep_context():
+        try:
+            return await run
+        finally:
+            after.append(contextvars.copy_context())
+
+    task = asyncio.ensure_future(keep_context())
     try:
-        return task.result()
-    except asyncio.TimeoutError as err:
-        raise _HandoffDeadlineExpired from err
+        try:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
+            raise
+        if task in done:
+            return task.result()
+
+        task.cancel()
+        await asyncio.wait((task,))
+        if task.cancelled():
+            raise _HandoffDeadlineExpired
+        try:
+            return task.result()
+        except asyncio.TimeoutError as err:
+            raise _HandoffDeadlineExpired from err
+    finally:
+        if after:
+            _keep_changes(after[0], before)
 
 
 def _remaining(deadline: Optional[float]) -> Optional[float]:
