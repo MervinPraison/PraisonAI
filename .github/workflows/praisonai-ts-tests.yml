@@ -115,10 +115,6 @@ jobs:
       - name: Typecheck
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npx tsc -p tsconfig.test.json
-      # Compiled only: some examples need a key, a server or the network.
-      - name: Typecheck the examples
-        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
-        run: npm run check:examples
       # The samples on praison.ai/docs/js, against the dist/ that packing built:
       # shows which pages a renamed option breaks. Only a warning, because the
       # pages are in another repository and may be ahead of the package or
@@ -135,6 +131,10 @@ jobs:
             echo "::warning title=Samples of the documentation::$(tail -n 1 "$report"). See the summary of this run. If a page is wrong, change it in PraisonAIDocs, or keep the old name working."
             { echo '### Samples of the documentation'; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # Compiled only: some examples need a key, a server or the network.
+      - name: Typecheck the examples
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:examples
       - uses: actions/setup-node@v4
         with:
           node-version: '18'
