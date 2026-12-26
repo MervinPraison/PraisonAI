@@ -40,12 +40,15 @@ _REQUEST_DROP = _HOP_BY_HOP | {
 _ANSWER_DROP = _HOP_BY_HOP | {
     "set-cookie", "content-security-policy", "referrer-policy", "cache-control", "content-length",
     "date", "server", "clear-site-data", "strict-transport-security", "alt-svc",
-    "nel", "report-to", "reporting-endpoints",
+    "nel", "report-to", "reporting-endpoints", "access-control-allow-origin", "access-control-allow-credentials",
 }
 # A portal page shares the gateway's address. Without ``allow-same-origin`` the
 # browser gives it an origin of its own, so it cannot use an operator's session.
 _ANSWER_HEADERS = {
     "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+    # So the page's own scripts and ``fetch`` calls count as foreign. They may read
+    # the answers; browsers never add credentials to these, and the link is the key.
+    "Access-Control-Allow-Origin": "*",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }

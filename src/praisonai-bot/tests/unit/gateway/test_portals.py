@@ -273,6 +273,7 @@ async def test_answer_headers_protect_the_origin_of_the_gateway(monkeypatch, ser
         (b"Connection", b"close, X-Hop"), (b"X-Hop", b"1"), (b"Transfer-Encoding", b"chunked"),
         (b"Clear-Site-Data", b'"*"'), (b"Strict-Transport-Security", b"max-age=1"), (b"Alt-Svc", b"h3"),
         (b"NEL", b"{}"), (b"Report-To", b"{}"), (b"Server", b"dev"),
+        (b"Access-Control-Allow-Origin", b"null"), (b"Access-Control-Allow-Credentials", b"true"),
     ]
     gateway, app = await _start(monkeypatch)
     portal, token = gateway.portals.open(5173)
@@ -283,12 +284,14 @@ async def test_answer_headers_protect_the_origin_of_the_gateway(monkeypatch, ser
     assert answer.headers.get_list("content-security-policy") == [
         "sandbox allow-scripts allow-forms allow-popups allow-downloads"
     ]
+    assert answer.headers.get_list("access-control-allow-origin") == ["*"]  # never with credentials
     assert answer.headers.get_list("referrer-policy") == ["no-referrer"]
     assert answer.headers.get_list("cache-control") == ["no-store"]
     assert answer.headers.get_list("content-length") == ["5"]
     assert not set(answer.headers) & {
         "set-cookie", "connection", "x-hop", "transfer-encoding", "clear-site-data",
         "strict-transport-security", "alt-svc", "nel", "report-to", "server",
+        "access-control-allow-credentials",
     }
 
 
