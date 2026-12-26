@@ -6,7 +6,7 @@ import * as path from 'path';
 import { gatewayFromConfig, readGatewayConfig } from '../../../src/gateway/config';
 import type { WebSocketGateway } from '../../../src/gateway/server';
 import { startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
-import { runCli, runMain } from '../../helpers/run-cli';
+import { printed, runCli, runMain } from '../../helpers/run-cli';
 import { until } from '../../helpers/wait';
 
 const FIXTURES = path.join(__dirname, '../../fixtures/gateway');
@@ -259,10 +259,8 @@ hooks:
   });
 
   it('praisonai-ts gateway start says why a bot did not start', async () => {
-    const listeners = process.listenerCount('SIGTERM');
     const running = runMain('gateway', 'start', '--port', '0', '--config', write('gateway.yaml', yaml().replace(api.url, `${model.url}/none`)));
-    // It listens before it starts the bots, says how that went, and only then looks whether the signal came.
-    await until(() => process.listenerCount('SIGTERM') > listeners);
+    await until(() => printed.includes('Press Ctrl+C'));
     process.emit('SIGTERM');
     const { out, err } = await running;
     expect(out).toContain('✗ ours did not start');
