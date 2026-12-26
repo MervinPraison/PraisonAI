@@ -422,6 +422,9 @@ You are a professional research analyst. When conducting research:
         # The caller logs this exception. Keep the reason, never the provider's message or output.
         error = getattr(response, "error", None) or getattr(response, "data", response)
         code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
+        # Nested stream errors can carry server_error only in APIError.type.
+        if not code and getattr(error, "type", None) == "server_error":
+            code = "server_error"
         details = getattr(response, "incomplete_details", None)
         reason = code or getattr(details, "reason", None)
         message = f"OpenAI Deep Research {status}"

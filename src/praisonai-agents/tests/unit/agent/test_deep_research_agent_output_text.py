@@ -279,18 +279,26 @@ def test_stream_connection_loss_can_retry_with_the_response_id(research_agent, f
     assert caught.value.run_id == "resp_1"
 
 
-def test_sdk_error_during_iteration_does_not_log_provider_text(research_agent, caplog):
+@pytest.mark.parametrize("body, expected, retryable", [
+    ({"code": "server_error"}, "server_error", True),
+    ({"code": None, "type": "server_error"}, "server_error", True),
+    ({"code": "invalid_prompt", "type": "server_error"}, "invalid_prompt", False),
+    ({"type": "invalid_request_error"}, "Deep Research error", False),
+])
+def test_sdk_error_during_iteration_does_not_log_provider_text(
+    research_agent, caplog, body, expected, retryable,
+):
     def stream():
         yield SimpleNamespace(type="response.output_text.delta", delta="partial report")
-        raise APIError("private provider message", request=MagicMock(), body={"code": "server_error"})
+        raise APIError("private provider message", request=MagicMock(), body=body)
 
     research_agent.openai_client.responses.create.return_value = stream()
-    with pytest.raises(LLMError, match="server_error") as caught:
+    with pytest.raises(LLMError, match=expected) as caught:
         research_agent.research("question")
 
     assert "private provider message" not in str(caught.value)
     assert "private provider message" not in caplog.text
-    assert caught.value.is_retryable
+    assert caught.value.is_retryable is retryable
 
 
 @pytest.mark.parametrize("partial", ["", "unfinished report"])
