@@ -7,18 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
-- These failures no longer end the program. They are logged, and the work goes on: a callback
-  of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
-  async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
-  checkpoint that cannot be saved, a log formatter that throws, circular data in a log line with
-  `Logger.setPretty(true)`, and a response that `pipeUIMessageStreamToResponse()` cannot write to:
-  that one is ended.
-- `ScheduleLoop.fireDue()` resolves also when `onError` throws. If your own timer relied on the
-  rejection, read `lastError` of the job.
-- A log line prints an object that comes twice both times. The second was printed as `[Circular]`.
-- The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
-- `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
-  without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
 
 ## 1.14.0 (December 2026)
 
