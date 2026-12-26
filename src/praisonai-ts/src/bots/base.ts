@@ -660,15 +660,15 @@ export abstract class BasePlatformAdapter {
           delay = this.retryBaseDelay * 2 ** attempt;
         }
         if (delay && delay > 0) {
-          await this.sleep(delay);
+          if (await this.sleep(delay) === false) return result;
         }
       }
     }
     return last;
   }
 
-  /** Wait `seconds` (Python `asyncio.sleep`). Overridable for tests. */
-  protected sleep(seconds: number): Promise<void> {
+  /** Wait `seconds` (Python `asyncio.sleep`). Overridable. Resolve false to send no more. */
+  protected sleep(seconds: number): Promise<void | boolean> {
     return new Promise((resolve) => setTimeout(resolve, timerDelay(seconds * 1000)));
   }
 }

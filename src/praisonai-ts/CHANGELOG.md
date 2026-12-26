@@ -2,6 +2,12 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- `bot.stop()` no longer waits until Telegram, Slack or another platform allows the next
+  message. After a "too many requests" that could take minutes. The answer that was waiting
+  is given up and named in the log.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

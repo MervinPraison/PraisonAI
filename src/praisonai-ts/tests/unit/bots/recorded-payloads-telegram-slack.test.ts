@@ -310,6 +310,17 @@ describe('Telegram', () => {
     expect(logged).toEqual([expect.stringContaining('an answer could not be sent')]);
   });
 
+  it('does not wait on when it is stopped, and does not send again', async () => {
+    next.sendMessage = [refuse(429, 'Too Many Requests: retry after 3600', { retry_after: 3600 })];
+    const bot = telegram();
+    await bot.start();
+    push(message(20, 'hi'));
+    await api.waitFor('/sendMessage');
+    await bot.stop();
+    expect(sent()).toHaveLength(1);
+    expect(logged).toEqual([expect.stringContaining('an answer could not be sent')]);
+  });
+
   it('answers each picture of an album on its own, so the ones without a caption get the notice', async () => {
     const { body } = load('telegram', 'photo-caption');
     const picture = (n: number, caption?: string) => ({ update_id: 20 + n, message: { ...body.message, message_id: 20 + n, media_group_id: '13900000000000001', caption } });

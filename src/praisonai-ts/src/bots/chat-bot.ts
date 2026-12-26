@@ -12,11 +12,13 @@ import type { Agent } from '../agent/simple';
 import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
 import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
 import { PairingStore } from './pairing';
 import { ChatCommandInfo, type ChatCommandProtocol } from './protocols';
+import { pause } from './socket';
 
 /** One message a person sent, in the same shape for every platform. */
 export interface IncomingChatMessage {
@@ -123,6 +125,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare readonly lastUsed: Map<string, number>;
   private declare readonly work: Set<Promise<unknown>>;
   private declare store: PairingStore | undefined;
+  /** Fires while the bot stops, which ends the waits before an answer is sent again. */
+  private declare stopping: AbortController;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
   private declare identified: Promise<void> | undefined;
@@ -137,8 +141,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     setHidden(this, {
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
-      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true,
+      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), stopping: new AbortController(),
+      finish: undefined, finished: undefined, identified: undefined, server: undefined, ownServer: true,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -207,9 +211,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (!this.finished) return;
     const finish = this.finish;
     this.finished = undefined;
-    await this.disconnect();
-    for (const key of [...this.active.keys()]) this.cancelTurns(key);
-    await this.idle();
+    this.stopping.abort();
+    try {
+      await this.disconnect();
+      for (const key of [...this.active.keys()]) this.cancelTurns(key);
+      await this.idle();
+    } finally {
+      this.stopping = new AbortController();
+    }
     finish?.();
   }
 
@@ -520,6 +529,13 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const limit = super.maxMessageLength;
     const own = this.config?.maxMessageLength ?? limit;
     return limit > 0 ? Math.min(limit, own > 0 ? own : limit) : own;
+  }
+
+  /** A platform can ask for minutes, which {@link stop} must not wait for. */
+  protected async sleep(seconds: number): Promise<void | boolean> {
+    const { signal } = this.stopping;
+    await pause(timerDelay(seconds * 1000), signal);
+    return !signal.aborted;
   }
 
   classifyError(error: unknown): SendResult {
