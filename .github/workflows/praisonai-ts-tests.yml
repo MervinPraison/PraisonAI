@@ -136,7 +136,7 @@ jobs:
         run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app" --no-limits
       - name: Tests
         if: ${{ !cancelled() }}
-        continue-on-error: true
+        continue-on-error: ${{ matrix.os == 'windows-latest' }}
         run: npm test
         env:
           PRAISONAI_PARITY_SILENT: '1'
