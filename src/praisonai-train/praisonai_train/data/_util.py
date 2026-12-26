@@ -49,7 +49,18 @@ def fields(row: dict) -> tuple[str, str, str]:
     return row.get("instruction", ""), row.get("input", ""), row.get("output", "")
 
 
-def apply_replacement_mode(tmp_name: str, out_path: str) -> None:
+def _new_output_mode(tmp_name: str) -> int:
+    """Read the mode ordinary file creation gives an empty sibling file."""
+    probe = f"{tmp_name}.mode"
+    handle = open(probe, "xb")
+    try:
+        with handle:
+            return os.fstat(handle.fileno()).st_mode & 0o777
+    finally:
+        os.unlink(probe)
+
+
+def apply_replacement_mode(tmp_name: str, out_path: str, *, probe_default_mode: bool = False) -> None:
     """Give an atomically-replaced temp file the permissions a normal write would.
 
     ``tempfile.mkstemp`` always creates its file 0600, and ``os.replace`` makes
@@ -58,14 +69,18 @@ def apply_replacement_mode(tmp_name: str, out_path: str) -> None:
     can lock downstream validation/training jobs out of a shared corpus. Restore
     the expected mode before the replace: reuse the destination's existing mode
     when overwriting, otherwise fall back to 0644 masked by the process umask —
-    exactly what ``open`` would have produced for a fresh file.
+    exactly what ``open`` would have produced for a fresh file. With
+    ``probe_default_mode``, read the mode from an empty sibling file.
     """
     try:
         mode = os.stat(out_path).st_mode & 0o777
     except OSError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
+        if probe_default_mode:
+            mode = _new_output_mode(tmp_name)
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
     try:
         os.chmod(tmp_name, mode)
     except OSError:
@@ -111,7 +126,7 @@ def write_text_atomic(path: str | os.PathLike, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        apply_replacement_mode(tmp_name, target)
+        apply_replacement_mode(tmp_name, target, probe_default_mode=True)
         os.replace(tmp_name, target)
     except BaseException:
         os.unlink(tmp_name)

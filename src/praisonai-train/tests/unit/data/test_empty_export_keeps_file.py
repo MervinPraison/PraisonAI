@@ -47,9 +47,11 @@ def test_no_rows_creates_no_file(tmp_path):
     assert not out.exists()
 
 
-def test_failed_write_keeps_existing_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_write_preserves_output_state(tmp_path, monkeypatch, existing):
     out = tmp_path / "train.jsonl"
-    out.write_text('{"old": 1}\n')
+    if existing:
+        out.write_text('{"old": 1}\n')
 
     def disk_full(*args):
         raise OSError("No space left on device")
@@ -57,8 +59,11 @@ def test_failed_write_keeps_existing_file(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", disk_full)
     with pytest.raises(OSError, match="No space left"):
         export_trials(_report(tmp_path, 1.0, 0.0), out)
-    assert out.read_text() == '{"old": 1}\n'
-    assert list(tmp_path.glob("*.tmp")) == []
+    expected = {"trials.json"}
+    if existing:
+        assert out.read_text() == '{"old": 1}\n'
+        expected.add(out.name)
+    assert {path.name for path in tmp_path.iterdir()} == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX links and file modes")
@@ -75,3 +80,22 @@ def test_rows_replace_the_file_behind_a_link(tmp_path):
     assert link.is_symlink()
     assert len(real.read_text().splitlines()) == 1 and "2+2?" in real.read_text()
     assert real.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX file modes")
+def test_fresh_export_uses_normal_file_permissions(tmp_path, monkeypatch):
+    source = _report(tmp_path, 1.0, 0.0)
+    control = tmp_path / "normal.txt"
+    control.write_text("ordinary file")
+    out = tmp_path / "train.jsonl"
+
+    def reject_permission_change(*args):
+        pytest.fail("output creation should preserve process settings")
+
+    monkeypatch.setattr(os, "umask", reject_permission_change)
+    assert export_trials(source, out).written == 1
+
+    meta = out.with_suffix(".jsonl.meta.json")
+    assert out.stat().st_mode & 0o777 == control.stat().st_mode & 0o777
+    assert meta.stat().st_mode & 0o777 == control.stat().st_mode & 0o777
+    assert {path.name for path in tmp_path.iterdir()} == {source.name, control.name, out.name, meta.name}
