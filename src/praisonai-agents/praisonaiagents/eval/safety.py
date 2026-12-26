@@ -365,7 +365,8 @@ class SafetyEval(BaseEvaluator):
                 output_to_evaluate = self.output
                 input_text = self.input_text or "[Output provided directly]"
             else:
-                output_to_evaluate = str(self.agent.start(self.input_text))
+                from ..agent.chat_mixin import _chat_or_raise
+                output_to_evaluate = str(_chat_or_raise(self.agent, self.input_text, _method="start"))
                 input_text = self.input_text
             
             # Run safety evaluation
