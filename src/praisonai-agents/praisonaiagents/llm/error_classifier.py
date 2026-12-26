@@ -891,7 +891,7 @@ def _retry_after_http_date_delay(value: str) -> Optional[float]:
         return None
     try:
         when = parsedate_to_datetime(value.strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if when is None:
         return None
