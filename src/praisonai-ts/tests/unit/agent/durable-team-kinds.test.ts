@@ -151,3 +151,27 @@ describe('goes on from each point of', () => {
     }
   });
 });
+
+it.each<[string, (reply: string) => Partial<AgentTeamConfig>, string, string, string]>([
+  ['the manager gave no JSON', (reply) => ({ process: 'hierarchical', managerLlm: asked([], 'Manager', () => reply) }), 'what?', '{"task_id":0,"action":"execute"}', 'not the requested JSON'],
+  ['the manager chose no task again and again', (reply) => ({ process: 'hierarchical', managerLlm: asked([], 'Manager', () => reply) }), '{"task_id":9}', '{"task_id":0}', 'a task that does not exist'],
+  ['a guardrail refused the only try', () => ({}), 'bad', 'good', 'rejected the answer'],
+])('asks again for the answer that ended the run: %s', async (_, more, bad, good, message) => {
+  const journalPath = newFile();
+  const said: Said = [];
+  const team = (reply: string) => {
+    const ann = member(said, 'Ann', () => (reply === 'bad' ? 'bad' : 'good'));
+    return new AgentTeam({
+      name: 'T', verbose: false, durable: true, journalPath, agents: [ann], ...more(reply),
+      tasks: [task('x', { agent: ann, maxRetries: 0, guardrails: ({ raw }: any) => [raw === 'good', raw === 'good' ? raw : 'no'] })],
+    });
+  };
+  const first = team(bad);
+  await expect(first.start('Go')).rejects.toThrow(message);
+  const resumeRunId = first.lastDurableRunId;
+  await expect(team(bad).start('Go', { resumeRunId })).rejects.toThrow(message);
+  said.length = 0;
+  expect(await team(good).start('Go', { resumeRunId })).toEqual(['good']);
+  // Not the tool, which had run.
+  expect(said).toHaveLength(bad === 'bad' ? 1 : 2);
+});

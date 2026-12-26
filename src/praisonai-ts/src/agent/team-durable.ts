@@ -90,6 +90,8 @@ export class DurableTeam extends DurableRun {
   /** Every value that the state has had: one of them that is gone was deleted. */
   private readonly stateKeys: Set<string>;
   private readonly warned = new Set<string>();
+  /** The latest question to the manager or the planner. */
+  private question?: Step;
 
   constructor(private readonly host: DurableTeamHost, input: string, private readonly definition: TeamDefinition) {
     super(host, input);
@@ -183,13 +185,16 @@ export class DurableTeam extends DurableRun {
 
   /** One question to the manager or the planner, which is not asked again for what it said before. */
   coordinate = async (agent: Agent, prompt: string, ask: (options?: AgentChatOptions) => Promise<string>): Promise<string> => {
-    const step = await this.step(agent.name, prompt);
+    const step = this.question = await this.step(agent.name, prompt);
     const before = step.now?.answer;
     if (before === undefined) return step.turn(agent, prompt, 0, 0, undefined, (_, options) => ask(options));
     // The next question goes on from here.
     agent['messages'].push({ role: 'user', content: prompt }, { role: 'assistant', content: before });
     return before;
   };
+
+  /** The latest answer of the manager cannot be used, and ends the run. */
+  refuseAnswer = async (): Promise<void> => this.question?.refuseAnswer();
 
   // ------------------------------------------------------------------ for a step
 
@@ -328,6 +333,13 @@ export class Step {
     }
     await this.write(`so the run ends here: the answer of the task "${name}" is not on the disk`);
     return now.answer;
+  }
+
+  /** Its answer ends the run with an error. Who goes on with the run asks for another one: with this one it would end again. */
+  async refuseAnswer(): Promise<void> {
+    if (this.now?.answer === undefined) return;
+    this.now.answer = undefined;
+    await this.write(`so the refused answer of the task "${this.name}" is still there`);
   }
 
   /** Nothing of the turn is written any more. */

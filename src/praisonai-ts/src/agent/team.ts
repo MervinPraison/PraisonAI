@@ -1005,7 +1005,7 @@ export class AgentTeam extends TeamState {
     }
 
     // An answer that was never accepted is no result: nothing after this task may use it.
-    if (task && !completed && needsCheck(task)) return this.failRejected(entry, task, rejection, tried);
+    if (task && !completed && needsCheck(task)) return this.failRejected(entry, task, rejection, tried, step);
     if (completed && !task?.handler && key && task?.cache) task.cache.set(key, result);
 
     // `outputPydantic` / `outputConfig`: the engine builds the TaskOutput and
@@ -1083,7 +1083,7 @@ export class AgentTeam extends TeamState {
    * `onError` or `skipOnFailure`, or a manager is in charge. A task that allowed
    * no retry (`maxRetries: 0`) throws instead.
    */
-  private async failRejected(entry: TeamTask, task: Task, reason: string | undefined, attempts: number): Promise<string> {
+  private async failRejected(entry: TeamTask, task: Task, reason: string | undefined, attempts: number, step?: Step): Promise<string> {
     entry.status = 'failed';
     entry.result = '';
     task.result = null;
@@ -1092,7 +1092,10 @@ export class AgentTeam extends TeamState {
       ? `Task "${entry.name}" failed: its last answer did not pass the completion check.`
       : `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
     entry.error = message;
-    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
+    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) {
+      await step?.refuseAnswer();
+      throw new Error(message);
+    }
     await Logger.error(message);
     this.stopAfter(entry, task);
     return '';
@@ -1492,6 +1495,7 @@ export class AgentTeam extends TeamState {
       agentNames,
       onManagerUsage: (name, usage) => this.countCoordinator(name, usage),
       coordinate: this._run.durable?.coordinate,
+      refuseAnswer: this._run.durable?.refuseAnswer,
       snapshot: (): ManagerTaskView[] => this.tasks.map((task, index) => ({
         task_id: index,
         name: task.name,
