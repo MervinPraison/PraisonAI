@@ -51,6 +51,12 @@ Retry with the same event ID to check the receipt:
   unreadable, even a retry without a grouping key may need to wait: the
   gateway cannot tell whether that event was already accepted.
 
+A repeat of an event without a group returns **200** with `ok: true` and
+`deduplicated: true` in every state, so read `state` for the outcome of the
+first request: `executing`, `completed` or `uncertain`. The gateway remembers
+the latest 1,000 requests in memory. After a restart or a change of
+`hooks_idempotency`, a repeat has no `state`.
+
 Include only needed fields in templates. SQLite retains the rendered message
 and session key until execution starts. The default limits are 64 MiB of
 pending and executing input, 10,000 groups and 10,000 event receipts. Each
