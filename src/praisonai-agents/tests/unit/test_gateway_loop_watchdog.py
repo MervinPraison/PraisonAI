@@ -149,6 +149,51 @@ def test_last_lag_ms_anchored_to_oldest_unacked_probe():
         loop.close()
 
 
+def test_lag_samples_recorded_at_ack_bounded_history():
+    """Each ack appends its measurement; history keeps the last three.
+
+    Regression for issue #8522: readiness used to reconstruct samples
+    from endpoint reads of ``last_lag_ms``, missing healthy acks
+    between polls and merging equal-valued ones. Recording at ack time
+    keeps intervening healthy samples and gives every measurement its
+    own slot.
+    """
+    from unittest.mock import patch
+
+    from praisonaiagents.gateway import liveness as liveness_module
+
+    wd = LoopWatchdog(
+        LoopWatchdogPolicy(probe_interval_s=60.0, on_wedge="dump_only")
+    )
+    assert wd.lag_samples_ms == ()
+    # Controlled clock: each ack lands exactly lag_s after its probe, so
+    # a process pause between lines cannot inflate a healthy sample.
+    now = [1000.0]
+    with patch.object(
+        liveness_module.time, "monotonic", lambda: now[0]
+    ):
+        for lag_s in (0.600, 0.010, 0.601, 0.602):
+            wd._probe_sent_at = now[0] - lag_s
+            wd._ack()
+            now[0] += 1.0
+    samples = wd.lag_samples_ms
+    assert samples == pytest.approx((10.0, 601.0, 602.0))  # bounded, healthy kept
+    assert wd.last_lag_ms == samples[-1]
+    # An ack with no anchored probe measures nothing and records nothing.
+    wd._ack()
+    assert wd.lag_samples_ms == samples
+    # A new arm starts a fresh run: previous samples must not make one
+    # slow ack after restart count as sustained lag.
+    loop = asyncio.new_event_loop()
+    try:
+        wd.arm(loop)
+        assert wd.lag_samples_ms == ()
+        assert wd.last_lag_ms == 0.0
+    finally:
+        wd.disarm()
+        loop.close()
+
+
 def test_wedged_loop_detected():
     """A loop blocked inside a sync call is detected (dump_only, no exit)."""
     loop = asyncio.new_event_loop()

@@ -2310,13 +2310,27 @@ class WebSocketGateway:
             failing = await self._readiness_failures()
             degraded = self._channel_readiness()[1]
             uptime = time.time() - self._started_at if self._started_at else 0
+            payload: Dict[str, Any] = {
+                "ready": not failing,
+                "failing": failing,
+                "degraded": list(degraded),
+                "uptime": uptime,
+            }
+            # Issue #8522: under sustained loop lag, stay ready but advertise
+            # a transient degraded/busy state with retry_after so a load
+            # balancer backs off briefly instead of flapping to the watchdog.
+            if not failing:
+                try:
+                    # Sustained delay only: a public probe must not touch
+                    # the CPU measurement baseline used by the metrics scrape.
+                    busy = self._loop_busy()
+                except Exception:  # pragma: no cover — defensive
+                    busy = False
+                if busy:
+                    payload["degraded"].append("event-loop-busy")
+                    payload["retry_after"] = 2
             return JSONResponse(
-                {
-                    "ready": not failing,
-                    "failing": failing,
-                    "degraded": degraded,
-                    "uptime": uptime,
-                },
+                payload,
                 status_code=200 if not failing else 503,
             )
         
@@ -5068,6 +5082,9 @@ class WebSocketGateway:
                 configured; otherwise this is a plain no-op.
         """
         if not self._is_running:
+            vitals = getattr(self, "_vitals", None)
+            if vitals is not None:
+                vitals.stop()
             return
 
         # Issue #5079: arm a wall-clock shutdown deadline so a teardown step
@@ -5132,6 +5149,7 @@ class WebSocketGateway:
         # Issue #3410: a deliberate stop is not a wedge — disarm the liveness
         # watchdog so it never hard-exits the process during graceful shutdown.
         self._disarm_watchdog()
+        self._vitals.stop()
 
         # Issue #2798/#3911: stop the connection-liveness heartbeat/reaper.
         await self._cancel_liveness_task()
@@ -5619,7 +5637,7 @@ class WebSocketGateway:
                         "server_min_version": MIN_PROTOCOL_VERSION,
                         "server_max_version": MAX_PROTOCOL_VERSION,
                         "presence": presence_snapshot,  # Presence snapshot
-                        "health": self.health(),  # Health status
+                        "health": self._health_for_client(client_id),
                     },
                     replay_events=replay_events,
                     since_cursor=since_cursor,
@@ -9347,6 +9365,19 @@ class WebSocketGateway:
         allowed = self._client_agents.get(client_id)
         return allowed is None or agent_id in allowed
 
+    def _health_for_client(self, client_id: str) -> Dict[str, Any]:
+        """Health payload for a session client (issue #8522 review).
+
+        Process-wide CPU / loop-delay readings sit behind the metrics
+        READ gate, so an agent-scoped client without READ must not
+        receive them in the joined frame either.
+        """
+        data = self.health()
+        if not self._client_has_scope(client_id, OperatorScope.READ):
+            data.pop("event_loop", None)
+            data.pop("cpu", None)
+        return data
+
     def _client_has_scope(self, client_id: str, scope: OperatorScope) -> bool:
         """Whether a connected client holds ``scope`` (ADMIN implies all).
 
@@ -9522,6 +9553,32 @@ class WebSocketGateway:
                 )
         except Exception as e:  # pragma: no cover — defensive
             logger.debug("pressure metric mirror failed: %s", e)
+
+    def _loop_busy(self) -> bool:
+        """True only under sustained lag: every recent sample >= 500 ms.
+
+        One delayed probe must not flap /ready to degraded; the window
+        must be full, so a single spike never reports busy. Samples come
+        from the watchdog's ack-time history when it is configured and
+        provides one, else from the runtime vitals sampler that already feeds /metrics and
+        /health (issue #8522) — no second sampler.
+        """
+        watchdog = getattr(self, "_watchdog", None)
+        if watchdog is not None:
+            history = getattr(watchdog, "lag_samples_ms", None)
+            if history is not None:
+                samples = [float(sample) for sample in list(history)[-3:]]
+                return len(samples) >= 3 and all(
+                    sample >= 500.0 for sample in samples
+                )
+            # Older core without ack history: fall back to the vitals
+            # sampler instead of never reporting busy (mixed-version
+            # upgrade, issue #8522 review).
+        vitals = getattr(self, "_vitals", None)
+        if vitals is None:
+            return False
+        delays = vitals.recent_delays()
+        return len(delays) >= 3 and all(delay >= 0.5 for delay in delays)
 
     def _inbox_pending_total(self) -> int:
         """Aggregate pending inbound queue depth across all sessions.
