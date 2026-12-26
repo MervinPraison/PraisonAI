@@ -507,7 +507,10 @@ export const COMMANDS: Record<string, Command> = {
   gateway: {
     description: 'Run the agents and chat bots of a gateway.yaml',
     subcommands: {
-      start: { description: 'Run the gateway until it is stopped' },
+      start: {
+        description: 'Run the gateway until it is stopped',
+        flags: [{ name: 'no-watch', type: 'boolean', description: 'Do not look for changes of the file' }]
+      },
       doctor: { description: 'Check the file, the address and the token of each bot' }
     },
     flags: [

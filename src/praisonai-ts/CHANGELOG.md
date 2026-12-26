@@ -10,6 +10,10 @@ What changed in each release of the `praisonai` npm package.
   before runs on when the platform refuses the new one. The result, also in `health().reload`,
   says what changed and which settings need a restart. New: `gateway.removeChannel(name)` and
   `bot.stop({ answers: 'finish' })`.
+- `praisonai-ts gateway start` uses `gateway.yaml` again when it, or a file it includes, is
+  saved, and on SIGHUP. It prints what changed. A file with an error changes nothing: the
+  gateway runs on and says why. `--no-watch` turns the watching off. In your own program:
+  `watchGatewayConfig(files, onChange)` from `praisonai/gateway/watch`.
 
 ## 1.14.0 (December 2026)
 

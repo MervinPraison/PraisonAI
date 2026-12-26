@@ -22,7 +22,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
   }
 }
 
-async function read(options: Record<string, unknown>): Promise<GatewayConfig & { file: string }> {
+async function read(options: Record<string, unknown>, onFile?: (path: string) => void): Promise<GatewayConfig & { file: string }> {
   const { findGatewayConfig, readGatewayConfig } = await import('../../gateway/config');
   const file = options.config === undefined ? findGatewayConfig() : String(options.config);
   if (!file) throw new Error('There is no gateway.yaml here. Name the file with --config');
@@ -31,6 +31,7 @@ async function read(options: Record<string, unknown>): Promise<GatewayConfig & {
   const config = await readGatewayConfig(file, {
     host: options.host === undefined ? undefined : String(options.host),
     port,
+    onFile,
     findTool: async (name) => {
       const { loadTools: loadSdkTools } = await import('../../agent/features/toolsets');
       const known = await loadSdkTools([name]).catch(() => undefined);
@@ -43,6 +44,7 @@ async function read(options: Record<string, unknown>): Promise<GatewayConfig & {
 }
 
 async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {
+  const readAt = Date.now();
   const config = await read(options);
   const { file, notes } = config;
   const { makeGateway } = await import('../../gateway/config');
@@ -59,11 +61,20 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     });
   }
 
+  let onHangUp = () => {};
   const stopped = new Promise<void>((resolve) => {
     process.once('SIGINT', resolve);
     process.once('SIGTERM', resolve);
+    onHangUp = resolve;
   });
-  await gateway.start();
+  const { followConfig } = await import('../runtime/gateway-reload');
+  const unfollow = await followConfig({
+    gateway, file, config, readAt, isJson, onHangUp, watch: !options['no-watch'], read: (onFile) => read({ ...options, config: file }, onFile),
+  });
+  await gateway.start().catch((error) => {
+    unfollow();
+    throw error;
+  });
   const url = `http://${gateway.host.includes(':') ? `[${gateway.host}]` : gateway.host}:${gateway.port}`;
   const channels = Object.fromEntries(Object.entries(config.channels).map(([name, bot]) => [name, bot.isRunning]));
   if (isJson) {
@@ -76,6 +87,7 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     console.log('Press Ctrl+C to stop.');
   }
   await stopped;
+  unfollow();
   await gateway.stop();
 }
 
@@ -134,13 +146,14 @@ function showHelp(isJson: boolean): void {
     command: 'gateway',
     description: 'Run the agents and chat bots of a gateway.yaml',
     subcommands: {
-      start: 'Run the gateway until Ctrl+C',
+      start: 'Run the gateway until Ctrl+C, and use the file again when it changes or on SIGHUP',
       doctor: 'Check the file, the address and the token of each bot, without starting',
     },
     flags: {
       '--config': 'The file. Default: ./bot.yaml, ~/.praisonai/bot.yaml (PRAISONAI_BOT_CONFIG), ./gateway.yaml',
       '--host': 'Address to listen on, in place of the one in the file (default: 127.0.0.1)',
       '--port': 'Port, in place of the one in the file (default: GATEWAY_PORT, else 8765)',
+      '--no-watch': 'With start: do not look for changes of the file. SIGHUP still works',
       '--json': 'Output in JSON format',
     },
     examples: ['praisonai-ts gateway doctor --config gateway.yaml', 'praisonai-ts gateway start --config gateway.yaml'],

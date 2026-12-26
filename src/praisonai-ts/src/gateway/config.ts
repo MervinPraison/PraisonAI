@@ -35,6 +35,8 @@ export interface GatewayConfigOptions {
   /** Used in place of what the file says. */
   host?: string;
   port?: number;
+  /** Told of each file that is needed, before it is read: also of one that cannot be read, or is not there. */
+  onFile?: (path: string) => void;
 }
 
 export interface GatewayConfig {
@@ -47,6 +49,8 @@ export interface GatewayConfig {
   problems: string[];
   /** What each part was made from, so that `gateway.reload()` sees which one changed. Hidden, because it holds the tokens. */
   sources: GatewaySources;
+  /** The files that were read, the one with the `$include` first. For `watchGatewayConfig()`. */
+  files: string[];
 }
 
 /**
@@ -84,7 +88,7 @@ function merge(base: Fields, over: Fields): Fields {
 }
 
 /** Python parity: `_config_compose.py`. Files under `$include` come first; the including file wins. */
-async function readFileWithIncludes(file: string, root: string, above: string[] = []): Promise<Fields> {
+async function readFileWithIncludes(file: string, root: string, onFile: (path: string) => void, above: string[] = []): Promise<Fields> {
   const { parseYamlDocument } = await import('../workflows/yaml-parser');
   let content: unknown;
   try {
@@ -103,12 +107,13 @@ async function readFileWithIncludes(file: string, root: string, above: string[] 
   let merged: Fields = {};
   for (const name of files as string[]) {
     const path = resolve(dirname(file), name);
+    onFile(path);
     if (!existsSync(path)) throw new Error(`$include '${name}' in ${file} was not found.`);
     const real = realpathSync(path);
     const inside = relative(root, real);
     if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`$include '${name}' in ${file} is outside of ${root}.`);
     if ([...above, file].includes(real)) throw new Error(`$include goes in a circle: ${[...above, file, real].join(' -> ')}`);
-    merged = merge(merged, await readFileWithIncludes(real, root, [...above, file]));
+    merged = merge(merged, await readFileWithIncludes(real, root, onFile, [...above, file]));
   }
   return merge(merged, own);
 }
@@ -430,11 +435,17 @@ function readHooks(config: Fields, reader: Reader, sources: Fields): GatewayHook
  */
 export async function readGatewayConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<GatewayConfig> {
   const reader = new Reader();
+  const files = new Set<string>();
   let raw: Fields;
   if (typeof source === 'string') {
+    const onFile = (path: string) => {
+      files.add(path);
+      options.onFile?.(path);
+    };
+    onFile(resolve(source));
     if (!existsSync(source)) throw new Error(`There is no file ${source}.`);
     const file = realpathSync(source);
-    raw = await readFileWithIncludes(file, dirname(file));
+    raw = await readFileWithIncludes(file, dirname(file), onFile);
   } else raw = source;
   const config: Fields = reader.fill(raw);
 
@@ -511,14 +522,15 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
     auth: undefined, [gateway.auth?.tokens ? 'auth' : 'auth_scopes']: authScopes && JSON.stringify(authScopes),
   };
   const secrets = [...new Set([...reader.secrets, ...Object.keys(authScopes ?? {})])];
-  return setHidden({ options: settings, channels, notes: reader.notes, problems: reader.problems } as GatewayConfig, {
+  return setHidden({ options: settings, channels, notes: reader.notes, problems: reader.problems, files: [...files] } as GatewayConfig, {
     sources: { ...sources, gateway: gatewaySource, secrets },
   });
 }
 
 /**
  * The gateway that a `gateway.yaml` describes. Call `start()` on it. What has no effect is logged.
- * After a change: `gateway.reload(() => readGatewayConfig('gateway.yaml'))`.
+ * After a change: `gateway.reload(() => readGatewayConfig('gateway.yaml'))`. `watchGatewayConfig` in
+ * `praisonai/gateway/watch` says when there is one.
  */
 export async function gatewayFromConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<WebSocketGateway> {
   const config = await readGatewayConfig(source, options);
