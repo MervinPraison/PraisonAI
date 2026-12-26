@@ -297,6 +297,8 @@ export function explain(error: any, asked: AskedModel): { message: string; statu
   const { kind, category: errorCategory } = kindOf(error, said);
   const todo = advice(kind, errorCategory, status, asked);
   if (/^(connection error|fetch failed)\.?$/i.test(said)) said = `${said.replace('.', '')}${clean(innermost(error.cause))}`;
+  // Claude refuses some keys with the message "Error".
+  if (/^error\.?$/i.test(said)) said = `${asked.provider} answered ${status ?? 'with an error'} and gave no reason.`;
   if (status === undefined && isDroppedConnection(error)) said = `The connection to the model was lost (${said.replace(/\.$/, '')}).`;
   const message = todo ? `${/[.!?]\s*$/.test(said) ? said.trimEnd() : `${said}.`} ${todo}` : said;
   return { message, status, errorCategory, isRetryable: isTransientError(error) };

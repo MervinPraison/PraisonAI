@@ -97,17 +97,21 @@ export class Ledger {
     return id;
   }
 
-  /** Notes how a provider answered, and leaves it alone when it only fails. */
-  answered(provider: ProviderId, status: number, test: string): void {
+  /** Notes how a provider answered, and leaves it alone when it only fails. `limits` tells which limit it named. */
+  answered(provider: ProviderId, status: number, test: string, limits = ''): void {
     this.write({ type: 'answered', provider, status });
     const last = this.lines().flatMap((line) => (line.type === 'answered' && line.provider === provider ? [line.status] : [])).slice(-FAILURES_IN_A_ROW);
     if (last.length < FAILURES_IN_A_ROW || !last.every((each) => each === 429 || each >= 500) || this.stopped(provider)) return;
     this.write({
       type: 'stopped', test, provider,
-      reason: `${PROVIDERS[provider].label} failed ${FAILURES_IN_A_ROW} times in a row (${last.join(', ')}), so nothing more was asked of it.`,
+      reason: `${PROVIDERS[provider].label} failed ${FAILURES_IN_A_ROW} times in a row (${last.join(', ')}), so nothing more was asked of it.${limits && ` It named: ${limits}.`}`,
     });
   }
 }
+
+/** What an answer says about waiting and what is left, or that it says nothing. The log is public: not how much the account may use. */
+const limitsIn = (headers: Headers): string =>
+  [...headers].filter(([name]) => /^(retry-after|x-should-retry|(anthropic-|x-)ratelimit-.*remaining)/.test(name)).map((each) => each.join(' ')).join(', ') || 'no limit';
 
 const usd = ({ input, output, cacheWrite, dearer }: Tokens, { price }: { price: { input: number; output: number; cacheWrite: number } }): number =>
   ((input * price.input + output * price.output + cacheWrite * price.cacheWrite) / 1e6) * (dearer ? DEARER : 1);
@@ -234,7 +238,7 @@ export function cappedFetch(send: typeof fetch, { ledger, test = () => '', uncou
     const id = ledger.reserve({ provider, test: test(), client, most: mostOf(provider, init.body, limit) });
     if (!id) return refusal(ledger.stopped(provider) ?? 'The live tests stopped at their limit.');
     const response = await send(input, init);
-    ledger.answered(provider, response.status, test());
+    ledger.answered(provider, response.status, test(), limitsIn(response.headers));
     return counted(response, (tokens) => ledger.write({
       type: 'paid', id, usd: usd(tokens, PROVIDERS[provider]), input: tokens.input, output: tokens.output,
       ...(tokens.dearer ? { dearer: provider } : {}),
