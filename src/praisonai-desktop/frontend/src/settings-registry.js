@@ -159,8 +159,7 @@ const SETTINGS = [
   { key: "approval_timeout", section: "safety", label: "Approval timeout",
     description: "Seconds to wait before declining an unanswered request.",
     control: { kind: "number", min: 10, max: 3600, step: 10, unit: "s" },
-    default: 300, validate: clampNum(10, 3600),
-    visibleWhen: (g) => g("approval_mode") !== "never" },
+    default: 300, validate: clampNum(10, 3600) },
 
   { key: "confirm_delete", section: "safety", label: "Confirm before deleting a chat",
     control: { kind: "toggle" }, default: true },

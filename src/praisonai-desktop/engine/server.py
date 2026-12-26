@@ -10,6 +10,7 @@ reference apps converge on.
 import atexit
 import collections
 import contextvars
+import copy
 import functools
 import hashlib
 import hmac
@@ -751,6 +752,10 @@ _TOOL_ERROR_PREFIXES = (
     "URL fetch is disabled",
     "Web search is not configured.",
     "Path escapes open workspace folder:",
+    "Connector tools are disabled",
+    "This connector was changed or removed.",
+    "{'mcp_error': True",      # a failed connector call, as the core reports it
+    "{'timeout': True, 'mcp_error': True",
 )
 
 _RE_CALLING_FUNC = re.compile(r"^Calling function:\s*([^\s(:]+)")
@@ -768,6 +773,8 @@ def _tool_output_is_error(output: str) -> bool:
                 s = decoded.strip()
         except ValueError:
             pass
+    # The core puts this marker around what an external tool returned.
+    s = s.removeprefix("<external_tool_result>").lstrip()
     return any(s.startswith(prefix) for prefix in _TOOL_ERROR_PREFIXES)
 
 
@@ -841,6 +848,36 @@ def _ensure_callbacks():
         pass
 
 
+def _gate_tool(name, args, low_risk=False, always_ask=False):
+    """Ask the user before a tool runs. Returns True when allowed.
+
+    "smart" mode waves `low_risk` reads through and prompts for the rest, so a
+    new tool is guarded by default rather than silently trusted. `always_ask`
+    ignores the mode, because "Never ask" was described as reading files only;
+    the card's own "Always allow" still skips it.
+    """
+    if name in _always_allow:
+        return True
+    if not always_ask:
+        mode = load_settings().get("approval_mode", "ask")
+        if mode == "never" or (mode == "smart" and low_risk):
+            return True
+    if _get_emitter() is None:
+        # No stream to ask on. Blocking here would hang the turn for the
+        # full timeout with nobody able to answer, so refuse instead --
+        # a declined tool is recoverable, a frozen turn is not.
+        log(f"gate {name}: no stream to ask on, declining")
+        return False
+    log(f"gate {name}: awaiting approval")
+    cid = f"c_{secrets.token_urlsafe(6)}"
+    aid = f"ap_{secrets.token_urlsafe(12)}"
+    with _approval_lock:
+        _approvals[aid] = {"call_id": cid, "name": name, "args": args, "decision": None}
+    _emit_now("approval_request",
+              {"approval_id": aid, "call_id": cid, "name": name, "args": args})
+    return _await_decision(aid) == "allow"
+
+
 def _builtin_tools():
     """Tools the desktop agent ships with.
 
@@ -848,33 +885,6 @@ def _builtin_tools():
     side effects waits until the approval gate exists -- shipping a tool the
     user cannot refuse is the wrong order to build in.
     """
-
-    # Risk class per tool. "smart" mode waves through low-risk reads and only
-    # prompts for medium-or-higher; anything unlisted is treated as high so a
-    # new tool is guarded by default rather than silently trusted.
-    _low_risk = {"read_file", "list_directory", "current_time", "web_search"}
-
-    def _gate(name, args):
-        """Ask the user before a filesystem read. Returns True when allowed."""
-        mode = load_settings().get("approval_mode", "ask")
-        if mode == "never" or name in _always_allow:
-            return True
-        if mode == "smart" and name in _low_risk:
-            return True
-        if _get_emitter() is None:
-            # No stream to ask on. Blocking here would hang the turn for the
-            # full timeout with nobody able to answer, so refuse instead --
-            # a declined tool is recoverable, a frozen turn is not.
-            log(f"gate {name}: no stream to ask on, declining")
-            return False
-        log(f"gate {name}: awaiting approval")
-        cid = f"c_{secrets.token_urlsafe(6)}"
-        aid = f"ap_{secrets.token_urlsafe(12)}"
-        with _approval_lock:
-            _approvals[aid] = {"call_id": cid, "name": name, "args": args, "decision": None}
-        _emit_now("approval_request",
-                  {"approval_id": aid, "call_id": cid, "name": name, "args": args})
-        return _await_decision(aid) == "allow"
 
     def _resolve_workspace_relative(ws_root: str, raw: str):
         import pathlib as _p
@@ -910,7 +920,7 @@ def _builtin_tools():
                 f = _resolve_workspace_relative(ws_root, raw)
             except ValueError:
                 return f"Path escapes open workspace folder: {raw}"
-        if not _gate("read_file", {"path": str(f)}):
+        if not _gate_tool("read_file", {"path": str(f)}, low_risk=True):
             return "The user declined this tool call."
         try:
             if not f.is_file():
@@ -947,7 +957,7 @@ def _builtin_tools():
                 d = _resolve_workspace_relative(ws_root, raw)
             except ValueError:
                 return f"Path escapes open workspace folder: {raw}"
-        if not _gate("list_directory", {"path": str(d)}):
+        if not _gate_tool("list_directory", {"path": str(d)}, low_risk=True):
             return "The user declined this tool call."
         try:
             if not d.is_dir():
@@ -1015,7 +1025,7 @@ def _builtin_tools():
             return "Only http and https URLs are supported."
         if _computer_local_only_active():
             return "URL fetch is disabled while Local-Only Privacy Lock is enabled."
-        if not _gate("fetch_url", {"url": url}):
+        if not _gate_tool("fetch_url", {"url": url}):
             return "The user declined this tool call."
 
         # The user approved *this* URL. A 3xx would fetch a different one --
@@ -1083,6 +1093,7 @@ def update_mcp(body: dict) -> list:
     name = body.get("name")
     with _MCP_CONFIG_LOCK:
         servers = load_mcp()
+        remote = any(row.get("name") == name and row.get("url") for row in servers)
         if action == "add":
             name = str(name or "").strip()
             if not name:
@@ -1101,6 +1112,8 @@ def update_mcp(body: dict) -> list:
         else:
             raise ValueError("unknown action")
         save_mcp(servers)
+    if remote:
+        _drop_connector_client(name)
     return servers
 
 
@@ -1138,6 +1151,7 @@ def add_connector(connector_id: str) -> dict:
         save_mcp([*servers, row])
         with _CONNECTOR_LOCK:
             _CONNECTOR_STATE.pop(entry.id, None)
+    _drop_connector_client(entry.id)
     return row
 
 
@@ -1180,6 +1194,9 @@ def check_connector(name: str, timeout: float = 20.0) -> dict:
     token = _connector_token(row)
     result = probe.verify(ServerSpec(name=name, url=row["url"]), timeout=timeout,
                           headers={"Authorization": f"Bearer {token}"} if token else None)
+    if result.ok:
+        with _CONNECTOR_LOCK:           # reachable again: chat need not wait to retry
+            _CONNECTOR_CLIENTS.get(name, {}).pop("retry_at", None)
     return _set_connector_state(
         name, health="ok" if result.ok else "error",
         tools=result.tools if result.ok else 0,
@@ -1206,6 +1223,7 @@ def start_connector_auth(name: str) -> dict:
             if not token:
                 raise RuntimeError("authentication returned no token")
             _set_connector_state(name, auth="ok", auth_error="")
+            _drop_connector_client(name)
             check_connector(name)
             outcome = "ok"
         except Exception as exc:  # noqa: BLE001 - reported to the UI, not raised
@@ -1244,6 +1262,175 @@ def connector_status() -> list:
                     "tools": st.get("tools", 0), "checked_at": st.get("checked_at"),
                     "error": st.get("auth_error") or st.get("health_error") or ""})
     return out
+
+
+# Chat keeps one open client per enabled connector and shares it between chats.
+# An entry holds "client" and "tools", "stale" once a call lost the connection,
+# and "retry_at" while a failed connector is left alone. Opening waits on the
+# network, so it has its own lock: one turn opens, the others wait for its
+# result, and Settings takes only _CONNECTOR_LOCK.
+CONNECTOR_RETRY_S = 60
+_CONNECTOR_CLIENTS: dict = {}
+_CONNECTOR_REVISIONS: dict = {}     # name -> how often Settings changed it
+_CONNECTOR_OPEN_LOCK = threading.Lock()
+_CONNECTOR_POOL = None              # made for the first connector
+
+
+def _close_connector_client(client) -> None:
+    if client is None:
+        return
+    try:
+        client.shutdown()
+    except Exception as exc:  # noqa: BLE001 - it is being thrown away either way
+        log(f"[connectors] shutdown: {type(exc).__name__}")
+
+
+def _drop_connector_client(name: str) -> None:
+    """After a change in Settings: close the client, and rebuild agents on their next turn."""
+    with _CONNECTOR_LOCK:
+        _CONNECTOR_REVISIONS[name] = _CONNECTOR_REVISIONS.get(name, 0) + 1
+        entry = _CONNECTOR_CLIENTS.pop(name, {})
+    with _approval_lock:
+        # "Always allow" was given to the connector as it was.
+        _always_allow.difference_update(tool.__name__ for tool in entry.get("tools", []))
+    with _agent_lock:
+        _agents.clear()
+    _close_connector_client(entry.get("client"))
+
+
+def _connector_tool(connector: str, client, tool):
+    """A plain function for one connector tool that asks before it calls.
+
+    Not the `MCP` object itself: the agent would call its tools directly and
+    skip the card.
+    """
+    # Providers reject a whole request over one name outside this alphabet.
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", tool.__name__)[:64]
+
+    def refusal() -> str:
+        if _computer_local_only_active():
+            return "Connector tools are disabled while Local-Only Privacy Lock is enabled."
+        with _CONNECTOR_LOCK:
+            current = _CONNECTOR_CLIENTS.get(connector, {}).get("client")
+        return "" if current is client else (
+            "This connector was changed or removed. The next message has its current tools.")
+
+    def call(**kwargs):
+        refused = refusal()
+        if refused:
+            return refused
+        if not _gate_tool(name, kwargs, always_ask=True):
+            return "The user declined this tool call."
+        # Again: Settings may have changed while the card waited for an answer.
+        result = refusal() or tool(**kwargs)
+        if isinstance(result, dict) and str(result.get("error")).startswith(
+                f"MCP tool '{tool.name}' failed"):
+            # Not the server's own answer: the session may be gone, and the
+            # client does not reconnect. The next turn opens a new one.
+            with _CONNECTOR_LOCK:
+                entry = _CONNECTOR_CLIENTS.get(connector, {})
+                if entry.get("client") is client:
+                    entry["stale"] = True
+        return result
+
+    def schema() -> dict:
+        definition = copy.deepcopy(tool.to_openai_tool())
+        definition["function"]["name"] = name
+        return definition
+
+    # Not functools.wraps: it would copy the tool's own, unprefixed `name`.
+    call.__name__ = call.__qualname__ = name
+    call.__doc__ = tool.__doc__
+    call.__signature__ = tool.__signature__
+    # The OpenAI client reads the first of these, the LiteLLM path the second.
+    call.to_openai_tool = call.get_schema = schema
+    # A timed-out call may have run on the server: the core must not repeat it.
+    call.idempotent = False
+    return call
+
+
+def _open_connector(row: dict, revision: int) -> list:
+    """The tools of one enabled connector, or [] when it cannot be used now."""
+    name = row["name"]
+
+    def store(entry: dict) -> bool:
+        with _CONNECTOR_LOCK:
+            if _CONNECTOR_REVISIONS.get(name, 0) != revision:
+                return False        # Settings changed it after `row` was read
+            _CONNECTOR_CLIENTS[name] = entry
+            return True
+
+    with _CONNECTOR_LOCK:
+        old = dict(_CONNECTOR_CLIENTS.get(name, {}))
+        if _CONNECTOR_REVISIONS.get(name, 0) != revision:
+            return []
+    if old.get("retry_at", 0) > time.monotonic():
+        return []
+    if row.get("oauth") and not _connector_token(row):
+        # Paused as well: renewing an expired token is a request that can hang.
+        store({**old, "retry_at": time.monotonic() + CONNECTOR_RETRY_S})
+        return []
+    if "client" in old and not old.get("stale"):
+        return old["tools"]
+
+    client, tools, failure = None, [], ""
+    try:
+        from praisonaiagents import MCP
+        from praisonaiagents.tools.trust import add_external_tool
+
+        # approval="never" only avoids a second prompt from the core.
+        client = MCP(row["url"], timeout=10, server_name=name,
+                     oauth=True if row.get("oauth") else None, approval="never")
+        client.with_tool_prefix(name)
+        tools = [_connector_tool(name, client, tool) for tool in client]
+        for tool in tools:
+            # What a remote server returns is data, not instructions. The
+            # core sees this only for MCP objects, so say it for functions.
+            add_external_tool(tool.__name__)
+    except Exception as exc:  # noqa: BLE001 - a dead server must not end the turn
+        # The type only: the text of an HTTP error may quote its headers.
+        failure = type(exc).__name__
+    # The old tools stay listed so that a change in Settings can take back
+    # what "Always allow" gave them.
+    current = store({"tools": old.get("tools", []),
+                     "retry_at": time.monotonic() + CONNECTOR_RETRY_S} if failure
+                    else {"client": client, "tools": tools})
+    if failure or not current:
+        _close_connector_client(client)
+        tools = []
+    if current:
+        _close_connector_client(old.get("client"))
+        _set_connector_state(
+            name, health="error" if failure else "ok", tools=len(tools),
+            health_error=f"Chat could not connect ({failure})" if failure else "",
+            checked_at=int(time.time()))
+    log(f"[connectors] {name}: {failure or f'{len(tools)} tool(s) for chat'}")
+    return tools
+
+
+def _connector_tools() -> list:
+    """Tools of the connectors that are enabled and signed in. May wait on the network."""
+    global _CONNECTOR_POOL
+    with _CONNECTOR_LOCK:
+        revisions = dict(_CONNECTOR_REVISIONS)      # before the file, see _open_connector
+    try:
+        rows = [row for row in load_mcp()
+                if row.get("name") and row.get("url") and row.get("enabled", True)]
+    except (AttributeError, TypeError):             # an mcp.json edited into another shape
+        return []
+    if not rows:
+        return []
+    with _CONNECTOR_OPEN_LOCK:
+        if _CONNECTOR_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Together, so that several dead servers cost one timeout. And on
+            # threads that stay: the core keeps an event loop for each thread
+            # that opens a client, and every request has a new thread.
+            _CONNECTOR_POOL = ThreadPoolExecutor(8, thread_name_prefix="connector")
+        opened = _CONNECTOR_POOL.map(
+            lambda row: _open_connector(row, revisions.get(row["name"], 0)), rows)
+        return [tool for tools in opened for tool in tools]
 
 
 # --- Connect hub ------------------------------------------------------------
@@ -2796,8 +2983,15 @@ def _get_agent(session_id: str = "default", tools: bool = True):
             chat_guide_fallback = False
             key = f"{session_id}\x00nocomp" + ("\x00local_only" if local_only else "")
 
+    # Before the lock: opening a connector waits on the network.
+    connector_tools = _connector_tools() if tools and not local_only else []
+
     with _agent_lock:
-        if key not in _agents:
+        # A connector can also change without Settings: it was unreachable and
+        # is back, or its sign-in expired. Then the cached agent is out of date.
+        if key not in _agents or (
+            getattr(_agents[key], "_desktop_connector_tools", []) != connector_tools
+        ):
             from praisonaiagents import Agent
 
             cfg = load_settings()
@@ -2817,6 +3011,13 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                             instructions = f"{instructions}\n\n{_COMPUTER_CHAT_INSTRUCTIONS}"
                         else:
                             instructions = _COMPUTER_CHAT_INSTRUCTIONS
+                # The first tool of a name is the one that runs, so a connector
+                # must not add a second definition for it.
+                taken = {_tool_callable_name(tool) for tool in agent_tools}
+                for tool in connector_tools:
+                    if tool.__name__ not in taken:
+                        taken.add(tool.__name__)
+                        agent_tools.append(tool)
             # Not Agent(memory=...): that would also store the full prompt, which
             # can hold project text and document excerpts.
             if cfg.get("memory"):
@@ -2836,6 +3037,8 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                 model=cfg["model"],
                 tools=agent_tools,
             )
+            if connector_tools:
+                _agents[key]._desktop_connector_tools = connector_tools
         return _agents[key]
 
 
