@@ -204,9 +204,13 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
         # lines keep their line breaks and indentation.
         cleaned = " ".join(_MEDIA_RE.sub("", line).split())
         if cleaned:
-            lines.append(cleaned)
+            lines.append(cleaned + ("\r" if line.endswith("\r") else ""))
 
-    text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "\n".join(lines)).strip()
+    text = "\n".join(lines)
+    # Collapse the extra blank lines a removed directive line leaves (LF or
+    # CRLF), then trim blank lines at the ends without touching indentation.
+    text = re.sub(r"(\r?\n)[ \t]*\r?\n(?:[ \t]*\r?\n)+", r"\1\1", text)
+    text = re.sub(r"\A(?:[ \t]*\r?\n)+", "", text).rstrip()
     return text, (media or None)
 
 

@@ -21,3 +21,15 @@ def test_media_line_between_paragraphs_leaves_one_blank_line():
     text, media = _parse_media("Hello\n\nMEDIA:/tmp/a.png\n\nWorld")
     assert text == "Hello\n\nWorld"
     assert media == ["/tmp/a.png"]
+
+
+def test_crlf_media_line_between_paragraphs_leaves_one_blank_line():
+    text, media = _parse_media("Hello\r\n\r\nMEDIA:/tmp/a.png\r\n\r\nWorld")
+    assert text == "Hello\r\n\r\nWorld"
+    assert media == ["/tmp/a.png"]
+
+
+def test_first_line_keeps_its_indentation():
+    text, media = _parse_media("    step one\n    step two\nMEDIA:/tmp/report.pdf")
+    assert text == "    step one\n    step two"
+    assert media == ["/tmp/report.pdf"]
