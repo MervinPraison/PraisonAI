@@ -130,6 +130,7 @@ class ChatCommandMixin:
                 route = {
                     "account": getattr(self.config, "account", "default"),
                     "chat_id": msg.channel.channel_id if msg.channel else "",
+                    "chat_type": msg.channel.channel_type if msg.channel else "",
                 }
             getattr(self, session_attr).reset(_user(msg), **route)
             return "Session reset. Send a message to start a new conversation."

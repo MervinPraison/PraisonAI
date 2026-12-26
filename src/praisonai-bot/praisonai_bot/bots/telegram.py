@@ -1409,7 +1409,12 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "recap"):
                 await update.message.reply_text("⛔ You are not permitted to run /recap")
                 return
-            response = handle_recap_command(self._session, user_id, self._agent)
+            response = handle_recap_command(
+                self._session, user_id, self._agent,
+                account=getattr(self.config, "account", "default"),
+                chat_id=str(update.message.chat_id or ""),
+                thread_id=getattr(message, "thread_id", None) or "",
+            )
             await update.message.reply_text(response)
 
         async def handle_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1495,7 +1500,12 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "retry"):
                 await update.message.reply_text("⛔ You are not permitted to run /retry")
                 return
-            last_user_msg = get_last_user_message(self._session, user_id)
+            route = {
+                "account": getattr(self.config, "account", "default"),
+                "chat_id": str(update.message.chat_id or ""),
+                "thread_id": getattr(message, "thread_id", None) or "",
+            }
+            last_user_msg = get_last_user_message(self._session, user_id, **route)
             if not last_user_msg:
                 await update.message.reply_text(
                     "ℹ️ Nothing to retry — no previous message found."
@@ -1508,11 +1518,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             try:
                 response = await self._session.chat(
                     self._agent, user_id, last_user_msg,
-                    chat_id=str(update.message.chat_id) if update.message.chat_id else "",
-                    thread_id=getattr(message, "thread_id", None) or "",
                     user_name=user_name,
                     message_id=str(update.message.message_id),
-                    account=getattr(self.config, "account", "default"),
+                    **route,
                 )
                 await update.message.reply_text(response)
             except Exception as e:  # noqa: BLE001 - surface a friendly message

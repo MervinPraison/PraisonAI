@@ -337,6 +337,7 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 response = await self._session.chat(
                     self._agent, _LOCAL_USER_ID, content,
                     chat_id=_LOCAL_CHAT_ID,
+                    chat_type="dm",
                     user_name="local",
                     message_id=bot_message.message_id,
                     account=getattr(self.config, "account", "default"),

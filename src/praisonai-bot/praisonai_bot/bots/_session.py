@@ -1935,6 +1935,7 @@ class BotSessionManager:
         correlation_id: str = "",
         attachments: Optional[List[str]] = None,
         received_at: Optional[datetime] = None,
+        chat_type: str = "",
     ) -> str:
         """Run ``agent.chat(prompt)`` with *user_id*-scoped history.
 
@@ -1960,6 +1961,9 @@ class BotSessionManager:
                             Forwarded to ``agent.chat(prompt, attachments=...)``
                             so the agent's existing vision capability can act on
                             them. Ephemeral per-turn (never persisted to history).
+            chat_type: ``dm``, ``group`` or ``channel``, when the adapter knows
+                            it. A direct chat stays per user with ``per_chat``.
+                            Left out, it is read from the form of ``chat_id``.
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
         the turn fails, also with a model call that the provider rejects,
@@ -2080,12 +2084,11 @@ class BotSessionManager:
         # for group/channel chats, while DMs and per_user stay sender-keyed.
         # ``route`` is empty in per_user mode so every keyed helper behaves
         # exactly as before (full back-compat).
-        chat_type = ""
         route: Dict[str, str] = {}
         if self._session_scope == "per_chat":
             try:
                 from .delivery import detect_chat_type
-                chat_type = detect_chat_type(self._platform, chat_id)
+                chat_type = chat_type or detect_chat_type(self._platform, chat_id)
             except Exception:  # pragma: no cover — defensive
                 chat_type = ""
             if self._scope_for(chat_type) == "per_chat" and chat_id:
@@ -2098,7 +2101,12 @@ class BotSessionManager:
                 # Attribute each turn to its sender so the agent can follow a
                 # multi-party thread ("who said what"). Only applied in the
                 # shared per_chat session; per_user content is untouched.
-                prompt = self._attribute(prompt, user_name or user_id)
+                # ``/retry`` sends a text of the transcript, which has its prefixes.
+                speaker = user_name or user_id
+                if self._timestamps:
+                    prompt = strip_leading_timestamps(prompt)
+                prompt = prompt.removeprefix(self._attribute("", speaker))
+                prompt = self._attribute(prompt, speaker)
 
         # Temporal grounding (Issue #2834): stamp each inbound turn with its real
         # arrival time so the always-on agent has a clock. Applied to both DM
@@ -4092,15 +4100,23 @@ def build_session_manager(
             # a recovered gateway no longer reports non-durable sessions.
             clear_durability_degraded("session")
     
+    # The channel's ``session:`` block. The gateway hands it over as metadata.
+    session = getattr(config, "session", None)
+    raw_session = (getattr(config, "metadata", None) or {}).get("session")
+    if not session and raw_session:
+        from ._config_schema import SessionConfigSchema
+
+        session = SessionConfigSchema.model_validate(raw_session)
+
     # Extract reset policy from config
     reset_policy = None
-    if getattr(config, "session", None) and getattr(config.session, "reset", None):
-        reset_policy = SessionResetPolicy.from_dict(config.session.reset.model_dump())
+    if session and getattr(session, "reset", None):
+        reset_policy = SessionResetPolicy.from_dict(session.reset.model_dump())
 
     # Extract optional history compaction config (disabled unless configured)
     compaction = None
-    if getattr(config, "session", None) and getattr(config.session, "compaction", None):
-        compaction = config.session.compaction
+    if session and getattr(session, "compaction", None):
+        compaction = session.compaction
 
     # Extract group/channel session scope + attribution (Issue #2376).
     # Defaults preserve per_user isolation when unset.
@@ -4109,13 +4125,13 @@ def build_session_manager(
     # Temporal grounding (Issue #2834): off by default for prompt-cache stability.
     timestamps = False
     timestamp_template = "[%a %Y-%m-%d %H:%M %Z] "
-    if getattr(config, "session", None):
-        session_scope = getattr(config.session, "session_scope", None) or session_scope
-        _attr = getattr(config.session, "attribution", None)
+    if session:
+        session_scope = getattr(session, "session_scope", None) or session_scope
+        _attr = getattr(session, "attribution", None)
         if _attr is not None:
             attribution = _attr
-        timestamps = bool(getattr(config.session, "timestamps", False))
-        _tmpl = getattr(config.session, "timestamp_template", None)
+        timestamps = bool(getattr(session, "timestamps", False))
+        _tmpl = getattr(session, "timestamp_template", None)
         if _tmpl:
             timestamp_template = _tmpl
     
@@ -4123,8 +4139,8 @@ def build_session_manager(
     max_history = 100
     if getattr(config, "max_history", None) is not None:
         max_history = config.max_history
-    elif getattr(config, "session", None) and getattr(config.session, "max_history", None) is not None:
-        max_history = config.session.max_history
+    elif session and getattr(session, "max_history", None) is not None:
+        max_history = session.max_history
     
     # Durable inbound delivery (on by default for gateway/bot runs): wire a
     # deduplicating inbound journal and an inbound DLQ against one canonical
