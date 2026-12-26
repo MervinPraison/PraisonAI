@@ -1629,7 +1629,10 @@ class WebSocketGateway:
         self._loop_lag_loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_lag_ms = 0.0
         self._loop_lag_samples: List[float] = []
+        self._cpu_handle: Optional[asyncio.TimerHandle] = None
+        self._cpu_loop: Optional[asyncio.AbstractEventLoop] = None
         self._cpu_sample: Optional[Tuple[float, float]] = None
+        self._cpu_ratio: Optional[float] = None
         # Issue #6123: systemd READY=1/WATCHDOG=1 notifier; only started when
         # running under a ``Type=notify`` unit (``$NOTIFY_SOCKET`` set).
         self._sd_notify_task: Optional[asyncio.Task] = None
@@ -3518,6 +3521,13 @@ class WebSocketGateway:
         # all-thread stacks and hard-exits with GATEWAY_RESTART_EXIT_CODE so
         # systemd/launchd/Docker relaunch the process. No-op when unconfigured.
         self._arm_watchdog()
+
+        # Issue #8522: periodic CPU sampler for the /health + /metrics
+        # saturation ratio. Independent of the watchdog (whose presence
+        # disables the loop-lag self-sampler), so the ratio always covers
+        # a recent window instead of averaging over the full uptime.
+        # Cancelled by ``_stop_runtime_vitals`` on both shutdown paths.
+        self._ensure_cpu_sampler()
 
         # Issue #2798/#3911: launch the connection-liveness heartbeat/reaper so
         # half-open peers are pinged and, on missing too many beats, reaped with
@@ -9063,9 +9073,9 @@ class WebSocketGateway:
         # Issue #8522: runtime saturation vitals — CPU ratio and loop delay
         # in seconds, so dashboards can alert before the watchdog trips.
         try:
-            # Only the authorized metrics scrape advances the CPU baseline;
-            # public /health and /ready reads must not move the window.
-            vitals = self._runtime_vitals(advance_cpu=True)
+            # Read-only: the periodic CPU sampler owns the baseline, so
+            # neither this scrape nor public /health reads move the window.
+            vitals = self._runtime_vitals()
             self._metrics.set_gauge(
                 "gateway_event_loop_delay_seconds",
                 float(vitals["event_loop"]["delay_seconds"]),
@@ -9089,13 +9099,18 @@ class WebSocketGateway:
         if watchdog is not None:
             try:
                 lag_ms = max(0.0, float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0))
+                # The watchdog records each ack measurement in a bounded
+                # history when it occurs; endpoints only read it. Sampling
+                # here instead would miss intervening healthy acks between
+                # polls and merge equal-valued ones. An older core without
+                # the history leaves the window empty (never busy) rather
+                # than reconstructing samples from reads.
+                history = getattr(watchdog, "lag_samples_ms", None) or ()
+                self._loop_lag_samples = [
+                    max(0.0, float(sample)) for sample in list(history)[-3:]
+                ]
             except Exception:  # pragma: no cover — defensive
                 return 0.0
-            # Record each distinct watchdog sample once; repeated probe
-            # reads of the same ack must not fake a sustained window.
-            samples = getattr(self, "_loop_lag_samples", None)
-            if samples is None or not samples or samples[-1] != lag_ms:
-                self._record_lag_sample(lag_ms)
             return lag_ms
         self._ensure_loop_lag_sampler()
         try:
@@ -9161,49 +9176,108 @@ class WebSocketGateway:
             interval, _tick, time.monotonic() + interval
         )
 
-    def _stop_runtime_vitals(self) -> None:
-        """Cancel the lag sampler and reset vitals state (issue #8522).
+    def _ensure_cpu_sampler(self) -> None:
+        """Start the periodic CPU tick if not already running (issue #8522).
 
-        Called from both shutdown paths so the sampler never keeps a
-        stopped gateway alive on a shared loop, and a later start
-        re-seeds the CPU baseline instead of spanning the downtime.
+        Started from the serving lifecycle, independent of the watchdog:
+        with a watchdog configured the loop-lag self-sampler never runs,
+        so nothing else would advance the CPU baseline and /health would
+        average CPU over the full uptime. Each tick stores the ratio for
+        its window and re-seeds the baseline; endpoint reads stay
+        read-only. Also ensured lazily from ``_runtime_vitals`` for
+        embedders that flip ``_is_running`` without ``start()``.
         """
-        handle = getattr(self, "_loop_lag_handle", None)
-        if handle is not None:
-            handle.cancel()
-        self._loop_lag_handle = None
-        self._loop_lag_loop = None
-        self._loop_lag_ms = 0.0
-        self._loop_lag_samples = []
-        self._cpu_sample = None
-
-    def _runtime_vitals(self, advance_cpu: bool = False) -> Dict[str, Any]:
-        """Sample runtime saturation vitals (issue #8522).
-
-        CPU ratio is process CPU time over wall time since the baseline
-        sample (1.0 = one fully busy core, may exceed 1.0 across
-        threads). Only the authorized metrics scrape passes
-        ``advance_cpu=True`` to move the baseline; /health and /ready
-        reads never move an existing baseline, so public probe callers
-        cannot reset the measurement window. The first read of any kind
-        seeds the baseline, otherwise /health would report 0.0 until
-        someone scrapes /metrics. Never raises.
-        """
-        delay_ms = self._loop_delay_ms()
-        ratio = 0.0
+        if not getattr(self, "_is_running", False):
+            return  # never outlive (or precede) the running gateway
         try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # sync caller outside the loop; nothing to measure yet
+        handle = getattr(self, "_cpu_handle", None)
+        if handle is not None and not handle.cancelled():
+            if getattr(self, "_cpu_loop", None) is loop:
+                return
+            handle.cancel()  # stale sampler on a previous loop
+            self._cpu_sample = None
+            self._cpu_ratio = None
+        interval = 1.0
+        if getattr(self, "_cpu_sample", None) is None:
+            self._cpu_sample = (time.monotonic(), time.process_time())
+
+        def _tick() -> None:
+            if getattr(self, "_cpu_loop", None) is not loop or not getattr(
+                self, "_is_running", False
+            ):
+                self._cpu_handle = None
+                self._cpu_loop = None
+                return
             now_wall = time.monotonic()
             now_cpu = time.process_time()
             prev = getattr(self, "_cpu_sample", None)
-            if advance_cpu or prev is None:
-                self._cpu_sample = (now_wall, now_cpu)
             if prev is not None:
                 wall_delta = now_wall - prev[0]
                 cpu_delta = now_cpu - prev[1]
                 if wall_delta > 0 and cpu_delta >= 0:
-                    ratio = cpu_delta / wall_delta
-        except Exception:  # pragma: no cover — defensive
+                    self._cpu_ratio = cpu_delta / wall_delta
+            self._cpu_sample = (now_wall, now_cpu)
+            try:
+                self._cpu_handle = loop.call_later(interval, _tick)
+            except RuntimeError:  # loop closed between ticks
+                self._cpu_handle = None
+                self._cpu_loop = None
+
+        self._cpu_loop = loop
+        self._cpu_handle = loop.call_later(interval, _tick)
+
+    def _stop_runtime_vitals(self) -> None:
+        """Cancel the lag/CPU samplers and reset vitals state (issue #8522).
+
+        Called from both shutdown paths so the samplers never keep a
+        stopped gateway alive on a shared loop, and a later start
+        re-seeds the CPU baseline instead of spanning the downtime.
+        """
+        for attr in ("_loop_lag_handle", "_cpu_handle"):
+            handle = getattr(self, attr, None)
+            if handle is not None:
+                handle.cancel()
+            setattr(self, attr, None)
+        self._loop_lag_loop = None
+        self._loop_lag_ms = 0.0
+        self._loop_lag_samples = []
+        self._cpu_loop = None
+        self._cpu_sample = None
+        self._cpu_ratio = None
+
+    def _runtime_vitals(self) -> Dict[str, Any]:
+        """Sample runtime saturation vitals (issue #8522).
+
+        CPU ratio is process CPU time over wall time for the periodic
+        sampler's last window (1.0 = one fully busy core, may exceed 1.0
+        across threads). The sampler owns and advances the baseline, so
+        /health and /metrics reads are read-only and the ratio never
+        averages over the full uptime. Before the first sampler tick
+        (or when no loop is running to host it) the ratio falls back to
+        CPU/wall since the seeded baseline, without moving it. Never
+        raises.
+        """
+        delay_ms = self._loop_delay_ms()
+        self._ensure_cpu_sampler()
+        ratio = getattr(self, "_cpu_ratio", None)
+        if ratio is None:
             ratio = 0.0
+            try:
+                now_wall = time.monotonic()
+                now_cpu = time.process_time()
+                prev = getattr(self, "_cpu_sample", None)
+                if prev is None:
+                    self._cpu_sample = (now_wall, now_cpu)
+                else:
+                    wall_delta = now_wall - prev[0]
+                    cpu_delta = now_cpu - prev[1]
+                    if wall_delta > 0 and cpu_delta >= 0:
+                        ratio = cpu_delta / wall_delta
+            except Exception:  # pragma: no cover — defensive
+                ratio = 0.0
         return {
             "event_loop": {
                 "delay_ms": delay_ms,

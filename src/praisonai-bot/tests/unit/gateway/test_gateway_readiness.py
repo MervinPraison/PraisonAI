@@ -207,19 +207,34 @@ def test_loop_lag_sampler_single_and_cancelled_on_stop():
 
 
 def test_loop_busy_requires_sustained_lag():
-    """One spike never reports busy; a full window >= 500 ms does."""
+    """Busy reads the watchdog's ack-time history, not endpoint polls.
+
+    Samples are collected by the watchdog when each ack lands, so a
+    first-ever /ready poll already sees the full window, equal-valued
+    acks each count, and a healthy ack between slow ones is not lost
+    just because no poll happened while it was the latest value.
+    """
     from types import SimpleNamespace
 
     gw = _make_gateway()
-    gw._watchdog = SimpleNamespace(last_lag_ms=600.0)
+    gw._watchdog = SimpleNamespace(last_lag_ms=600.0, lag_samples_ms=(600.0,))
     assert gw._loop_busy() is False  # single sample
-    assert gw._loop_busy() is False  # same ack re-read, not a new sample
-    gw._watchdog.last_lag_ms = 601.0
+    assert gw._loop_busy() is False  # re-read adds no sample
+    gw._watchdog.lag_samples_ms = (600.0, 600.0)
     assert gw._loop_busy() is False  # window not full yet
-    gw._watchdog.last_lag_ms = 602.0
-    assert gw._loop_busy() is True  # sustained across the window
-    gw._watchdog.last_lag_ms = 10.0
-    assert gw._loop_busy() is False  # one healthy sample clears it
+    gw._watchdog.lag_samples_ms = (600.0, 600.0, 600.0)
+    assert gw._loop_busy() is True  # equal-valued acks each count
+    # Intermittent stalls: healthy acks between slow ones clear busy
+    # even if polls only ever observed the slow values.
+    gw._watchdog.lag_samples_ms = (601.0, 10.0, 602.0)
+    assert gw._loop_busy() is False
+    gw._watchdog.lag_samples_ms = (10.0, 601.0, 602.0)
+    assert gw._loop_busy() is False
+    # Older core without ack history: never busy, never reconstructed.
+    gw._watchdog = SimpleNamespace(last_lag_ms=900.0)
+    assert gw._loop_busy() is False
+    assert gw._loop_busy() is False
+    assert gw._loop_busy() is False
 
 
 def test_cpu_baseline_seeded_by_first_health_read():
@@ -233,8 +248,8 @@ def test_cpu_baseline_seeded_by_first_health_read():
     assert gw._cpu_sample == seeded  # later reads do not move it
 
 
-def test_cpu_baseline_only_advances_on_metrics_scrape():
-    """Public /health and /ready reads must not reset the CPU window."""
+def test_cpu_reads_never_advance_baseline():
+    """Endpoint reads are read-only; only the periodic sampler advances."""
     import time
 
     gw = _make_gateway()
@@ -242,10 +257,49 @@ def test_cpu_baseline_only_advances_on_metrics_scrape():
     gw._cpu_sample = baseline
     gw.health()
     gw._runtime_vitals()
-    assert gw._cpu_sample == baseline  # read-only paths leave it alone
-    gw.metrics_snapshot()  # the authorized scrape advances it
-    assert gw._cpu_sample != baseline
-    assert gw._cpu_sample[0] > baseline[0]
+    gw.metrics_snapshot()
+    assert gw._cpu_sample == baseline
+
+
+def test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop():
+    """Dedicated CPU sampler runs even with a watchdog configured.
+
+    Regression: the loop-lag tick only starts without a watchdog, so
+    sampling CPU there left /health averaging over the full uptime.
+    The sampler must advance the baseline on its own cadence, store
+    the window ratio for read-only endpoints, and cancel on stop.
+    """
+    import time
+    from types import SimpleNamespace
+
+    gw = _make_gateway()
+    gw._watchdog = SimpleNamespace(last_lag_ms=5.0, lag_samples_ms=(5.0,))
+    baseline = (time.monotonic() - 2.0, time.process_time() - 1.0)
+    gw._cpu_sample = baseline
+
+    async def scenario():
+        gw._is_running = True
+        gw._ensure_cpu_sampler()
+        handle = gw._cpu_handle
+        assert handle is not None
+        gw._ensure_cpu_sampler()  # idempotent: no duplicate timers
+        assert gw._cpu_handle is handle
+        await asyncio.sleep(1.1)  # let one tick land
+        assert gw._cpu_sample[0] > baseline[0]  # tick advanced baseline
+        # ~1s CPU over ~3s wall for the seeded window.
+        assert 0.2 < gw._cpu_ratio < 0.5
+        seeded = gw._cpu_sample
+        assert gw._runtime_vitals()["cpu"]["ratio"] == gw._cpu_ratio
+        assert gw._cpu_sample == seeded  # read stayed read-only
+        pending = gw._cpu_handle
+        gw._is_running = False
+        await gw.stop()  # shutdown path cancels the sampler
+        assert pending.cancelled()
+        assert gw._cpu_handle is None
+        assert gw._cpu_sample is None
+        assert gw._cpu_ratio is None
+
+    asyncio.run(scenario())
 
 
 def test_metrics_snapshot_exposes_saturation_gauges():
@@ -307,15 +361,16 @@ def test_ready_degraded_response_over_http():
         config=GatewayConfig(host="127.0.0.1", port=8765, auth_token="t")
     )
     client = _ready_client(gw)
-    gw._watchdog = SimpleNamespace(last_lag_ms=500.0)
+    gw._watchdog = SimpleNamespace(last_lag_ms=500.0, lag_samples_ms=(500.0,))
     with client:
         # A single lag sample is a spike, not sustained busy.
         resp = client.get("/ready")
         assert resp.status_code == 200
         assert "degraded" not in resp.json()
-        gw._watchdog.last_lag_ms = 501.0
-        client.get("/ready")
+        # Full ack history already sustained before this poll: degraded
+        # on the first read that sees it, no poll-per-sample needed.
         gw._watchdog.last_lag_ms = 502.0
+        gw._watchdog.lag_samples_ms = (500.0, 501.0, 502.0)
         resp = client.get("/ready")
         assert resp.status_code == 200
         body = resp.json()
@@ -324,6 +379,7 @@ def test_ready_degraded_response_over_http():
         assert body["retry_after"] == 2
 
         gw._watchdog.last_lag_ms = 499.0
+        gw._watchdog.lag_samples_ms = (501.0, 502.0, 499.0)
         resp = client.get("/ready")
         assert resp.status_code == 200
         assert "degraded" not in resp.json()
@@ -355,7 +411,8 @@ if __name__ == "__main__":
     test_loop_lag_sampler_single_and_cancelled_on_stop()
     test_loop_busy_requires_sustained_lag()
     test_cpu_baseline_seeded_by_first_health_read()
-    test_cpu_baseline_only_advances_on_metrics_scrape()
+    test_cpu_reads_never_advance_baseline()
+    test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop()
     test_metrics_snapshot_exposes_saturation_gauges()
     test_health_includes_runtime_vitals()
     test_ready_degraded_response_over_http()

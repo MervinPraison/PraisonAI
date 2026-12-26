@@ -142,6 +142,11 @@ class LoopWatchdog:
         # on, exposed rather than only compared against the wedge threshold.
         self._probe_sent_at = 0.0
         self._last_lag_ms = 0.0
+        # Bounded history of acked lag measurements, appended in ``_ack``
+        # when each measurement occurs — never reconstructed from endpoint
+        # reads, which would miss intervening samples and merge equal
+        # values (issue #8522). Oldest first, capped at the last three.
+        self._lag_samples_ms: list[float] = []
         # Shutdown-phase deadline mode (Issue #5079). A separate daemon thread
         # + stop event so it is fully independent of the liveness probe loop:
         # the deadline fires on a wall-clock overrun regardless of whether the
@@ -181,6 +186,16 @@ class LoopWatchdog:
         surface as a forward saturation signal (Issue #4265).
         """
         return self._last_lag_ms
+
+    @property
+    def lag_samples_ms(self) -> tuple[float, ...]:
+        """Last up-to-three acked lag measurements in ms, oldest first.
+
+        Recorded at ack time, so consecutive equal-valued measurements
+        each occupy a slot and healthy samples between slow ones are
+        never lost. Empty until the first probe round-trips.
+        """
+        return tuple(self._lag_samples_ms)
 
     @property
     def wedged(self) -> bool:
@@ -338,6 +353,8 @@ class LoopWatchdog:
         sent = self._probe_sent_at
         if sent:
             self._last_lag_ms = max(0.0, (now - sent) * 1000.0)
+            self._lag_samples_ms.append(self._last_lag_ms)
+            del self._lag_samples_ms[:-3]
             self._probe_sent_at = 0.0
 
     def _schedule_probe(self) -> bool:

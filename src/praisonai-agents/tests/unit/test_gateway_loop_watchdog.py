@@ -149,6 +149,33 @@ def test_last_lag_ms_anchored_to_oldest_unacked_probe():
         loop.close()
 
 
+def test_lag_samples_recorded_at_ack_bounded_history():
+    """Each ack appends its measurement; history keeps the last three.
+
+    Regression for issue #8522: readiness used to reconstruct samples
+    from endpoint reads of ``last_lag_ms``, missing healthy acks
+    between polls and merging equal-valued ones. Recording at ack time
+    keeps intervening healthy samples and gives every measurement its
+    own slot.
+    """
+    wd = LoopWatchdog(
+        LoopWatchdogPolicy(probe_interval_s=0.02, on_wedge="dump_only")
+    )
+    assert wd.lag_samples_ms == ()
+    for lag_s in (0.600, 0.010, 0.601, 0.602):
+        wd._probe_sent_at = time.monotonic() - lag_s
+        wd._ack()
+    samples = wd.lag_samples_ms
+    assert len(samples) == 3  # bounded: oldest dropped
+    assert samples[0] == pytest.approx(10.0, abs=50.0)  # healthy kept
+    assert samples[1] >= 600.0
+    assert samples[2] >= 602.0
+    assert wd.last_lag_ms == samples[-1]
+    # An ack with no anchored probe measures nothing and records nothing.
+    wd._ack()
+    assert wd.lag_samples_ms == samples
+
+
 def test_wedged_loop_detected():
     """A loop blocked inside a sync call is detected (dump_only, no exit)."""
     loop = asyncio.new_event_loop()

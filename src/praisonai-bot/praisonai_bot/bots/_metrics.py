@@ -61,8 +61,8 @@ _GAUGE_HELP: Dict[str, str] = {
         "Most recent event-loop scheduling delay in seconds (issue #8522)."
     ),
     "gateway_cpu_ratio": (
-        "Process CPU time per wall-clock second since the previous sample; "
-        "1.0 is one fully busy core (issue #8522)."
+        "Process CPU time per wall-clock second over the last sampler "
+        "window; 1.0 is one fully busy core (issue #8522)."
     ),
 }
 
