@@ -148,7 +148,7 @@ class HostedAgent(AnthropicManagedAgent):
             hint = (
                 "For local agent loops with this LLM, use: "
                 "LocalAgent(config=LocalAgentConfig(model='...')) "
-                "(e.g. 'gpt-4o-mini', 'gemini/gemini-2.0-flash', 'ollama/llama3')."
+                "(e.g. 'gpt-6-luna', 'gemini/gemini-2.0-flash', 'ollama/llama3')."
             )
         else:
             hint = _compute_provider_hint(provider) or (

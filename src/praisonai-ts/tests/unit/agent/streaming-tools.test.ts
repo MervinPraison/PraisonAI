@@ -19,6 +19,7 @@ function streamOf(deltas: any[]): any {
       for (const delta of deltas) {
         yield { choices: [{ delta }] };
       }
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
     },
   };
 }
@@ -53,9 +54,8 @@ describe('Agent streaming + tools are no longer mutually exclusive', () => {
     const client = { chat: { completions: { create } } };
     jest.spyOn(OpenAIService.prototype as any, 'getClient').mockResolvedValue(client);
 
-    // Capture streamed text.
+    // Capture streamed text (an agent with `verbose: false` prints nothing).
     let streamed = '';
-    (process.stdout.write as any) = (s: string) => { streamed += s; return true; };
 
     let toolCalled = false;
     const getWeather = (city: string) => { toolCalled = true; return `Weather in ${city}: 20C`; };
@@ -68,7 +68,7 @@ describe('Agent streaming + tools are no longer mutually exclusive', () => {
       tools: [getWeather],
     });
 
-    const result = await agent.start('Weather in Paris?');
+    const result = await agent.start('Weather in Paris?', undefined, (token) => { streamed += token; });
 
     // Streaming happened (text deltas were written) ...
     expect(streamed).toContain('Let me check the weather.');
@@ -104,7 +104,7 @@ describe('maxIterations / lastStopReason parity', () => {
     expect((agent as any).maxToolCallsPerTurn).toBe(2);
   });
 
-  it('sets lastStopReason to max_steps and throws when the tool loop never resolves', async () => {
+  it('sets lastStopReason to max_steps and throws when the model never writes any text', async () => {
     // Model always asks for a tool, never gives a final answer -> exhaustion.
     const alwaysToolCall = {
       content: '',
@@ -158,16 +158,18 @@ describe('maxIterations / lastStopReason parity', () => {
     const result = await agent.start('go');
     expect(result).toBe('done');
 
-    // The second request's history: the assistant message must list only the 2
-    // executed tool calls, matched 1:1 by exactly 2 tool result messages.
+    // Every call in the assistant message has a result, also the one over the
+    // cap: the model is told that it did not run.
     const secondMessages = generateChat.mock.calls[1][0];
     const assistantMsg: any = secondMessages.find(
       (m: any) => m.role === 'assistant' && m.tool_calls
     );
     expect(assistantMsg).toBeDefined();
-    expect(assistantMsg.tool_calls).toHaveLength(2);
+    expect(assistantMsg.tool_calls).toHaveLength(3);
     const toolMsgs = secondMessages.filter((m: any) => m.role === 'tool');
-    expect(toolMsgs).toHaveLength(2);
+    expect(toolMsgs.map((m: any) => m.content)).toEqual([
+      'ok', 'ok', expect.stringMatching(/limit reached \(2 calls.*was not run/),
+    ]);
     const assistantIds = assistantMsg.tool_calls.map((t: any) => t.id).sort();
     const toolIds = toolMsgs.map((m: any) => m.tool_call_id).sort();
     expect(assistantIds).toEqual(toolIds);

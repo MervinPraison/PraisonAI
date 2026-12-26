@@ -57,10 +57,11 @@ jobs:
           cache-dependency-path: |
             src/praisonai-ts/package-lock.json
             src/praisonai-mobile/package-lock.json
-      # Install the file: dependency first. npm runs its prepare build.
+      # Install the file: dependency first, without its build: the next `npm ci`
+      # runs the linked package's prepare build, and would run it a second time.
       - name: Install praisonai-ts
         working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
       - run: npm ci
       - name: Cache the Playwright browser
         uses: actions/cache@v4

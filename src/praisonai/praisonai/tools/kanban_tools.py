@@ -473,6 +473,8 @@ def create_kanban_agent_tools(board: str = "default") -> List[callable]:
     Returns:
         List of board-specific kanban tools
     """
+    from praisonaiagents.approval import add_approval_requirement, get_risk_level, is_approval_required
+
     # Create board-specific versions of tools with board parameter pre-filled
     def _make_board_tool(tool_func, board_name):
         def wrapper(*args, **kwargs):
@@ -481,6 +483,8 @@ def create_kanban_agent_tools(board: str = "default") -> List[callable]:
             return tool_func(*args, **kwargs)
         wrapper.__name__ = f"{tool_func.__name__}_{board_name}"
         wrapper.__doc__ = tool_func.__doc__
+        if is_approval_required(tool_func.__name__):  # approvals go by name
+            add_approval_requirement(wrapper.__name__, get_risk_level(tool_func.__name__))
         return wrapper
     
     board_tools = []

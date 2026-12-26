@@ -25,7 +25,7 @@ def realtime_main(
     
     Examples:
         praisonai realtime
-        praisonai realtime --model gpt-4o --port 9000
+        praisonai realtime --model gpt-6-luna --port 9000
     """
     import os
     

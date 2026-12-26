@@ -387,9 +387,57 @@ class TestGpt6LunaVisionSupport:
         assert captured["model"] == "gpt-6-luna"
         assert captured.get("max_completion_tokens") == 500
         assert "max_tokens" not in captured
+        # Hidden reasoning would be paid from the 500 tokens above.
+        assert captured.get("reasoning_effort") == "none"
+        assert captured.get("allowed_openai_params") == ["reasoning_effort"]
 
-    def test_check_api_key_valid_fallback_when_model_capabilities_missing_helpers(self):
-        """Backward-compat: check_api_key_valid works on older praisonaiagents installs."""
+    @pytest.mark.parametrize(("model", "expected"), [
+        ("gpt-4o", {"max_tokens": 200}),
+        ("gemini/gemini-3.8-flash", {"max_tokens": 200}),
+        ("gpt-6.2-sol", {"max_completion_tokens": 200}),
+        ("openai/gpt-6-luna", {"max_completion_tokens": 200, "reasoning_effort": "none",
+                               "allowed_openai_params": ["reasoning_effort"]}),
+    ])
+    def test_action_verification_request(self, model, expected):
+        import asyncio
+        import sys
+        import types
+        from praisonai_browser.cdp_agent import CDPBrowserAgent
+
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"success": true, "confidence": 0.9}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        browser = CDPBrowserAgent(model=model, record_session=False)
+        with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_completion)}):
+            result = asyncio.run(browser._verify_action_success({"action": "click"}, "AA", "BB"))
+
+        assert result["confidence"] == 0.9
+        assert captured.pop("model") == model
+        captured.pop("messages")
+        assert captured == expected
+
+    @pytest.mark.parametrize("model", ["gpt-4-turbo-preview", "gpt-4", "azure/gpt-4-turbo-preview"])
+    def test_action_verification_is_skipped_for_a_text_only_model(self, model):
+        """No screenshot goes to a model, or a provider, the caller did not pick."""
+        import asyncio
+        import sys
+        import types
+        from unittest.mock import Mock
+        from praisonai_browser.cdp_agent import CDPBrowserAgent
+
+        completion = Mock()
+        browser = CDPBrowserAgent(model=model, record_session=False)
+        with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=completion)}):
+            result = asyncio.run(browser._verify_action_success({"action": "click"}, "AA", "BB"))
+
+        completion.assert_not_called()
+        assert result["reason"] == "Vision not supported by model"
+
+    def test_check_api_key_valid_request_fits_the_model(self):
         import sys
         import types
         from praisonai_browser.diagnostics import check_api_key_valid, DiagnosticStatus
@@ -401,17 +449,9 @@ class TestGpt6LunaVisionSupport:
             msg = types.SimpleNamespace(content="ok")
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
 
-        # Simulate an older praisonaiagents.llm.model_capabilities without is_gpt6_luna_model
-        legacy_caps = types.ModuleType("praisonaiagents.llm.model_capabilities")
         fake_litellm = types.SimpleNamespace(completion=_fake_completion)
 
-        with patch.dict(
-            sys.modules,
-            {
-                "litellm": fake_litellm,
-                "praisonaiagents.llm.model_capabilities": legacy_caps,
-            },
-        ):
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
             res_4o = check_api_key_valid("gpt-4o")
             res_luna = check_api_key_valid("gpt-6-luna")
 

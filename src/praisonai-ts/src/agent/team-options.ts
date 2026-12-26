@@ -14,7 +14,7 @@ import { notYetHonoured } from '../utils/parity-notice';
 import type { Task } from './types';
 
 /** Lifecycle status of a task inside a team run (Python parity: Task.status). */
-export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed';
+export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed' | 'cancelled';
 
 /**
  * What a team hook is handed. When the team was given a {@link Task} object the
@@ -40,7 +40,7 @@ export interface TeamTaskRef {
 
 /** Python parity: MultiAgentExecutionConfig. */
 export interface TeamExecutionSettings {
-  /** Maximum manager iterations in a hierarchical run. */
+  /** Maximum manager iterations in a hierarchical run; a workflow may take this many steps on top of one for each task. */
   maxIter: number;
   /** Maximum attempts per task before it is left failed. */
   maxRetries: number;
@@ -74,7 +74,7 @@ function numberField(source: Record<string, unknown>, ...names: string[]): numbe
  * Resolve `execution` into iteration and retry limits.
  *
  * Python parity: the `MULTI_AGENT_EXECUTION_PRESETS` table, `[preset, overrides]`
- * merging, and the floor that lifts `max_retries` to 3.
+ * merging, and a `max_retries` that is used as given (0 still means one try).
  */
 export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
   let resolved: TeamExecutionSettings = { ...DEFAULT_EXECUTION };
@@ -106,11 +106,37 @@ export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
     applyOverrides(value as Record<string, unknown>);
   }
 
-  // Python: `if _max_retries < 3: _max_retries = 3` -- a team never gives up
-  // after fewer than three attempts, whatever the preset said.
-  if (resolved.maxRetries < 3) resolved.maxRetries = 3;
+  if (resolved.maxRetries < 0) throw new RangeError('execution.maxRetries must not be negative.');
   if (resolved.maxIter < 1) resolved.maxIter = 1;
   return resolved;
+}
+
+/**
+ * How many times a task may be tried.
+ *
+ * Python parity: `_task_retry_limit`. A task's own `maxRetries` wins (0 still
+ * means one try). A checked task (`guardrails`, `humanInput`) otherwise gets three, unless the
+ * team's `execution` asked for a number, with `maxRetries` or by naming a preset.
+ */
+export function taskAttemptLimit(task: Task | undefined, execution: unknown, teamLimit: number): number {
+  if (task && (task.hasOwnRetryLimit || task.maxRetries !== 3)) return Math.max(1, task.maxRetries);
+  if (!task || (task.guardrail === undefined && !task.humanInput)) return Math.max(1, teamLimit);
+  const asked = (Array.isArray(execution) ? execution : [execution]).some((part) => (typeof part === 'string'
+    ? MULTI_AGENT_EXECUTION_PRESETS[part] !== undefined
+    : !!part && typeof part === 'object' && numberField(part, 'maxRetries', 'max_retries') !== undefined));
+  return asked || teamLimit !== DEFAULT_EXECUTION.maxRetries ? teamLimit : 3;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// process
+// ─────────────────────────────────────────────────────────────────────────────
+
+const PROCESSES = ['sequential', 'parallel', 'workflow', 'hierarchical'] as const;
+
+/** Refuse a `process` nobody knows (Python: ValueError). A typo would run the tasks one by one. */
+export function assertTeamProcess(process: unknown): void {
+  if (PROCESSES.includes(process as typeof PROCESSES[number])) return;
+  throw new TypeError(`Unknown process ${JSON.stringify(process)}. Use ${PROCESSES.map((name) => `"${name}"`).join(', ')}.`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -186,8 +212,16 @@ export type TeamContextInput = boolean | string | ContextManagerConfig | Context
 export function resolveTeamContext(value: unknown): ContextManager | undefined {
   if (value === undefined || value === null || value === false) return undefined;
   if (value instanceof ContextManager) return value;
-  if (value === true) return new ContextManager({});
-  if (typeof value === 'object') return new ContextManager(value as ContextManagerConfig);
+  // The presets of `Agent({ context })`.
+  if (value === 'summarize') value = { strategy: value };
+  if (value === true || value === 'sliding_window' || value === 'truncate') value = {};
+  if (typeof value === 'object') {
+    const config = value as ContextManagerConfig;
+    const manager = new ContextManager(config);
+    // Without a limit of its own it takes the context window of the members' models.
+    manager.followsModel = config.maxTokens === undefined;
+    return manager;
+  }
   const unusable = typeof value === 'string'
     ? `Preset ${JSON.stringify(value)} is not available`
     : `A ${typeof value} is not a context config`;

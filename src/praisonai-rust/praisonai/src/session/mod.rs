@@ -1,8 +1,8 @@
 //! Session persistence module for PraisonAI Rust SDK.
 //!
-//! Provides automatic session persistence with zero configuration.
-//! When a session_id is provided to an Agent, conversation history
-//! is automatically persisted to disk and restored on subsequent runs.
+//! Keeps conversations on disk, so that a later run can go on with them. An
+//! agent does not do so by itself, also not with a `session_id`: restore and save
+//! its history as below.
 //!
 //! # Usage
 //!
@@ -30,6 +30,7 @@
 use crate::error::{Error, Result};
 use crate::llm::{Message, Role, ToolCall};
 use crate::memory::Memory;
+use crate::sync;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -647,13 +648,11 @@ impl InMemorySessionStore {
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, SessionData>> {
-        self.sessions.read().unwrap_or_else(PoisonError::into_inner)
+        sync::read(&self.sessions)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, SessionData>> {
-        self.sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+        sync::write(&self.sessions)
     }
 }
 
@@ -799,7 +798,7 @@ impl Session {
     /// Messages have no identity, so this compares their text. If the memory is
     /// so small that a repeated turn leaves it looking exactly as before, that
     /// turn is not noticed: keep room for more than one turn
-    /// ([`MemoryConfig::max_messages`](crate::memory::MemoryConfig)).
+    /// ([`MemoryConfig::max_messages`](crate::MemoryConfig::max_messages)).
     pub fn sync_history(&mut self, history: &[Message]) -> Result<()> {
         let keys = history_keys(history);
         let new = new_since(&self.synced, &keys, history);

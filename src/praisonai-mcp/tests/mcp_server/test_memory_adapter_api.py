@@ -10,6 +10,7 @@ bind against the real core API and assert no ``Error:`` fallback.
 import sys
 import types
 import ast
+import shutil
 
 import pytest
 
@@ -112,26 +113,45 @@ def test_memory_clear_calls_reset_all(fake_memory, memory_tools):
     assert fake_memory["reset"] == 1
 
 
-@pytest.mark.parametrize("user_id,expected", [(None, 2000), ("even", 1000), ("old-user", 2), ("absent", 0)])
-def test_sqlite_show_bounds_fetches_without_capping_full_enumeration(tmp_path, monkeypatch, memory_tools, user_id, expected):
+@pytest.fixture(scope="module")
+def _filled_sqlite_memory(tmp_path_factory):
     import praisonaiagents.memory as module
 
+    folder = tmp_path_factory.mktemp("memory")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("PRAISONAI_HOME", str(folder / "home"))
+        monkeypatch.chdir(folder)
+        memory = module.Memory(config={"provider": "sqlite"})
+        adapter = memory.memory_adapter
+        try:
+            for tier in ("short", "long"):
+                for index in range(1001):
+                    getattr(memory, f"store_{tier}_term")(
+                        f"{tier} entry {index}", metadata={"user_id": "old-user" if index == 0 else "even" if index % 2 == 0 else "odd"},
+                    )
+            # Distinct valid timestamps make the displayed latest-1000 window
+            # deterministic; SQLite's second-resolution default can tie here.
+            for tier, conn in (("short", adapter._get_stm_conn()), ("long", adapter._get_ltm_conn())):
+                conn.execute(f"UPDATE {tier}_term_memory SET timestamp = datetime(1700000000 + id, 'unixepoch')")
+                conn.commit()
+        finally:
+            adapter.close_connections()
+            memory.close_connections()
+    return folder
+
+
+@pytest.mark.parametrize("user_id,expected", [(None, 2000), ("even", 1000), ("old-user", 2), ("absent", 0)])
+def test_sqlite_show_bounds_fetches_without_capping_full_enumeration(tmp_path, monkeypatch, memory_tools, _filled_sqlite_memory, user_id, expected):
+    import praisonaiagents.memory as module
+
+    # The same 2002 records for every case, written once.
+    shutil.copytree(_filled_sqlite_memory, tmp_path, dirs_exist_ok=True)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     memory = module.Memory(config={"provider": "sqlite"})
     adapter = memory.memory_adapter
     queries = []
     try:
-        for tier in ("short", "long"):
-            for index in range(1001):
-                getattr(memory, f"store_{tier}_term")(
-                    f"{tier} entry {index}", metadata={"user_id": "old-user" if index == 0 else "even" if index % 2 == 0 else "odd"},
-                )
-        # Distinct valid timestamps make the displayed latest-1000 window
-        # deterministic; SQLite's second-resolution default can tie here.
-        for tier, conn in (("short", adapter._get_stm_conn()), ("long", adapter._get_ltm_conn())):
-            conn.execute(f"UPDATE {tier}_term_memory SET timestamp = datetime(1700000000 + id, 'unixepoch')")
-            conn.commit()
         adapter._get_stm_conn().set_trace_callback(queries.append)
         adapter._get_ltm_conn().set_trace_callback(queries.append)
         monkeypatch.setattr(module, "Memory", lambda: memory)

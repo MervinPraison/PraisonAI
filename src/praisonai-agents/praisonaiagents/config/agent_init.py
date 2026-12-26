@@ -484,6 +484,8 @@ def resolve_agent_knowledge(knowledge: Any, user_retrieval_config: Any
                 retrieval_config.setdefault('embedder_provider', _knowledge_config.embedder)
             if _knowledge_config.embedder_config:
                 retrieval_config.setdefault('embedder_config', _knowledge_config.embedder_config)
+            if _knowledge_config.agent_id:
+                retrieval_config['agent_id'] = _knowledge_config.agent_id
             # `config=` is an escape hatch for keys the dataclass does not
             # model. It now overrides the resolved values instead of
             # replacing the whole dict, which silently reset retrieval_k.
@@ -597,14 +599,14 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     # enforcement path wired up, so accepting it silently would run with zero
     # enforcement — a "safe by default" violation. Checked before resolution
     # so the clear message wins over the generic resolver's error. Direct
-    # users to the working `Agent(policy=PolicyEngine(...))` param.
+    # users to the working `agent.policy = PolicyEngine(...)` property.
     if isinstance(guardrails, (list, tuple)):
         from .parse_utils import is_policy_string
         _policy_strs = [g for g in guardrails if isinstance(g, str) and is_policy_string(g)]
         if _policy_strs:
             raise ValueError(
                 f"Policy-string guardrails {_policy_strs} are not enforced. "
-                "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+                "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
                 "or pass a validator via guardrails=... / GuardrailConfig(validator=...)."
             )
 
@@ -632,24 +634,9 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
         # the agent ran with zero enforcement. Adapt it into a
         # ``GuardrailChain``, which is callable (so it satisfies the existing
         # guardrail runner) and forwards every protocol method.
-        from ..guardrails.protocols import is_guardrail_object
-        if is_guardrail_object(guardrails):
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain([guardrails])
-        elif isinstance(guardrails, (list, tuple)) and any(
-            is_guardrail_object(g) for g in guardrails
-        ):
-            _bad = [g for g in guardrails if not is_guardrail_object(g)]
-            if _bad:
-                raise TypeError(
-                    "guardrails=[...] may not mix guardrail objects with "
-                    f"{[type(g).__name__ for g in _bad]}. Every item must implement "
-                    "validate_input/validate_output/validate_tool_call, or wrap the "
-                    "list yourself with GuardrailChain([...])."
-                )
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain(list(guardrails))
-        else:
+        from ..guardrails.chain import chain_guardrail_objects
+        _guardrails_config = chain_guardrail_objects(guardrails)
+        if _guardrails_config is None:
             from .param_resolver import resolve_guardrails as _resolve_guardrails
             _guardrails_config = _resolve_guardrails(
                 value=guardrails,
@@ -664,7 +651,7 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     ):
         raise ValueError(
             "GuardrailConfig.policy/.policies are not enforced. "
-            "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+            "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
             "or pass a validator via GuardrailConfig(validator=...)."
         )
     # GuardrailConfig.on_fail has a single implemented policy (retry, then
@@ -729,7 +716,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
     ``is_interactive()`` and ``default_deny()`` are the agent's own hooks, called
     only on the paths that need them.
     """
-    from ..approval.protocols import ApprovalConfig
+    # The package first, not one of its modules: a thread that holds a module's import lock
+    # while another one imports the package makes both wait for each other.
+    from ..approval import PERMISSION_PRESETS, ApprovalConfig
     perm_deny = frozenset()  # Permission tier deny set (empty = no denials)
     # Optional Claude-Code-parity PermissionMode (bypass/plan/dont_ask/…).
     # None = normal rule flow. Consulted at tool-call approval time.
@@ -742,7 +731,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         # Deny-set presets are matched first so their exact behaviour is
         # unchanged; anything else falls through to the canonical
         # PermissionMode resolver, so all spellings share one model.
-        from ..approval.registry import PERMISSION_PRESETS
         # Normalise -/_ too so "read-only" hits the deny-set preset instead
         # of falling through to PermissionMode.resolve (which returns None
         # for deny-set names), which would silently produce an EMPTY deny
@@ -783,7 +771,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         _safety_env = (_raw_safety_env or "").strip().lower()
         _bypass_safety = _safety_env in ("off", "full", "none", "0", "false")
         if not _bypass_safety:
-            from ..approval.registry import PERMISSION_PRESETS
             _resolved_safety_env = _safety_env or "default"
             _preset_deny = PERMISSION_PRESETS.get(_resolved_safety_env)
             if _preset_deny is None and _safety_env:
@@ -812,6 +799,7 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
             if approval is None and is_interactive():
                 from ..approval.backends import ConsoleBackend
                 backend = ConsoleBackend()
+                backend.attached_by_default = True  # an ``allow`` rule of the user answers it
                 # Leave _perm_deny empty so dangerous tools reach the backend
                 # (which classifies them via DEFAULT_DANGEROUS_TOOLS) and the
                 # user is prompted to allow/deny rather than auto-denied.
@@ -855,6 +843,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         all_tools = False
         timeout = 0
         permissions = None
+    if permission_mode is not None:  # accepts the same names as ``approval="<name>"``
+        from ..permissions.rules import PermissionMode
+        permission_mode = PermissionMode.resolve(permission_mode)
     return backend, all_tools, timeout, permissions, perm_deny, permission_mode
 
 
@@ -922,12 +913,12 @@ def resolve_agent_model(
             auth = llm_config_obj.auth
         auth_profiles = llm_config_obj.auth_profiles
     elif llm is not None and model is None:
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "llm",
             since="1.0.0",
             removal="2.0.0",
-            alternative="use 'model' instead. Example: Agent(model='gpt-4o-mini')",
+            alternative="use 'model' instead. Example: Agent(model='gpt-6-luna')",
             stacklevel=4,  # warn_deprecated_param -> here -> Agent.__init__ -> caller
         )
 
@@ -1200,7 +1191,7 @@ def resolve_agent_tools(
     if toolsets:
         # Bound before the try: if the toolsets import fails, the except
         # clauses below must still be able to name ToolResolutionError.
-        from ..tools.resolver import ToolResolutionError
+        from ..tools import ToolResolutionError
         try:
             from ..toolsets import resolve_toolsets_for_model
             # Advertise the model-family's preferred edit primitive first

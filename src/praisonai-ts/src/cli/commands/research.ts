@@ -42,35 +42,36 @@ export async function execute(args: string[], options: ResearchOptions): Promise
 
     const agent = createDeepResearchAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       maxIterations: options.depth
     });
 
     const result = await agent.research(query);
 
     const duration = Date.now() - startTime;
+    const citations = result.citations.slice(0, options.maxSources ?? undefined);
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         query,
         answer: result.answer,
-        citations: result.citations,
+        citations,
         reasoning: result.reasoning,
         confidence: result.confidence
       }, {
         duration_ms: duration,
-        model: config.model
+        model: result.model
       }));
     } else {
       await pretty.heading('Research Results');
       await pretty.newline();
       await pretty.plain(result.answer);
       
-      if (result.citations && result.citations.length > 0) {
+      if (citations.length > 0) {
         await pretty.newline();
         await pretty.plain('Citations:');
-        for (const citation of result.citations) {
-          await pretty.dim(`  • ${citation.title || citation.url}`);
+        for (const citation of citations) {
+          await pretty.dim(`  • ${citation.title && citation.title !== citation.url ? `${citation.title} ` : ''}${citation.url}`);
         }
       }
       

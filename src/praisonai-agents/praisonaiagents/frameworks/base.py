@@ -51,22 +51,23 @@ class BaseFrameworkAdapter:
         self._thread_pool: Optional[ThreadPoolExecutor] = None
 
     def _resolve_llm(self, spec: Any, llm_config: Optional[List[Dict]]) -> str:
-        """Resolve a model name from per-agent spec and shared llm_config."""
-        base = None
-        key = None
-        if llm_config and len(llm_config) > 0:
-            base = llm_config[0].get("base_url")
-            key = llm_config[0].get("api_key")
+        """Resolve a model name from per-agent spec and shared llm_config.
+
+        ``llm_config[0]["model"]`` is the run's own choice (``--model`` or the
+        YAML's top-level ``llm``), so it comes before the environment default.
+        """
+        shared = llm_config[0].get("model") if llm_config else None
 
         if isinstance(spec, str) and spec.strip():
             model = spec.strip()
         elif isinstance(spec, dict) and spec.get("model"):
             model = spec["model"]
+        elif isinstance(shared, str) and shared.strip():
+            model = shared.strip()
         else:
             model = os.environ.get("MODEL_NAME") or self.DEFAULT_MODEL
 
         # Return model string; wrapper subclasses may upgrade to provider objects.
-        _ = (base, key)
         return model
 
     def _format_template(self, template: str, **kwargs: Any) -> str:

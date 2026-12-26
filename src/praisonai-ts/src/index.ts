@@ -43,14 +43,32 @@
 
 // Agent - Single agent with instructions, tools, and optional persistence
 // AgentTeam is the primary class (Python parity), Agents/PraisonAIAgents are silent aliases
-export { Agent, AgentTeam, Agents, PraisonAIAgents, Router } from './agent';
-export type { SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
+export { Agent, AgentTeam, AgentTeam as Team, Agents, PraisonAIAgents, Router } from './agent';
+export type { AgentOptions, RunOptions, SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
+export type { FileDiff } from './snapshot/file-history';
+export type { ProjectInstructionsConfig } from './agent/project-instructions';
+export type { AgentAsTool } from './agent/features/as-tool';
+export type { AutonomyResult, AutonomyCompletionReason, RunAutonomousOptions } from './agent/autonomous-run';
+export type { VerificationHook, VerificationResult } from './agent/features/autonomy';
+export type { CommandCheck, FileCheck } from './agent/features/verification';
+export type { RunGoalOptions } from './goal/loop';
+export type { EvaluationLoopResult, IterationResult, RunUntilOptions } from './eval/loop';
 export type {
   AgentChatOptions, AgentChatCallOptions, AgentExecuteTask, AgentTaskLike,
   AgentRetryConfig, AgentMemoryStore, AgentGuardrailFunction, AgentGuardrailEntry,
   AgentGuardrailInput, AgentHooksInput, AgentWebConfig, AgentTeamProcess, AgentTeamStartOptions,
-  AgentTeamStartDictOptions, AgentTeamStartOptionsInput, TaskCallback, TaskGuardrail, TaskOnError,
+  AgentTeamStartDictOptions, AgentTeamStartResultOptions, AgentTeamStartOptionsInput, AgentTeamRunOptions, AgentTeamStreamOptions,
+  TeamUsageMetrics, TeamUsageReport, TeamUsageSummary,
+  TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
+export type { Schema, Infer, JsonSchema } from './tools/infer';
+export type { AgentAnswerEvent, AgentAnswerOptions } from './agent/loop/typed-output';
+export type { AgentRunOptions, WithOutcome } from './agent/options';
+export type { EndedRun } from './agent/run-outcome';
+export type { RunStep, RunToolCall } from './agent/loop/types';
+export type { AgentPromptParts } from './agent/features/chat-options';
+export type { AgentCostSummary } from './agent/features/budget';
+export type { AISDKModelObject } from './llm/providers/ai-sdk/model-object-types';
 export { TASK_STATUS } from './agent';
 
 // Workflow - Step-based workflow execution
@@ -59,27 +77,28 @@ export {
   AgentFlow, Workflow, Pipeline, parallel, route, loop, repeat,
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
-  // Task class
-  Task,
 } from './workflows';
+// Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
+export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
-  StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig
+  StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig,
+  AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
 } from './workflows';
 
 // AgentOS - Production deployment platform for AI agents
 // AgentOS is the primary class (Python parity), AgentApp is a silent alias
 export {
   AgentOS, AgentApp,
-  AgentOSConfig, AgentAppConfig,
-  AgentOSProtocol, AgentAppProtocol,
+  type AgentOSConfig, type AgentAppConfig,
+  type AgentOSProtocol, type AgentAppProtocol,
   DEFAULT_AGENTOS_CONFIG, mergeConfig,
 } from './os';
 export type { AgentOSOptions, AgentAppOptions } from './os';
 
 // Database factory - Python-like db() shortcut
-export { db, createDbAdapter, getDefaultDbAdapter, setDefaultDbAdapter } from './db';
+export { db, createDbAdapter, getDefaultDbAdapter, setDefaultDbAdapter, createDbTraceAdapter } from './db';
 export type { DbAdapter, DbConfig, DbMessage, DbRun, DbTrace } from './db';
 
 // ============================================================================
@@ -90,7 +109,7 @@ export type { DbAdapter, DbConfig, DbMessage, DbRun, DbTrace } from './db';
 // at the factory registry below, where `register_tool(myFn)` was a type error
 // and `get_tool` built an instance rather than looking one up.
 export {
-  BaseTool, ToolResult, ToolValidationError, validateTool, validate_tool, createTool,
+  BaseTool, type ToolResult, ToolValidationError, validateTool, validate_tool, createTool,
   FunctionTool, tool, ToolRegistry,
   getRegistry, registerTool, getTool, hasTool, removeTool, listTools, getToolDefinitions,
   get_registry, register_tool, get_tool, has_tool, remove_tool, list_tools,
@@ -108,7 +127,7 @@ export * from './tools/mcpSse';
 // superset (same initialize/iterate/toOpenAITools/close API plus transport
 // auto-detection between SSE and HTTP streaming, matching Python's MCP which
 // accepts both SSE and streamable-HTTP URLs). mcpSse.MCP is SSE-only.
-export { MCP, type TransportType as MCPToolTransportType } from './tools/mcp';
+export { MCP, type MCPOptions, type TransportType as MCPToolTransportType } from './tools/mcp';
 
 // AI SDK Tools Registry
 export { tools, registerBuiltinTools } from './tools/tools';
@@ -174,7 +193,7 @@ export type { Knowledge as KnowledgeRecord } from './knowledge';
 
 // RAG Module (Python parity with praisonaiagents/rag)
 export {
-  RAG, createRAG,
+  RAG, createRAG, type RAGOptions, type RAGQueryOptions, type RAGModel, type RetrievedText,
   RetrievalStrategy, type RetrievalStrategyType,
   type Citation as RAGCitation, createCitation, formatCitation,
   type ContextPack, type ContextPack as RAGContextPack, createContextPack, hasCitations, formatContextPackForPrompt,
@@ -194,9 +213,9 @@ export * from './context';
 // MCP (Model Context Protocol) - Client and Server Classes
 // ============================================================================
 export {
-  MCPClient, createMCPClient, getMCPTools,
-  MCPServer, createMCPServer,
-  MCPSession as MCPSessionManager, createMCPSession,
+  MCPClient, createMCPClient, getMCPTools, finishMCPAuth, type MCPOAuthOptions,
+  MCPServer, createMCPServer, serveAgents, type ServeAgentsOptions, type MCPToolContext,
+  type MCPSession as MCPSessionManager, createMCPSession,
   MCPSecurity, createMCPSecurity, createApiKeyPolicy, createRateLimitPolicy,
   type MCPClientConfig, type MCPSession, type MCPTransportType,
   type MCPServerConfig, type MCPServerTool,
@@ -234,7 +253,7 @@ export {
 } from './agent/handoff';
 
 // Export router agent
-export { RouterAgent, createRouter, routeConditions, type RouterConfig, type RouteConfig, type RouteContext } from './agent/router';
+export { RouterAgent, createRouter, routeConditions, type RouterConfig, type RouteConfig, type RouteContext, type ModelRouterAgentConfig, type ModelUsageReport } from './agent/router';
 
 // Export context agent
 export { ContextAgent, createContextAgent, createContextAgent as create_context_agent, type ContextAgentConfig, type ContextMessage } from './agent/context';
@@ -264,7 +283,7 @@ export {
   SkillManager, createSkillManager, parseSkillFile,
   // Python parity additions
   SkillLoader, createSkillLoader,
-  type Skill, type SkillMetadata, type SkillDiscoveryOptions,
+  type Skill, type SkillMetadata, type SkillDiscoveryOptions, type SkillsInput,
   type SkillProperties, createSkillProperties,
 } from './skills';
 
@@ -312,7 +331,7 @@ export {
 // HOOKS - Complete hooks and callbacks system (Python + CrewAI/Agno parity)
 // ============================================================================
 
-// HooksManager - Cascade hooks for operations (20 hook events)
+// HooksManager - Hooks around runs, prompts, model calls and tools (18 events)
 export {
   HooksManager, createHooksManager,
   createLoggingHooks as createLoggingOperationHooks,
@@ -355,7 +374,7 @@ export {
   enablePerformanceMode as enable_performance_mode,
   disablePerformanceMode as disable_performance_mode,
   cleanupTelemetryResources as cleanup_telemetry_resources,
-  type TelemetryEvent, type TelemetryConfig, type AgentStats,
+  type TelemetryEvent, type TelemetryConfig, type TelemetryMetrics, type AgentStats,
   type MetricEntry, type PerformanceStats, type PerformanceMonitorConfig,
   type TelemetryRecord, type TelemetrySink
 } from './telemetry';
@@ -383,11 +402,11 @@ export {
   DeepResearchAgent, createDeepResearchAgent,
   Provider,
   type DeepResearchConfig, type ResearchResponse, type Citation, type ReasoningStep,
-  type DeepResearchResponse, type CodeExecutionStep, type FileSearchCall, type MCPCall, type WebSearchCall,
+  type DeepResearchResponse, type ResearchOptions, type ResearchMCPServer, type CodeExecutionStep, type FileSearchCall, type MCPCall, type WebSearchCall,
 } from './agent/research';
 
 // Export QueryRewriterAgent
-export { QueryRewriterAgent, createQueryRewriterAgent, type QueryRewriterConfig, type RewriteResult, type RewriteStrategy } from './agent/query-rewriter';
+export { QueryRewriterAgent, createQueryRewriterAgent, RewriteStrategy, type QueryRewriterConfig, type RewriteResult, type RewriteOptions } from './agent/query-rewriter';
 
 // Export PromptExpanderAgent
 export { PromptExpanderAgent, createPromptExpanderAgent, type PromptExpanderConfig, type ExpandResult, type ExpandStrategy } from './agent/prompt-expander';
@@ -497,14 +516,14 @@ export {
 // Export Reranker
 export {
   BaseReranker, CohereReranker, CrossEncoderReranker, LLMReranker,
-  createCohereReranker, createCrossEncoderReranker, createLLMReranker,
+  createCohereReranker, createCrossEncoderReranker, createLLMReranker, createReranker,
   type RerankResult, type RerankConfig
 } from './knowledge/reranker';
 
 // Export Graph RAG
 export {
   GraphStore, GraphRAG, createGraphRAG,
-  type GraphNode, type GraphEdge, type GraphQueryResult, type GraphRAGConfig
+  type GraphNode, type GraphEdge, type GraphQueryResult, type GraphRAGConfig, type GraphRAGOptions, type GraphData
 } from './knowledge/graph-rag';
 
 // Export providers with explicit names to avoid conflicts
@@ -585,6 +604,7 @@ export {
   setObservabilityAdapter,
   getObservabilityAdapter,
   resetObservabilityAdapter,
+  type TraceOptions,
   trace,
 } from './observability';
 
@@ -753,6 +773,7 @@ export {
   createRouteHandler,
   createPagesHandler,
   type RouteHandlerConfig,
+  type RouteAgentSource,
   type UseChatConfig,
   // Agent loop
   createAgentLoop,
@@ -775,6 +796,7 @@ export {
   getToolsNeedingApproval,
   createApprovalResponse,
   toUIMessageStreamResponse,
+  type UIMessageStreamSource,
   pipeUIMessageStreamToResponse,
   type UIMessage,
   type UIMessagePart,
@@ -946,7 +968,7 @@ export {
   // Types
   type EmbeddingResult, type BatchEmbeddingResult, type EmbeddingConfig,
   // Functions
-  embed, embedding, embeddings, aembed, aembedding, aembeddings,
+  embed, embedMany, embedding, embeddings, aembed, aembedding, aembeddings,
   getDimensions, setEmbeddingConfig,
   getDimensions as get_dimensions,
   cosineSimilarity, euclideanDistance, normalizeEmbedding,
@@ -1036,12 +1058,12 @@ export {
   type A2AMessage, type A2ATaskStatus, type A2ATask, type A2AArtifact,
   type A2AAgentSkill, type A2AAgentCapabilities, type A2AAgentCard,
   type A2ASendMessageRequest,
-  A2A,
+  A2A, type A2AOptions,
   // AGUI Protocol
-  AGUI,
+  AGUI, type AGUIOptions,
   // AutoRagAgent
   RetrievalPolicy as AutoRetrievalPolicy,
-  type AutoRagAgentConfig,
+  type AutoRagAgentConfig, type AutoRagChatOptions,
   DEFAULT_AUTO_KEYWORDS,
   AutoRagAgent,
   // Tools class
@@ -1073,7 +1095,7 @@ export {
   type OCRConfig, type OCRAgentConfig, type OCRResult, type OCRPage,
   type OCRExtractor, type OCRExtractRequest,
   type VisionConfig, type VisionAgentConfig, type VisionResult,
-  type VideoConfig, type VideoAgentConfig, type VideoResult,
+  type VideoConfig, type VideoAgentConfig, type VideoResult, type GeneratedVideo, type GenerateVideoOptions,
   type RealtimeConfig, type RealtimeAgentConfig, type RealtimeEvent, type RealtimeEventType,
   type EmbeddingAgentConfig,
 } from './agent';
@@ -1139,13 +1161,16 @@ export {
   resolveToolsetBuiltinIds,
 } from './toolsets';
 export type { ToolsetSpecConfig } from './toolsets';
+export { loadTools } from './agent/features/toolsets';
 export {
   HarnessProfile, DEFAULT_PROFILE, registerProfile, registerProfile as register_profile,
   resolveHarness, resolveHarness as resolve_harness, listHarnessProfiles, resetHarnessRegistry,
   ScriptedModel, ScriptExhausted, allowModelRequests, noModelRequests,
   modelRequestsAllowed, ModelRequestBlocked,
 } from './model-harness';
-export type { HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry } from './model-harness';
+export type {
+  HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry, ScriptedReply, ScriptedToolCall,
+} from './model-harness';
 
 // ---- runtime ----
 export {
@@ -1153,9 +1178,10 @@ export {
   getRuntimeRegistry, registerRuntime, registerRuntime as register_runtime,
   unregisterRuntime, listRuntimes, listRuntimes as list_runtimes,
   resolveRuntime, resolveRuntime as resolve_runtime, addRuntimeAlias, isRuntimeAvailable,
+  RuntimeConfig, RuntimeResult, RuntimeDelta,
 } from './runtime';
 export type {
-  RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol, RuntimeConfig, RuntimeResult, RuntimeDelta,
+  RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol,
   RuntimeDeltaType, RuntimeCapabilityMatrix, RunTurnOptions, AgentRuntimeProtocol, RuntimeRegistryEntryInit,
   RuntimeFactory, RuntimeRegistryProtocol,
 } from './runtime';
@@ -1174,7 +1200,8 @@ export {
   InMemoryAdapter, ChromaMemory, sanitizeChromaMetadata,
   createChromaMemoryAdapter, createMem0MemoryAdapter, createMongodbMemoryAdapter, createDakeraMemoryAdapter, createSqliteMemoryAdapter,
 } from './memory/adapters';
-export type { MaybePromise, MemoryRecord, MemoryProtocol, MemoryEmbedder, ChromaMemoryConfig } from './memory/adapters';
+export type { AgentMemoryConfig } from './memory/source';
+export type { ManagedMemory, MaybePromise, MemoryRecord, MemoryProtocol, MemoryEmbedder, ChromaMemoryConfig } from './memory/adapters';
 
 // ---- bots ----
 // `RunStatus` collides with the session lifecycle type of the same name; the bots
@@ -1213,7 +1240,7 @@ export type {
 
 // ---- a2ui ----
 export {
-  A2UI, A2UI_MIME_TYPE, A2UINotInstalledError, createA2uiPart, isA2uiPart, parseA2uiResponse, getSchemaManager,
+  A2UI, sendA2uiMessages, A2UI_MIME_TYPE, A2UINotInstalledError, createA2uiPart, isA2uiPart, parseA2uiResponse, getSchemaManager,
 } from './ui/a2ui';
 export type { A2UIToolResultProtocol, A2UISystemPromptOptions, A2UIAdapter } from './ui/a2ui';
 
@@ -1261,11 +1288,21 @@ export type {
 // Compute providers: where an agent's tools run (Python parity: praisonai_sandbox.compute).
 export {
   LocalCompute, DockerCompute, registerComputeProvider, listComputeProviders,
-  resolveComputeProvider, ComputeError,
+  resolveComputeProvider, ComputeError, ComputeToolPlace,
   type ComputeProvider, type ComputeConfig, type ComputeInstance, type ExecResult,
 } from './compute';
+
+// Where an agent, its tools or its code run: add a place of your own by name.
+export { registerManagedRuntime, unregisterManagedRuntime, registerToolPlace, unregisterToolPlace } from './agent/features/placement';
+export { registerSandboxRunner, unregisterSandboxRunner } from './agent/features/sandbox';
 
 // Human sign-off on a task's output (Python parity: Task(human_input=True)).
 export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewApprovalManager } from './agent/task-review';
 
 export * from './jobs';
+
+export type { AgentModelInput, AgentModelSettings } from './agent/features/model-input';
+export type { AgentKnowledgeInput, AgentKnowledgeStore } from './agent/features/knowledge-input';
+export type { HandoffAgent } from './agent/handoff';
+export type { MCPConnectionOptions } from './tools/mcpHttpStreaming';
+export { ModelAnswerError } from './llm/answer-outcome';

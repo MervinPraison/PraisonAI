@@ -4,6 +4,11 @@
  * Type definitions for the AI SDK integration with praisonai-ts.
  * These types define the configuration, errors, and stream chunk formats.
  */
+import type { TokenUsage } from '../types';
+import type { AISDKError } from './error';
+
+export { AISDKError, type AISDKErrorCode } from './error';
+export type { TokenUsage };
 
 /**
  * Attribution context for multi-agent safety
@@ -64,7 +69,7 @@ export interface AISDKBackendConfig {
   attribution?: AttributionContext;
   /** Telemetry settings */
   telemetry?: AISDKTelemetrySettings;
-  /** Request timeout in milliseconds (default: 60000) */
+  /** Request timeout in milliseconds, for the whole answer (default: 600000, ten minutes) */
   timeout?: number;
   /** Number of retries for retryable errors (default: 2) */
   maxRetries?: number;
@@ -74,52 +79,6 @@ export interface AISDKBackendConfig {
   debugLogging?: boolean;
   /** Redact sensitive data in logs (default: true) */
   redactLogs?: boolean;
-}
-
-/**
- * Error codes for AI SDK errors
- */
-export type AISDKErrorCode =
-  | 'PROVIDER_ERROR'      // Provider-specific error
-  | 'RATE_LIMIT'          // 429 - Too many requests
-  | 'AUTHENTICATION'      // 401/403 - Auth failure
-  | 'INVALID_REQUEST'     // 400 - Bad request
-  | 'MODEL_NOT_FOUND'     // Model doesn't exist
-  | 'PROVIDER_NOT_FOUND'  // Provider not registered
-  | 'TIMEOUT'             // Request timeout
-  | 'NETWORK'             // Network failure
-  | 'CANCELLED'           // Request cancelled
-  | 'MISSING_DEPENDENCY'  // AI SDK not installed
-  | 'UNKNOWN';            // Unknown error
-
-/**
- * Custom error class for AI SDK errors
- */
-export class AISDKError extends Error {
-  public readonly code: AISDKErrorCode;
-  public readonly isRetryable: boolean;
-  public readonly cause?: unknown;
-  public readonly statusCode?: number;
-
-  constructor(
-    message: string,
-    code: AISDKErrorCode,
-    isRetryable: boolean,
-    cause?: unknown,
-    statusCode?: number
-  ) {
-    super(message);
-    this.name = 'AISDKError';
-    this.code = code;
-    this.isRetryable = isRetryable;
-    this.cause = cause;
-    this.statusCode = statusCode;
-    
-    // Maintain proper stack trace in V8
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, AISDKError);
-    }
-  }
 }
 
 /**
@@ -136,11 +95,6 @@ export type PraisonStreamChunk =
 /**
  * Token usage information
  */
-export interface TokenUsage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
 
 /**
  * Finish reasons for generation
@@ -170,7 +124,10 @@ export interface AISDKToolDefinition {
 export interface AISDKToolCall {
   toolCallId: string;
   toolName: string;
-  args: unknown;
+  /** AI SDK 4 */
+  args?: unknown;
+  /** AI SDK 5 and later */
+  input?: unknown;
 }
 
 /**
@@ -186,7 +143,7 @@ export interface AISDKToolResult {
  * Safe defaults for AI SDK backend
  */
 export const SAFE_DEFAULTS = {
-  timeout: 60000,           // 60s request timeout
+  timeout: 600_000,         // As OpenAI: a long answer or much reasoning takes minutes
   maxRetries: 2,            // Retry on transient failures
   maxOutputTokens: 4096,    // Prevent runaway generation
   redactLogs: true,         // Never log API keys
@@ -261,7 +218,7 @@ export const AISDK_PROVIDERS: Record<string, ProviderInfo> = {
   openai: { package: '@ai-sdk/openai', envKey: 'OPENAI_API_KEY', modalities: MULTIMODAL, description: 'OpenAI GPT models' },
   anthropic: { package: '@ai-sdk/anthropic', envKey: 'ANTHROPIC_API_KEY', modalities: { ...CHAT_ONLY, image: true }, description: 'Anthropic Claude models' },
   google: { package: '@ai-sdk/google', envKey: 'GOOGLE_API_KEY', modalities: MULTIMODAL, description: 'Google Generative AI (Gemini)' },
-  'google-vertex': { package: '@ai-sdk/google-vertex', envKey: 'GOOGLE_APPLICATION_CREDENTIALS', modalities: MULTIMODAL, description: 'Google Vertex AI' },
+  'google-vertex': { package: '@ai-sdk/google-vertex', envKey: 'GOOGLE_VERTEX_API_KEY', modalities: MULTIMODAL, description: 'Google Vertex AI' },
   azure: { package: '@ai-sdk/azure', envKey: 'AZURE_API_KEY', modalities: MULTIMODAL, description: 'Azure OpenAI Service' },
   'amazon-bedrock': { package: '@ai-sdk/amazon-bedrock', envKey: 'AWS_ACCESS_KEY_ID', modalities: CHAT_EMBED, description: 'Amazon Bedrock' },
   
@@ -312,7 +269,7 @@ export const AISDK_PROVIDERS: Record<string, ProviderInfo> = {
   'cloudflare-ai-gateway': { package: '@ai-sdk/cloudflare', envKey: 'CLOUDFLARE_API_TOKEN', modalities: CHAT_EMBED, description: 'Cloudflare AI Gateway' },
   
   // === Local/Self-hosted ===
-  ollama: { package: 'ollama-ai-provider', envKey: 'OLLAMA_BASE_URL', modalities: CHAT_EMBED, description: 'Ollama local models' },
+  ollama: { package: '@ai-sdk/openai-compatible', envKey: 'OLLAMA_BASE_URL', modalities: CHAT_EMBED, description: 'Ollama local models' },
   'lm-studio': { package: '@ai-sdk/openai-compatible', envKey: 'LM_STUDIO_BASE_URL', modalities: CHAT_ONLY, description: 'LM Studio' },
   'nvidia-nim': { package: '@ai-sdk/openai-compatible', envKey: 'NVIDIA_API_KEY', modalities: CHAT_EMBED, description: 'NVIDIA NIM' },
   
@@ -358,6 +315,19 @@ export const AISDK_PROVIDERS: Record<string, ProviderInfo> = {
   // === Heroku ===
   heroku: { package: '@heroku/ai-sdk', envKey: 'HEROKU_API_KEY', modalities: CHAT_ONLY, description: 'Heroku AI' },
 } as const;
+
+/**
+ * Packages above with no npm release (checked 2026-12-24). They still load if
+ * the user has them from elsewhere; messages give another way instead of an
+ * install command.
+ */
+export const UNPUBLISHED_PROVIDER_PACKAGES: ReadonlySet<string> = new Set([
+  '@ai-sdk/cloudflare', '@ai-sdk/inflection', '@ai-sdk/jina', '@ai-sdk/mixedbread', '@ai-sdk/qwen',
+  '@ai-sdk/sambanova', '@ai-sdk/spark', '@ai-sdk/zhipu', '@aihubmix/ai-sdk', '@aimlapi/ai-sdk',
+  '@clarifai/ai-sdk', '@crosshatch/ai-sdk', '@dify-ai/ai-sdk', '@helicone/ai-sdk', '@heroku/ai-sdk',
+  '@langdb/ai-sdk', '@letta-ai/vercel-ai-provider', '@mem0ai/vercel-ai-provider', '@runpod/ai-sdk',
+  '@sap-ai-sdk/ai-core', '@sarvam-ai/ai-sdk',
+]);
 
 /**
  * Provider aliases for convenience

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from praisonaiagents.computer.protocols import ComputerAction, NormPoint
 from praisonai.computer.safety import (
     RepeatGuard,
@@ -131,6 +133,32 @@ def test_stage4_action_time_app_scope_enforces_both_frontmost_and_target_window(
     )
     assert v2.decision == "deny"
     assert "frontmost=Mail" in v2.reason
+
+
+@pytest.mark.parametrize("launch, decision", [
+    ({"text": "Mail"}, "deny"),
+    ({"app_name": "Mail"}, "deny"),
+    ({"app_name": "Mail", "text": "Safari"}, "deny"),
+    ({"text": "Safari"}, "allow"),
+    ({"app_name": "Safari", "text": "Mail"}, "allow"),  # drivers read app_name first
+])
+@pytest.mark.parametrize("frontmost", ["Safari", None])
+def test_stage4_app_scope_covers_the_app_a_launch_names(launch, decision, frontmost):
+    verdict = SafetyFirewall().evaluate(
+        ComputerAction(verb="launch", **launch),
+        frontmost_app=frontmost, app_scope=["Safari"], mode="drive",
+    )
+    assert verdict.decision == decision
+    if decision == "deny":
+        assert verdict.reason == "app_scope_violation:action_app=Mail"
+
+
+def test_stage4_app_scope_leaves_typed_text_alone():
+    verdict = SafetyFirewall().evaluate(
+        ComputerAction(verb="type", text="Mail"),
+        frontmost_app="Safari", app_scope=["Safari"], mode="drive",
+    )
+    assert verdict.decision == "allow"
 
 
 def test_stage5_mandatory_confirm_escalations():

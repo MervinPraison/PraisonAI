@@ -850,18 +850,6 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
             self.assertFalse(dispatcher._is_implemented_legacy_verb(""))
             self.assertFalse(dispatcher._is_implemented_legacy_verb(None))
 
-    def test_excluded_verbs_are_not_implemented(self):
-        # ``containers``/``vector-stores`` withheld pending #4322 even though
-        # they appear in the legacy oracle.
-        with mock.patch.object(
-            dispatcher,
-            "_get_legacy_verbs",
-            return_value=frozenset({"containers", "vector-stores", "thinking"}),
-        ):
-            self.assertFalse(dispatcher._is_implemented_legacy_verb("containers"))
-            self.assertFalse(dispatcher._is_implemented_legacy_verb("vector-stores"))
-            self.assertTrue(dispatcher._is_implemented_legacy_verb("thinking"))
-
     def test_legacy_verb_routes_to_legacy_not_typer_run(self):
         sys.argv = ["praisonai", "thinking", "status"]
         with mock.patch.object(
@@ -874,21 +862,15 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
         run_legacy.assert_called_once_with(["thinking", "status"])
         run_typer.assert_not_called()
 
-    def test_excluded_legacy_verb_is_not_forced_to_legacy(self):
-        # A withheld verb (#4322) falls through to the existing bare-prompt path
-        # rather than being force-routed to legacy.
-        sys.argv = ["praisonai", "containers", "list"]
-        with mock.patch.object(
-            dispatcher, "_get_typer_commands", return_value={"chat", "ui"}
-        ), mock.patch.object(
-            dispatcher,
-            "_get_legacy_verbs",
-            return_value=frozenset({"containers"}),
-        ), mock.patch.object(dispatcher, "_run_typer") as run_typer, \
-             mock.patch.object(dispatcher, "_run_legacy") as run_legacy:
-            dispatcher.main()
-        run_legacy.assert_not_called()
-        run_typer.assert_called_once_with(["run", "containers list"])
+    def test_every_implemented_verb_reaches_its_handler(self):
+        # Including ``containers`` and ``vector-stores``, once sent to an LLM.
+        for verb in sorted(dispatcher._get_legacy_verbs() - dispatcher._get_typer_commands()):
+            sys.argv = ["praisonai", verb, "list"]
+            with mock.patch.object(dispatcher, "_run_typer") as run_typer, \
+                 mock.patch.object(dispatcher, "_run_legacy") as run_legacy:
+                dispatcher.main()
+            run_legacy.assert_called_once_with([verb, "list"])
+            run_typer.assert_not_called()
 
     def test_get_legacy_verbs_sources_the_authoritative_oracle(self):
         verbs = dispatcher._get_legacy_verbs()

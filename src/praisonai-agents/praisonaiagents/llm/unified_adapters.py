@@ -8,6 +8,7 @@ into a single async-first protocol-driven architecture.
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Union, Iterator, AsyncIterator, Callable, TYPE_CHECKING
+from ._helpers import _rebind_tool_turns
 from .model_providers import DEFAULT_MODEL
 from .protocols import UnifiedLLMProtocol
 
@@ -68,7 +69,8 @@ class LiteLLMAdapter:
         verbose = kwargs.pop('verbose', False)
         
         # Call existing async method
-        response = await self.llm.get_response_async(
+        from ..agent.chat_mixin import _aask_custom_llm
+        response = await _aask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -78,7 +80,7 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **kwargs
-        )
+        ), kwargs.get("cancel_token"))
         
         if raw_answer:
             return response
@@ -132,7 +134,8 @@ class LiteLLMAdapter:
             )
         
         # Use existing sync method
-        response = self.llm.get_response(
+        from ..agent.chat_mixin import _ask_custom_llm
+        response = _ask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -142,7 +145,7 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **{k: v for k, v in kwargs.items() if k not in ['tools', 'temperature', 'stream', 'verbose', 'max_tokens']}
-        )
+        ), kwargs.get("cancel_token"))
         
         return response if raw_answer else self._convert_response_to_standard_format(response)
     
@@ -160,7 +163,7 @@ class LiteLLMAdapter:
     def _convert_response_to_standard_format(self, response: Any) -> Dict[str, Any]:
         """Convert LLM response to standard OpenAI-like format."""
         if isinstance(response, str):
-            return {
+            converted = {
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -169,6 +172,8 @@ class LiteLLMAdapter:
                     "finish_reason": "stop"
                 }]
             }
+            _rebind_tool_turns(response, converted)
+            return converted
         return response
     
     def _convert_chunk_to_standard_format(self, chunk: Any) -> Dict[str, Any]:
@@ -232,6 +237,7 @@ class OpenAIAdapter:
             # stream consumers get no deltas, tool calls or reasoning.
             stream_callback=kwargs.get('stream_callback'),
             emit_events=kwargs.get('emit_events', False),
+            **({'raise_when_cancelled': True} if kwargs.get('cancel_token') is not None else {}),
             **{k: v for k, v in kwargs.items() if k not in {
                 'max_tokens', 'execute_tool_fn', 'console', 'display_fn',
                 'reasoning_steps', 'verbose', 'max_iterations',

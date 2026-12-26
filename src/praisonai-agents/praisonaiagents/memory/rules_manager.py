@@ -37,6 +37,7 @@ Rule File Format (YAML frontmatter + Markdown):
     - Follow PEP 8
 """
 
+import itertools
 import os
 import posixpath
 import re
@@ -710,55 +711,61 @@ class RulesManager:
                 rule.priority -= offset
                 self._rules[f"{scope}:{rule.name}"] = rule
         
-        # 4. Load workspace rules from .praisonai/rules/
-        workspace_rules_dir = os.path.join(self.workspace_path, self.RULES_DIR_NAME.replace("/", os.sep))
-        workspace_rules = self._discover_rules_in_dir(workspace_rules_dir)
-        for rule in workspace_rules:
-            self._rules[f"workspace:{rule.name}"] = rule
+        # One rules folder can be reached as the workspace's, the Git root's and one
+        # on the way up from the current directory, or through a link. It is read
+        # once, with the highest priority any of these gives it and in that place;
+        # it keeps the scope it was found with first, e.g. for delete_rule().
+        rules_dirs: Dict[str, tuple[str, int, int, str]] = {}
+        places = itertools.count()
+
+        def add_rules_dir(directory, rules_dir_name, scope, bonus):
+            rules_dir = os.path.join(directory, rules_dir_name.replace("/", os.sep))
+            if _is_missing(rules_dir):
+                return
+            source = os.path.normcase(os.path.realpath(rules_dir))
+            if source in rules_dirs:
+                scope, found_bonus, *_ = rules_dirs[source]
+                if bonus <= found_bonus:
+                    return
+            rules_dirs[source] = (scope, bonus, next(places), rules_dir)
+
+        additional = [(name, name.split("/")[0].strip(".")) for name in self.ADDITIONAL_RULES_DIRS]
+
+        # 4. Workspace rules from .praisonai/rules/
+        add_rules_dir(self.workspace_path, self.RULES_DIR_NAME, "workspace", 0)
         
-        # 5. Load additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
-        for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-            # Check workspace
-            rules_dir = os.path.join(self.workspace_path, rules_dir_name.replace("/", os.sep))
-            additional_rules = self._discover_rules_in_dir(rules_dir)
-            for rule in additional_rules:
-                rule.priority = rule.priority + 50  # Slightly higher priority
-                dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                self._rules[f"{dir_prefix}:{rule.name}"] = rule
-            
+        # 5. Additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
+        for rules_dir_name, dir_prefix in additional:
+            add_rules_dir(self.workspace_path, rules_dir_name, dir_prefix, 50)
             # Check git root if different
             if git_root and git_root != self.workspace_path:
-                rules_dir = os.path.join(git_root, rules_dir_name.replace("/", os.sep))
-                additional_rules = self._discover_rules_in_dir(rules_dir)
-                for rule in additional_rules:
-                    dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                    self._rules[f"gitroot_{dir_prefix}:{rule.name}"] = rule
+                add_rules_dir(git_root, rules_dir_name, f"gitroot_{dir_prefix}", 0)
         
-        # 6. Load subdirectory rules (walk up from cwd to workspace/git root).
-        # Skipped when cwd is outside that tree, so ancestors such as the
-        # user's home directory are never scanned.
+        # 6. Subdirectory rules (walk up from cwd to workspace/git root), with a
+        # higher priority. Skipped when cwd is outside that tree, so ancestors
+        # such as the user's home directory are never scanned.
         stop_at = git_root if git_root else workspace
-        current = _resolve(Path.cwd())
+        try:
+            current = _resolve(Path.cwd())
+        except OSError:  # The current directory was deleted.
+            current = stop_at
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
-            # Check .praisonai/rules/
-            subdir_rules_dir = os.path.join(current, self.RULES_DIR_NAME.replace("/", os.sep))
-            subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
-            for rule in subdir_rules:
-                rule.priority = rule.priority + 100  # Higher priority for closer dirs
-                self._rules[f"subdir:{rule.name}"] = rule
-            
-            # Check additional rules directories in subdirs
-            for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-                subdir_rules_dir = os.path.join(current, rules_dir_name.replace("/", os.sep))
-                subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
-                for rule in subdir_rules:
-                    rule.priority = rule.priority + 150  # Even higher for subdir additional
-                    dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                    self._rules[f"subdir_{dir_prefix}:{rule.name}"] = rule
-            
+            add_rules_dir(current, self.RULES_DIR_NAME, "subdir", 100)
+            for rules_dir_name, dir_prefix in additional:
+                add_rules_dir(current, rules_dir_name, f"subdir_{dir_prefix}", 150)
             current = current.parent
+
+        # The nearest folder is found first: its rule wins over one of the same name.
+        found: Dict[str, tuple[int, Rule]] = {}
+        for scope, bonus, place, rules_dir in rules_dirs.values():
+            rules = {f"{scope}:{rule.name}": rule for rule in self._discover_rules_in_dir(rules_dir)}
+            for key, rule in rules.items():
+                rule.priority += bonus
+                found.setdefault(key, (place, rule))
+        for key, (_, rule) in sorted(found.items(), key=lambda item: item[1][0]):
+            self._rules[key] = rule
         
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
@@ -886,8 +893,8 @@ class RulesManager:
             if key in self._rules:
                 return self._rules[key]
         
-        # Also check without scope prefix
-        for rule in self._rules.values():
+        # Also check without scope prefix; the workspace's rule before the Git root's
+        for _, rule in sorted(self._rules.items(), key=lambda item: item[0].startswith("gitroot_")):
             if rule.name == name:
                 return rule
         

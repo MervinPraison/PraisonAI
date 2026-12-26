@@ -18,7 +18,7 @@ const mockLlm = {
   textQueue: [] as any[],
 };
 
-jest.mock('../../../../src/llm/openai', () => ({
+jest.mock('../../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation(() => {
     const next = (queue: any[], fallback: any) => {
       const item = queue.length > 0 ? queue.shift() : fallback;

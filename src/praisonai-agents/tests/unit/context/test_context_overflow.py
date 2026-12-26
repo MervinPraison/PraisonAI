@@ -8,6 +8,7 @@ TDD: These tests define the expected behavior for:
 4. Tool output limits
 """
 
+import pytest
 
 
 class TestContextConfigRecipePreset:
@@ -133,6 +134,65 @@ class TestEmergencyTruncation:
         
         # Allow some margin for system message preservation
         assert result_tokens <= target_tokens * 1.5
+
+    @pytest.mark.parametrize("body", ["字" * 200, "word " * 200])
+    def test_emergency_truncate_counts_marker_and_message_overhead(self, body):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        prompt = "START " + body + " END"
+        user = {"role": "user", "name": "client", "content": prompt}
+
+        result = manager.emergency_truncate([user], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0]["content"].startswith("START ")
+        assert result[0]["content"].endswith(" END")
+        assert result[0]["content"].count(" END") == 1
+        assert result[0]["name"] == "client"
+        assert user["content"] == prompt
+
+    def test_emergency_truncate_shortens_long_text_parts(self):
+        """A prompt with attachments is a list of parts; its long texts must shrink too."""
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        question = {"type": "text", "text": "What do these files say?"}
+        files = [{"type": "text", "text": f"START {body} END"} for body in ("字" * 900, "word " * 900)]
+        image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        user = {"role": "user", "content": [question, *files, image]}
+
+        result = manager.emergency_truncate([user], target_tokens=400)
+
+        assert estimate_messages_tokens(result) <= 400
+        parts = result[0]["content"]
+        assert (parts[0], parts[3]) == (question, image)
+        for part, original in zip(parts[1:3], files):
+            assert part["text"].startswith("START ")
+            assert part["text"].endswith(" END")
+            assert len(part["text"]) < len(original["text"])
+        assert files[0]["text"] == "START " + "字" * 900 + " END"
+
+    def test_emergency_truncate_reserves_room_for_system_and_recent_turn(self):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        system = {"role": "system", "content": "Be concise."}
+        older = {"role": "user", "content": "example " * 200}
+        latest = {"role": "user", "content": "Summarize it."}
+
+        result = manager.emergency_truncate([system, older, latest], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0] == system
+        assert "showing first/last portions" in result[1]["content"]
+        assert result[-1] == latest
 
     def test_emergency_truncate_skips_orphan_tool_results(self):
         """A budget cut must not start the transcript on a tool result."""

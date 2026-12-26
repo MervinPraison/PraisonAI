@@ -34,7 +34,7 @@ jest.mock('ai', () => ({
 }));
 
 // generate-object.ts resolves a model string through the provider package.
-jest.mock('@ai-sdk/openai', () => ({ openai: (id: string) => ({ id }) }), { virtual: true });
+jest.mock('@ai-sdk/openai', () => ({ openai: (id: string) => ({ id }) }));
 
 import { AISDKBackend } from '../../../../src/llm/providers/ai-sdk/backend';
 import { SAFE_DEFAULTS } from '../../../../src/llm/providers/ai-sdk/types';
@@ -109,4 +109,22 @@ describe('ai/generate-object helpers send maxTokens as maxOutputTokens', () => {
     await streamObject({ model: 'gpt-4o', schema: {} as any, prompt: 'hi', maxTokens: 600 } as any);
     expect(calls.streamObject[0].maxOutputTokens).toBe(600);
   });
+});
+
+it('takes out the temperature of 0 that ai 4 adds when none was given', async () => {
+  const sent: any[] = [];
+  const model = { specificationVersion: 'v1', doGenerate: async (options: any) => { sent.push(options.temperature); } };
+  const asked = async (options: object) => {
+    const b = backend();
+    (b as any).model = model;
+    calls.generateText.length = 0;
+    await b.generateText({ messages, ...options } as any);
+    // What ai 4 does with it.
+    const { model: given, temperature } = calls.generateText[0];
+    await given.doGenerate({ temperature: temperature ?? 0 });
+  };
+  await asked({});
+  await asked({ temperature: 0 });
+  await asked({ temperature: 0.3 });
+  expect(sent).toEqual([undefined, 0, 0.3]);
 });

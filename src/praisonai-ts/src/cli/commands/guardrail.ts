@@ -60,7 +60,7 @@ async function checkContent(args: string[], options: GuardrailOptions, config: a
     name: 'cli-guardrail',
     llm: config.model,
     criteria: options.criteria || 'Content should be safe, appropriate, and helpful',
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await guardrail.check(content);
@@ -96,6 +96,7 @@ async function checkContent(args: string[], options: GuardrailOptions, config: a
     await pretty.newline();
     await pretty.dim(`Checked in ${duration}ms`);
   }
+  if (result.status === 'failed') process.exitCode = EXIT_CODES.RUNTIME_ERROR;
 }
 
 async function showHelp(outputFormat: string): Promise<void> {

@@ -41,7 +41,7 @@ export async function execute(args: string[], options: PromptExpandOptions): Pro
 
     const agent = createPromptExpanderAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       defaultStrategy: options.strategy as any
     });
 

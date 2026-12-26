@@ -2,6 +2,7 @@
 import type { Ora } from 'ora';
 import type { Options as BoxenOptions } from 'boxen';
 import type { TableConstructorOptions } from 'cli-table3';
+import { optionalImport } from './optional-import';
 
 // We'll load these dynamically since they're ES modules
 let chalk: any;
@@ -14,17 +15,17 @@ let figlet: any;
 async function loadDependencies() {
     try {
         const imports = await Promise.all([
-            import('chalk'),
-            import('boxen'),
-            import('ora'),
-            import('cli-table3'),
-            import('figlet')
+            optionalImport('chalk', () => import('chalk')),
+            optionalImport('boxen', () => import('boxen')),
+            optionalImport('ora', () => import('ora')),
+            optionalImport('cli-table3', () => import('cli-table3')),
+            optionalImport('figlet', () => import('figlet'))
         ]);
         
         [chalk, boxen, ora, Table, figlet] = imports.map(imp => imp.default);
         return true;
     } catch (error) {
-        console.warn('Pretty logging dependencies not available, falling back to basic logging');
+        console.warn('Pretty logging dependencies not available, falling back to basic logging. Install them with: npm install chalk@4 boxen@7 ora@5 cli-table3 figlet');
         return false;
     }
 }
@@ -106,9 +107,9 @@ export class PrettyLogger {
             return;
         }
 
-        console.log(chalk.red('✗'), chalk.red(message));
+        console.error(chalk.red('✗'), chalk.red(message));
         if (error) {
-            console.log(boxen(JSON.stringify(error, null, 2), {
+            console.error(boxen(JSON.stringify(error, null, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',

@@ -1,105 +1,103 @@
 /**
  * Pinecone Vector Store Integration
+ *
+ * REST API, version 2025-10. New vectors can take a few seconds before a query finds them.
  */
 
-import { BaseVectorStore, CreateIndexParams, UpsertParams, QueryParams, DeleteParams, QueryResult, IndexStats } from './base';
+import {
+  BaseVectorStore, CreateIndexParams, UpsertParams, QueryParams, DeleteParams, ListParams,
+  QueryResult, IndexStats, StoredVectorDocument,
+} from './base';
+import { batches, packMetadata, requestJson, unpackMetadata } from './wire';
+import { setHidden } from '../../utils/hidden';
 
 export interface PineconeConfig {
   apiKey: string;
+  /** Not used by Pinecone's current API. */
   environment?: string;
+  /** Not used by Pinecone's current API. */
   projectId?: string;
+  /** Keep this data apart from other data in the same index. */
+  namespace?: string;
+  /** Where `createIndex` puts a new index (default "aws" and "us-east-1"). */
+  cloud?: string;
+  region?: string;
+  /** Address of the index, when you know it. Else it is looked up by name. */
+  host?: string;
+  /** Address of the control API (default "https://api.pinecone.io"). */
+  controllerUrl?: string;
 }
 
+const API_VERSION = '2025-10';
+
+/** Metadata key for a document's text. Prefixed, so it can't hide a caller's own key. */
+const CONTENT_KEY = '_praisonai_content';
+
+const METRICS: Record<string, 'cosine' | 'euclidean' | 'dotProduct'> = {
+  cosine: 'cosine', euclidean: 'euclidean', dotproduct: 'dotProduct',
+};
+
+/** Pinecone allows lower-case letters, digits and hyphens. */
+const nameOf = (indexName: string): string => indexName.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+
 export class PineconeVectorStore extends BaseVectorStore {
-  private apiKey: string;
-  private baseUrl: string;
-  private indexHosts: Map<string, string> = new Map();
+  private apiKey!: string;
+  private readonly baseUrl: string;
+  private readonly host?: string;
+  private readonly namespace?: string;
+  private readonly place: { cloud: string; region: string };
+  private readonly indexHosts: Map<string, string> = new Map();
 
   constructor(config: PineconeConfig & { id?: string }) {
     super({ id: config.id || 'pinecone', name: 'PineconeVectorStore' });
-    this.apiKey = config.apiKey;
-    this.baseUrl = 'https://api.pinecone.io';
+    setHidden(this, { apiKey: config.apiKey });
+    this.baseUrl = (config.controllerUrl || 'https://api.pinecone.io').replace(/\/+$/, '');
+    this.host = config.host;
+    this.namespace = config.namespace;
+    this.place = { cloud: config.cloud || 'aws', region: config.region || 'us-east-1' };
   }
 
-  private async request(path: string, options: RequestInit = {}): Promise<any> {
-    const response = await fetch(`${this.baseUrl}${path}`, {
-      ...options,
-      headers: {
-        'Api-Key': this.apiKey,
-        'Content-Type': 'application/json',
-        ...options.headers
-      }
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Pinecone API error: ${response.status} - ${error}`);
-    }
-
-    const text = await response.text();
-    return text ? JSON.parse(text) : {};
+  private send(url: string, method: string, body?: unknown): Promise<any> {
+    return requestJson(
+      'Pinecone', url, { method, body: body === undefined ? undefined : JSON.stringify(body) },
+      { 'Api-Key': this.apiKey, 'X-Pinecone-Api-Version': API_VERSION },
+    );
   }
 
-  private async indexRequest(indexName: string, path: string, options: RequestInit = {}): Promise<any> {
-    let host = this.indexHosts.get(indexName);
+  private request(path: string, method = 'GET', body?: unknown): Promise<any> {
+    return this.send(`${this.baseUrl}${path}`, method, body);
+  }
+
+  private async indexRequest(indexName: string, path: string, method = 'POST', body?: Record<string, unknown>): Promise<any> {
+    const name = nameOf(indexName);
+    let host = this.host ?? this.indexHosts.get(name);
     if (!host) {
-      const info = await this.request(`/indexes/${indexName}`);
-      host = info.host as string;
-      this.indexHosts.set(indexName, host);
+      host = (await this.request(`/indexes/${name}`)).host as string;
+      this.indexHosts.set(name, host);
     }
-
-    const response = await fetch(`https://${host}${path}`, {
-      ...options,
-      headers: {
-        'Api-Key': this.apiKey,
-        'Content-Type': 'application/json',
-        ...options.headers
-      }
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Pinecone Index API error: ${response.status} - ${error}`);
-    }
-
-    const text = await response.text();
-    return text ? JSON.parse(text) : {};
+    const address = (host.includes('://') ? host : `https://${host}`).replace(/\/+$/, '');
+    return this.send(`${address}${path}`, method, body && { ...body, namespace: this.namespace });
   }
 
   async createIndex(params: CreateIndexParams): Promise<void> {
-    const metricMap: Record<string, string> = {
-      cosine: 'cosine',
-      euclidean: 'euclidean',
-      dotProduct: 'dotproduct'
-    };
-
-    await this.request('/indexes', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: params.indexName,
-        dimension: params.dimension,
-        metric: metricMap[params.metric || 'cosine'],
-        spec: {
-          serverless: {
-            cloud: 'aws',
-            region: 'us-east-1'
-          }
-        }
-      })
+    const name = nameOf(params.indexName);
+    let info = await this.request('/indexes', 'POST', {
+      name,
+      dimension: params.dimension,
+      metric: (params.metric || 'cosine').toLowerCase(),
+      spec: { serverless: this.place },
     });
 
     // Wait for index to be ready
-    let ready = false;
-    let attempts = 0;
-    while (!ready && attempts < 60) {
-      await new Promise(r => setTimeout(r, 2000));
+    const giveUp = Date.now() + 120_000;
+    for (let pause = 100; info.status?.ready !== true; pause = Math.min(pause * 2, 2000)) {
+      if (Date.now() > giveUp) throw new Error(`Pinecone index ${name} was created, but is not ready after 2 minutes.`);
+      await new Promise(r => setTimeout(r, pause));
       try {
-        const info = await this.request(`/indexes/${params.indexName}`);
-        ready = info.status?.ready === true;
+        info = await this.request(`/indexes/${name}`);
       } catch {
         // Index not ready yet
       }
-      attempts++;
     }
   }
 
@@ -108,90 +106,123 @@ export class PineconeVectorStore extends BaseVectorStore {
     return (response.indexes || []).map((idx: any) => idx.name);
   }
 
-  async describeIndex(indexName: string): Promise<IndexStats> {
-    const info = await this.request(`/indexes/${indexName}`);
-    const stats = await this.indexRequest(indexName, '/describe_index_stats', { method: 'POST', body: '{}' });
-    
-    const metricMap: Record<string, 'cosine' | 'euclidean' | 'dotProduct'> = {
-      cosine: 'cosine',
-      euclidean: 'euclidean',
-      dotproduct: 'dotProduct'
-    };
+  async hasIndex(indexName: string): Promise<boolean> {
+    return (await this.listIndexes()).includes(nameOf(indexName));
+  }
 
+  async describeIndex(indexName: string): Promise<IndexStats> {
+    const info = await this.request(`/indexes/${nameOf(indexName)}`);
+    const stats = await this.indexRequest(indexName, '/describe_index_stats', 'POST', {});
     return {
       dimension: info.dimension,
-      count: stats.totalVectorCount || 0,
-      metric: metricMap[info.metric] || 'cosine'
+      count: (this.namespace ? stats.namespaces?.[this.namespace]?.vectorCount : stats.totalVectorCount) || 0,
+      metric: METRICS[info.metric] || 'cosine'
     };
   }
 
   async deleteIndex(indexName: string): Promise<void> {
-    await this.request(`/indexes/${indexName}`, { method: 'DELETE' });
-    this.indexHosts.delete(indexName);
+    const name = nameOf(indexName);
+    await this.request(`/indexes/${name}`, 'DELETE');
+    this.indexHosts.delete(name);
   }
 
   async upsert(params: UpsertParams): Promise<string[]> {
     const vectors = params.vectors.map(v => ({
       id: v.id,
       values: v.vector,
-      metadata: v.metadata
+      metadata: this.stored(v)
     }));
-
-    // Batch upsert in chunks of 100
-    const batchSize = 100;
-    const ids: string[] = [];
-
-    for (let i = 0; i < vectors.length; i += batchSize) {
-      const batch = vectors.slice(i, i + batchSize);
-      await this.indexRequest(params.indexName, '/vectors/upsert', {
-        method: 'POST',
-        body: JSON.stringify({ vectors: batch })
-      });
-      ids.push(...batch.map(v => v.id));
+    for (const batch of batches(vectors)) { // Pinecone refuses a request above 2 MB
+      await this.indexRequest(params.indexName, '/vectors/upsert', 'POST', { vectors: batch });
     }
+    return params.vectors.map(v => v.id);
+  }
 
-    return ids;
+  /** Pinecone keeps only vectors and metadata, so the text goes in there. */
+  private stored(doc: StoredVectorDocument): Record<string, any> | undefined {
+    if (doc.content === undefined) return doc.metadata && packMetadata(doc.metadata);
+    return { ...packMetadata(doc.metadata), [CONTENT_KEY]: doc.content };
+  }
+
+  private static read(record: { id: string; metadata?: Record<string, any> }): StoredVectorDocument {
+    const { [CONTENT_KEY]: content, ...metadata } = record.metadata ?? {};
+    return { id: record.id, metadata: record.metadata && unpackMetadata(metadata), content };
   }
 
   async query(params: QueryParams): Promise<QueryResult[]> {
-    const response = await this.indexRequest(params.indexName, '/query', {
-      method: 'POST',
-      body: JSON.stringify({
-        vector: params.vector,
-        topK: params.topK || 10,
-        filter: params.filter,
-        includeMetadata: params.includeMetadata !== false,
-        includeValues: params.includeVectors
-      })
+    // The text is part of the metadata, so that is always asked for.
+    const response = await this.indexRequest(params.indexName, '/query', 'POST', {
+      vector: params.vector,
+      topK: params.topK || 10,
+      filter: params.filter,
+      includeMetadata: true,
+      includeValues: params.includeVectors
     });
 
-    return (response.matches || []).map((match: any) => ({
-      id: match.id,
-      score: match.score,
-      metadata: match.metadata,
-      vector: match.values
-    }));
+    return (response.matches || []).map((match: any) => {
+      const { id, metadata, content } = PineconeVectorStore.read(match);
+      return {
+        id,
+        score: match.score,
+        metadata: params.includeMetadata === false ? undefined : metadata,
+        content,
+        vector: match.values?.length ? match.values : undefined
+      };
+    });
+  }
+
+  async list(params: ListParams): Promise<StoredVectorDocument[]> {
+    const wanted = params.limit ?? 100;
+    const found: StoredVectorDocument[] = [];
+    let paginationToken: string | undefined;
+    if (params.filter && !params.ids) {
+      do {
+        const page = await this.indexRequest(params.indexName, '/vectors/fetch_by_metadata', 'POST', {
+          filter: params.filter, limit: Math.min(100, wanted - found.length), paginationToken
+        });
+        found.push(...Object.values<any>(page.vectors ?? {}).map(PineconeVectorStore.read));
+        paginationToken = page.pagination?.next;
+      } while (paginationToken && found.length < wanted);
+      return found.slice(0, wanted);
+    }
+
+    const fetchIds = async (ids: string[]) => {
+      for (let i = 0; i < ids.length; i += 50) { // the ids are part of the address
+        const query = new URLSearchParams(ids.slice(i, i + 50).map((id) => ['ids', id]));
+        if (this.namespace) query.set('namespace', this.namespace);
+        const page = await this.indexRequest(params.indexName, `/vectors/fetch?${query}`, 'GET');
+        found.push(...Object.values<any>(page.vectors ?? {}).map(PineconeVectorStore.read));
+      }
+    };
+    if (params.ids) {
+      await fetchIds(params.ids);
+      return found
+        .filter((doc) => Object.entries(params.filter ?? {}).every(([key, value]) => doc.metadata?.[key] === value))
+        .slice(0, wanted);
+    }
+    do {
+      const query = new URLSearchParams({ limit: String(Math.min(100, wanted - found.length)) });
+      if (this.namespace) query.set('namespace', this.namespace);
+      if (paginationToken) query.set('paginationToken', paginationToken);
+      const page = await this.indexRequest(params.indexName, `/vectors/list?${query}`, 'GET');
+      await fetchIds((page.vectors ?? []).map((v: any) => v.id));
+      paginationToken = page.pagination?.next;
+    } while (paginationToken && found.length < wanted);
+    return found.slice(0, wanted);
   }
 
   async delete(params: DeleteParams): Promise<void> {
     if (params.ids) {
-      await this.indexRequest(params.indexName, '/vectors/delete', {
-        method: 'POST',
-        body: JSON.stringify({ ids: params.ids })
-      });
+      for (let i = 0; i < params.ids.length; i += 1000) {
+        await this.indexRequest(params.indexName, '/vectors/delete', 'POST', { ids: params.ids.slice(i, i + 1000) });
+      }
     } else if (params.filter) {
-      await this.indexRequest(params.indexName, '/vectors/delete', {
-        method: 'POST',
-        body: JSON.stringify({ filter: params.filter })
-      });
+      await this.indexRequest(params.indexName, '/vectors/delete', 'POST', { filter: params.filter });
     }
   }
 
   async update(indexName: string, id: string, metadata: Record<string, any>): Promise<void> {
-    await this.indexRequest(indexName, '/vectors/update', {
-      method: 'POST',
-      body: JSON.stringify({ id, setMetadata: metadata })
-    });
+    await this.indexRequest(indexName, '/vectors/update', 'POST', { id, setMetadata: packMetadata(metadata) });
   }
 }
 

@@ -160,6 +160,7 @@ def test_a_long_external_error_is_classified_before_it_is_cut(monkeypatch, mode,
         calls.append(1)
         return {"error": error}
 
+    monkeypatch.setattr("praisonaiagents.tools.retry.RetryPolicy.get_delay_ms", lambda self, attempt: 1)
     monkeypatch.setattr("praisonaiagents.tools.trust._is_tool_external", lambda name: True)
     agent = _agent(lookup, tool_config=ToolConfig(output_limit=1000, output_direction=direction))
     result = _call(agent, mode)
@@ -216,7 +217,8 @@ def test_after_tool_sees_a_call_the_middleware_gave_up_on():
     assert len(seen) == 1 and "timed out" in seen[0]
 
 
-def test_a_call_the_middleware_gave_up_on_is_not_tried_again():
+def test_a_call_the_middleware_gave_up_on_is_not_tried_again(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.tools.retry.RetryPolicy.get_delay_ms", lambda self, attempt: 1)
     calls = []
 
     async def lookup() -> dict:
@@ -234,7 +236,7 @@ def test_a_call_the_middleware_gave_up_on_is_not_tried_again():
 
     async def run():
         result = await agent.execute_tool_async("lookup", {})
-        await asyncio.sleep(3)  # time for a retry
+        await asyncio.sleep(0.5)  # time for a retry
         return result
 
     assert asyncio.run(run())["timeout"] is True

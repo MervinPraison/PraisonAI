@@ -64,7 +64,8 @@ async def test_native_async_planning_uses_one_permit_per_request(native_agent, e
     assert not planning.get("tools")
     assert "Prepare the report" in planning["messages"][-1]["content"]
     assert first["messages"][-1]["content"] == "Check the source"
-    assert "Step 1 result: checked source" in second["messages"][-1]["content"]
+    assert second["messages"][-1]["content"] == "Verify the result"
+    assert {"role": "assistant", "content": "checked source"} in second["messages"]
     assert "verified result" in final["messages"][-1]["content"]
 
 

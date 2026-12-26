@@ -4,7 +4,7 @@ Tests for new scheduler features: stop-all, stats, and clean logs.
 import pytest
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import AsyncMock, Mock, patch, MagicMock
 
 
 class TestStopAllCommand:
@@ -212,6 +212,8 @@ class TestCleanLogs:
                 goal="Test logging",
                 instructions="Test"
             )
+            # The schedule runs once on start, and stop() waits for that run.
+            agent.astart = AsyncMock(return_value="done")
             
             scheduler = AgentScheduler(
                 agent=agent,

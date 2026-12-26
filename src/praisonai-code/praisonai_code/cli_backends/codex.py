@@ -10,6 +10,7 @@ import subprocess
 from typing import AsyncIterator, List, Optional
 
 from ._errors import called_process_error_message
+from ._process import communicate
 
 try:
     from praisonaiagents import (
@@ -132,15 +133,11 @@ class CodexBackend:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=self._get_env(),
+            start_new_session=True,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=self.config.timeout_ms / 1000,
-            )
+            stdout, stderr = await communicate(process, timeout=self.config.timeout_ms / 1000)
         except asyncio.TimeoutError as exc:
-            process.kill()
-            await process.wait()
             raise TimeoutError(f"Codex CLI timed out after {self.config.timeout_ms}ms") from exc
 
         if process.returncode != 0:

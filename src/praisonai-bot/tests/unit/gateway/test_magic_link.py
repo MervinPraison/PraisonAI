@@ -120,7 +120,7 @@ class TestMagicLinkStore:
             assert not store.consume(nonce)
     
     @pytest.mark.allow_sleep
-    def test_consume_expired_nonce(self):
+    def test_consume_expired_nonce(self, advance_time):
         """Test that expired nonces are rejected."""
         with tempfile.TemporaryDirectory() as tmpdir:
             storage_path = Path(tmpdir) / "test.json"
@@ -135,7 +135,7 @@ class TestMagicLinkStore:
             fresh_store = MagicLinkStore(storage_path=storage_path, default_ttl=1)
             
             # Wait for expiration
-            time.sleep(1.2)
+            advance_time(1.2)
             
             # Should now be expired
             assert not fresh_store.consume(nonce)
@@ -184,7 +184,7 @@ class TestMagicLinkStore:
             assert nonce1 not in active
     
     @pytest.mark.allow_sleep
-    def test_cleanup_expired(self):
+    def test_cleanup_expired(self, advance_time):
         """Test cleanup of expired entries."""
         with tempfile.TemporaryDirectory() as tmpdir:
             storage_path = Path(tmpdir) / "test.json"
@@ -198,7 +198,7 @@ class TestMagicLinkStore:
             assert store.consume(nonce1)
             
             # Wait for expiration
-            time.sleep(1.2)
+            advance_time(1.2)
             
             # Cleanup should remove expired and consumed entries
             cleaned_count = store.cleanup()

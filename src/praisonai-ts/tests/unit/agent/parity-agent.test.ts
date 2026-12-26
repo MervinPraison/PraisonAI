@@ -14,6 +14,7 @@ import * as path from 'path';
 import { z } from 'zod';
 import { Agent } from '../../../src/agent/simple';
 import { Handoff } from '../../../src/agent/handoff';
+import { Logger } from '../../../src/utils/logger';
 import { Memory } from '../../../src/memory/memory';
 import { KnowledgeBase } from '../../../src/knowledge/rag';
 import { Guardrail } from '../../../src/guardrails';
@@ -32,7 +33,7 @@ const mockLlm = {
   instances: [] as Array<{ model: string; opts: any }>,
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string, opts: any) => {
     mockLlm.instances.push({ model, opts });
     const next = (queue: any[], fallback: any) => {
@@ -248,7 +249,9 @@ describe('Agent.__init__ parity: wired options', () => {
 
     const reply = await (main as any).toolFunctions.transfer_to_billing_agent({ reason: 'refund question' });
     expect(reply).toBe('billing reply');
-    expect(spy).toHaveBeenCalledWith('refund question');
+    // The rest of the call carries the handoff's own cancel signal and tools.
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][0]).toBe('refund question');
   });
 
   it('memory: true attaches a Memory that is written after a turn and recalled on the next', async () => {
@@ -261,8 +264,12 @@ describe('Agent.__init__ parity: wired options', () => {
     expect(systemPromptOf(lastCall())).toContain('sky is blue');
   });
 
-  it('memory: a provider preset string is reported, not dropped', () => {
-    new Agent({ instructions: 'x', memory: 'mem0', ...quiet });
+  it('memory: a backend without an adapter, and a setting that is not used, are reported, not dropped', async () => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    await new Agent({ instructions: 'x', memory: 'mem0', ...quiet }).chat('hi');
+    expect(warn.mock.calls.flat().join()).toMatch(/"mem0" lasts only until the program ends\. It has no JavaScript adapter/);
+    warn.mockRestore();
+    new Agent({ instructions: 'x', memory: { history: true } as any, ...quiet });
     expect(unhonouredOptions()).toContain('Agent.memory');
   });
 
@@ -389,23 +396,32 @@ describe('Agent.__init__ parity: wired options', () => {
       await agent.chat('hi');
       return names(agent);
     };
-    expect(await withWeb(true)).toContain('tavilySearch');
+    expect(await withWeb('tavily')).toContain('tavilySearch');
+    expect(await withWeb(true)).toEqual([process.env.TAVILY_API_KEY ? 'tavilySearch' : 'search_web']);
     expect(await withWeb('exa')).toContain('webSearch'); // Exa's tool name
     expect(await withWeb({ provider: 'perplexity' })).toContain('perplexitySearch');
     // Control: nothing is registered before the first turn.
-    expect(names(new Agent({ instructions: 'x', web: true, ...quiet }))).not.toContain('tavilySearch');
-    await withWeb('bogus');
-    expect(unhonouredOptions()).toContain('Agent.web');
+    expect(names(new Agent({ instructions: 'x', web: true, ...quiet }))).toEqual([]);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await withWeb('bogus')).toEqual([]);
+      expect(warn.mock.calls.flat().join()).toMatch(/unknown web search provider "bogus".*Available: tavily, .*brave/);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(unhonouredOptions()).not.toContain('Agent.web');
   });
 
-  it('skills: a skill directory is loaded and injected into the system prompt', async () => {
+  it('skills: a skill directory is listed in the system prompt, and its text is read on demand', async () => {
     const skillDir = path.join(tmpDir, 'cook');
     fs.mkdirSync(skillDir, { recursive: true });
     fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: cook\ndescription: Cooking help\n---\nAlways preheat the oven.');
     const agent = new Agent({ instructions: 'x', skills: [skillDir], ...quiet });
     await agent.chat('dinner');
-    expect(systemPromptOf(lastCall())).toContain('<skill name="cook">');
-    expect(systemPromptOf(lastCall())).toContain('Always preheat the oven.');
+    expect(systemPromptOf(lastCall())).toContain('<name>cook</name>');
+    expect(systemPromptOf(lastCall())).toContain('<description>Cooking help</description>');
+    expect(systemPromptOf(lastCall())).not.toContain('Always preheat the oven.');
+    await expect((agent as any).toolFunctions.read_skill_file({ skill_name: 'cook' })).resolves.toBe('Always preheat the oven.');
   });
 
   it('planning: drafts a plan with PlanningAgent and appends it to the prompt', async () => {
@@ -441,16 +457,17 @@ describe('Agent.__init__ parity: wired options', () => {
     await expect(noRetry.chat('hi')).rejects.toThrow('rate limited');
   });
 
-  it('reasoningEffort: forwarded as reasoning_effort on the OpenAI path, reported on the AI SDK path', () => {
+  it('reasoningEffort: forwarded as reasoning_effort on the OpenAI path, and passed to other providers', () => {
     const openai = new Agent({ instructions: 'x', reasoningEffort: 'high', ...quiet });
     expect(openai.reasoningEffort).toBe('high');
     expect((openai as any).requestExtras()).toEqual({ reasoning_effort: 'high' });
     expect((new Agent({ instructions: 'x', reasoningEffort: 'off', ...quiet }) as any).requestExtras()).toEqual({ reasoning_effort: 'none' });
     expect((new Agent({ instructions: 'x', llm: 'gpt-4o-mini', reasoningEffort: 'off', ...quiet }) as any).requestExtras()).toEqual({});
-    expect(unhonouredOptions()).toEqual([]);
 
-    new Agent({ instructions: 'x', reasoningEffort: 'low', llm: 'claude-3-5-sonnet-latest', ...quiet });
-    expect(unhonouredOptions()).toContain('Agent.reasoningEffort');
+    // What each provider receives is in model-settings-http.test.ts.
+    const claude = new Agent({ instructions: 'x', reasoningEffort: 'low', llm: 'claude-3-5-sonnet-latest', ...quiet });
+    expect((claude as any).modelSettings()).toMatchObject({ reasoningEffort: 'low' });
+    expect(unhonouredOptions()).toEqual([]);
   });
 });
 
@@ -470,7 +487,7 @@ describe('Agent.chat parity: per-call options', () => {
     expect(lastCall().args[2].map((t: any) => t.function.name)).toEqual(['lookup']);
     expect(lastCall().args[3]).toBe('required');
     expect((agent as any).tools).toBeUndefined(); // per-call tools do not leak onto the agent
-    expect(typeof (agent as any).toolFunctions.lookup).toBe('function');
+    expect((agent as any).toolFunctions.lookup).toBeUndefined(); // nor what they run: turns may overlap
 
     await agent.chat('hi', undefined, undefined, { tools: [lookup], toolChoice: 'lookup' });
     expect(lastCall().args[3]).toEqual({ type: 'function', function: { name: 'lookup' } });
@@ -485,6 +502,8 @@ describe('Agent.chat parity: per-call options', () => {
   it('outputJson and outputPydantic (JSON Schema, toJSONSchema(), zod) become response_format', async () => {
     const agent = new Agent({ instructions: 'x', ...quiet });
     const schema = { type: 'object', properties: { answer: { type: 'string' } } };
+
+    mockLlm.chatQueue.push(...Array(3).fill({ content: '{"answer":"x"}', role: 'assistant' }));
 
     // Structured output without tools goes through generateChat(messages,
     // temperature, tools, tool_choice, responseFormat, signal).
@@ -535,11 +554,12 @@ describe('Agent.chat parity: per-call options', () => {
     expect(unhonouredOptions().filter((k) => k.startsWith('Agent.chat.'))).toEqual([]);
   });
 
-  it('seed is reported on the AI SDK path', async () => {
+  it('seed reaches a provider that is not OpenAI', async () => {
     const agent = new Agent({ instructions: 'x', ...quiet });
     (agent as any)._useAISDKBackend = true;
-    (agent as any).getBackend = async () => ({ generateText: async () => ({ text: 'ai-sdk' }) });
+    const generateText = jest.fn(async () => ({ text: 'ai-sdk' }));
+    (agent as any).getBackend = async () => (agent as any).meteredProvider({ generateText }, 'gemini/gemini-2.5-flash');
     await expect(agent.chat('hi', undefined, undefined, { seed: 7 })).resolves.toBe('ai-sdk');
-    expect(unhonouredOptions()).toContain('Agent.chat.seed');
+    expect(generateText).toHaveBeenCalledWith(expect.objectContaining({ seed: 7 }));
   });
 });

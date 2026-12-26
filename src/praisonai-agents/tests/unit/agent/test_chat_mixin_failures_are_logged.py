@@ -1,15 +1,14 @@
 """T-08, agent/chat_mixin.py: swallowed failures are logged at debug and the
 result is unchanged (no block in this file runs from a finalizer).
 """
-import ast
 import logging
 import types
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents.agent.chat_mixin as cm
 from praisonaiagents import Agent
+from tests.source_scan import silent_handlers
 
 
 def _boom():
@@ -32,11 +31,7 @@ def _records(caplog, text):
 
 
 def test_no_silent_broad_handlers_left():
-    tree = ast.parse(Path(cm.__file__).read_text(encoding="utf-8"))
-    silent = [n.lineno for n in ast.walk(tree)
-              if isinstance(n, ast.ExceptHandler) and len(n.body) == 1 and isinstance(n.body[0], ast.Pass)
-              and (n.type is None or getattr(n.type, "id", None) in ("Exception", "BaseException"))]
-    assert silent == []
+    assert silent_handlers("agent/chat_mixin.py") == []
 
 
 def test_failing_step_resolver_is_logged_and_max_steps_used(agent, caplog):

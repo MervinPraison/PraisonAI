@@ -5,6 +5,11 @@
  * progressive escalation from direct response to full autonomous mode.
  */
 
+import { supportsRunScope } from '../agent/run-scope';
+import type { Agent } from '../agent/simple';
+import type { RunHost } from '../agent/autonomous-run';
+import type { AgentCostSummary } from '../agent/features/budget';
+import { linkAbortSignal } from '../utils/abort-link';
 import { Logger } from '../utils/logger';
 import { DoomLoopConfig, DoomLoopConfigOptions, DoomLoopDetector, RecoveryAction } from './doom-loop';
 import { ObservabilityEventType, ObservabilityHooks } from './observability';
@@ -26,6 +31,13 @@ export interface EscalationAgent {
   tools?: unknown[];
 }
 
+/** What the pipeline uses of the SDK's own `Agent` (reached by name: most of it is private there). */
+interface SdkAgent extends EscalationAgent {
+  chat(prompt: string, previous?: string, signal?: AbortSignal, options?: { tools?: unknown[] }): Promise<string>;
+  runHost(options?: { tools?: unknown[] }): RunHost;
+  readonly costSummary: AgentCostSummary;
+}
+
 /** Shape of the checkpoint service consulted before autonomous execution (pipeline.py:418). */
 export interface CheckpointServiceLike {
   save(description: string): Promise<{ success: boolean; checkpoint?: { id: string } }> | { success: boolean; checkpoint?: { id: string } };
@@ -35,14 +47,17 @@ export interface CheckpointServiceLike {
 export interface StageExecutionResult {
   response: string;
   success: boolean;
+  /** Why it failed, when `response` is an answer and does not say so. */
+  error?: string;
+  /** The stage was stopped by its signal: no other stage is tried. */
+  cancelled?: boolean;
 }
 
 /**
  * Injectable runner for the autonomous stage. Receives the raw prompt and
- * the live {@link StageContext}; returns the response text. The coordinator
- * may wire `src/cli/features/autonomy-mode.ts` here.
+ * the live {@link StageContext} and the run's signal; returns the response text.
  */
-export type AutonomousRunner = (prompt: string, context: StageContext) => Promise<string> | string;
+export type AutonomousRunner = (prompt: string, context: StageContext, signal?: AbortSignal) => Promise<string> | string;
 
 /** Callback for stage transitions (pipeline.py:50 `on_stage_change`). */
 export type StageChangeCallback = (oldStage: EscalationStage, newStage: EscalationStage) => void;
@@ -52,19 +67,24 @@ export interface EscalationPipelineOptions {
   /** Pipeline configuration (default null -> `EscalationConfig()`). */
   config?: EscalationConfig | EscalationConfigOptions | null;
   /** Agent instance for execution (default null). */
-  agent?: EscalationAgent | null;
+  agent?: EscalationAgent | Agent | null;
   /** Available tools (default null -> []). */
   tools?: unknown[] | null;
   /** Service for checkpoints (default null). */
   checkpointService?: CheckpointServiceLike | null;
   /** Callback for stage transitions (default null). */
   onStageChange?: StageChangeCallback | null;
-  /** TypeScript-only: runner for the AUTONOMOUS stage; falls back to `agent.chat` with the autonomous prompt. */
+  /**
+   * TypeScript-only: runner for the AUTONOMOUS stage. Default: an `Agent` works over several turns until the
+   * task is done, within `maxSteps`, `maxTimeSeconds` and `maxTokens`; any other object gets one autonomous prompt.
+   */
   autonomousRunner?: AutonomousRunner | null;
   /** TypeScript-only: opt-in observability hooks that receive stage/loop/budget events. */
   observability?: ObservabilityHooks | null;
   /** TypeScript-only: configuration for the built-in {@link DoomLoopDetector}. */
   doomLoopConfig?: DoomLoopConfig | DoomLoopConfigOptions | null;
+  /** TypeScript-only: cancels every run of this pipeline. The result then says "Cancelled". */
+  signal?: AbortSignal | null;
 }
 
 /**
@@ -99,15 +119,20 @@ export class EscalationPipeline {
 
   // State
   private currentContext: StageContext | null = null;
+  private readonly signal: AbortSignal | undefined;
+  /** The signal of the current run. */
+  private runSignal: AbortSignal | undefined;
+  private startedAt = 0;
 
   constructor(options: EscalationPipelineOptions = {}) {
     this.config = toEscalationConfig(options.config);
-    this.agent = options.agent ?? null;
+    this.agent = (options.agent as EscalationAgent | undefined) ?? null;
     this.tools = options.tools ?? [];
     this.checkpointService = options.checkpointService ?? null;
     this.onStageChange = options.onStageChange ?? null;
     this.autonomousRunner = options.autonomousRunner ?? null;
     this.observability = options.observability ?? null;
+    this.signal = options.signal ?? undefined;
 
     this.trigger = new EscalationTrigger(this.config);
     this.doomDetector = new DoomLoopDetector(options.doomLoopConfig ?? null);
@@ -152,7 +177,10 @@ export class EscalationPipeline {
     sessionId: string | null = null
   ): Promise<EscalationResult> {
     void context; // Accepted for parity; Python does not consult it either.
-    const startTime = Date.now();
+    const startTime = (this.startedAt = Date.now());
+    const link = linkAbortSignal(this.signal);
+    this.runSignal = link.signal;
+    const usedBefore = this.tokensUsed();
 
     const ctx = new StageContext({ stage, prompt, signals: signals ?? [], sessionId });
     this.currentContext = ctx;
@@ -172,6 +200,10 @@ export class EscalationPipeline {
 
     try {
       for (;;) {
+        if (link.signal.aborted) {
+          errors.push('Cancelled');
+          break;
+        }
         this.observability?.setStage(currentStage);
         this.observability?.emit(ObservabilityEventType.STAGE_ENTER, { stage: stageName(currentStage) });
 
@@ -179,8 +211,15 @@ export class EscalationPipeline {
         response = stageResult.response ?? '';
         const success = stageResult.success ?? false;
         stageSucceeded = success;
+        ctx.tokensUsed = this.tokensUsed() - usedBefore;
 
         this.observability?.emit(ObservabilityEventType.STAGE_EXIT, { stage: stageName(currentStage), success });
+
+        // A cancelled stage has failed, but the next stage must not try again.
+        if (link.signal.aborted || stageResult.cancelled) {
+          errors.push('Cancelled');
+          break;
+        }
 
         // Record action for doom loop detection
         this.doomDetector.recordAction(
@@ -260,7 +299,7 @@ export class EscalationPipeline {
           break;
         }
         if (currentStage === EscalationStage.AUTONOMOUS) {
-          errors.push(response || 'Escalation stage failed without recovery');
+          errors.push(stageResult.error || response || 'Escalation stage failed without recovery');
           break;
         }
 
@@ -284,6 +323,8 @@ export class EscalationPipeline {
     } catch (e) {
       errors.push(e instanceof Error ? e.message : String(e));
       Logger.error('Error in escalation pipeline', e);
+    } finally {
+      link.unlink();
     }
 
     const elapsedMs = Date.now() - startTime;
@@ -333,23 +374,13 @@ export class EscalationPipeline {
     if (!this.agent) {
       return { response: 'Agent not configured', success: false };
     }
-    // DIRECT is a no-tools stage: strip any configured tools for this call so
-    // a tool-equipped agent cannot invoke them, then restore afterwards.
-    const hasTools = 'tools' in this.agent;
-    const originalTools = this.agent.tools;
-    if (hasTools) {
-      this.agent.tools = [];
-    }
+    // DIRECT is a no-tools stage.
     try {
-      const response = await this.chat(this.agent, prompt);
+      const response = await this.chatWith(this.agent, prompt, []);
       this.currentContext?.addStep('direct_response', response.slice(0, 100), true);
       return { response, success: true };
     } catch (e) {
-      return { response: errorText(e), success: false };
-    } finally {
-      if (hasTools) {
-        this.agent.tools = originalTools;
-      }
+      return failed(e);
     }
   }
 
@@ -366,25 +397,12 @@ export class EscalationPipeline {
     try {
       const selectedTools = this.selectToolsHeuristically().slice(0, this.config.heuristicMaxTools);
 
-      const hasTools = 'tools' in this.agent;
-      const originalTools = this.agent.tools;
-      if (hasTools) {
-        this.agent.tools = selectedTools;
-      }
-
-      let response: string;
-      try {
-        response = await this.chat(this.agent, prompt);
-      } finally {
-        if (hasTools) {
-          this.agent.tools = originalTools;
-        }
-      }
-
+      // Without tools of the pipeline to choose from, the agent keeps its own, as in Python.
+      const response = await (this.tools.length > 0 ? this.chatWith(this.agent, prompt, selectedTools) : this.chat(this.agent, prompt));
       this.currentContext?.addStep('heuristic_response', response.slice(0, 100), true);
       return { response, success: true };
     } catch (e) {
-      return { response: errorText(e), success: false };
+      return failed(e);
     }
   }
 
@@ -408,7 +426,7 @@ Respond with numbered steps, then execute them.`;
       this.currentContext?.addStep('planned_response', response.slice(0, 100), true);
       return { response, success: true };
     } catch (e) {
-      return { response: errorText(e), success: false };
+      return failed(e);
     }
   }
 
@@ -439,20 +457,23 @@ Respond with numbered steps, then execute them.`;
 
       let response: string;
       if (this.autonomousRunner) {
-        response = coerceText(await this.autonomousRunner(prompt, this.currentContext ?? new StageContext({ stage: EscalationStage.AUTONOMOUS, prompt })));
+        response = coerceText(await this.autonomousRunner(
+          prompt, this.currentContext ?? new StageContext({ stage: EscalationStage.AUTONOMOUS, prompt }), this.runSignal));
       } else {
         const autonomousPrompt = `You are in autonomous mode. Complete this task thoroughly:
 ${prompt}
 
 Use all available tools as needed. Verify your work before completing.`;
-        response = await this.chat(this.agent as EscalationAgent, autonomousPrompt);
+        const run = await this.runUntilDone(this.agent as EscalationAgent, autonomousPrompt);
+        if (run?.error) return { response: run.output, success: false, error: run.error };
+        response = run ? run.output : await this.chat(this.agent as EscalationAgent, autonomousPrompt);
       }
 
       this.currentContext?.addStep('autonomous_response', response.slice(0, 100), true);
       this.doomDetector.markProgress('autonomous_complete');
       return { response, success: true };
     } catch (e) {
-      return { response: errorText(e), success: false };
+      return failed(e);
     }
   }
 
@@ -518,8 +539,66 @@ Use all available tools as needed. Verify your work before completing.`;
 
   /** `agent.chat` may be sync or async and may return a non-string. */
   private async chat(agent: EscalationAgent, prompt: string): Promise<string> {
-    return coerceText(await agent.chat(prompt));
+    return coerceText(await (supportsRunScope(agent) ? (agent as SdkAgent).chat(prompt, undefined, this.runSignal) : agent.chat(prompt)));
   }
+
+  /** One turn that may use `tools` only. */
+  private async chatWith(agent: EscalationAgent, prompt: string, tools: unknown[]): Promise<string> {
+    // The SDK's Agent takes the tools of a single call; its own list has another form.
+    if (supportsRunScope(agent)) return (agent as SdkAgent).chat(prompt, undefined, this.runSignal, { tools });
+    if (!('tools' in agent)) return this.chat(agent, prompt);
+    const originalTools = agent.tools;
+    agent.tools = tools;
+    try {
+      return await this.chat(agent, prompt);
+    } finally {
+      agent.tools = originalTools;
+    }
+  }
+
+  /** The autonomous stage of an `Agent`: turn after turn until the task is done or a limit is reached. */
+  private async runUntilDone(agent: EscalationAgent, autonomousPrompt: string): Promise<{ output: string; error?: string } | undefined> {
+    if (!supportsRunScope(agent)) return undefined;
+    const { runAutonomousLoop } = await import('../agent/autonomous-run');
+    const { maxSteps, maxTimeSeconds, maxTokens, maxIdenticalActions } = this.config;
+    const ctx = this.currentContext;
+    const host = (agent as SdkAgent).runHost();
+    let last = '';
+    const result = await runAutonomousLoop(
+      { ...host, turn: async (...args) => (last = await host.turn(...args)) },
+      autonomousPrompt,
+      {
+        maxIterations: maxSteps,
+        timeoutSeconds: Math.max(0.001, maxTimeSeconds - (Date.now() - this.startedAt) / 1000),
+        signal: this.runSignal,
+      },
+      {
+        stage: 'autonomous',
+        repeatedAnswerIsFinal: true,
+        throwErrors: true,
+        config: { maxTokens: Math.max(0, maxTokens - (ctx?.tokensUsed ?? 0)), doomLoopThreshold: maxIdenticalActions },
+      },
+    );
+    if (ctx) for (const { toolCalls } of result.actions) ctx.toolCalls += toolCalls;
+    if (result.success) return { output: result.output };
+    // A run that hits a limit still has the answer of its last turn.
+    return {
+      output: last || result.output,
+      error: result.output !== last ? result.output : `Stopped before the task was done (${result.completionReason})`,
+    };
+  }
+
+  /** Tokens the agent has used so far; 0 for an agent that does not count them. */
+  private tokensUsed(): number {
+    const usage = (this.agent as Partial<SdkAgent> | null)?.costSummary;
+    return usage ? usage.tokensIn + usage.tokensOut : 0;
+  }
+}
+
+/** A failed stage. The next one is tried, unless the run was cancelled. */
+function failed(error: unknown): StageExecutionResult {
+  const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
+  return { response: errorText(error), success: false, cancelled: name === 'AbortError' || code === 'CANCELLED' };
 }
 
 function coerceText(value: unknown): string {

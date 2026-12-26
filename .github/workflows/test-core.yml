@@ -17,7 +17,7 @@ on:
       # Python tests compare the gateway event types on the wire.
       - 'src/praisonai-ts/src/gateway/index.ts'
       - 'scripts/check_helm_charts.sh'
-      - 'scripts/check_c1[234]_*_imports.sh'
+      - 'scripts/check_c10_c14_imports.sh'
       - 'pyproject.toml'
       - '.github/workflows/test-core.yml'
       - '.github/workflows/agents-suite.yml'
@@ -54,52 +54,26 @@ jobs:
   agents-suite:
     uses: ./.github/workflows/agents-suite.yml
 
-  test-core-collect:
-    name: test-core-collect
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - name: Install UV
-      run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-    - name: Install dependencies
-      run: uv pip install --system duckduckgo_search pytest pytest-asyncio pytest-timeout pytest-xdist
-    - uses: ./.github/actions/install-monorepo-packages
-      with:
-        use-uv: "true"
-        agents-extras: ".[knowledge]"
-        wrapper-extras: ".[ui,gradio,api,agentops,google,openai,anthropic,cohere,chat,code,realtime,call,crewai,autogen]"
-    - name: Verify unit test collection
-      shell: bash
-      run: |
-        set -euo pipefail
-        cd src/praisonai
-        python -m pytest tests/unit/ \
-          -m "not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
-          --ignore=tests/fixtures \
-          --collect-only -q --disable-warnings
-
   test-core-unit:
     name: test-core (${{ matrix.shard }})
-    needs: test-core-collect
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      UNIT_MARKERS: >-
+        not slow and not network and not local_service
+        and not provider_anthropic and not provider_google and not provider_ollama
+        and not provider_grok_xai and not provider_groq and not provider_cohere
+      UNIT_ARGS: >-
+        -q --tb=line --disable-warnings
+        --timeout=60 -n 4 --dist loadfile --durations=10
+        --ignore=tests/fixtures
+        --ignore=tests/e2e
+        --ignore=tests/live
+        --ignore=tests/unit/test_langflow_components.py
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: cli
-            paths: >-
-              tests/unit/cli/
-              tests/unit/tui/
           - shard: code
             workdir: src/praisonai-code
             paths: tests/unit/
@@ -108,31 +82,8 @@ jobs:
             paths: tests/unit/
             pythonpath: >-
               ${{ github.workspace }}/src/praisonai-agents:${{ github.workspace }}/src/praisonai-code
-          - shard: train
-            workdir: src/praisonai-train
-            paths: >-
-              tests/unit/train/ tests/unit/data/ tests/unit/test_*.py
-            pythonpath: >-
-              ${{ github.workspace }}/src/praisonai-agents:${{ github.workspace }}/src/praisonai-code
-          - shard: mcp
-            workdir: src/praisonai-mcp
-            paths: >-
-              tests/mcp_server/
-              tests/unit/test_connectors_cli.py
-            pythonpath: >-
-              ${{ github.workspace }}/src/praisonai-agents
-          - shard: sandbox
-            workdir: src/praisonai-sandbox
-            paths: >-
-              tests/
-            pythonpath: >-
-              ${{ github.workspace }}/src/praisonai-agents
-          - shard: deploy
-            workdir: src/praisonai-deploy
-            paths: >-
-              tests/
-            pythonpath: >-
-              ${{ github.workspace }}/src/praisonai-agents
+          # Every small suite in turn, so they share one runner and one install.
+          - shard: packages
           - shard: subdirs
           - shard: root
     steps:
@@ -160,32 +111,15 @@ jobs:
         npm install --prefix "$RUNNER_TEMP/parity-ts" --no-audit --no-fund typescript@5.7.3
         echo "PARITY_TS_NODE_MODULES=$RUNNER_TEMP/parity-ts/node_modules" >> "$GITHUB_ENV"
     - name: Run unit shard
+      if: matrix.shard != 'packages'
       shell: bash
       run: |
         set -euo pipefail
         WORKDIR="${{ matrix.workdir || 'src/praisonai' }}"
-        if [ "$WORKDIR" = "src/praisonai-sandbox" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/check_c13_sandbox_imports.sh"
-        fi
-        if [ "$WORKDIR" = "src/praisonai-deploy" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/check_c14_deploy_imports.sh"
-        fi
-        if [ "$WORKDIR" = "src/praisonai-mcp" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/check_c12_mcp_imports.sh"
-        fi
         cd "$WORKDIR"
         if [ -n "${{ matrix.pythonpath || '' }}" ]; then
           export PYTHONPATH="${{ matrix.pythonpath }}:${PYTHONPATH:-}"
         fi
-        PYTEST_ARGS=(
-          -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere"
-          -q --tb=line --disable-warnings
-          --timeout=60 -n 2 --dist loadfile --durations=10
-          --ignore=tests/fixtures
-          --ignore=tests/e2e
-          --ignore=tests/live
-          --ignore=tests/unit/test_langflow_components.py
-        )
         shopt -s nullglob
         case "${{ matrix.shard }}" in
           root)
@@ -213,44 +147,51 @@ jobs:
           echo "No tests matched the ${{ matrix.shard }} shard" >&2
           exit 1
         fi
-        python -m pytest "${TESTS[@]}" "${PYTEST_ARGS[@]}"
+        python -m pytest "${TESTS[@]}" -m "$UNIT_MARKERS" $UNIT_ARGS
 
-    - name: Verify the aitrain CLI alias
-      if: matrix.shard == 'train'
-      working-directory: src/aitrain
-      run: python -m pytest tests/ -q
-
-  test-core-integration:
-    name: test-core-integration
-    needs: test-core-collect
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - name: Install UV
-      run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-    - name: Install dependencies
-      run: uv pip install --system duckduckgo_search pytest pytest-asyncio pytest-timeout
-    - uses: ./.github/actions/install-monorepo-packages
-      with:
-        use-uv: "true"
-        agents-extras: ".[knowledge]"
-        wrapper-extras: ".[ui,gradio,api,agentops,google,openai,anthropic,cohere,chat,code,realtime,call,crewai,autogen]"
-    - name: Run integration tests
+    - name: Run the small packages
+      if: matrix.shard == 'packages'
       shell: bash
       run: |
         set -euo pipefail
-        cd src/praisonai
-        python -m pytest tests/integration/ \
-          -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+        SRC="$GITHUB_WORKSPACE/src"
+        FAILED=()
+
+        # suite <name> <workdir> <command...>
+        # A failing suite is recorded and the next one still runs. Each gets an
+        # empty home, because the cli tests leave config and sessions in theirs.
+        suite() {
+          local name="$1" dir="$2"
+          shift 2
+          echo "=== $name ($dir) ==="
+          if (cd "$dir" && HOME="$(mktemp -d -p "$RUNNER_TEMP")" "$@"); then
+            echo "=== $name passed ==="
+          else
+            FAILED+=("$name")
+            echo "::error title=$name failed::$name: ${dir#"$GITHUB_WORKSPACE"/}/tests/ failed"
+          fi
+        }
+        unit() {
+          python -m pytest "$@" -m "$UNIT_MARKERS" $UNIT_ARGS
+        }
+        gated() {
+          bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" "$1" && unit "${@:2}"
+        }
+        train() {
+          shopt -s nullglob
+          PYTHONPATH="$SRC/praisonai-agents:$SRC/praisonai-code:${PYTHONPATH:-}" \
+            unit tests/unit/train/ tests/unit/data/ tests/unit/test_*.py
+        }
+
+        suite cli "$SRC/praisonai" unit tests/unit/cli/ tests/unit/tui/
+        suite train "$SRC/praisonai-train" train
+        suite aitrain "$SRC/aitrain" python -m pytest tests/ -q
+        suite mcp "$SRC/praisonai-mcp" \
+          gated mcp tests/mcp_server/ tests/unit/test_connectors_cli.py
+        suite sandbox "$SRC/praisonai-sandbox" gated sandbox tests/
+        suite deploy "$SRC/praisonai-deploy" gated deploy tests/
+        suite integration "$SRC/praisonai" \
+          python -m pytest tests/integration/ -m "$UNIT_MARKERS" \
           -q --tb=line --disable-warnings \
           --timeout=120 \
           --ignore=tests/fixtures \
@@ -258,6 +199,21 @@ jobs:
           --ignore=tests/live \
           --ignore=tests/integration/test_tracker_complex_tasks.py \
           --ignore=tests/integration/test_serve_integration.py
+
+        if (( ${#FAILED[@]} > 0 )); then
+          echo "Failed: ${FAILED[*]}" >&2
+          exit 1
+        fi
+
+    - name: Verify unit test collection
+      if: ${{ !cancelled() && matrix.shard == 'root' }}
+      timeout-minutes: 5
+      working-directory: src/praisonai
+      run: |
+        python -m pytest tests/unit/ \
+          -m "not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+          --ignore=tests/fixtures \
+          --collect-only -q --disable-warnings
 
   helm-charts:
     name: helm-charts
@@ -279,7 +235,7 @@ jobs:
 
   test-core:
     name: test-core
-    needs: [agents-suite, test-core-collect, test-core-unit, test-core-integration, helm-charts]
+    needs: [agents-suite, test-core-unit, helm-charts]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -289,12 +245,10 @@ jobs:
       run: |
         set -euo pipefail
         agents='${{ needs.agents-suite.result }}'
-        collect='${{ needs.test-core-collect.result }}'
         unit='${{ needs.test-core-unit.result }}'
-        integration='${{ needs.test-core-integration.result }}'
         helm='${{ needs.helm-charts.result }}'
-        echo "agents=$agents collect=$collect unit=$unit integration=$integration helm=$helm"
-        if [ "$agents" != "success" ] || [ "$collect" != "success" ] || [ "$unit" != "success" ] || [ "$integration" != "success" ] || [ "$helm" != "success" ]; then
+        echo "agents=$agents unit=$unit helm=$helm"
+        if [ "$agents" != "success" ] || [ "$unit" != "success" ] || [ "$helm" != "success" ]; then
           echo "Core Tests failed"
           exit 1
         fi

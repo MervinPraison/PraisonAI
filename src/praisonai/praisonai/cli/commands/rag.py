@@ -49,6 +49,54 @@ def rag_profiler(enabled: bool, profile_out: Optional[Path], profile_top: int = 
         yield profile_data
 
 
+def _index_sources(console, knowledge, sources: List[str], collection: str, scope: dict) -> None:
+    """Add each source and print what was stored. Exits with 1 unless every source was stored in full."""
+    from rich.markup import escape
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+
+    failed = []
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        for source in sources:
+            task = progress.add_task(f"Indexing {source}...", total=None)
+            try:
+                result = knowledge.add(source, **scope)
+                count = len(result.get("results", [])) if isinstance(result, dict) else 0
+                if count:
+                    if result.get("failed_chunks") or result.get("errors"):
+                        failed.append(source)
+                        console.print(
+                            f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
+                            "but some files or chunks failed"
+                        )
+                    else:
+                        console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
+                else:
+                    # Zero chunks is not success. Knowledge swallows per-file
+                    # failures, so this is the only place a user can be told
+                    # nothing was actually stored.
+                    failed.append(source)
+                    console.print(
+                        f"[yellow]![/yellow] Indexed nothing from {source} "
+                        "(no supported files, or every file failed)"
+                    )
+            except Exception as e:
+                failed.append(source)
+                console.print(f"[red]✗[/red] Failed to index {source}: {escape(str(e))}")
+            progress.remove_task(task)
+
+    if failed:
+        console.print(
+            f"\n[bold red]Indexing finished with {len(failed)} "
+            f"failed source(s)[/bold red] Collection: {collection}"
+        )
+        raise typer.Exit(1)
+
+
 @app.command("index")
 def rag_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
@@ -77,7 +125,6 @@ def rag_index(
         praisonai rag index ./docs --profile --profile-out ./profile.json
     """
     from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn
     
     console = Console()
     
@@ -116,49 +163,7 @@ def rag_index(
 
             # Initialize Knowledge
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            failed = []
-            
-            # Index sources
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                console=console,
-                transient=True,
-            ) as progress:
-                for source in sources:
-                    task = progress.add_task(f"Indexing {source}...", total=None)
-                    try:
-                        result = knowledge.add(source, **scope)
-                        count = len(result.get("results", [])) if isinstance(result, dict) else 0
-                        if count:
-                            if result.get("failed_chunks") or result.get("errors"):
-                                failed.append(source)
-                                console.print(
-                                    f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
-                                    "but some files or chunks failed"
-                                )
-                            else:
-                                console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
-                        else:
-                            # Zero chunks is not success. Knowledge swallows per-file
-                            # failures, so this is the only place a user can be told
-                            # nothing was actually stored.
-                            failed.append(source)
-                            console.print(
-                                f"[yellow]![/yellow] Indexed nothing from {source} "
-                                "(no supported files, or every file failed)"
-                            )
-                    except Exception as e:
-                        failed.append(source)
-                        console.print(f"[red]✗[/red] Failed to index {source}: {e}")
-                    progress.remove_task(task)
-            
-            if failed:
-                console.print(
-                    f"\n[bold red]Indexing finished with {len(failed)} "
-                    f"failed source(s)[/bold red] Collection: {collection}"
-                )
-                raise typer.Exit(1)
+            _index_sources(console, knowledge, sources, collection, scope)
             console.print(f"\n[bold green]Indexing complete![/bold green] Collection: {collection}")
             if profile_data:
                 profile_data["command"] = "rag index"

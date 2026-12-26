@@ -129,6 +129,68 @@ def test_registered_provider_receives_no_none_api_key(monkeypatch):
     assert "api_key" not in cfg or cfg["api_key"]
 
 
+def _register_capture(seen):
+    from praisonai.llm import register_llm_provider
+
+    class MistralLikeProvider:
+        provider_id = "mistralish"
+
+        def __init__(self, model_id, config=None):
+            self.model_id = model_id
+            seen["config"] = config
+
+        def get_client(self):
+            return "ok"
+
+    register_llm_provider("mistralish", MistralLikeProvider, override=True)
+
+
+def test_registered_provider_does_not_receive_openai_defaults(monkeypatch):
+    """Without a configured endpoint, OpenAI's key and URL stay with OpenAI."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    from praisonai.inc.models import PraisonAIModel
+
+    seen = {}
+    _register_capture(seen)
+    assert PraisonAIModel(model="mistralish/large").get_model() == "ok"
+    assert not seen["config"]
+
+
+def test_registered_provider_keeps_configured_endpoint(monkeypatch):
+    """An OpenAI-compatible endpoint from the environment is still forwarded."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local")
+    monkeypatch.setenv("OPENAI_API_BASE", "http://localhost:8000/v1")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    from praisonai.inc.models import PraisonAIModel
+
+    seen = {}
+    _register_capture(seen)
+    PraisonAIModel(model="mistralish/large").get_model()
+    assert seen["config"] == {"api_key": "sk-local", "base_url": "http://localhost:8000/v1"}
+
+
+def test_registered_provider_receives_explicit_settings(monkeypatch):
+    """Explicit api_key, api_key_var and base_url are still forwarded."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    monkeypatch.setenv("MISTRALISH_API_KEY", "mk-1")
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    from praisonai.inc.models import PraisonAIModel
+
+    seen = {}
+    _register_capture(seen)
+    PraisonAIModel(
+        model="mistralish/large", api_key_var="MISTRALISH_API_KEY",
+        base_url="https://api.example.test/v1",
+    ).get_model()
+    assert seen["config"] == {"api_key": "mk-1", "base_url": "https://api.example.test/v1"}
+
+    PraisonAIModel(model="mistralish/large", api_key="explicit").get_model()
+    assert seen["config"] == {"api_key": "explicit"}
+
+
 def test_unregistered_unknown_provider_still_requires_openai_key(monkeypatch):
     """Unknown, unregistered providers keep the historical OpenAI-key error."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

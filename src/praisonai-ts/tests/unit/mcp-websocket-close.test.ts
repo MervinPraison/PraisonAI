@@ -14,7 +14,7 @@ class MockWebSocket extends EventEmitter {
     }
 }
 
-jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }), { virtual: true });
+jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }));
 
 async function boundedOutcome(pending: Promise<unknown>): Promise<unknown> {
     let timer: ReturnType<typeof setTimeout> | undefined;

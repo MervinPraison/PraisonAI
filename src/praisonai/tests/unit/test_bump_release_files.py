@@ -2,9 +2,14 @@
 
 import importlib.util
 import json
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "bump_and_release.py"
 
@@ -49,10 +54,37 @@ def test_agents_pin_left_alone_without_agents_version(bump, tmp_path):
     assert '"praisonaiagents==0.0.92"' in (tmp_path / "docker/README.md").read_text()
 
 
+def test_release_raises_the_core_minimum_in_readmes_too(tmp_path):
+    workflow = yaml.safe_load((SCRIPT.parents[3] / ".github/workflows/pypi-release.yml").read_text())
+    step = next(
+        step for job in workflow["jobs"].values() for step in job["steps"]
+        if step.get("name") == "Raise the praisonaiagents minimum of the small packages"
+    )
+    core = tmp_path / "src/praisonai-agents"
+    core.mkdir(parents=True)
+    (core / "pyproject.toml").write_text('version = "1.10.0"\n')
+    for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
+        package = tmp_path / f"src/praisonai-{name}"
+        package.mkdir()
+        (package / "pyproject.toml").write_text('dependencies = ["praisonaiagents>=1.9.3"]\n')
+        (package / "README.md").write_text("Requires `praisonaiagents>=1.9.3`. With rooms\n")
+
+    flags = json.dumps({"skip_train": "true"})
+    env = {**os.environ, "AGENTS_VERSION": "1.10.0", "FLAGS": flags}
+    subprocess.run([sys.executable, "-"], input=re.search(r"<<'PY'\n(.*?)\nPY", step["run"], re.S)[1],
+                   text=True, cwd=tmp_path, env=env, check=True)
+
+    bot, train = tmp_path / "src/praisonai-bot", tmp_path / "src/praisonai-train"
+    assert (bot / "pyproject.toml").read_text() == 'dependencies = ["praisonaiagents>=1.10.0"]\n'
+    assert (bot / "README.md").read_text() == "Requires `praisonaiagents>=1.10.0`. With rooms\n"
+    assert "1.9.3" in (train / "README.md").read_text()  # already published, so left alone
+
+
 def test_release_stages_the_new_files():
     text = SCRIPT.read_text()
     assert '"src/praisonai/server.json",' in text
     assert '"docker/README.md",' in text
+    assert '"src/praisonai-bot/README.md",' in text
 
 
 def test_repo_server_json_matches_wrapper_version():

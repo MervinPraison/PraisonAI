@@ -11,7 +11,7 @@ async function main() {
   const contentGuardrail = new LLMGuardrail({
     name: "ContentSafety",
     criteria: "Content must be professional, non-offensive, and factually accurate",
-    llm: "gpt-4o-mini",
+    llm: "gpt-6-luna",
     threshold: 0.7,
     verbose: true
   });

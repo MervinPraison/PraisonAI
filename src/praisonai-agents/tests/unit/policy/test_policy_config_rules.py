@@ -5,6 +5,7 @@ import json
 import pytest
 
 from praisonaiagents.policy import (
+    Policy,
     PolicyAction,
     PolicyConfig,
     PolicyEngine,
@@ -71,6 +72,18 @@ def test_learned_allow_never_overrides_a_deny_policy(tmp_path):
     assert engine.check_tool("read_file").allowed is True
 
 
+@pytest.mark.parametrize("priority", [5, 0, -1])
+def test_inline_allow_never_overrides_a_deny_policy(priority):
+    engine = PolicyEngine(PolicyConfig(rules=[
+        {"action": "allow", "resource": "tool:*"},
+    ]))
+    engine.add_policy(Policy(name="p", priority=priority, rules=[
+        PolicyRule(action="deny", resource="tool:run_shell"),
+    ]))
+    assert engine.check_tool("run_shell").allowed is False
+    assert engine.check_tool("read_file").allowed is True
+
+
 @pytest.mark.parametrize("rule", [
     {"action": "allow", "resouce": "tool:read_file"},
     {"action": "allow", "resource": ""},
@@ -103,3 +116,17 @@ def test_rule_action_may_be_a_string(action, allowed):
 def test_unknown_rule_action_is_rejected():
     with pytest.raises(ValueError, match="dney"):
         PolicyRule(action="dney", resource="tool:read_file")
+
+
+def test_documented_agent_usage_is_enforced():
+    """The example in the PolicyConfig docstring runs as written and its rules apply."""
+    import textwrap
+
+    from praisonaiagents import Agent
+
+    agent = Agent(name="Assistant")
+    example = textwrap.dedent(PolicyConfig.__doc__.split("Usage::")[1])
+    exec(example, {"agent": agent, "PolicyConfig": PolicyConfig, "PolicyEngine": PolicyEngine})
+
+    assert agent.policy.check_tool("rm notes").allowed is False
+    assert agent.policy.check_tool("pip list").allowed is True

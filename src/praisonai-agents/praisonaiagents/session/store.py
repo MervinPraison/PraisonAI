@@ -24,10 +24,11 @@ try:
 except ImportError:
     _HAS_FCNTL = False
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..paths import get_sessions_dir
 
@@ -464,6 +465,45 @@ class SessionData:
             start += 1
         return messages[start:]
 
+    @staticmethod
+    def _recent_conversation(
+        messages: List["SessionMessage"], limit: Optional[int]
+    ) -> Tuple[List["SessionMessage"], int]:
+        """The last ``limit`` messages to resume from, and the index of the first.
+
+        Tool calls and results do not count, or a few tool calls would push the
+        user's messages out. They are kept as whole exchanges, newest first, up
+        to ``limit`` messages of their own, so the request stays bounded. A
+        history that had to be cut starts at a user message.
+        """
+        if not limit or len(messages) <= limit:
+            return messages, 0
+        kept: List[int] = []
+        unit: List[int] = []  # a message, or tool results up to their call
+        texts, room, cut = 0, limit, False
+        for i in range(len(messages) - 1, -1, -1):
+            row = messages[i]
+            is_call = bool(row.tool_calls)
+            if row.role != "tool" and not is_call and texts == limit:
+                cut = True
+                break
+            unit.append(i)
+            if row.role == "tool":
+                continue
+            if not is_call:
+                texts += 1
+            elif len(unit) <= room:
+                room -= len(unit)
+            else:
+                room, unit = 0, []
+            kept += unit
+            unit = []
+        kept.reverse()
+        if cut:
+            first = next((n for n, i in enumerate(kept) if messages[i].role == "user"), 0)
+            kept = kept[first:]
+        return [messages[i] for i in kept], kept[0] if kept else len(messages)
+
     def get_chat_history(self, max_messages: Optional[int] = None) -> List[Dict[str, str]]:
         """
         Get chat history in LLM-compatible format.
@@ -508,29 +548,31 @@ class SessionData:
         messages appended *after* compaction (the retained tail). Falls back to
         the full raw history when no checkpoint is present, keeping pre-existing
         sessions fully backward compatible.
+
+        ``max_messages`` counts the conversation and the summary. Tool calls and
+        results come on top, at most ``max_messages`` of them.
         """
         return self._working_history_with_start(max_messages)[0]
 
     def _working_history_with_start(self, max_messages):
         checkpoint = self.last_compaction
         if checkpoint is None:
-            history = self.get_chat_history(max_messages)
-            return history, len(self.messages) - len(history)
+            recent, start = self._recent_conversation(self.messages, max_messages)
+            return [m.to_llm_message() for m in recent], start
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
         systems = checkpoint._retained_systems(self.messages)
-        tail = self.messages[index:]
+        tail, start = self.messages[index:], index
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
-            tail = tail[-budget:] if budget else []
-            remaining = budget - len(tail)
+            tail, start = self._recent_conversation(tail, budget) if budget else ([], len(tail))
+            start += index
+            remaining = budget - sum(m.role != "tool" and not m.tool_calls for m in tail)
             systems = systems[-remaining:] if remaining else []
-            while tail and tail[0].role == "tool":
-                tail = tail[1:]  # omit a result if its initiating call was trimmed
         history = [m.to_llm_message() for m in systems]
         history.append(checkpoint.as_message())
         history.extend(m.to_llm_message() for m in tail)
-        return history, len(self.messages) - len(tail)
+        return history, start
 
 class FileLock:
     """
@@ -1165,39 +1207,36 @@ class DefaultSessionStore:
         corruption reset becomes a recorded non-outcome. Fully guarded and a
         no-op when no such hook is registered (zero overhead).
         """
-        try:
-            from ..hooks.registry import get_default_registry
-            from ..hooks.types import HookEvent
-
-            registry = get_default_registry()
-            if not registry.has_hooks(HookEvent.SESSION_PERSIST_FAILED):
-                return
-
-            from ..hooks.events import SessionPersistFailedInput
-            from ..hooks.runner import HookRunner
-
-            event_input = SessionPersistFailedInput(
-                session_id=session_id,
-                cwd=os.getcwd(),
-                event_name=HookEvent.SESSION_PERSIST_FAILED.value,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                role="",
-                content="",
-                error=f"corrupt session file: {error}",
-                spilled=quarantine_path is not None,
-                spill_path=quarantine_path,
-            )
-            HookRunner(registry).execute_sync(
-                HookEvent.SESSION_PERSIST_FAILED, event_input
-            )
-        except Exception:  # pragma: no cover - observability must never break load
-            logger.debug("SESSION corruption hook failed", exc_info=True)
+        self._fire_persist_failed_hook(
+            session_id,
+            SessionMessage(role="", content=""),
+            f"corrupt session file: {error}",
+            quarantine_path,
+            failure_log="SESSION corruption hook failed",
+        )
 
     def _report_unreadable_session(self, session_id: str, filepath: str, error: Exception) -> None:
         """Report decode failures during scans without modifying the source file."""
         if isinstance(error, (UnicodeDecodeError, json.JSONDecodeError)):
             logger.warning("Skipping unreadable session file %s: %s", filepath, error)
             self._fire_corruption_hook(session_id, str(error), None)
+
+    def _iter_session_files(self) -> Iterator[tuple[str, Dict[str, Any]]]:
+        """Yield ``(file name without .json, data)`` for every readable session.
+
+        Unreadable files are reported and skipped; directory read errors propagate.
+        """
+        for filename in os.listdir(self.session_dir):
+            if not filename.endswith(".json"):
+                continue
+            filepath = os.path.join(self.session_dir, filename)
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
+                self._report_unreadable_session(filename[:-5], filepath, exc)
+                continue
+            yield filename[:-5], data
 
     def _dump_session_json(self, data: Any, stream) -> None:
         """Write durable JSON; subclasses can format private storage records.
@@ -1312,6 +1351,7 @@ class DefaultSessionStore:
         message: "SessionMessage",
         error: str,
         spill_path: Optional[str],
+        failure_log: str = "SESSION_PERSIST_FAILED hook failed",
     ) -> None:
         """Emit SESSION_PERSIST_FAILED so a silent failure is observable.
 
@@ -1345,7 +1385,7 @@ class DefaultSessionStore:
                 HookEvent.SESSION_PERSIST_FAILED, event_input
             )
         except Exception:  # pragma: no cover - observability must never break persistence
-            logger.debug("SESSION_PERSIST_FAILED hook failed", exc_info=True)
+            logger.debug(failure_log, exc_info=True)
 
     def _on_write_failure(
         self, session_id: str, messages: List["SessionMessage"], error: str
@@ -1627,6 +1667,39 @@ class DefaultSessionStore:
         # Local write succeeded → mirror the new record (non-blocking, off the
         # lock). A mirror outage never reaches here as a failure (Issue #3646).
         self._mirror_append(session_id, [message])
+        return True
+
+    def _append_messages(
+        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
+    ) -> bool:
+        """Append message dicts and merge run stats in one write; False if nothing was written."""
+        now = time.time()
+        rows = [
+            SessionMessage(
+                role=message["role"],
+                content=message.get("content") or "",
+                # Spill recovery and the mirror tell rows apart by timestamp.
+                timestamp=now + index * 1e-6,
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+            )
+            for index, message in enumerate(messages)
+        ]
+
+        return self._append_rows(session_id, rows, metadata, error_label="add messages to session")
+
+    def _append_rows(
+        self, session_id: str, rows: List["SessionMessage"],
+        metadata: Optional[Dict[str, Any]] = None, *, error_label: str,
+    ) -> bool:
+        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows."""
+        def _apply(session: SessionData) -> None:
+            session.messages.extend(rows)
+            self._merge_metadata(session, metadata or {})
+
+        if not self._modify_session_locked(session_id, _apply, error_label=error_label):
+            return False
+        self._mirror_append(session_id, rows)
         return True
 
     def _mirror_append(
@@ -2137,17 +2210,19 @@ class DefaultSessionStore:
         if not fields:
             return True
 
-        def _apply(session: SessionData) -> None:
-            for key, value in fields.items():
-                if value is None:
-                    continue
-                session.metadata[key] = value
-                if key in ("agent_id", "agent_name", "user_id"):
-                    setattr(session, key, value)
-
         return self._modify_session_locked(
-            session_id, _apply, error_label="update session metadata"
+            session_id, lambda session: self._merge_metadata(session, fields),
+            error_label="update session metadata",
         )
+
+    @staticmethod
+    def _merge_metadata(session: SessionData, fields: Dict[str, Any]) -> None:
+        for key, value in fields.items():
+            if value is None:
+                continue
+            session.metadata[key] = value
+            if key in ("agent_id", "agent_name", "user_id"):
+                setattr(session, key, value)
 
     def merge_session_metadata_map(
         self, session_id: str, key: str, updates: Dict[str, Any],
@@ -2221,48 +2296,42 @@ class DefaultSessionStore:
             logger.error(f"Failed to delete session {session_id}: {e}")
             return False
     
+    @staticmethod
+    def _session_row(data: Dict[str, Any], default_id: str) -> Dict[str, Any]:
+        """Build the ``list_sessions`` entry for one stored session."""
+        meta = data.get("metadata") or {}
+        session_id = data.get("session_id", default_id)
+        return {
+            "session_id": session_id,
+            "id": session_id,
+            "agent_name": data.get("agent_name"),
+            # Human-readable title set via `session rename` /
+            # `/rename` (Issue #3737); None when never renamed.
+            "title": meta.get("title"),
+            "agent_id": data.get("agent_id") or meta.get("agent_id"),
+            "source": data.get("source") or meta.get("source"),
+            # Surface parentage so callers can distinguish root
+            # sessions from sub-agent/forked children (Issue #2655).
+            "parent_id": data.get("parent_id") or meta.get("parent_id"),
+            "parent_session_id": data.get("parent_session_id") or meta.get("parent_session_id"),
+            # Surface the agent_key tag written by Session._save_agent_chat_histories
+            # so bulk restore resolves it exactly (no prefix-parse ambiguity).
+            "agent_key": data.get("agent_key") or meta.get("agent_key"),
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+            "message_count": len(data.get("messages", [])),
+            "model": data.get("model") or data.get("llm") or meta.get("model"),
+            "total_tokens": data.get("total_tokens") or data.get("token_count") or meta.get("total_tokens"),
+            "cost": data.get("cost") or meta.get("cost"),
+            # Per-tool outcome tally for `usage --by tool` (Issue #6158).
+            "tool_stats": meta.get("tool_stats"),
+        }
+
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """List sessions with metadata; directory read errors propagate."""
         sessions = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        sessions.append({
-                            "session_id": data.get("session_id", filename[:-5]),
-                            "id": data.get("session_id", filename[:-5]),
-                            "agent_name": data.get("agent_name"),
-                            # Human-readable title set via `session rename` /
-                            # `/rename` (Issue #3737); None when never renamed.
-                            "title": (data.get("metadata") or {}).get("title"),
-                            "agent_id": data.get("agent_id") or (data.get("metadata") or {}).get("agent_id"),
-                            "source": data.get("source") or (data.get("metadata") or {}).get("source"),
-                            # Surface parentage so callers can distinguish root
-                            # sessions from sub-agent/forked children (Issue #2655).
-                            "parent_id": data.get("parent_id") or (data.get("metadata") or {}).get("parent_id"),
-                            "parent_session_id": data.get("parent_session_id") or (data.get("metadata") or {}).get("parent_session_id"),
-                            # Surface the agent_key tag written by Session._save_agent_chat_histories
-                            # so bulk restore resolves it exactly (no prefix-parse ambiguity).
-                            "agent_key": data.get("agent_key") or (data.get("metadata") or {}).get("agent_key"),
-                            "created_at": data.get("created_at"),
-                            "updated_at": data.get("updated_at"),
-                            "message_count": len(data.get("messages", [])),
-                            "model": data.get("model") or data.get("llm") or (data.get("metadata") or {}).get("model"),
-                            "total_tokens": data.get("total_tokens") or data.get("token_count") or (data.get("metadata") or {}).get("total_tokens"),
-                            "cost": data.get("cost") or (data.get("metadata") or {}).get("cost"),
-                            # Per-tool outcome tally for `usage --by tool` (Issue #6158).
-                            "tool_stats": (data.get("metadata") or {}).get("tool_stats"),
-                        })
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for stem, data in self._iter_session_files():
+            sessions.append(self._session_row(data, stem))
         
         # Sort by updated_at descending
         sessions.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
@@ -2283,22 +2352,9 @@ class DefaultSessionStore:
             List of session IDs belonging to the specified agent
         """
         session_ids = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("agent_name") == agent_name:
-                            session_ids.append(data.get("session_id", filename[:-5]))
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for stem, data in self._iter_session_files():
+            if data.get("agent_name") == agent_name:
+                session_ids.append(data.get("session_id", stem))
         
         return session_ids[:limit]
     
@@ -2394,21 +2450,9 @@ class DefaultSessionStore:
         Returns:
             SessionData if found, None otherwise
         """
-        filenames = os.listdir(self.session_dir)
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("gateway_session_id") == gateway_session_id:
-                            return SessionData.from_dict(data)
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for _, data in self._iter_session_files():
+            if data.get("gateway_session_id") == gateway_session_id:
+                return SessionData.from_dict(data)
         
         return None
     
@@ -2425,22 +2469,9 @@ class DefaultSessionStore:
             List of session IDs linked to the gateway agent
         """
         session_ids = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("agent_id") == agent_id:
-                            session_ids.append(data.get("session_id", filename[:-5]))
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for stem, data in self._iter_session_files():
+            if data.get("agent_id") == agent_id:
+                session_ids.append(data.get("session_id", stem))
         
         return session_ids[:limit]
     
@@ -2646,19 +2677,7 @@ class DefaultSessionStore:
         terms = [t for t in needle.split() if t]
         hits: List[tuple] = []
 
-        filenames = os.listdir(self.session_dir)
-
-        for filename in filenames:
-            if not filename.endswith(".json"):
-                continue
-            filepath = os.path.join(self.session_dir, filename)
-            try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                self._report_unreadable_session(filename[:-5], filepath, exc)
-                continue
-
+        for stem, data in self._iter_session_files():
             messages = self._searchable_messages(data)
             if not messages:
                 continue
@@ -2707,7 +2726,7 @@ class DefaultSessionStore:
                 total_score *= self.AUTOMATED_DEMOTION
 
             hit = SessionHit(
-                session_id=data.get("session_id", filename[:-5]),
+                session_id=data.get("session_id", stem),
                 title=self._session_title(data),
                 when=data.get("updated_at") or data.get("created_at"),
                 snippet=self._make_snippet(

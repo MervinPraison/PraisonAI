@@ -170,11 +170,32 @@ describe('observability registry honesty', () => {
       .sort();
     // These are the external integrations that actually post somewhere.
     // Adding a name here without implementing delivery re-introduces the bug.
-    expect(delivering).toEqual(['langfuse', 'langsmith']);
+    expect(delivering).toEqual([
+      'arize', 'axiom', 'braintrust', 'helicone', 'laminar', 'langfuse', 'langsmith', 'langwatch',
+      'maxim', 'scorecard', 'signoz', 'traceloop', 'weave',
+    ]);
   });
 });
 
 describe('LangfuseObservabilityAdapter delivery state', () => {
+  it('is not enabled without both keys, for which its SDK sends nothing', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY } = process.env;
+    delete process.env.LANGFUSE_PUBLIC_KEY;
+    delete process.env.LANGFUSE_SECRET_KEY;
+    try {
+      const { LangfuseObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langfuse'));
+      const adapter = new LangfuseObservabilityAdapter({ name: 'langfuse', apiKey: 'sk' });
+      await adapter.initialize();
+      expect(adapter.isEnabled).toBe(false);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('set LANGFUSE_PUBLIC_KEY.');
+    } finally {
+      if (LANGFUSE_PUBLIC_KEY !== undefined) process.env.LANGFUSE_PUBLIC_KEY = LANGFUSE_PUBLIC_KEY;
+      if (LANGFUSE_SECRET_KEY !== undefined) process.env.LANGFUSE_SECRET_KEY = LANGFUSE_SECRET_KEY;
+      warnSpy.mockRestore();
+    }
+  });
+
   it('is disabled while no client exists and enabled once one does', async () => {
     const { LangfuseObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langfuse'));
     const adapter = new LangfuseObservabilityAdapter();
@@ -222,12 +243,9 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     const patches: any[] = [];
     const client = {
       async post(url: string, body: any) {
-        posts.push({ url, body });
-        return { status: 201 };
-      },
-      async patch(url: string, body: any) {
-        patches.push({ url, body });
-        return { status: 200 };
+        for (const run of body.post) posts.push({ url, body: run });
+        for (const run of body.patch) patches.push({ url, body: run });
+        return { status: 202 };
       }
     };
     return { client, posts, patches };
@@ -265,8 +283,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
       const adapter = new LangSmithObservabilityAdapter();
       // A client whose POST rejects simulates a bad key / network / 4xx.
       (adapter as any).client = {
-        async post() { throw new Error('401 unauthorized'); },
-        async patch() { return { status: 200 }; }
+        async post() { throw new Error('401 unauthorized'); }
       };
       expect(adapter.isEnabled).toBe(true);
       const trace = adapter.startTrace('agent-run', {});
@@ -282,7 +299,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
   it('exports span events into the run payload (OBS-DEL-005)', async () => {
     const { LangSmithObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langsmith'));
     const adapter = new LangSmithObservabilityAdapter();
-    const { client, patches } = makeMockClient();
+    const { client, posts, patches } = makeMockClient();
     (adapter as any).client = client;
     const trace = adapter.startTrace('agent-run', {});
     const span = adapter.startSpan(trace.traceId, 'search', 'tool');
@@ -290,7 +307,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     adapter.endSpan(span.spanId, 'completed');
     adapter.endTrace(trace.traceId, 'completed');
     await adapter.flush();
-    const eventPatch = patches.find(
+    const eventPatch = [...posts, ...patches].find(
       (p: any) => p.body.extra && Array.isArray(p.body.extra.events)
     );
     expect(eventPatch).toBeDefined();
@@ -329,7 +346,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     expect((adapter as any).dottedBySpan.size).toBe(0);
   });
 
-  it('posts a run for the agent root and child spans, and patches on end (OBS-DEL-001/003)', async () => {
+  it('sends a run for the agent root and child spans, then their ends (OBS-DEL-001/003)', async () => {
     const { LangSmithObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langsmith'));
     const adapter = new LangSmithObservabilityAdapter();
     const { client, posts, patches } = makeMockClient();
@@ -339,12 +356,13 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
 
     const trace = adapter.startTrace('agent-run', { task: 'demo' });
     const toolSpan = adapter.startSpan(trace.traceId, 'search', 'tool');
+    await new Promise((resolve) => setImmediate(resolve));
     adapter.endSpan(toolSpan.spanId, 'completed');
     adapter.endTrace(trace.traceId, 'completed');
     await adapter.flush();
 
     // Root run + one child run posted.
-    expect(posts.map(p => p.url)).toEqual(['/runs', '/runs']);
+    expect(posts.map(p => p.url)).toEqual(['/runs/batch', '/runs/batch']);
     const root = posts[0].body;
     const child = posts[1].body;
     expect(root.run_type).toBe('chain');
@@ -400,29 +418,29 @@ describe('observability CLI reports delivery truthfully', () => {
     const { execute } = require('../../../src/cli/commands/observability');
     const { clearAdapterCache } = require('../../../src/observability/adapters');
     clearAdapterCache();
-    process.env.WANDB_API_KEY = 'test-key-not-real';
+    process.env.PATRONUS_API_KEY = 'test-key-not-real';
     try {
-      await execute(['test', 'weave'], { json: true });
+      await execute(['test', 'patronus'], { json: true });
       const out = lastJson();
       expect(out.success).toBe(false);
       expect(out.error.details.delivered).toBe(false);
       expect(out.error.details.status).toBe('not_delivered');
     } finally {
-      delete process.env.WANDB_API_KEY;
+      delete process.env.PATRONUS_API_KEY;
       clearAdapterCache();
     }
   });
 
   it('does not report a non-delivering tool as ready even when its API key is set', async () => {
     const { execute } = require('../../../src/cli/commands/observability');
-    process.env.WANDB_API_KEY = 'test-key-not-real';
+    process.env.PATRONUS_API_KEY = 'test-key-not-real';
     try {
-      await execute(['doctor', 'weave'], { json: true });
+      await execute(['doctor', 'patronus'], { json: true });
       const out = lastJson();
       expect(out.data.delivers).toBe(false);
       expect(out.data.status).toBe('not_implemented');
     } finally {
-      delete process.env.WANDB_API_KEY;
+      delete process.env.PATRONUS_API_KEY;
     }
   });
 
@@ -430,14 +448,53 @@ describe('observability CLI reports delivery truthfully', () => {
     // The pretty path is what a human actually reads; it must not contradict
     // the JSON path by showing a green "Ready" for a tool that sends nothing.
     const { execute } = require('../../../src/cli/commands/observability');
-    process.env.WANDB_API_KEY = 'test-key-not-real';
+    process.env.PATRONUS_API_KEY = 'test-key-not-real';
     try {
-      await execute(['doctor', 'weave'], { output: 'pretty' });
+      await execute(['doctor', 'patronus'], { output: 'pretty' });
       const printed = logSpy.mock.calls.map((c: any[]) => String(c[0])).join('\n');
       expect(printed).toContain('Not Implemented');
       expect(printed).not.toContain('Ready');
     } finally {
-      delete process.env.WANDB_API_KEY;
+      delete process.env.PATRONUS_API_KEY;
+    }
+  });
+
+  it('calls SigNoz ready when it can send, and names only packages that are needed', async () => {
+    const { execute } = require('../../../src/cli/commands/observability');
+    const saved = { ...process.env };
+    const doctor = async (tool: string) => { await execute(['doctor', tool], { json: true }); return lastJson().data; };
+    try {
+      for (const name of ['SIGNOZ_ENDPOINT', 'SIGNOZ_INGESTION_KEY', 'SIGNOZ_ACCESS_TOKEN']) delete process.env[name];
+      expect((await doctor('signoz')).status).toBe('missing_key');
+      process.env.SIGNOZ_ENDPOINT = 'https://ingest.eu.signoz.cloud:443';
+      expect((await doctor('signoz')).status).toBe('missing_key');
+      process.env.SIGNOZ_ENDPOINT = 'http://127.0.0.1:4318';
+      expect(await doctor('signoz')).toMatchObject({ status: 'ready' });
+      expect([(await doctor('signoz')).package, (await doctor('langfuse')).package]).toEqual([undefined, 'langfuse']);
+      logSpy.mockClear();
+      await execute(['doctor', 'signoz'], { output: 'pretty' });
+      expect(logSpy.mock.calls.flat().join('\n')).not.toMatch(/Missing|Package/);
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('does not report a passing test when the backend refused the trace', async () => {
+    const { execute } = require('../../../src/cli/commands/observability');
+    const { clearAdapterCache } = require('../../../src/observability/adapters');
+    clearAdapterCache();
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('', { status: 401 }));
+    try {
+      for (const [tool, key] of [['laminar', 'LMNR_PROJECT_API_KEY'], ['langsmith', 'LANGSMITH_API_KEY']]) {
+        process.env[key] = 'test-key-not-real';
+        await execute(['test', tool], { json: true });
+        delete process.env[key];
+        const out = lastJson();
+        expect([tool, out.success, out.error?.message]).toEqual([tool, false, expect.stringContaining('did not accept it')]);
+      }
+    } finally {
+      fetchSpy.mockRestore();
+      clearAdapterCache();
     }
   });
 

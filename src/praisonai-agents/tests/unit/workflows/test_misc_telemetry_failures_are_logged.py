@@ -6,13 +6,10 @@ these tests pin that, and that a debug record with a traceback is written.
 Two blocks stay silent on purpose and are pinned below.
 """
 
-import ast
 import logging
-from pathlib import Path
 
 import pytest
 
-import praisonaiagents
 from praisonaiagents import Workflow
 from praisonaiagents.task.task import Task
 from praisonaiagents.telemetry import token_collector
@@ -20,6 +17,7 @@ from praisonaiagents.telemetry.token_collector import TokenCollector, TokenMetri
 from praisonaiagents.ui.agui import conversion
 from praisonaiagents.workflows import workflows as workflows_mod
 from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+from tests.source_scan import silent_handlers
 
 _FILES = [
     "telemetry/integration.py",
@@ -40,39 +38,10 @@ _KEPT_SILENT = {
 }
 
 
-def _is_silent_broad(node):
-    if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-            and isinstance(node.body[0], ast.Pass)):
-        return False
-    t = node.type
-    names = ([t.id] if isinstance(t, ast.Name)
-             else [e.id for e in t.elts if isinstance(e, ast.Name)]
-             if isinstance(t, ast.Tuple) else [])
-    return t is None or bool({"Exception", "BaseException"} & set(names))
-
-
-def _silent_broad_handlers(rel):
-    """(file, innermost enclosing function) for each silent broad handler."""
-    path = Path(praisonaiagents.__file__).parent / rel
-    found = set()
-
-    def visit(node, func_name):
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(child, child.name)
-                continue
-            if _is_silent_broad(child):
-                found.add((rel, func_name))
-            visit(child, func_name)
-
-    visit(ast.parse(path.read_text(encoding="utf-8")), "<module>")
-    return found
-
-
 @pytest.mark.parametrize("rel", _FILES)
 def test_only_the_pinned_handlers_stay_silent(rel):
     expected = {k for k in _KEPT_SILENT if k[0] == rel}
-    assert _silent_broad_handlers(rel) == expected
+    assert {(file, function) for file, function, _ in silent_handlers(rel)} == expected
 
 
 def _debug_records(caplog, logger_name):

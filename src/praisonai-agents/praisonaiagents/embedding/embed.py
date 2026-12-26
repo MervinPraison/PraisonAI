@@ -53,6 +53,14 @@ def embedding(
     """
     import litellm
     
+    response = litellm.embedding(**_call_kwargs(
+        input, model, dimensions, encoding_format, timeout, api_key, api_base, metadata, kwargs
+    ))
+    return _to_result(response, model, metadata)
+
+
+def _call_kwargs(input, model, dimensions, encoding_format, timeout, api_key, api_base, metadata, kwargs) -> Dict[str, Any]:
+    """Arguments for litellm.embedding() and litellm.aembedding()."""
     call_kwargs = {
         'model': model,
         'input': input,
@@ -75,8 +83,11 @@ def embedding(
     if metadata:
         call_kwargs['metadata'] = metadata
     
-    response = litellm.embedding(**call_kwargs)
-    
+    return call_kwargs
+
+
+def _to_result(response, model, metadata) -> EmbeddingResult:
+    """Convert a LiteLLM embedding response."""
     embeddings = []
     if hasattr(response, 'data'):
         for item in response.data:
@@ -125,51 +136,10 @@ async def aembedding(
     """
     import litellm
     
-    call_kwargs = {
-        'model': model,
-        'input': input,
-        'encoding_format': encoding_format,
-        'timeout': timeout,
-        # Ollama and others reject encoding_format; let litellm drop what the
-        # provider does not support instead of failing the call.
-        'drop_params': True,
-    }
-    
-    if dimensions:
-        call_kwargs['dimensions'] = dimensions
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = await litellm.aembedding(**call_kwargs)
-    
-    embeddings = []
-    if hasattr(response, 'data'):
-        for item in response.data:
-            if isinstance(item, dict):
-                embeddings.append(item.get('embedding', []))
-            else:
-                embeddings.append(getattr(item, 'embedding', []))
-    
-    usage = None
-    if hasattr(response, 'usage'):
-        usage = {
-            'prompt_tokens': getattr(response.usage, 'prompt_tokens', 0),
-            'total_tokens': getattr(response.usage, 'total_tokens', 0),
-        }
-    
-    return EmbeddingResult(
-        embeddings=embeddings,
-        model=model,
-        usage=usage,
-        metadata=metadata or {},
-    )
+    response = await litellm.aembedding(**_call_kwargs(
+        input, model, dimensions, encoding_format, timeout, api_key, api_base, metadata, kwargs
+    ))
+    return _to_result(response, model, metadata)
 
 
 # Aliases for backwards compatibility and OpenAI naming convention

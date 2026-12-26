@@ -95,7 +95,13 @@ class ACPHandler:
             type=str,
             help="Use named profile from config"
         )
-    
+        parser.add_argument(
+            "--max-tool-calls",
+            type=int,
+            default=None,
+            help="Maximum tool calls per prompt (default: 10)"
+        )
+
     @staticmethod
     def handle(args: argparse.Namespace) -> int:
         """
@@ -155,6 +161,7 @@ class ACPHandler:
                 allow_shell=args.allow_shell,
                 allow_network=args.allow_network,
                 approval_mode=args.approve,
+                max_tool_calls=args.max_tool_calls,
             )
             return 0
         except KeyboardInterrupt:
@@ -183,7 +190,7 @@ Examples:
   praisonai acp --debug            # Enable debug logging
   praisonai acp --resume --last    # Resume last session
   praisonai acp --allow-write      # Enable file writes
-  praisonai acp -m gpt-4o          # Use specific model
+  praisonai acp -m gpt-6-luna      # Use specific model
 
 Editor Configuration:
 

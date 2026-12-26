@@ -88,6 +88,26 @@ def test_other_user_records_are_not_recalled():
     assert not _sent_to_model(model, "BLUEHERON")
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_live_memory_instance_recalls_its_own_users_facts(use_async):
+    from praisonaiagents.memory.memory import Memory
+
+    shared = {"provider": "sqlite", "short_db": "shared_short.db", "long_db": "shared_long.db"}
+    Memory({**shared, "user_id": "u2"}).store_long_term("The project codename is SECRETOWL.")
+    store = Memory({**shared, "user_id": "u1"})
+    model = _ask(store, use_async=use_async)  # a config with this user id did this already
+    assert _sent_to_model(model, "BLUEHERON")
+    assert not _sent_to_model(model, "SECRETOWL")
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_live_memory_instance_without_a_user_is_not_recalled(use_async):
+    from praisonaiagents.memory.memory import Memory
+
+    store = Memory({"provider": "sqlite", "short_db": "shared_short.db", "long_db": "shared_long.db"})
+    assert not _sent_to_model(_ask(store, use_async=use_async), "BLUEHERON")
+
+
 def test_store_long_term_stamps_configured_user_id():
     from praisonaiagents.memory.memory import Memory
 

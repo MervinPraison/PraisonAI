@@ -6,6 +6,7 @@
  */
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
+import { decisionFrom } from '../../../../src/agent/team-runner';
 import { Task } from '../../../../src/agent/types';
 import {
     MAX_RETRY_DELAY_SECONDS,
@@ -465,6 +466,11 @@ describe('engine/task-output: outputPydantic, outputConfig', () => {
     it('cleanJsonOutput strips a markdown fence', () => {
         expect(cleanJsonOutput('```json\n{"a":1}\n```')).toBe('{"a":1}');
         expect(cleanJsonOutput('{"a":1}')).toBe('{"a":1}');
+    });
+
+    it('reads the decision of a task when a sentence stands before the JSON', () => {
+        expect(decisionFrom('My answer:\n```json\n{"decision":"Approve"}\n```')).toBe('approve');
+        expect(decisionFrom(' Approve ')).toBe('approve');
     });
 
     it('resolveOutputConfig reads a string as a file and an object field by field', () => {

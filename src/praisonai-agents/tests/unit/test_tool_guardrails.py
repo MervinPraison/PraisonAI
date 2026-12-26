@@ -284,7 +284,6 @@ def _run_stubbed_turn(agent, tool_name, arguments):
 
     client._async_client = type(
         "StubAsyncOpenAI", (), {"chat": type("Chat", (), {"completions": _AsyncCompletions()})()})()
-    client._async_client_owned = False
 
     client.chat_completion_with_tools(
         messages=[{"role": "user", "content": "go"}],

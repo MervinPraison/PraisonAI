@@ -240,6 +240,8 @@ class WorkerPool:
                 verbose=agent_config.get("verbose", False),
                 session_id=agent_config.get("session_id") or run.session_id,  # Use session for history
             )
+            from .._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, {})
             
             # Legacy: Inject chat history if provided (for backward compatibility)
             # This is no longer needed as Agent now has built-in JSON persistence

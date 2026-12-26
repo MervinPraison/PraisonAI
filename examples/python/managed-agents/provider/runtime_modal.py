@@ -39,7 +39,7 @@ async def main():
     sandboxed = SandboxedAgent(
         compute="modal",  # tool execution runs in Modal's cloud
         config=SandboxedAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a concise coding assistant.",
             name="ModalRuntimeAgent",
         ),

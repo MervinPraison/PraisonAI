@@ -13,7 +13,7 @@ const mockLlm = {
   calls: [] as Array<{ method: string; model: string; args: any[] }>,
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (...args: any[]) => {
@@ -22,6 +22,7 @@ jest.mock('../../../src/llm/openai', () => ({
     }),
     generateChat: jest.fn(async (...args: any[]) => {
       mockLlm.calls.push({ method: 'generateChat', model, args });
+      if (args[4]) return { content: '{"bullets":[]}', role: 'assistant' };
       const messages = args[0];
       return { content: `chat(${messages[messages.length - 1].content})`, role: 'assistant' };
     }),
@@ -58,7 +59,7 @@ describe('AgentTeam.__init__ parity', () => {
       output: 'normal',
       execution: { maxIter: 3 },
       hooks: {},
-      autonomy: 'full',
+      autonomy: 'suggest',
       knowledge: ['doc.md'],
       guardrails: 'polite',
       web: true,
@@ -199,7 +200,8 @@ describe('AgentTeam.start parity', () => {
 
   it('hierarchical asks the manager first and delegates nothing when the reply is not the requested JSON', async () => {
     // Python parity: Process.hierarchical breaks on a manager parse error, so
-    // no member task runs. The mocked model answers prose, not JSON.
+    // no member task runs. The mocked model answers prose, not JSON. Python hands
+    // back the state of every task; two empty answers would look like a success.
     const team = new AgentTeam({
       agents: [new Agent({ instructions: 'a', ...quiet }), new Agent({ instructions: 'b', ...quiet })],
       tasks: ['task one', 'task two'],
@@ -207,10 +209,12 @@ describe('AgentTeam.start parity', () => {
       managerLlm: 'gpt-4o',
       ...quiet,
     });
-    const results = await team.start();
+    await expect(team.start()).rejects.toMatchObject({
+      message: expect.stringContaining('not the requested JSON'),
+      teamResult: { status: 'failed', tasks: [{ status: 'not started' }, { status: 'not started' }] },
+    });
     expect(mockLlm.calls.map((c) => c.model)).toEqual(['gpt-4o']);
     expect(promptOf(mockLlm.calls[0])).toContain('Provide a JSON with the structure');
-    expect(results).toEqual(['', '']);
     expect(unhonouredOptions()).toEqual([]);
   });
 

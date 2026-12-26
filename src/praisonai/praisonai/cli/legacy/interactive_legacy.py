@@ -1057,7 +1057,7 @@ def _handle_model_command(self, console, args, session_state):
         # Show current model
         console.print(f"[cyan]Current model: {session_state['current_model']}[/cyan]")
         console.print("\n[dim]Available models (examples):[/dim]")
-        console.print("  • gpt-6-luna, gpt-6.1-terra, gpt-4o, gpt-4o-mini")
+        console.print("  • gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol")
         console.print("  • claude-sonnet-5-5, claude-haiku-4-5-20251001")
         console.print("  • gemini-3.8-flash, gemini-3.5-flash-lite")
         console.print("\n[dim]Usage: /model <model-name>[/dim]")
@@ -1242,6 +1242,7 @@ def _model_context_window(model):
         return 128000
     name = str(model).lower().split('/')[-1]
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm  # type: ignore
         info = litellm.get_model_info(name)
         window = info.get('max_input_tokens') or info.get('max_tokens')
@@ -1782,6 +1783,8 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                     worker_state['approval_pending'] = False
                                     return ApprovalDecision(approved=False, reason="Approval timeout")
                             
+                            # The default prompt here: an ``allow`` rule of the user answers it.
+                            interactive_approval_callback.attached_by_default = True
                             set_approval_callback(interactive_approval_callback)
                     except ImportError:
                         pass

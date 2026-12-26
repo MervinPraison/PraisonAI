@@ -4,13 +4,29 @@
  * Provides speech generation and transcription utilities.
  */
 
+import { getEnv, isOpenAIHost, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
+import { withRetries } from '../llm/retry';
+import { checkModelRequest } from '../model-harness/guard';
+import type { AudioInput } from './audio-input';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from './chat-audio';
+
 // ============================================================================
 // Types
 // ============================================================================
 
-export interface GenerateSpeechOptions {
-  /** Model to use (e.g., 'openai/tts-1', 'elevenlabs/eleven_multilingual_v2') */
-  model: string;
+/** Where the provider is, when not where the environment says. */
+export interface AudioConnection {
+  /** API key (default: the provider's environment variable) */
+  apiKey?: string;
+  /** Address of the API (default for OpenAI: `OPENAI_BASE_URL`) */
+  baseURL?: string;
+  /** Time limit of a request, in seconds */
+  timeout?: number;
+}
+
+export interface GenerateSpeechOptions extends AudioConnection {
+  /** Model to use, such as 'elevenlabs/eleven_multilingual_v2'. Default: 'openai/gpt-audio-1.5'. */
+  model?: string;
   /** Text to convert to speech */
   text: string;
   /** Voice to use */
@@ -19,7 +35,7 @@ export interface GenerateSpeechOptions {
   speed?: number;
   /** Output format */
   format?: 'mp3' | 'opus' | 'aac' | 'flac' | 'wav' | 'pcm';
-  /** Additional provider options */
+  /** Further fields for the provider's request, such as `{ instructions }` */
   providerOptions?: Record<string, unknown>;
 }
 
@@ -34,20 +50,22 @@ export interface GenerateSpeechResult {
   providerMetadata?: Record<string, unknown>;
 }
 
-export interface TranscribeOptions {
-  /** Model to use (e.g., 'openai/gpt-transcribe') */
-  model: string;
-  /** Audio data - can be Uint8Array, ArrayBuffer, Buffer, base64 string, or URL */
-  audio: Uint8Array | ArrayBuffer | Buffer | string;
+export interface TranscribeOptions extends AudioConnection {
+  /** Model to use, such as 'deepgram/nova-3'. Default: 'openai/gpt-transcribe'. */
+  model?: string;
+  /** Recording: bytes, a stream, a URL, a data URI, base64 text or a file path */
+  audio: AudioInput;
   /** Language hint (ISO 639-1 code) */
   language?: string;
   /** Prompt to guide transcription */
   prompt?: string;
   /** Temperature for sampling */
   temperature?: number;
-  /** Output format */
+  /** 'verbose_json' adds language, duration and segments; 'srt' and 'vtt' return subtitles as the text. OpenAI has all three only on whisper-1 */
   format?: 'json' | 'text' | 'srt' | 'verbose_json' | 'vtt';
-  /** Additional provider options */
+  /** Return the time of each word, or fail if the provider gives none (OpenAI: only whisper-1 has them) */
+  wordTimestamps?: boolean;
+  /** Further fields for the provider's request, such as `{ keywords: ['Rex'] }` */
   providerOptions?: Record<string, unknown>;
 }
 
@@ -60,6 +78,8 @@ export interface TranscribeResult {
   durationSeconds?: number;
   /** Segments with timestamps */
   segments?: TranscriptionSegment[];
+  /** Word times (with `wordTimestamps`) */
+  words?: Array<{ word: string; start: number; end: number }>;
   /** Provider metadata */
   providerMetadata?: Record<string, unknown>;
 }
@@ -87,7 +107,7 @@ export interface TranscriptionSegment {
  * @example
  * ```typescript
  * const result = await generateSpeech({
- *   model: 'openai/tts-1',
+ *   model: 'openai/gpt-audio-1.5',
  *   text: 'Hello, world!',
  *   voice: 'alloy'
  * });
@@ -97,104 +117,76 @@ export interface TranscriptionSegment {
  * ```
  */
 export async function generateSpeech(options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
-  const [provider, model] = parseModel(options.model);
+  checkModelRequest(options.model);
+  const [provider, model] = parseModel(options.model ?? '');
   
   switch (provider) {
     case 'openai':
-      return generateSpeechOpenAI(model, options);
+      return speakWithOpenAI(model, options);
     case 'elevenlabs':
-      return generateSpeechElevenLabs(model, options);
+      return speakWithElevenLabs(model, options);
     default:
-      // Try AI SDK
-      return generateSpeechAISDK(options);
+      return (await import('./audio-providers')).speakWithVendor(provider, model, options);
   }
 }
 
-async function generateSpeechOpenAI(model: string, options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY environment variable is required for OpenAI speech generation');
-  }
-
-  const response = await fetch('https://api.openai.com/v1/audio/speech', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: model || 'tts-1',
-      input: options.text,
+/** Speech from OpenAI or a server with its API. `model` is sent as it is written. */
+export async function speakWithOpenAI(model: string, options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
+  const { baseURL, text, speed } = options;
+  const speechModel = model || defaultSpeechModel(baseURL);
+  const chat = usesChatAudio(speechModel, baseURL);
+  const body = {
+    ...(chat ? chatAudioRequest(speechModel, text, options) : {
+      model: speechModel,
+      input: text,
       voice: options.voice || 'alloy',
-      speed: options.speed,
+      speed: speed === 1 ? undefined : speed,
       response_format: options.format || 'mp3',
     }),
+    ...ownOptions('openai', options.providerOptions),
+  };
+  const response = await openAIRequest('speech generation', chat ? '/chat/completions' : '/audio/speech', options, {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`OpenAI speech generation failed: ${response.status} - ${error}`);
-  }
-
-  const arrayBuffer = await response.arrayBuffer();
   return {
-    audio: new Uint8Array(arrayBuffer),
+    audio: chat
+      ? chatAudioBytes(await response.json(), text)
+      : new Uint8Array(await response.arrayBuffer()),
     format: options.format || 'mp3',
   };
 }
 
-async function generateSpeechElevenLabs(model: string, options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
-  const apiKey = process.env.ELEVENLABS_API_KEY;
+/** Higher sample rates of WAV and PCM need a dearer ElevenLabs plan. */
+const ELEVENLABS_FORMATS: Record<string, string | undefined> = {
+  mp3: 'mp3_44100_128', wav: 'wav_24000', pcm: 'pcm_24000', opus: 'opus_48000_64', ogg: 'opus_48000_64',
+};
+
+/** Speech from ElevenLabs. */
+export async function speakWithElevenLabs(model: string, options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
+  const apiKey = options.apiKey || getEnv('ELEVENLABS_API_KEY');
   if (!apiKey) {
     throw new Error('ELEVENLABS_API_KEY environment variable is required for ElevenLabs speech generation');
   }
+  const { format = 'mp3', speed } = options;
+  const outputFormat = ELEVENLABS_FORMATS[format];
+  if (!outputFormat) throw new Error(`ElevenLabs does not offer ${format}. Use mp3, wav, pcm or opus.`);
 
-  const voiceId = options.voice || '21m00Tcm4TlvDq8ikWAM'; // Default: Rachel
-  const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-    method: 'POST',
-    headers: {
-      'xi-api-key': apiKey,
-      'Content-Type': 'application/json',
-    },
+  const voice = options.voice || '21m00Tcm4TlvDq8ikWAM'; // Default: Rachel
+  const baseURL = (options.baseURL || 'https://api.elevenlabs.io').replace(/\/+$/, '').replace(/\/v1$/, '');
+  const url = `${baseURL}/v1/text-to-speech/${encodeURIComponent(voice)}${format === 'mp3' ? '' : `?output_format=${outputFormat}`}`;
+  const response = await request('ElevenLabs speech generation', url, options.timeout, {
+    headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       text: options.text,
       model_id: model || 'eleven_multilingual_v2',
-      voice_settings: {
-        stability: 0.5,
-        similarity_boost: 0.75,
-      },
+      voice_settings: { stability: 0.5, similarity_boost: 0.75, ...(speed && speed !== 1 ? { speed } : {}) },
+      ...ownOptions('elevenlabs', options.providerOptions),
     }),
   });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`ElevenLabs speech generation failed: ${response.status} - ${error}`);
-  }
-
-  const arrayBuffer = await response.arrayBuffer();
-  return {
-    audio: new Uint8Array(arrayBuffer),
-    format: 'mp3',
-  };
-}
-
-async function generateSpeechAISDK(options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
-  try {
-    const ai = await import('ai');
-    if ('generateSpeech' in ai) {
-      const result = await (ai as any).generateSpeech(options);
-      return {
-        audio: result.audio,
-        format: options.format || 'mp3',
-        durationSeconds: result.durationSeconds,
-        providerMetadata: result.providerMetadata,
-      };
-    }
-  } catch {
-    // AI SDK not available or doesn't support speech
-  }
-  
-  throw new Error(`Speech generation not supported for model: ${options.model}`);
+  return { audio: new Uint8Array(await response.arrayBuffer()), format };
 }
 
 // ============================================================================
@@ -215,110 +207,107 @@ async function generateSpeechAISDK(options: GenerateSpeechOptions): Promise<Gene
  * ```
  */
 export async function transcribe(options: TranscribeOptions): Promise<TranscribeResult> {
-  const [provider, model] = parseModel(options.model);
-  
-  switch (provider) {
-    case 'openai':
-      return transcribeOpenAI(model, options);
-    default:
-      // Try AI SDK
-      return transcribeAISDK(options);
-  }
+  checkModelRequest(options.model);
+  const [provider, model] = parseModel(options.model ?? '');
+  const audio = await (await import('./audio-input')).audioBytes(options.audio);
+
+  return provider === 'openai'
+    ? transcribeWithOpenAI(model, audio, options)
+    : (await import('./audio-providers')).transcribeWithVendor(provider, model, audio, options);
 }
 
 /** `gpt-transcribe` takes a list of languages in place of the single `language` field. */
 export function transcriptionLanguageField(model: string): string {
-  return model.startsWith('gpt-transcribe') ? 'languages[]' : 'language';
+  return isGptTranscribe(model) ? 'languages[]' : 'language';
 }
 
-async function transcribeOpenAI(model: string, options: TranscribeOptions): Promise<TranscribeResult> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY environment variable is required for OpenAI transcription');
+const isGptTranscribe = (model: string): boolean => /(^|\/)gpt-transcribe/.test(model);
+
+let warnedOfWhisper = false;
+
+/** Transcription by OpenAI or a server with its API. `model` is sent as it is written. */
+export async function transcribeWithOpenAI(
+  model: string,
+  audio: Uint8Array,
+  options: Omit<TranscribeOptions, 'audio'>
+): Promise<TranscribeResult> {
+  const { wordTimestamps, language, prompt, temperature, baseURL } = options;
+  const detailed = wordTimestamps || options.format === 'verbose_json';
+  const subtitles = options.format === 'srt' || options.format === 'vtt';
+  // whisper-1 is OpenAI's only model with times.
+  const sttModel = model || (detailed || subtitles ? 'whisper-1' : 'gpt-transcribe');
+  if (sttModel === 'whisper-1' && isOpenAIHost(openAIUrl('', baseURL)) && !warnedOfWhisper) {
+    warnedOfWhisper = true;
+    console.warn(
+      'OpenAI turns off whisper-1, its only model with times, on February 26, 2027. ' +
+      "For times after that, use another provider, such as 'deepgram' or 'groq'."
+    );
+  }
+  const fields: Record<string, unknown> = {
+    model: sttModel,
+    [transcriptionLanguageField(sttModel)]: language || undefined,
+    prompt: prompt || undefined,
+    temperature,
+    response_format: detailed ? 'verbose_json' : subtitles ? options.format : 'json',
+    'timestamp_granularities[]': wordTimestamps ? ['word', 'segment'] : undefined,
+  };
+  if (temperature !== undefined && isGptTranscribe(sttModel)) {
+    delete fields.temperature;
+    console.warn(`${sttModel} takes no temperature, so it is left out.`);
   }
 
-  // Convert audio to appropriate format
-  let audioData: Uint8Array;
-  if (typeof options.audio === 'string') {
-    if (options.audio.startsWith('http')) {
-      const response = await fetch(options.audio);
-      audioData = new Uint8Array(await response.arrayBuffer());
-    } else {
-      // Assume base64
-      audioData = Uint8Array.from(atob(options.audio), c => c.charCodeAt(0));
-    }
-  } else if (options.audio instanceof ArrayBuffer) {
-    audioData = new Uint8Array(options.audio);
-  } else {
-    audioData = options.audio as Uint8Array;
+  const { audioFileName } = await import('./audio-input');
+  const form = new FormData();
+  form.append('file', new Blob([audio as BlobPart]), audioFileName(audio));
+  for (const [name, value] of Object.entries(fields)) {
+    for (const each of [value].flat()) if (each !== undefined) form.append(name, String(each));
+  }
+  for (const [name, value] of Object.entries(ownOptions('openai', options.providerOptions))) {
+    if (Array.isArray(value)) value.forEach((each) => form.append(`${name}[]`, String(each)));
+    else form.set(name, String(value));
   }
 
-  const formData = new FormData();
-  formData.append('file', new Blob([audioData.buffer as ArrayBuffer]), 'audio.mp3');
-  const sttModel = model || 'gpt-transcribe';
-  formData.append('model', sttModel);
-  if (options.language) formData.append(transcriptionLanguageField(sttModel), options.language);
-  if (options.prompt) formData.append('prompt', options.prompt);
-  if (options.temperature) formData.append('temperature', String(options.temperature));
-  formData.append('response_format', options.format === 'verbose_json' ? 'verbose_json' : 'json');
-
-  const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-    },
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`OpenAI transcription failed: ${response.status} - ${error}`);
-  }
-
+  const response = await openAIRequest('transcription', '/audio/transcriptions', options, { body: form });
+  if (subtitles) return { text: await response.text() };
   const data = await response.json();
-  
-  if (options.format === 'verbose_json') {
-    return {
-      text: data.text,
-      language: data.language,
-      durationSeconds: data.duration,
-      segments: data.segments?.map((s: any, i: number) => ({
-        id: i,
-        start: s.start,
-        end: s.end,
-        text: s.text,
-      })),
-    };
-  }
-
   return {
     text: data.text,
+    ...(detailed ? {
+      language: data.language,
+      durationSeconds: data.duration,
+      segments: data.segments?.map((s: any, id: number) => ({ id, start: s.start, end: s.end, text: s.text })),
+    } : {}),
+    ...(wordTimestamps ? { words: (await import('./audio-providers')).readWordTimes(data, 'openai') } : {}),
   };
-}
-
-async function transcribeAISDK(options: TranscribeOptions): Promise<TranscribeResult> {
-  try {
-    const ai = await import('ai');
-    if ('transcribe' in ai) {
-      const result = await (ai as any).transcribe(options);
-      return {
-        text: result.text,
-        language: result.language,
-        durationSeconds: result.durationSeconds,
-        segments: result.segments,
-        providerMetadata: result.providerMetadata,
-      };
-    }
-  } catch {
-    // AI SDK not available or doesn't support transcription
-  }
-  
-  throw new Error(`Transcription not supported for model: ${options.model}`);
 }
 
 // ============================================================================
 // Utilities
 // ============================================================================
+
+/** `{ google: {...} }`, or the options of the one provider that is used. */
+export const ownOptions = (provider: string, options: Record<string, any> = {}): Record<string, any> => options[provider] ?? options;
+
+/** An OpenAI endpoint, on `OPENAI_BASE_URL` when it is set. */
+function openAIUrl(path: string, baseURL = getEnv('OPENAI_BASE_URL')): string {
+  return (baseURL || 'https://api.openai.com/v1').replace(/\/+$/, '') + path;
+}
+
+function openAIRequest(what: string, path: string, { apiKey, baseURL, timeout }: AudioConnection, init: RequestInit): Promise<Response> {
+  const key = resolveOpenAIApiKey(apiKey, baseURL);
+  if (!key) throw new Error(`OPENAI_API_KEY environment variable is required for OpenAI ${what}`);
+  return request(`OpenAI ${what}`, openAIUrl(path, baseURL), timeout, { ...init, headers: { 'Authorization': `Bearer ${key}`, ...init.headers } });
+}
+
+/** POST, and again after a failure that may pass. */
+function request(what: string, url: string, timeout: number | undefined, init: RequestInit): Promise<Response> {
+  return withRetries(async () => {
+    const response = await fetch(url, { ...init, method: 'POST', ...(timeout ? { signal: AbortSignal.timeout(timeout * 1000) } : {}) });
+    if (response.ok) return response;
+    // `status` and `headers` tell whether, and when, to try again.
+    throw Object.assign(new Error(`${what} failed: ${response.status} - ${await response.text()}`), { status: response.status, headers: response.headers });
+  });
+}
 
 function parseModel(model: string): [string, string] {
   if (model.includes('/')) {
@@ -342,12 +331,14 @@ function parseModel(model: string): [string, string] {
  */
 export const SPEECH_MODELS = {
   openai: {
-    'tts-1': { description: 'Standard TTS model', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
-    'tts-1-hd': { description: 'High-definition TTS model', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
+    'gpt-audio-1.5': { description: 'Chat model that speaks', voices: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] },
+    'tts-1': { description: 'Standard TTS model, turned off on January 6, 2027', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
+    'tts-1-hd': { description: 'High-definition TTS model, turned off on January 6, 2027', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
   },
   elevenlabs: {
     'eleven_multilingual_v2': { description: 'Multilingual model', voices: [] },
-    'eleven_turbo_v2': { description: 'Fast model', voices: [] },
+    'eleven_flash_v2_5': { description: 'Fast model', voices: [] },
+    'eleven_turbo_v2': { description: 'Old fast model: ElevenLabs recommends the Flash models', voices: [] },
   },
 };
 
@@ -357,6 +348,6 @@ export const SPEECH_MODELS = {
 export const TRANSCRIPTION_MODELS = {
   openai: {
     'gpt-transcribe': { description: 'GPT Transcribe model', languages: 'auto-detect' },
-    'whisper-1': { description: 'Whisper large-v2 model', languages: 'auto-detect' },
+    'whisper-1': { description: 'Whisper large-v2 model, turned off on February 26, 2027', languages: 'auto-detect' },
   },
 };

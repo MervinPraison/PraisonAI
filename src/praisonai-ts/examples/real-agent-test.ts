@@ -14,7 +14,7 @@ async function testBasicAgent() {
   const agent = new Agent({
     name: 'BasicAgent',
     instructions: 'You are a helpful assistant. Keep responses brief.',
-    llm: 'gpt-4o-mini',
+    llm: 'gpt-6-luna',
     verbose: false,
   });
   
@@ -51,7 +51,7 @@ async function testAgentWithTool() {
   const agent = new Agent({
     name: 'MathAgent',
     instructions: 'You are a math assistant. Use the calculator tool for calculations.',
-    llm: 'gpt-4o-mini',
+    llm: 'gpt-6-luna',
     tools: [calculatorTool],
     verbose: false,
   });
@@ -68,7 +68,7 @@ async function testMultiTurnConversation() {
   const agent = new Agent({
     name: 'ConversationAgent',
     instructions: 'You are a helpful assistant. Remember context from previous messages.',
-    llm: 'gpt-4o-mini',
+    llm: 'gpt-6-luna',
     verbose: false,
   });
   
@@ -90,7 +90,7 @@ async function testStreamingAgent() {
   const agent = new Agent({
     name: 'StreamAgent',
     instructions: 'You are a helpful assistant.',
-    llm: 'gpt-4o-mini',
+    llm: 'gpt-6-luna',
     stream: true,
     verbose: false,
   });

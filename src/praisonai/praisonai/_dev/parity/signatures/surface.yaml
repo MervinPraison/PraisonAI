@@ -26,7 +26,7 @@ typescript_root: src/praisonai-ts/src
 surfaces:
   - key: Agent.__init__
     python: {file: agent/agent.py, class: Agent, function: __init__}
-    typescript: {file: agent/simple.ts, kind: interface, name: SimpleAgentConfig, ctorClass: Agent}
+    typescript: {file: agent/simple.ts, kind: interface, name: AgentOptions, ctorClass: Agent}
 
   - key: AgentTeam.__init__
     python:

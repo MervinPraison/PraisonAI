@@ -318,7 +318,9 @@ def test_normalize_litellm_params_matches_chat_params_for_luna():
         litellm_out = _normalize_litellm_params(dict(raw))
         expected_allowed = ["reasoning_effort"] if "reasoning_effort" in chat_out else None
         assert litellm_out.get("allowed_openai_params") == expected_allowed
-        comparable = {k: v for k, v in litellm_out.items() if k != "allowed_openai_params"}
+        assert litellm_out.get("drop_params") == (True if expected_allowed else None)
+        litellm_only = ("allowed_openai_params", "drop_params")
+        comparable = {k: v for k, v in litellm_out.items() if k not in litellm_only}
         assert comparable == chat_out
 
 

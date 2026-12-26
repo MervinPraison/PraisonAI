@@ -51,14 +51,13 @@ Usage::
 from __future__ import annotations
 
 import json
-import os
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .._logging import get_logger
+from ..storage.sqlite import dump_json, open_run_db
 
 logger = get_logger(__name__)
 
@@ -159,14 +158,6 @@ class RunMeta:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
-def _dump(value: Any) -> str:
-    """Serialise ``value`` to JSON, never failing on non-JSON-native values."""
-    try:
-        return json.dumps(value)
-    except (TypeError, ValueError):
-        return json.dumps(value, default=str)
-
-
 class RunJournal:
     """Append-only, restart-safe run-state journal backed by SQLite.
 
@@ -180,31 +171,9 @@ class RunJournal:
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            from ..paths import get_runs_dir
-
-            runs_dir = get_runs_dir()
-            os.makedirs(runs_dir, exist_ok=True)
-            db_path = str(runs_dir / "journal.db")
-        elif db_path != ":memory:":
-            parent = os.path.dirname(db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-
-        self._db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, isolation_level=None
-        )
-        self._conn.row_factory = sqlite3.Row
+        self._db_path, self._conn = open_run_db(db_path, "journal.db")
         with self._lock:
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            if db_path != ":memory:":
-                try:
-                    self._conn.execute("PRAGMA journal_mode = WAL")
-                    self._conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:  # pragma: no cover - defensive
-                    pass
             self._conn.executescript(_SCHEMA)
 
     # ── run lifecycle ─────────────────────────────────────────────────
@@ -247,7 +216,7 @@ class RunJournal:
                     checkpoint_id,
                     now,
                     now,
-                    _dump(metadata or {}),
+                    dump_json(metadata or {}),
                 ),
             )
 
@@ -345,7 +314,7 @@ class RunJournal:
                     payload=excluded.payload,
                     created_at=excluded.created_at
                 """,
-                (ev.run_id, int(ev.seq), ev.kind, _dump(ev.payload), ev.created_at),
+                (ev.run_id, int(ev.seq), ev.kind, dump_json(ev.payload), ev.created_at),
             )
 
     def events(self, run_id: str) -> List[JournalEvent]:

@@ -166,6 +166,15 @@ describe('EventEmitterPubSub', () => {
     expect(emitter.listenerCount('next')).toBe(0);
   });
 
+  it('publishes to a topic named error like to any other', async () => {
+    const pubsub = createPubSub();
+    await expect(pubsub.publish('error', { reason: 'x' })).resolves.toBeUndefined();
+    const seen: Event[] = [];
+    await pubsub.subscribe('error', (event) => { seen.push(event); });
+    await pubsub.publish('error', { reason: 'y' });
+    expect(seen.map(({ data }) => data)).toEqual([{ reason: 'y' }]);
+  });
+
   it('should include metadata in events', async () => {
     let receivedEvent: any;
     

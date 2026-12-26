@@ -16,8 +16,10 @@ resolved. Names built at run time (f-strings) cannot be listed.
 """
 
 import ast
+import functools
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 PKG_ROOT = Path(__file__).resolve().parents[2]
@@ -51,11 +53,17 @@ def _key(node):
     return None
 
 
+@functools.lru_cache(maxsize=None)
 def scan():
     """Sorted names of the variables read in the package."""
     found = set()
     for path in sorted(SOURCE.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        # Every read names ``environ`` or a function with "env" in its name.
+        # NFKC is how Python itself reads names.
+        if "env" not in unicodedata.normalize("NFKC", text).lower():
+            continue
+        tree = ast.parse(text)
         consts = {
             t.id: n.value.value
             for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)

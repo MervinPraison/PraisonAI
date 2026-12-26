@@ -30,9 +30,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::agents::text;
+use crate::agents::{short_answer, text};
 use crate::error::{Error, Result};
-use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
+use crate::llm::{provider_for, LlmConfig, LlmProvider};
 
 /// A score between 0 and 1. What is not a number counts as 0, so that a failed
 /// calculation cannot pass.
@@ -309,7 +309,7 @@ pub trait Evaluator {
     fn evaluate(&self) -> Self::Result;
 }
 
-/// Configuration for evaluators.
+/// Configuration for evaluators. Those of this crate use only the threshold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluatorConfig {
     /// Passing threshold
@@ -768,7 +768,8 @@ impl CriteriaEvaluatorBuilder {
 pub struct JudgeConfig {
     /// Model to use
     pub model: String,
-    /// Temperature
+    /// Temperature. The default, 0.0, is left out for models that take none:
+    /// Claude and most reasoning models.
     pub temperature: f64,
     /// What to judge by, in place of the usual accuracy, completeness and
     /// relevance. The answer format is added to it.
@@ -898,7 +899,8 @@ impl Judge {
 
     /// Have the configured model judge an output.
     ///
-    /// Calls the model at `OPENAI_BASE_URL` with `OPENAI_API_KEY`. Use
+    /// The name of the model picks the API and the key, as with
+    /// [`provider_for`]. Use
     /// [`judge_with`](Self::judge_with) for any other provider.
     pub async fn judge_async(
         &self,
@@ -906,10 +908,16 @@ impl Judge {
         output: &str,
         expected: Option<&str>,
     ) -> Result<JudgeResult> {
-        let config = LlmConfig::new(&self.config.model);
-        let config = config.temperature(self.config.temperature as f32);
-        self.judge_with(&OpenAiProvider::new(config), input, output, expected)
+        self.judge_with(&*provider_for(self.llm_config()), input, output, expected)
             .await
+    }
+
+    fn llm_config(&self) -> LlmConfig {
+        let temperature = self.config.temperature;
+        // A public field does not tell who set it.
+        let is_chosen = temperature != JudgeConfig::default().temperature;
+        let temperature = temperature as f32;
+        short_answer(&self.config.model, is_chosen.then_some(temperature), temperature)
     }
 
     /// Have a given provider judge an output.
@@ -1141,6 +1149,30 @@ mod tests {
 
         provider.add_error(Error::llm("down"));
         assert!(judge.judge_with(&provider, "in", "out", None).await.is_err());
+    }
+
+    #[test]
+    fn a_temperature_that_is_not_the_default_is_never_left_out() {
+        // Also the usual one of `LlmConfig`.
+        for temperature in [0.7, 0.2] {
+            let model = "anthropic/claude-sonnet-5-6".to_string();
+            let config = JudgeConfig { model, temperature, ..Default::default() };
+            let config = Judge::new("j").with_config(config).llm_config();
+            assert_eq!((config.temperature, config.temperature_explicit), (temperature as f32, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_judge_asks_the_api_of_its_model() {
+        let test = "eval::tests::the_judge_asks_the_api_of_its_model";
+        let answer = r#"{"score": 1, "reasoning": "x"}"#;
+        let bodies = crate::agents::routing::bodies(test, answer, |model| async {
+            let config = JudgeConfig { model, ..Default::default() };
+            let judge = Judge::new("j").with_config(config);
+            assert!(judge.judge_async("in", "out", None).await.unwrap().passed);
+        });
+        let bodies = bodies.await.unwrap_or_default();
+        crate::agents::routing::fit_a_short_answer(&bodies, &[0.0]);
     }
 
     #[test]

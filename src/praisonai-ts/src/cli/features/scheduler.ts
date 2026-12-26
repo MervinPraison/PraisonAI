@@ -2,10 +2,15 @@
  * Agent Scheduler - Cron-like scheduling for agent tasks
  */
 
+import { timerDelay } from '../../utils/timers';
+import { nextCronTime } from './cron';
+
 export interface ScheduleConfig {
   id?: string;
   name: string;
   cron?: string;
+  /** IANA name such as Europe/London, for `cron`. Default: PRAISONAI_SCHEDULE_TIMEZONE, else this computer's zone. */
+  timezone?: string;
   interval?: number; // milliseconds
   task: () => Promise<any>;
   enabled?: boolean;
@@ -33,76 +38,6 @@ export interface SchedulerStats {
   activeTasks: number;
   totalRuns: number;
   errors: number;
-}
-
-/**
- * Parse cron expression (simplified: minute hour day month weekday)
- */
-function parseCron(cron: string): { minute: number[]; hour: number[]; day: number[]; month: number[]; weekday: number[] } {
-  const parts = cron.split(/\s+/);
-  if (parts.length !== 5) {
-    throw new Error('Invalid cron expression. Expected: minute hour day month weekday');
-  }
-
-  const parseField = (field: string, min: number, max: number): number[] => {
-    if (field === '*') {
-      return Array.from({ length: max - min + 1 }, (_, i) => min + i);
-    }
-    if (field.includes('/')) {
-      const [, step] = field.split('/');
-      const stepNum = parseInt(step);
-      return Array.from({ length: Math.ceil((max - min + 1) / stepNum) }, (_, i) => min + i * stepNum);
-    }
-    if (field.includes(',')) {
-      return field.split(',').map(n => parseInt(n));
-    }
-    if (field.includes('-')) {
-      const [start, end] = field.split('-').map(n => parseInt(n));
-      return Array.from({ length: end - start + 1 }, (_, i) => start + i);
-    }
-    return [parseInt(field)];
-  };
-
-  return {
-    minute: parseField(parts[0], 0, 59),
-    hour: parseField(parts[1], 0, 23),
-    day: parseField(parts[2], 1, 31),
-    month: parseField(parts[3], 1, 12),
-    weekday: parseField(parts[4], 0, 6)
-  };
-}
-
-/**
- * Get next run time from cron expression
- */
-function getNextCronRun(cron: string, from: Date = new Date()): Date {
-  const parsed = parseCron(cron);
-  const next = new Date(from);
-  next.setSeconds(0);
-  next.setMilliseconds(0);
-  next.setMinutes(next.getMinutes() + 1);
-
-  for (let i = 0; i < 366 * 24 * 60; i++) { // Max 1 year search
-    const minute = next.getMinutes();
-    const hour = next.getHours();
-    const day = next.getDate();
-    const month = next.getMonth() + 1;
-    const weekday = next.getDay();
-
-    if (
-      parsed.minute.includes(minute) &&
-      parsed.hour.includes(hour) &&
-      parsed.day.includes(day) &&
-      parsed.month.includes(month) &&
-      parsed.weekday.includes(weekday)
-    ) {
-      return next;
-    }
-
-    next.setMinutes(next.getMinutes() + 1);
-  }
-
-  throw new Error('Could not find next run time');
 }
 
 /**
@@ -136,7 +71,7 @@ export class Scheduler {
     };
 
     if (config.cron) {
-      task.nextRun = getNextCronRun(config.cron);
+      task.nextRun = nextCronTime(config.cron, new Date(), config.timezone);
     } else if (config.interval) {
       task.nextRun = new Date(Date.now() + config.interval);
     }
@@ -240,7 +175,7 @@ export class Scheduler {
     let delay: number;
 
     if (entry.config.cron) {
-      const nextRun = getNextCronRun(entry.config.cron);
+      const nextRun = nextCronTime(entry.config.cron, new Date(), entry.config.timezone);
       entry.task.nextRun = nextRun;
       delay = nextRun.getTime() - Date.now();
     } else if (entry.config.interval) {
@@ -250,8 +185,25 @@ export class Scheduler {
       return;
     }
 
-    entry.timer = setTimeout(() => this.runTask(id), delay);
+    this.arm(id, delay);
     this.stats.activeTasks = Array.from(this.tasks.values()).filter(e => e.timer).length;
+  }
+
+  /**
+   * Wait for the next run, in steps when it is further away than one timer can wait
+   */
+  private arm(id: string, delay: number): void {
+    const entry = this.tasks.get(id);
+    if (!entry) return;
+
+    const wait = timerDelay(delay);
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      // Cron runs and waits of several steps follow the clock: a step can end late, as after the computer slept
+      const left = entry.config.cron || delay > wait ? entry.task.nextRun!.getTime() - Date.now() : 0;
+      if (left > 0) this.arm(id, left);
+      else void this.runTask(id);
+    }, wait);
   }
 
   /**
@@ -264,9 +216,10 @@ export class Scheduler {
     entry.task.status = 'running';
     entry.task.lastRun = new Date();
 
+    // A failed run counts too, so a task with maxRuns ends.
+    entry.task.runCount++;
     try {
       const result = await entry.config.task();
-      entry.task.runCount++;
       entry.task.status = 'idle';
       entry.task.lastError = undefined;
       this.stats.totalRuns++;
@@ -277,7 +230,11 @@ export class Scheduler {
       entry.task.lastError = error.message;
       this.stats.errors++;
 
-      entry.config.onError?.(error);
+      try {
+        entry.config.onError?.(error);
+      } catch (handlerError) {
+        console.error(`Scheduled task ${entry.task.name}: onError failed: ${(handlerError as Error)?.message ?? handlerError}`);
+      }
     }
 
     // Schedule next run
@@ -294,9 +251,10 @@ export class Scheduler {
     entry.task.status = 'running';
     entry.task.lastRun = new Date();
 
+    // A failed run counts too, so a task with maxRuns ends.
+    entry.task.runCount++;
     try {
       const result = await entry.config.task();
-      entry.task.runCount++;
       entry.task.status = 'idle';
       this.stats.totalRuns++;
       return result;

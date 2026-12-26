@@ -24,7 +24,7 @@ Usage:
     praisonai train agents my_agent.yaml --iterations 5
     
     # Python
-    from praisonai.train.agents import AgentTrainer, TrainingScenario
+    from praisonai_train.train.agents import AgentTrainer, TrainingScenario
     
     trainer = AgentTrainer(agent=my_agent)
     report = trainer.run()

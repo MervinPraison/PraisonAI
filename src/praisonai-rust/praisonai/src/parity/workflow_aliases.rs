@@ -120,16 +120,8 @@ where
 /// Alias for route (matches Python SDK naming)
 ///
 /// Creates a conditional routing step.
-pub fn when<F>(
-    condition: F,
-    if_true: Arc<crate::agent::Agent>,
-    if_false: Option<Arc<crate::agent::Agent>>,
-) -> crate::workflows::FlowStep
-where
-    F: Fn(&str) -> bool + Send + Sync + 'static,
-{
-    route(condition, if_true, if_false)
-}
+#[doc(inline)]
+pub use self::route as when;
 
 // =============================================================================
 // Handoff Functions
@@ -220,7 +212,8 @@ pub enum HandoffFilter {
     DenyList,
 }
 
-/// Handoff filter configuration
+/// Handoff filter configuration. Nothing in this crate applies it. To limit
+/// handoffs, give an agent only the handoffs that it may make.
 #[derive(Debug, Clone, Default)]
 pub struct HandoffFilters {
     /// Filter type

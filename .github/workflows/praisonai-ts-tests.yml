@@ -1,18 +1,20 @@
 # Does praisonai-ts still pass its own tests?
 #
 # It has a suite -- 2,000+ tests -- and until now nothing ran it. The only
-# workflow with `working-directory: src/praisonai-ts` builds the package and
-# checks the webview bundle; the two other mentions of `npm test` in this
-# directory are a comment and a line of prose telling a reviewer to run it by
+# workflow with `working-directory: src/praisonai-ts` built the package and
+# checked the webview bundle; the two other mentions of `npm test` in this
+# directory were a comment and a line of prose telling a reviewer to run it by
 # hand. So the suite was green the way an unread report is green.
 #
 # That mattered the moment the suite grew: PR #4755 added ~880 tests for the
 # Python-parity port and not one of them would have run here. A test nobody
 # executes is worse than no test, because it is counted as cover.
 #
-# Deliberately narrow, like its webview sibling: it runs only when
-# praisonai-ts changes, installs only what it needs, and asserts two things --
-# the package typechecks, and its tests pass.
+# Deliberately narrow: it runs only when praisonai-ts changes, installs only
+# what it needs, and asserts four things -- the package and its tests
+# typecheck, the tests pass, what a user installs from npm works on every
+# supported Node version without having grown, and that build can still be
+# loaded in a webview.
 name: praisonai-ts tests
 
 on:
@@ -59,10 +61,14 @@ jobs:
           node-version: '22.18'
           cache: npm
           cache-dependency-path: src/praisonai-ts/package-lock.json
+      # Without the build: tests/unit/packaging/dual-build.test.ts, the only
+      # test that reads dist/, always builds it first. The rebuild runs the
+      # install scripts skipped above it; without better-sqlite3's, its tests
+      # would be skipped.
       - name: Install
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
-      - name: Typecheck
-        run: npx tsc --noEmit -p .
+        run: |
+          npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
       # PRAISONAI_PARITY_SILENT quiets the one-line notices that options
       # accepted for Python parity print when they are not yet honoured; they
       # are deliberate output, not failures, and they drown the test log.
@@ -70,3 +76,58 @@ jobs:
         run: npm test
         env:
           PRAISONAI_PARITY_SILENT: '1'
+
+  # The tarball, not the repository: a missing file, a wrong `exports` entry or
+  # a heavier install shows only here. One job, because it needs one build. The
+  # typecheck is here because the unit tests take longer.
+  package:
+    name: packed package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: src/praisonai-ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+          cache-dependency-path: src/praisonai-ts/package-lock.json
+      # Without the build: packing runs it.
+      - name: Install
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+      - name: Pack, install, run and measure on Node 22
+        id: pack
+        run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app"
+      # Issue #4437: `crypto` and `events` were static imports on the Agent
+      # graph, so a webview bundle died at IMPORT time with no error boundary
+      # and a blank screen. The unit tests run in Node, where these imports
+      # work perfectly. Checks the sources and the dist/ that packing just
+      # built, which includes the ESM shim used in the published output.
+      - name: Loadable in a webview
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:webview
+      # The package and its tests: jest compiles without checking types.
+      # After packing, so that a type error does not hide what packing found.
+      - name: Typecheck
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npx tsc -p tsconfig.test.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      - name: Run on Node 18
+        run: node --test --test-reporter=spec esm.mjs commonjs.cjs
+        working-directory: ${{ runner.temp }}/app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run on Node 20
+        run: node --test --test-reporter=spec esm.mjs commonjs.cjs
+        working-directory: ${{ runner.temp }}/app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run on Node 24
+        run: node --test --test-reporter=spec esm.mjs commonjs.cjs
+        working-directory: ${{ runner.temp }}/app

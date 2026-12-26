@@ -14,7 +14,7 @@ except ImportError:
     # Handle missing dependencies gracefully in CI
     pytest.skip("praisonai.bots dependencies not available", allow_module_level=True)
 
-pytestmark = [pytest.mark.allow_sleep]
+pytestmark = [pytest.mark.allow_sleep, pytest.mark.usefixtures("skip_waits")]
 
 
 class TestRateLimiterConcurrency:

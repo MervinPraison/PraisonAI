@@ -1,0 +1,222 @@
+[
+  {
+    "name": "the last step answers without tools",
+    "agent": {"tools": ["weather"], "maxIterations": 2},
+    "ask": ["go"],
+    "server": [
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Rome"}}]},
+      {"text": "What I know so far."},
+      {"text": "x"}
+    ],
+    "expect": {
+      "results": ["What I know so far."],
+      "stopReasons": ["max_steps"],
+      "order": ["request", "weather Paris", "request", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]},
+        {
+          "messages": [
+            "user: go",
+            "calls weather {\"city\":\"Paris\"}",
+            "tool: sunny in Paris",
+            "calls weather {\"city\":\"Rome\"}",
+            "tool: sunny in Rome",
+            "user: …final answer…"
+          ],
+          "tools": ["weather"],
+          "tool_choice": "none"
+        }
+      ]
+    },
+    "wording": "The full text is long, and near the same in both.",
+    "differs": {
+      "python": {
+        "why": "Python warns the model one step before the last; JavaScript tells it at the last one.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: go"], "tools": ["weather"]},
+            {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris", "user: …final answer…"], "tools": ["weather"]},
+            {
+              "messages": [
+                "user: go",
+                "calls weather {\"city\":\"Paris\"}",
+                "tool: sunny in Paris",
+                "user: …final answer…",
+                "calls weather {\"city\":\"Rome\"}",
+                "tool: sunny in Rome"
+              ],
+              "tools": ["weather"],
+              "tool_choice": "none"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "the same call again and again",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [
+      {"when": "Do not call any tools", "text": "It is sunny."},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]}
+    ],
+    "expect": {
+      "results": ["It is sunny."],
+      "stopReasons": ["max_steps"],
+      "order": [
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "weather Paris",
+        "request",
+        "request"
+      ]
+    },
+    "differs": {
+      "python": {
+        "why": "Python warns the model in the answers of the tool from the third call on, runs the eighth, and then fails, with no stop reason of its own. JavaScript stops before the eighth and asks for an answer with what is there.",
+        "expect": {
+          "results": [{"failed": "…No progress detected…"}],
+          "stopReasons": ["completed"],
+          "order": [
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request",
+            "weather Paris",
+            "request"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "more calls in one reply than allowed",
+    "agent": {"tools": ["weather"], "maxToolCallsPerTurn": 2},
+    "ask": ["go"],
+    "server": [
+      {
+        "tools": [{"name": "weather", "args": {"city": "Paris"}}, {"name": "weather", "args": {"city": "Rome"}}, {"name": "weather", "args": {"city": "Oslo"}}]
+      },
+      {"text": "Sunny."}
+    ],
+    "expect": {
+      "results": ["Sunny."],
+      "stopReasons": ["max_steps"],
+      "order": ["request", "weather Paris", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {
+          "messages": [
+            "user: go",
+            "calls weather {\"city\":\"Paris\"}",
+            "calls weather {\"city\":\"Rome\"}",
+            "calls weather {\"city\":\"Oslo\"}",
+            "tool: sunny in Paris",
+            "tool: sunny in Rome",
+            "tool: …Tool call limit reached (2 calls…was not run…"
+          ],
+          "tools": ["weather"],
+          "tool_choice": "none"
+        }
+      ]
+    },
+    "wording": "Each language words this message in its own way.",
+    "differs": {
+      "javascript": {
+        "why": "JavaScript lets the model call tools again in the next step; Python asks for the answer, and says why it stopped.",
+        "expect": {
+          "stopReasons": ["completed"],
+          "requests": [
+            {"messages": ["user: go"], "tools": ["weather"]},
+            {
+              "messages": [
+                "user: go",
+                "calls weather {\"city\":\"Paris\"}",
+                "calls weather {\"city\":\"Rome\"}",
+                "calls weather {\"city\":\"Oslo\"}",
+                "tool: sunny in Paris",
+                "tool: sunny in Rome",
+                "tool: …Tool call limit reached (2 calls…was not run…"
+              ],
+              "tools": ["weather"]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "an answer cut at the token limit is continued",
+    "ask": ["a story"],
+    "server": [{"text": "Once upon ", "finish": "length"}, {"text": "a time."}],
+    "expect": {
+      "results": ["Once upon a time."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: a story"]}, {"messages": ["user: a story", "assistant: Once upon ", "user: …Continue exactly where you left off…"]}]
+    },
+    "wording": "The full text is long.",
+    "differs": {
+      "javascript": {
+        "why": "JavaScript gives back the part it has, with the stop reason length_truncated.",
+        "expect": {"results": ["Once upon "], "stopReasons": ["length_truncated"], "order": ["request"], "requests": [{"messages": ["user: a story"]}]}
+      }
+    }
+  },
+  {
+    "name": "a filtered answer",
+    "ask": ["go"],
+    "server": [{"text": "", "finish": "content_filter"}],
+    "expect": {"results": [""], "stopReasons": ["content_filtered"], "order": ["request"], "requests": [{"messages": ["user: go"]}]},
+    "differs": {
+      "javascript": {
+        "why": "JavaScript fails with an error that says so; Python answers with an empty text.",
+        "expect": {
+          "results": [{"failed": "The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model."}],
+          "stopReasons": ["error"]
+        }
+      }
+    }
+  },
+  {
+    "name": "a budget that is used up",
+    "agent": {"tools": ["weather"], "maxBudget": 1e-05},
+    "ask": ["go"],
+    "server": [{"text": "x"}],
+    "expect": {"results": [{"failed": "…exceed budget…"}], "stopReasons": ["error"], "order": [], "requests": []},
+    "differs": {"python": {"why": "Python sets no stop reason when no request was sent.", "expect": {"stopReasons": ["completed"]}}}
+  }
+]

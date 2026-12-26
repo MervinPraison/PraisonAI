@@ -6,6 +6,7 @@ Provides:
 - IndexResult: Result of indexing operation
 - IgnoreMatcher: .praisonignore pattern matching
 - FileTracker: File hash/mtime tracking for incremental updates
+- index_source: Restart-safe indexing of an agent's sources, tracked in the store
 
 No heavy imports - only stdlib.
 """
@@ -18,7 +19,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -189,18 +190,8 @@ class IgnoreMatcher:
         Args:
             patterns: List of gitignore-style patterns
         """
-        self._include_patterns: List[str] = []
-        self._exclude_patterns: List[str] = []
-        
-        if patterns:
-            for pattern in patterns:
-                pattern = pattern.strip()
-                if not pattern or pattern.startswith("#"):
-                    continue
-                if pattern.startswith("!"):
-                    self._include_patterns.append(pattern[1:])
-                else:
-                    self._exclude_patterns.append(pattern)
+        lines = [line.strip() for line in patterns or []]
+        self._rules: List[str] = [line for line in lines if line and not line.startswith("#")]
     
     def should_ignore(self, path: str) -> bool:
         """
@@ -216,24 +207,31 @@ class IgnoreMatcher:
         path = path.replace("\\", "/")
         basename = os.path.basename(path)
         
-        # Check exclude patterns
-        ignored = False
-        for pattern in self._exclude_patterns:
-            if self._matches(path, pattern) or self._matches(basename, pattern):
-                ignored = True
-                break
-        
-        # Check include patterns (negation)
-        if ignored:
-            for pattern in self._include_patterns:
-                if self._matches(path, pattern) or self._matches(basename, pattern):
-                    return False
-        
-        return ignored
+        # The last rule that matches decides, as in gitignore.
+        # A rule that keeps a folder undoes the rules that ignore that folder, not
+        # those that ignore the file itself.
+        folder_kept = False
+        for rule in reversed(self._rules):
+            keeps, pattern = rule.startswith("!"), rule.removeprefix("!")
+            if self._rule_matches(path, basename, pattern):
+                return not keeps
+            if "/" in pattern and fnmatch.fnmatch(path, pattern + "/*"):  # a folder the file is in
+                if not keeps and not folder_kept:
+                    return True
+                folder_kept = True
+        return False
     
+    def _rule_matches(self, path: str, basename: str, pattern: str) -> bool:
+        """Check a rule against the path and, unless it is anchored, the basename."""
+        if self._matches(path, pattern):
+            return True
+        # A leading slash anchors the rule to the root, as in gitignore, so
+        # "/build" must not match a nested "src/build" by its basename.
+        return not pattern.startswith("/") and self._matches(basename, pattern)
+
     def _matches(self, path: str, pattern: str) -> bool:
         """Check if path matches pattern."""
-        if "**" in pattern:
+        if "**" in pattern or pattern.startswith("/"):
             return self._matches_recursive(path, pattern)
 
         # Handle trailing slash for directories
@@ -340,7 +338,7 @@ class IgnoreMatcher:
         """
         patterns = []
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
+            with open(filepath, "r", encoding="utf-8-sig") as f:
                 patterns = f.read().splitlines()
         except (OSError, IOError):
             pass
@@ -349,9 +347,11 @@ class IgnoreMatcher:
     @classmethod
     def from_directory(cls, directory: str) -> "IgnoreMatcher":
         """
-        Auto-detect and load .praisonignore from directory.
+        Load the .gitignore and .praisonignore of a directory.
         
-        Also checks for .gitignore as fallback.
+        A rule in .praisonignore wins over one in .gitignore. A .gitignore that
+        only keeps the whole directory out of git ("*") says nothing about its
+        files, so that rule does not count; its other rules do.
         
         Args:
             directory: Directory to search
@@ -360,24 +360,15 @@ class IgnoreMatcher:
             IgnoreMatcher with loaded patterns
         """
         patterns = []
-        
-        # Check for .praisonignore
-        praison_ignore = os.path.join(directory, ".praisonignore")
-        if os.path.exists(praison_ignore):
+        for name in (".gitignore", ".praisonignore"):
             try:
-                with open(praison_ignore, "r", encoding="utf-8") as f:
-                    patterns.extend(f.read().splitlines())
-            except (OSError, IOError):
-                pass
-        
-        # Also check .gitignore
-        git_ignore = os.path.join(directory, ".gitignore")
-        if os.path.exists(git_ignore):
-            try:
-                with open(git_ignore, "r", encoding="utf-8") as f:
-                    patterns.extend(f.read().splitlines())
-            except (OSError, IOError):
-                pass
+                with open(os.path.join(directory, name), "r", encoding="utf-8-sig", errors="replace") as f:
+                    rules = cls(patterns=f.read().splitlines())._rules
+            except OSError:
+                continue
+            if name == ".gitignore" and all(rule.startswith(("!.", "!/.")) for rule in rules if rule.startswith("!")):
+                rules = [rule for rule in rules if rule not in ("*", "/*", "**", "/**")]
+            patterns.extend(rules)
         
         return cls(patterns=patterns)
 
@@ -441,12 +432,15 @@ class FileTracker:
             record["memory_ids"] = list(memory_ids)
         self._tracked[filepath] = record
 
-    def get_memory_ids(self, filepath: str) -> List[str]:
-        """Return the memory IDs previously stored for a file (empty if none)."""
+    def get_memory_ids(self, filepath: str, key: str = "memory_ids") -> List[str]:
+        """Return the memory IDs previously stored for a file (empty if none).
+
+        ``key="partial_ids"``: only those that an incomplete run left.
+        """
         tracked = self._tracked.get(filepath)
         if not tracked:
             return []
-        return list(tracked.get("memory_ids", []))
+        return list(tracked.get(key, []))
     
     def has_changed(self, filepath: str) -> bool:
         """
@@ -510,3 +504,274 @@ class FileTracker:
                 os.remove(self._state_file)
             except OSError:
                 pass
+
+
+def _find_stored_files(paths: List[str], entries: list) -> Set[str]:
+    """Those of ``paths`` that ``entries`` come from. For records without ids.
+
+    An entry names its file but not the folder, so its text has to stand in the
+    file, and in only one of that name. That is no proof that the entry is not
+    from another folder, so nothing may be deleted because of it.
+    """
+    from .knowledge import DOCUMENT_EXTENSIONS
+    named: Dict[str, Set[str]] = {}
+    for entry in entries:
+        named.setdefault(entry.metadata.get("filename"), set()).add(entry.text)
+    files: Dict[str, Dict[str, str]] = {}
+    for path in paths:
+        name = os.path.basename(path)
+        if name in named:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    files.setdefault(name, {})[path] = f.read()
+            except OSError:
+                continue  # gone: there is nothing to skip
+    converted = tuple(e for kind, ends in DOCUMENT_EXTENSIONS.items() if kind != "text" for e in ends)
+    found: Set[str] = set()
+    for name, contents in files.items():
+        if len(contents) == 1 and name.lower().endswith(converted):
+            found.update(contents)  # the text of a PDF is not in the file as it is
+        for text in filter(None, named[name]):
+            owners = [path for path, content in contents.items() if text in content]
+            if len(owners) == 1:
+                found.update(owners)
+    return found
+
+
+def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
+    """The state of the folder's files as indexed for one scope (user, agent, run).
+
+    Older versions kept one state for all scopes. A file in it counts for this
+    scope only if the store holds its chunks here, and only those are taken over:
+    the chunks of a record are deleted when the file is indexed again. Chunks of a
+    record without ids therefore stay.
+    """
+    scope = {key: value or None for key, value in scope.items()}
+    key = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    tracker = FileTracker(os.path.join(state_dir, f".index_state-{key}.json"))
+    if os.path.exists(tracker._state_file):
+        tracker.load()
+        return tracker
+    shared = FileTracker(os.path.join(state_dir, ".index_state.json"))
+    shared.load()
+    if not shared._tracked:
+        return tracker
+    entries = _list_entries(knowledge, scope)
+    if entries is None:
+        raise RuntimeError("The stored knowledge could not be listed, so nothing is indexed now")
+    # A search for a user also finds what that user stored for one agent or run.
+    own = [e for e in entries if not any(e.metadata.get(k) for k, value in scope.items() if value is None)]
+    stored = {e.id for e in own}
+    ids = {path: [i for i in record.get("memory_ids") or [] if i] for path, record in shared._tracked.items()}
+    found = _find_stored_files([path for path in ids if not ids[path]], own)
+    for path, record in shared._tracked.items():
+        recorded = ids[path]
+        held = [i for i in recorded if i in stored]
+        if len(held) < len(recorded):
+            record = {**record, "hash": None}  # not complete here: index it again
+        if held or path in found:
+            tracker._tracked[path] = {**record, "memory_ids": held}
+    return tracker
+
+
+def _content_hash(path: str) -> str:
+    """Digest of the whole file, read in blocks: about 4 ms per MB, far less than embedding it.
+
+    ``FileTracker`` only looks at the time and size of a large file.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _source_id(source: Any) -> str:
+    """Identity of a source that survives edits: its path, or a digest of raw text."""
+    source = str(source)
+    if os.path.exists(source):
+        return os.path.abspath(source)
+    return f"text:{hashlib.sha256(source.encode('utf-8')).hexdigest()}"
+
+
+def partition_key(name: Optional[str], sources: List[Any]) -> str:
+    """Agent id to store an agent's own sources under; the same after a restart."""
+    key = json.dumps([name, sorted(_source_id(s) for s in sources)])
+    return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _list_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[list]:
+    """All entries in ``scope``; None when the store failed to list them."""
+    from .models import SearchResult, normalize_search_result
+    try:
+        found = knowledge.memory.get_all(**scope, limit=1_000_000)
+    except (AttributeError, TypeError, NotImplementedError) as e:
+        logger.debug("The knowledge store cannot list its entries: %s", e)
+        return []
+    except Exception as e:
+        found = SearchResult(metadata={"error": str(e)})
+    if not isinstance(found, SearchResult):
+        found = normalize_search_result(found)
+    if isinstance(found.metadata, dict) and found.metadata.get("error") is not None:  # a list with mem0's graph
+        logger.warning("Could not list the stored knowledge: %s", found.metadata["error"] or "no reason given")
+        return None
+    return found.results
+
+
+def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[Dict[str, Optional[list]]]:
+    """Group the entries that ``index_source`` stored in ``scope`` by source id.
+
+    Returns None when the store failed to list them, which does not mean it is empty.
+    """
+    entries = _list_entries(knowledge, scope)
+    if entries is None:
+        logger.warning("The stored knowledge is unknown, so nothing is indexed now")
+        return None
+    stored: Dict[str, Optional[list]] = {}
+    for entry in entries:
+        source_id = (entry.metadata or {}).get("knowledge_source")
+        if source_id:
+            stored.setdefault(source_id, []).append(entry)
+    return stored
+
+
+def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+    """Store a file, the files of a folder or raw text, replacing outdated entries.
+
+    The ``.praisonignore`` and ``.gitignore`` of a folder count, as in ``Knowledge.index``.
+    ``stored`` comes from ``stored_entries``. A source found there unchanged and
+    complete is skipped; ``None`` marks one that this run has already handled.
+    """
+    if not os.path.isdir(source):
+        return _index_one(knowledge, source, scope, stored)
+    from .knowledge import SUPPORTED_EXTENSIONS
+    root = os.path.abspath(source)
+    for source_id in [s for s in stored if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
+        _delete_entries(knowledge, stored.pop(source_id))
+    ignored = IgnoreMatcher.from_directory(root).should_ignore
+    paths, left_out = [], []
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.lower().endswith(SUPPORTED_EXTENSIONS):
+                (left_out if ignored(os.path.relpath(path, root)) else paths).append(path)
+    if any(stored.get(path) for path in left_out):
+        logger.warning("%s: files that its ignore files name are still in the knowledge store, from an earlier "
+                       "run or another source; clear the store if they should not be there", root)
+    if not paths:
+        logger.warning("No supported files found in directory: %s%s", root,
+                       f" (its ignore files name all {len(left_out)})" if left_out else "")
+    for path in paths:
+        try:
+            _index_one(knowledge, path, scope, stored)
+        except Exception as e:
+            logger.warning("Failed to process file %s: %s", path, e)
+
+
+def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+    from .cloud import is_cloud_source
+    from .knowledge import EmptySourceError
+    is_file, is_cloud = os.path.exists(source), is_cloud_source(source)
+    source_id = _source_id(source)
+    entries = stored.get(source_id, [])
+    if entries is None:
+        return
+    # Settings that shape the stored chunks count too, so changing one indexes again.
+    config = getattr(knowledge, "config", None) or {}
+    embedder = config.get("embedder") or {}
+    source_hash = hashlib.sha256(json.dumps([
+        _content_hash(source) if is_file else source_id,
+        config.get("chunker"),
+        embedder.get("provider"), (embedder.get("config") or {}).get("model")
+        or os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),  # as Chroma does
+    ], sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    # The object behind a cloud URI can change while the URI does not: always fetch it.
+    if entries and not is_cloud \
+            and all(e.metadata.get("source_hash") == source_hash for e in entries) \
+            and len(entries) >= entries[0].metadata.get("chunks", 1):
+        return
+    stored[source_id] = None
+    # Old entries stay readable until the new ones are stored. mem0 may instead
+    # merge new text into an old entry, so there they have to go first. So does what
+    # a cut-short run left (two such halves would count as a whole) and what has no
+    # hash because its embedding failed.
+    store = getattr(knowledge, "memory", None)
+    merges = getattr(store, "merges_entries", False)
+    unembedded = getattr(store, "unembedded", 0)
+    first, later = [], []
+    for e in entries:
+        entry_hash = e.metadata.get("source_hash")
+        incomplete = entry_hash is None or (not is_cloud and entry_hash == source_hash)
+        (first if merges or incomplete else later).append(e)
+    if not _delete_entries(knowledge, first):
+        raise RuntimeError(f"Could not remove outdated entries of {source_id}; trying again on the next start")
+    entries = later
+    metadata = {"knowledge_source": source_id, "source_hash": source_hash}
+    try:
+        result = (knowledge.add if is_file or is_cloud else knowledge.store)(source, metadata=metadata, **scope)
+    except EmptySourceError:
+        _delete_entries(knowledge, entries)  # the file no longer has any text to read
+        raise
+    except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except BaseException as e:
+        # A native backend's panic must not end the process (issue #4376).
+        raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
+    failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
+    failed = failed or getattr(store, "unembedded", 0) != unembedded
+    if result and not failed:
+        _delete_entries(knowledge, entries)
+    elif entries:
+        logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
+
+
+def _delete_entries(knowledge: Any, entries: Optional[list]) -> bool:
+    """Delete ``entries``; False when the store kept any of them."""
+    failed = [entry.id for entry in entries or [] if knowledge.memory.delete(entry.id) is False]
+    if failed:
+        logger.warning("Could not delete outdated knowledge entries %s", failed)
+    return not failed
+
+
+class _Listing:
+    """The ``knowledge`` that ``stored_entries`` reads, noting whether its store can list at all.
+
+    A lost connection, a timeout or a locked SQLite file passes; any other error
+    of ``get_all`` is taken as the store having no listing.
+    """
+
+    supported = True
+
+    def __init__(self, knowledge: Any):
+        self._knowledge, self.memory = knowledge, self
+
+    def get_all(self, **kwargs: Any) -> Any:
+        import sqlite3
+        store = self._knowledge.memory  # An error on opening the store says nothing about its listing
+        try:
+            return store.get_all(**kwargs)
+        except (OSError, sqlite3.OperationalError):
+            raise
+        except Exception as e:
+            self.supported = False
+            if not isinstance(e, (AttributeError, TypeError, NotImplementedError)):
+                logger.warning("The knowledge store cannot list its entries, so each start indexes again: %s", e)
+            raise NotImplementedError(str(e)) from e
+
+
+def partition_entries(knowledge: Any, partition: Dict[str, Any], agent_id: str) -> Optional[Dict[str, Optional[list]]]:
+    """``stored_entries`` of an agent's own ``partition``.
+
+    In a store that cannot list, the copies of earlier starts are neither skipped
+    nor replaced. ``partition`` then moves to ``agent_id``, which is new for every
+    ``Agent``, so that a search does not return them all. A partition that the user
+    named is ``agent_id`` already and keeps them, which the log says.
+    """
+    listing = _Listing(knowledge)
+    stored = stored_entries(listing, partition)
+    if not listing.supported:
+        if partition["agent_id"] == agent_id:  # Named by the user, maybe shared: it cannot move
+            logger.warning("Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
+                           "because its store cannot list them. Delete them there after a source changed.", agent_id)
+        partition["agent_id"] = agent_id
+    return stored

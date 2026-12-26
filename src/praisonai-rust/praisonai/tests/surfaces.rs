@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use praisonai::bots;
 use praisonai::gateway::{EventType, GatewayConfig, GatewayEvent, GatewayMessage};
+use praisonai::handoff::{ContextPolicy, HandoffConfig};
 use praisonai::parity::{
     config_loader, display_types, extras, param_resolver, parse_utils, plugins, specialized,
     telemetry_funcs, ui, workflow_aliases,
 };
 use praisonai::protocols::AgentOSConfig;
+use praisonai::sandbox::{ResourceLimits, SandboxResult, SandboxStatus};
+use praisonai::thinking::{BudgetLevel, ThinkingBudget};
 use serde_json::{json, Value};
 
 /// Held by tests that use the process-wide callbacks or logs.
@@ -471,4 +474,213 @@ fn a_handoff_keeps_history_by_default() {
         ..Default::default()
     };
     assert!(config.include_history);
+}
+
+// --- names and dictionaries -------------------------------------------------
+
+/// Every variant prints the name that it has in JSON.
+#[rustfmt::skip]
+#[test]
+fn enums_are_displayed_as_in_json() {
+    fn check<T: std::fmt::Display + serde::Serialize>(variants: &[T], names: &[&str]) {
+        assert_eq!(variants.len(), names.len());
+        for (variant, name) in variants.iter().zip(names) {
+            assert_eq!(variant.to_string(), *name);
+            assert_eq!(json!(variant), *name);
+        }
+    }
+    use bots::MessageType as M;
+    check(
+        &[
+            M::Text, M::Image, M::Audio, M::Video, M::File, M::Location, M::Sticker,
+            M::Command, M::Callback, M::Reaction, M::Reply, M::Edit, M::Delete,
+        ],
+        &[
+            "text", "image", "audio", "video", "file", "location", "sticker",
+            "command", "callback", "reaction", "reply", "edit", "delete",
+        ],
+    );
+    use EventType as E;
+    check(
+        &[
+            E::Connect, E::Disconnect, E::Reconnect, E::SessionStart, E::SessionEnd,
+            E::SessionUpdate, E::AgentRegister, E::AgentUnregister, E::AgentStatus,
+            E::Message, E::MessageAck, E::Typing, E::Health, E::Error, E::Broadcast,
+        ],
+        &[
+            "connect", "disconnect", "reconnect", "session_start", "session_end",
+            "session_update", "agent_register", "agent_unregister", "agent_status",
+            "message", "message_ack", "typing", "health", "error", "broadcast",
+        ],
+    );
+    use praisonai::streaming::StreamEventType as S;
+    check(
+        &[
+            S::RequestStart, S::HeadersReceived, S::FirstToken, S::DeltaText,
+            S::DeltaToolCall, S::ToolCallEnd, S::LastToken, S::StreamEnd, S::Error,
+        ],
+        &[
+            "request_start", "headers_received", "first_token", "delta_text",
+            "delta_tool_call", "tool_call_end", "last_token", "stream_end", "error",
+        ],
+    );
+    use praisonai::hooks::HookEvent as H;
+    check(
+        &[
+            H::BeforeTool, H::AfterTool, H::BeforeAgent, H::AfterAgent, H::BeforeLlm, H::AfterLlm,
+            H::SessionStart, H::SessionEnd, H::OnError, H::OnRetry, H::OnInit, H::OnShutdown,
+        ],
+        &[
+            "before_tool", "after_tool", "before_agent", "after_agent", "before_llm", "after_llm",
+            "session_start", "session_end", "on_error", "on_retry", "on_init", "on_shutdown",
+        ],
+    );
+    use praisonai::display::DisplayType as D;
+    check(
+        &[
+            D::Interaction, D::SelfReflection, D::ToolCall, D::Error,
+            D::Generating, D::Instruction, D::Reasoning, D::Working,
+        ],
+        &[
+            "interaction", "self_reflection", "tool_call", "error",
+            "generating", "instruction", "reasoning", "working",
+        ],
+    );
+    use SandboxStatus as B;
+    check(
+        &[B::Pending, B::Running, B::Completed, B::Failed, B::Timeout, B::Killed],
+        &["pending", "running", "completed", "failed", "timeout", "killed"],
+    );
+    use praisonai::llm::Role as R;
+    check(
+        &[R::System, R::User, R::Assistant, R::Tool],
+        &["system", "user", "assistant", "tool"],
+    );
+    use praisonai::guardrails::GuardrailAction as G;
+    check(
+        &[G::Stop, G::Retry, G::Warn, G::Skip, G::Fallback],
+        &["stop", "retry", "warn", "skip", "fallback"],
+    );
+    use extras::Provider as P;
+    check(&[P::OpenAI, P::Gemini, P::LiteLLM], &["openai", "gemini", "litellm"]);
+}
+
+fn map(value: Value) -> HashMap<String, Value> {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn bot_and_gateway_types_convert_to_dictionaries() {
+    let user = bots::BotUser::new("u");
+    let unset = json!({"user_id": "u", "username": null, "display_name": null,
+                       "is_bot": false, "metadata": {}});
+    assert_eq!(user.to_dict(), map(unset));
+    let user = user.username("n").display_name("N").is_bot(true).metadata("k", json!([1]));
+    let user_dict = json!({"user_id": "u", "username": "n", "display_name": "N",
+                           "is_bot": true, "metadata": {"k": [1]}});
+    assert_eq!(user.to_dict(), map(user_dict.clone()));
+
+    let channel = bots::BotChannel::new("c");
+    let unset = json!({"channel_id": "c", "name": null, "channel_type": "dm", "metadata": {}});
+    assert_eq!(channel.to_dict(), map(unset));
+    let channel = channel.name("n").channel_type("group").metadata("k", json!(null));
+    let channel_dict = json!({"channel_id": "c", "name": "n", "channel_type": "group",
+                              "metadata": {"k": null}});
+    assert_eq!(channel.to_dict(), map(channel_dict.clone()));
+
+    let mut message = bots::BotMessage::new(json!({"a": 1.5}));
+    (message.message_id, message.timestamp) = ("m".into(), 1.25);
+    let unset = json!({"message_id": "m", "content": {"a": 1.5}, "message_type": "text",
+                       "sender": null, "channel": null, "timestamp": 1.25, "reply_to": null,
+                       "thread_id": null, "attachments": [], "metadata": {}});
+    assert_eq!(message.to_dict(), map(unset));
+    message = message.message_type(bots::MessageType::Reaction);
+    (message.sender, message.channel) = (Some(user), Some(channel));
+    (message.reply_to, message.thread_id) = (Some("r".into()), Some("t".into()));
+    message.attachments = vec![json!("file"), json!({"id": 1})];
+    message.metadata = map(json!({"k": "v"}));
+    message.timestamp = f64::NAN;
+    let set = json!({"message_id": "m", "content": {"a": 1.5}, "message_type": "reaction",
+                     "sender": user_dict, "channel": channel_dict, "timestamp": null,
+                     "reply_to": "r", "thread_id": "t", "attachments": ["file", {"id": 1}],
+                     "metadata": {"k": "v"}});
+    assert_eq!(message.to_dict(), map(set));
+
+    let mut event = GatewayEvent::new(EventType::SessionStart);
+    (event.event_id, event.timestamp) = ("e".into(), 1.25);
+    let unset = json!({"type": "session_start", "data": {}, "event_id": "e", "timestamp": 1.25,
+                       "source": null, "target": null});
+    assert_eq!(event.to_dict(), map(unset));
+    let event = event.data(json!([1])).source("s").target("t");
+    let set = json!({"type": "session_start", "data": [1], "event_id": "e", "timestamp": 1.25,
+                     "source": "s", "target": "t"});
+    assert_eq!(event.to_dict(), map(set));
+
+    let mut message = GatewayMessage::text("hi", "u", "s");
+    (message.message_id, message.timestamp) = ("m".into(), 1.25);
+    let unset = json!({"content": "hi", "sender_id": "u", "session_id": "s", "message_id": "m",
+                       "timestamp": 1.25, "metadata": {}, "reply_to": null});
+    assert_eq!(message.to_dict(), map(unset));
+    let message = message.reply_to("r").metadata("k", json!({"a": 1}));
+    let set = json!({"content": "hi", "sender_id": "u", "session_id": "s", "message_id": "m",
+                     "timestamp": 1.25, "metadata": {"k": {"a": 1}}, "reply_to": "r"});
+    assert_eq!(message.to_dict(), map(set));
+}
+
+#[test]
+fn settings_and_results_convert_to_dictionaries() {
+    let limits = json!({"memory_mb": 1, "cpu_percent": 2, "timeout_seconds": 3,
+                        "max_processes": 4, "max_open_files": 5, "network_enabled": true,
+                        "disk_write_mb": 6});
+    let set = ResourceLimits::new().memory_mb(1).cpu_percent(2).timeout_seconds(3);
+    let set = set.max_processes(4).max_open_files(5).network_enabled(true).disk_write_mb(6);
+    assert_eq!(set.to_dict(), map(limits));
+
+    let mut result = SandboxResult::new();
+    result.execution_id = "x".into();
+    let unset = json!({"execution_id": "x", "status": "pending", "exit_code": null, "stdout": "",
+                       "stderr": "", "duration_seconds": 0.0, "started_at": null,
+                       "completed_at": null, "error": null, "metadata": {}});
+    assert_eq!(result.to_dict(), map(unset));
+    let result = SandboxResult {
+        execution_id: "x".into(),
+        status: SandboxStatus::Killed,
+        exit_code: Some(-9),
+        stdout: "out".into(),
+        stderr: "err".into(),
+        duration_seconds: 0.5,
+        started_at: Some(1.0),
+        completed_at: Some(1.5),
+        error: Some("e".into()),
+        metadata: map(json!({"k": 1})),
+    };
+    let set = json!({"execution_id": "x", "status": "killed", "exit_code": -9, "stdout": "out",
+                     "stderr": "err", "duration_seconds": 0.5, "started_at": 1.0,
+                     "completed_at": 1.5, "error": "e", "metadata": {"k": 1}});
+    assert_eq!(result.to_dict(), map(set));
+
+    let config = HandoffConfig::new().context_policy(ContextPolicy::LastN).max_context_tokens(1);
+    let config = config.max_context_messages(2).preserve_system(false).timeout_seconds(3.5);
+    let config = config.max_concurrent(4).detect_cycles(false).max_depth(5).async_mode();
+    let set = json!({"context_policy": "lastn", "max_context_tokens": 1,
+                     "max_context_messages": 2, "preserve_system": false, "timeout_seconds": 3.5,
+                     "max_concurrent": 4, "detect_cycles": false, "max_depth": 5,
+                     "async_mode": true});
+    assert_eq!(config.to_map(), map(set));
+
+    let budget = ThinkingBudget::new().build();
+    let unset = json!({"max_tokens": 8000, "max_time_seconds": null, "adaptive": true,
+                       "level": null, "min_tokens": 1000, "complexity_multiplier": 1.0});
+    assert_eq!(budget.to_map(), map(unset));
+    let budget = ThinkingBudget {
+        max_tokens: 1,
+        max_time_seconds: Some(2.5),
+        adaptive: false,
+        level: Some(BudgetLevel::High),
+        min_tokens: 3,
+        complexity_multiplier: 0.5,
+    };
+    let set = json!({"max_tokens": 1, "max_time_seconds": 2.5, "adaptive": false,
+                     "level": "high", "min_tokens": 3, "complexity_multiplier": 0.5});
+    assert_eq!(budget.to_map(), map(set));
 }

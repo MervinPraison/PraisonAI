@@ -70,7 +70,7 @@ interface Recipe {
 async function main() {
   console.log('AI SDK Structured Output Example\n');
 
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
   });
 

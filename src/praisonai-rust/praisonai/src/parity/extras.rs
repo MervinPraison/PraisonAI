@@ -154,11 +154,7 @@ impl Default for Provider {
 
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OpenAI => write!(f, "openai"),
-            Self::Gemini => write!(f, "gemini"),
-            Self::LiteLLM => write!(f, "litellm"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -398,7 +394,7 @@ pub trait AgentAppProtocol: Send + Sync {
 /// Agent OS protocol (alias)
 pub trait AgentOSProtocol: AgentAppProtocol {}
 
-/// Agent application configuration
+/// Agent application configuration. For your own server: nothing here reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAppConfig {
     /// Application name
@@ -583,9 +579,8 @@ pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`embed`]
-pub fn embedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    embed(text, model)
-}
+#[doc(inline)]
+pub use self::embed as embedding;
 
 /// Like [`embed`], for several texts at once: one vector per text, in order.
 pub fn embeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
@@ -598,9 +593,8 @@ pub async fn aembed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`aembed`]
-pub async fn aembedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    aembed(text, model).await
-}
+#[doc(inline)]
+pub use self::aembed as aembedding;
 
 /// Like [`aembed`], for several texts at once: one vector per text, in order.
 pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {

@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents import Agent, BaseTool, MemoryConfig, tool
 from praisonaiagents.tools.trust import EXTERNAL_CONTENT_FENCE_OPEN
 
 MODES = ["chat", "achat", "stream"]
@@ -47,6 +47,10 @@ def _tool_name(req):
     return tool.get("function", tool).get("name")
 
 
+def _may_call(req):
+    return bool(req.get("tools")) and req.get("tool_choice") != "none"
+
+
 def _next_calls(done):
     """Ids of the calls the next reply asks for: ``tool_batch`` at a time, ``tool_rounds * tool_batch`` in all."""
     total = STATE["tool_rounds"] * STATE["tool_batch"]
@@ -55,7 +59,7 @@ def _next_calls(done):
 
 def _chat_reply(req):
     done = sum(m.get("role") == "tool" for m in req.get("messages", []))
-    calls = _next_calls(done) if req.get("tools") or STATE["ignore_tools"] else ()
+    calls = _next_calls(done) if _may_call(req) or STATE["ignore_tools"] else ()
     if calls:
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call_{n}", "type": "function",
@@ -66,7 +70,7 @@ def _chat_reply(req):
 def _responses_output(req):
     items = req.get("input") if isinstance(req.get("input"), list) else []
     done = sum(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items)
-    calls = _next_calls(done) if req.get("tools") else ()
+    calls = _next_calls(done) if _may_call(req) else ()
     if calls:
         return [{"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": _tool_name(req),
                  "arguments": '{"query": "x"}', "status": "completed"} for n in calls]
@@ -236,6 +240,20 @@ def web_search(query: str) -> str:
     return PAYLOAD
 
 
+class SearchDocs(BaseTool):
+    name = "search_docs"
+    description = "Search the docs"
+
+    def run(self, query: str, tags: list = None) -> str:
+        return f"docs for {query}"
+
+
+@tool(name="search_wiki", description="Search the wiki")
+def _wiki(query: str) -> str:
+    """Internal helper."""
+    return f"wiki for {query}"
+
+
 class _Recorder:
     """Minimal DB adapter: records persisted messages."""
 
@@ -291,6 +309,53 @@ def test_turn_runs_more_than_one_tool_round(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     assert len(calls) == 2, calls
     assert len(REQUESTS) == 3, [p for p, _ in REQUESTS]
+
+
+DECLARED = [
+    pytest.param(SearchDocs(), "Search the docs", "docs for x", id="base_tool"),
+    pytest.param(_wiki, "Search the wiki", "wiki for x", id="renamed_tool"),
+]
+
+
+def _assert_offered_and_run(declared, description, result):
+    assert len(REQUESTS[0][1].get("tools") or []) == 1, "the tool was not offered to the model"
+    sent = REQUESTS[0][1]["tools"][0]
+    sent = sent.get("function", sent)
+    assert (sent["name"], sent["description"]) == (declared.name, description)
+    assert sent["parameters"]["properties"]["query"] == {"type": "string"}
+    assert sent["parameters"]["required"] == ["query"]
+    if declared.name == "search_docs":
+        assert sent["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
+    assert result in _tool_outputs()[-1]
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode,route", _cells())
+def test_declared_tool_is_offered_and_runs(stub, mode, route, declared, description, result):
+    """A BaseTool instance or ``@tool(name=...)`` is sent with its own schema, then called."""
+    assert _turn(_agent(route, stub, tools=[declared]), mode) == "hello"
+    _assert_offered_and_run(declared, description, result)
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_declared_turn_tool_is_offered_and_runs(stub, mode, declared, description, result):
+    assert _turn(_agent("openai_client", stub), mode, tools=[declared]) == "hello"
+    _assert_offered_and_run(declared, description, result)
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_the_tools_of_the_turn_win_over_the_tools_of_the_agent(stub, mode, route):
+    def named_lookup(answer):
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return answer
+        return lookup
+
+    agent = _agent(route, stub, tools=[named_lookup("from the agent")])
+    assert _turn(agent, mode, tools=[named_lookup("from the turn")]) == "hello"
+    assert [output.strip('"') for output in _tool_outputs()] == ["from the turn"]
+    assert agent._turn_scope_tools() == ()
 
 
 def test_stream_tool_rounds_stop_at_max_steps(stub):

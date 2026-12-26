@@ -18,12 +18,12 @@ safely.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import threading
 from typing import List, Optional
 
 from .._logging import get_logger
+from ..storage.sqlite import dump_json, open_run_db
 from .job_manager import JobInfo, JobStatus
 
 logger = get_logger(__name__)
@@ -46,16 +46,6 @@ CREATE INDEX IF NOT EXISTS idx_background_jobs_status ON background_jobs(status)
 """
 
 
-def _dumps(value: object) -> Optional[str]:
-    """Serialise a value to JSON, never failing on non-JSON-native types."""
-    if value is None:
-        return None
-    try:
-        return json.dumps(value)
-    except (TypeError, ValueError):
-        return json.dumps(value, default=str)
-
-
 class SqliteBackgroundJobStore:
     """Durable, restart-safe background job store backed by SQLite.
 
@@ -65,35 +55,9 @@ class SqliteBackgroundJobStore:
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            from ..paths import get_runs_dir
-
-            runs_dir = get_runs_dir()
-            os.makedirs(runs_dir, exist_ok=True)
-            db_path = str(runs_dir / "background_jobs.db")
-        elif db_path != ":memory:":
-            parent = os.path.dirname(db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-
-        self._db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, isolation_level=None
-        )
-        self._conn.row_factory = sqlite3.Row
+        self._db_path, self._conn = open_run_db(db_path, "background_jobs.db")
         with self._lock:
-            # Wait (instead of failing fast) when another process/connection
-            # holds a write lock; overlapping gateway processes share one file.
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            # WAL lets readers and a writer proceed concurrently and improves
-            # crash durability. Skip for in-memory DBs where it is a no-op.
-            if db_path != ":memory:":
-                try:
-                    self._conn.execute("PRAGMA journal_mode = WAL")
-                    self._conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:  # pragma: no cover - defensive
-                    pass
             self._conn.executescript(_SCHEMA)
 
     # ── public API (BackgroundJobStore) ───────────────────────────────
@@ -123,9 +87,9 @@ class SqliteBackgroundJobStore:
                     job.created_at,
                     job.started_at,
                     job.completed_at,
-                    _dumps(job.result),
+                    dump_json(job.result) if job.result is not None else None,
                     job.error,
-                    _dumps(job.origin) if job.origin else None,
+                    dump_json(job.origin) if job.origin else None,
                     1 if job.delivered else 0,
                 ),
             )

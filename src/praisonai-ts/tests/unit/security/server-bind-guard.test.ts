@@ -106,7 +106,10 @@ describe('N8N webhook listener bind guard', () => {
 // ── every listen site uses the shared guard ─────────────────────────────────
 
 /** Files that start a server but legitimately do not call the guard. */
-const EXEMPT: Record<string, string> = {};
+const EXEMPT: Record<string, string> = {
+  'agent/video.ts': 'listens to a sound track; it starts no server',
+  'integrations/slack.ts': 'starts the server of bots/http.ts, which checks the signature of every request',
+};
 
 const LISTEN_SITE = /(\.listen\s*\(|createServer\s*\(|new\s+WebSocketServer\s*\()/;
 

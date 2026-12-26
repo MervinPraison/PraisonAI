@@ -11,175 +11,134 @@ DRY: Reuses ContextEffectivenessJudge from replay module.
 
 import os
 import re
+import shutil
 import logging
+from collections import Counter
 from pathlib import Path
-from typing import Optional, List, Tuple, Any, Dict
+from typing import Optional, List, Tuple, Any, Dict, Iterator
 
+from praisonaiagents.utils.text_file import read_text
+
+from praisonai.code.utils.file_utils import atomic_write
 # DRY: Reuse image reading and URL crawling from the canonical judge module
 # instead of maintaining verbatim copies here.
 from praisonai.replay.judge import (
     _read_image_for_judge as _read_image_for_optimizer,
     _crawl_url_for_judge as _crawl_url_for_optimizer,
 )
+from praisonai_code.cli.features.recipe_prompts import (
+    COMMON_ISSUE_FIXES,
+    HIERARCHICAL_PROCESS_DOC,
+    SPECIALIZED_AGENTS_DOC,
+    TOOL_DOCUMENTATION,
+)
+from praisonai_code.cli.features.yaml_utils import validate_yaml_structure
 
 logger = logging.getLogger(__name__)
 
 
-# Common issue patterns and their fixes - comprehensive patterns
-COMMON_ISSUE_FIXES = {
-    "tool_not_called": {
-        "pattern": r"(failed to call|did not call|without calling|tool.*not.*used|did not use)",
-        "fix": "Add explicit tool call instruction: 'You MUST call the {tool} tool. Do NOT respond without calling {tool} first. Return [format] from the tool results.'",
-        "severity": "critical",
-    },
-    "missing_output_format": {
-        "pattern": r"(output.*format|expected.*format|format.*missing|unstructured|no format)",
-        "fix": "Add explicit expected_output format: 'Return a structured response with: 1) [section1], 2) [section2], 3) [section3]'",
-        "severity": "high",
-    },
-    "hallucination": {
-        "pattern": r"(hallucin|fabricat|made up|incorrect.*fact|invented|false information)",
-        "fix": "Add grounding instruction: 'Only use information from the provided context or tool results. Do NOT make up facts, statistics, or sources.'",
-        "severity": "critical",
-    },
-    "truncation": {
-        "pattern": r"(truncat|incomplete|cut off|partial|missing.*content)",
-        "fix": "Add completeness instruction: 'Ensure your response is COMPLETE. Include ALL required sections. Do not stop mid-response.'",
-        "severity": "high",
-    },
-    "context_not_used": {
-        "pattern": r"(context.*not.*used|ignored.*context|failed.*utilize|did not reference)",
-        "fix": "Add context reference: 'Use the information from {{previous_agent}}_output. Extract specific data points and reference them in your response.'",
-        "severity": "high",
-    },
-    "missing_goal": {
-        "pattern": r"(missing.*goal|no.*goal|goal.*empty|unclear.*objective)",
-        "fix": "Add clear goal: 'Your goal is to [specific objective]. Success means [measurable outcome].'",
-        "severity": "critical",
-    },
-    "vague_action": {
-        "pattern": r"(vague|unclear|ambiguous|not specific|too general)",
-        "fix": "Make action specific: Replace vague verbs with concrete instructions. Include exact tool names, expected counts, and output format.",
-        "severity": "high",
-    },
-    "missing_verification": {
-        "pattern": r"(no verification|unverified|not validated|needs.*check)",
-        "fix": "Add verification step: 'Verify your output contains all required elements before responding.'",
-        "severity": "medium",
-    },
-    "manager_rejected": {
-        "pattern": r"(manager rejected|hierarchical.*failed|validation.*failed|step.*rejected)",
-        "fix": "Make tool calls explicit and mandatory. Add: 'You MUST call [tool]. Do NOT respond without calling [tool] first. Return [format] from the tool results.'",
-        "severity": "critical",
-    },
-    "hierarchical_failure": {
-        "pattern": r"(status.*failed|failure_reason|workflow.*stopped)",
-        "fix": "Strengthen action instructions: explicit tool calls, specific output format, grounding against hallucination.",
-        "severity": "critical",
-    },
-}
+# As in yaml_utils, which an older praisonai-code does not have yet
+_STEP_FORMS = ("route", "parallel", "loop", "repeat", "include", "if")
 
-# Comprehensive tool documentation for optimizer
-TOOL_DOCUMENTATION = """
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-AVAILABLE TOOLS (Use exact names)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-## WEB SEARCH (Safe - No approval required):
-- `search_web` - ⭐ RECOMMENDED - Unified search with auto-fallback
-- `internet_search` - DuckDuckGo search (FREE, no API key)
-- `tavily_search` - High-quality AI search (needs TAVILY_API_KEY)
-- `exa_search` - Exa AI search (needs EXA_API_KEY)
+def _one_step(step: Dict[str, Any], owner: Any, described: bool) -> Iterator[Tuple[str, Any]]:
+    """What a step for one agent holds, alone and with its agent."""
+    name = step.get("agent")  # a job step defines its agent here, as a mapping
+    for agent in dict.fromkeys((None, name if isinstance(name, str) else owner)):
+        yield "step", agent
+        if step.get("action") or (described and step.get("description")):
+            yield "action", agent
+        if step.get("expected_output"):
+            yield "expected output", agent
 
-## WEB SCRAPING (Safe):
-- `scrape_page` - Scrape web page content
-- `extract_links` - Extract links from URL
-- `crawl4ai` - Advanced web crawling
 
-## FILE TOOLS - READ (Safe):
-- `read_file` - Read local files
-- `list_files` - List directory contents
+def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator[Tuple[str, Any]]:
+    """The work that ``YAMLWorkflowParser`` runs for ``steps``, at any depth.
 
-## FILE TOOLS - WRITE (⚠️ APPROVAL REQUIRED):
-- `write_file` - Write to files
-- `delete_file` - Delete files
+    Looks at the keys in the order of its ``_parse_single_step``, which ignores the other keys.
+    ``described``: the parser takes 'description' for the action here. It does so only for the
+    steps of the recipe itself, their parallel branches and the tasks of roles.
+    """
+    for step in steps if isinstance(steps, list) else ():
+        if not isinstance(step, dict):  # only the agent's name
+            step = {"agent": step}
+        form = next((key for key in _STEP_FORMS if key in step), None)
+        config = step.get(form)
+        inside = config if isinstance(config, dict) else {}
+        control = {"if": ("condition",), "loop": ("over", "from_csv", "from_file"), "repeat": ("until",)}.get(form, ())
+        if any(inside.get(key) for key in control):  # without it the parser runs the steps differently
+            yield f"{' or '.join(control)} of '{form}'", None
+        if form == "route":
+            for name, agents in inside.items():
+                yield f"route '{name}'", None
+                yield from _work_in(agents if isinstance(agents, list) else [agents])
+        elif form == "parallel":  # only a frame: its branches may also become plain steps
+            for branch in config if isinstance(config, list) else ():
+                if isinstance(branch, dict) and branch.get("agent"):  # the others do not run
+                    yield from _one_step(branch, owner, described)
+        elif form == "include":
+            yield f"include '{inside.get('recipe') if inside else config}'", None
+        elif form == "if":
+            yield "if", None
+            yield from _work_in(inside.get("then"))
+            if inside.get("else"):
+                yield "else", None
+                yield from _work_in(inside["else"])
+        elif form:
+            yield form, None  # a loop or a repeat
+            steps_inside = (form == "loop" and step.get("steps")) or inside.get("steps")
+            chosen = inside.get("step") if isinstance(inside.get("step"), str) else step.get("step")
+            if steps_inside and not (form == "repeat" and step.get("agent")):
+                yield from _work_in(steps_inside)
+            elif form == "loop" and chosen:
+                chosen = chosen if isinstance(chosen, dict) else {"agent": chosen}
+                yield from _one_step(chosen, None, False)
+                if step.get("agent"):  # it runs only if the chosen agent is not defined
+                    yield f"agent '{step['agent']}' beside step '{chosen.get('agent')}'", None
+                    if step.get("action"):
+                        yield f"action beside step '{chosen.get('agent')}'", None
+            elif form == "loop" and "include" in step and not step.get("agent"):
+                yield from _work_in([{"include": step["include"]}])
+            else:
+                yield from _one_step(step, owner, described)
+        else:
+            yield from _one_step(step, owner, described)
 
-## CODE EXECUTION (⚠️ APPROVAL REQUIRED):
-- `execute_command` - Run shell commands
-- `execute_code` - Execute Python code
 
-## DATA PROCESSING (Safe):
-- `read_csv`, `read_json`, `read_yaml`, `read_excel`
-"""
+def _named(group: Any) -> List[Tuple[Any, Any]]:
+    """The agents of a recipe with their names, from a mapping or from a list."""
+    if isinstance(group, list):
+        return [(agent.get("name"), agent) for agent in group if isinstance(agent, dict)]
+    return list(group.items()) if isinstance(group, dict) else []
 
-# Hierarchical process documentation for optimizer
-HIERARCHICAL_PROCESS_DOC = """
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-HIERARCHICAL PROCESS (CRITICAL - MUST PRESERVE)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-## What is Hierarchical Process?
-In hierarchical mode, a MANAGER agent validates each step's output before
-proceeding to the next step. If the manager rejects a step, the workflow
-stops with status='failed' and includes a failure_reason.
+def _runs_role_tasks(recipe: Dict[str, Any]) -> bool:
+    """The tasks inside the roles run only in a recipe without 'agents' and 'steps'."""
+    return "agents" not in recipe and "steps" not in recipe
 
-## MANDATORY YAML Fields (NEVER REMOVE):
-```yaml
-process: hierarchical
-manager_llm: gpt-4o-mini
-```
 
-## Why Hierarchical Matters:
-1. **Quality Control**: Manager validates each step's output
-2. **Tool Call Enforcement**: Manager rejects steps where tools weren't called
-3. **Prevents Cascading Errors**: Bad outputs don't propagate to next steps
-4. **Hallucination Detection**: Manager catches fabricated data
+def _work_of(recipe: Dict[str, Any], role_tasks: bool = True) -> Counter:
+    """Count the work of a recipe: its steps, includes and tasks, and the tasks inside its roles."""
+    def listed(tasks, ignored=None):
+        tasks = list(tasks.values()) if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else []
+        return [{k: v for k, v in t.items() if k != ignored} if isinstance(t, dict) else t for t in tasks]
 
-## Hierarchical-Specific Optimization Rules:
-1. **Tool calls are MANDATORY** - Manager will reject if tools aren't called
-2. **Output must match expected_output** - Manager validates format
-3. **Context must be used** - Manager checks if previous output was utilized
-4. **No hallucination** - Manager rejects fabricated data
+    includes = recipe.get("includes")
+    work = Counter([*_work_in(recipe.get("steps"), None, True), *_work_in(listed(recipe.get("tasks")), None, True),
+                    *_work_in([{"include": i} for i in includes] if isinstance(includes, list) else None)])
+    for key in ("agents", "roles") if role_tasks else ("agents",):
+        for name, config in _named(recipe.get(key)):
+            if isinstance(config, dict):
+                work.update(_work_in(listed(config.get("tasks"), "agent"), name, True))
+    return work
 
-## Common Manager Rejection Reasons:
-- "Agent did not call the required tool"
-- "Output does not match expected format"
-- "Agent did not use context from previous step"
-- "Output contains fabricated/unverified information"
 
-## How to Fix Manager Rejections:
-1. Make tool calls EXPLICIT: "You MUST call search_web. Do NOT respond without calling it."
-2. Specify exact output format in expected_output
-3. Reference previous output: "Using {{agent}}_output, extract..."
-4. Add grounding: "Only use information from tool results. Do NOT fabricate."
-"""
-
-# Specialized agent documentation
-SPECIALIZED_AGENTS_DOC = """
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-SPECIALIZED AGENT TYPES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-## AudioAgent - Text-to-Speech / Speech-to-Text
-- Use `agent: AudioAgent` in agent definition
-- TTS: llm: openai/tts-1 or openai/tts-1-hd
-- STT: llm: openai/gpt-transcribe or groq/whisper-large-v3
-
-## ImageAgent - Image Generation
-- Use `agent: ImageAgent` in agent definition
-- llm: openai/dall-e-3 or openai/dall-e-2
-
-## VideoAgent - Video Generation
-- Use `agent: VideoAgent` in agent definition
-- llm: openai/sora-2 or gemini/veo-3.1-generate-preview
-
-## OCRAgent - Text Extraction from Documents
-- Use `agent: OCRAgent` in agent definition
-- llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
-
-## DeepResearchAgent - Comprehensive Research
-- Use `agent: DeepResearchAgent` in agent definition
-"""
+def _undefined(recipe: Dict[str, Any], work: Counter) -> List[Any]:
+    """The agents that ``work`` names and the workflow parser would not find."""
+    names = recipe.get("agents") or recipe.get("roles")  # 'roles' count only without 'agents'
+    if not isinstance(names, dict):
+        return []
+    return [agent for part, agent in work if part == "step" and agent and agent not in names]
 
 
 class RecipeOptimizer:
@@ -232,18 +191,22 @@ class RecipeOptimizer:
         """
         self.max_iterations = max_iterations
         self.score_threshold = score_threshold
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         self.custom_judge = judge
         self.custom_rules = rules or []
         self.custom_criteria = criteria
-    
+        # Recipes whose original is already in agents.yaml.bak in this run
+        self._backed_up = set()
+
     def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text through the core LLM client (routing, retry, error mapping)."""
         from praisonaiagents.llm import LLM
+        from praisonai.capabilities._openai_params import core_llm_options
 
-        llm = LLM(model=self.model, max_tokens=max_tokens)
+        model, options = core_llm_options(self.model)
+        llm = LLM(model=model, max_tokens=max_tokens)
         return llm.response(
-            prompt, temperature=temperature, stream=False, verbose=False,
+            prompt, temperature=temperature, stream=False, verbose=False, **options,
         )
 
     def should_continue(self, report: Any, iteration: int) -> bool:
@@ -485,7 +448,7 @@ class RecipeOptimizer:
             List of improvement suggestions
         """
         # Read current agents.yaml
-        agents_yaml = (recipe_path / "agents.yaml").read_text()
+        agents_yaml = read_text(recipe_path / "agents.yaml")
         
         # Extract detailed agent issues
         agent_issues = self._extract_agent_issues(report)
@@ -671,7 +634,7 @@ agents:
     tools:
       - search_web
     tool_choice: required  # <-- ADD THIS to force tool usage
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 ```
 - "Hallucination detected" → Add grounding instruction
 - "Context not used" → Reference {{previous_agent}}_output explicitly
@@ -688,7 +651,7 @@ agents:
     tools:
       - search_web
     tool_choice: required
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: researcher
@@ -797,139 +760,60 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
         Returns:
             Tuple of (is_valid, list_of_errors)
         """
+        return validate_yaml_structure(yaml_content)
+
+    def _problems_in_answer(self, current_yaml: str, new_yaml: str) -> List[str]:
+        """Why the model's answer must not replace the recipe; empty when it may."""
         import yaml
-        errors = []
-        
+
         try:
-            data = yaml.safe_load(yaml_content)
-            if not data:
-                errors.append("YAML is empty")
-                return False, errors
-            
-            # Check for required sections
-            if 'agents' not in data:
-                errors.append("Missing 'agents' section")
-            elif not isinstance(data['agents'], dict):
-                errors.append("'agents' must be a dictionary")
-            else:
-                # Validate each agent
-                for agent_name, agent_config in data['agents'].items():
-                    if not isinstance(agent_config, dict):
-                        errors.append(f"Agent '{agent_name}' config must be a dictionary")
-                        continue
-                    
-                    # Check for required agent fields
-                    if 'role' not in agent_config:
-                        errors.append(f"Agent '{agent_name}' missing 'role' field")
-                    if 'goal' not in agent_config:
-                        errors.append(f"Agent '{agent_name}' missing 'goal' field")
-                    
-                    # Validate tools is a list if present
-                    if 'tools' in agent_config and not isinstance(agent_config['tools'], list):
-                        errors.append(f"Agent '{agent_name}' tools must be a list")
-            
-            # Check for steps section
-            if 'steps' not in data:
-                errors.append("Missing 'steps' section")
-            elif not isinstance(data['steps'], list):
-                errors.append("'steps' must be a list")
-            else:
-                # Validate each step
-                for i, step in enumerate(data['steps']):
-                    if not isinstance(step, dict):
-                        errors.append(f"Step {i+1} must be a dictionary")
-                        continue
-                    if 'agent' not in step:
-                        errors.append(f"Step {i+1} missing 'agent' field")
-                    if 'action' not in step:
-                        errors.append(f"Step {i+1} missing 'action' field")
-            
-            return len(errors) == 0, errors
-            
+            new = yaml.safe_load(new_yaml)
         except yaml.YAMLError as e:
-            errors.append(f"Invalid YAML syntax: {str(e)[:200]}")
-            return False, errors
-    
-    def _ensure_hierarchical_preserved(self, original_yaml: str, new_yaml: str) -> str:
-        """
-        Ensure hierarchical process fields are preserved after optimization.
-        
-        If the original YAML had process: hierarchical and manager_llm,
-        ensure they are present in the new YAML. If missing, add them.
-        
-        Args:
-            original_yaml: Original YAML content
-            new_yaml: New YAML content after optimization
-            
-        Returns:
-            Updated YAML with hierarchical fields preserved
-        """
-        import yaml
-        
+            return [f"the answer is not valid YAML: {str(e)[:200]}"]
+        if not isinstance(new, dict):  # sentence, list, empty
+            return ["the answer is not a recipe"]
         try:
-            original_data = yaml.safe_load(original_yaml)
-            new_data = yaml.safe_load(new_yaml)
-            
-            if not original_data or not new_data:
-                return new_yaml
-            
-            # Check if original had hierarchical process
-            original_process = original_data.get('process')
-            original_manager_llm = original_data.get('manager_llm')
-            
-            modified = False
-            
-            # Preserve process field
-            if original_process == 'hierarchical':
-                if new_data.get('process') != 'hierarchical':
-                    new_data['process'] = 'hierarchical'
-                    modified = True
-                    logger.info("Restored process: hierarchical (was removed by LLM)")
-            
-            # Preserve manager_llm field
-            if original_manager_llm:
-                if not new_data.get('manager_llm'):
-                    new_data['manager_llm'] = original_manager_llm
-                    modified = True
-                    logger.info(f"Restored manager_llm: {original_manager_llm} (was removed by LLM)")
-            
-            if modified:
-                # Rebuild YAML with proper ordering
-                return self._rebuild_yaml_with_order(new_data)
-            
-            return new_yaml
-            
-        except Exception as e:
-            logger.debug(f"Could not validate hierarchical preservation: {e}")
-            return new_yaml
-    
-    def _rebuild_yaml_with_order(self, data: Dict[str, Any]) -> str:
-        """
-        Rebuild YAML with proper field ordering.
-        
-        Ensures metadata, process, manager_llm come before agents and steps.
-        """
-        import yaml
-        
-        # Define preferred order
-        ordered_keys = ['metadata', 'process', 'manager_llm', 'variables', 'agents', 'steps']
-        
-        # Build ordered dict
-        ordered_data = {}
-        
-        # Add keys in preferred order
-        for key in ordered_keys:
-            if key in data:
-                ordered_data[key] = data[key]
-        
-        # Add any remaining keys
-        for key in data:
-            if key not in ordered_data:
-                ordered_data[key] = data[key]
-        
-        # Dump with proper formatting
-        return yaml.dump(ordered_data, default_flow_style=False, sort_keys=False, allow_unicode=True)
-    
+            old = yaml.safe_load(current_yaml)
+        except yaml.YAMLError:
+            old = None
+        old = old if isinstance(old, dict) else {}
+
+        # A recipe may already miss something the checklist wants; only a new fault counts.
+        # Steps may move, so a fault is known by its text without the step number.
+        number = re.compile(r"^Step \d+( (parallel branch|step) \d+)*")
+        known = Counter(number.sub("", e) for e in self._validate_yaml_structure(current_yaml)[1] if old)
+        problems = []
+        for error in self._validate_yaml_structure(new_yaml)[1]:
+            text = number.sub("", error)
+            if known[text] <= 0:
+                problems.append(error)
+            known[text] -= 1
+        for key, before in old.items():
+            after = new.get(key)
+            if before in (None, "", [], {}) or key == "manager_llm" or (key, before) == ("process", "hierarchical"):
+                continue  # apply_improvements restores these two
+            if after is None or after == "" or (isinstance(before, (dict, list)) and type(after) is not type(before)):
+                problems.append(f"'{key}' is missing or has another shape")
+            elif isinstance(before, dict):
+                lost = [str(name) for name, value in before.items()
+                        if name not in after or (after[name] is None and value is not None)]
+                if lost:
+                    problems.append(f"'{key}' lost {', '.join(lost)}")
+            elif isinstance(before, list) and key not in ("steps", "tasks") and len(after) < len(before):
+                problems.append(f"'{key}' has {len(after)} entries, it had {len(before)}")
+            elif isinstance(before, list) and key in ("agents", "roles"):
+                lost = Counter(str(n) for n, _ in _named(before) if n) - Counter(str(n) for n, _ in _named(after))
+                if lost:
+                    problems.append(f"'{key}' lost {', '.join(lost)}")
+        # Steps may be grouped or moved, so they are counted at any depth, with what they hold.
+        had, has = _work_of(old), _work_of(new, _runs_role_tasks(new) or not _runs_role_tasks(old))
+        ghosts = _undefined(old, had)  # their steps cannot run: giving them to a defined agent is a repair
+        problems += [f"lost {part}" + (f" of '{agent}'" if agent else "") + (f" ({n} times)" if n > 1 else "")
+                     for (part, agent), n in (had - has).items() if agent not in ghosts]
+        problems += [f"'{agent}' is not a defined agent"
+                     for agent in _undefined(new, has) if agent not in ghosts]
+        return problems
+
     def apply_improvements(
         self,
         recipe_path: Path,
@@ -947,7 +831,7 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
         """
         # Read current agents.yaml
         agents_yaml_path = recipe_path / "agents.yaml"
-        current_yaml = agents_yaml_path.read_text()
+        current_yaml = read_text(agents_yaml_path)
         
         prompt = f"""You are an expert at modifying PraisonAI agent YAML files.
 
@@ -985,7 +869,7 @@ HIERARCHICAL PROCESS PRESERVATION (CRITICAL - NEVER REMOVE):
 
 If the original YAML contains these fields, you MUST preserve them EXACTLY:
 - process: hierarchical
-- manager_llm: gpt-4o-mini
+- manager_llm: gpt-6-luna
 
 These fields enable manager-based validation. NEVER remove them.
 If they are missing, ADD them after the metadata section.
@@ -1016,27 +900,29 @@ Output the complete, updated agents.yaml file now:
             # Fix common YAML issues: quote strings with colons
             new_yaml = self._fix_yaml_string_quoting(new_yaml)
             
-            # Validate YAML structure
-            is_valid, errors = self._validate_yaml_structure(new_yaml)
-            
-            if not is_valid:
-                logger.warning(f"Generated YAML has validation errors: {errors}")
-                # Try to fix common issues
-                if "Invalid YAML syntax" in str(errors):
-                    logger.warning("YAML syntax error, keeping original file")
-                    return False
-            
+            # A refusal or a cut-off answer must not replace the recipe
+            problems = self._problems_in_answer(current_yaml, new_yaml)
+            if problems:
+                logger.warning(f"{agents_yaml_path} was not changed: {'; '.join(problems)}")
+                return False
+
             # Ensure hierarchical process is preserved
             new_yaml = self._ensure_hierarchical_preserved(current_yaml, new_yaml)
-            
-            # Create backup before writing
+
+            if read_text(agents_yaml_path) != current_yaml:
+                logger.warning(f"{agents_yaml_path} was not changed: it was edited during the optimization")
+                return False
+
+            # Back up once per run, so later rounds keep the user's original
             backup_path = agents_yaml_path.with_suffix('.yaml.bak')
-            backup_path.write_text(current_yaml)
-            
+            if agents_yaml_path not in self._backed_up:
+                shutil.copy2(agents_yaml_path, backup_path)
+                self._backed_up.add(agents_yaml_path)
+                logger.info(f"Backup saved to {backup_path}")
+
             # Write updated YAML
-            agents_yaml_path.write_text(new_yaml)
+            atomic_write(str(agents_yaml_path), new_yaml)
             logger.info(f"Applied improvements to {agents_yaml_path}")
-            logger.info(f"Backup saved to {backup_path}")
             
             return True
             
@@ -1076,7 +962,7 @@ Output the complete, updated agents.yaml file now:
                 new_data['process'] = 'hierarchical'
             
             if had_manager_llm or 'manager_llm' not in new_data:
-                new_data['manager_llm'] = original_data.get('manager_llm', 'gpt-4o-mini')
+                new_data['manager_llm'] = original_data.get('manager_llm', 'gpt-6-luna')
             
             # Rebuild YAML with proper ordering
             ordered_data = {}
@@ -1183,7 +1069,8 @@ Output the complete, updated agents.yaml file now:
             raise ValueError(f"Recipe path does not exist: {recipe_path}")
         
         final_report = None
-        
+        self._backed_up.clear()
+
         for iteration in range(1, self.max_iterations + 1):
             logger.info(f"Optimization iteration {iteration}/{self.max_iterations}")
             

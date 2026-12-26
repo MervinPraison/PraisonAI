@@ -143,7 +143,7 @@ async function telemetryExample() {
 
   // Create a span
   const span = createAISpan('generateText', {
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     provider: 'openai',
   });
 

@@ -11,7 +11,7 @@ praisonai-bot bot start --config bot.yaml
 
 Protocols live in `praisonaiagents`; this package holds platform adapters and the WebSocket gateway server.
 
-This package requires `praisonaiagents>=1.9.3`. With `allow_bots: true`,
+This package requires `praisonaiagents>=1.12.0`. With `allow_bots: true`,
 the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
@@ -95,6 +95,25 @@ counted per agent copy until restart), `max_execution_time` (seconds per turn) a
 `tz:` so its times are local to that zone. See
 [`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
 for four Telegram bots in one group and a 07:00 briefing.
+
+### Limit every member of a room
+
+`max_steps` and `permission_mode` on the room apply to every member turn:
+
+```yaml
+rooms:
+  team:
+    agents: [lead, researcher, writer]
+    max_steps: 8               # model and tool steps per member turn
+    permission_mode: dont_ask  # or plan
+```
+
+`dont_ask` refuses every tool that would need approval; `plan` allows only
+read-only tools, judged by their name and approval rules. Both keys can only
+make a member stricter, and only in this room. A member that cannot keep a
+limit is left out and logged: an agent with a `cli_backend`, or for
+`permission_mode` one with `all_tools=True` approval. A guardrail retry starts a
+new step count. Agents that a member hands work to keep their own limits.
 
 ### Route a room message to selected agents
 

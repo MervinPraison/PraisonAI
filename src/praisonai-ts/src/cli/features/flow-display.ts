@@ -24,7 +24,8 @@ export interface FlowDisplayConfig {
 }
 
 /**
- * Flow Display class for DAG visualization
+ * Flow Display class for DAG visualization. `FlowDisplay` of `praisonai/display` is
+ * another class, a plain list of steps, which this package's root exports as `DisplayFlow`.
  */
 export class FlowDisplay {
   private graph: FlowGraph;
@@ -130,16 +131,18 @@ export class FlowDisplay {
     prefix: string,
     isLast: boolean,
     lines: string[],
-    visited: Set<string>
+    visited: Set<string>,
+    path: readonly string[] = []
   ): void {
+    const node = this.graph.nodes.get(id);
     if (visited.has(id)) {
-      lines.push(`${prefix}${isLast ? '└── ' : '├── '}(cycle: ${id})`);
+      // Branches that come together again are not a cycle.
+      lines.push(`${prefix}${isLast ? '└── ' : '├── '}(${path.includes(id) ? `cycle: ${id}` : `to ${node?.name ?? id}`})`);
       return;
     }
     visited.add(id);
-
-    const node = this.graph.nodes.get(id);
     if (!node) return;
+    path = [...path, id];
 
     const connector = isLast ? '└── ' : '├── ';
     const nodeStr = this.formatNode(node);
@@ -155,9 +158,9 @@ export class FlowDisplay {
 
       if (edge.label) {
         lines.push(`${childPrefix}${isLastChild ? '└' : '├'}─[${edge.label}]─┐`);
-        this.renderNode(edge.to, childPrefix + (isLastChild ? '  ' : '│ '), true, lines, visited);
+        this.renderNode(edge.to, childPrefix + (isLastChild ? '  ' : '│ '), true, lines, visited, path);
       } else {
-        this.renderNode(edge.to, childPrefix, isLastChild, lines, visited);
+        this.renderNode(edge.to, childPrefix, isLastChild, lines, visited, path);
       }
     }
   }

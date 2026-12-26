@@ -21,6 +21,7 @@ from pathlib import Path
 
 from praisonaiagents.tools import call_executor as ce
 from praisonaiagents.tools.call_executor import ToolCall, run_single_tool_call
+from tests.source_scan import names_text, parse
 
 
 def _package_root() -> Path:
@@ -79,7 +80,16 @@ def test_no_handrolled_async_bridges_outside_helper():
     for path in root.rglob("*.py"):
         if path in allowed:
             continue
-        tree = ast.parse(path.read_bytes(), filename=str(path))
+        source = path.read_bytes()
+        try:
+            text = names_text(source.decode("utf-8"))
+        except UnicodeDecodeError:
+            pass  # another source encoding: leave it to the parser
+        else:
+            # The shape needs both names (see _hand_rolls_bridge).
+            if not all(name in text for name in ("get_running_loop", "ThreadPoolExecutor")):
+                continue
+        tree = parse(source, filename=str(path))
         for func in ast.walk(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue

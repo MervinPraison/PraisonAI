@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import threading
 import queue
 import time
@@ -9,6 +10,7 @@ from praisonaiagents._logging import get_logger
 import os
 import re
 import platform
+import weakref
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
 from .mcp_utils import _MCPStartupError, list_all_tools
@@ -65,6 +67,18 @@ def _is_transport_closed(exc):
     except ImportError:
         pass
     return False
+
+
+# Runners that stop() has told to end their server. It may give up waiting for them.
+_stopping: "weakref.WeakSet" = weakref.WeakSet()
+
+
+@atexit.register
+def _finish_stopping():
+    """Let them finish: daemon threads die at exit and would leave the server running."""
+    deadline = time.monotonic() + 5
+    for runner in list(_stopping):
+        runner.join(max(0, deadline - time.monotonic()))
 
 
 class MCPToolRunner(threading.Thread):
@@ -457,6 +471,7 @@ class MCPToolRunner(threading.Thread):
         if timeout is None:
             timeout = getattr(self, "timeout", 60)
         if self.is_alive():
+            _stopping.add(self)
             self.join(timeout=timeout)
 
 class MCP:
@@ -730,7 +745,7 @@ class MCP:
                 auth_token=auth_token,
                 options=kwargs
             )
-            self._tools = self._apply_tool_filters(list(self.websocket_client.tools))
+            self._tools = self._own_remote_tools(self.websocket_client.tools)
             self.is_sse = False
             self.is_http_stream = False
             self.is_websocket = True
@@ -749,7 +764,7 @@ class MCP:
                 # Legacy SSE URL - use SSE transport for backward compatibility
                 from .mcp_sse import SSEMCPClient
                 self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout)
-                self._tools = self._apply_tool_filters(list(self.sse_client.tools))
+                self._tools = self._own_remote_tools(self.sse_client.tools)
                 self.is_sse = True
                 self.is_http_stream = False
                 self.is_npx = False
@@ -786,7 +801,7 @@ class MCP:
                     timeout=timeout,
                     options=transport_options
                 )
-                self._tools = self._apply_tool_filters(list(self.http_stream_client.tools))
+                self._tools = self._own_remote_tools(self.http_stream_client.tools)
                 self.is_sse = False
                 self.is_http_stream = True
                 self.is_npx = False
@@ -1166,6 +1181,17 @@ class MCP:
                 pass
         return tools
 
+    def _own_remote_tools(self, tools: Iterable[Any]) -> List[Any]:
+        """The permitted tools of a remote client.
+
+        Each tool keeps this object alive. Without that the connection closes as
+        soon as a caller keeps only the tools, as in ``tools=[*MCP(url)]``.
+        """
+        tools = list(tools)
+        for tool in tools:
+            tool._mcp = self
+        return self._apply_tool_filters(tools)
+
     def _apply_tool_filters(self, raw_tools: List[Any]) -> List[Any]:
         """
         Apply tool filtering based on allowed_tools and disabled_tools.
@@ -1371,6 +1397,14 @@ class MCP:
 
         return self
 
+    def limited_to(self, keep: Callable[[Any], bool]) -> "MCP":
+        """This server with only the tools for which ``keep(tool)`` is true.
+
+        The result shares the connection and does not close it. Tools the
+        server adds later are not part of it.
+        """
+        return _LimitedMCP(self, keep)
+
     def get_tools(self) -> List[Callable]:
         """
         Get the list of tool functions from this MCP instance.
@@ -1455,14 +1489,15 @@ class MCP:
         Returns:
             dict or list: OpenAI-compatible tool definition(s)
         """
-        if self.is_sse and hasattr(self, 'sse_client') and self.sse_client.tools:
-            # Return all tools from SSE client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.sse_client.to_openai_tools()))
-        
-        if self.is_http_stream and hasattr(self, 'http_stream_client') and self.http_stream_client.tools:
-            # Return all tools from HTTP Stream client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.http_stream_client.to_openai_tools()))
-            
+        for remote, name in (
+            (self.is_sse, "sse_client"),
+            (self.is_http_stream, "http_stream_client"),
+            (getattr(self, "is_websocket", False), "websocket_client"),
+        ):
+            client = getattr(self, name, None) if remote else None
+            if client is not None and client.tools:
+                return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(client.to_openai_tools()))
+
         # Synthetic resource/prompt tools (if the server advertises them) are
         # captured up front so resource-only servers still expose something.
         synthetic_tools = self._synthetic_resource_openai_tools()
@@ -1695,3 +1730,30 @@ class MCP:
             self._shutdown(from_finalizer=True)
         except Exception:
             pass  # Best effort cleanup in __del__
+
+
+class _LimitedMCP(MCP):
+    """Some of the tools of an MCP server, see :meth:`MCP.limited_to`."""
+
+    # Made for one turn, so a schema cache must not keep it by its id.
+    _schema_override = staticmethod(lambda schema: schema)
+
+    def __init__(self, server: MCP, keep: Callable[[Any], bool]):
+        self._tools = [tool for tool in server if keep(tool)]
+        self._own_names = {getattr(t, "__original_name__", getattr(t, "__name__", None)) for t in self._tools}
+        self._limited_from = server
+
+    def __getattr__(self, name):
+        if "_limited_from" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self._limited_from, name)
+
+    def _tool_permitted(self, name: str) -> bool:
+        # ``super()``: filters applied to this view itself.
+        return name in self._own_names and super()._tool_permitted(name) and self._limited_from._tool_permitted(name)
+
+    def _live_stdio_runner(self, fallback=None):
+        return self._limited_from._live_stdio_runner(fallback)
+
+    def _shutdown(self, *, from_finalizer: bool) -> None:
+        """The connection belongs to the server itself."""

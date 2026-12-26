@@ -2,14 +2,18 @@
 Shared, lock-agnostic scheduler logic for both sync and async variants.
 """
 
+import contextlib
 import os
 import json
 import logging
 import tempfile
 import threading
+from collections import deque
 from enum import Enum
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Type
+
+from .shared import backoff_delay
 
 logger = logging.getLogger(__name__)
 _delivery_lock_guard = threading.Lock()
@@ -346,6 +350,25 @@ def build_from_blueprint(
     return scheduler
 
 
+class _BlueprintCost:
+    """What a blueprint spent. Each run has a new agent; a call cut by a timeout is counted late."""
+
+    def __init__(self):
+        self._settled, self._recent, self._cost_lock = 0.0, deque(), threading.Lock()
+
+    def _watch(self, agent: Any) -> Any:
+        with self._cost_lock:
+            self._recent.append(agent)
+            if len(self._recent) > 64:  # runs started while one call is still unanswered
+                self._settled += self._recent.popleft().total_cost
+        return agent
+
+    @property
+    def total_cost(self) -> float:
+        with self._cost_lock:
+            return self._settled + sum(agent.total_cost for agent in self._recent)
+
+
 class _BaseAgentScheduler:
     """Shared, lock-agnostic scheduler logic — used by both sync and async variants."""
 
@@ -382,7 +405,27 @@ class _BaseAgentScheduler:
                     self._delivery_lock_obj = lock
         return lock
 
-    def _rerun_is_replay_safe(self) -> bool:
+    @contextlib.contextmanager
+    def _attempt(self):
+        """Watch which tools one run starts, and stop the run if it is given up on.
+
+        Gives the record of its turns, for ``_rerun_is_replay_safe``. Runs can overlap.
+        A run that passed ``timeout`` cannot be killed. It must not start a tool later.
+        """
+        from praisonaiagents.agent.chat_mixin import record_turns, stop_scope
+
+        stop = threading.Event()
+        stop.ends_with_scope = True  # work it handed to the background goes on
+        stop.counts_cut_request = True  # the provider bills it, so ``max_cost`` counts it
+        with stop_scope(stop), record_turns() as turns:
+            try:
+                yield turns
+            except BaseException:
+                stop.set()
+                raise
+
+    def _rerun_is_replay_safe(self, error: Optional[BaseException] = None,
+                              turns: Sequence[Dict[str, Any]] = ()) -> bool:
         """Whether a failed run may be re-executed from the top (Issue #6639).
 
         A scheduler retry re-runs the *whole* task, so if the agent carries a
@@ -390,12 +433,20 @@ class _BaseAgentScheduler:
         or ``idempotent=False`` — the existing core replay-safety contract) the
         failed attempt may already have sent the email / placed the order, and
         re-running would duplicate it. Such runs are surfaced as failures
-        instead of silently retried. Undeclared tools keep the old behaviour;
-        mark an idempotent tool ``restart_safe=True`` to keep it retryable.
+        instead of silently retried. An undeclared tool prevents it once the
+        attempt has started a tool; if all tools are marked ``restart_safe=True``
+        the run stays retryable.
+
+        ``error`` is what ended the run. An agent stopped by its own time limit or
+        a cancel is never run again: its tools may have run, and the limit is spent.
+        ``turns`` is the record of the attempt.
         """
+        if isinstance(error, InterruptedError):
+            return False
         agent = getattr(self, "agent", None)
         members = getattr(agent, "agents", None)
         agents = [agent] + (list(members) if isinstance(members, (list, tuple)) else [])
+        agents.extend(turn["agent"] for turn in turns)
         tool_lists = [getattr(member, "tools", None) for member in agents]
         # Team tasks hand their own ``Task.tools`` to the member at call time.
         tasks = getattr(agent, "tasks", None)
@@ -403,6 +454,10 @@ class _BaseAgentScheduler:
             tasks = list(tasks.values())
         if isinstance(tasks, (list, tuple)):
             tool_lists += [getattr(task, "tools", None) for task in tasks]
+        # A wrapper around a team hides its tasks, but not the turns that got their tools.
+        tool_lists += [turn["given"] for turn in turns]
+        handlers = getattr(turns, "handlers", [])  # of a team's tasks; one that started counts as a tool
+        tool_lists.append(handlers)
         # Registry-only tools are reachable under ToolConfig(allow_global_tools=True).
         if any(getattr(member, "_allow_global_tools", False) is True for member in agents):
             try:
@@ -410,17 +465,36 @@ class _BaseAgentScheduler:
                 tool_lists.append(list(get_registry().get_all().values()))
             except Exception:
                 pass
+        marks = []
         for tools in tool_lists:
             if not isinstance(tools, (list, tuple)):
-                continue
+                tools = [] if tools is None else [tools]  # such as an MCP server
             for tool in tools:
-                for attr in ("idempotent", "restart_safe"):
-                    declared = getattr(tool, attr, None)
-                    if isinstance(declared, bool):
-                        if not declared:
-                            return False
-                        break
-        return True
+                declared = [
+                    mark for attr in ("idempotent", "restart_safe")
+                    if isinstance(mark := getattr(tool, attr, None), bool)
+                ]
+                marks.append(all(declared) if declared else None)
+        if False in marks:
+            return False
+        tool_ran = bool(handlers) or any(turn["tools"] for turn in turns)
+        return not tool_ran or (bool(marks) and all(marks))
+
+    def _retry_delay(self, attempt: int, max_retries: int, error: BaseException,
+                     turns: Sequence[Dict[str, Any]]) -> Optional[float]:
+        """Seconds to wait before running a failed task again, or ``None`` to give up.
+
+        ``attempt`` counts from 0. The caller waits, so that ``stop()`` can end the wait.
+        """
+        if attempt >= max_retries - 1:
+            return None
+        if not self._rerun_is_replay_safe(error, turns):
+            logger.error(
+                "Not retrying: the agent was stopped, or a tool or handler that is not "
+                "marked restart_safe=True may already have run"
+            )
+            return None
+        return backoff_delay(attempt)
 
     def _should_suppress_delivery(self, text: str) -> bool:
         """Return True when a run's whole output is an exact silence marker.
@@ -561,8 +635,8 @@ class _BaseAgentScheduler:
         Shared by both the sync and async schedulers.
         """
         try:
-            from praisonai.scheduler._delivery import SchedulerDelivery
-            job_id = self.config.get("agent_id", "") if self.config else ""
+            from praisonai.scheduler._delivery import SchedulerDelivery, job_identity
+            job_id = job_identity(self.agent, self.task, self.config)
             # Pass the persisted origin (if any) so a ``deliver="origin"``
             # target resolves to the concrete channel the job was created
             # in — without the full gateway.

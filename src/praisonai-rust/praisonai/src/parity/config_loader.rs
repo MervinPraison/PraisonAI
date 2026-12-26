@@ -56,7 +56,8 @@ fn did_you_mean(suggestion: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-/// Plugins configuration
+/// Plugins configuration. Loaded and checked, but not applied: enable plugins
+/// with [`crate::plugins::PluginManager`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginsConfig {
@@ -152,6 +153,9 @@ impl PluginsEnabled {
 
 /// Defaults configuration for Agent parameters
 ///
+/// Loaded and checked, but not applied: agents do not read it. Pass what you need
+/// to [`AgentBuilder`](crate::AgentBuilder).
+///
 /// `Debug` output hides what looks secret, at any depth; serialized output
 /// contains it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -237,7 +241,8 @@ impl std::fmt::Debug for DefaultsConfig {
     }
 }
 
-/// Manager configuration for multi-agent workflows
+/// Manager configuration for multi-agent workflows. For your own use: teams do
+/// not read it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManagerConfig {
     /// Manager LLM model
@@ -249,7 +254,8 @@ pub struct ManagerConfig {
     pub verbose: bool,
 }
 
-/// Session configuration
+/// Session configuration. For your own use: [`Session`](crate::Session) does not
+/// read it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     /// Session ID

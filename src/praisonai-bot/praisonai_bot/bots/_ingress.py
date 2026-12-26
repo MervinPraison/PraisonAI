@@ -59,14 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
-    from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
-except Exception:  # pragma: no cover - only when core predates the shared policy
-    # Core installs older than the policy (the dependency floor
-    # ``praisonaiagents>=1.6.152`` admits them) lack this symbol; fall back to
-    # the dependency-free local policy so the age gate still holds instead of
-    # silently reverting to attempt-only quarantine.
-    from ._resilience import LocalDeadLetterPolicy as AttemptAndAgeDeadLetterPolicy  # type: ignore[assignment]
+from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -229,18 +222,15 @@ class InboundJournal:
         self._dlq = dlq
         # Issue #3519: quarantine an exhausted entry only once it is also old
         # enough, so a transient outage no longer permanently drops inbound
-        # messages. An explicit policy wins; otherwise use the core default
-        # (or fall back to attempt-only if core is unavailable).
+        # messages. An explicit policy wins; otherwise use the core default.
         self.dead_letter_min_age = max(0.0, float(dead_letter_min_age))
         if dead_letter_policy is not None:
             self._dead_letter_policy = dead_letter_policy
-        elif AttemptAndAgeDeadLetterPolicy is not None:
+        else:
             self._dead_letter_policy = AttemptAndAgeDeadLetterPolicy(
                 max_attempts=self.max_attempts,
                 min_age_seconds=self.dead_letter_min_age,
             )
-        else:  # pragma: no cover - core always present in full installs
-            self._dead_letter_policy = None
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -387,6 +377,20 @@ class InboundJournal:
             return None
         authority = payload.get("authority") if isinstance(payload, dict) else None
         return authority if isinstance(authority, dict) else None
+
+    def is_handled(
+        self, platform: str, account: str, channel_id: str, message_id: str
+    ) -> bool:
+        """Whether ``receive()`` would reject this message, without recording it."""
+        with self._lock, self._connect() as conn:
+            known = conn.execute(
+                "SELECT 1 FROM ingress_journal WHERE platform = ? AND account = ? "
+                "AND channel_id = ? AND message_id = ?",
+                (platform, account, channel_id, message_id),
+            ).fetchone()
+        return known is not None and self._key_for_existing(
+            platform, account, channel_id, message_id
+        ) is None
 
     # ── Internal Implementation ────────────────────────────────────
     def _claim_entry(self, key: str) -> None:
@@ -584,11 +588,8 @@ class InboundJournal:
         only dead-lettered once it is BOTH attempt-exhausted AND genuinely old.
         Inbound claim failures carry no per-entry error classification, so the
         transient path is used; a truly poisoned entry still quarantines once
-        it ages past the floor. Falls back to the legacy attempt-count-only
-        behaviour if core is unavailable.
+        it ages past the floor.
         """
-        if self._dead_letter_policy is None:  # pragma: no cover - full installs have core
-            return entry.attempts >= self.max_attempts
         decision = self._dead_letter_policy.should_dead_letter(
             attempts=entry.attempts,
             first_seen_epoch=entry.ts,

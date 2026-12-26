@@ -66,7 +66,7 @@ class TestVideoAgentInit:
         
         agent = VideoAgent()
         assert agent.name == "VideoAgent"
-        assert agent.llm == "openai/sora-2"
+        assert agent.llm == "vertex_ai/veo-3.1-fast-generate-001"
         assert agent.verbose == True
     
     def test_with_llm_parameter(self):
@@ -431,6 +431,72 @@ class TestVideoAgentOpenRouterHeaders:
         assert model == "google/veo-3.1"
 
 
+class TestVideoAgentConnection:
+    """The agent's key and endpoint reach every call about its video."""
+
+    CONNECTION = {"api_key": "agent-key", "api_base": "https://videos.example/v1"}
+
+    def _agent(self, llm="azure/sora-2", **options):
+        pytest.importorskip("litellm")
+        from unittest.mock import AsyncMock
+        from praisonaiagents import VideoAgent
+
+        agent = VideoAgent(llm=llm, verbose=False, **options)
+        done = MockVideoObject(status="completed")
+        results = {"generation": done, "status": done, "content": b"mp4", "list": [], "remix": done}
+        agent._litellm_video = {
+            **{f"video_{name}": Mock(return_value=value) for name, value in results.items()},
+            **{f"avideo_{name}": AsyncMock(return_value=value) for name, value in results.items()},
+        }
+        return agent
+
+    @staticmethod
+    def _video_id(provider):
+        from litellm.types.videos.utils import encode_video_id_with_provider
+        return encode_video_id_with_provider("video_1", provider, "some-model")
+
+    @pytest.mark.parametrize("options", [
+        {"api_key": "agent-key", "base_url": "https://videos.example/v1"},
+        {"video": {"api_key": "agent-key", "api_base": "https://videos.example/v1"}},
+    ])
+    async def test_sync_and_async_calls_use_the_agent_connection(self, options, tmp_path):
+        agent = self._agent(**options)
+        output = str(tmp_path / "video.mp4")
+        agent.start("a cat", output=output)
+        agent.list()
+        agent.remix("video_1", "darker")
+        await agent.astart("a cat", output=output)
+        await agent.alist()
+        await agent.aremix("video_1", "darker")
+
+        for name, call in agent._litellm_video.items():
+            sent = call.call_args.kwargs
+            assert {key: sent.get(key) for key in self.CONNECTION} == self.CONNECTION, name
+            if not name.endswith("generation"):
+                assert sent["custom_llm_provider"] == "azure", name
+
+    def test_key_is_not_sent_to_another_provider(self):
+        agent = self._agent(api_key="agent-key")
+        agent.status(self._video_id("runwayml"))
+        agent.list(custom_llm_provider="openai")
+        for name in ("video_status", "video_list"):
+            assert "api_key" not in agent._litellm_video[name].call_args.kwargs
+
+        agent.status(self._video_id("azure"))
+        assert agent._litellm_video["video_status"].call_args.kwargs["api_key"] == "agent-key"
+
+    def test_a_model_without_a_known_provider_still_works(self):
+        agent = self._agent(llm="my-own-video-model", api_key="agent-key")
+        agent.status("video_1", custom_llm_provider="openai")
+        assert agent._litellm_video["video_status"].call_args.kwargs == {
+            "video_id": "video_1", "custom_llm_provider": "openai"}
+
+    def test_a_connection_named_in_the_call_wins(self):
+        agent = self._agent(api_key="agent-key")
+        agent.content("video_1", api_key="call-key")
+        assert agent._litellm_video["video_content"].call_args.kwargs["api_key"] == "call-key"
+
+
 class TestVideoAgentUnsupportedBackend:
     """Regression tests for issue #5342.
 
@@ -466,7 +532,27 @@ class TestVideoAgentUnsupportedBackend:
             agent.generate("short test clip")
         message = str(exc_info.value)
         assert "xai/grok-imagine-video-1.5" in message
-        assert "openai/sora-2" in message
+        assert "vertex_ai/veo-3.1-fast-generate-001" in message
+
+    def test_missing_google_package_names_the_install(self):
+        """LiteLLM only says "No module named 'google'" for the Vertex AI default."""
+        from praisonaiagents import VideoAgent
+        from praisonaiagents.errors import PraisonAIError
+
+        def raise_missing(**kwargs):
+            raise RuntimeError("APIConnectionError: No module named 'google'")
+
+        agent = VideoAgent(verbose=False)
+        agent._litellm_video = {"video_generation": raise_missing}
+
+        with pytest.raises(ImportError, match="pip install google-auth") as raised:
+            agent.generate("short test clip")
+        assert isinstance(raised.value, PraisonAIError)
+
+    def test_other_google_package_is_not_called_a_sign_in_problem(self):
+        from praisonaiagents.agent.video_agent import google_setup_error
+
+        assert google_setup_error(RuntimeError("No module named 'googleapiclient'")) is None
 
     def test_unrelated_error_is_not_masked(self):
         """A normal provider error (e.g. auth) must propagate unchanged."""

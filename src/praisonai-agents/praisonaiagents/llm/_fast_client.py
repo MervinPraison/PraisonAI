@@ -32,7 +32,9 @@ import threading
 import time
 
 from .._logging import get_logger
+from ..utils.turn_limit import left_behind
 from ._fast_views import FastView, parse_completion, parse_response, to_sdk
+from .error_classifier import _is_billing_response
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -64,6 +66,16 @@ _SDK_DEFAULT_TIMEOUT = (5.0, 600.0)  # openai's Timeout(600, connect=5), per pha
 
 
 _transport_lock = threading.Lock()
+
+
+def _renew_lock_after_fork():
+    """The thread that held the lock at the fork does not exist in the child."""
+    global _transport_lock
+    _transport_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_lock_after_fork)
 
 
 def register_llm_transport(transport):
@@ -361,6 +373,8 @@ class _SdkErrors:
             self.hx = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
 
     def should_retry(self, response):
+        if _is_billing_response(response):  # same rule as the SDK clients' response hooks
+            return False
         if self._private:
             return self._private[0](response)
         flag = response.headers.get("x-should-retry")
@@ -551,6 +565,12 @@ class _FastClientBase:
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
         return getattr(self._open_sdk(), name)
 
+    def without_retries(self):
+        """A copy that sends each request once, for a caller that does its own waiting."""
+        single = type(self)(None, None, 0, None, lambda: self._sdk().with_options(max_retries=0))
+        single._options = {**self._options, "max_retries": 0}
+        return single
+
     def is_closed(self):
         """True after :meth:`close`, as on the SDK client."""
         return self._closed or (self._sdk_client is not None and self._sdk_client.is_closed())
@@ -694,6 +714,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if not isinstance(result, _Retry):
                 return result
             await asyncio.sleep(result.delay)
+            if left_behind():
+                raise InterruptedError("The turn that sent this request is over")
             if self._closed:
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
 

@@ -5,33 +5,36 @@
  *
  * - Langfuse   - delivers, via the optional `langfuse` SDK. `isEnabled` is true
  *                only once initialize() has built a client from that SDK.
+ * - LangSmith  - delivers over HTTP, once an API key is set.
+ * - LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim, Scorecard,
+ *   SigNoz, Traceloop and Weave - deliver over HTTP with OpenTelemetry's
+ *   protocol, once their key is set. No package is needed.
  * - console    - prints traces locally (built-in).
  * - memory     - keeps traces in process (built-in).
  * - noop       - discards everything, and says so (`isEnabled === false`).
  *
- * LangSmith, LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim,
- * Patronus, Scorecard, SigNoz, Traceloop and Weave have adapter shells but NO
- * delivery: they record spans in memory and send nothing to the vendor. They
- * report `isEnabled === false`, warn on construction, and warn again on
- * flush(). Do not rely on them to get traces off the machine. See
- * `adapters/external/undelivered.ts`.
+ * Patronus has retired its platform: its adapter keeps spans in memory, reports
+ * `isEnabled === false`, and warns.
  * 
  * @example Basic usage
  * ```typescript
  * import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
  * 
- * // Enable observability. Always check isEnabled: an adapter with no delivery
- * // implementation reports false and will not send your traces anywhere.
+ * // Enable observability. Check isEnabled: an adapter without its key or package
+ * // reports false and will not send your traces anywhere.
  * const adapter = await createObservabilityAdapter('langfuse');
  * if (!adapter.isEnabled) {
  *   console.warn('traces will stay in memory only');
  * }
  * setObservabilityAdapter(adapter);
  * 
- * // Use with agents
+ * // From here on every agent run is a trace, with spans for its model calls,
+ * // tool calls and handoffs, and for the tasks and steps of teams and workflows.
  * const agent = new Agent({ 
  *   instructions: "You are helpful"
  * });
+ * await agent.chat('Hello');
+ * await adapter.flush();
  * ```
  */
 
@@ -73,16 +76,29 @@ export {
 
 // Import types for global adapter
 import type { ObservabilityAdapter } from './types';
-import { MemoryObservabilityAdapter as MemoryAdapter } from './adapters';
+import { MemoryObservabilityAdapter as MemoryAdapter, NoopObservabilityAdapter as NoopAdapter } from './adapters';
+import { setTraceTarget, type TraceOptions } from './tracer';
+
+export type { TraceOptions } from './tracer';
 
 // Global observability instance
 let globalAdapter: ObservabilityAdapter | null = null;
 
 /**
- * Set the global observability adapter
+ * Set the global observability adapter, and record every agent, team and
+ * workflow run on it from now on. `noopAdapter` switches recording off.
+ *
+ * Prompts, answers, tool data and error texts are left out unless you ask for
+ * them; credentials found in them are replaced by `[REDACTED]`.
+ *
+ * @example
+ * ```typescript
+ * setObservabilityAdapter(adapter, { recordInputs: true, recordOutputs: true });
+ * ```
  */
-export function setObservabilityAdapter(adapter: ObservabilityAdapter): void {
+export function setObservabilityAdapter(adapter: ObservabilityAdapter, options?: TraceOptions): void {
   globalAdapter = adapter;
+  setTraceTarget('adapter', adapter instanceof NoopAdapter ? null : adapter, options);
 }
 
 /**
@@ -100,6 +116,7 @@ export function getObservabilityAdapter(): ObservabilityAdapter {
  */
 export function resetObservabilityAdapter(): void {
   globalAdapter = null;
+  setTraceTarget('adapter', null);
 }
 
 /**

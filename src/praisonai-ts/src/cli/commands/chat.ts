@@ -2,15 +2,14 @@
  * Chat command - Chat with an AI agent
  */
 
-import { resolveBackend } from '../../llm/backend-resolver';
-import { Session } from '../../session';
+import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
+import { openConversation, type Turn } from '../runtime/conversation';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { exitMissingArg, exitWithNormalizedError } from '../output/errors';
 
-export interface ChatOptions {
+export interface ChatOptions extends ExtrasOptions {
   model?: string;
   stream?: boolean;
   session?: string;
@@ -21,16 +20,26 @@ export interface ChatOptions {
   json?: boolean;
 }
 
+/** An answer from an agent, as in `run`: it reads the instruction files of the project, such as AGENTS.md. */
+async function ask(extras: AgentExtras | undefined, prompt: string, history: Turn[], model: string, markdown: boolean, onToken?: (token: string) => void) {
+  const { Agent } = await import('../../agent/simple');
+  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, markdown, stream: onToken !== undefined, ...extras?.config });
+  if (history.length > 0) agent.setHistory(history);
+  let input = 0;
+  let output = 0;
+  agent['_budget'].onUsage = (_model, promptTokens, completionTokens) => {
+    input += promptTokens;
+    output += completionTokens;
+  };
+  return { text: await agent.start(prompt, undefined, onToken), input, output };
+}
+
 export async function execute(args: string[], options: ChatOptions): Promise<void> {
-  const prompt = args[0];
+  const prompt = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!prompt) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt');
-    } else {
-      await pretty.error('Please provide a prompt');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt');
   }
 
   // Resolve config with precedence
@@ -43,39 +52,33 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
+  // A script that reads the answer wants plain text.
+  const markdown = outputFormat === 'pretty' && Boolean(process.stdout.isTTY);
+
+  let extras: AgentExtras | undefined;
   try {
-    const { provider } = await resolveBackend(config.model);
-    const session = new Session({ id: options.session });
-    session.addMessage({ role: 'user', content: prompt });
+    extras = await openExtras(options);
+    const conversation = await openConversation(options);
 
     let responseText = '';
-    let inputTokens = 0;
-    let outputTokens = 0;
 
     if (config.stream && outputFormat !== 'json') {
       // Streaming mode (only for non-JSON output)
-      const stream = await provider.streamText({
-        messages: [{ role: 'user', content: prompt }],
-        onToken: (token: string) => {
-          process.stdout.write(token);
-          responseText += token;
-        }
-      });
-
-      for await (const chunk of stream) {
-        // Stream is consumed by onToken
-      }
+      const onToken = (token: string) => {
+        process.stdout.write(token);
+        responseText += token;
+      };
+      const { text } = await ask(extras, prompt, conversation.history, config.model, markdown, onToken);
+      if (!responseText) process.stdout.write(text);
+      responseText = text;
       console.log(); // New line after streaming
+      await conversation.save(prompt, responseText);
     } else {
       // Non-streaming mode
-      const result = await provider.generateText({
-        messages: [{ role: 'user', content: prompt }]
-      });
-      responseText = result.text;
-      inputTokens = result.usage?.promptTokens || 0;
-      outputTokens = result.usage?.completionTokens || 0;
+      const { text, input, output } = await ask(extras, prompt, conversation.history, config.model, markdown);
+      responseText = text;
+      await conversation.save(prompt, responseText);
 
       if (outputFormat === 'json') {
         const duration = Date.now() - startTime;
@@ -85,8 +88,8 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
             duration_ms: duration,
             model: config.model,
             tokens: {
-              input: inputTokens,
-              output: outputTokens
+              input,
+              output
             }
           }
         ));
@@ -95,20 +98,9 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
       }
     }
 
-    session.addMessage({ role: 'assistant', content: responseText });
-
+    await extras?.close();
   } catch (error) {
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await extras?.close();
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }

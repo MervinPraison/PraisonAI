@@ -2,17 +2,17 @@ from praisonaiagents import Agent
 
 weather_agent = Agent(
     instructions="""You are a weather agent that can provide weather information for a given city.""",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 stock_agent = Agent(
     instructions="""You are a stock market agent that can provide information about stock prices and market trends.""",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 travel_agent = Agent(
     instructions="""You are a travel agent that can provide recommendations for destinations, hotels, and activities.""",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 weather_agent.launch(path="/weather", port=3030)

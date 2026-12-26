@@ -6,6 +6,11 @@
  */
 
 import { Agent } from './simple';
+import { mediaModel, toImagePart, type MediaConnection, type ImageDetail } from './features/media-input';
+import { notYetHonoured } from '../utils/parity-notice';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Configuration Types
@@ -15,14 +20,24 @@ import { Agent } from './simple';
  * Configuration for Vision settings.
  */
 export interface VisionConfig {
-  /** Maximum image size in pixels */
+  /** Has no effect: pictures are sent in the size they have */
   maxImageSize?: number;
-  /** Image quality for processing */
-  quality?: 'low' | 'high' | 'auto';
-  /** Detail level for analysis */
-  detail?: 'low' | 'high' | 'auto';
-  /** Timeout in seconds */
+  /** Same as `detail`, which wins */
+  quality?: ImageDetail;
+  /** How closely the model looks at each picture (default: the model decides) */
+  detail?: ImageDetail;
+  /** Longest answer, in tokens */
+  maxTokens?: number;
+  /** Time limit of a request, in seconds */
   timeout?: number;
+}
+
+/** Options for one question about a picture. */
+export interface VisionCallOptions {
+  /** Detail level for this call */
+  detail?: ImageDetail;
+  /** Model for this call */
+  model?: string;
 }
 
 /**
@@ -44,11 +59,13 @@ export interface VisionResult {
 /**
  * Configuration for creating a VisionAgent.
  */
-export interface VisionAgentConfig {
+export interface VisionAgentConfig extends MediaConnection {
   /** Agent name */
   name?: string;
-  /** LLM model (must support vision) */
+  /** LLM model (must support vision). Default: `PRAISONAI_VISION_MODEL`, `OPENAI_MODEL_NAME` or gpt-6-luna */
   llm?: string;
+  /** Same as `llm` */
+  model?: string;
   /** Vision configuration */
   vision?: boolean | VisionConfig;
   /** System instructions */
@@ -56,17 +73,6 @@ export interface VisionAgentConfig {
   /** Enable verbose output */
   verbose?: boolean;
 }
-
-// ============================================================================
-// Default Configuration
-// ============================================================================
-
-const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
-  maxImageSize: 4096,
-  quality: 'auto',
-  detail: 'auto',
-  timeout: 60,
-};
 
 // ============================================================================
 // VisionAgent Class
@@ -81,7 +87,7 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * ```typescript
  * import { VisionAgent } from 'praisonai';
  * 
- * const agent = new VisionAgent({ llm: 'gpt-4o' });
+ * const agent = new VisionAgent({ llm: 'gpt-6-luna' });
  * 
  * // Analyze an image
  * const result = await agent.analyze('https://example.com/image.jpg');
@@ -89,38 +95,31 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * 
  * // Ask a question about an image
  * const answer = await agent.ask('What objects are in this image?', 'https://example.com/image.jpg');
+ * 
+ * // Compare images
+ * const changes = await agent.compare(['before.jpg', 'after.jpg'], { prompt: 'What changed?' });
  * ```
  */
 export class VisionAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o';
+  static readonly DEFAULT_MODEL = 'gpt-6-luna';
 
   readonly name: string;
   private readonly llm: string;
   private readonly instructions?: string;
   private readonly verbose: boolean;
-  private readonly visionConfig: Required<VisionConfig>;
-  private readonly agent: Agent;
+  private readonly visionConfig: VisionConfig;
+  private readonly connection!: MediaConnection;
 
-  constructor(config: VisionAgentConfig) {
+  constructor(config: VisionAgentConfig = {}) {
     this.name = config.name || 'VisionAgent';
-    this.llm = config.llm || process.env.OPENAI_MODEL_NAME || VisionAgent.DEFAULT_MODEL;
+    this.llm = config.model || config.llm || process.env.PRAISONAI_VISION_MODEL || process.env.OPENAI_MODEL_NAME || VisionAgent.DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
-
-    // Resolve vision configuration
-    if (config.vision === undefined || config.vision === true || config.vision === false) {
-      this.visionConfig = { ...DEFAULT_VISION_CONFIG };
-    } else {
-      this.visionConfig = { ...DEFAULT_VISION_CONFIG, ...config.vision };
+    this.visionConfig = typeof config.vision === 'object' ? { ...config.vision } : {};
+    if (this.visionConfig.maxImageSize !== undefined) {
+      notYetHonoured('VisionAgent', 'vision.maxImageSize', 'Pictures are sent in the size they have.');
     }
-
-    // Create underlying agent
-    this.agent = new Agent({
-      name: this.name,
-      instructions: this.buildSystemPrompt(),
-      llm: this.llm,
-      verbose: this.verbose,
-    });
+    setHidden(this, { connection: connectionOf(config) });
   }
 
   private buildSystemPrompt(): string {
@@ -142,21 +141,39 @@ Provide detailed and accurate descriptions.`;
   }
 
   /**
+   * Send the pictures themselves with the prompt, not just their addresses.
+   * Each question gets a new Agent: one kept for all of them would send every
+   * earlier question again (Python keeps nothing either).
+   */
+  private async look(prompt: string, images: string[], options: VisionCallOptions = {}): Promise<string> {
+    const { quality, detail = quality, maxTokens, timeout } = this.visionConfig;
+    const agent = new Agent({
+      name: this.name,
+      instructions: this.buildSystemPrompt(),
+      llm: mediaModel(options.model || this.llm, this.connection, { maxTokens }),
+      rules: false,
+      verbose: this.verbose,
+    });
+    const pictures = await Promise.all(images.map(image => toImagePart(image, options.detail ?? detail)));
+    const signal = timeout ? AbortSignal.timeout(timerDelay(timeout * 1000)) : undefined;
+    return agent.chat([{ type: 'text', text: prompt }, ...pictures], undefined, signal);
+  }
+
+  /**
    * Analyze an image and return a detailed description.
    * 
-   * @param imageUrl - URL of the image to analyze
+   * @param imageUrl - URL, data URI or file path of the image to analyze
+   * @param options - `prompt` replaces the general question; `detail` and `model` are for this call
    * @returns VisionResult with description and detected elements
    */
-  async analyze(imageUrl: string): Promise<VisionResult> {
-    this.log(`Analyzing image: ${imageUrl}`);
+  async analyze(imageUrl: string, options: VisionCallOptions & { prompt?: string } = {}): Promise<VisionResult> {
+    this.log(`Analyzing image: ${shown(imageUrl)}`);
 
-    const response = await this.agent.chat(
-      `Analyze this image in detail: ${imageUrl}`
-    );
+    const response = await this.look(options.prompt || 'Analyze this image in detail.', [imageUrl], options);
 
     return {
       description: response,
-      metadata: { imageUrl, model: this.llm },
+      metadata: { imageUrl, model: options.model || this.llm },
     };
   }
 
@@ -164,58 +181,71 @@ Provide detailed and accurate descriptions.`;
    * Ask a question about an image.
    * 
    * @param question - Question to ask about the image
-   * @param imageUrl - URL of the image
+   * @param imageUrl - URL, data URI or file path of the image
    * @returns Answer to the question
    */
-  async ask(question: string, imageUrl: string): Promise<string> {
+  async ask(question: string, imageUrl: string, options?: VisionCallOptions): Promise<string> {
     this.log(`Asking about image: ${question}`);
 
-    const response = await this.agent.chat(
-      `Looking at this image (${imageUrl}), ${question}`
-    );
-
-    return response;
+    return this.look(question, [imageUrl], options);
   }
 
   /**
    * Describe the contents of an image.
    * 
-   * @param imageUrl - URL of the image
+   * @param imageUrl - URL, data URI or file path of the image
    * @returns Description of the image
    */
-  async describe(imageUrl: string): Promise<string> {
-    const result = await this.analyze(imageUrl);
+  async describe(imageUrl: string, options?: VisionCallOptions): Promise<string> {
+    const result = await this.analyze(imageUrl, options);
     return result.description;
+  }
+
+  /**
+   * Compare two or more images.
+   * 
+   * @param images - URLs, data URIs or file paths, in order
+   * @param options - `prompt` replaces the general question
+   */
+  async compare(images: string[], options: VisionCallOptions & { prompt?: string } = {}): Promise<string> {
+    if (images.length < 2) throw new Error('At least 2 images are required for comparison.');
+    this.log(`Comparing ${images.length} images`);
+
+    const prompt = options.prompt || `Compare these ${images.length} images. Describe their similarities and differences in detail.`;
+    return this.look(prompt, images, options);
   }
 
   /**
    * Detect objects in an image.
    * 
-   * @param imageUrl - URL of the image
+   * @param imageUrl - URL, data URI or file path of the image
    * @returns List of detected objects
    */
-  async detectObjects(imageUrl: string): Promise<string[]> {
-    const response = await this.agent.chat(
-      `List all objects you can identify in this image (${imageUrl}). Return as a comma-separated list.`
+  async detectObjects(imageUrl: string, options?: VisionCallOptions): Promise<string[]> {
+    const response = await this.look(
+      'List all objects you can identify in this image. Return as a comma-separated list.',
+      [imageUrl],
+      options
     );
 
-    return response.split(',').map(s => s.trim()).filter(Boolean);
+    // Some models answer with one object on each line instead.
+    return response.split(/[,\n]/).map(s => s.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()).filter(Boolean);
   }
 
   /**
-   * Extract text from an image.
+   * Extract text from an image. Looks at it in high detail unless told otherwise.
    * 
-   * @param imageUrl - URL of the image
+   * @param imageUrl - URL, data URI or file path of the image
    * @returns Extracted text
    */
-  async extractText(imageUrl: string): Promise<string> {
-    const response = await this.agent.chat(
-      `Extract and return all visible text from this image (${imageUrl}).`
-    );
-
-    return response;
+  async extractText(imageUrl: string, options: VisionCallOptions = {}): Promise<string> {
+    const { quality, detail = quality ?? 'high' } = this.visionConfig;
+    return this.look('Extract and return all visible text from this image.', [imageUrl], { detail, ...options });
   }
 }
+
+/** A data URI is far too long to print. */
+const shown = (image: string): string => (image.startsWith('data:') ? `${image.slice(0, 40)}...` : image);
 
 // ============================================================================
 // Factory Function
@@ -224,6 +254,6 @@ Provide detailed and accurate descriptions.`;
 /**
  * Create a VisionAgent instance.
  */
-export function createVisionAgent(config: VisionAgentConfig): VisionAgent {
+export function createVisionAgent(config?: VisionAgentConfig): VisionAgent {
   return new VisionAgent(config);
 }

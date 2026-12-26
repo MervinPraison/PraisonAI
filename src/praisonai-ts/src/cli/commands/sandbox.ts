@@ -4,6 +4,7 @@
  */
 
 import { SandboxExecutor, createSandboxExecutor, CommandValidator, type SandboxMode } from '../features/sandbox-executor';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -29,8 +30,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
 async function handleExec(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const mode = (options.mode as SandboxMode) || 'basic';
@@ -61,8 +61,7 @@ async function handleExec(args: string[], options: Record<string, unknown>, isJs
 async function handleCheck(args: string[], isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const validator = new CommandValidator();
@@ -78,13 +77,14 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
       console.log(`  Reason: ${result.reason}`);
     }
   }
+  if (!result.valid) process.exitCode = 1;
 }
 
 async function handleMode(args: string[], isJson: boolean): Promise<void> {
   const modes: Record<SandboxMode, string> = {
     disabled: 'No execution allowed',
-    basic: 'Refuses deny-listed commands and patterns; runs on the host',
-    strict: 'As basic, no shell, minimal environment; runs on the host',
+    strict: 'Refuses deny-listed commands and patterns, no shell; runs on the host',
+    basic: 'As strict, but through a shell, so * and ~ work; runs on the host (default)',
     'network-isolated': 'As basic, refuses network tools, unsets proxies; runs on the host with network access'
   };
 
@@ -114,7 +114,7 @@ function showHelp(isJson: boolean): void {
     },
     examples: [
       'praisonai-ts sandbox exec "ls -la"',
-      'praisonai-ts sandbox exec "npm install" --mode strict',
+      'praisonai-ts sandbox exec "ls *.ts" --mode basic',
       'praisonai-ts sandbox check "rm -rf /"',
       'praisonai-ts sandbox mode'
     ]

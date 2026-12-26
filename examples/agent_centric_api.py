@@ -58,7 +58,7 @@ def example_with_config():
         reflection=ReflectionConfig(
             min_iterations=1,
             max_iterations=5,
-            llm="gpt-4o-mini",
+            llm="gpt-6-luna",
         ),
         web=WebConfig(
             search=True,

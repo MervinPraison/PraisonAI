@@ -460,7 +460,7 @@ state_manager = Agent(
     goal="Demonstrate advanced state management techniques",
     backstory="An expert in state management",
     tools=[manage_nested_state, handle_state_transactions, manage_state_versioning],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 cache_manager = Agent(
     name="CacheManager",
@@ -468,7 +468,7 @@ cache_manager = Agent(
     goal="Optimize performance with intelligent caching",
     backstory="A caching specialist",
     tools=[implement_state_cache],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 metrics_calculator = Agent(
     name="MetricsCalculator",
@@ -476,7 +476,7 @@ metrics_calculator = Agent(
     goal="Provide insights through metric calculations",
     backstory="A data analytics expert",
     tools=[calculate_derived_metrics, aggregate_distributed_state],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 report_generator = Agent(
     name="ReportGenerator",
@@ -484,7 +484,7 @@ report_generator = Agent(
     goal="Document all advanced state operations",
     backstory="A reporting specialist",
     tools=[generate_advanced_report],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 # Create tasks
 tasks = [

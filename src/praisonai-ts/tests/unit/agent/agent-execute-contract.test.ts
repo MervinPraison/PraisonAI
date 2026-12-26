@@ -33,7 +33,7 @@ const mockLlm = {
   chatQueue: [] as any[],
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => {
     const next = () => {
       const item = mockLlm.chatQueue.length > 0 ? mockLlm.chatQueue.shift() : { content: 'chat-response', role: 'assistant' };

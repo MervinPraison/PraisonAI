@@ -441,7 +441,7 @@ class Crawl4AITools:
         url: str,
         instruction: str,
         schema: Optional[Dict[str, Any]] = None,
-        provider: str = "openai/gpt-4o-mini",
+        provider: str = "openai/gpt-6-luna",
         api_token: Optional[str] = None,
         js_code: Optional[Union[str, List[str]]] = None,
         wait_for: Optional[str] = None,
@@ -453,7 +453,7 @@ class Crawl4AITools:
             url: The URL to crawl
             instruction: Instructions for the LLM on what to extract
             schema: Optional Pydantic-style JSON schema for structured output
-            provider: LLM provider string (e.g., "openai/gpt-4o-mini", "ollama/llama3.3")
+            provider: LLM provider string (e.g., "openai/gpt-6-luna", "ollama/llama3.3")
             api_token: API token for the provider (uses env var if not provided)
             js_code: JavaScript to execute before extraction
             wait_for: Wait condition before extraction
@@ -478,12 +478,25 @@ class Crawl4AITools:
             
             llm_config = LLMConfig(provider=provider, api_token=api_token)
             
+            # Older crawl4ai versions always send a temperature, which GPT-6 Luna
+            # refuses unless its reasoning is off.
+            from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
+            strategy_kwargs = {}
+            if is_gpt6_luna_model(provider):
+                strategy_kwargs["extra_args"] = {
+                    "reasoning_effort": "none",
+                    "allowed_openai_params": ["reasoning_effort"],
+                    # A LiteLLM whose model list predates Luna refuses it anyway.
+                    "drop_params": True,
+                }
+            
             extraction_strategy = LLMExtractionStrategy(
                 llm_config=llm_config,
                 schema=schema,
                 extraction_type="schema" if schema else "block",
                 instruction=instruction,
-                verbose=self.verbose
+                verbose=self.verbose,
+                **strategy_kwargs
             )
             
             config = CrawlerRunConfig(
@@ -632,7 +645,7 @@ async def crawl4ai_llm_extract(
     url: str,
     instruction: str,
     schema: Optional[Dict[str, Any]] = None,
-    provider: str = "openai/gpt-4o-mini"
+    provider: str = "openai/gpt-6-luna"
 ) -> Dict[str, Any]:
     """Extract data using LLM.
     
@@ -640,7 +653,7 @@ async def crawl4ai_llm_extract(
         url: The URL to crawl
         instruction: Instructions for the LLM
         schema: Optional JSON schema for structured output
-        provider: LLM provider (default "openai/gpt-4o-mini")
+        provider: LLM provider (default "openai/gpt-6-luna")
         
     Returns:
         Dict with 'data' containing extracted content

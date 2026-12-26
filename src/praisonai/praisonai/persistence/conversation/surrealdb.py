@@ -85,17 +85,7 @@ class SurrealDBConversationStore(ConversationStore):
         return run_sync(coro)
     
     def create_session(self, session: ConversationSession) -> ConversationSession:
-        data = {
-            "session_id": session.session_id,
-            "user_id": session.user_id,
-            "agent_id": session.agent_id,
-            "name": session.name,
-            "state": session.state,
-            "metadata": session.metadata,
-            "created_at": session.created_at,
-            "updated_at": session.updated_at,
-        }
-        self._run_sync(self._client.create(self.sessions_table, data))
+        self._run_sync(self._client.create(self.sessions_table, session.to_dict()))
         return session
     
     def get_session(self, session_id: str) -> Optional[ConversationSession]:
@@ -107,17 +97,7 @@ class SurrealDBConversationStore(ConversationStore):
         )
         if not result or not result[0].get("result"):
             return None
-        row = result[0]["result"][0]
-        return ConversationSession(
-            session_id=row["session_id"],
-            user_id=row.get("user_id"),
-            agent_id=row.get("agent_id"),
-            name=row.get("name"),
-            state=row.get("state"),
-            metadata=row.get("metadata"),
-            created_at=row.get("created_at"),
-            updated_at=row.get("updated_at"),
-        )
+        return ConversationSession.from_dict(result[0]["result"][0])
     
     def update_session(self, session: ConversationSession) -> ConversationSession:
         self._run_sync(
@@ -183,33 +163,11 @@ class SurrealDBConversationStore(ConversationStore):
         if not result or not result[0].get("result"):
             return []
         
-        return [
-            ConversationSession(
-                session_id=row["session_id"],
-                user_id=row.get("user_id"),
-                agent_id=row.get("agent_id"),
-                name=row.get("name"),
-                state=row.get("state"),
-                metadata=row.get("metadata"),
-                created_at=row.get("created_at"),
-                updated_at=row.get("updated_at"),
-            )
-            for row in result[0]["result"]
-        ]
+        return [ConversationSession.from_dict(row) for row in result[0]["result"]]
     
     def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
         message.session_id = session_id
-        data = {
-            "id": message.id,
-            "session_id": session_id,
-            "role": message.role,
-            "content": message.content,
-            "tool_calls": message.tool_calls,
-            "tool_call_id": message.tool_call_id,
-            "metadata": message.metadata,
-            "created_at": message.created_at,
-        }
-        self._run_sync(self._client.create(self.messages_table, data))
+        self._run_sync(self._client.create(self.messages_table, message.to_dict()))
         return message
     
     def get_messages(
@@ -242,21 +200,11 @@ class SurrealDBConversationStore(ConversationStore):
         if not result or not result[0].get("result"):
             return []
         
-        return [
-            ConversationMessage(
-                id=row["id"],
-                session_id=row["session_id"],
-                role=row["role"],
-                content=row.get("content", ""),
-                tool_calls=row.get("tool_calls"),
-                tool_call_id=row.get("tool_call_id"),
-                metadata=row.get("metadata"),
-                created_at=row.get("created_at"),
-            )
-            for row in result[0]["result"]
-        ]
+        return [ConversationMessage.from_dict(row) for row in result[0]["result"]]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
+        if message_ids is not None and not message_ids:
+            return 0
         if message_ids:
             self._run_sync(
                 self._client.query(

@@ -104,6 +104,14 @@ def _pause():
     time.sleep(0.05)
 
 
+def _until_waits(waiter, agent):
+    """Wait until the turn that runs on ``waiter`` waits for ``agent``."""
+    end = time.monotonic() + LIMIT
+    while turn_lock._owners[waiter._turn_lock].wants is not agent._turn_lock:
+        assert time.monotonic() < end
+        time.sleep(0.001)
+
+
 def _refusals(results):
     return [r for r in results if REFUSED in str(r)]
 
@@ -114,8 +122,10 @@ def _nothing_left_behind(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # no settings of the developer
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(turn_lock, "_owners", type(turn_lock._owners)(), raising=False)
+    gc.freeze()  # collections in the test look only at what the test made: 0.25 s less each
     yield
     gc.collect()
+    gc.unfreeze()
     deadline = time.monotonic() + LIMIT
     while turn_lock._owners and time.monotonic() < deadline:
         time.sleep(0.01)  # a call that was given up may still be ending on its thread
@@ -143,7 +153,8 @@ def _ring(size, make_tool, **kwargs):
 
 
 def _tool_results(agents):
-    return [str(r) for a in agents for q in a.llm_instance.requests for r in q.tool_results]
+    # Later requests repeat the results of earlier ones: count each once per agent.
+    return [r for a in agents for r in {str(r) for q in a.llm_instance.requests for r in q.tool_results}]
 
 
 def _sync_ring(size, **kwargs):
@@ -874,6 +885,7 @@ def test_a_deadline_held_by_another_callable_counts_as_a_time_limit(kind):
             assert turn_lock._has_time_limit(task, loop._scheduled)
         finally:
             timer.cancel()
+        assert not turn_lock._has_time_limit(task, loop._scheduled)  # a cancelled timer is no limit
 
     asyncio.run(main())
 
@@ -1024,3 +1036,215 @@ def test_an_unrelated_callable_timer_does_not_break_nested_turns():
             timer.cancel()
 
     asyncio.run(main())
+
+
+def test_a_worker_that_a_stream_step_left_behind_is_not_a_wait_of_the_stream():
+    """The wait for the worker was interrupted, so the stream can go on and end while b waits for it."""
+    a, b, b_busy, b_calls = Bot("a"), Bot("b"), threading.Event(), threading.Event()
+    left = []
+
+    def leave_a_worker():
+        work = turn_lock.awaited(b.chat)
+        context = contextvars.copy_context()
+        left.append(_start(lambda: context.run(work)))
+        return "left"
+
+    def b_calls_a():
+        b_busy.set()
+        assert b_calls.wait(LIMIT)
+        return a.chat()
+
+    b_turn = _start(lambda: b.chat(b_calls_a))
+    assert b_busy.wait(LIMIT)
+    stream = a.stream(leave_a_worker, None)
+    assert next(stream) == "left"
+    _pause()  # the worker waits for b
+    b_calls.set()
+    _pause()  # b waits for a
+    assert list(stream) == ["a"]
+    assert b_turn() == ["a"]
+    assert left[0]() == ["b"]
+
+
+def test_a_stream_is_one_turn_and_looks_for_a_cycle_only_inside_another(monkeypatch):
+    """Both cost more than the rest of a chunk, so they must not run for every one."""
+    a, b, calls = Bot("a"), Bot("b"), []
+    for name in ("_Turn", "_blocked_turn"):
+        original = getattr(turn_lock, name)
+        monkeypatch.setattr(turn_lock, name, lambda *args, name=name, f=original: calls.append(name) or f(*args))
+    assert len(list(a.stream(*[None] * 10))) == 10
+    assert calls == ["_Turn", "_blocked_turn"]
+    calls.clear()
+    b.chat(lambda: list(a.stream(None, None)))
+    assert calls.count("_blocked_turn") > 3  # for b, for a, and for each step of a
+
+
+@pytest.mark.parametrize("ends", ["after the stream", "inside a later step"])
+def test_a_worker_that_starts_after_its_stream_step_is_not_a_wait_of_the_stream(ends):
+    """The step ended before a busy pool started its worker, so the stream does not wait for it."""
+    a, b = Bot("a"), Bot("b")
+    b_busy, b_calls, started, end = (threading.Event() for _ in range(4))
+    left = []
+
+    def worker():
+        started.set()
+        assert end.wait(LIMIT)
+
+    def leave_a_worker():
+        left.append((contextvars.copy_context(), turn_lock.awaited(b.chat if ends == "after the stream" else worker)))
+        return "left"
+
+    def b_calls_a():
+        b_busy.set()
+        assert b_calls.wait(LIMIT)
+        return a.chat()
+
+    def refused():
+        end.set()
+        done()
+        b_calls.set()
+        _until_waits(b, a)  # so a must not wait for b
+        with pytest.raises(turn_lock.AgentTurnDeadlockError):
+            b.chat()
+        return "refused"
+
+    b_turn = _start(lambda: b.chat(b_calls_a))
+    assert b_busy.wait(LIMIT)
+    stream = a.stream(leave_a_worker, None if ends == "after the stream" else refused)
+    # In its own context: the stream may end on another thread.
+    assert contextvars.copy_context().run(next, stream) == "left"
+    context, work = left[0]
+    done = _start(lambda: context.run(work))
+    if ends == "after the stream":
+        _pause()  # the worker waits for b
+        b_calls.set()
+        _pause()  # b waits for a
+        assert list(stream) == ["a"]
+        assert done() == ["b"]
+    else:
+        assert started.wait(LIMIT)
+        rest = _start(lambda: list(stream))  # on a thread: it hung here
+        assert rest() == [["refused"]]
+    assert b_turn() == ["a"]
+
+
+def test_a_stream_whose_cleanup_raises_frees_its_agent():
+    class Broken(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                raise ValueError("cleanup")
+
+    a = Broken("a")
+    stream = a.stream()
+    next(stream)
+    with pytest.raises(ValueError, match="cleanup"):
+        stream.close()
+    assert not turn_lock._held.get().get(id(a))
+    assert _start(a.chat)() == ["a"]
+
+
+def test_a_stream_that_ends_on_another_thread_leaves_no_mark_where_it_began():
+    """The first thread then ran a turn of the same agent without its lock."""
+    a, inside, end, log = Bot("a"), threading.Event(), threading.Event(), []
+    lock, waits = turn_lock._thread_lock(a), threading.Event()
+
+    class Watched:
+        acquire, release, __exit__ = lock.acquire, lock.release, lock.__exit__
+
+        def __enter__(self):
+            if lock.locked():
+                waits.set()
+            return lock.__enter__()
+
+    a._turn_lock = Watched()
+    stream = a.stream(None, None)
+    began_in = contextvars.copy_context()
+    began_in.run(next, stream)
+    _start(lambda: list(stream))()  # ends in another context
+
+    def busy():
+        inside.set()
+        assert end.wait(LIMIT)
+        log.append("other ends")
+
+    other = _start(lambda: a.chat(busy))
+    assert inside.wait(LIMIT)
+    second = _start(lambda: began_in.run(a.chat, lambda: log.append("second begins")))
+    assert waits.wait(LIMIT)  # the second turn waits for its lock
+    end.set()
+    other(), second()
+    assert log == ["other ends", "second begins"]
+
+
+def test_a_stream_closed_inside_another_turn_is_a_wait_of_that_turn():
+    """Its cleanup calls c, c waits for b, and b waits for the cleanup: refuse, do not hang."""
+    a, b, c = Bot("a"), Bot("b"), Bot("c")
+    c_busy, c_calls = threading.Event(), threading.Event()
+
+    class Cleans(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                c_calls.set()
+                _until_waits(c, b)
+                with pytest.raises(turn_lock.AgentTurnDeadlockError):
+                    c.chat()
+
+    def c_calls_b():
+        c_busy.set()
+        assert c_calls.wait(LIMIT)
+        return b.chat()
+
+    stream = Cleans("a").stream()
+    next(stream)
+    c_turn = _start(lambda: c.chat(c_calls_b))
+    assert c_busy.wait(LIMIT)
+    _start(lambda: b.chat(stream.close))()
+    assert c_turn() == ["b"]
+
+
+def test_a_streams_cleanup_can_call_its_own_agent_in_another_context():
+    class Cleans(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                said.append(self.chat())
+
+    said, stream = [], Cleans("a").stream()
+    contextvars.copy_context().run(next, stream)
+    stream.close()
+    assert said == ["a"]
+
+
+def test_closing_an_older_stream_keeps_the_mark_of_the_running_turn():
+    """The turn then waited for itself at its next nested call."""
+    a = Bot("a")
+    stream = a.stream(None, None)
+    contextvars.copy_context().run(next, stream)
+
+    async def tool():
+        stream.close()
+        return await a.achat()
+
+    assert _run_async(lambda: a.achat(tool)) == "a"
+
+
+def test_a_stream_closed_as_a_turn_starts_to_wait_leaves_that_wait_known():
+    """The garbage collector can close it there."""
+    a, b, old = Bot("a"), Bot("b"), Bot("old")
+    stream = old.stream(None, None)
+    next(stream)
+
+    def waits_for_b():
+        with turn_lock._waiting(b, turn_lock._thread_lock(b)) as turn:
+            stream.close()
+            return turn.wants is b._turn_lock
+
+    assert a.chat(waits_for_b)

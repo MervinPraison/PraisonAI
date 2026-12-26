@@ -3,7 +3,7 @@ Shared base for synchronous SQLite ConversationStore backends.
 
 Owns the single source of truth for the SQLite table schema and CRUD logic so
 that the two synchronous SQLite stores (shared-connection vs per-call-locking)
-do not drift. Subclasses provide only their connection-acquisition strategy and
+and the Turso store do not drift. Subclasses provide only their connection-acquisition strategy and
 a few small behavioural hooks.
 
 This mirrors the ``_sql_base.py`` pattern used by the Postgres/MySQL stores but
@@ -21,6 +21,10 @@ from typing import Any, List, Optional
 from .base import ConversationStore, ConversationSession, ConversationMessage
 
 logger = logging.getLogger(__name__)
+
+#: Column order that ``_row_to_session`` and ``_row_to_message`` read by position.
+_SESSION_COLUMNS = "session_id, user_id, agent_id, name, state, metadata, created_at, updated_at"
+_MESSAGE_COLUMNS = "id, session_id, role, content, tool_calls, tool_call_id, metadata, created_at"
 
 
 class _SQLiteConversationStoreBase(ConversationStore):
@@ -43,6 +47,13 @@ class _SQLiteConversationStoreBase(ConversationStore):
     #: before writing. The shared-connection store keeps the caller-provided
     #: timestamp (False); the per-call-locking store refreshes it (True).
     _refresh_updated_at_on_update: bool = False
+
+    #: Database name used in log messages.
+    _backend_name: str = "SQLite"
+
+    def _commit(self, conn: Any) -> None:
+        """Commit one write."""
+        conn.commit()
 
     @property
     def sessions_table(self) -> str:
@@ -114,9 +125,19 @@ class _SQLiteConversationStoreBase(ConversationStore):
             ON {self.messages_table}(session_id, created_at)
         """)
 
-        cur.execute("PRAGMA foreign_keys = ON")
-        conn.commit()
-        logger.info(f"SQLite tables created: {self.sessions_table}, {self.messages_table}")
+        self._commit(conn)
+
+        # Databases from before this index get it here. It only adds speed, so
+        # a read-only or busy file still opens without it (libsql has its own error types).
+        try:
+            cur.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_updated
+                ON {self.sessions_table}(updated_at DESC)
+            """)
+            conn.commit()
+        except Exception as e:
+            logger.info("No updated_at index on %s: %s", self.sessions_table, e)
+        logger.info(f"{self._backend_name} tables created: {self.sessions_table}, {self.messages_table}")
 
     # -------------------------------------------------------------------------
     # Row marshalling
@@ -125,27 +146,27 @@ class _SQLiteConversationStoreBase(ConversationStore):
     @staticmethod
     def _row_to_session(row: Any) -> ConversationSession:
         return ConversationSession(
-            session_id=row["session_id"],
-            user_id=row["user_id"],
-            agent_id=row["agent_id"],
-            name=row["name"],
-            state=json.loads(row["state"]) if row["state"] is not None else None,
-            metadata=json.loads(row["metadata"]) if row["metadata"] is not None else None,
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            session_id=row[0],
+            user_id=row[1],
+            agent_id=row[2],
+            name=row[3],
+            state=json.loads(row[4]) if row[4] is not None else None,
+            metadata=json.loads(row[5]) if row[5] is not None else None,
+            created_at=row[6],
+            updated_at=row[7],
         )
 
     @staticmethod
     def _row_to_message(row: Any) -> ConversationMessage:
         return ConversationMessage(
-            id=row["id"],
-            session_id=row["session_id"],
-            role=row["role"],
-            content=row["content"],
-            tool_calls=json.loads(row["tool_calls"]) if row["tool_calls"] is not None else None,
-            tool_call_id=row["tool_call_id"],
-            metadata=json.loads(row["metadata"]) if row["metadata"] is not None else None,
-            created_at=row["created_at"],
+            id=row[0],
+            session_id=row[1],
+            role=row[2],
+            content=row[3],
+            tool_calls=json.loads(row[4]) if row[4] is not None else None,
+            tool_call_id=row[5],
+            metadata=json.loads(row[6]) if row[6] is not None else None,
+            created_at=row[7],
         )
 
     # -------------------------------------------------------------------------
@@ -169,14 +190,14 @@ class _SQLiteConversationStoreBase(ConversationStore):
                 session.created_at,
                 session.updated_at,
             ))
-            conn.commit()
+            self._commit(conn)
         return session
 
     def get_session(self, session_id: str) -> Optional[ConversationSession]:
         """Get a session by ID."""
         with self._connection() as conn:
             cur = conn.execute(
-                f"SELECT * FROM {self.sessions_table} WHERE session_id = ?",
+                f"SELECT {_SESSION_COLUMNS} FROM {self.sessions_table} WHERE session_id = ?",
                 (session_id,),
             )
             row = cur.fetchone()
@@ -203,7 +224,7 @@ class _SQLiteConversationStoreBase(ConversationStore):
                 session.updated_at,
                 session.session_id,
             ))
-            conn.commit()
+            self._commit(conn)
         return session
 
     def delete_session(self, session_id: str) -> bool:
@@ -218,7 +239,7 @@ class _SQLiteConversationStoreBase(ConversationStore):
                 (session_id,),
             )
             deleted = cur.rowcount > 0
-            conn.commit()
+            self._commit(conn)
         return deleted
 
     def list_sessions(
@@ -260,7 +281,7 @@ class _SQLiteConversationStoreBase(ConversationStore):
 
         with self._connection() as conn:
             cur = conn.execute(
-                f"SELECT * FROM {self.sessions_table}{where_clause}"
+                f"SELECT {_SESSION_COLUMNS} FROM {self.sessions_table}{where_clause}"
                 f" ORDER BY updated_at DESC{limit_clause}{offset_clause}",
                 params,
             )
@@ -290,7 +311,7 @@ class _SQLiteConversationStoreBase(ConversationStore):
                 json.dumps(message.metadata) if message.metadata is not None else None,
                 message.created_at,
             ))
-            conn.commit()
+            self._commit(conn)
         return message
 
     def get_messages(
@@ -331,7 +352,7 @@ class _SQLiteConversationStoreBase(ConversationStore):
 
         with self._connection() as conn:
             cur = conn.execute(
-                f"SELECT * FROM {self.messages_table}{where_clause}"
+                f"SELECT {_MESSAGE_COLUMNS} FROM {self.messages_table}{where_clause}"
                 f" ORDER BY created_at ASC{limit_clause}{offset_clause}",
                 params,
             )
@@ -356,5 +377,5 @@ class _SQLiteConversationStoreBase(ConversationStore):
                     (session_id,),
                 )
             deleted = cur.rowcount
-            conn.commit()
+            self._commit(conn)
         return deleted

@@ -11,26 +11,11 @@
  * can be tested without a provider and so the Agent decides which transport
  * (OpenAI-compatible service or AI SDK backend) performs the calls.
  */
+import { jsonIn } from '../../schema/json-in-text';
 import { BudgetExceededError } from '../../tools/registry/types';
+import type { ReflectionConfig } from './reflection-option';
 
-/** Resolved reflection settings (Python `ReflectionConfig`). */
-export interface ReflectionConfig {
-  /** Reflections that must run before a "yes" is accepted (Python `min_iterations`, default 1). */
-  minIterations: number;
-  /** Upper bound on reflection rounds (Python `max_iterations`, default 3). */
-  maxIterations: number;
-  /** Model used for the critique, when different from the agent's (Python `llm`). */
-  llm?: string;
-  /** Custom critique instruction (Python `prompt`). */
-  prompt?: string;
-}
-
-/** Python `REFLECTION_PRESETS`. */
-export const REFLECTION_PRESETS: Readonly<Record<string, Pick<ReflectionConfig, 'minIterations' | 'maxIterations'>>> = Object.freeze({
-  minimal: { minIterations: 1, maxIterations: 1 },
-  standard: { minIterations: 1, maxIterations: 3 },
-  thorough: { minIterations: 2, maxIterations: 5 },
-});
+export { REFLECTION_PRESETS, resolveReflection, type ReflectionConfig } from './reflection-option'; // for 1.13.0's deep imports
 
 /** Python's default critique instruction. */
 export const DEFAULT_REFLECTION_INSTRUCTION = 'Identify any flaws, improvements, or actions.';
@@ -48,48 +33,6 @@ export const REFLECTION_OUTPUT_SCHEMA: Record<string, unknown> = {
   required: ['reflection', 'satisfactory'],
   additionalProperties: false,
 };
-
-/**
- * Turn the constructor option into a config. `true` uses Python's defaults,
- * a string names a preset, an object supplies fields (snake_case accepted).
- * Unknown presets throw, as Python's resolver does.
- */
-export function resolveReflection(
-  input: boolean | string | Record<string, unknown> | undefined | null
-): ReflectionConfig | undefined {
-  if (input === undefined || input === null || input === false) return undefined;
-  if (input === true) return { minIterations: 1, maxIterations: 3 };
-  if (typeof input === 'string') {
-    const preset = REFLECTION_PRESETS[input.trim().toLowerCase()];
-    if (!preset) {
-      throw new Error(
-        `Invalid reflection preset "${input}". Valid presets: ${Object.keys(REFLECTION_PRESETS).join(', ')}`
-      );
-    }
-    return { ...preset };
-  }
-  const min = numberField(input, 'minIterations', 'min_iterations') ?? 1;
-  const max = numberField(input, 'maxIterations', 'max_iterations') ?? 3;
-  const llm = stringField(input, 'llm');
-  const prompt = stringField(input, 'prompt');
-  return { minIterations: Math.max(1, min), maxIterations: Math.max(1, max), llm, prompt };
-}
-
-function numberField(obj: Record<string, unknown>, ...keys: string[]): number | undefined {
-  for (const k of keys) {
-    const v = obj[k];
-    if (typeof v === 'number' && Number.isFinite(v)) return v;
-  }
-  return undefined;
-}
-
-function stringField(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
-  for (const k of keys) {
-    const v = obj[k];
-    if (typeof v === 'string' && v.length > 0) return v;
-  }
-  return undefined;
-}
 
 /** Python's reflection prompt, verbatim in structure. */
 export function buildReflectionPrompt(response: string, instruction?: string): string {
@@ -113,14 +56,8 @@ export interface ReflectionOutput {
  * fence (Python `clean_json_output`). Throws when no verdict can be read.
  */
 export function parseReflectionOutput(text: string): ReflectionOutput {
-  let candidate = text.trim();
-  const fenced = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start >= 0 && end > start) candidate = candidate.slice(start, end + 1);
-  const parsed = JSON.parse(candidate) as Record<string, unknown>;
-  const verdict = String(parsed.satisfactory ?? '').trim().toLowerCase();
+  const parsed = jsonIn(text)?.value;
+  const verdict = String(parsed?.satisfactory ?? '').trim().toLowerCase();
   if (verdict !== 'yes' && verdict !== 'no') {
     throw new Error(`Reflection output has no yes/no "satisfactory" field: ${text}`);
   }
@@ -148,11 +85,15 @@ export interface RunReflectionLoopOptions {
   messages: ReflectionMessage[];
   config: ReflectionConfig;
   /**
-   * Ask the model for a completion of `messages`. When `schema` is given the
-   * call is for the structured critique; the Agent may honour it with
-   * response_format or ignore it and rely on the prompt.
+   * Ask the model for a completion of `messages`. A critique comes with a `schema`,
+   * and so does a new answer when there is an `answerSchema`; the Agent may honour
+   * it with response_format or ignore it and rely on the prompt.
    */
   complete: (messages: ReflectionMessage[], schema?: Record<string, unknown>) => Promise<string>;
+  /** What a new answer has to fit, as JSON Schema. */
+  answerSchema?: Record<string, unknown>;
+  /** Ends the loop when it aborts. */
+  signal?: AbortSignal;
   /** Observer for each critique (Python's `display_self_reflection`). */
   onReflection?: (round: ReflectionRound) => void;
 }
@@ -174,12 +115,13 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
       const raw = await complete(messages, REFLECTION_OUTPUT_SCHEMA);
       output = parseReflectionOutput(raw);
     } catch (err) {
-      // A spent budget must stop the run, not count as a failed critique.
-      if (err instanceof BudgetExceededError) throw err;
+      // A spent budget or a cancelled run must stop here, not count as a failed critique.
+      if (err instanceof BudgetExceededError || opts.signal?.aborted) throw err;
       // Python: a failed critique is recorded, counted, and the loop moves on.
       messages.push({ role: 'assistant', content: 'Self Reflection failed.' });
       count++;
-      if (count >= config.maxIterations) return { response, rounds };
+      // Asked this way round, a limit that is no number ends the loop too.
+      if (!(count < config.maxIterations)) return { response, rounds };
       continue;
     }
     rounds.push({ ...output, response });
@@ -188,10 +130,14 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
 
     // Only consider satisfactory after the minimum number of reflections.
     if (output.satisfactory === 'yes' && count >= config.minIterations - 1) return { response, rounds };
-    if (count >= config.maxIterations - 1) return { response, rounds };
+    if (!(count < config.maxIterations - 1)) return { response, rounds };
 
     messages.push({ role: 'user', content: REGENERATE_PROMPT });
-    response = await complete(messages);
+    response = await complete(messages, opts.answerSchema).catch((error) => {
+      // Cut or refused: text that does not fit, which costs the run no more than its improvement.
+      if (opts.answerSchema && !opts.signal?.aborted && /^(TOKEN_LIMIT|REFUSED)$/.test(error?.code)) return String(error.partialText ?? '');
+      throw error;
+    });
     messages.push({ role: 'assistant', content: response });
     count++;
   }

@@ -5,7 +5,9 @@
  * Compatible with AI SDK v6's needsApproval pattern.
  */
 
+import { matchesRegex } from '../utils/matches-regex';
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Internal Event Emitter
@@ -24,7 +26,7 @@ type EventListener = (...args: any[]) => void;
  * the Node `events` builtin and remains bundleable for browser/webview targets.
  */
 class SimpleEventEmitter {
-  private listeners = new Map<string, EventListener[]>();
+  protected listeners = new Map<string, EventListener[]>();
 
   on(event: string, listener: EventListener): this {
     const existing = this.listeners.get(event);
@@ -116,6 +118,18 @@ export interface ToolApprovalRequest {
   timestamp: number;
   /** Optional context about why approval is needed */
   reason?: string;
+  /** Name of the agent whose call it is */
+  agentName?: string;
+  /** How risky the tool says it is */
+  riskLevel?: string;
+}
+
+/** What an approval backend may say besides yes or no. */
+export interface ToolApprovalDetails {
+  /** Arguments to run the tool with instead; empty for the ones asked about */
+  modifiedArgs?: Record<string, unknown>;
+  /** What the agent should do instead, or why the call was denied */
+  feedback?: string | null;
 }
 
 /**
@@ -140,9 +154,41 @@ export interface ToolApprovalResponse {
 export type ApprovalState = 'pending' | 'approved' | 'denied' | 'timeout' | 'auto-approved' | 'auto-denied';
 
 /**
- * Approval handler function type.
+ * Approval handler function type. `context.signal` is set when the run asking
+ * for approval can be cancelled; `context.onDetails` takes changed arguments or
+ * feedback for the agent; `context.owner` is the agent, the same object for all
+ * of its calls, so that "for this session" can be remembered for it alone.
  */
-export type ApprovalHandler = (request: ToolApprovalRequest) => Promise<boolean>;
+export type ApprovalHandler = (
+  request: ToolApprovalRequest,
+  context?: { signal?: AbortSignal; onDetails?: (details: ToolApprovalDetails) => void; owner?: object }
+) => Promise<boolean>;
+
+/** Settle with `decision`, or with `false` as soon as `signal` aborts. */
+function decideUnlessAborted(decision: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(false);
+    // An 'abort' listener added after the abort is never called.
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    decision.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+interface AutoRule {
+  toolName: string | RegExp;
+  inputPattern?: RegExp | ((input: unknown) => boolean);
+}
+
+/** Whether one of the rules is for this call. */
+function matchesRule(rules: AutoRule[], toolName: string, input: unknown): boolean {
+  for (const { toolName: name, inputPattern } of rules) {
+    if (typeof name === 'string' ? name !== toolName : !matchesRegex(name, toolName)) continue;
+    if (!inputPattern) return true;
+    if (typeof inputPattern === 'function' ? inputPattern(input) : matchesRegex(inputPattern, JSON.stringify(input))) return true;
+  }
+  return false;
+}
 
 // ============================================================================
 // Approval Manager
@@ -176,10 +222,13 @@ export class ApprovalManager extends SimpleEventEmitter {
     timeout?: NodeJS.Timeout;
   }>();
   
+  /** @internal Set by `setApprovalBackend()`: true while a backend answers for this manager. */
+  hasBackend = false;
+
   private handlers: ApprovalHandler[] = [];
   private defaultTimeout: number;
-  private autoApprovePatterns: Array<{ toolName: string | RegExp; inputPattern?: RegExp | ((input: unknown) => boolean) }> = [];
-  private autoDenyPatterns: Array<{ toolName: string | RegExp; inputPattern?: RegExp | ((input: unknown) => boolean) }> = [];
+  private autoApprovePatterns: AutoRule[] = [];
+  private autoDenyPatterns: AutoRule[] = [];
 
   constructor(options?: { defaultTimeout?: number }) {
     super();
@@ -208,52 +257,6 @@ export class ApprovalManager extends SimpleEventEmitter {
   }
 
   /**
-   * Check if a tool call should be auto-approved.
-   */
-  private checkAutoApprove(toolName: string, input: unknown): boolean {
-    for (const pattern of this.autoApprovePatterns) {
-      const nameMatches = typeof pattern.toolName === 'string'
-        ? pattern.toolName === toolName
-        : pattern.toolName.test(toolName);
-      
-      if (!nameMatches) continue;
-      
-      if (!pattern.inputPattern) return true;
-      
-      if (typeof pattern.inputPattern === 'function') {
-        if (pattern.inputPattern(input)) return true;
-      } else {
-        const inputStr = JSON.stringify(input);
-        if (pattern.inputPattern.test(inputStr)) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Check if a tool call should be auto-denied.
-   */
-  private checkAutoDeny(toolName: string, input: unknown): boolean {
-    for (const pattern of this.autoDenyPatterns) {
-      const nameMatches = typeof pattern.toolName === 'string'
-        ? pattern.toolName === toolName
-        : pattern.toolName.test(toolName);
-      
-      if (!nameMatches) continue;
-      
-      if (!pattern.inputPattern) return true;
-      
-      if (typeof pattern.inputPattern === 'function') {
-        if (pattern.inputPattern(input)) return true;
-      } else {
-        const inputStr = JSON.stringify(input);
-        if (pattern.inputPattern.test(inputStr)) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
    * Request approval for a tool call.
    */
   async requestApproval(options: {
@@ -262,18 +265,37 @@ export class ApprovalManager extends SimpleEventEmitter {
     input: unknown;
     reason?: string;
     timeout?: number;
+    /** Stops waiting, and denies, when the run is cancelled. */
+    signal?: AbortSignal;
+    /** @internal Asked when no rule, handler or listener can answer, instead of waiting for the timeout. */
+    fallback?: ApprovalHandler;
+    /** Name of the agent that wants to run the tool. */
+    agentName?: string;
+    /** How risky the tool says it is: "low" to "critical". */
+    riskLevel?: string;
+    /** The agent itself: what a session approval belongs to. */
+    owner?: object;
+    /** @internal Approve the call unless a rule denies it: the agent's autonomy level lets it through. */
+    autoApprove?: boolean;
+    /** Told about changed arguments or feedback, before this method answers. */
+    onDetails?: (details: ToolApprovalDetails) => void;
   }): Promise<boolean> {
+    const { signal, fallback, owner } = options;
+    if (signal?.aborted) return false;
     const requestId = randomUUID();
     const toolInvocationId = options.toolInvocationId || randomUUID();
     
     // Check auto-deny first (safety)
-    if (this.checkAutoDeny(options.toolName, options.input)) {
+    if (matchesRule(this.autoDenyPatterns, options.toolName, options.input)) {
       this.emit('auto-denied', { toolName: options.toolName, input: options.input });
       return false;
     }
     
     // Check auto-approve
-    if (this.checkAutoApprove(options.toolName, options.input)) {
+    const autoApproved = options.autoApprove || matchesRule(this.autoApprovePatterns, options.toolName, options.input);
+    // A rule's own check may have cancelled the run.
+    if (signal?.aborted) return false;
+    if (autoApproved) {
       this.emit('auto-approved', { toolName: options.toolName, input: options.input });
       return true;
     }
@@ -285,13 +307,32 @@ export class ApprovalManager extends SimpleEventEmitter {
       input: options.input,
       timestamp: Date.now(),
       reason: options.reason,
+      ...(options.agentName ? { agentName: options.agentName } : {}),
+      ...(options.riskLevel ? { riskLevel: options.riskLevel } : {}),
     };
 
     // If we have handlers, use them
-    if (this.handlers.length > 0) {
-      for (const handler of this.handlers) {
+    const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
+      ? [fallback]
+      : this.handlers;
+    if (handlers.length > 0) {
+      for (const handler of handlers) {
+        let details: ToolApprovalDetails | undefined;
+        const context = options.onDetails
+          ? { signal, owner, onDetails: (told: ToolApprovalDetails) => { details = told; } }
+          : { signal, owner };
         try {
-          const approved = await handler(request);
+          const approved = signal
+            ? await decideUnlessAborted(Promise.resolve(handler(request, context)), signal)
+            : await (options.onDetails || owner ? handler(request, context) : handler(request));
+          if (signal?.aborted) return false;
+          const changed = details?.modifiedArgs;
+          // The rule was only asked about the first arguments.
+          if (approved && changed && matchesRule(this.autoDenyPatterns, options.toolName, changed)) {
+            this.emit('auto-denied', { toolName: options.toolName, input: changed });
+            return false;
+          }
+          if (details) options.onDetails?.(details);
           if (approved) return true;
         } catch (error) {
           // Handler failed, continue to next
@@ -301,12 +342,14 @@ export class ApprovalManager extends SimpleEventEmitter {
     }
 
     // Otherwise, emit event and wait for response
-    return new Promise((resolve, reject) => {
+    const onAbort = () => this.cancel(requestId);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    return new Promise<boolean>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(requestId);
         this.emit('timeout', request);
         resolve(false); // Default to deny on timeout
-      }, options.timeout ?? this.defaultTimeout);
+      }, timerDelay(options.timeout ?? this.defaultTimeout));
 
       this.pendingRequests.set(requestId, {
         request,
@@ -316,7 +359,7 @@ export class ApprovalManager extends SimpleEventEmitter {
       });
 
       this.emit('approval-request', request);
-    });
+    }).finally(() => signal?.removeEventListener('abort', onAbort));
   }
 
   /**
@@ -391,6 +434,30 @@ export function setApprovalManager(manager: ApprovalManager): void {
   globalApprovalManager = manager;
 }
 
+/**
+ * For a tool that asks in its own `execute()`: ask the global manager, and give the arguments to
+ * run with, which are those asked about or those the approver put in place. Throws on a refusal.
+ * @internal
+ */
+export async function approvedArguments<T>(
+  call: { toolName: string; input: T; reason: string; riskLevel?: string },
+  context?: { agentName?: string; runId?: string; signal?: AbortSignal },
+): Promise<T> {
+  let details: ToolApprovalDetails = {};
+  const approved = await getApprovalManager().requestApproval({
+    ...call,
+    toolInvocationId: context?.runId,
+    agentName: context?.agentName,
+    onDetails: (told) => { details = told; },
+    signal: context?.signal,
+    // Nobody to ask in code: the terminal is asked, and without one the call is refused.
+    fallback: createCLIApprovalPrompt(),
+  });
+  const { modifiedArgs, feedback } = details;
+  if (!approved) throw new ToolApprovalDeniedError(call.toolName, call.input, feedback);
+  return modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs as T : call.input;
+}
+
 // ============================================================================
 // Tool Wrapper
 // ============================================================================
@@ -434,6 +501,11 @@ export function withApproval<TInput, TOutput>(options: {
         toolName: options.name,
         input,
         reason: options.description,
+        onDetails: ({ modifiedArgs }) => {
+          if (modifiedArgs && Object.keys(modifiedArgs).length > 0) input = modifiedArgs as TInput;
+        },
+        // A manager passed in is answered by its owner; the shared one may have nobody to ask.
+        fallback: options.approvalManager ? undefined : createCLIApprovalPrompt(),
       });
 
       if (!approved) {
@@ -459,8 +531,8 @@ export class ToolApprovalDeniedError extends Error {
   readonly toolName: string;
   readonly input: unknown;
 
-  constructor(toolName: string, input: unknown) {
-    super(`Tool approval denied for: ${toolName}`);
+  constructor(toolName: string, input: unknown, feedback?: string | null) {
+    super(`Tool approval denied for: ${toolName}${feedback ? `. Do not retry it as it is. Guidance: ${feedback}` : ''}`);
     this.name = 'ToolApprovalDeniedError';
     this.toolName = toolName;
     this.input = input;
@@ -486,8 +558,47 @@ export class ToolApprovalTimeoutError extends Error {
 // CLI Approval Prompt
 // ============================================================================
 
+let warnedNoTerminal = false;
+
+/** Nobody can answer a prompt here: refuse, and say once how to answer without a terminal. */
+function refuseWithoutTerminal(toolName: string): false {
+  if (!warnedNoTerminal) {
+    warnedNoTerminal = true;
+    console.warn(
+      `[praisonai] Tool "${toolName}" was refused: it needs approval and there is no terminal to ask on. ` +
+      'Call setApprovalBackend(...) or pass your own ApprovalManager to answer in code.'
+    );
+  }
+  return false;
+}
+
+/** The question being asked on each input: two at once would share one answer. */
+const asking = new WeakMap<object, Promise<unknown>>();
+
+/** @internal Ask once the questions before it on the same input are answered. */
+export function askInTurn<T>(input: object, ask: () => Promise<T>): Promise<T> {
+  const answer = (asking.get(input) ?? Promise.resolve()).then(ask);
+  asking.set(input, answer.catch(() => undefined));
+  return answer;
+}
+
 /**
- * Create a CLI-based approval prompt.
+ * @internal Text as the terminal can show it: characters that move the cursor, change
+ * colours or turn the reading direction are written out, so that what is asked
+ * about cannot hide or replace a part of the question. Line ends and tabs stay.
+ */
+export function printable(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
+ * Create a CLI-based approval prompt. Questions on the same input are asked one
+ * after the other.
+ *
+ * Without a terminal on stdin it refuses instead of waiting for an answer that
+ * cannot come. Pass `input` to read answers from another stream, or from a pipe
+ * (`input: process.stdin`); the end of that stream counts as a refusal.
  * 
  * @example
  * ```typescript
@@ -503,7 +614,7 @@ export function createCLIApprovalPrompt(options?: {
   /** Output stream (default: process.stdout) */
   output?: NodeJS.WritableStream;
 }): ApprovalHandler {
-  return async (request: ToolApprovalRequest): Promise<boolean> => {
+  const ask: ApprovalHandler = async (request, context) => {
     const readline = await import('readline');
     const rl = readline.createInterface({
       input: options?.input || process.stdin,
@@ -512,19 +623,34 @@ export function createCLIApprovalPrompt(options?: {
 
     const message = options?.promptMessage
       ? options.promptMessage(request)
-      : `\n🔐 Tool "${request.toolName}" requires approval.\n` +
+      : printable(
+        `\n🔐 Tool "${request.toolName}" requires approval.\n` +
         `   Input: ${JSON.stringify(request.input, null, 2)}\n` +
         (request.reason ? `   Reason: ${request.reason}\n` : '') +
-        `\nApprove? (y/n): `;
+        `\nApprove? (y/n): `
+      );
 
-    return new Promise((resolve) => {
-      rl.question(message, (answer) => {
-        rl.close();
+    const { signal } = context ?? {};
+    const close = () => rl.close();
+    return new Promise<boolean>((resolve) => {
+      // Ctrl+D, the end of the input or a cancelled run: no answer is a no.
+      rl.once('close', () => resolve(false));
+      signal?.addEventListener('abort', close, { once: true });
+      if (signal?.aborted) close();
+      else rl.question(message, (answer) => {
         const approved = answer.toLowerCase().startsWith('y');
-        console.log(approved ? '✅ Approved' : '❌ Denied');
         resolve(approved);
+        rl.close();
+        console.log(approved ? '✅ Approved' : '❌ Denied');
       });
-    });
+    }).finally(() => signal?.removeEventListener('abort', close));
+  };
+
+  return async (request, context): Promise<boolean> => {
+    if (!options?.input && !(typeof process !== 'undefined' && process.stdin?.isTTY)) {
+      return refuseWithoutTerminal(request.toolName);
+    }
+    return askInTurn(options?.input ?? process.stdin, () => ask(request, context));
   };
 }
 
@@ -567,6 +693,6 @@ export function createDangerousPatternChecker(
 
   return (input: unknown): boolean => {
     const str = typeof input === 'string' ? input : JSON.stringify(input);
-    return patterns.some(pattern => pattern.test(str));
+    return patterns.some(pattern => matchesRegex(pattern, str));
   };
 }

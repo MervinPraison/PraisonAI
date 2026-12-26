@@ -5,6 +5,8 @@ TDD: Tests for ChannelRouteConfig, MultiChannelGatewayConfig,
 and existing GatewayConfig/SessionConfig.
 """
 
+import pytest
+
 from praisonaiagents.gateway import GatewayConfig, SessionConfig
 
 
@@ -483,12 +485,21 @@ class TestConfigVersionMigration:
         assert not is_config_current({})
         assert not is_config_current({"config_version": 0})
 
-    def test_empty_allowed_users_becomes_empty_list(self):
+    @pytest.mark.parametrize("value", ["", " ", " , "])
+    def test_allowed_users_that_name_nobody_stay_as_written(self, value):
+        """``[]`` would mean "not written", which some channels read as open."""
         from praisonaiagents.gateway.config import migrate_config_with_doctor
 
-        raw = {"channels": {"telegram": {"allowed_users": ""}}}
-        migrated, _ = migrate_config_with_doctor(raw)
-        assert migrated["channels"]["telegram"]["allowed_users"] == []
+        raw = {"channels": {
+            "signal": {"allowed_users": value, "group_policy": "mention_only"},
+            "telegram": {"allowed_users": "alice", "group_policy": "mention_only"},
+        }}
+        migrated, applied = migrate_config_with_doctor(raw)
+        assert migrated["channels"]["signal"]["allowed_users"] == value
+        assert migrated["channels"]["telegram"]["allowed_users"] == ["alice"]
+        assert len(applied) == 1
+        del raw["channels"]["telegram"]
+        assert migrate_config_with_doctor(raw)[1] == []
 
     def test_no_channels_still_stamps_version(self):
         from praisonaiagents.gateway.config import (

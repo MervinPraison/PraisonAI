@@ -2,17 +2,15 @@
  * The settings registry lives inlined in ui/index.html, because the page is one
  * classic script and a module import would not execute in a file: webview.
  *
- * Two standalone copies existed alongside it, imported by nothing, and one had
- * drifted three whole sections behind. This regenerates them from the shipped
- * block so the copies cannot lie. `--check` fails instead of writing, which is
- * what registry-drift.test.mjs runs.
+ * frontend/src/settings-registry.js is a standalone copy to read, imported by
+ * nothing. This regenerates it from the shipped block so the copy cannot lie.
+ * `--check` fails instead of writing, which is what registry-drift.test.mjs runs.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const HTML = fileURLToPath(new URL('../ui/index.html', import.meta.url));
-const TARGETS = ['../ui/settings-registry.js', '../frontend/src/settings-registry.js']
-  .map((p) => fileURLToPath(new URL(p, import.meta.url)));
+const TARGET = fileURLToPath(new URL('../frontend/src/settings-registry.js', import.meta.url));
 
 const HEADER = `/**
  * Settings as data -- GENERATED. Do not edit.
@@ -35,16 +33,13 @@ export function extract(html = readFileSync(HTML, 'utf8')) {
 
 const want = extract();
 const check = process.argv.includes('--check');
-let drifted = [];
-for (const t of TARGETS) {
-  let have = '';
-  try { have = readFileSync(t, 'utf8'); } catch {}
-  if (have === want) continue;
-  if (check) drifted.push(t);
-  else writeFileSync(t, want);
+let have = '';
+try { have = readFileSync(TARGET, 'utf8'); } catch {}
+if (have !== want) {
+  if (check) {
+    console.error('the registry copy has drifted:\n  ' + TARGET);
+    process.exit(1);
+  }
+  writeFileSync(TARGET, want);
 }
-if (check && drifted.length) {
-  console.error('registry copies have drifted:\n  ' + drifted.join('\n  '));
-  process.exit(1);
-}
-if (!check) console.log(`synced ${TARGETS.length} registry copies`);
+if (!check) console.log('synced the registry copy');

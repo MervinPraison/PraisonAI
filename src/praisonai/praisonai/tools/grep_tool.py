@@ -68,11 +68,7 @@ def grep_search(
 
         from .glob_tool import _within_workspace
         from praisonai.security import is_protected
-        try:
-            from praisonaiagents.tools.path_safety import may_read
-        except ImportError:  # an older core has no read rules for searches
-            def may_read(_path):
-                return True
+        from praisonaiagents.tools.path_safety import may_read
 
         if not _within_workspace(directory):
             result["error"] = "Directory outside workspace"

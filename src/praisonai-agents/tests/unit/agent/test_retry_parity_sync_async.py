@@ -27,6 +27,7 @@ from praisonaiagents import Agent
 
 HITS = []
 STATE = {"kind": "500"}
+RELEASE = threading.Event()
 FAST_RETRY = {"max_retries": 2, "base_delay": 0.01, "max_delay": 0.02, "jitter_ratio": 0.0}
 
 
@@ -37,7 +38,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("content-length", 0)))
         HITS.append(time.monotonic())
         if STATE["kind"] == "timeout":
-            time.sleep(1.5)  # past OPENAI_TIMEOUT
+            RELEASE.wait(30)  # past OPENAI_TIMEOUT
         if STATE["kind"] == "overflow":
             code, err = 400, {"message": "This model's maximum context length is 8192 tokens.",
                               "type": "invalid_request_error", "code": "context_length_exceeded"}
@@ -62,6 +63,7 @@ class _Handler(BaseHTTPRequestHandler):
 def stub(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     HITS.clear()
+    RELEASE.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}/v1"
@@ -70,10 +72,25 @@ def stub(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_BASE_URL", base)
     monkeypatch.setenv("OPENAI_API_BASE", base)
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
-    monkeypatch.setenv("OPENAI_TIMEOUT", "0.5")
+    monkeypatch.setenv("OPENAI_TIMEOUT", "30")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     yield monkeypatch
+    RELEASE.set()
     server.shutdown()
+
+
+def _fail_with(stub, kind):
+    STATE["kind"] = kind
+    if kind == "timeout":  # not for the others: a slow machine would turn their error into a timeout
+        stub.setenv("OPENAI_TIMEOUT", "0.2")
+
+
+def _hits(expected):
+    """The number of requests; one that the client gave up on may still be on its way in."""
+    end = time.monotonic() + 20
+    while len(HITS) < expected and time.monotonic() < end:
+        time.sleep(0.01)
+    return len(HITS)
 
 
 def _turn(mode, **kwargs):
@@ -88,19 +105,20 @@ def _turn(mode, **kwargs):
 @pytest.mark.parametrize("kind", ["500", "429", "timeout"])
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_retryable_errors_are_retried_max_retries_times(stub, mode, kind):
-    STATE["kind"] = kind
+    _fail_with(stub, kind)
     result, _, agent = _turn(mode, retry=FAST_RETRY)
     assert result is None and agent._last_error is not None
-    assert len(HITS) == 1 + FAST_RETRY["max_retries"]
+    attempts = 1 + FAST_RETRY["max_retries"]
+    assert _hits(attempts) == attempts
 
 
 @pytest.mark.parametrize("kind", ["500", "429", "timeout"])
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_retry_false_makes_one_attempt(stub, mode, kind):
-    STATE["kind"] = kind
+    _fail_with(stub, kind)
     result, _, _ = _turn(mode, retry=False)
     assert result is None
-    assert len(HITS) == 1
+    assert _hits(1) == 1
 
 
 

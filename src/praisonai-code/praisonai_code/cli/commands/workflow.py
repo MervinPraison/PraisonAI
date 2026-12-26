@@ -4,6 +4,8 @@ Workflow command group for PraisonAI CLI.
 Provides workflow management commands.
 """
 
+from typing import List, Optional
+
 import typer
 
 app = typer.Typer(help="Workflow management")
@@ -19,6 +21,10 @@ def workflow_run(
     resume: bool = typer.Option(False, "--resume", help="Resume from the last saved checkpoint"),
     checkpoint: str = typer.Option(None, "--checkpoint", help="Checkpoint name to save/resume under"),
     rebase_checkpoint: bool = typer.Option(False, "--rebase-checkpoint", help="Force resume at the same step index despite a workflow definition change"),
+    allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
+    deny: Optional[List[str]] = typer.Option(None, "--deny", help="Permission pattern to deny (e.g., 'bash:rm *'). Can be repeated."),
+    permissions: Optional[str] = typer.Option(None, "--permissions", help="Permission file path (YAML or JSON) with allow/deny rules"),
+    permission_default: Optional[str] = typer.Option(None, "--permission-default", help="Default action for unmatched patterns: allow, deny, ask (default: ask)"),
 ):
     """Run a workflow.
     
@@ -32,7 +38,15 @@ def workflow_run(
         praisonai workflow run release-notes.md --resume
     """
     from praisonai_code._wrapper_bridge import run_wrapper_command
-    
+
+    if allow or deny or permissions or permission_default:
+        from praisonai_code.cli.commands.run import _parse_permissions
+        from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+
+    from praisonai_code.cli.features._approval_bridge import note_ignored_file_permissions
+    note_ignored_file_permissions(file)
+
     argv = ['workflow', 'run', file]
     # Pass through extra args (includes --var arguments and custom flags)
     argv.extend(ctx.args)

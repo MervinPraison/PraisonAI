@@ -41,3 +41,9 @@ def test_plain_urls_and_emails_untouched():
 def test_disabled_returns_unchanged():
     url = "https://u:p@host/"
     assert redact_string(url, enabled=False) == url
+
+
+def test_value_holding_a_url_with_userinfo_is_masked_whole():
+    assert redact_string("api_key=ab1https://u:p@host/hook/zz9 n=1") == "api_key=[REDACTED] n=1"
+    assert redact_string("db_url=redis://u:p@h/?token='zz9'") == "db_url=[REDACTED]'[REDACTED]'"
+    assert redact_string("see https://u:p@host/a and token: x") == "see https://[REDACTED]@host/a and token: [REDACTED]"

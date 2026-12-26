@@ -12,6 +12,7 @@ Usage:
 import subprocess
 import os
 import logging
+from .._process import run_command
 from ..approval import require_approval
 from .path_safety import resolve_within_root
 
@@ -113,10 +114,8 @@ class SkillTools:
             
             logger.debug(f"Running skill script: {' '.join(cmd)}")
             
-            result = subprocess.run(
+            result = run_command(
                 cmd,
-                capture_output=True,
-                text=True,
                 timeout=timeout,
                 cwd=self._working_directory
             )

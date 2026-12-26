@@ -1,0 +1,112 @@
+[
+  {
+    "name": "a question and its answer",
+    "ask": ["hi"],
+    "server": [{"text": "Hello."}],
+    "expect": {"results": ["Hello."], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
+  },
+  {
+    "name": "the next question carries the turns before it",
+    "ask": ["My name is Ann.", "Who am I?", "Sure?"],
+    "server": [{"text": "Hello Ann."}, {"text": "Ann."}, {"text": "Yes."}],
+    "expect": {
+      "results": ["Hello Ann.", "Ann.", "Yes."],
+      "stopReasons": ["completed", "completed", "completed"],
+      "order": ["request", "request", "request"],
+      "requests": [
+        {"messages": ["user: My name is Ann."]},
+        {"messages": ["user: My name is Ann.", "assistant: Hello Ann.", "user: Who am I?"]},
+        {"messages": ["user: My name is Ann.", "assistant: Hello Ann.", "user: Who am I?", "assistant: Ann.", "user: Sure?"]}
+      ]
+    }
+  },
+  {
+    "name": "instructions go to the model",
+    "agent": {"instructions": "Answer like a pirate."},
+    "ask": ["hi"],
+    "server": [{"text": "Arr."}],
+    "expect": {
+      "system": ["Answer like a pirate."],
+      "results": ["Arr."],
+      "stopReasons": ["completed"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: hi"]}]
+    }
+  },
+  {
+    "name": "role, goal and backstory go to the model",
+    "agent": {"role": "Tide reader", "goal": "Name the next high tide", "backstory": "Thirty years on the pier"},
+    "ask": ["when?"],
+    "server": [{"text": "At nine."}],
+    "expect": {
+      "system": ["Tide reader", "Name the next high tide", "Thirty years on the pier"],
+      "results": ["At nine."],
+      "stopReasons": ["completed"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: when?"]}]
+    }
+  },
+  {
+    "name": "other alphabets and emoji",
+    "ask": ["வணக்கம் 👋"],
+    "server": [{"text": "வணக்கம் — здравствуйте 🌍"}],
+    "expect": {"results": ["வணக்கம் — здравствуйте 🌍"], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: வணக்கம் 👋"]}]}
+  },
+  {
+    "name": "spaces and lines of an answer stay",
+    "ask": ["a list"],
+    "server": [{"text": "  - one\n  - two\n"}],
+    "expect": {"results": ["  - one\n  - two\n"], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: a list"]}]},
+    "differs": {"python": {"why": "Python takes the spaces off both ends of an answer.", "expect": {"results": ["- one\n  - two"]}}}
+  },
+  {
+    "name": "an empty answer",
+    "ask": ["hi", "again"],
+    "server": [{"text": ""}, {"text": "Hello."}],
+    "expect": {
+      "results": ["", "Hello."],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi", "assistant:", "user: again"]}]
+    },
+    "differs": {
+      "javascript": {
+        "why": "JavaScript leaves an empty answer out of the next request.",
+        "expect": {"requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi", "user: again"]}]}
+      }
+    }
+  },
+  {
+    "name": "temperature and seed for one question",
+    "ask": [{"prompt": "hi", "temperature": 0.2, "seed": 7}, "again"],
+    "server": [{"text": "a"}, {"text": "b"}],
+    "expect": {
+      "results": ["a", "b"],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"], "temperature": 0.2, "seed": 7}, {"messages": ["user: hi", "assistant: a", "user: again"]}]
+    }
+  },
+  {
+    "name": "an attached picture goes with one question only",
+    "ask": [{"prompt": "what is this?", "attachments": ["https://example.com/cat.png"]}, "sure?"],
+    "server": [{"text": "A cat."}, {"text": "Yes."}],
+    "expect": {
+      "results": ["A cat.", "Yes."],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: what is this? [image_url]"]}, {"messages": ["user: what is this?", "assistant: A cat.", "user: sure?"]}]
+    }
+  },
+  {
+    "name": "a question that failed is not in the next one",
+    "ask": ["first", "second"],
+    "server": [{"status": 400, "error": {"message": "not now"}}, {"text": "ok"}],
+    "expect": {
+      "results": [{"failed": "…not now…"}, "ok"],
+      "stopReasons": ["error", "completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: first"]}, {"messages": ["user: second"]}]
+    }
+  }
+]

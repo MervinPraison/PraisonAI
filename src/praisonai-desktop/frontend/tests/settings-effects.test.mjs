@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet, until } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -27,7 +28,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 /** Boot the page with `cfg` as what GET /settings returns. */
@@ -41,7 +43,8 @@ function sseReader(frames) {
 }
 
 async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMotion = false,
-                                failSettingsWrite = false, connectClients, connectors = [] } = {}) {
+                                failSettingsWrite = false, connectClients, connectors = [],
+                                failToggle = false } = {}) {
   const calls = [];
   const bodies = [];
   const settings = {
@@ -63,8 +66,14 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
     if ((opts.method || 'GET') === 'POST' && u.includes('/settings') && opts.body) {
       try { Object.assign(settings, JSON.parse(opts.body)); } catch {}
     }
+    // POST /mcp flips `enabled` by name, and /connectors/status then reports it.
+    if (path === '/mcp' && opts.method === 'POST' && !failToggle) {
+      const { action, name } = JSON.parse(opts.body);
+      for (const c of connectors) if (action === 'toggle' && c.name === name) c.enabled = !c.enabled;
+    }
     const body =
-      u.includes('/settings') ? settings
+      path === '/mcp' && opts.method === 'POST' && failToggle ? { ok: false, error: 'mcp.json is read-only' }
+      : u.includes('/settings') ? settings
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
       : u.includes('/connect/clients') ? connectClients
@@ -99,11 +108,7 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 80; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (window.document.getElementById('p') && !window.document.getElementById('p').disabled) break;
-  }
-  await new Promise((r) => setTimeout(r, 120));
+  await pageReady(window, composerReady);
   return { window, doc: window.document, calls, bodies, confirms: () => confirms };
 }
 
@@ -129,7 +134,7 @@ test('rapid text-size steps accumulate instead of collapsing to one', async () =
     { key: '=', metaKey: true, bubbles: true, cancelable: true }));
   zoom();
   zoom();
-  await new Promise((r) => setTimeout(r, 120));
+  await quiet();
   assert.equal(b.doc.documentElement.style.getPropertyValue('--fs'), '15px',
     'two quick steps collapsed to a single step');
   const sent = b.bodies.filter((x) => x && 'font_size' in x).map((x) => x.font_size);
@@ -202,16 +207,13 @@ test('theme "system" leaves the attribute off so the OS decides', async () => {
 /** Open Settings and switch to the named section, waiting for it to render. */
 async function openSettings(b, section) {
   click(b.doc.getElementById('settings'));
-  for (let i = 0; i < 40; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (b.doc.getElementById('setbody')) break;
-  }
+  await until(() => b.doc.getElementById('setbody'));
   assert.ok(b.doc.querySelector('#setbody .srow'), 'settings never opened');
   const nav = [...b.doc.querySelectorAll('#setside button')]
     .find((x) => x.textContent.includes(section));
   assert.ok(nav, `the ${section} section is missing`);
   click(nav);
-  await new Promise((r) => setTimeout(r, 40));
+  await quiet();
 }
 
 test('a rejected theme write applies nothing and tells the user', async () => {
@@ -223,7 +225,7 @@ test('a rejected theme write applies nothing and tells the user', async () => {
     .find((x) => x.textContent === 'Light');
   assert.ok(light, 'the Light option is missing');
   click(light);
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   assert.equal(b.doc.documentElement.getAttribute('data-theme'), null,
     'a failed write still applied the theme');
   const t = b.doc.getElementById('toast');
@@ -242,7 +244,7 @@ test('a rejected toggle write leaves the switch where it was', async () => {
   assert.equal(sw.classList.contains('on'), true, 'toggle did not start on');
   b.bodies.length = 0;
   click(sw);
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const now = b.doc.querySelector('#setting-confirm_delete .sw');
   assert.equal(now.classList.contains('on'), true,
     'a failed write moved the switch to a state that was never persisted');
@@ -254,17 +256,17 @@ test('a rejected toggle write leaves the switch where it was', async () => {
 
 /** Answer the in-app confirmation, and fail loudly if none appeared. */
 async function answerConfirm(b, accept) {
-  await new Promise((r) => setTimeout(r, 60));
+  await quiet();
   const box = b.doc.querySelector('.confirm-back');
   assert.ok(box, 'no confirmation dialog appeared');
   click(box.querySelector(accept ? '.ok' : '.cx'));
-  await new Promise((r) => setTimeout(r, 60));
+  await quiet();
 }
 
 test('confirm_delete=true asks before deleting a chat', async () => {
   const b = await boot({ confirm_delete: true });
   click(b.doc.querySelector('#chats .chat .x'));
-  await new Promise((r) => setTimeout(r, 60));
+  await quiet();
   assert.ok(b.doc.querySelector('.confirm-back'), 'deleted without asking');
   assert.equal(b.calls.some((c) => c.startsWith('DELETE /chats/')), false,
     'deleted before the user answered');
@@ -276,7 +278,7 @@ test('confirm_delete=true asks before deleting a chat', async () => {
 test('confirm_delete=false deletes straight away', async () => {
   const b = await boot({ confirm_delete: false });
   click(b.doc.querySelector('#chats .chat .x'));
-  await new Promise((r) => setTimeout(r, 60));
+  await quiet();
   assert.equal(b.doc.querySelector('.confirm-back'), null, 'asked despite the setting being off');
   assert.ok(b.calls.some((c) => c.startsWith('DELETE /chats/')), 'nothing was deleted');
 });
@@ -297,7 +299,7 @@ test('the whole sidebar row opens the chat, not just its title', async () => {
   const meta = b.doc.querySelector('#chats .chat .meta');
   assert.ok(meta, 'the row has no metadata line');
   click(meta);
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   assert.ok(b.calls.some((c) => c.startsWith('GET /chats/c1')),
     'clicking the metadata line opened nothing');
 });
@@ -308,7 +310,7 @@ test('the row opens from the keyboard', async () => {
   assert.equal(row.getAttribute('role'), 'button');
   assert.equal(row.tabIndex, 0);
   row.dispatchEvent(new b.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   assert.ok(b.calls.some((c) => c.startsWith('GET /chats/c1')), 'Enter did nothing');
 });
 
@@ -334,7 +336,7 @@ test('condense_paste turns an oversized paste into an attachment', async () => {
   const ev = new b.window.Event('paste', { bubbles: true, cancelable: true });
   ev.clipboardData = { getData: () => 'y'.repeat(500) };
   box.dispatchEvent(ev);
-  await new Promise((r) => setTimeout(r, 40));
+  await quiet();
   assert.equal(ev.defaultPrevented, true, 'the paste still went into the composer');
   assert.ok(b.doc.querySelector('#chips .chip'), 'no attachment chip was created');
 });
@@ -344,7 +346,7 @@ test('a paste under the limit is left alone', async () => {
   const ev = new b.window.Event('paste', { bubbles: true, cancelable: true });
   ev.clipboardData = { getData: () => 'y'.repeat(50) };
   b.doc.getElementById('p').dispatchEvent(ev);
-  await new Promise((r) => setTimeout(r, 40));
+  await quiet();
   assert.equal(ev.defaultPrevented, false, 'a short paste was hijacked');
   assert.equal(b.doc.querySelector('#chips .chip'), null);
 });
@@ -354,7 +356,7 @@ test('condense_paste=0 disables condensing entirely', async () => {
   const ev = new b.window.Event('paste', { bubbles: true, cancelable: true });
   ev.clipboardData = { getData: () => 'y'.repeat(9000) };
   b.doc.getElementById('p').dispatchEvent(ev);
-  await new Promise((r) => setTimeout(r, 40));
+  await quiet();
   assert.equal(ev.defaultPrevented, false, 'condensed while switched off');
 });
 
@@ -365,14 +367,14 @@ test('the Tools button state is sent to the engine, not just styled', async () =
   const btn = b.doc.getElementById('toolsBtn');
   b.doc.getElementById('p').value = 'hello';
   click(b.doc.getElementById('send'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const on = b.bodies.find((x) => x && 'prompt' in x);
   assert.equal(on.tools, true, 'tools state absent from the request');
 
   click(btn);
   b.doc.getElementById('p').value = 'again';
   click(b.doc.getElementById('send'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const off = b.bodies.filter((x) => x && 'prompt' in x).pop();
   assert.equal(off.tools, false, 'turning tools off changed nothing the engine sees');
 });
@@ -390,7 +392,7 @@ async function streamOnce(cfg) {
   const b = await boot(cfg, { sse: REASONING });
   b.doc.getElementById('p').value = 'think about it';
   click(b.doc.getElementById('send'));
-  await new Promise((r) => setTimeout(r, 200));
+  await quiet();
   return b.doc.querySelector('.think');
 }
 
@@ -418,9 +420,7 @@ test('Connect lists clients and copies a snippet without writing config', async 
       .find((element) => element.textContent.includes('Connect editors'));
     const button = row.querySelector('button');
     click(button);
-    for (let i = 0; i < 40 && !b.doc.querySelector('#clist .srow'); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
+    await until(() => b.doc.querySelector('#clist .srow'));
     assert.match(b.doc.querySelector('#clist .srow').textContent, /Cursor/);
     assert.equal(b.doc.querySelector('#c-docs')?.getAttribute('href'),
       'https://praison.ai/docs/features/praisonai-connect/');
@@ -434,18 +434,70 @@ test('Connect lists clients and copies a snippet without writing config', async 
   }
 });
 
-test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
-  const b = await boot({}, { connectors: [
-    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false },
-  ] });
-  t.after(() => b.window.close());
+/** Open Settings -> Integrations -> MCP servers and wait for the connector rows. */
+async function openConnectors(b) {
   await openSettings(b, 'Integrations');
   const row = [...b.doc.querySelectorAll('#setbody .srow')]
     .find((element) => element.textContent.includes('MCP servers'));
   click(row.querySelector('button'));
-  for (let i = 0; i < 40 && !b.doc.querySelector('#connlist .srow'); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  await until(() => b.doc.querySelector('#connlist .srow'));
+}
+
+test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
   assert.match(b.doc.querySelector('#connlist .srow').textContent, /Connection verified · 3 tool/);
-  assert.match(b.doc.getElementById('panel').textContent, /Desktop chat uses its built-in tools/);
+  assert.match(b.doc.getElementById('panel').textContent,
+    /Chat can use the tools of enabled connectors\. Each call asks you first\./);
+  assert.match(b.doc.getElementById('panel').textContent, /does not launch these yet/,
+    'the hint for local stdio servers must stay');
+});
+
+test('the switch of a connector row turns it off and on for chat', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+    { name: 'other', label: 'Other', state: 'untested', tools: 0, oauth: false, enabled: false },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
+  const states = () => [...b.doc.querySelectorAll('#connlist .sw')]
+    .map((s) => `${s.getAttribute('aria-checked')}/${s.classList.contains('on')}`).join(' ');
+  assert.equal(states(), 'true/true false/false');
+  const first = b.doc.querySelector('#connlist .sw');
+  assert.equal(first.getAttribute('role'), 'switch');
+  assert.equal(first.getAttribute('aria-label'), 'Use Example in chat');
+
+  click(first);
+  await until(() => states() === 'false/false false/false');
+  assert.equal(states(), 'false/false false/false');
+  assert.deepEqual(b.bodies.filter((x) => x && x.action), [{ action: 'toggle', name: 'example' }]);
+
+  click(b.doc.querySelector('#connlist .sw'));
+  await until(() => states() === 'true/true false/false');
+  assert.equal(states(), 'true/true false/false');
+});
+
+test('a connector switch the engine rejects says why and stays as it was', async (t) => {
+  const b = await boot({}, { failToggle: true, connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false, enabled: true },
+  ] });
+  t.after(() => b.window.close());
+  await openConnectors(b);
+  click(b.doc.querySelector('#connlist .sw'));
+  await until(() => b.doc.body.textContent.includes('mcp.json is read-only'));
+  assert.ok(b.doc.body.textContent.includes('mcp.json is read-only'), 'the error was not shown');
+  await answerConfirm(b, true);
+  const after = b.doc.querySelector('#connlist .sw');
+  assert.equal(after.getAttribute('aria-checked'), 'true');
+  assert.equal(after.disabled, false, 'the switch cannot be tried again');
+});
+
+test('the approval timeout stays visible in "Never ask": connector tools still ask', async (t) => {
+  const b = await boot({ approval_mode: 'never' });
+  t.after(() => b.window.close());
+  await openSettings(b, 'Safety');
+  assert.match(b.doc.getElementById('setbody').textContent, /Approval timeout/);
 });

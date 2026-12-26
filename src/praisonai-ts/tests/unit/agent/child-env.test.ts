@@ -82,24 +82,36 @@ describe('child process environment', () => {
     // LocalCompute which documents that it does not sandbox, git) are out of scope.
     const operatorRun = new Set([
       'cli/features/external-agents.ts',
-      'cli/features/sandbox-executor.ts',
       'cli/features/git-integration.ts',
       'compute/local.ts',
+      // `docker rm` of its own containers when the process exits.
+      'compute/docker.ts',
+      // Opens an http(s) address in the user's browser for a sign-in.
+      'mcp/open-browser.ts',
+      // Starts Node to time the import of this SDK.
+      'cli/commands/benchmark.ts',
+      // Loads the module and starts nothing.
+      'utils/node-builtin.ts',
     ]);
-    const modelRun = ['agent/features/sandbox.ts', 'agent/code.ts', 'tools/utility-tools.ts'];
+    // `mcp start` is run by the operator, but the server it starts is third-party code.
+    const modelRun = ['cli/runtime/foreground.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/local/run-process.ts', 'snapshot/file-history.ts'];
     const walk = (dir: string): string[] =>
       fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
         e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);
-    const spawning = walk(src)
-      .map((f) => path.relative(src, f).split(path.sep).join('/'))
+    const files = walk(src).map((f) => path.relative(src, f).split(path.sep).join('/'));
+    const spawning = files
       .filter((rel) => /child_process|'child', '_process'|'ode:child_process'/.test(fs.readFileSync(path.join(src, rel), 'utf8')))
       .filter((rel) => !operatorRun.has(rel) && rel !== 'tools/builtins/code-mode.ts');
     expect(spawning.sort()).toEqual([...modelRun].sort());
+    // runProcess() filters by itself, except for the scripts the user names in hooks.json
+    // (as in Python) and the `sandbox` command, which filters its own.
+    const whole = files.filter((rel) => /fullEnv: /.test(fs.readFileSync(path.join(src, rel), 'utf8')));
+    expect(whole.sort()).toEqual(['cli/features/sandbox-executor.ts', 'hooks/script-hooks.ts']);
     for (const rel of modelRun) {
       const text = fs.readFileSync(path.join(src, rel), 'utf8');
       expect({ rel, spreadsHostEnv: /\.\.\.process\.env/.test(text) }).toEqual({ rel, spreadsHostEnv: false });
-      const spawns = (text.match(/\bspawn(Sync)?\(/g) ?? []).length;
-      const built = (text.match(/env: buildChildEnv\(/g) ?? []).length;
+      const spawns = (text.match(/\b(spawn(Sync)?|execFile)\(/g) ?? []).length;
+      const built = (text.match(/env: (fullEnv \?\? )?buildChildEnv\(/g) ?? []).length;
       expect({ rel, spawns, built }).toEqual({ rel, spawns, built: spawns });
     }
   });

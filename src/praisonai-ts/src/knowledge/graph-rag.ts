@@ -2,6 +2,8 @@
  * Graph RAG - Graph-based Retrieval Augmented Generation
  * Inspired by mastra's graph-rag module
  */
+import { cosineSimilarity } from '../search/entries';
+import { createKeywordSearch } from '../search/keyword';
 
 export interface GraphNode {
   id: string;
@@ -34,10 +36,28 @@ export interface GraphRAGConfig {
   includeEdges?: boolean;
 }
 
+/** A graph as plain data, for a file or a database. */
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
 /**
- * In-memory Graph Store for Graph RAG
+ * In-memory Graph Store for Graph RAG. `JSON.stringify(store)` saves it and
+ * `GraphStore.from(JSON.parse(text))` brings it back.
  */
 export class GraphStore {
+  static from({ nodes, edges }: GraphData): GraphStore {
+    const store = new GraphStore();
+    nodes.forEach((node) => store.addNode(node));
+    edges.forEach((edge) => store.addEdge(edge));
+    return store;
+  }
+
+  toJSON(): GraphData {
+    return { nodes: this.getAllNodes(), edges: this.getAllEdges() };
+  }
+
   private nodes: Map<string, GraphNode> = new Map();
   private edges: Map<string, GraphEdge> = new Map();
   private adjacencyList: Map<string, Set<string>> = new Map();
@@ -102,6 +122,13 @@ export class GraphStore {
    */
   getAllNodes(): GraphNode[] {
     return Array.from(this.nodes.values());
+  }
+
+  /**
+   * Get all edges
+   */
+  getAllEdges(): GraphEdge[] {
+    return Array.from(this.edges.values());
   }
 
   /**
@@ -233,15 +260,24 @@ export class GraphStore {
   }
 }
 
+/** Options of `createGraphRAG()`. */
+export interface GraphRAGOptions {
+  /** Compare by meaning. Without it documents are found by the words of the question. */
+  embedFn?: (text: string) => Promise<number[]>;
+  /** A graph made or loaded before (default: a new, empty one). */
+  graphStore?: GraphStore;
+}
+
 /**
- * Graph RAG - Combines graph traversal with vector similarity
+ * Graph RAG - Combines graph traversal with vector similarity.
+ * It has `search()`, so an agent takes it as `knowledge`.
  */
 export class GraphRAG {
   private graphStore: GraphStore;
   private embedFn?: (text: string) => Promise<number[]>;
 
-  constructor(config: { embedFn?: (text: string) => Promise<number[]> } = {}) {
-    this.graphStore = new GraphStore();
+  constructor(config: GraphRAGOptions = {}) {
+    this.graphStore = config.graphStore ?? new GraphStore();
     this.embedFn = config.embedFn;
   }
 
@@ -291,19 +327,12 @@ export class GraphRAG {
         .filter(n => n.embedding)
         .map(node => ({
           node,
-          score: this.cosineSimilarity(queryEmbedding, node.embedding!)
+          score: cosineSimilarity(queryEmbedding, node.embedding!)
         }));
     } else {
-      // Use keyword matching
-      const queryTerms = query.toLowerCase().split(/\s+/);
-      scoredNodes = allNodes.map(node => {
-        const content = node.content.toLowerCase();
-        let score = 0;
-        for (const term of queryTerms) {
-          if (content.includes(term)) score += 1;
-        }
-        return { node, score: score / queryTerms.length };
-      });
+      // Only documents that share a word with the query
+      scoredNodes = createKeywordSearch<GraphNode>().search(allNodes, query, allNodes.length)
+        .map(({ item, score }) => ({ node: item, score }));
     }
 
     // Filter and sort by score
@@ -317,6 +346,11 @@ export class GraphRAG {
     const resultEdges: GraphEdge[] = [];
     const seenNodeIds = new Set<string>();
 
+    // The best ones first: the neighbors of one must not push out another
+    for (const { node } of topNodes) {
+      seenNodeIds.add(node.id);
+      resultNodes.push(node);
+    }
     for (const { node } of topNodes) {
       const subgraph = this.graphStore.getSubgraph(node.id, maxDepth);
       
@@ -347,18 +381,23 @@ export class GraphRAG {
 
     return {
       nodes: resultNodes,
-      edges: resultEdges,
+      edges: [...new Set(resultEdges)].filter((edge) => seenNodeIds.has(edge.source) && seenNodeIds.has(edge.target)),
       paths,
       score: topNodes.length > 0 ? topNodes[0].score : 0
     };
   }
 
+  /** The best documents and those they lead to, each with its relations as text: what an agent asks for. */
+  async search(query: string, limit = 5): Promise<Array<{ id: string; content: string; metadata: Record<string, any> }>> {
+    const result = await this.query(query, { maxNodes: limit });
+    return result.nodes.map((node) => ({ id: node.id, content: withRelations(node, result), metadata: { source: node.id, ...node.metadata } }));
+  }
+
   /**
-   * Get context string from query results
+   * Get context string from query results: the documents, each with its relations.
    */
   getContext(result: GraphQueryResult): string {
-    const nodeContents = result.nodes.map(n => n.content);
-    return nodeContents.join('\n\n---\n\n');
+    return result.nodes.map((node) => withRelations(node, result)).join('\n\n---\n\n');
   }
 
   /**
@@ -367,16 +406,14 @@ export class GraphRAG {
   getGraphStore(): GraphStore {
     return this.graphStore;
   }
+}
 
-  private cosineSimilarity(a: number[], b: number[]): number {
-    const dot = a.reduce((sum, x, i) => sum + x * b[i], 0);
-    const normA = Math.sqrt(a.reduce((sum, x) => sum + x * x, 0));
-    const normB = Math.sqrt(b.reduce((sum, x) => sum + x * x, 0));
-    return dot / (normA * normB);
-  }
+/** A document, with a line such as "ts extends js" for each relation that starts at it. */
+function withRelations({ id, content }: GraphNode, { edges }: GraphQueryResult): string {
+  return [content, ...edges.filter((edge) => edge.source === id).map((edge) => `${id} ${edge.type} ${edge.target}`)].join('\n');
 }
 
 // Factory function
-export function createGraphRAG(config?: { embedFn?: (text: string) => Promise<number[]> }): GraphRAG {
+export function createGraphRAG(config?: GraphRAGOptions): GraphRAG {
   return new GraphRAG(config);
 }

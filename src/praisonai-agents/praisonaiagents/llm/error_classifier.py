@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
 
+from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
+
 __all__ = [
     "ErrorCategory",
     "LLMErrorClassification", 
@@ -58,6 +60,12 @@ class LLMErrorClassification:
     user_message: str             # Human-readable hint for the end user
 
 
+def _in_order(*parts: str) -> str:
+    """``first.*second.*...`` as a pattern that finds each part once per line, so long text is read once."""
+    found = "".join(rf"(?=(.*?{part}))\{i}" for i, part in enumerate(parts[:-1], 1))
+    return rf"(?m)^{found}.*{parts[-1]}"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
@@ -88,25 +96,25 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"401", 
         r"403",
         r"invalid.?api.?key",
-        r"api.?key.*invalid",
+        _in_order("api.?key", "invalid"),
         r"permission.?denied", 
         r"access.?denied",
         r"forbidden",
         r"unauthorized",
         r"invalid.?token",
-        r"expired.*token",
+        _in_order("expired", "token"),
     ],
     
     ErrorCategory.INVALID_REQUEST: [
-        r"invalid.*request",
+        _in_order("invalid", "request"),
         r"bad.?request",
         r"400",
         r"malformed",
-        r"invalid.*parameter",
-        r"unsupported.*model",
-        r"model.*not.*found",
-        r"validation.*error",
-        r"schema.*error",
+        _in_order("invalid", "parameter"),
+        _in_order("unsupported", "model"),
+        _in_order("model", "not", "found"),
+        _in_order("validation", "error"),
+        _in_order("schema", "error"),
     ],
     
     ErrorCategory.TRANSIENT: [
@@ -117,9 +125,9 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"bad.?gateway", 
         r"service.?unavailable",
         r"gateway.?timeout",
-        r"connection.*error",
-        r"network.*error",
-        r"temporary.*unavailable",
+        _in_order("connection", "error"),
+        _in_order("network", "error"),
+        _in_order("temporary", "unavailable"),
         r"server.?overload",
         r"retry.?after",
     ],
@@ -134,26 +142,16 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
-def mark_hook_failure(error: BaseException) -> None:
-    """Record that a user's model hook raised ``error``, not the provider.
+def is_programming_error(error: Exception) -> bool:
+    """True if a call failed on a mistake in the code (e.g. a wrong argument), which a retry repeats.
 
-    Sending the paid request again cannot help, whatever the error's type or text.
+    An error with an HTTP status, or marked ``is_retryable = True``, does not count.
+    ``ValueError``, ``KeyError`` and ``IndexError`` are left out on purpose: one
+    malformed provider answer can cause them, and a second try can succeed.
     """
-    try:
-        error._praisonai_hook_failed = True
-    except (AttributeError, TypeError):  # a type that refuses new attributes
-        pass
-
-
-def is_hook_failure(error: Optional[BaseException]) -> bool:
-    """True if ``error``, or an error it replaced, was raised by a model hook."""
-    seen = set()
-    while error is not None and id(error) not in seen:
-        if getattr(error, "_praisonai_hook_failed", False):
-            return True
-        seen.add(id(error))
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return False
+    return (isinstance(error, (TypeError, NameError, AttributeError, ImportError))
+            and _extract_status_code(error) is None
+            and getattr(error, "is_retryable", None) is not True)
 
 
 def is_unverified_stream_error(exc: BaseException) -> bool:
@@ -168,9 +166,21 @@ def is_unverified_stream_error(exc: BaseException) -> bool:
     return False
 
 
+def _refuses_to_stream(exc: BaseException, params: Dict) -> bool:
+    """True when the server may take the request ``params``, but not as a stream.
+
+    A 400 or 422 counts only when it names the stream. Others are wrong in themselves.
+    """
+    status = _extract_status_code(exc)
+    return bool(params.get("stream")) and (status in (405, 406, 415, 501) or (
+        status in (400, 422) and re.search(r"\bstream", str(exc), re.IGNORECASE) is not None))
+
+
 def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    """The request ``params`` without streaming, or None when ``exc`` does not call for that."""
+    plain = {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
     if not is_unverified_stream_error(exc):
-        return None
+        return plain if _refuses_to_stream(exc, params) else None
     seen = getattr(owner, "_unverified_stream_logged", None)
     if seen is None:
         seen = set()
@@ -178,7 +188,7 @@ def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owne
     if model not in seen:
         seen.add(model)
         log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
-    return {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
+    return plain
 
 
 def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:
@@ -521,12 +531,25 @@ _BILLING_CODES = frozenset({
 })
 
 
+def _has_billing_code(*values: object) -> bool:
+    return any(isinstance(value, str) and value.lower() in _BILLING_CODES for value in values)
+
+
 def _is_billing_error(error: BaseException) -> bool:
     """True when the provider's structured error code says the account cannot pay."""
-    return any(
-        isinstance(value, str) and value.lower() in _BILLING_CODES
-        for value in (getattr(error, "code", None), getattr(error, "type", None))
-    )
+    return _has_billing_code(getattr(error, "code", None), getattr(error, "type", None))
+
+
+def _is_billing_response(response) -> bool:
+    """:func:`_is_billing_error` for an HTTP response whose body has been read; False if it is not JSON."""
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RuntimeError):  # RuntimeError: not read yet, or nested too deep
+        return False
+    error = body.get("error", body) if isinstance(body, dict) else None  # as the SDK reads it
+    return isinstance(error, dict) and _has_billing_code(error.get("code"), error.get("type"))
 
 
 def _is_missing_scope_error(error: BaseException) -> bool:
@@ -907,6 +930,12 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
                 delay = float(retry_after)

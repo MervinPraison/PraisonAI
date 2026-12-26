@@ -46,7 +46,9 @@ use crate::agent::{answer_for_model, delegation_chain, Agent, Progress, RunOutpu
 use crate::context::estimate_messages_tokens;
 use crate::error::{Error, Result};
 use crate::parity::HandoffError;
+use crate::sync;
 use crate::tools::{validate_tool_name, Tool};
+use crate::values;
 
 // =============================================================================
 // CONTEXT POLICY
@@ -93,7 +95,8 @@ pub struct HandoffConfig {
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
 
-    /// Whether to preserve system messages in context
+    /// Whether to preserve system messages in context. The instructions of the
+    /// source agent are not among the messages and are never passed on
     #[serde(default = "default_true")]
     pub preserve_system: bool,
 
@@ -234,44 +237,7 @@ impl HandoffConfig {
 
     /// Convert to dictionary/map
     pub fn to_map(&self) -> HashMap<String, Value> {
-        let mut map = HashMap::new();
-        map.insert(
-            "context_policy".to_string(),
-            serde_json::to_value(self.context_policy).unwrap_or_default(),
-        );
-        map.insert(
-            "max_context_tokens".to_string(),
-            serde_json::Value::Number(self.max_context_tokens.into()),
-        );
-        map.insert(
-            "max_context_messages".to_string(),
-            serde_json::Value::Number(self.max_context_messages.into()),
-        );
-        map.insert(
-            "preserve_system".to_string(),
-            serde_json::Value::Bool(self.preserve_system),
-        );
-        map.insert(
-            "timeout_seconds".to_string(),
-            serde_json::json!(self.timeout_seconds),
-        );
-        map.insert(
-            "max_concurrent".to_string(),
-            serde_json::Value::Number(self.max_concurrent.into()),
-        );
-        map.insert(
-            "detect_cycles".to_string(),
-            serde_json::Value::Bool(self.detect_cycles),
-        );
-        map.insert(
-            "max_depth".to_string(),
-            serde_json::Value::Number(self.max_depth.into()),
-        );
-        map.insert(
-            "async_mode".to_string(),
-            serde_json::Value::Bool(self.async_mode),
-        );
-        map
+        values::to_map(self)
     }
 }
 
@@ -489,14 +455,12 @@ impl HandoffChain {
         Self::default()
     }
 
-    // A panic elsewhere cannot leave a Vec<String> half changed here, so
-    // poisoning is ignored.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
-        self.chain.read().unwrap_or_else(PoisonError::into_inner)
+        sync::read(&self.chain)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<String>> {
-        self.chain.write().unwrap_or_else(PoisonError::into_inner)
+        sync::write(&self.chain)
     }
 
     /// A new chain with one more agent; this one stays as it is.
@@ -919,7 +883,10 @@ pub struct BoundHandoff {
 impl BoundHandoff {
     /// Change what the target receives, after the context policy was applied.
     /// Filters run in the order in which they were added. The task is
-    /// `context["task"]`. See [`HandoffFilters`] for ready-made ones.
+    /// `context["task"]`. See [`HandoffFilters`] for ready-made ones. The target
+    /// sees the task, the messages and, beside messages, the `source_agent`; the
+    /// rest of the context goes only to later filters and
+    /// [`on_handoff`](Self::on_handoff).
     ///
     /// A filter may be what keeps private data back, so one that panics fails
     /// the handoff.
@@ -1046,10 +1013,18 @@ impl BoundHandoff {
 
     /// What the target is asked.
     async fn prompt(&self, source: &Agent, task: &str, chain: &HandoffChain) -> Result<String> {
-        let history = match self.handoff.config.context_policy {
+        let mut history = match self.handoff.config.context_policy {
             ContextPolicy::None => Vec::new(),
             _ => source.history().await?,
         };
+        // The target sees neither reasoning nor the notes of a provider. They
+        // can be long, and would leave less room for what it can read.
+        for message in &mut history {
+            message.reasoning_content = None;
+            for call in message.tool_calls.iter_mut().flatten() {
+                call.extra_content = None;
+            }
+        }
         let messages = history
             .iter()
             .map(serde_json::to_value)
@@ -1082,9 +1057,12 @@ impl BoundHandoff {
             return Ok(task.to_string());
         }
         let conversation: Vec<String> = input.messages.iter().map(as_text).collect();
+        let from = match input.source_agent.as_deref() {
+            Some(name) if !name.is_empty() => format!("Handoff from {name}"),
+            _ => "Handoff".to_string(),
+        };
         Ok(format!(
-            "[Handoff from {}]\n\nConversation so far:\n{}\n\nYour task:\n{task}",
-            source.name(),
+            "[{from}]\n\nConversation so far:\n{}\n\nYour task:\n{task}",
             conversation.join("\n")
         ))
     }
@@ -1540,6 +1518,7 @@ pub(crate) mod tests {
             .input_filter(HandoffFilters::remove_system_messages)
             .input_filter(|mut data| {
                 data.context.insert("task".into(), "filtered task".into());
+                data.source_agent = None;
                 data
             })
             .on_handoff(move |data| {
@@ -1559,12 +1538,52 @@ pub(crate) mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("filtered task"), "{prompt}");
+        assert!(prompt.starts_with("[Handoff]\n"), "{prompt}");
         assert!(
             !prompt.contains("secret") && !prompt.contains("original"),
             "{prompt}"
         );
         let data = seen.lock().unwrap().take().unwrap();
         assert_eq!(data.handoff_chain, ["triage"]);
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_notes_leave_the_history_its_room() {
+        let llm = mock(&["done"]);
+        let mut call = ToolCall::new("c1", "find_order", "{}");
+        call.extra_content = Some(json!({"praisonai_note": "x".repeat(40_000)}));
+        let mut asks = Message::assistant("");
+        asks.tool_calls = Some(vec![call]);
+        let mut says = Message::assistant("Found it");
+        says.reasoning_content = Some("x".repeat(40_000));
+        let mut memory = Memory::default_memory();
+        for message in [
+            Message::user("I am customer 5"),
+            asks,
+            Message::tool("c1", "order 7"),
+            says,
+            Message::user("Refund it"),
+        ] {
+            memory.store(message).await.unwrap();
+        }
+        let source = Agent::new().name("triage").with_memory(memory);
+        let source = source.llm_provider(mock(&[])).build().unwrap();
+        let full = HandoffConfig::new().context_policy(ContextPolicy::Full);
+        let handoff = Handoff::new("billing").config(full);
+        let handoff = handoff.bind(agent("billing", &llm)).unwrap();
+        handoff.execute(&source, "task").await.unwrap();
+        let prompt = last_prompt(&llm);
+        let parts = [
+            "customer 5",
+            "find_order",
+            "order 7",
+            "Found it",
+            "Refund it",
+        ];
+        for part in parts {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
+        assert!(!prompt.contains("xxx"));
     }
 
     #[tokio::test]

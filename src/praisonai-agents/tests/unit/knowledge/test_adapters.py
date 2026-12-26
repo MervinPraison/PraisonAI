@@ -4,6 +4,7 @@ Unit tests for Knowledge Adapters.
 Tests Mem0Adapter lazy loading and normalization.
 """
 
+import os
 import sys
 import importlib
 from types import SimpleNamespace
@@ -75,8 +76,97 @@ def test_sqlite_knowledge_db_path_precedence_and_fallback(tmp_path, monkeypatch)
     config["vector_store"]["provider"] = "chroma"
     adapter = SQLiteKnowledgeAdapter(config=config)
     adapter._get_conn().close()
-    assert (tmp_path / "knowledge.db").is_file()
+    assert (tmp_path / ".praisonai" / "knowledge" / "knowledge.db").is_file()
+    assert not (tmp_path / "knowledge.db").exists()
     assert not config_path.exists()
+
+
+def _store_in_sqlite(db_path, text):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    adapter = SQLiteKnowledgeAdapter(db_path=db_path)
+    try:
+        assert adapter.add(text, user_id="test-user").success
+    finally:
+        adapter._get_conn().close()
+
+
+def _texts_in_default_sqlite():
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    adapter = SQLiteKnowledgeAdapter()
+    try:
+        return [item.text for item in adapter.get_all(user_id="test-user").results]
+    finally:
+        adapter._get_conn().close()
+
+
+def test_sqlite_knowledge_default_reads_file_of_earlier_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _store_in_sqlite(tmp_path / "knowledge.db", "old entry")
+
+    assert _texts_in_default_sqlite() == ["old entry"]
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_default_prefers_project_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    project_file = tmp_path / ".praisonai" / "knowledge" / "knowledge.db"
+    project_file.parent.mkdir(parents=True)
+    _store_in_sqlite(tmp_path / "knowledge.db", "old entry")
+    _store_in_sqlite(project_file, "project entry")
+
+    assert _texts_in_default_sqlite() == ["project entry"]
+
+
+def test_sqlite_knowledge_explicit_path_creates_no_project_folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _store_in_sqlite(tmp_path / "explicit.db", "entry")
+
+    assert (tmp_path / "explicit.db").is_file()
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_empty_explicit_path_uses_a_temporary_database(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    adapter = SQLiteKnowledgeAdapter(db_path="")
+    conn = adapter._get_conn()
+    try:
+        assert conn.execute("PRAGMA database_list").fetchone()[2] == ""
+    finally:
+        conn.close()
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_default_path_survives_chdir(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    project = tmp_path / "project"
+    elsewhere = tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(project)
+    adapter = SQLiteKnowledgeAdapter()
+    adapter._get_conn().close()
+    del adapter._local.conn  # the next use connects again, as in a new thread
+
+    monkeypatch.chdir(elsewhere)
+    try:
+        assert os.path.isabs(adapter.db_path)
+        assert adapter.add("entry", user_id="test-user").success
+    finally:
+        adapter._get_conn().close()
+
+    assert list(elsewhere.iterdir()) == []
+    monkeypatch.chdir(project)
+    assert _texts_in_default_sqlite() == ["entry"]
 
 
 def test_sqlite_knowledge_search_matches_natural_language(sqlite_knowledge):

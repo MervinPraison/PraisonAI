@@ -5,12 +5,14 @@ reclaimed and re-dispatched while it is still running.
 """
 
 import asyncio
+import datetime
 import subprocess
 import sys
 
 import pytest
 
 from praisonai_bot.gateway.kanban_dispatcher import KanbanDispatcher
+from praisonai_bot.kanban import sqlite_store
 from praisonai_bot.kanban.sqlite_store import SQLiteKanbanStore
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="uses sleep stub")
@@ -39,22 +41,35 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_long_running_worker_is_not_reclaimed(store):
+def test_long_running_worker_is_not_reclaimed(store, tmp_path, monkeypatch):
+    # The store's clock moves on by itself, so the lease and the stale timeout
+    # pass many times without waiting; the worker runs until it is told to end.
+    elapsed = 0.0
+
+    class _Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.datetime.now(tz) + datetime.timedelta(seconds=elapsed)
+
+    monkeypatch.setattr(sqlite_store, "datetime", _Clock)
+    finish = tmp_path / "finish"
     store.create_task({"id": "t1", "title": "long job", "status": "ready",
                        "workspace_kind": "default"})
     d = _StubDispatcher(store, 5, max_concurrent=3, poll_interval=0.5,
                         claim_ttl_seconds=1, stale_timeout_seconds=2)
+    d._build_execution_command = lambda task: [
+        sys.executable, "-c", "import os, sys, time\n"
+        "while not os.path.exists(sys.argv[1]): time.sleep(0.02)", str(finish)]
 
     async def drive():
         handles = []
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        while loop.time() - t0 < 4.5:
+        nonlocal elapsed
+        while elapsed < 4.5:
             await d.dispatch_once()
             proc = d.running_tasks.get("t1")
             if proc is not None and proc not in handles:
                 handles.append(proc)
-            await asyncio.sleep(0.25)
+            elapsed += 0.25
         return handles
 
     handles = _run(drive())
@@ -66,6 +81,7 @@ def test_long_running_worker_is_not_reclaimed(store):
         assert not [e for e in store.list_events()
                     if e.task_id == "t1" and e.event_type == "reclaimed"]
 
+        finish.touch()
         handles[0].wait(timeout=10)
         _run(d.dispatch_once())
         runs = store.get_runs("t1")

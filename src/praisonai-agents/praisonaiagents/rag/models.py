@@ -208,7 +208,7 @@ class RAGConfig:
     retrieval_strategy: RetrievalStrategy = RetrievalStrategy.BASIC
     rerank: bool = False
     rerank_top_k: int = 3
-    model: Optional[str] = None  # LLM model to use, defaults to gpt-4o-mini
+    model: Optional[str] = None  # LLM model to use, defaults to gpt-6-luna
     template: str = """Answer the question based on the context below.
 
 Context:

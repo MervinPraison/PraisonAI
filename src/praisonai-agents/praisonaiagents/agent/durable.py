@@ -41,15 +41,6 @@ def _json_safe(value: Any) -> Any:
         return json.loads(json.dumps(value, default=str))
 
 
-def _tool_result_content(result: Any) -> str:
-    if result is None:
-        return "Function returned an empty output"
-    try:
-        return json.dumps(result)
-    except (TypeError, ValueError):
-        return json.dumps({"result": str(result)})
-
-
 def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
     """Return whether an executor accepts an idempotency key as a keyword."""
     try:
@@ -273,11 +264,12 @@ class DurableRunContext:
             if str(tool_call_id) in existing_ids:
                 continue
             messages.append(_json_safe(message))
+            from ..tools.result_encoding import serialize_tool_result
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": str(tool_call_id),
-                    "content": _tool_result_content(result.get("result")),
+                    "content": serialize_tool_result(result.get("result")),
                 }
             )
             existing_ids.add(str(tool_call_id))
@@ -356,7 +348,9 @@ class DurableRunContext:
         result: Any,
         iteration_index: Optional[int],
     ) -> Any:
-        safe_result = _json_safe(result)
+        # Journal what the model reads: a resumed run then sends the same content.
+        from ..tools.result_encoding import serialize_tool_result
+        safe_result = None if result is None else json.loads(serialize_tool_result(result))
         with self._lock:
             self.journal.append(
                 JournalEvent(
@@ -380,12 +374,16 @@ class DurableRunContext:
                     )
                 )
                 self._recorded_iterations.add(global_iteration)
-            self._results_by_tool_call_id[tool_call_id] = safe_result
+            # As the tool gave it, so the loop treats it as on any other run, unless it now reads
+            # differently from the journal: a value that can be read once, or one written as null.
+            if serialize_tool_result(result) != serialize_tool_result(safe_result):
+                result = safe_result
+            self._results_by_tool_call_id[tool_call_id] = result
             self._replay[(seq, KIND_TOOL_RESULT)] = {
                 "tool_call_id": tool_call_id,
                 "result": safe_result,
             }
-        return safe_result
+        return result
 
     def _record_terminal_failure(
         self,

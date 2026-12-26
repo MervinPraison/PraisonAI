@@ -26,7 +26,7 @@ def create_chat_agent(settings):
         return Agent(
             name="PraisonAI",
             instructions="You are a helpful assistant. Delegate coding/analysis tasks to external subagents when available.",
-            llm=os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+            llm=os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
             tools=tools if tools else None,
         )
     except ImportError:
@@ -40,7 +40,7 @@ app = build_ui_app(UIPreset(
     agent_kwargs={
         "name": "PraisonAI",
         "instructions": "You are a helpful assistant. Delegate coding/analysis tasks to external subagents when available.",
-        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
     },
     starters=[
         {"label": "Research", "message": "Research the latest AI trends", "icon": "🔬"},

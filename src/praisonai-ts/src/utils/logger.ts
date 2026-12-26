@@ -1,4 +1,4 @@
-import { PrettyLogger } from './pretty-logger';
+import { createAsyncStore, type AsyncStore } from '../agent/run-scope';
 
 export enum LogLevel {
     DEBUG = 0,
@@ -83,6 +83,11 @@ function circularReplacer() {
             }
             seen.add(value);
         }
+        // JSON.stringify(new Error('x')) is '{}': name, message and stack are not enumerable.
+        if (value instanceof Error) {
+            const { name, message, stack } = value;
+            return { ...value, name, message, stack };
+        }
         return value;
     };
 }
@@ -118,12 +123,14 @@ function strftime(date: Date, format: string): string {
     });
 }
 
-const LOGGER_FILE_RE = /[\\/]utils[\\/]logger\.(?:ts|js|mjs|cjs)$/;
+/** The functions between {@link captureCallSite} and the code that logs. */
+const LOGGER_FUNCTION_RE = /^(?:.+\.)?(?:captureCallSite|getLogger|log|debug|info|warn|warnAlways|warning|error)(?: \[as .+\])?$/;
 const STACK_FRAME_RE = /^at (?:(.+?) \()?(.+?):(\d+):(\d+)\)?$/;
 
 /**
- * Locate the first stack frame outside this file, the way Python fills
- * `record.module` / `funcName` / `lineno` from the caller's frame. Only used
+ * Locate the first stack frame outside the logger, the way Python fills
+ * `record.module` / `funcName` / `lineno` from the caller's frame. The logger is
+ * known by its functions: the ESM build puts this code in one file with others. Only used
  * when a formatter is installed, so plain logging pays nothing for it.
  */
 function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | undefined {
@@ -131,6 +138,7 @@ function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | un
     if (!stack) {
         return undefined;
     }
+    let loggerFile: string | undefined;
     for (const raw of stack.split('\n').slice(1)) {
         const frame = raw.trim();
         const match = STACK_FRAME_RE.exec(frame);
@@ -138,7 +146,8 @@ function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | un
             continue;
         }
         const [, fn, file, lineNo] = match;
-        if (LOGGER_FILE_RE.test(file) || file.startsWith('node:') || file === '<anonymous>') {
+        loggerFile ??= file;
+        if ((file === loggerFile && LOGGER_FUNCTION_RE.test(fn ?? '')) || file.startsWith('node:') || file === '<anonymous>') {
             continue;
         }
         const base = file.split(/[\\/]/).pop() ?? file;
@@ -237,11 +246,33 @@ export class StructuredFormatter implements LogFormatter {
     }
 }
 
+/**
+ * What an agent run lets through: every line, warnings and errors only (they go
+ * to stderr), or errors only.
+ */
+export type RunLogs = 'all' | 'warnings' | 'none';
+
+/** What a debug call that prints nothing returns. A turn makes several. */
+const NOTHING = Promise.resolve();
+
+/** Loaded by the first line that is printed with colours. */
+const prettyLogger = async () => (await import('./pretty-logger')).PrettyLogger;
+
 export class Logger {
     private static _level?: LogLevel;
     private static verbose: boolean = true;
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
+    /** Every line goes to stderr: stdout is for the JSON of a command. @internal */
+    static offStdout = false;
+    /** Agent runs in progress (see {@link Logger.duringRun}). */
+    private static runs: Record<RunLogs, number> = { all: 0, warnings: 0, none: 0 };
+    /** What the runs let through that `runVerbosity` does not know about, and how many there are. */
+    private static unmarked: { logs: RunLogs; count: number } = { logs: 'all', count: 0 };
+    /** What is let through while no run is in progress. */
+    private static outsideRuns: RunLogs = 'all';
+    /** What the run this code belongs to lets through. */
+    private static runVerbosity: AsyncStore<RunLogs> | null | undefined;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -265,8 +296,81 @@ export class Logger {
         }
     }
 
+    /** The lowest level that is printed, in place of the environment variable `LOGLEVEL`. */
+    static setLevel(level: 'debug' | 'info' | 'warn' | 'error'): void {
+        this._level = LogLevel[level.toUpperCase() as keyof typeof LogLevel] ?? this.level;
+    }
+
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
+        if (verbose) this.outsideRuns = 'all';
+    }
+
+    /** An agent was made. A quiet one says nothing outside its runs either, but what other agents print in theirs is not its business. @internal */
+    static agentMade(verbose: boolean): void {
+        if (verbose) this.setVerbose(true);
+        else this.outsideRuns = 'none';
+    }
+
+    /**
+     * Run one agent turn, printing what its agent asked for (`true`: all, `false`: errors only).
+     * `setVerbose` cannot do that: it is shared, and an agent made later may
+     * have turned output back on.
+     *
+     * An async store slows every `await` of the process, so a run is marked
+     * with one only while runs of different kinds overlap. The run that starts
+     * second is the one marked, so unmarked runs are always all of one kind.
+     * @internal
+     */
+    static async duringRun<T>(output: boolean | RunLogs, run: () => Promise<T>): Promise<T> {
+        const logs: RunLogs = output === true ? 'all' : output === false ? 'none' : output;
+        const inherited = this.runVerbosity?.getStore();
+        const others = this.runs.all + this.runs.warnings + this.runs.none - this.runs[logs];
+        let marked = others > 0 || (inherited !== undefined && inherited !== logs);
+        if (marked) {
+            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<RunLogs>();
+            marked = this.runVerbosity !== null;
+        }
+        this.runs[logs]++;
+        if (!marked) this.unmarked = { logs, count: this.unmarked.count + 1 };
+        try {
+            return await (marked ? this.runVerbosity!.run(logs, run) : run());
+        } finally {
+            this.runs[logs]--;
+            if (!marked) this.unmarked = { logs: this.unmarked.logs, count: this.unmarked.count - 1 };
+        }
+    }
+
+    /** `logs`, but without the answers of models. Who reads debug lines still sees them. @internal */
+    static withoutAnswers(logs: RunLogs): RunLogs {
+        return logs === 'all' && this.level > LogLevel.DEBUG ? 'warnings' : logs;
+    }
+
+    /** Ask a model something that is not for the reader. @internal */
+    static quietly<T>(run: () => Promise<T>): Promise<T> {
+        const now = this.allowed;
+        const logs = this.withoutAnswers(now);
+        return logs === now ? run() : this.duringRun(logs, run);
+    }
+
+    private static get allowed(): RunLogs {
+        if (!this.verbose) return 'none';
+        // Without an async store (Node 18) overlapping runs cannot be told apart: print rather than lose a warning.
+        if (this.runVerbosity === null) return this.runs.all > 0 ? 'all' : this.runs.warnings > 0 ? 'warnings' : this.runs.none > 0 ? 'none' : this.outsideRuns;
+        return this.runVerbosity?.getStore() ?? (this.unmarked.count > 0 ? this.unmarked.logs : this.outsideRuns);
+    }
+
+    /** Whether lines that are no warning, which go to stdout, are left out. */
+    private static get silent(): boolean {
+        return this.allowed !== 'all';
+    }
+
+    /** `--verbose` of the command line. @internal */
+    static showDetails = false;
+
+    /** Whether a line comes with all details: at debug level, or for a formatter, which has a field for them. @internal */
+    static get detailed(): boolean {
+        return this.showDetails || this.level === LogLevel.DEBUG || this.formatter !== null;
     }
 
     static setPretty(pretty: boolean): void {
@@ -297,13 +401,14 @@ export class Logger {
         message: string,
         context?: any,
         name?: string,
-        extraData?: Record<string, unknown> | null
+        extraData?: Record<string, unknown> | null,
+        always = false
     ): Promise<void> {
         if (level < this.level) {
             return;
         }
         // Errors always print; everything else honours setVerbose(false).
-        if (level < LogLevel.ERROR && !this.verbose) {
+        if (level < LogLevel.ERROR && !always && (level === LogLevel.WARN ? this.allowed === 'none' : this.silent)) {
             return;
         }
 
@@ -330,11 +435,11 @@ export class Logger {
         const labelled = name ? `[${name}] ${message}` : message;
         if (this.pretty) {
             if (level === LogLevel.WARN) {
-                await PrettyLogger.warning(labelled, context);
+                await (await prettyLogger()).warning(labelled, context);
             } else if (level === LogLevel.ERROR) {
-                await PrettyLogger.error(labelled, context);
+                await (await prettyLogger()).error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
             } else {
-                await PrettyLogger.info(labelled, context);
+                await (await prettyLogger()).info(labelled, context);
             }
             return;
         }
@@ -350,13 +455,15 @@ export class Logger {
             console.error(line);
         } else if (level === LogLevel.WARN) {
             console.warn(line);
+        } else if (this.offStdout) {
+            console.error(line);
         } else {
             console.log(line);
         }
     }
 
-    static async debug(message: string, context?: any): Promise<void> {
-        await this.log(LogLevel.DEBUG, message, context);
+    static debug(message: string, context?: any): Promise<void> {
+        return LogLevel.DEBUG < this.level ? NOTHING : this.log(LogLevel.DEBUG, message, context);
     }
 
     static async info(message: string, context?: any): Promise<void> {
@@ -367,15 +474,20 @@ export class Logger {
         await this.log(LogLevel.WARN, message, context);
     }
 
+    /** A warning about something lost, which `verbose: false` does not hide (Python: `logger.warning`). */
+    static async warnAlways(message: string, context?: any): Promise<void> {
+        await this.log(LogLevel.WARN, message, context, undefined, undefined, true);
+    }
+
     static async error(message: string, context?: any): Promise<void> {
         await this.log(LogLevel.ERROR, message, context);
     }
 
     static async success(message: string, data?: unknown): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.success(message, data);
+            await (await prettyLogger()).success(message, data);
         } else {
             console.log(`✓ ${message}`);
             if (data) {
@@ -385,40 +497,41 @@ export class Logger {
     }
 
     static async startSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.startSpinner(text);
+            await (await prettyLogger()).startSpinner(text);
         } else {
             console.log(`⟳ ${text}`);
         }
     }
 
     static async updateSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.updateSpinner(text);
+            await (await prettyLogger()).updateSpinner(text);
         } else {
             console.log(`⟳ ${text}`);
         }
     }
 
     static async stopSpinner(success: boolean = true): Promise<void> {
+        // Not `silent`: a spinner started before a mute must still stop.
         if (!this.verbose) return;
 
         if (this.pretty) {
-            await PrettyLogger.stopSpinner(success);
+            await (await prettyLogger()).stopSpinner(success);
         } else {
             // Already logged in startSpinner
         }
     }
 
     static async table(headers: string[], data: (string | number)[][]): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.table(headers, data);
+            await (await prettyLogger()).table(headers, data);
         } else {
             console.log(headers.join('\t'));
             data.forEach(row => console.log(row.join('\t')));
@@ -426,10 +539,10 @@ export class Logger {
     }
 
     static async section(title: string, content: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.section(title, content);
+            await (await prettyLogger()).section(title, content);
         } else {
             console.log(`\n=== ${title} ===`);
             console.log(content);

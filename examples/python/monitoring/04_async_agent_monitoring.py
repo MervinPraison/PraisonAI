@@ -54,7 +54,7 @@ async def run_async_agent(query: str):
     # Create agent
     agent = Agent(
         instructions="You are an efficient AI assistant that processes requests quickly",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Track the agent execution

@@ -58,7 +58,8 @@ def _framework_from_yaml(agent_file: str) -> Optional[str]:
     """
     try:
         import yaml
-        with open(agent_file, "r") as fh:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agent_file) as fh:
             data = yaml.safe_load(fh) or {}
         fw = data.get("framework") if isinstance(data, dict) else None
         return fw if isinstance(fw, str) and fw.strip() else None
@@ -121,7 +122,7 @@ class EvalHandler:
                     role="Assistant",
                     goal="Complete the given task",
                     backstory="You are a helpful assistant.",
-                    llm=llm or model or "gpt-4o-mini", output="minimal"
+                    llm=llm or model or "gpt-6-luna", output="minimal"
                 )
                 # Use prompt as input if input_text not provided
                 if not input_text:

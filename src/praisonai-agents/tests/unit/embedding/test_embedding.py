@@ -313,7 +313,7 @@ class TestSimplifiedImports:
 class TestLazyLoadingPreserved:
     """Tests to ensure litellm is still lazy-loaded (no performance impact)."""
     
-    def test_litellm_not_loaded_on_embedding_import(self):
+    def test_litellm_not_loaded_on_embedding_import(self, monkeypatch):
         """Test that litellm is NOT loaded when importing embedding function."""
         import sys
         
@@ -331,7 +331,7 @@ class TestLazyLoadingPreserved:
             if k == 'litellm' or k.startswith('litellm.')
         ]
         for mod in modules_to_clear:
-            del sys.modules[mod]
+            monkeypatch.delitem(sys.modules, mod)  # restored: other tests patch these modules
         
         # Import the embedding function
         from praisonaiagents import embedding
@@ -339,7 +339,7 @@ class TestLazyLoadingPreserved:
         # litellm should NOT be loaded yet (lazy loading preserved)
         assert 'litellm' not in sys.modules, "litellm should not be loaded on import"
     
-    def test_litellm_not_loaded_on_EmbeddingResult_import(self):
+    def test_litellm_not_loaded_on_EmbeddingResult_import(self, monkeypatch):
         """Test that litellm is NOT loaded when importing EmbeddingResult."""
         import sys
         
@@ -357,7 +357,7 @@ class TestLazyLoadingPreserved:
             if k == 'litellm' or k.startswith('litellm.')
         ]
         for mod in modules_to_clear:
-            del sys.modules[mod]
+            monkeypatch.delitem(sys.modules, mod)  # restored: other tests patch these modules
         
         # Import EmbeddingResult
         from praisonaiagents import EmbeddingResult

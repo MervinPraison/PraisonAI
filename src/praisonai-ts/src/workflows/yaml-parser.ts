@@ -5,7 +5,14 @@
 
 import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import * as fs from 'fs';
 import * as path from 'path';
+import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
+import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
+import { Logger } from '../utils/logger';
+import { functionTool } from '../tools/agent-tools';
+import { getTool } from '../tools/decorator';
+import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
 
 export interface YAMLWorkflowDefinition {
   name: string;
@@ -25,6 +32,7 @@ export interface YAMLStepDefinition {
   condition?: string;
   onError?: 'fail' | 'skip' | 'retry';
   maxRetries?: number;
+  /** Milliseconds. In the files of `YAMLWorkflowParser` and of the command line, `timeout` counts in seconds. */
   timeout?: number;
   steps?: YAMLStepDefinition[]; // For parallel/loop
   loopCondition?: string;
@@ -70,7 +78,7 @@ export function parseYAMLWorkflow(yamlContent: string): YAMLWorkflowDefinition {
     if (colonIndex === -1) continue;
 
     const key = trimmed.substring(0, colonIndex).trim();
-    const value = trimmed.substring(colonIndex + 1).trim();
+    const value = plainValue(trimmed.substring(colonIndex + 1));
 
     if (currentIndent === 0) {
       // Top-level keys
@@ -116,6 +124,12 @@ export function parseYAMLWorkflow(yamlContent: string): YAMLWorkflowDefinition {
   }
 
   return result;
+}
+
+/** A value without its comment, and without the quotes when they are around all of it. */
+function plainValue(raw: string): string {
+  const value = stripYamlComment(raw).trim();
+  return /^"(?:[^"\\]|\\.)*"$|^'(?:[^']|'')*'$/.test(value) ? unquoteYaml(value) : value;
 }
 
 /**
@@ -164,9 +178,9 @@ function createStepConfig(
         errors.push(`Step ${name}: agent '${agent}' not found`);
         return null;
       }
-      execute = async (input: any) => {
+      execute = async (input: any, context: WorkflowContext) => {
         if (typeof agentInstance.chat === 'function') {
-          return agentInstance.chat(typeof input === 'string' ? input : JSON.stringify(input));
+          return chatInScope(agentInstance, typeof input === 'string' ? input : JSON.stringify(input), context);
         }
         return agentInstance(input);
       };
@@ -194,19 +208,24 @@ function createStepConfig(
       break;
 
     case 'condition':
-      execute = async (input: any, context: any) => {
-        // Evaluate condition and return input or skip
-        if (condition) {
-          // Simple condition evaluation
-          const result = evaluateCondition(condition, context);
-          return result ? input : null;
-        }
-        return input;
-      };
+      // The step is skipped when its condition is false.
+      execute = async (input: any) => input;
       break;
 
+    case 'parallel':
+    case 'loop':
+      errors.push(`Step ${name}: type '${type}' is not supported by createWorkflowFromYAML. Use YAMLWorkflowParser with a '${type}:' step`);
+      return null;
+
     default:
-      execute = async (input: any) => input;
+      errors.push(`Step ${name}: unknown type '${type}'`);
+      return null;
+  }
+
+  const template = stepDef.input;
+  const run = execute;
+  if (template) {
+    execute = (input: any, context: WorkflowContext) => run(fillInput(template, input, context), context);
   }
 
   return {
@@ -215,79 +234,31 @@ function createStepConfig(
     onError,
     maxRetries,
     timeout,
-    condition: condition ? (context) => evaluateCondition(condition, context) : undefined
+    output: stepDef.output ? { outputVariable: stepDef.output } : undefined,
+    condition: stepCondition(condition, name),
   };
 }
 
-function evaluateCondition(condition: string, context: any): boolean {
-  // Simple condition evaluation
-  // Supports: "result.success", "input.length > 0", etc.
-  // `input` is the workflow's input, as in `If` conditions and the Python SDK.
-  // `result` is the output of the last step that ran; skipped steps do not change it.
-  try {
-    const completed = Array.from((context as WorkflowContext).stepResults.values())
-      .filter(step => step.status === 'completed');
-
-    // Create a safe evaluation context
-    const evalContext = {
-      context,
-      ...context?.metadata,
-      ...(completed.length > 0 && { result: completed[completed.length - 1].output }),
-      input: context?.input
-    };
-
-    // Simple expression evaluation
-    if (condition.includes('===')) {
-      const [left, right] = condition.split('===').map(s => s.trim());
-      return getNestedValue(evalContext, left) === parseValue(right);
-    }
-    if (condition.includes('!==')) {
-      const [left, right] = condition.split('!==').map(s => s.trim());
-      return getNestedValue(evalContext, left) !== parseValue(right);
-    }
-    // Check >= and <= first: splitting them on '>' or '<' leaves '= 80' as the right side.
-    if (condition.includes('>=')) {
-      const [left, right] = condition.split('>=').map(s => s.trim());
-      return getNestedValue(evalContext, left) >= parseValue(right);
-    }
-    if (condition.includes('<=')) {
-      const [left, right] = condition.split('<=').map(s => s.trim());
-      return getNestedValue(evalContext, left) <= parseValue(right);
-    }
-    if (condition.includes('>')) {
-      const [left, right] = condition.split('>').map(s => s.trim());
-      return getNestedValue(evalContext, left) > parseValue(right);
-    }
-    if (condition.includes('<')) {
-      const [left, right] = condition.split('<').map(s => s.trim());
-      return getNestedValue(evalContext, left) < parseValue(right);
-    }
-
-    // Boolean check
-    return !!getNestedValue(evalContext, condition);
-  } catch {
-    return false;
+/** `condition:` of a step. `condition: false` is one too; without a value there is none. */
+function stepCondition(condition: unknown, step: unknown): TaskConfig['condition'] {
+  if (condition === undefined || condition === null || condition === '') return undefined;
+  if (typeof condition === 'object') {
+    warn(`Step '${step}': 'condition' has no effect, because it is not one comparison such as score >= 80. Use a 'route:' step to choose between steps`);
+    return undefined;
   }
+  return (context, input) => flowCondition(String(condition), context, input);
 }
 
-function getNestedValue(obj: any, path: string): any {
-  return path.split('.').reduce((current, key) => current?.[key], obj);
-}
-
-function parseValue(value: string): any {
-  value = value.trim();
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (value === 'null') return null;
-  if (value.startsWith('"') && value.endsWith('"')) return value.slice(1, -1);
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
-  const num = Number(value);
-  if (!isNaN(num)) return num;
-  return value;
+/** `input:` of a step, with `{{input}}`, `{{previous_output}}` and variables filled in. */
+function fillInput(template: string | Record<string, any>, input: any, context: WorkflowContext): any {
+  if (typeof template === 'string') return fillTask(template, input, context);
+  return Object.fromEntries(Object.entries(template).map(([key, value]) =>
+    [key, typeof value === 'string' ? fillTask(value, input, context) : value]));
 }
 
 /**
- * Load workflow from YAML file
+ * Load a workflow whose steps all start with `- name:` and have a `type`. For a file in
+ * Python's format, with `- agent:` steps, patterns or `roles:`, use `new YAMLWorkflowParser().parseFile(path)`.
  */
 export async function loadWorkflowFromFile(
   filePath: string,
@@ -327,7 +298,24 @@ export async function loadWorkflowFromFile(
 
   const content = await fs.readFile(effectivePath, 'utf-8');
   const definition = parseYAMLWorkflow(content);
-  return createWorkflowFromYAML(definition, agents, tools);
+  const parsed = createWorkflowFromYAML(definition, agents, tools);
+  const written = stepsWritten(content);
+  if (definition.steps.length < written) {
+    parsed.errors.push(`${written - definition.steps.length} of ${written} step(s) in ${filePath} could not be read, as loadWorkflowFromFile() only knows `
+      + "steps that start with '- name:'. For a file in Python's format, use new YAMLWorkflowParser().parseFile(path)");
+  }
+  return parsed;
+}
+
+/** How many steps, or tasks of roles, stand in the file. */
+function stepsWritten(content: string): number {
+  try {
+    const data = parseYamlDocument(content) ?? {};
+    if (Array.isArray(data.steps)) return data.steps.length;
+    return Object.values<any>(data.roles ?? data.agents ?? {}).reduce((count, role) => count + Object.keys(role?.tasks ?? {}).length, 0);
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -377,11 +365,12 @@ export function validateWorkflowDefinition(definition: YAMLWorkflowDefinition): 
 // ============================================================================
 
 import { Agent } from '../agent/simple';
+import { unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
   If, Parallel, Route, Include,
-  substituteWorkflowVariables,
+  evaluateWorkflowCondition, substituteWorkflowVariables,
   type FlowStep, type ParallelOnFailure, type AgentLikeStep,
 } from './patterns';
 
@@ -392,8 +381,9 @@ import {
 // understands the flat `- name:` step list. Workflow YAML needs nested maps and
 // sequences (if/then/else, route tables, loop steps), so this reader covers the
 // commonly used YAML subset: block maps and sequences, plain/quoted scalars,
-// flow `[a, b]` / `{k: v}` collections, `|` / `>` block scalars, comments and
-// document markers. Anchors, tags and multi-document streams are not supported.
+// flow `[a, b]` / `{k: v}` collections, text over several lines, `|` / `>` block
+// scalars, comments and document markers. Anchors, tags and multi-document streams
+// are not supported.
 // ----------------------------------------------------------------------------
 
 interface YamlLine {
@@ -407,19 +397,36 @@ interface YamlLine {
   blank: boolean;
 }
 
-function stripYamlComment(line: string): string {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "'" && !inDouble) inSingle = !inSingle;
-    else if (ch === '"' && !inSingle && line[i - 1] !== '\\') inDouble = !inDouble;
-    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i);
-    }
+/**
+ * Calls `visit` for every character outside quotes, until it returns true.
+ * Returns the quote that is open at the end. The one in `don't` opens nothing.
+ *
+ * @param quote - the quote that is open at the start.
+ */
+function scanYaml(text: string, visit: (ch: string, i: number) => boolean | void, quote = ''): string {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if ((ch === '\\' && quote === '"') || (ch === "'" && quote === ch && text[i + 1] === ch)) i++;
+      else if (ch === quote) quote = '';
+    } else if ((ch === '"' || ch === "'") && (i === 0 || /[\s[{,:]/.test(text[i - 1]))) quote = ch;
+    else if (visit(ch, i)) break;
   }
-  return line;
+  return quote;
 }
+
+function stripYamlComment(line: string, quote = ''): string {
+  let end = line.length;
+  scanYaml(line, (ch, i) => {
+    if (ch !== '#' || (i > 0 && !/\s/.test(line[i - 1]))) return false;
+    end = i;
+    return true;
+  }, quote);
+  return line.slice(0, end);
+}
+
+/** The lines of a text that is written over several: one break is a space, an empty line is a break. */
+const foldYaml = (lines: string[]): string => lines.map((line) => line || '\n').join(' ').replace(/ ?\n ?/g, '\n');
 
 function isSequenceItem(text: string): boolean {
   return text === '-' || text.startsWith('- ');
@@ -428,34 +435,25 @@ function isSequenceItem(text: string): boolean {
 /** Split `key: value` at the first unquoted `: ` (or trailing `:`). */
 function splitYamlKeyValue(text: string): [string, string] | null {
   if (text.startsWith('[') || text.startsWith('{')) return null;
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "'" && !inDouble) inSingle = !inSingle;
-    else if (ch === '"' && !inSingle && text[i - 1] !== '\\') inDouble = !inDouble;
-    else if (ch === ':' && !inSingle && !inDouble) {
-      const next = text[i + 1];
-      if (next === undefined || next === ' ' || next === '\t') {
-        return [text.slice(0, i).trim(), text.slice(i + 1).trim()];
-      }
-    }
-  }
-  return null;
+  let colon = -1;
+  scanYaml(text, (ch, i) => {
+    if (ch !== ':' || !(i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t')) return false;
+    colon = i;
+    return true;
+  });
+  return colon < 0 ? null : [text.slice(0, colon).trim(), text.slice(colon + 1).trim()];
 }
+
+/** What a letter after a backslash stands for. Any other sign is itself. */
+const YAML_ESCAPES: Record<string, string> = {
+  n: '\n', t: '\t', r: '\r', 0: '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029',
+};
 
 function unquoteYaml(value: string): string {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1).replace(/\\(.)/g, (_, c: string) => {
-      switch (c) {
-        case 'n': return '\n';
-        case 't': return '\t';
-        case 'r': return '\r';
-        case '"': return '"';
-        case '\\': return '\\';
-        default: return c;
-      }
-    });
+    // PyYAML writes every letter outside of ASCII as \xE9, \u0BA4 or \U0001F600.
+    return value.slice(1, -1).replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U(0010[\da-fA-F]{4}|000[\da-fA-F]{5})|(.))/g, (_, x, u, long, c) => (
+      c === undefined ? String.fromCodePoint(parseInt(x ?? u ?? long, 16)) : YAML_ESCAPES[c] ?? c));
   }
   if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
     return value.slice(1, -1).replace(/''/g, "'");
@@ -466,26 +464,18 @@ function unquoteYaml(value: string): string {
 /** Split a flow collection body on top-level commas (respects quotes and nesting). */
 function splitFlowItems(body: string): string[] {
   const items: string[] = [];
-  let current = '';
+  let start = 0;
   let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch === "'" && !inDouble) inSingle = !inSingle;
-    else if (ch === '"' && !inSingle && body[i - 1] !== '\\') inDouble = !inDouble;
-    if (!inSingle && !inDouble) {
-      if (ch === '[' || ch === '{') depth++;
-      else if (ch === ']' || ch === '}') depth--;
-      else if (ch === ',' && depth === 0) {
-        items.push(current.trim());
-        current = '';
-        continue;
-      }
+  scanYaml(body, (ch, i) => {
+    if (ch === '[' || ch === '{') depth++;
+    else if (ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) {
+      items.push(body.slice(start, i).trim());
+      start = i + 1;
     }
-    current += ch;
-  }
-  if (current.trim().length > 0) items.push(current.trim());
+  });
+  const last = body.slice(start).trim();
+  if (last) items.push(last);
   return items;
 }
 
@@ -494,8 +484,12 @@ function parseYamlScalar(value: string): any {
   if (v === '' || v === '~' || v === 'null' || v === 'Null' || v === 'NULL') return null;
   if (v === 'true' || v === 'True' || v === 'TRUE') return true;
   if (v === 'false' || v === 'False' || v === 'FALSE') return false;
-  if (/^-?\d+$/.test(v)) return parseInt(v, 10);
-  if (/^-?\d+\.\d+$/.test(v)) return parseFloat(v);
+  if (/^-?\d+$/.test(v)) {
+    const number = parseInt(v, 10);
+    // The id of a Discord user has more digits than a number can hold.
+    return Number.isSafeInteger(number) ? number : v;
+  }
+  if (/^-?\d+\.\d+(e[-+]?\d+)?$/i.test(v)) return parseFloat(v);
   if (v.startsWith('"') || v.startsWith("'")) return unquoteYaml(v);
   if (v.startsWith('[') && v.endsWith(']')) {
     const body = v.slice(1, -1).trim();
@@ -557,7 +551,10 @@ class YamlReader {
     const j = this.skipBlank(idx);
     if (j >= this.lines.length) return [null, j];
     const next = this.lines[j];
-    if (next.indent > parentIndent) return this.parseNode(j, next.indent);
+    if (next.indent > parentIndent) {
+      const isNode = isSequenceItem(next.text) || splitYamlKeyValue(next.text) !== null;
+      return isNode ? this.parseNode(j, next.indent) : this.parseValue(j + 1, parentIndent, next.text);
+    }
     // YAML allows a sequence at the same indent as its parent key.
     if (next.indent === parentIndent && isSequenceItem(next.text)) return this.parseSequence(j, parentIndent);
     return [null, j];
@@ -591,11 +588,50 @@ class YamlReader {
         obj[key] = scalar;
         idx = next;
       } else {
-        obj[key] = parseYamlScalar(rawValue);
-        idx += 1;
+        [obj[key], idx] = this.parseValue(idx + 1, indent, rawValue);
       }
     }
     return [obj, idx];
+  }
+
+  /** The value that starts with `text`, and goes on in the deeper lines from `idx`. */
+  private parseValue(idx: number, parentIndent: number, text: string): [any, number] {
+    if (/^[&*][\w-]+$/.test(text)) {
+      throw new Error(`YAML parse error at line ${this.lines[idx - 1].no}: anchors and aliases ('${text}') are not supported`);
+    }
+    if (/^["'[{]/.test(text)) {
+      const quoted = !/^[[{]/.test(text);
+      let quote = '';
+      let depth = 0;
+      const isClosedAfter = (line: string): boolean => {
+        quote = scanYaml(line, (ch) => { depth += ch === '[' || ch === '{' ? 1 : ch === ']' || ch === '}' ? -1 : 0; }, quote);
+        return !quote && (quoted || depth <= 0);
+      };
+      const lines = [text];
+      let closed = isClosedAfter(text);
+      let next = idx;
+      for (; !closed && next < this.lines.length; next++) {
+        const line = stripYamlComment(this.lines[next].raw, quote).trim();
+        const last = lines.length - 1;
+        // A backslash at the end of a line inside "..." joins it to the next one.
+        if (text.startsWith('"') && /(^|[^\\])(\\\\)*\\$/.test(lines[last])) lines[last] = lines[last].slice(0, -1) + line;
+        else lines.push(line);
+        closed = isClosedAfter(line);
+      }
+      // Nothing closes it: only this line counts.
+      if (!closed || next === idx) return [parseYamlScalar(text), idx];
+      return [parseYamlScalar(foldYaml(lines)), next];
+    }
+    const parts = [text];
+    let end = idx;
+    for (let next = this.skipBlank(idx); next < this.lines.length && this.lines[next].indent > parentIndent; next = this.skipBlank(end)) {
+      const line = this.lines[next];
+      if (splitYamlKeyValue(line.text)) throw new Error(`YAML parse error at line ${line.no}: bad indentation`);
+      for (; end < next; end++) if (this.lines[end].raw.trim() === '') parts.push('');
+      parts.push(line.text);
+      end = next + 1;
+    }
+    return [end > idx ? foldYaml(parts) : parseYamlScalar(text), end];
   }
 
   private parseSequence(idx: number, indent: number): [any[], number] {
@@ -632,8 +668,9 @@ class YamlReader {
         continue;
       }
 
-      arr.push(parseYamlScalar(rest));
-      idx += 1;
+      const [value, next] = this.parseValue(idx + 1, indent, rest);
+      arr.push(value);
+      idx = next;
     }
     return [arr, idx];
   }
@@ -657,10 +694,7 @@ class YamlReader {
 
     let text: string;
     if (folded) {
-      text = collected
-        .map(l => (l === '' ? '\n' : l))
-        .join(' ')
-        .replace(/ ?\n ?/g, '\n');
+      text = foldYaml(collected);
     } else {
       text = collected.join('\n');
     }
@@ -684,6 +718,79 @@ export function parseYamlDocument(text: string): any {
 // ----------------------------------------------------------------------------
 
 type ToolFn = (...args: any[]) => any;
+
+const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if'] as const;
+
+/** Keys that Python reads and this parser does not, by where they stand. */
+const UNSUPPORTED = {
+  workflow: ['manager_llm', 'approve', 'tools_run_on', 'run_on', 'context', 'mcp_servers', 'mcp'],
+  settings: ['planning', 'planning_llm', 'reasoning', 'memory_config', 'output'],
+  step: ['context', 'output_pydantic', 'guardrail', 'callback', 'async_execution'],
+} as const;
+
+/** The keys of an agent that do something. */
+const AGENT_KEYS = new Set([
+  'name', 'role', 'goal', 'backstory', 'instructions', 'llm', 'model', 'tools', 'tool_choice', 'verbose', 'tasks',
+  'planning', 'cache', 'max_iter', 'max_execution_time', 'execution', 'reflect_llm', 'min_reflect', 'max_reflect',
+  'system_template', 'prompt_template', 'response_template',
+]);
+
+const LLM_KEYS = ['model', 'base_url', 'api_key', 'temperature', 'max_tokens'];
+
+/** Say which settings have no effect, so that a file written for Python does not lose them unseen. */
+function warnUnsupported(place: string, kind: keyof typeof UNSUPPORTED | 'agent', config: Record<string, any>): void {
+  const found = kind === 'agent'
+    ? [...Object.keys(config).filter((key) => config[key] && !AGENT_KEYS.has(key)), ...unusedLimits(config).map((key) => `execution.${key}`),
+      ...Object.keys(typeof config.llm === 'object' ? config.llm ?? {} : {}).filter((key) => !LLM_KEYS.includes(key)).map((key) => `llm.${key}`)]
+    : UNSUPPORTED[kind].filter((key) => config[key]);
+  if (found.length > 0) warn(`${place}: ${found.map((key) => `'${key}'`).join(', ')} has no effect in a YAML workflow of the JavaScript SDK`);
+}
+
+/** `yes`, `no`, `on` and `off` where a setting is on or off, as Python reads them. Anything else stays as it is. */
+const onOff = (value: any): any =>
+  (typeof value !== 'string' ? value : /^(yes|on)$/i.test(value) ? true : /^(no|off)$/i.test(value) ? false : value);
+
+const warn = (message: string): void => { void Logger.warnAlways(message); };
+
+/** `callbacks:` names that a flow calls (Python: `_WORKFLOW_HOOK_NAMES`). */
+const HOOKS: Record<string, keyof WorkflowHooksConfig> = {
+  on_workflow_start: 'onWorkflowStart',
+  on_workflow_complete: 'onWorkflowComplete',
+  on_workflow_error: 'onWorkflowError',
+  on_step_start: 'onStepStart',
+  on_step_complete: 'onStepComplete',
+  on_step_error: 'onStepError',
+};
+
+/** `{topic}` in the texts of a roles file, as in Python's agents.yaml. `{{topic}}` is filled in when the step runs. */
+function fillBraces<T>(value: T, variables: Record<string, any>): T {
+  if (typeof value === 'string') {
+    return value.replace(/\{\{[^{}]*\}\}|\{(\w+)\}/g, (text, name) =>
+      (name !== undefined && Object.prototype.hasOwnProperty.call(variables, name) ? String(variables[name]) : text)) as T;
+  }
+  if (Array.isArray(value)) return value.map((item) => fillBraces(item, variables)) as T;
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fillBraces(item, variables)])) as T;
+  }
+  return value;
+}
+
+/**
+ * The JSON Schema that `output_json:` asks for. The docs also write it as
+ * `field: type` pairs. `true` names no fields: the answer is only read as JSON.
+ */
+function answerSchema(asked: any): Record<string, any> | undefined {
+  if (!asked || typeof asked !== 'object' || Array.isArray(asked)) return undefined;
+  const fields = Object.entries(asked);
+  const isType = (value: unknown) => typeof value === 'string' && /^(string|number|integer|boolean|array|object)$/.test(value);
+  // `{ type: object }` alone is a schema, not one field called "type".
+  if (!fields.every(([, value]) => isType(value)) || (fields.length === 1 && 'type' in asked)) return asked;
+  return {
+    type: 'object',
+    properties: Object.fromEntries(fields.map(([name, type]) => [name, type === 'array' ? { type, items: {} } : { type }])),
+    required: fields.map(([name]) => name),
+  };
+}
 
 /**
  * Parser for YAML workflow definitions (Python parity: YAMLWorkflowParser).
@@ -713,6 +820,10 @@ export class YAMLWorkflowParser {
   private _agents: Record<string, AgentLikeStep> = {};
   private _callbacks: Record<string, ToolFn | null> = {};
   private _registeredAgents: Record<string, AgentLikeStep> = {};
+  /** What the `workflow:` block sets for every agent. */
+  private _defaults: { llm?: string; verbose?: boolean } = {};
+  /** `tool_choice` of the agents that set one. */
+  private _toolChoices = new WeakMap<object, string>();
 
   constructor(toolRegistry: Record<string, ToolFn> | null = null) {
     this.toolRegistry = toolRegistry ?? {};
@@ -733,8 +844,6 @@ export class YAMLWorkflowParser {
    * @throws Error when the file does not exist.
    */
   parseFile(filePath: string, extraVars: Record<string, any> | null = null): AgentFlow {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const fs = require('fs') as typeof import('fs');
     const resolved = path.resolve(String(filePath));
     if (!fs.existsSync(resolved)) {
       throw new Error(`Workflow file not found: ${filePath}`);
@@ -746,7 +855,9 @@ export class YAMLWorkflowParser {
   parseString(yamlContent: string, extraVars: Record<string, any> | null = null): AgentFlow {
     const data = parseYamlDocument(yamlContent);
     const normalized = this.normalizeYamlConfig(data);
-    return this.parseWorkflowData(normalized, extraVars);
+    const flow = this.parseWorkflowData(normalized, extraVars);
+    if (flow.stepCount === 0) warn(`Workflow '${flow.name}' has no steps, so it does nothing. Give it 'steps:', or its agents 'tasks:'`);
+    return flow;
   }
 
   /** Register a tool for use in workflows. */
@@ -812,6 +923,8 @@ export class YAMLWorkflowParser {
         }
       }
       normalized.agents = agents;
+      // Tasks may stand under `agents:` as they do under `roles:`.
+      if (!normalized.steps) normalized.steps = this.extractStepsFromRoles(agents);
     }
 
     if (Array.isArray(normalized.steps)) {
@@ -839,7 +952,7 @@ export class YAMLWorkflowParser {
     const steps: Record<string, any>[] = [];
     const copied = [
       'expected_output', 'context', 'output_file', 'output_json', 'create_directory',
-      'callback', 'async_execution', 'guardrail', 'max_retries', 'skip_on_failure', 'retry_delay',
+      'callback', 'async_execution', 'guardrail', 'max_retries', 'skip_on_failure', 'retry_delay', 'on_error', 'output_variable', 'timeout', 'condition',
     ];
     for (const [roleId, roleConfig] of Object.entries<any>(roles ?? {})) {
       const tasks = roleConfig?.tasks;
@@ -869,11 +982,11 @@ export class YAMLWorkflowParser {
         instructions: cfg.backstory ?? '',
       };
       if ('llm' in cfg) {
-        agent.llm = cfg.llm && typeof cfg.llm === 'object' ? (cfg.llm.model ?? FALLBACK_DEFAULT_MODEL) : cfg.llm;
+        agent.llm = cfg.llm && typeof cfg.llm === 'object' ? { ...cfg.llm, model: cfg.llm.model ?? FALLBACK_DEFAULT_MODEL } : cfg.llm;
       }
       if (Array.isArray(cfg.tools)) agent.tools = cfg.tools.filter(Boolean);
-      for (const key of ['max_iter', 'planning', 'reasoning']) {
-        if (key in cfg) agent[key] = cfg[key];
+      for (const [key, value] of Object.entries(cfg)) {
+        if (!['role', 'goal', 'backstory', 'llm', 'tools', 'tasks'].includes(key)) agent[key] = value;
       }
       agents[roleId] = agent;
     }
@@ -898,17 +1011,34 @@ export class YAMLWorkflowParser {
         : topic;
     }
 
-    this._agents = this.parseAgents(data.agents ?? {});
-    this.parseCallbacks(data.callbacks ?? {});
-    const steps = this.parseSteps(Array.isArray(data.steps) ? data.steps : []);
+    const settings = data.workflow && typeof data.workflow === 'object' ? data.workflow : {};
+    this._defaults = { llm: settings.llm ?? settings.default_llm ?? undefined, verbose: onOff(settings.verbose) === true };
+    warnUnsupported(`Workflow '${name}'`, 'workflow', data);
+    warnUnsupported(`Workflow '${name}'`, 'settings', settings);
+    if (data.process && !['sequential', 'workflow'].includes(data.process)) {
+      warn(`Workflow '${name}': process '${data.process}' is not supported here, so the steps run in order. Use an AgentTeam`);
+    }
+    if (data.framework && data.framework !== 'praisonai') warn(`Workflow '${name}': framework '${data.framework}' has no effect: praisonai runs it`);
 
-    return new AgentFlow({ name, description, steps, variables });
+    if (data.steps && !Array.isArray(data.steps)) throw new Error(`Workflow '${name}': 'steps' must be a list`);
+    const hasTasks = Object.values<any>(data.agents ?? {}).some((agent) => agent?.tasks);
+    const fill = <T>(value: T): T => (data.roles || hasTasks ? fillBraces(value, variables) : value);
+    this._agents = this.parseAgents(fill(data.agents) ?? {});
+    this.parseCallbacks(data.callbacks ?? {});
+    const steps = this.parseSteps(Array.isArray(data.steps) ? fill(data.steps) : []);
+    const input = data.input ?? data.topic ?? undefined;
+
+    return new AgentFlow({
+      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true,
+      defaultInput: typeof input === 'string' ? substituteWorkflowVariables(input, variables) : input,
+    });
   }
 
   private parseAgents(agentsData: Record<string, any>): Record<string, AgentLikeStep> {
     const agents: Record<string, AgentLikeStep> = {};
     for (const [id, config] of Object.entries<any>(agentsData ?? {})) {
-      agents[id] = this.createAgent(id, config ?? {});
+      // `writer: gpt-4o-mini` is short for `writer: { llm: gpt-4o-mini }`.
+      agents[id] = this.createAgent(id, typeof config === 'string' ? { llm: config } : config ?? {});
     }
     // Registered agents are always addressable, even without an `agents:` entry.
     for (const [id, agent] of Object.entries(this._registeredAgents)) {
@@ -922,25 +1052,54 @@ export class YAMLWorkflowParser {
     const registered = this._registeredAgents[agentId];
     if (registered) return registered;
 
-    const llm = config.llm && typeof config.llm === 'object' ? config.llm.model : config.llm;
-    const instructions = config.instructions || config.backstory || undefined;
-    return new Agent({
+    warnUnsupported(`Agent '${agentId}'`, 'agent', config);
+    const connection = config.llm && typeof config.llm === 'object' ? config.llm : { model: config.llm ?? config.model };
+    const model = connection.model ?? this._defaults.llm;
+    const sampling = Object.fromEntries(Object.entries({
+      temperature: connection.temperature, maxTokens: connection.max_tokens,
+    }).filter(([, value]) => value !== undefined && value !== null));
+    const background = config.instructions || config.backstory || undefined;
+    // Python: every agent is told its role and goal, also next to its instructions.
+    const instructions = background && [
+      background, config.role && `Your Role: ${config.role}`, config.goal && `Your Goal: ${config.goal}`,
+    ].filter(Boolean).join('\n\n');
+    const reflection = Object.fromEntries(Object.entries({
+      llm: config.reflect_llm, minIterations: config.min_reflect, maxIterations: config.max_reflect,
+    }).filter(([, value]) => value !== undefined && value !== null));
+    const templates = Object.fromEntries(Object.entries({
+      system: config.system_template, prompt: config.prompt_template, response: config.response_template,
+    }).filter(([, value]) => value));
+    const agent = new Agent({
       name: config.name ?? agentId,
       role: config.role ?? (instructions ? undefined : 'Assistant'),
-      goal: config.goal ?? undefined,
+      goal: config.goal || undefined,
+      ...(config.backstory && { backstory: config.backstory }),
       instructions,
-      llm: llm ?? undefined,
-      tools: this.resolveTools(config.tools ?? []),
-      verbose: config.verbose ?? false,
+      llm: Object.keys(sampling).length > 0 ? { model, ...sampling } : model,
+      ...(connection.base_url && { baseURL: connection.base_url }),
+      ...(connection.api_key && { apiKey: connection.api_key }),
+      tools: this.resolveTools(config.tools, agentId),
+      verbose: onOff(config.verbose) ?? this._defaults.verbose ?? false,
+      ...yamlLimits(config),
+      ...(onOff(config.planning) && { planning: onOff(config.planning) }),
+      ...(onOff(config.cache) === false && { cache: false }),
+      ...(Object.keys(reflection).length > 0 && { reflection }),
+      ...(Object.keys(templates).length > 0 && { templates }),
     } as any) as unknown as AgentLikeStep;
+    if (config.tool_choice) this._toolChoices.set(agent, String(config.tool_choice));
+    return agent;
   }
 
-  /** Python: _resolve_tools — unknown names are skipped. */
-  private resolveTools(toolsConfig: any[]): ToolFn[] {
-    const tools: ToolFn[] = [];
-    for (const entry of Array.isArray(toolsConfig) ? toolsConfig : []) {
-      if (typeof entry === 'function') tools.push(entry);
-      else if (typeof entry === 'string' && this.toolRegistry[entry]) tools.push(this.toolRegistry[entry]);
+  /** Python: _resolve_tools — a name is one given to this parser, else one registered with `registerTool()`. The model sees that name. */
+  private resolveTools(names: unknown, agentId: string): unknown[] {
+    const tools: unknown[] = [];
+    for (const entry of Array.isArray(names) ? names : names ? [names] : []) {
+      const tool = typeof entry === 'string' ? this.toolRegistry[entry] ?? getTool(entry) : entry;
+      if (typeof tool === 'function' && typeof entry === 'string' && tool.name !== entry) {
+        const { definition, run } = functionTool(entry, tool);
+        tools.push({ ...definition.function, execute: run });
+      } else if (tool && typeof tool !== 'string') tools.push(tool);
+      else warn(`Agent '${agentId}': no tool named '${entry}'. Give it to the parser with registerTool('${entry}', fn)`);
     }
     return tools;
   }
@@ -948,9 +1107,18 @@ export class YAMLWorkflowParser {
   /** Python: _parse_callbacks — names resolve to registered callbacks, else null. */
   private parseCallbacks(callbacksData: Record<string, any>): void {
     for (const [callbackName, funcName] of Object.entries<any>(callbacksData ?? {})) {
-      const target = typeof funcName === 'string' ? this._callbacks[funcName] : undefined;
+      const target = typeof funcName === 'function' ? funcName : typeof funcName === 'string' ? this._callbacks[funcName] : undefined;
+      if (!target) warn(`Callback '${callbackName}': no function named '${funcName}'. Call registerCallback('${funcName}', fn) before parsing`);
+      else if (!(callbackName in HOOKS)) warn(`Callback '${callbackName}' is never called. A workflow calls: ${Object.keys(HOOKS).join(', ')}`);
       if (!(callbackName in this._callbacks)) this._callbacks[callbackName] = target ?? null;
     }
+  }
+
+  /** Python: _build_workflow_hooks */
+  private workflowHooks(): WorkflowHooksConfig | undefined {
+    const found = Object.entries(HOOKS).filter(([name]) => typeof this._callbacks[name] === 'function');
+    if (found.length === 0) return undefined;
+    return Object.fromEntries(found.map(([name, hook]) => [hook, this._callbacks[name]])) as WorkflowHooksConfig;
   }
 
   // --------------------------------------------------------------------------
@@ -959,15 +1127,46 @@ export class YAMLWorkflowParser {
 
   parseSteps(stepsData: any[]): FlowStep[] {
     const steps: FlowStep[] = [];
+    const names = new Set<string>(stepsData.map((step) => step?.name).filter(Boolean));
+    const given = new Set(names);
     for (const stepData of stepsData) {
-      const step = this.parseSingleStep(stepData);
+      const named = this.withOwnName(stepData, names, steps.length + 1);
+      const step = this.parseSingleStep(named);
+      if (step && named !== stepData) {
+        const agent = this._agents[stepData.agent]?.name ?? stepData.agent;
+        if (!given.has(agent)) noteNamesake(step, agent);
+      }
       if (step !== null && step !== undefined) steps.push(step);
     }
     return steps;
   }
 
+  /** Python: an agent that has several steps without a name gives the later ones a number, so that each keeps its result. */
+  private withOwnName(stepData: any, names: Set<string>, position: number): any {
+    if (typeof stepData?.agent !== 'string' || stepData.name || PATTERN_KEYS.some((key) => key in stepData)) return stepData;
+    const base = this._agents[stepData.agent]?.name ?? stepData.agent;
+    let name = base;
+    for (let number = position; names.has(name); number++) name = `${base}_${number}`;
+    names.add(name);
+    return name === base ? stepData : { ...stepData, name };
+  }
+
   parseSingleStep(stepData: any): FlowStep | null {
     if (!stepData || typeof stepData !== 'object') return null;
+    const pattern = PATTERN_KEYS.find((key) => key in stepData);
+    // A loop or a repeat of one agent hands these to that step.
+    if (pattern && (!stepData.agent || stepData.steps)) {
+      const { condition, ...rest } = stepData;
+      if (['string', 'number', 'boolean'].includes(typeof condition) && condition !== '') {
+        const step = this.parseSingleStep(rest);
+        return step && new If(String(condition), [step]);
+      }
+      for (const key of ['on_error', 'timeout']) {
+        if (stepData[key] && !(key === 'timeout' && pattern === 'parallel')) {
+          warn(`'${key}' on a '${pattern}' step has no effect: set it on the steps inside it`);
+        }
+      }
+    }
     if ('route' in stepData) return this.parseRouteStep(stepData);
     if ('parallel' in stepData) return this.parseParallelStep(stepData);
     if ('loop' in stepData) return this.parseLoopStep(stepData);
@@ -985,31 +1184,63 @@ export class YAMLWorkflowParser {
    * in several steps with different actions.
    */
   private agentTask(agent: AgentLikeStep, agentId: string, stepData: Record<string, any>): Task {
-    const action: string | undefined = stepData.action ?? undefined;
-    const maxRetries = stepData.max_retries !== undefined ? Number(stepData.max_retries) : undefined;
-    const retryDelay = stepData.retry_delay !== undefined ? Number(stepData.retry_delay) * 1000 : undefined;
-    const skipOnFailure = stepData.skip_on_failure === true;
-    const outputVariable: string | undefined = stepData.output_variable ?? undefined;
-    const outputFile: string | undefined = stepData.output_file ?? undefined;
+    const action: string | undefined = stepData.action ?? stepData.description ?? stepData.task ?? undefined;
+    const outputJson = Boolean(onOff(stepData.output_json));
+    // As an AgentTeam says it.
+    const expected = stepData.expected_output ? `\n\nExpected output: ${String(stepData.expected_output).trim()}` : '';
+    const schema = answerSchema(stepData.output_json);
+    warnUnsupported(`Step '${stepData.name ?? agentId}'`, 'step', stepData);
 
-    return new Task({
+    const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
       execute: async (input: any, context: WorkflowContext) => {
-        const prompt = action
-          ? substituteWorkflowVariables(action, context.metadata, input, context.input)
-          : typeof input === 'string' ? input : JSON.stringify(input);
-        return agent.chat(prompt);
+        const prompt = action ? actionPrompt(action + expected, input, context) : inputPrompt(input, context) + fillTask(expected, input, context);
+        const toolChoice = this._toolChoices.get(agent);
+        return chatInScope(agent, prompt, context, toolChoice || schema ? { toolChoice, outputJson: schema } : undefined);
       },
-      onError: skipOnFailure ? 'skip' : (maxRetries && maxRetries > 0 ? 'retry' : 'fail'),
-      maxRetries,
-      execution: retryDelay !== undefined ? { retryDelay } : undefined,
-      output: outputVariable || outputFile ? { outputVariable, outputFile } : undefined,
+      ...this.stepPolicy(stepData),
+      output: stepData.output_variable || stepData.output_file || outputJson ? {
+        outputVariable: stepData.output_variable ?? undefined,
+        outputFile: stepData.output_file ?? undefined,
+        createDirectory: onOff(stepData.create_directory) === true,
+        outputJson,
+      } : undefined,
     });
+    noteStepAgent(task, agent);
+    return task;
   }
 
-  private requireAgent(agentId: string): AgentLikeStep {
+  /** Retries, what happens when they are used up (Python: _read_on_error), `timeout:` and `condition:`. */
+  private stepPolicy(stepData: Record<string, any>): Pick<TaskConfig, 'onError' | 'maxRetries' | 'execution' | 'timeout' | 'condition'> {
+    const asked = stepData.on_error;
+    const policy = typeof asked === 'string' ? asked.trim().toLowerCase() : undefined;
+    if (asked !== undefined && asked !== null && !['stop', 'continue', 'retry'].includes(policy ?? '')) {
+      warn(`Step '${stepData.name ?? stepData.agent}': on_error '${asked}' is not 'stop', 'continue' or 'retry', so a failure stops the workflow`);
+    }
+    const goesOn = policy === 'continue' || policy === 'retry' || onOff(stepData.skip_on_failure) === true;
+    const maxRetries = stepData.max_retries !== undefined && stepData.max_retries !== null ? Number(stepData.max_retries) : undefined;
+    return {
+      onError: goesOn ? 'skip' : maxRetries && maxRetries > 0 ? 'retry' : 'fail',
+      maxRetries,
+      execution: stepData.retry_delay ? { retryDelay: Number(stepData.retry_delay) * 1000 } : undefined,
+      timeout: this.stepTimeout(stepData),
+      condition: stepCondition(stepData.condition, stepData.name ?? stepData.agent),
+    };
+  }
+
+  /** `timeout:` in milliseconds. The file counts in seconds, as it does for `retry_delay`. */
+  private stepTimeout(stepData: Record<string, any>): number | undefined {
+    const asked = stepData.timeout;
+    if (asked === undefined || asked === null) return undefined;
+    const seconds = Number(asked);
+    if (seconds > 0) return seconds * 1000;
+    warn(`Step '${stepData.name ?? stepData.agent ?? 'parallel'}': timeout '${asked}' is not a number of seconds above 0, so there is no limit`);
+    return undefined;
+  }
+
+  private requireAgent(agentId: string, place?: string): AgentLikeStep {
     const agent = this._agents[agentId];
-    if (!agent) throw new Error(`Agent '${agentId}' not defined in agents section`);
+    if (!agent) throw new Error(`Agent '${agentId}'${place ? ` in ${place}` : ''} not defined in agents section`);
     return agent;
   }
 
@@ -1032,13 +1263,13 @@ export class YAMLWorkflowParser {
   /** Python: _parse_if_step */
   parseIfStep(stepData: Record<string, any>): If {
     const cfg = stepData.if ?? {};
-    const condition: string = cfg.condition ?? '';
+    const condition = String(cfg.condition ?? '');
     const thenSteps = this.parseSteps(Array.isArray(cfg.then) ? cfg.then : []);
     const elseSteps = this.parseSteps(Array.isArray(cfg.else) ? cfg.else : []);
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
   }
 
-  /** Python: _parse_route_step — values are agent ids (or lists of ids); unknown ids are dropped. */
+  /** Python: _parse_route_step — values are agent ids (or lists of ids). */
   parseRouteStep(stepData: Record<string, any>): Route {
     const cfg = stepData.route ?? {};
     const routes: Record<string, FlowStep[]> = {};
@@ -1046,8 +1277,8 @@ export class YAMLWorkflowParser {
       const ids: any[] = Array.isArray(target) ? target : [target];
       const steps: FlowStep[] = [];
       for (const entry of ids) {
-        if (typeof entry === 'string' && this._agents[entry]) {
-          steps.push(this.agentTask(this._agents[entry], entry, { agent: entry }));
+        if (typeof entry === 'string') {
+          steps.push(this.agentTask(this.requireAgent(entry, `route '${key}'`), entry, { agent: entry }));
         } else if (entry && typeof entry === 'object') {
           const parsed = this.parseSingleStep(entry);
           if (parsed) steps.push(parsed);
@@ -1079,18 +1310,20 @@ export class YAMLWorkflowParser {
     } else {
       items = [];
     }
+    // Python reads it next to `parallel:`.
+    if (stepData.on_failure) onFailure = stepData.on_failure;
 
     const steps: FlowStep[] = [];
     for (const item of items) {
       if (item && typeof item === 'object' && 'agent' in item) {
         const agentId = String(item.agent);
-        if (this._agents[agentId]) steps.push(this.agentTask(this._agents[agentId], agentId, item));
+        steps.push(this.agentTask(this.requireAgent(agentId, 'parallel'), agentId, item));
       } else if (item && typeof item === 'object') {
         const parsed = this.parseSingleStep(item);
         if (parsed) steps.push(parsed);
       }
     }
-    return new Parallel(steps, maxWorkers, onFailure);
+    return new Parallel(steps, maxWorkers, onFailure, this.stepTimeout({ timeout: cfg?.timeout ?? stepData.timeout }) ?? null);
   }
 
   /** Python: _parse_loop_step — supports agent / step / steps / include forms. */
@@ -1100,7 +1333,7 @@ export class YAMLWorkflowParser {
     const fromCsv: string | undefined = cfg.from_csv ?? undefined;
     const fromFile: string | undefined = cfg.from_file ?? undefined;
     const varName: string = cfg.var_name ?? 'item';
-    const parallel = cfg.parallel === true;
+    const parallel = onOff(cfg.parallel) === true;
     let maxWorkers: number | undefined;
     if (cfg.max_workers !== undefined && cfg.max_workers !== null) {
       const n = Number(cfg.max_workers);
@@ -1146,12 +1379,13 @@ export class YAMLWorkflowParser {
     return new Loop(stepToRun, loopConfig);
   }
 
-  /** Python: _parse_repeat_step — `until` string means "previous output contains". */
+  /** Python: _parse_repeat_step — an `until` string means "previous output contains", unless it has a `{{placeholder}}`. */
   parseRepeatStep(stepData: Record<string, any>): Repeat {
     const cfg = stepData.repeat ?? {};
     const agentId = stepData.agent;
-    if (typeof agentId === 'string' && this._agents[agentId]) {
-      const task = this.agentTask(this._agents[agentId], agentId, stepData);
+    const nested = stepData.steps ?? cfg.steps;
+    if (typeof agentId === 'string' || (Array.isArray(nested) && nested.length > 0)) {
+      const task = typeof agentId === 'string' ? this.agentTask(this.requireAgent(agentId, 'repeat'), agentId, stepData) : this.parseSteps(nested);
       const until = cfg.until;
       const maxIterations = cfg.max_iterations !== undefined ? Number(cfg.max_iterations) : 5;
       const condition = typeof until === 'string'
@@ -1159,37 +1393,51 @@ export class YAMLWorkflowParser {
         : (typeof until === 'function' ? until : undefined);
       return new Repeat(task, { until: condition, maxIterations });
     }
-    throw new Error('Repeat step requires an agent');
+    throw new Error('Repeat step requires an agent, or steps');
   }
 
   /** Python: _create_condition_from_string */
   private createConditionFromString(conditionStr: string): (ctx: RepeatContext) => boolean {
+    if (conditionStr.includes('{{')) {
+      return ({ lastResult, metadata, workflowContext }) =>
+        evaluateWorkflowCondition(conditionStr, workflowContext ? flowVariables(workflowContext) : metadata, lastResult);
+    }
     const needle = conditionStr.toLowerCase();
     return (ctx: RepeatContext) => String(ctx.lastResult).toLowerCase().includes(needle);
   }
 
   /**
    * Python: _parse_generic_step — a step with neither agent nor pattern.
-   * A `tool:` from the registry is executed; otherwise running the step throws.
+   * A `tool:` from the registry is executed, and an `action` alone goes to a plain
+   * assistant with the model of the workflow; otherwise running the step throws.
    */
   parseGenericStep(stepData: Record<string, any>): Task {
     const name: string = stepData.name ?? 'step';
-    const action: string = stepData.action ?? '';
+    const action: string = stepData.action ?? stepData.description ?? stepData.task ?? '';
     const toolName: string | undefined = stepData.tool;
+    if (action && !toolName) {
+      return this.agentTask(this.createAgent(name, { role: 'Assistant', goal: 'Complete the task' }), name, { ...stepData, name });
+    }
     const tool = toolName ? this.toolRegistry[toolName] : undefined;
+    warnUnsupported(`Step '${name}'`, 'step', stepData);
+    if (stepData.expected_output) warn(`Step '${name}': 'expected_output' has no effect without an agent`);
 
     return new Task({
       name,
       execute: async (input: any, context: WorkflowContext) => {
         if (tool) {
-          const arg = action ? substituteWorkflowVariables(action, context.metadata, input, context.input) : input;
-          return tool(arg, context);
+          return tool(action ? fillTask(action, input, context) : input, context);
         }
         throw new Error(
-          `Step '${name}' has no agent, tool or pattern to execute` +
-          (action ? ` (action: '${action.slice(0, 60)}')` : '')
+          `Step '${name}' has no agent, tool or pattern to execute` + (toolName ? `: call registerTool('${toolName}', fn) on the parser` : '')
         );
       },
+      ...this.stepPolicy(stepData),
+      output: stepData.output_variable || stepData.output_file ? {
+        outputVariable: stepData.output_variable ?? undefined,
+        outputFile: stepData.output_file ?? undefined,
+        createDirectory: onOff(stepData.create_directory) === true,
+      } : undefined,
     });
   }
 }

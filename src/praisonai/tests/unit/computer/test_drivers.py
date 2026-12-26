@@ -9,12 +9,14 @@ import stat
 import struct
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from praisonaiagents.computer.protocols import (
     A11yNode,
     A11yTree,
+    ActionResult,
     ComputerAction,
     ComputerDriverProtocol,
     NormPoint,
@@ -561,3 +563,40 @@ def test_bridge_dir_perms_conn_lock_id_validation_and_media_lock(
     finally:
         s1.close()
         s2.close()
+
+
+@pytest.mark.parametrize("driver_class, names", [
+    (MacOSComputerDriver, ["ax_press", "cg_post_to_pid", "cg_hid_tagged"]),
+    (WindowsComputerDriver, ["win32_post_message", "win32_send_input"]),
+])
+def test_layout_change_refuses_actions_of_the_older_frame(driver_class, names):
+    """macOS and Windows refuse an action when the displays changed after its screenshot."""
+    driver = driver_class()
+    displays = MockComputerDriver().list_displays()
+    driver.list_displays = lambda: list(displays)
+    delivered = []
+
+    class Chain:
+        def execute_monotonic_chain(self, rungs):
+            delivered.append([name for name, _ in rungs])
+            return ActionResult(success=True, message="sent")
+
+    driver.actionability = Chain()
+    driver._sync_layout_fence()
+    first = driver.fence.current_generation
+    click = ComputerAction(verb="click", point=NormPoint(1, 1), generation_id=first)
+
+    assert driver.execute_action(click).message == "sent"
+    unknown = driver.execute_action(ComputerAction(verb="click", display_id="nope"))
+    assert (unknown.message, unknown.stale_fence) == ("unknown_display:nope", True)
+
+    displays[0] = replace(displays[0], width_pt=1000.0)
+    changed = driver.execute_action(click)
+    assert (changed.message, changed.blocked_reason) == ("display_layout_changed", "stale_fence")
+    assert driver.fence.current_generation == first + 1
+    assert driver.execute_action(click).message == "stale_generation_id"
+
+    displays[0] = replace(displays[0], width_pt=900.0)
+    driver._sync_layout_fence()
+    assert driver.fence.current_generation == first + 2
+    assert delivered == [names]

@@ -207,3 +207,21 @@ describe('createTool', () => {
     expect(schema.function.parameters.properties.input.type).toBe('string');
   });
 });
+
+describe('toOpenAITool()', () => {
+  const own = (schema: () => any) => Object.assign(new CalculatorTool(), { getSchema: schema }).toOpenAITool().function;
+
+  it('uses an overridden getSchema()', () => {
+    const custom = { name: 'calculator', description: 'Mine', parameters: { type: 'object', properties: {} } };
+    expect(own(() => ({ type: 'function', function: custom }))).toBe(custom);
+  });
+
+  it('ignores one in another format or for another name: the call could not find the tool', () => {
+    for (const schema of [
+      { name: 'calculator', input_schema: {} },
+      { type: 'function', function: { name: 'other', parameters: {} } },
+    ]) {
+      expect(own(() => schema)).toMatchObject({ name: 'calculator', parameters: { required: ['expression'] } });
+    }
+  });
+});

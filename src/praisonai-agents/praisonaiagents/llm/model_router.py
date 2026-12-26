@@ -94,6 +94,18 @@ class ModelRouter:
         ),
         
         # Mid-tier models for moderate complexity
+        # gpt-4o and gpt-4o-mini stay listed until OpenAI retires them on 2027-01-14.
+        # Selection never prefers them: gpt-6.2-sol and gpt-6-luna come first, cost
+        # less and cover the same tiers.
+        ModelProfile(
+            name="gpt-6.2-sol",
+            provider="openai",
+            complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
+            cost_per_1k_tokens=0.006,  # Average of $0.002 input, $0.01 output ($2/$10 per 1M)
+            strengths=["reasoning", "code-generation", "general-purpose"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1050000
+        ),
         ModelProfile(
             name="gpt-4o",
             provider="openai",

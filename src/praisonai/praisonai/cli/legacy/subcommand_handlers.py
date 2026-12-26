@@ -1143,7 +1143,7 @@ def handle_research_command(self, query: str, model: str = None, verbose: bool =
     
     Args:
         query: Research query/topic
-        model: Model for deep research (optional, defaults to o4-mini-deep-research)
+        model: Model for deep research (optional, defaults to DeepResearchAgent.DEFAULT_OPENAI_MODEL)
         verbose: Enable verbose output (default: False)
         save: Save output to file (default: False)
         query_rewrite: Rewrite query before research (default: False)
@@ -1170,9 +1170,10 @@ def handle_research_command(self, query: str, model: str = None, verbose: bool =
         print("[bold green]Starting Deep Research...[/bold green]")
         print(f"Query: {query}")
         
-        # Default model if not specified
+        # The gathering agent below uses the SDK default unless a model was named
+        requested_model = model
         if not model:
-            model = "o4-mini-deep-research"
+            model = DeepResearchAgent.DEFAULT_OPENAI_MODEL
         
         print(f"Model: {model}")
         
@@ -1225,7 +1226,7 @@ def handle_research_command(self, query: str, model: str = None, verbose: bool =
                 goal="Gather relevant information using available tools",
                 backstory="You are an expert at using tools to gather information for research.",
                 tools=tools_list,
-                llm=_resolve_legacy_cli_model(model),
+                llm=_resolve_legacy_cli_model(requested_model),
                 output="minimal"
             )
             

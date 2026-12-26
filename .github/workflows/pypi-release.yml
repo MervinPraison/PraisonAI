@@ -723,6 +723,48 @@ jobs:
             sleep "$INTERVAL"
           done
 
+      # The small packages use what this praisonaiagents release adds, so an
+      # upgrade of one of them must not keep an older core. The wrapper gets
+      # the same minimum from bump_and_release.py.
+      - name: Raise the praisonaiagents minimum of the small packages
+        if: inputs.dry_run != true
+        env:
+          AGENTS_VERSION: ${{ steps.versions.outputs.agents_version }}
+          FLAGS: ${{ toJSON(steps.pypi_exists.outputs) }}
+        run: |
+          set -euo pipefail
+          python <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          def version(text):
+              return tuple(int(part) for part in re.findall(r"[0-9]+", text))
+          minimum = os.environ["AGENTS_VERSION"]
+          flags = json.loads(os.environ["FLAGS"])
+          # On a re-run after the core was published, its version is not in this
+          # checkout yet, and `uv lock` takes the core from here.
+          core = Path("src/praisonai-agents/pyproject.toml")
+          content = core.read_text()
+          found = re.search(r'^version = "([^"]+)"', content, re.M)
+          if flags.get("skip_agents") == "true" and version(found[1]) < version(minimum):
+              core.write_text(content.replace(found[0], f'version = "{minimum}"', 1))
+          for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
+              if flags.get(f"skip_{name}") == "true":
+                  continue
+              pyproject = Path(f"src/praisonai-{name}/pyproject.toml")
+              content = pyproject.read_text()
+              found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
+              if not found:
+                  raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
+              if version(found[1]) < version(minimum):
+                  pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
+                  # A README that states the minimum is also the package's page on PyPI.
+                  readme = pyproject.with_name("README.md")
+                  text = readme.read_text()
+                  readme.write_text(text.replace(f"`praisonaiagents>={found[1]}`", f"`praisonaiagents>={minimum}`"))
+          PY
+
       - name: Publish praisonai-code
         if: >-
           inputs.dry_run != true &&

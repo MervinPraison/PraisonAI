@@ -11,7 +11,8 @@ the connection-acquisition strategy.
 import logging
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from typing import Iterator
 
 from .base import validate_identifier
@@ -52,7 +53,11 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
         validate_identifier(table_prefix, "table_prefix")
         self.table_prefix = table_prefix
         self._check_same_thread = check_same_thread
-        self._local = threading.local()
+        # Each connection to ":memory:" is a database of its own, so all threads
+        # share one there and take turns.
+        in_memory = path == ":memory:"
+        self._local = SimpleNamespace() if in_memory else threading.local()
+        self._turn = threading.RLock() if in_memory else nullcontext()
         # Track every thread-local connection so close() can drain them all.
         # threading.local() is per-thread by definition, so without this the
         # caller thread's close() would leak every other worker's connection
@@ -64,7 +69,7 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
             self._create_tables(self._get_conn())
     
     def _get_conn(self) -> sqlite3.Connection:
-        """Get thread-local connection."""
+        """Get this thread's connection (in memory: the one all threads share)."""
         if not hasattr(self._local, "conn") or self._local.conn is None:
             conn = sqlite3.connect(
                 self.path,
@@ -84,12 +89,13 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
         Rolls back any uncommitted transaction if an exception escapes so the
         persistent connection is not left in a stale, partially-applied state.
         """
-        conn = self._get_conn()
-        try:
-            yield conn
-        except Exception:
-            conn.rollback()
-            raise
+        with self._turn:
+            conn = self._get_conn()
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
     
     def close(self) -> None:
         """Close the store, draining every thread's connection.

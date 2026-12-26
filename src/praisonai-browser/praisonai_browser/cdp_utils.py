@@ -9,7 +9,7 @@ These mirror Antigravity's browser tools:
 - execute_js / execute_browser_javascript
 
 Usage:
-    from praisonai.browser.cdp_utils import (
+    from praisonai_browser.cdp_utils import (
         get_pages, get_dom, read_page, get_console, execute_js
     )
 """

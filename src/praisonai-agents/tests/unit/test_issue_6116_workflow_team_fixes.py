@@ -8,6 +8,12 @@ from praisonaiagents.workflows import loop, parallel
 from praisonaiagents.workflows.workflows import WorkflowStepError
 
 
+@pytest.fixture
+def no_backoff(monkeypatch):
+    """Failing steps are still retried, without the 1 + 2 + 4 s in between."""
+    monkeypatch.setattr("praisonaiagents.workflows.workflows.time.sleep", lambda seconds: None)
+
+
 async def _fetch(ctx):
     await asyncio.sleep(0)
     return StepResult(output="real result")
@@ -29,7 +35,7 @@ def test_async_handler_awaited_in_astart():
     assert r["output"] == "next saw: real result"
 
 
-def test_failed_parallel_branch_error_surfaces():
+def test_failed_parallel_branch_error_surfaces(no_backoff):
     def ok(ctx):
         return StepResult(output="a")
 
@@ -42,7 +48,7 @@ def test_failed_parallel_branch_error_surfaces():
     assert r["output"] is None
 
 
-def test_failed_run_does_not_expose_previous_output():
+def test_failed_run_does_not_expose_previous_output(no_backoff):
     def prep(ctx):
         return StepResult(output="x")
 

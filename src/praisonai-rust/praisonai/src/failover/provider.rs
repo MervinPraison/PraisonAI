@@ -10,8 +10,8 @@ use futures::StreamExt;
 use super::{AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus};
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{
-    has_base_url, jittered, native_provider, text_of, LlmConfig, LlmEvent, LlmEventStream,
-    LlmProvider, LlmRequest, LlmResponse, Message, OpenAiProvider, MAX_RETRY_AFTER,
+    jittered, provider_of, text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, Message, MAX_RETRY_AFTER,
 };
 use crate::sync::catch_panic;
 use crate::tools::ToolDefinition;
@@ -63,7 +63,8 @@ use crate::tools::ToolDefinition;
 ///
 /// [`model`](LlmProvider::model) is always the model of the first provider,
 /// also while another one answers. Prompts are sized by it, so a backup with a
-/// smaller context window can fail with `ContextLength`.
+/// smaller context window can fail with `ContextLength`. If providers take turns,
+/// put the one with the smallest window first.
 pub struct FailoverProvider {
     model: String,
     providers: Vec<(String, Arc<dyn LlmProvider>)>,
@@ -105,12 +106,16 @@ impl FailoverProvider {
         Self::with_config(providers, FailoverConfig::default())
     }
 
-    /// Use `providers` in this order. In [`status`](Self::status) they are
-    /// named by their model, numbered where that is not unique.
+    /// Use `providers` in this order, or in turns with
+    /// [`rotate_on_success`](FailoverConfig::rotate_on_success). In
+    /// [`status`](Self::status) they are named by their model, numbered where
+    /// that is not unique.
     pub fn with_config(
         providers: Vec<Arc<dyn LlmProvider>>,
         config: FailoverConfig,
     ) -> Result<Self> {
+        // Only equals take turns. They still start in this order.
+        let take_turns = config.rotate_on_success;
         let mut manager = FailoverManager::new(config);
         let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
         for (position, provider) in providers.into_iter().enumerate() {
@@ -121,7 +126,10 @@ impl FailoverProvider {
                 name = format!("{model} #{number}");
                 number += 1;
             }
-            let priority = i32::try_from(position).unwrap_or(i32::MAX);
+            let priority = match take_turns {
+                true => 0,
+                false => i32::try_from(position).unwrap_or(i32::MAX),
+            };
             let profile = AuthProfile::new(name.clone(), "custom", "")
                 .model(model)
                 .priority(priority);
@@ -142,6 +150,9 @@ impl FailoverProvider {
     ///
     /// With a base URL, a profile is for an OpenAI-compatible server. Without
     /// one, `openai`, `anthropic` and `gemini` (or `google`) use their own APIs.
+    /// At OpenAI itself its own models use the Responses API, as with
+    /// [`provider_for`](crate::llm::provider_for). For Chat Completions, give
+    /// [`OpenAiProvider`](crate::llm::OpenAiProvider)s to [`new`](Self::new).
     /// Any other provider needs a base URL, so that its key is not sent to OpenAI.
     /// `OPENAI_BASE_URL` is for `openai` profiles only, for the same reason.
     pub fn from_profiles(manager: FailoverManager, base: LlmConfig) -> Result<Self> {
@@ -155,18 +166,13 @@ impl FailoverProvider {
                 config.base_url = Some(url.clone());
             }
             let vendor = profile.provider.as_str();
-            let provider: Arc<dyn LlmProvider> =
-                if has_base_url(&config) || vendor.eq_ignore_ascii_case("openai") {
-                    Arc::new(OpenAiProvider::new(config))
-                } else if let Some(native) = native_provider(vendor, &config) {
-                    native
-                } else {
-                    return Err(Error::config(format!(
-                        "failover profile {:?} is for provider {vendor:?}: set the base_url of \
-                         its OpenAI-compatible API",
-                        profile.name
-                    )));
-                };
+            let provider = provider_of(vendor, config).ok_or_else(|| {
+                Error::config(format!(
+                    "failover profile {:?} is for provider {vendor:?}: set the base_url of \
+                     its OpenAI-compatible API",
+                    profile.name
+                ))
+            })?;
             named.push((profile.name.clone(), provider));
         }
         Self::build(manager, named)
@@ -177,12 +183,14 @@ impl FailoverProvider {
         providers: Vec<(String, Arc<dyn LlmProvider>)>,
     ) -> Result<Self> {
         manager.config.validate()?;
-        // Both lists are in order of priority.
+        // Both lists are in the same order. That is not always the order of
+        // priority, which may have been changed through `get_profile_mut`.
         let first = manager
             .list_profiles()
             .iter()
             .zip(&providers)
-            .find(|(profile, _)| profile.status != ProviderStatus::Disabled);
+            .filter(|(profile, _)| profile.status != ProviderStatus::Disabled)
+            .min_by_key(|(profile, _)| profile.priority);
         let Some((_, (_, first))) = first else {
             return Err(Error::config(
                 "failover needs at least one enabled provider",
@@ -246,6 +254,8 @@ impl FailoverProvider {
                     Err(error) => error,
                 };
                 if !is_worth_switching(&error) {
+                    // Or one that refuses would keep its turn for good.
+                    lock(&self.manager).end_turn();
                     return Err(all_failed(failed, name, error));
                 }
                 note_failure(&self.manager, &name, &error);
@@ -438,7 +448,8 @@ impl LlmProvider for FailoverProvider {
         Ok(Box::pin(events.inspect(move |event| match event {
             Ok(LlmEvent::Completed(_)) => note_success(&manager, &name, started),
             Err(error) if is_worth_switching(error) => note_failure(&manager, &name, error),
-            _ => {}
+            Err(_) => lock(&manager).end_turn(),
+            Ok(_) => {}
         })))
     }
 
@@ -466,7 +477,7 @@ impl LlmProvider for FailoverProvider {
 mod tests {
     use super::*;
     use crate::llm::test_server::{Reply, TestServer};
-    use crate::llm::{MockLlmProvider, OutputSchema};
+    use crate::llm::{MockLlmProvider, OpenAiProvider, OutputSchema};
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
     use LlmErrorKind::*;
@@ -793,6 +804,25 @@ mod tests {
         assert!(requests[1].head.contains("bearer sk-second"));
     }
 
+    #[tokio::test]
+    async fn providers_take_turns_when_asked_to() {
+        for (rotate, expected) in [(true, ["a", "b", "a"]), (false, ["a", "a", "a"])] {
+            let providers = ["a", "b"].map(|name| {
+                let provider = MockLlmProvider::new();
+                (0..3).for_each(|_| provider.add_response(name));
+                Arc::new(provider) as Arc<dyn LlmProvider>
+            });
+            let config = one_pass().rotate_on_success(rotate);
+            let pool = FailoverProvider::with_config(providers.into(), config).unwrap();
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                let reply = pool.chat(&[Message::user("Hi")], None).await.unwrap();
+                answers.push(reply.content);
+            }
+            assert_eq!(answers, expected);
+        }
+    }
+
     #[test]
     fn unusable_setups_are_refused() {
         assert!(FailoverProvider::new(vec![]).is_err());
@@ -811,6 +841,27 @@ mod tests {
         off.status = ProviderStatus::Disabled;
         assert!(build(off).is_err());
         assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_the_turn() {
+        let (pool, mocks) = pool(2, one_pass().rotate_on_success(true));
+        mocks[0].add_error(failure(ContentFilter));
+        assert!(ask(&pool).await.is_err());
+        ask(&pool).await.unwrap();
+        assert_eq!(calls(&mocks), [1, 1]);
+    }
+
+    #[test]
+    fn the_model_is_that_of_the_best_priority() {
+        let mut manager = FailoverManager::default();
+        for (name, priority) in [("small", 1), ("big", 2)] {
+            let profile = AuthProfile::new(name, "openai", "k").model(name);
+            manager.add_profile(profile.priority(priority));
+        }
+        manager.get_profile_mut("big").unwrap().priority = 0;
+        let pool = FailoverProvider::from_profiles(manager, LlmConfig::new("m")).unwrap();
+        assert_eq!(pool.model(), "big");
     }
 
     /// Told by the key that each asks for, so nothing is sent.

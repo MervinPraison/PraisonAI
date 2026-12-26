@@ -20,6 +20,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import re
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
@@ -473,6 +474,18 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     return param_descriptions
 
 
+def _refused_by_openai(function: Any) -> Optional[str]:
+    """Why OpenAI would refuse the whole request over this declared tool, or None."""
+    if not isinstance(function, dict):
+        return None
+    name, parameters = function.get("name"), function.get("parameters")
+    if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        return "its name may only have letters, digits, '_' and '-', up to 64 of them"
+    if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
+        return 'its parameters must be a JSON schema with "type": "object"'
+    return None
+
+
 def build_tool_definition(
     func: Callable,
     function_name: Optional[str] = None,
@@ -496,6 +509,27 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
+    # Use the declared schema when the tool supplies a distinct name or computes
+    # its schema at runtime instead of exposing the wrapped function signature.
+    if (
+        not inspect.isclass(func)
+        and hasattr(func, "get_schema")
+        and (
+            getattr(func, "name", None) != getattr(func, "__name__", None)
+            or _has_dynamic_tool_schema((func,))
+        )
+    ):
+        tool_def = func.get_schema()
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            logger.warning("Tool %r is not offered to the model: %s.", getattr(func, "name", None), problem)
+            return None
+        if fix_array_items and isinstance(function, dict):
+            parameters = fix_array_schemas(function.get("parameters"))
+            tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
+        return tool_def
+
     # Unwrap Langchain and CrewAI tool classes
     if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
         original_func = func
@@ -621,7 +655,63 @@ def _callable_fingerprint(tool: Any) -> str:
         sig = ""
     name = getattr(tool, "__qualname__", None) or type(tool).__qualname__
     doc = inspect.getdoc(tool) or ""
+    if hasattr(tool, "get_schema"):  # instances of one tool class can differ
+        doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
+
+
+def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
+    """Whether a tool derives its advertised schema from live state."""
+    return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
+
+
+def _tool_availability(tool: Any) -> Tuple[bool, Any]:
+    """Ask ``tool`` whether it can run now (``ToolAvailabilityProtocol``): ``(available, reason)``.
+
+    An object without a check, or a class, is available. A check that raises means unavailable.
+    """
+    check = getattr(tool, "check_availability", None)
+    if not callable(check) or isinstance(tool, type):
+        return True, None
+    try:
+        result = check()
+        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
+        return bool(available), reason
+    except Exception as e:
+        return False, f"availability check failed: {e}"
+
+
+def _is_tool_available(tool: Any, find: Optional[_cabc.Callable[[str], Any]] = None) -> bool:
+    """Whether to offer ``tool`` to the model now (``ToolAvailabilityProtocol``).
+
+    ``find`` returns the tool that a name stands for, or None.
+    """
+    if isinstance(tool, str) and find is not None:
+        tool = find(tool)
+    available, reason = _tool_availability(tool)
+    if not available:
+        logger.info("Tool %r is not offered to the model: %s", getattr(tool, "name", tool), reason)
+    return available
+
+
+def _settle_tool_choice(params: Dict[str, Any]) -> None:
+    """Keep only a ``tool_choice`` in request ``params`` that fits its formatted ``tools``.
+
+    Providers reject a choice without tools, or of a function that is not among
+    them, for example because it is not available now.
+    """
+    tools, choice = params.get("tools"), params.get("tool_choice")
+    if not tools:
+        params.pop("tool_choice", None)
+    elif isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        # Chat Completions nests the name under "function", Responses and Anthropic do not.
+        name, *offered = [
+            (entry["function"] if isinstance(entry.get("function"), dict) else entry).get("name")
+            for entry in (choice, *(tool for tool in tools if isinstance(tool, dict)))
+        ]
+        if name not in offered:
+            logger.warning("tool_choice names %r, which is not offered to the model; using 'auto'", name)
+            params["tool_choice"] = "auto"
 
 
 def tools_cache_key(tools: Any) -> str:

@@ -78,7 +78,7 @@ For bots, gateway, batch, observability sinks, and the wrapper-resident commands
 above, install the full wrapper: `pip install praisonai`.
 
 Completed C7 steps:
-- `praisonai_code._registry` — vendored plugin registry (no wrapper import)
+- `praisonai_code._registry` — alias of the core plugin registry (no wrapper import)
 - `praisonai_code._version` / `runtime/descriptor.py` — version from `praisonai-code`
 - `praisonai_code.__main__` + `praisonai-code` console script — standalone entry
 - `praisonai_code._logging` — CLI logging without wrapper dependency

@@ -133,7 +133,7 @@ export function praisonaiRoot() {
 }
 
 /**
- * The budgets. TWO numbers, because the build emits two populations of chunk
+ * The budgets. Several numbers, because the build emits populations of chunk
  * and they are paid for at different moments.
  *
  * SHELL_BUDGET_BYTES covers the entry chunk plus every chunk in its STATIC
@@ -210,11 +210,32 @@ export function praisonaiRoot() {
  * 1750 onto an unrelated open PR in reaction to a red check (reverted, see
  * #4873), and the 1700 above -- so the bar is a measurement, not a round number.
  *
- * `tools/depgraph.test.mjs` pins both values; `bundle.test.mjs` proves each
- * can fail, and that neither is the other in disguise.
+ * Lowered to 420kB for praisonai 1.12, by the same two bounds. `ai` and what it
+ * is built from left the bundle, because praisonai no longer names it inside an
+ * `import()`: it only drives provider packages that a phone cannot load. The
+ * `openai` client left too: praisonai sends chat requests itself, and only its
+ * error classes remain. Measured: 354.8kB, so the floor is 384.8 and the lid
+ * 454.8.
+ *
+ * Split in two for praisonai 1.13. Up to 1.12 "everything lazy" and "what
+ * whoever picks the engine waits for" were nearly one number: 353.5kB and
+ * 305.5kB. 1.13 keeps features (saved memory, documents, evaluation, hosted
+ * agents) in ~100 files of their own, each fetched when an agent first uses
+ * it. The engine got smaller, 287.1kB, and the sum grew to 634.9kB. The sum
+ * alone would now let the engine double as long as the rest shrank. So:
+ *
+ * ENGINE_BUDGET_BYTES is the most one `import()` from the shell may fetch: the
+ * wait. 340kB: 287.1 + 30 is the floor, 287.1 + 100 the lid, as above.
+ *
+ * LAZY_BUDGET_BYTES stays the ceiling on the sum, which is what the app's
+ * download grows by. 700kB, by the same bounds: floor 664.9, lid 734.9.
+ *
+ * `tools/depgraph.test.mjs` pins the values; `bundle.test.mjs` proves each
+ * can fail, and that none is another in disguise.
  */
 export const SHELL_BUDGET_BYTES = 400 * 1024;
-export const LAZY_BUDGET_BYTES = 1000 * 1024;
+export const ENGINE_BUDGET_BYTES = 340 * 1024;
+export const LAZY_BUDGET_BYTES = 700 * 1024;
 
 /**
  * Every bare (non-relative) import esbuild could not resolve.
@@ -422,6 +443,24 @@ export function eagerChunks(metafile, entryPath) {
   return seen;
 }
 
+/**
+ * The most bytes one `import()` in the shell fetches beyond the shell: its
+ * chunk and what that chunk imports statically. The wait when someone picks
+ * the engine.
+ */
+export function largestLazyLoad(metafile, eager) {
+  const outputs = new Map(Object.entries(metafile.outputs).map(([path, out]) => [path.split("/").pop(), out]));
+  let largest = 0;
+  for (const name of eager) {
+    for (const { kind, path } of outputs.get(name)?.imports ?? []) {
+      if (kind !== "dynamic-import") continue;
+      const load = [...eagerChunks(metafile, path)].filter((chunk) => !eager.has(chunk));
+      largest = Math.max(largest, load.reduce((sum, chunk) => sum + outputs.get(chunk).bytes, 0));
+    }
+  }
+  return largest;
+}
+
 /** Marks a resolution the plugin below started itself, so it lets it through. */
 const PROBE = Symbol("resolve-probe");
 /** This package: where bare imports are resolved from FIRST (see the plugin). */
@@ -529,6 +568,7 @@ export async function bundle({
   const lazyBytes = chunks
     .filter((c) => !eagerNames.has(c.name))
     .reduce((a, c) => a + c.bytes, 0);
+  const engineBytes = largestLazyLoad(result.metafile, eagerNames);
 
   // The ENTRY chunk's text, for the source-level checks: a top-level
   // process.env read is only import-time fatal in a chunk that loads at
@@ -610,7 +650,7 @@ export async function bundle({
       `    dependencies so they are bundled, or stop importing them.`,
     );
   }
-  // TWO budgets, because the two populations are paid at different moments.
+  // Separate budgets, because the populations are paid at different moments.
   // Folding them into one number would either let the shell grow behind a
   // lazy allowance or refuse a lazily-loaded engine for being big, and both
   // of those are the wrong answer.
@@ -621,6 +661,14 @@ export async function bundle({
       `    fetched and parsed before the first frame, on every cold start.`,
     );
   }
+  if (engineBytes > ENGINE_BUDGET_BYTES) {
+    problems.push(
+      `one import() in the shell fetches ${(engineBytes / 1024).toFixed(1)}kB, over the ` +
+      `${(ENGINE_BUDGET_BYTES / 1024).toFixed(0)}kB engine budget.\n` +
+      `    Whoever picks the engine waits for all of it. Put what few agents use\n` +
+      `    behind an import() of its own.`,
+    );
+  }
   if (lazyBytes > LAZY_BUDGET_BYTES) {
     problems.push(
       `chunks behind an import() total ${(lazyBytes / 1024).toFixed(1)}kB, over the ` +
@@ -629,7 +677,7 @@ export async function bundle({
   }
 
   return {
-    bytes, shellBytes, lazyBytes, chunks, eager: eagerNames,
+    bytes, shellBytes, engineBytes, lazyBytes, chunks, eager: eagerNames,
     bare, forbidden, fatal, lazy, cliStatic, unresolved, processReads,
     problems, metafile: result.metafile, code,
   };
@@ -648,7 +696,8 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
   }
   console.log(
     `bundle: shell ${(report.shellBytes / 1024).toFixed(1)}kB of ` +
-    `${(SHELL_BUDGET_BYTES / 1024).toFixed(0)}kB, lazy ${(report.lazyBytes / 1024).toFixed(1)}kB of ` +
+    `${(SHELL_BUDGET_BYTES / 1024).toFixed(0)}kB, engine ${(report.engineBytes / 1024).toFixed(1)}kB of ` +
+    `${(ENGINE_BUDGET_BYTES / 1024).toFixed(0)}kB, lazy ${(report.lazyBytes / 1024).toFixed(1)}kB of ` +
     `${(LAZY_BUDGET_BYTES / 1024).toFixed(0)}kB, ${report.chunks.length} chunks, ` +
     `${report.bare.length} external`,
   );

@@ -540,7 +540,7 @@ Build and quality-check instruction datasets, protocol-driven and YAML-configura
 ```bash
 # Synthesize from a teacher LLM (recipe + diversity axes, JSON mode, dedup, resumable offsets)
 praisonai-train generate --config generate.yaml
-praisonai-train generate -r tamil -d gpt-4o -n 1000 -o data/tamil.jsonl
+praisonai-train generate -r tamil -d gpt-6-luna -n 1000 -o data/tamil.jsonl
 
 # Quality-check / filter (dedup, boilerplate & refusal, script purity, diversity metrics)
 praisonai-train validate data/tamil.jsonl --out data/clean.jsonl
@@ -619,7 +619,7 @@ cd src/praisonai-train
 PYTHONPATH="../praisonai-agents:." python -m pytest tests/unit/train -q
 
 # Import-direction gate (train must not import the wrapper)
-bash ../../scripts/check_c10_train_imports.sh
+bash ../../scripts/check_c10_c14_imports.sh train
 ```
 
 Boundary details: `src/praisonai/tests/PRAISONAI_TRAIN_MANIFEST.md`.

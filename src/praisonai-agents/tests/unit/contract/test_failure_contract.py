@@ -383,3 +383,24 @@ def test_finished_output_marked_in_progress_is_accepted(server, monkeypatch, mod
         assert turn.error is not None and not ran
     else:
         assert (turn.text, turn.error, ran) == ("hello", None, ["x"])
+
+
+@pytest.mark.parametrize("retry,sent", [({}, 2), ({"retry": False}, 1)], ids=["default", "off"])
+@pytest.mark.parametrize("at", [0, 1], ids=["first", "after_tool"])
+@pytest.mark.parametrize("client_call", ["chat", "achat"])
+def test_a_streamed_responses_request_on_litellm_is_repeated(server, monkeypatch, client_call, at, retry, sent):
+    pytest.importorskip("litellm")
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _agent("native_chat", server, monkeypatch, fallbacks=False, base_url=server, api_key="sk-local-fake",
+                   tools=[lookup] if at else [], **retry)
+    monkeypatch.setattr(agent, client_call, partial(getattr(agent, client_call), stream=True))
+    turn = _turn(agent, client_call, _once(_status(503), at=at), "go")
+    assert (turn.text or None) == (None if retry else "hello")
+    assert [(path, bool(req.get("stream"))) for path, req in REQUESTS] == [("/responses", True)] * (at + sent)
+    assert len(ran) == at

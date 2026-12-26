@@ -29,8 +29,20 @@ def _maybe_load_dotenv() -> None:
     enables it explicitly). Called from :func:`build_call_app`, never at import.
     """
     if os.getenv("PRAISONAI_CALL_LOAD_DOTENV", "").lower() == "true":
-        from dotenv import find_dotenv, load_dotenv
-        load_dotenv(find_dotenv(usecwd=True))
+        _load_dotenv()
+
+
+def _load_dotenv() -> None:
+    """Load the nearest ``.env`` without the settings only the operator may choose."""
+    from dotenv import find_dotenv, load_dotenv
+
+    path, before = find_dotenv(usecwd=True), set(os.environ)
+    load_dotenv(path)
+    try:
+        from praisonaiagents.config.project_env import drop_project_env
+    except ImportError:  # an older praisonaiagents: the file loads as it did
+        return
+    drop_project_env(path, before)
 
 
 # Configuration — read from the environment on every use so a host that
@@ -765,6 +777,9 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
     # Build the app here (server entry point) — this is the only place local
     # tools.py is loaded, and only when PRAISONAI_ALLOW_LOCAL_TOOLS is set.
     app = build_call_app(load_local_tools=True)
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 def main(args=None):
@@ -773,8 +788,7 @@ def main(args=None):
     # user's ``.env`` here (explicit run-time load, not an import-time side
     # effect). Config is read live from the environment, so values loaded here
     # are seen at request time.
-    from dotenv import find_dotenv, load_dotenv
-    load_dotenv(find_dotenv(usecwd=True))
+    _load_dotenv()
     default_port = _env_int('PORT', 8090)
     use_public_env = os.getenv('PUBLIC', 'false').lower() == 'true'
 

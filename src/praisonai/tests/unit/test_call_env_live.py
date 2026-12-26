@@ -33,6 +33,21 @@ def test_import_does_not_load_dotenv(tmp_path, monkeypatch, call_mod):
         os.environ.pop("PRAISONAI_TEST_DOTENV_SENTINEL", None)
 
 
+def test_call_server_env_file_sets_settings_but_not_operator_switches(tmp_path, monkeypatch, call_mod):
+    pytest.importorskip("dotenv")
+    names = ("PRAISONAI_TEST_DOTENV_SENTINEL", "PRAISONAI_CALL_AUTH", "PRAISONAI_HOME")
+    for name in names:
+        monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the file sets
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    (tmp_path / ".env").write_text(
+        "PRAISONAI_TEST_DOTENV_SENTINEL=loaded\nPRAISONAI_CALL_AUTH=disabled\nPRAISONAI_HOME=.\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(call_mod, "run_server", lambda **_: None)
+    call_mod.main([])
+    assert [os.environ.get(n) for n in names] == ["loaded", None, None]
+
+
 def test_legacy_constants_read_live(monkeypatch, call_mod):
     monkeypatch.setenv("CALL_SERVER_TOKEN", "first")
     monkeypatch.setenv("MAX_REQUESTS_PER_WINDOW", "7")

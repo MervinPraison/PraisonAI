@@ -266,6 +266,8 @@ Your response:"""
                 response = self.llm.invoke(prompt)
             elif hasattr(self.llm, '__call__'):
                 response = self.llm(prompt)
+            elif hasattr(self.llm, 'chat'):
+                response = self.llm.chat(prompt, temperature=0.1)
             else:
                 return False, "Invalid LLM instance"
             

@@ -83,6 +83,7 @@ pub mod telemetry;
 pub mod thinking;
 pub mod tools;
 pub mod trace;
+mod values;
 pub mod workflows;
 
 // Parity module - Python SDK feature parity

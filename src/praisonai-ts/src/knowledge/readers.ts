@@ -1,8 +1,8 @@
 /**
  * Document Readers - Parse various document formats
  * 
- * Provides readers for text, markdown, PDF, HTML, and code files.
- * Uses lazy loading for heavy parsers (PDF).
+ * Provides readers for text, markdown, PDF, HTML, Word, Excel, PowerPoint and code files.
+ * The parsers for PDF and Office files are loaded on first use.
  * 
  * @example
  * ```typescript
@@ -13,6 +13,7 @@
  * ```
  */
 
+import { optionalImport } from '../utils/optional-import';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -53,11 +54,10 @@ export interface Reader {
     parse(content: string, source?: string): ParsedDocument;
 }
 
-/**
- * TextReader - Plain text files
- */
-export class TextReader implements Reader {
-    extensions = ['txt', 'text'];
+/** A reader of files that hold text. */
+abstract class TextFileReader implements Reader {
+    abstract extensions: string[];
+    abstract parse(content: string, source?: string): ParsedDocument;
 
     async read(path: string): Promise<ParsedDocument> {
         // Lazy load fs
@@ -67,6 +67,13 @@ export class TextReader implements Reader {
         const content = await fs.readFile(path, 'utf-8');
         return this.parse(content, path);
     }
+}
+
+/**
+ * TextReader - Plain text files
+ */
+export class TextReader extends TextFileReader {
+    extensions = ['txt', 'text'];
 
     parse(content: string, source?: string): ParsedDocument {
         const lines = content.split('\n');
@@ -136,19 +143,45 @@ function findFencedCode(lines: string[]): { isCode: boolean[]; codeText: Map<num
     return { isCode, codeText };
 }
 
+interface MarkdownLink { start: number; end: number; text: string; target: string }
+
+/** What `/\[([^\]]+)\]\(([^)]+)\)/g` finds, in one pass also when many brackets are left open. */
+function findLinks(content: string): MarkdownLink[] {
+    const links: MarkdownLink[] = [];
+    let start = content.indexOf('[');
+    while (start >= 0) {
+        const close = content.indexOf(']', start + 1);
+        if (close < 0) break;
+        let next = close + 1; // No bracket before `close` can do better than this one
+        if (close > start + 1 && content[close + 1] === '(') {
+            const end = content.indexOf(')', close + 2);
+            if (end < 0) break;
+            if (end > close + 2) {
+                links.push({ start, end: end + 1, text: content.slice(start + 1, close), target: content.slice(close + 2, end) });
+                next = end + 1;
+            }
+        }
+        start = content.indexOf('[', next);
+    }
+    return links;
+}
+
+/** Leave the text of each link. */
+function withoutLinks(content: string): string {
+    let kept = '';
+    let from = 0;
+    for (const { start, end, text } of findLinks(content)) {
+        kept += content.slice(from, start) + text;
+        from = end;
+    }
+    return kept + content.slice(from);
+}
+
 /**
  * MarkdownReader - Markdown files
  */
-export class MarkdownReader implements Reader {
+export class MarkdownReader extends TextFileReader {
     extensions = ['md', 'markdown', 'mdx'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         content = content.replace(/^\uFEFF/, ''); // A byte order mark would hide a first-line fence or title
@@ -189,8 +222,7 @@ export class MarkdownReader implements Reader {
     }
 
     private extractLinks(content: string): string[] {
-        const matches = content.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g);
-        return Array.from(matches).map(m => m[2]);
+        return findLinks(content).map((link) => link.target);
     }
 
     private extractSections(lines: string[], isCode: boolean[]): Array<{ title?: string; content: string; level?: number }> {
@@ -241,15 +273,16 @@ export class MarkdownReader implements Reader {
     }
 
     private stripMarkdown(content: string): string {
-        return content
+        const text = content
             .replace(/^#{1,6}\s+/gm, '') // Headers
             .replace(/\*\*(.+?)\*\*/g, '$1') // Bold
             .replace(/\*(.+?)\*/g, '$1') // Italic
-            .replace(/`(.+?)`/g, '$1') // Inline code
-            .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // Links
+            .replace(/`(.+?)`/g, '$1'); // Inline code
+        return withoutLinks(text)
+            // The white space is taken once, with or without what follows it: many empty lines must not be read again for each of them.
             // `^` also matches inside \r\n, where `\s*` would remove the \n and join the lines
-            .replace(/(?<!\r(?=\n))^\s*[-*+]\s+/gm, '') // Lists
-            .replace(/(?<!\r(?=\n))^\s*\d+\.\s+/gm, '') // Numbered lists
+            .replace(/(?<!\r(?=\n))^\s*([-*+]\s+)?/gm, (all, mark) => (mark ? '' : all)) // Lists
+            .replace(/(?<!\r(?=\n))^\s*(\d+\.\s+)?/gm, (all, mark) => (mark ? '' : all)) // Numbered lists
             .replace(/^>\s+/gm, ''); // Blockquotes
     }
 }
@@ -257,16 +290,8 @@ export class MarkdownReader implements Reader {
 /**
  * HTMLReader - HTML files
  */
-export class HTMLReader implements Reader {
+export class HTMLReader extends TextFileReader {
     extensions = ['html', 'htm'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         const title = this.extractTitle(content) ?? source?.split('/').pop() ?? 'Untitled';
@@ -289,38 +314,76 @@ export class HTMLReader implements Reader {
     }
 
     private extractTitle(content: string): string | undefined {
-        const match = content.match(/<title>([^<]+)<\/title>/i);
-        return match?.[1];
+        const title = content.match(/<title(?:\s[^<>]*)?>([^<]+)<\/title>/i)?.[1];
+        return title && decodeEntities(title).replace(/\s+/g, ' ').trim();
     }
 
     private extractLinks(content: string): string[] {
-        const matches = content.matchAll(/href="([^"]+)"/g);
-        return Array.from(matches).map(m => m[1]);
+        const matches = content.matchAll(/\shref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi);
+        return Array.from(matches).map(m => decodeEntities(m[1] ?? m[2]));
     }
 
+    /** The text a reader sees: one line per block, table cells apart, scripts and markup left out. */
     private stripHTML(content: string): string {
-        return content
-            .replace(/<script[\s\S]*?<\/script>/gi, '')
-            .replace(/<style[\s\S]*?<\/style>/gi, '')
-            .replace(/<[^>]+>/g, ' ')
+        const text = withoutHidden(content)
             .replace(/\s+/g, ' ')
+            .replace(/<\/(?:td|th)\s*>/gi, ' | ')
+            .replace(/<\/?(?:p|div|section|article|header|footer|main|aside|nav|h[1-6]|ul|ol|table|blockquote|pre|figure|form|dl|title)\b[^<>]*>/gi, '\n\n')
+            .replace(/<(?:br|hr|li|tr|dt|dd|option)\b[^<>]*>/gi, '\n')
+            .replace(/<[/!?]?[a-z][^<>]*>/gi, ' ');
+        return decodeEntities(text)
+            .replace(/[^\S\n]+/g, ' ')
+            .replace(/ ?\n ?/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .replace(/ ([.,;:!?)])(?=\s|$)/g, '$1') // The space came from a closing tag
+            .replace(/(?: \|)+/g, (bars, at, all) => (/^(?:\n|$)/.test(all.slice(at + bars.length, at + bars.length + 1)) ? '' : bars)) // At the end of a line
             .trim();
     }
+}
+
+/** Remove comments and the elements whose content is not text. An element without an end goes to the end of the page. */
+function withoutHidden(html: string): string {
+    const start = /<!--|<(script|style|template|noscript|svg)(?=[\s>\/])/gi;
+    let kept = '';
+    let from = 0;
+    for (let found = start.exec(html); found; found = start.exec(html)) {
+        kept += `${html.slice(from, found.index)} `;
+        const end = found[1] ? new RegExp(`</${found[1]}\\s*>`, 'gi') : /-->/g;
+        end.lastIndex = start.lastIndex;
+        if (!end.exec(html)) return kept;
+        from = start.lastIndex = end.lastIndex;
+    }
+    return kept + html.slice(from);
+}
+
+const ENTITIES: Record<string, string> = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ', shy: '',
+    ndash: '\u2013', mdash: '\u2014', hellip: '\u2026', bull: '\u2022', middot: '\u00b7', lsquo: '\u2018', rsquo: '\u2019',
+    ldquo: '\u201c', rdquo: '\u201d', laquo: '\u00ab', raquo: '\u00bb', copy: '\u00a9', reg: '\u00ae', trade: '\u2122',
+    euro: '\u20ac', pound: '\u00a3', yen: '\u00a5', cent: '\u00a2', sect: '\u00a7', deg: '\u00b0', plusmn: '\u00b1',
+    times: '\u00d7', divide: '\u00f7', frac12: '\u00bd', micro: '\u00b5', szlig: '\u00df', aelig: '\u00e6', AElig: '\u00c6',
+    oslash: '\u00f8', Oslash: '\u00d8', rarr: '\u2192', larr: '\u2190',
+};
+const ACCENTS: Record<string, string> = {
+    grave: '\u0300', acute: '\u0301', circ: '\u0302', tilde: '\u0303', uml: '\u0308', ring: '\u030a', cedil: '\u0327',
+};
+
+function decodeEntities(text: string): string {
+    return text.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|([a-z][a-z0-9]{1,8}));/gi, (whole, hex, decimal, name) => {
+        if (name) {
+            const accent = /^([a-z])(grave|acute|circ|tilde|uml|ring|cedil)$/i.exec(name);
+            return ENTITIES[name] ?? (accent ? (accent[1] + ACCENTS[accent[2]]).normalize('NFC') : whole);
+        }
+        const code = hex ? parseInt(hex, 16) : Number(decimal);
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code).replace('\u00a0', ' ') : whole;
+    });
 }
 
 /**
  * CodeReader - Source code files
  */
-export class CodeReader implements Reader {
+export class CodeReader extends TextFileReader {
     extensions = ['ts', 'js', 'py', 'go', 'rs', 'java', 'cpp', 'c', 'rb', 'php'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         const title = source?.split('/').pop() ?? 'Untitled';
@@ -378,12 +441,38 @@ export class CodeReader implements Reader {
     }
 }
 
+type PdfText = { text: string; numpages: number };
+
+/** `pdf-parse` 1 is a function, 2 is a class. Both are asked for the text of all pages. */
+async function loadPdfParse(): Promise<(data: Uint8Array) => Promise<PdfText>> {
+    let loaded: any;
+    try {
+        // @ts-ignore - optional package. The main file of version 1 opens a test file when an ES module loads it.
+        loaded = await optionalImport('pdf-parse', () => import('pdf-parse/lib/pdf-parse.js'));
+    } catch {
+        // @ts-ignore - optional package
+        loaded = await optionalImport('pdf-parse', () => import('pdf-parse'), { neededBy: 'Reading a PDF' });
+    }
+    const PDFParse = loaded.PDFParse ?? loaded.default?.PDFParse;
+    // Version 1 cannot read a Buffer that is a part of a larger one
+    if (!PDFParse) return (data) => (loaded.default ?? loaded)(new Uint8Array(data));
+    return async (data) => {
+        const parser = new PDFParse({ data: new Uint8Array(data) });
+        try {
+            const { text, total } = await parser.getText({ pageJoiner: '' });
+            return { text, numpages: total };
+        } finally {
+            await parser.destroy();
+        }
+    };
+}
+
 /**
- * PDFReader - PDF files (lazy loads pdf-parse)
+ * PDFReader - PDF files (lazy loads the optional package pdf-parse, version 1 or 2)
  */
 export class PDFReader implements Reader {
     extensions = ['pdf'];
-    private pdfParse: any = null;
+    private pdfParse?: (data: Uint8Array) => Promise<PdfText>;
 
     async read(path: string): Promise<ParsedDocument> {
         const fs = await import('fs').then(m => m.promises).catch(() => null);
@@ -410,16 +499,7 @@ export class PDFReader implements Reader {
     }
 
     async parseBuffer(buffer: Buffer, source?: string): Promise<ParsedDocument> {
-        // Lazy load pdf-parse
-        if (!this.pdfParse) {
-            try {
-                // @ts-ignore - dynamic import
-                this.pdfParse = (await import('pdf-parse')).default;
-            } catch {
-                throw new Error('pdf-parse not installed. Install with: npm install pdf-parse');
-            }
-        }
-
+        this.pdfParse ??= await loadPdfParse();
         const data = await this.pdfParse(buffer);
         const title = source?.split('/').pop() ?? 'Untitled PDF';
 
@@ -440,15 +520,57 @@ export class PDFReader implements Reader {
 }
 
 /**
+ * OfficeReader - Word, Excel and PowerPoint files, as Markdown. Needs no package.
+ */
+export class OfficeReader implements Reader {
+    extensions = ['docx', 'docm', 'xlsx', 'xlsm', 'pptx', 'pptm'];
+
+    async read(path: string): Promise<ParsedDocument> {
+        const fs = await import('fs').then(m => m.promises).catch(() => null);
+        if (!fs) throw new Error('File system not available');
+
+        return this.parseBuffer(await fs.readFile(path), path);
+    }
+
+    /** Give a title and counts to text that was already read. Use `parseBuffer()` for the file itself. */
+    parse(content: string, source?: string): ParsedDocument {
+        return {
+            id: randomUUID(),
+            title: source?.split('/').pop() ?? 'Untitled',
+            content,
+            format: extensionOf(source ?? '') || 'office',
+            metadata: {
+                source: source ?? 'unknown',
+                size: content.length,
+                wordCount: content.split(/\s+/).filter(Boolean).length,
+                charCount: content.length,
+            },
+        };
+    }
+
+    async parseBuffer(buffer: Buffer, source: string, extension: string = extensionOf(source)): Promise<ParsedDocument> {
+        const { officeText } = await import('./office');
+        const parsed = this.parse(await officeText(buffer, extension, source), source);
+        parsed.metadata.size = buffer.length;
+        return parsed;
+    }
+}
+
+function extensionOf(path: string): string {
+    return /\.([^./\\]+)$/.exec(path)?.[1].toLowerCase() ?? '';
+}
+
+/**
  * Create a reader by type
  */
-export function createReader(type: 'text' | 'markdown' | 'html' | 'code' | 'pdf'): Reader {
+export function createReader(type: 'text' | 'markdown' | 'html' | 'code' | 'pdf' | 'office'): Reader {
     switch (type) {
         case 'text': return new TextReader();
         case 'markdown': return new MarkdownReader();
         case 'html': return new HTMLReader();
         case 'code': return new CodeReader();
         case 'pdf': return new PDFReader();
+        case 'office': return new OfficeReader();
         default: return new TextReader();
     }
 }
@@ -464,6 +586,7 @@ export function getReaderForPath(path: string): Reader {
         new HTMLReader(),
         new CodeReader(),
         new PDFReader(),
+        new OfficeReader(),
         new TextReader(),
     ];
 
@@ -485,6 +608,7 @@ export default {
     HTMLReader,
     CodeReader,
     PDFReader,
+    OfficeReader,
     createReader,
     getReaderForPath,
     readDocument,

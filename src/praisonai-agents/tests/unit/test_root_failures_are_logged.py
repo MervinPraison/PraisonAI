@@ -5,40 +5,22 @@ Each block used to be ``except Exception: pass``. The fallbacks are unchanged;
 these tests pin that, and that a debug record with a traceback is written.
 """
 
-import ast
 import importlib.metadata
 import logging
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents
 from praisonaiagents import _config, _version, secrets
 from praisonaiagents import telemetry as telemetry_pkg
+from tests.source_scan import silent_handlers
 
 _FILES = ["__init__.py", "_version.py", "secrets.py"]
 
 
-def _silent_broad_handlers(rel):
-    path = Path(praisonaiagents.__file__).parent / rel
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    found = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                and isinstance(node.body[0], ast.Pass)):
-            continue
-        t = node.type
-        names = ([t.id] if isinstance(t, ast.Name)
-                 else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                 if isinstance(t, ast.Tuple) else [])
-        if t is None or {"Exception", "BaseException"} & set(names):
-            found.append((rel, node.lineno))
-    return found
-
-
 @pytest.mark.parametrize("rel", _FILES)
 def test_no_silent_broad_handlers_left(rel):
-    assert _silent_broad_handlers(rel) == []
+    assert silent_handlers(rel) == []
 
 
 def _debug_records(caplog, logger_name):

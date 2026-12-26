@@ -8,6 +8,8 @@ The Agent class has been decomposed into focused modules for better maintainabil
 Backward compatibility is maintained via mixins in the main Agent class.
 """
 
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
+
 # Lazy loading cache
 _lazy_cache = {}
 

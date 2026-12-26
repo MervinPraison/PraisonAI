@@ -35,10 +35,12 @@ describe('OpenAIProvider.streamText usage', () => {
     expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop' }, { usage }]);
   });
 
-  it('preserves compatibility with custom endpoints and emits their usage once', async () => {
+  it('falls back for a custom endpoint that rejects it, and emits its usage once', async () => {
     const { output, request } = await collectStream('https://provider.example/v1', 'repeated');
-    expect(request).not.toHaveProperty('stream_options');
+    expect(request.stream_options).toEqual({ include_usage: true });
     expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop', usage }]);
+    // The refusal is remembered for this address.
+    expect((await collectStream('https://provider.example/v1')).request).not.toHaveProperty('stream_options');
   });
 
   it('uses a compatible endpoint’s latest content usage if there is no terminal usage', async () => {

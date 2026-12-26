@@ -1,0 +1,200 @@
+/** Changing text files for the coding tools: finding the text to replace, and patches over several files. */
+import * as fs from 'fs';
+import * as path from 'path';
+import { encode, type TextFile, type Workspace } from './workspace';
+
+type Span = [start: number, end: number];
+
+/** Where `old` occurs. Differences in spacing are accepted only when it does not occur exactly. */
+function findSpans(text: string, old: string): Span[] {
+  const exact: Span[] = [];
+  for (let at = text.indexOf(old); at >= 0; at = text.indexOf(old, at + old.length)) exact.push([at, at + old.length]);
+  if (exact.length > 0 || !old.trim()) return exact;
+
+  const wanted = old.split('\n');
+  const endsLine = old.endsWith('\n');
+  if (endsLine) wanted.pop();
+  const lines = text.split('\n');
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+  for (const same of [(line: string) => line.trim(), (line: string) => line.trim().replace(/\s+/g, ' ')]) {
+    const have = lines.map(same), want = wanted.map(same);
+    const found: Span[] = [];
+    for (let i = 0; i + want.length <= have.length; i++) {
+      if (!want.every((line, j) => line === have[i + j])) continue;
+      const last = i + want.length - 1;
+      found.push([starts[i], Math.min(text.length, starts[last] + lines[last].length + (endsLine ? 1 : 0))]);
+      i = last;
+    }
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
+export function replaceText(text: string, old: string, replacement: string, all: boolean, where: string): { text: string; count: number } {
+  if (!old) throw new Error('old_string is empty. Use write_file, or apply_patch with "*** Add File:", to create a file.');
+  const spans = findSpans(text, old);
+  if (spans.length === 0) throw new Error(`The text to replace was not found in ${where}. Read the file again and copy the lines exactly, without line numbers.`);
+  if (spans.length > 1 && !all) {
+    throw new Error(`The text to replace occurs ${spans.length} times in ${where}. Include more of the lines around it, or replace all of them.`);
+  }
+  let result = '', from = 0;
+  for (const [start, end] of spans) {
+    result += text.slice(from, start) + replacement;
+    from = end;
+  }
+  return { text: result + text.slice(from), count: spans.length };
+}
+
+/** The changed lines, with up to 20 removed and 20 added ones. */
+export function shortDiff(before: string, after: string): string {
+  const a = before.split('\n'), b = after.split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let same = 0;
+  while (same < a.length - start && same < b.length - start && a[a.length - 1 - same] === b[b.length - 1 - same]) same++;
+  const part = (lines: string[], sign: string) => {
+    const changed = lines.slice(start, lines.length - same);
+    const shown = changed.slice(0, 20).map((line) => sign + line);
+    return changed.length > 20 ? [...shown, `${sign}... ${changed.length - 20} more lines`] : shown;
+  };
+  return [`@@ line ${start + 1} @@`, ...part(a, '-'), ...part(b, '+')].join('\n');
+}
+
+type Operation =
+  | { op: 'add'; path: string; content: string }
+  | { op: 'delete'; path: string }
+  | { op: 'update'; path: string; to?: string; hunks: Array<[old: string, replacement: string]> };
+
+const HEADER = /^\*\*\* (Add|Update|Delete|Move) File:\s*(.*?)\s*$/;
+
+function parsePatch(patch: string): Operation[] {
+  const lines = patch.replace(/\r\n/g, '\n').split('\n').filter((line) => !/^\*\*\* (Begin|End) Patch\s*$/.test(line));
+  if (lines[lines.length - 1] === '') lines.pop();
+  const operations: Operation[] = [];
+  for (let i = 0; i < lines.length;) {
+    if (!lines[i].trim()) {
+      i++;
+      continue;
+    }
+    const header = HEADER.exec(lines[i]);
+    if (!header) throw new Error(`Invalid patch: expected "*** Add File:", "*** Update File:", "*** Delete File:" or "*** Move File:", found ${JSON.stringify(lines[i].slice(0, 80))}`);
+    const [, kind, name] = header;
+    if (!name) throw new Error('Invalid patch: a header has no file name');
+    const body: string[] = [];
+    for (i++; i < lines.length && !HEADER.test(lines[i]); i++) body.push(lines[i]);
+    if (kind === 'Add') operations.push({ op: 'add', path: name, content: body.length ? `${body.join('\n')}\n` : '' });
+    else if (kind === 'Delete') operations.push({ op: 'delete', path: name });
+    else {
+      const [from, to] = kind === 'Move' ? name.split(/\s+->\s+/) : [name];
+      if (kind === 'Move' && !to) throw new Error('Invalid patch: write "*** Move File: old/path -> new/path"');
+      const hunks = parseHunks(body, from);
+      if (!to && hunks.length === 0) throw new Error(`Invalid patch: no change given for ${from}`);
+      operations.push({ op: 'update', path: from, ...(to && { to }), hunks });
+    }
+  }
+  if (operations.length === 0) throw new Error('The patch is empty');
+  return operations;
+}
+
+function parseHunks(body: string[], where: string): Array<[string, string]> {
+  const hunks: string[][] = [];
+  for (const line of body) {
+    if (/^@@/.test(line)) hunks.push([]);
+    else if (hunks.length > 0) hunks[hunks.length - 1].push(line);
+    else if (line.trim()) throw new Error(`Invalid patch: a change in ${where} must start with a line "@@"`);
+  }
+  return hunks.map((lines) => {
+    // A blank line before the next header or hunk belongs to the patch, not to the file.
+    const middle = lines.indexOf('===');
+    if (middle >= 0 && middle < lines.length - 1 && lines[lines.length - 1] === '') lines.pop();
+    if (middle < 0) throw new Error(`Invalid patch: a change in ${where} needs the old lines, a line "===", then the new lines`);
+    return [lines.slice(0, middle).join('\n'), lines.slice(middle + 1).join('\n')];
+  });
+}
+
+/**
+ * Work out every file of the patch first, then write them all. When one cannot
+ * be written, those already written are put back.
+ */
+export function applyPatch(workspace: Workspace, patch: string, force: boolean): string {
+  const files = new Map<string, TextFile | null>(); // null: does not exist (any more)
+  const report: string[] = [];
+  const load = (given: string): [string, TextFile] => {
+    const target = workspace.resolve(given);
+    let file = files.get(target);
+    if (file === null) throw new Error(`File not found: ${given}`);
+    if (!file) {
+      file = workspace.read(target);
+      if (!force) workspace.assertUnchanged(target, file.text);
+    }
+    return [target, file];
+  };
+  const vacant = (given: string): string => {
+    const target = workspace.resolve(given);
+    if (files.has(target) ? files.get(target) !== null : fs.existsSync(target)) throw new Error(`${given} already exists`);
+    return target;
+  };
+
+  for (const operation of parsePatch(patch)) {
+    if (operation.op === 'add') {
+      files.set(vacant(operation.path), { text: operation.content, bom: false, crlf: false });
+      report.push(`Added ${operation.path}`);
+    } else if (operation.op === 'delete') {
+      const target = workspace.resolve(operation.path);
+      if (files.get(target) === null || (!files.has(target) && !fs.statSync(target, { throwIfNoEntry: false })?.isFile())) {
+        throw new Error(`File not found: ${operation.path}`);
+      }
+      if (!force && !files.has(target)) workspace.assertUnchangedOnDisk(target);
+      files.set(target, null);
+      report.push(`Deleted ${operation.path}`);
+    } else {
+      const [target, file] = load(operation.path);
+      let { text } = file;
+      for (const [old, replacement] of operation.hunks) {
+        // Without new lines the old ones go completely, not leaving an empty line.
+        const whole = replacement === '' && text.includes(`${old}\n`);
+        text = replaceText(text, whole ? `${old}\n` : old, replacement, false, operation.path).text;
+      }
+      if (operation.to) {
+        files.set(vacant(operation.to), { ...file, text });
+        files.set(target, null);
+        report.push(`Moved ${operation.path} to ${operation.to}`);
+      } else {
+        files.set(target, { ...file, text });
+        report.push(`Updated ${operation.path}`);
+      }
+      if (text !== file.text) report.push(shortDiff(file.text, text));
+    }
+  }
+
+  const undo: Array<() => void> = [];
+  try {
+    for (const [target, file] of files) {
+      const before = fs.existsSync(target) ? fs.readFileSync(target) : undefined;
+      if (!file && !before) continue; // Added and removed again by the same patch.
+      if (file) fs.mkdirSync(path.dirname(target), { recursive: true });
+      undo.push(() => (before ? fs.writeFileSync(target, before) : fs.rmSync(target, { force: true })));
+      if (file) fs.writeFileSync(target, encode(file));
+      else fs.unlinkSync(target);
+    }
+  } catch (error) {
+    for (const restore of undo.reverse()) {
+      try {
+        restore();
+      } catch {
+        // Keep going: the other files can still be put back.
+      }
+    }
+    throw new Error(`No file was changed: ${(error as Error).message}`);
+  }
+  for (const [target, file] of files) {
+    if (file) workspace.remember(target, file.text);
+    else workspace.forget(target);
+  }
+  return report.join('\n');
+}

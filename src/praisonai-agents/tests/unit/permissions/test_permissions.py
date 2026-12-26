@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import time
 
+import pytest
+
 from praisonaiagents.permissions import (
     PermissionManager,
     PermissionRule,
@@ -135,12 +137,61 @@ class TestAcceptEditsModeDecision:
         for tool in ("read_file", "execute_command", "delete_file", "list_dir"):
             assert agent._resolve_permission_mode_decision(tool) is None
 
+    @pytest.mark.parametrize("tool", [
+        "create_payment", "github_create_pull_request", "save_contact",
+        "insert_record", "dispatch_job", "credit_account",
+    ])
+    def test_accept_edits_covers_file_tools_only(self, tool):
+        from praisonaiagents import Agent
+
+        agent = Agent(name="a", approval="accept_edits")
+        assert agent._resolve_permission_mode_decision(tool) is None
+
     def test_auto_edit_alias_behaves_like_accept_edits(self):
         from praisonaiagents import Agent
 
         agent = Agent(name="a", approval="auto_edit")
         decision = agent._resolve_permission_mode_decision("write_file")
         assert decision is not None and decision.approved is True
+
+
+class TestBackendInPlanMode:
+    """An approval backend in plan mode holds for tools that never need an approval too."""
+
+    @pytest.fixture(params=["agent", "registry"])
+    def run(self, request, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+        from praisonaiagents.permissions import PermissionMode
+
+        class Backend:
+            permission_mode = PermissionMode.PLAN
+
+            async def request_approval(self, request):
+                return ApprovalDecision(approved=True)
+
+        backend = Backend()
+        monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        if request.param == "registry":
+            monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
+        agent = Agent(name="a", instructions="i", approval=backend if request.param == "agent" else None)
+
+        def approved(tool):
+            return agent._resolve_approval_decision(tool, {"x": 1}).approved
+
+        approved.set_mode = lambda mode: setattr(backend, "permission_mode", mode)
+        return approved
+
+    @pytest.mark.parametrize("tool", ["edit_file", "multiedit", "save_note", "schedule_add"])
+    def test_refuses_changing_tools(self, run, tool):
+        assert run(tool) is False
+        run.set_mode("default")  # ``/plan off``
+        assert run(tool) is True
+
+    @pytest.mark.parametrize("tool", ["read_file", "lookup", "crawl"])
+    def test_leaves_reading_tools_alone(self, run, tool):
+        assert run(tool) is True
 
 
 class TestPermissionRule:
@@ -921,7 +972,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -952,7 +1003,7 @@ class TestShellCwdWorkspaceBoundary:
                 action=PermissionAction.DENY,
             )
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -979,7 +1030,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         for args in (
             {"command": "cat id_rsa", "cwd": "../.ssh"},
@@ -1014,7 +1065,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         # Model-supplied env variable expanding cwd outside workspace
         gate_env = ToolExecutionMixin._check_permission_manager_deny(
@@ -1058,7 +1109,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -1083,7 +1134,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         for cwd in (str(sub), "sub"):
             gate = ToolExecutionMixin._check_permission_manager_deny(
@@ -1122,7 +1173,7 @@ class TestShellDenyTildeExpansion:
         res = pm.check("bash:cat ~/.ssh/id_rsa")
         assert res.action == PermissionAction.DENY
 
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent, "execute_command", {"command": "cat ~/.ssh/id_rsa"}
         )
@@ -1197,3 +1248,125 @@ class TestShellDenyTildeExpansion:
         # Shell expansion path (has_unresolvable_expansion)
         res_expansion = pm.check("bash:cat ~/.ssh/id_rsa $EXTRA")
         assert res_expansion.action == PermissionAction.DENY
+
+
+class TestSubclassedManager:
+    """Subclasses with the 4.9 method signatures keep deciding; an error never permits."""
+
+    @pytest.fixture(autouse=True)
+    def _own_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    class Forwarding(PermissionManager):
+        def resolve_tool_action(self, tool_name, agent_name=None):
+            return super().resolve_tool_action(tool_name, agent_name)
+
+    CALLS = {
+        "read_file": {"path": "a.txt"},
+        "send_mail": {"to": "x"},
+        "execute_command": {"command": "ls", "cwd": ".", "env": {"A": "b"}},
+    }
+
+    def _run(self, manager, name, is_async=False, mode="dont_ask"):
+        import asyncio
+        from praisonaiagents import Agent
+
+        def tool(path=None, to=None, command=None, cwd=None, env=None):
+            """Tool."""
+            return "RAN"
+
+        tool.__name__ = name
+        agent = Agent(name="a", instructions="x", tools=[tool], approval={"permissions": manager})
+        agent._perm_deny = frozenset()
+        agent._permission_mode = mode
+        if is_async:
+            return asyncio.run(agent.execute_tool_async(name, self.CALLS[name]))
+        return agent.execute_tool(name, self.CALLS[name])
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("name", list(CALLS))
+    @pytest.mark.parametrize("action", ["ask", "deny"])
+    def test_decisions_hold_for_every_tool(self, tmp_path, monkeypatch, name, action, is_async):
+        class Audited(PermissionManager):
+            def check(self, target, agent_name=None):
+                return super().check(target, agent_name)
+
+            def is_denied(self, tool_name, agent_name=None):
+                return super().is_denied(tool_name, agent_name)
+
+            def resolve_tool_action(self, tool_name, agent_name=None):
+                return super().resolve_tool_action(tool_name, agent_name)
+
+        monkeypatch.chdir(tmp_path)
+        manager = Audited(storage_dir=str(tmp_path / "perm"))
+        manager.load_rules_from_config({name: action})
+        result = self._run(manager, name, is_async)
+        assert result.get("approval_denied" if action == "ask" else "permission_denied") is True
+
+    @pytest.mark.parametrize("name", ["read_file", "send_mail"])
+    @pytest.mark.parametrize("action", [PermissionAction.ASK, PermissionAction.DENY])
+    def test_action_decided_by_the_override_alone(self, tmp_path, monkeypatch, name, action):
+        class Fixed(PermissionManager):
+            def resolve_tool_action(self, tool_name, agent_name=None):
+                return action
+
+        monkeypatch.chdir(tmp_path)
+        assert self._run(Fixed(storage_dir=str(tmp_path / "perm")), name).get("approval_denied") is True
+
+    @pytest.mark.parametrize("name", ["read_file", "send_mail"])
+    @pytest.mark.parametrize("error", [TypeError, RuntimeError])
+    @pytest.mark.parametrize("method", ["check", "is_denied", "resolve_tool_action"])
+    def test_error_never_permits(self, tmp_path, monkeypatch, name, error, method):
+        def fail(self, target, agent_name=None):
+            raise error("no answer")
+
+        monkeypatch.chdir(tmp_path)
+        manager = type("Failing", (PermissionManager,), {method: fail})(storage_dir=str(tmp_path / "perm"))
+        result = self._run(manager, name)
+        assert result.get("approval_denied") or result.get("permission_denied")
+
+    def test_error_for_one_command_never_permits(self, tmp_path):
+        class Failing(PermissionManager):
+            def check(self, target, agent_name=None):
+                if target.startswith("bash:"):
+                    raise RuntimeError("no answer")
+                return super().check(target, agent_name)
+
+        manager = Failing(storage_dir=str(tmp_path))
+        assert manager.is_denied("bash:ls") is False  # does not hide the tool
+        assert manager.is_call_denied(["execute_command", "bash:ls"]) is True
+
+    def test_manager_without_rules_still_permits(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert self._run(PermissionManager(storage_dir=str(tmp_path / "perm")), "send_mail") == "RAN"
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_one_time_approval_covers_one_read(self, tmp_path, monkeypatch, legacy, is_async):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setitem(self.CALLS, "read_file", {"path": ".env"})
+        manager = (self.Forwarding if legacy else PermissionManager)(storage_dir=str(tmp_path / "perm"))
+        manager.load_rules_from_config({"read:*": "ask"})
+        manager.approve("tool:read_file", True, scope="once")
+        assert self._run(manager, "read_file", is_async) == "RAN"
+        assert self._run(manager, "read_file", is_async).get("approval_denied") is True
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_one_time_approval_lifts_a_deny_rule_without_asking(self, tmp_path, monkeypatch, legacy, is_async):
+        monkeypatch.chdir(tmp_path)
+        manager = (self.Forwarding if legacy else PermissionManager)(storage_dir=str(tmp_path / "perm"))
+        manager.load_rules_from_config({"send_mail": "deny"})
+        manager.approve("send_mail", True, scope="once")
+        assert self._run(manager, "send_mail", is_async) == "RAN"
+        assert self._run(manager, "send_mail", is_async).get("permission_denied") is True
+
+
+def test_a_rule_of_one_manager_can_be_saved_later(tmp_path):
+    rule = PermissionRule(pattern="bash:ls *", action=PermissionAction.ALLOW)
+    manager = PermissionManager(storage_dir=str(tmp_path))
+    manager.add_rule(rule, persist=False)
+    assert PermissionManager(storage_dir=str(tmp_path)).get_rules() == []
+    manager.add_rule(rule)
+    assert len(manager.get_rules()) == 1
+    assert [r.id for r in PermissionManager(storage_dir=str(tmp_path)).get_rules()] == [rule.id]

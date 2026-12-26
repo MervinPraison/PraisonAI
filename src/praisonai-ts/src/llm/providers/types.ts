@@ -1,6 +1,7 @@
 /**
  * LLM Provider Types - Core type definitions for the provider abstraction layer
  */
+import type { OpenAIApi } from '../openai-fetch';
 
 export interface Message {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -28,21 +29,42 @@ export interface ToolDefinition {
 }
 
 export interface TokenUsage {
+  /** Everything the model read, from its cache or not. */
   promptTokens: number;
+  /** Everything it wrote, with its reasoning. */
   completionTokens: number;
   totalTokens: number;
+  /** The part of `promptTokens` that came from the provider's cache. */
+  cachedTokens?: number;
+  /** The part of `promptTokens` that was put into the cache. */
+  cacheWriteTokens?: number;
+  /** The part of `completionTokens` that was reasoning. */
+  reasoningTokens?: number;
 }
 
-export interface GenerateTextOptions {
+/** What an Agent sets for every request. A model takes what it knows. */
+export interface ModelSettings {
+  stop?: string[];
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  /** For answers that repeat, where the model has a seed. Claude has none. */
+  seed?: number;
+  /** How much to think before answering: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. */
+  reasoningEffort?: string;
+  /**
+   * Keep the conversation in the provider's cache, for less cost when it is sent
+   * again. Claude has to be asked for it; OpenAI and Gemini do it by themselves.
+   */
+  promptCaching?: boolean;
+}
+
+export interface GenerateTextOptions extends ModelSettings {
   messages: Message[];
   temperature?: number;
   maxTokens?: number;
   tools?: ToolDefinition[];
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
-  stop?: string[];
-  topP?: number;
-  frequencyPenalty?: number;
-  presencePenalty?: number;
   /** Abort signal for cancellation — aborts the underlying HTTP request */
   signal?: AbortSignal;
 }
@@ -67,7 +89,7 @@ export interface StreamChunk {
   finishReason?: string;
 }
 
-export interface GenerateObjectOptions<T = any> {
+export interface GenerateObjectOptions<T = any> extends ModelSettings {
   messages: Message[];
   schema: Record<string, any> | any; // JSON Schema or Zod schema
   temperature?: number;
@@ -86,8 +108,13 @@ export interface GenerateObjectResult<T = any> {
 export interface ProviderConfig {
   apiKey?: string;
   baseUrl?: string;
+  /** The API that OpenAI's client uses: see `LLMConfig.api`. */
+  api?: OpenAIApi;
   maxRetries?: number;
+  /** Milliseconds to wait for an answer to start. */
   timeout?: number;
+  /** Most tokens to write in an answer, for calls that do not say. */
+  maxTokens?: number;
   defaultModel?: string;
   /**
    * Custom fetch implementation. Lets a host route provider egress through
@@ -112,6 +139,8 @@ export interface LLMProvider {
   generateText(options: GenerateTextOptions): Promise<GenerateTextResult>;
   streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>>;
   generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>>;
+  /** The same client with another number of retries. An Agent with `retry` asks for 0, as it counts the tries itself. */
+  withMaxRetries?(maxRetries: number): LLMProvider;
 }
 
 /**

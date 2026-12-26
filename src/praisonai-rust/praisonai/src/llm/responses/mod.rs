@@ -11,15 +11,14 @@
 mod reply;
 mod request;
 
-use async_trait::async_trait;
 use serde_json::Value;
 
-use super::driver::{Driver, Fallback, Wire};
+use super::driver::{impl_provider, Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
-use super::{text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message};
-use crate::error::{self, LlmFailure};
-use crate::tools::ToolDefinition;
+use super::openai::warn_if_temperature_is_ignored;
+use super::{LlmConfig, LlmRequest, LlmResponse};
+use crate::error::LlmFailure;
 
 /// The key of ours in [`ToolCall::extra_content`](super::ToolCall::extra_content).
 pub(super) const EXTRA: &str = "praisonai_openai";
@@ -29,7 +28,7 @@ pub(super) const EXTRA: &str = "praisonai_openai";
 /// Unlike with Chat Completions, models from GPT-5.4 on can reason and use tools
 /// in the same request, and keep their reasoning between the calls of a turn.
 ///
-/// It is used only where it is named.
+/// [`provider_for`](super::provider_for) picks it for OpenAI's own models.
 ///
 /// With a base URL it calls that server, which has to offer this API. A
 /// restricted API key of OpenAI needs write permission for Responses
@@ -65,6 +64,7 @@ pub struct OpenAiResponsesProvider(Driver<Responses>);
 impl OpenAiResponsesProvider {
     /// Create a new provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 }
@@ -96,48 +96,6 @@ impl Wire for Responses {
     }
 }
 
-#[async_trait]
-impl LlmProvider for OpenAiResponsesProvider {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmResponse> {
-        self.respond(LlmRequest::new(messages, tools)).await
-    }
-
-    /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        Ok(text_of(self.chat_events(messages, tools).await?))
-    }
-
-    async fn chat_events(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmEventStream> {
-        self.respond_events(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
-        self.0.respond(request).await
-    }
-
-    /// Returns once the first event has arrived. Failures before that point
-    /// are retried and returned here; later ones end the stream with an error.
-    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
-        self.0.respond_events(request).await
-    }
-
-    fn supports_output_schema(&self, _request: &LlmRequest<'_>) -> bool {
-        true
-    }
-
-    fn model(&self) -> &str {
-        &self.0.config.model
-    }
-}
+impl_provider!(OpenAiResponsesProvider {
+    supports_output_schema
+});

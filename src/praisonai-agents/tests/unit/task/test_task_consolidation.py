@@ -13,6 +13,8 @@ TDD: These tests are written FIRST before implementation.
 """
 import warnings
 
+import pytest
+
 
 class TestTaskActionAlias:
     """Test that 'action' works as an alias for 'description'."""
@@ -385,3 +387,31 @@ class TestWorkflowWithTask:
         workflow = Workflow(steps=[task1, task2])
         
         assert len(workflow.steps) == 2
+
+
+class TestTaskParamsWithoutEffect:
+    """Issue #7719: a Task stores these and nothing reads them, so it says so."""
+
+    @pytest.mark.parametrize("param, value", [
+        ("autonomy", True), ("knowledge", ["a.pdf"]), ("web", True), ("reflection", True),
+        ("planning", True), ("hooks", [print]), ("caching", True),
+    ])
+    def test_warns_and_names_the_agent(self, param, value):
+        from praisonaiagents import Task
+
+        with pytest.warns(UserWarning, match=f"{param} has no effect on a Task. Set {param} on the task's Agent") as caught:
+            task = Task(description="d", **{param: value})
+        assert getattr(task, param) == value
+        assert caught[0].filename == __file__
+
+    def test_output_config_points_to_output(self):
+        from praisonaiagents import Task
+
+        with pytest.warns(UserWarning, match="Use output= instead of output_config="):
+            Task(description="d", output_config={"file": "a.md"})
+
+    def test_quiet_when_they_are_not_used(self, recwarn):
+        from praisonaiagents import Task
+
+        Task(name="t", description="d", output="a.md", planning=False, knowledge=[])
+        assert not [w for w in recwarn if "no effect" in str(w.message)]

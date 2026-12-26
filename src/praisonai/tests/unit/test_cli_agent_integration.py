@@ -152,7 +152,7 @@ class TestAgentConfigApplication:
         
         # Simple prompt should get simpler model
         simple_model = handler.select_model("What is 2+2?")
-        assert simple_model in ['gpt-4o-mini', 'anthropic/claude-haiku-4-5-20251001', 'gemini/gemini-3.5-flash-lite']
+        assert simple_model in ['gpt-6-luna', 'anthropic/claude-haiku-4-5-20251001', 'gemini/gemini-3.5-flash-lite']
         
         # Complex prompt should get more capable model
         complex_model = handler.select_model(

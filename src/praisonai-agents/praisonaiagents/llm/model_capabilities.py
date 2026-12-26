@@ -590,7 +590,11 @@ def is_reasoning_model(model_name: str) -> bool:
     if model.startswith(('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')):
         return True
     if model.startswith(('gpt-4', 'gpt-3.5')):
-        return False  # none reason; importing litellm to confirm it takes seconds
+        # None reason; importing litellm to confirm it takes seconds. That import
+        # also loaded the project's .env before the first request.
+        from ..config.project_env import load_env_beside_litellm
+        load_env_beside_litellm()
+        return False
 
     try:
         litellm = _get_litellm()
@@ -607,6 +611,16 @@ def is_reasoning_model(model_name: str) -> bool:
 _SAMPLING_STRICT_REASONING_PROVIDERS = frozenset(
     {"openai", "azure", "azure_ai", "text-completion-openai", "xai"}
 )
+
+
+def litellm_provider(model_name: str):
+    """The provider LiteLLM sends ``model_name`` to, or ``None`` for a name it does not know."""
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_llm_provider(model=model_name)[1]
+    except Exception:  # an unknown name, or no LiteLLM
+        return None
 
 
 @lru_cache(maxsize=256)

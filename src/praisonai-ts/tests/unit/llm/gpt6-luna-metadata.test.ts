@@ -64,8 +64,8 @@ describe('gpt-6-luna metadata', () => {
       outputCostPer1k: 0.005,
     });
     expect(MODEL_PRICING['gemini-3.8-flash']).toEqual({
-      inputCostPer1k: 0.00075,
-      outputCostPer1k: 0.00375,
+      inputCostPer1k: 0.0015,
+      outputCostPer1k: 0.0075,
     });
     expect(MODEL_PRICING['gemini-3.5-flash-lite']).toEqual({
       inputCostPer1k: 0.0003,
@@ -78,11 +78,11 @@ describe('gpt-6-luna metadata', () => {
     expect(tracker.calculateCost('claude-sonnet-5-5', 1_000_000, 1_000_000)).toBeCloseTo(12, 8);
     expect(tracker.calculateCost('claude-opus-5-5', 1_000_000, 1_000_000)).toBeCloseTo(24, 8);
     expect(tracker.calculateCost('claude-haiku-4-5', 1_000_000, 1_000_000)).toBeCloseTo(6, 8);
-    expect(tracker.calculateCost('gemini-3.8-flash', 1_000_000, 1_000_000)).toBeCloseTo(4.5, 8);
+    expect(tracker.calculateCost('gemini-3.8-flash', 1_000_000, 1_000_000)).toBeCloseTo(9, 8);
     expect(tracker.calculateCost('gemini-3.5-flash-lite', 1_000_000, 1_000_000)).toBeCloseTo(2.8, 8);
   });
 
-  it('includes gpt-6-luna in OpenAI provider models while preserving gpt-4o at index 0', async () => {
+  it('includes gpt-6-luna in OpenAI provider models as the first one', async () => {
     const logs: string[] = [];
     const spy = jest.spyOn(console, 'log').mockImplementation((...args: any[]) => {
       logs.push(args.map(String).join(' '));
@@ -94,7 +94,7 @@ describe('gpt-6-luna metadata', () => {
     }
     const payload = JSON.parse(logs.join('\n'));
     expect(payload.success).toBe(true);
-    expect(payload.data.models[0]).toBe('gpt-4o');
+    expect(payload.data.models[0]).toBe('gpt-6-luna');
     expect(payload.data.models).toContain('gpt-6-luna');
   });
 

@@ -359,6 +359,7 @@ describe('toAISDKToolChoice', () => {
   it('should pass through tool object', () => {
     const choice = { type: 'tool' as const, toolName: 'test' };
     expect(toAISDKToolChoice(choice)).toEqual(choice);
+    expect(toAISDKToolChoice({ type: 'function', function: { name: 'search' } })).toEqual({ type: 'tool', toolName: 'search' });
   });
 
   it('should return undefined for undefined', () => {
@@ -389,5 +390,17 @@ describe('createSimplePrompt', () => {
       role: 'user',
       content: [{ type: 'text', text: 'Hello!' }]
     });
+  });
+});
+
+describe('text written next to a tool call', () => {
+  it('stays in the follow-up request, before the call', () => {
+    const call = { id: 'c1', type: 'function' as const, function: { name: 'weather', arguments: '{"city":"Paris"}' } };
+    const [said, silent] = toAISDKPrompt([
+      { role: 'assistant', content: 'Let me check.', tool_calls: [call] },
+      { role: 'assistant', content: '', tool_calls: [call] },
+    ]);
+    expect(said.content).toMatchObject([{ type: 'text', text: 'Let me check.' }, { type: 'tool-call', toolCallId: 'c1' }]);
+    expect(silent.content).toMatchObject([{ type: 'tool-call', toolCallId: 'c1' }]);
   });
 });

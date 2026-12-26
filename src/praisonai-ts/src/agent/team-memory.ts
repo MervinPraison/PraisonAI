@@ -10,8 +10,9 @@
  */
 
 import { Logger } from '../utils/logger';
-import { Memory, type MemoryConfig } from '../memory/memory';
+import { MemorySource, resolveMemory, type AgentMemoryConfig } from '../memory/source';
 import { notYetHonoured } from '../utils/parity-notice';
+import type { MemoryProtocol } from '../memory/adapters';
 
 /** The minimum a team memory store must do. Matches `Agent`'s memory contract. */
 export interface TeamMemoryStore {
@@ -23,55 +24,49 @@ export interface TeamMemoryStore {
 export type TeamMemoryInput =
   | boolean
   | string
-  | MemoryConfig
+  | AgentMemoryConfig
   | TeamMemoryStore
-  | { userId?: string; user_id?: string; config?: MemoryConfig; [key: string]: unknown };
+  | MemoryProtocol
+  | { userId?: string; user_id?: string; config?: AgentMemoryConfig; [key: string]: unknown };
 
 /** What {@link resolveTeamMemory} works out from the `memory` option. */
 export interface TeamMemorySettings {
-  /** Python parity: AgentTeam.shared_memory. Undefined when memory is off. */
+  /** Python parity: AgentTeam.shared_memory. Undefined when memory is off. A file or database is opened on first use. */
   store?: TeamMemoryStore;
-  /** A memory file to open lazily (needs fs, so it is deferred to first use). */
-  file?: string;
   /** Python parity: AgentTeam.user_id (default "praison"). */
   userId: string;
 }
 
-function looksLikeStore(value: unknown): value is TeamMemoryStore {
-  const store = value as TeamMemoryStore | undefined;
-  return !!store && typeof store.search === 'function' && typeof store.add === 'function';
-}
+const isStore = (value: object): boolean =>
+  ['search', 'searchLongTerm'].some((name) => typeof (value as Record<string, unknown>)[name] === 'function');
 
 /**
  * Resolve `memory` into a shared store, mirroring what Python's resolver
- * accepts: `False`/`None` off, `True` on with defaults, a config, a memory
- * instance, or a `MultiAgentMemoryConfig`-shaped object carrying `user_id`.
+ * accepts: `False`/`None` off, `True` on with defaults, a backend name, a
+ * config, a memory instance, or a `MultiAgentMemoryConfig`-shaped object carrying `user_id`.
  */
 export function resolveTeamMemory(value: unknown): TeamMemorySettings {
   const off: TeamMemorySettings = { userId: 'praison' };
   if (value === undefined || value === null || value === false) return off;
-  if (value === true) return { store: new Memory(), userId: 'praison' };
-
-  if (typeof value === 'string' && /[\/\\]|\.jsonl?$/.test(value)) return { file: value, userId: 'praison' };
-
-  if (looksLikeStore(value)) return { store: value, userId: 'praison' };
-
-  if (value && typeof value === 'object') {
-    const source = value as Record<string, unknown>;
-    const userId = typeof source.userId === 'string' ? source.userId
-      : typeof source.user_id === 'string' ? source.user_id
-        : 'praison';
-    const inner = source.config;
-    if (looksLikeStore(inner)) return { store: inner, userId };
-    const config = (inner && typeof inner === 'object' ? inner : source) as MemoryConfig;
-    return { store: new Memory(config), userId };
+  if (typeof value !== 'object' && typeof value !== 'string' && value !== true) {
+    notYetHonoured('AgentTeam', 'memory', `A ${typeof value} is not a memory config; pass true, a backend name, a config, a file path or a memory instance.`);
+    return off;
   }
 
-  const unusable = typeof value === 'string'
-    ? `Provider preset ${JSON.stringify(value)} is not available`
-    : `A ${typeof value} is not a memory config`;
-  notYetHonoured('AgentTeam', 'memory', `${unusable}; pass true, a MemoryConfig, a file path or a memory instance.`);
-  return off;
+  const settings = value as Record<string, unknown>;
+  const given = [settings.userId, settings.user_id].find((id) => typeof id === 'string' || typeof id === 'number');
+  const owner = given === undefined ? off.userId : String(given);
+  const { config } = settings;
+  // Without a user, a backend gives the team a store of its own and says so, as it does for an agent. Python names
+  // the store after the default user, so that all teams share it: a server for several customers would mix them.
+  let inner: unknown = settings;
+  // MultiAgentMemoryConfig: the store, or its settings, are in `config`.
+  if (!(settings.backend ?? settings.provider) && config && typeof config === 'object') {
+    inner = isStore(config) ? config : { ...(given === undefined ? {} : { userId: owner }), ...config };
+  }
+  const { store, source, learn } = resolveMemory(inner);
+  if (learn) notYetHonoured('AgentTeam', 'memory', "'learn' keeps the team's memories in a file. For learning, pass `learn` to the agents.");
+  return { store: store ?? source, userId: owner };
 }
 
 /**
@@ -82,29 +77,22 @@ export function resolveTeamMemory(value: unknown): TeamMemorySettings {
  */
 export class TeamMemory {
   private store?: TeamMemoryStore;
-  private readonly file?: string;
   /** Python parity: AgentTeam.user_id. */
   readonly userId: string;
 
   constructor(settings: TeamMemorySettings) {
     this.store = settings.store;
-    this.file = settings.file;
     this.userId = settings.userId;
   }
 
-  /** The underlying store (Python parity: `team.shared_memory`), if open. */
+  /** The underlying store (Python parity: `team.shared_memory`). A file or database is itself from its first use on. */
   getStore(): TeamMemoryStore | undefined {
     return this.store;
   }
 
-  private async ensureStore(): Promise<TeamMemoryStore | undefined> {
-    if (!this.store && this.file) {
-      const { FileMemory } = await import('../memory/file-memory');
-      const store = new FileMemory({ filePath: this.file });
-      await store.initialize();
-      this.store = store as unknown as TeamMemoryStore;
-    }
-    return this.store;
+  private async opened(): Promise<TeamMemoryStore> {
+    if (this.store instanceof MemorySource) this.store = await this.store.open();
+    return this.store!;
   }
 
   /**
@@ -113,21 +101,15 @@ export class TeamMemory {
    * recalled, so the caller can leave the prompt untouched.
    */
   async recall(prompt: string, limit: number = 3): Promise<string> {
-    const store = await this.ensureStore();
-    if (!store) return '';
+    if (!this.store) return '';
     try {
+      const store = await this.opened();
       // Search wide, then keep only this team's own entries. A store shared
       // across teams/users tags each write with its userId (see `remember`);
       // untagged entries predate scoping and stay visible. Without this filter
       // a reused store leaks one user's memories into another's prompt.
-      const hits = await store.search(prompt, Math.max(limit, 10));
-      const lines = hits
-        .filter((hit) => this.ownedByTeam(hit?.entry?.metadata))
-        .map((hit) => (hit?.entry?.content ?? '').trim())
-        .filter((content) => content.length > 0)
-        .slice(0, limit)
-        .map((content) => `• ${content}`);
-      return lines.join('\n');
+      const { recallFor } = await import('./features/recall');
+      return await recallFor(store, prompt, limit, (text) => `• ${text}`, ({ metadata }) => this.ownedByTeam(metadata));
     } catch (error) {
       await Logger.warn('Team memory recall failed:', error);
       return '';
@@ -142,9 +124,9 @@ export class TeamMemory {
 
   /** Write a finished task back to the shared store. */
   async remember(prompt: string, result: string, taskName: string): Promise<void> {
-    const store = await this.ensureStore();
-    if (!store) return;
+    if (!this.store) return;
     try {
+      const store = await this.opened();
       await store.add(prompt, 'user', { task: taskName, userId: this.userId });
       if (result) await store.add(result, 'assistant', { task: taskName, userId: this.userId });
     } catch (error) {
@@ -156,6 +138,6 @@ export class TeamMemory {
 /** Build the team's shared memory, or undefined when `memory` is off. */
 export function createTeamMemory(value: unknown): { memory?: TeamMemory; userId: string } {
   const settings = resolveTeamMemory(value);
-  if (!settings.store && !settings.file) return { userId: settings.userId };
+  if (!settings.store) return { userId: settings.userId };
   return { memory: new TeamMemory(settings), userId: settings.userId };
 }

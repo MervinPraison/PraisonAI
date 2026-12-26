@@ -5,6 +5,7 @@
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 
 export interface HooksOptions {
@@ -55,20 +56,7 @@ export async function execute(args: string[], options: HooksOptions): Promise<vo
 }
 
 async function listHooks(outputFormat: string): Promise<void> {
-    const { HooksManager } = await import('../../hooks');
-    const manager = new HooksManager({ logging: false });
-
-    const hookEvents = [
-        'pre_read_code', 'post_read_code',
-        'pre_write_code', 'post_write_code',
-        'pre_run_command', 'post_run_command',
-        'pre_user_prompt', 'post_user_prompt',
-        'pre_mcp_tool_use', 'post_mcp_tool_use',
-        'pre_llm_call', 'post_llm_call',
-        'pre_tool_call', 'post_tool_call',
-        'agent_start', 'agent_complete',
-        'run_started', 'run_completed'
-    ];
+    const { HOOK_EVENTS: hookEvents } = await import('../../hooks');
 
     if (outputFormat === 'json') {
         outputJson(formatSuccess({ events: hookEvents, count: hookEvents.length }));
@@ -123,22 +111,26 @@ async function clearHooks(
     outputFormat: string,
     clearAllCallbacks: () => void
 ): Promise<void> {
+    const { getRegisteredDisplayTypes } = await import('../../hooks');
+    const removed = getRegisteredDisplayTypes().length;
     clearAllCallbacks();
 
     if (outputFormat === 'json') {
-        outputJson(formatSuccess({ cleared: true }));
+        outputJson(formatSuccess({ cleared: true, removed }));
     } else {
-        await pretty.success('All callbacks cleared');
+        await pretty.info(removed > 0
+            ? `Callbacks cleared: ${removed}`
+            : 'Nothing to clear: callbacks belong to the program that registers them');
     }
 }
 
 async function showStats(outputFormat: string): Promise<void> {
-    const { getRegisteredDisplayTypes, hasApprovalCallback } = await import('../../hooks');
+    const { getRegisteredDisplayTypes, hasApprovalCallback, HOOK_EVENTS } = await import('../../hooks');
 
     const stats = {
         displayTypes: getRegisteredDisplayTypes().length,
         hasApprovalCallback: hasApprovalCallback(),
-        hookEvents: 20  // Total available hook events
+        hookEvents: HOOK_EVENTS.length // Total available hook events
     };
 
     if (outputFormat === 'json') {
@@ -165,18 +157,15 @@ async function showHelp(outputFormat: string): Promise<void> {
         ]
     };
 
-    if (outputFormat === 'json') {
-        outputJson(formatSuccess(help));
-    } else {
-        await pretty.heading('Hooks Command');
-        await pretty.plain('Manage hooks and callbacks for agent operations\n');
-        await pretty.plain('Subcommands:');
-        for (const cmd of help.subcommands) {
-            await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-        }
-        await pretty.plain('\nExamples:');
-        await pretty.plain('  praisonai-ts hooks list');
-        await pretty.plain('  praisonai-ts hooks display-types --json');
-        await pretty.plain('  praisonai-ts hooks stats');
-    }
+    await printCommandHelp(outputFormat, help, {
+        heading: 'Hooks Command',
+        description: 'Manage hooks and callbacks for agent operations\n',
+        width: 20,
+        examples: [
+            'praisonai-ts hooks list',
+            'praisonai-ts hooks display-types --json',
+            'praisonai-ts hooks stats',
+        ],
+        plain: true,
+    });
 }

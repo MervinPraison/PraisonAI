@@ -171,6 +171,11 @@ def derive_pattern(
     if any(op in command for op in _SHELL_OPERATORS):
         return target
 
+    # ``A=1 x`` and ``env A=1 x``: the first word does not name the command.
+    from .command_parser import variable_settings
+    if variable_settings(command):
+        return target
+
     tokens = command.split()
     cmd_prefix = prefix(tokens, arity_map)
     if not cmd_prefix:

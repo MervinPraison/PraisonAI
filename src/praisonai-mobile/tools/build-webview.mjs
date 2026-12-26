@@ -13,7 +13,7 @@
 import { mkdir, copyFile, rm, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import { bundle, isShippable, SHELL_BUDGET_BYTES, LAZY_BUDGET_BYTES } from "./bundle.mjs";
+import { bundle, isShippable, SHELL_BUDGET_BYTES, ENGINE_BUDGET_BYTES, LAZY_BUDGET_BYTES } from "./bundle.mjs";
 
 const here = dirname(new URL(import.meta.url).pathname);
 // Overridable so a test can drive the real script against a package whose
@@ -70,7 +70,8 @@ for (const chunk of report.chunks) {
 }
 console.log(
   `bundle: shell ${(report.shellBytes / 1024).toFixed(1)}kB of a ` +
-  `${(SHELL_BUDGET_BYTES / 1024).toFixed(0)}kB budget, lazy ` +
+  `${(SHELL_BUDGET_BYTES / 1024).toFixed(0)}kB budget, engine ` +
+  `${(report.engineBytes / 1024).toFixed(1)}kB of a ${(ENGINE_BUDGET_BYTES / 1024).toFixed(0)}kB budget, lazy ` +
   `${(report.lazyBytes / 1024).toFixed(1)}kB of a ${(LAZY_BUDGET_BYTES / 1024).toFixed(0)}kB budget, ` +
   `${report.chunks.length} chunks, ${report.bare.length} external`,
 );

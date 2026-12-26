@@ -6,7 +6,7 @@ Convert between A2A protocol messages and PraisonAI internal format.
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from praisonaiagents.ui.a2a.types import (
     Message,
@@ -16,7 +16,7 @@ from praisonaiagents.ui.a2a.types import (
     DataPart,
     Artifact,
 )
-from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
+from praisonaiagents.ui.protocols import A2UI_LEGACY_MIME_TYPE, a2ui_mime_type_for, is_a2ui_mime_type
 
 
 def a2a_to_praisonai_messages(messages: List[Message]) -> List[Dict[str, Any]]:
@@ -111,10 +111,12 @@ def praisonai_to_a2a_message(
 def find_a2ui_tool_result(
     chat_history: Optional[List[Dict[str, Any]]],
 ) -> Optional[Dict[str, Any]]:
-    """Return the last A2UI tool result dict from agent chat history, if any."""
+    """Return the last A2UI tool result of the current turn, if any."""
     if not chat_history:
         return None
     for msg in reversed(chat_history):
+        if msg.get("role") == "user":
+            return None  # older surfaces answered an earlier message
         if msg.get("role") != "tool":
             continue
         content = msg.get("content")
@@ -126,9 +128,29 @@ def find_a2ui_tool_result(
                 data = json.loads(content)
             except (json.JSONDecodeError, TypeError):
                 continue
-        if isinstance(data, dict) and data.get("mime_type") == A2UI_MIME_TYPE:
+        if isinstance(data, dict) and is_a2ui_mime_type(data.get("mime_type")):
             return data
     return None
+
+
+def chat_in_turn(agent: Any, user_input: str) -> Tuple[Any, List[Dict[str, Any]]]:
+    """Return the agent's reply and its history as it was when that turn ended.
+
+    Read later, the history can already hold the turn of another request. It is
+    empty when the turn left none, such as when a guardrail refused the input.
+    A turn cut by its time limit or a cancel raises on every model route.
+    """
+    from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
+    from praisonaiagents.agent.turn_lock import serial_turn
+
+    @serial_turn
+    def turn(agent):
+        before = (getattr(agent, "chat_history", None) or [None])[-1]
+        response = _chat_or_raise_if_cut(agent, user_input)
+        history = list(getattr(agent, "chat_history", None) or [])
+        return response, history if history and history[-1] is not before else []
+
+    return turn(agent)
 
 
 def create_a2ui_artifact(
@@ -137,25 +159,21 @@ def create_a2ui_artifact(
     name: Optional[str] = None,
     description: Optional[str] = None,
 ) -> Artifact:
-    """Create an A2A Artifact with a DataPart for an A2UI tool result."""
+    """Create an A2A Artifact with the DataPart(s) of an A2UI tool result."""
     art_id = artifact_id or f"art-{uuid.uuid4().hex[:12]}"
-    messages = result.get("messages") or []
-    a2ui_data = result.get("a2ui_part")
-    if not isinstance(a2ui_data, dict):
-        a2ui_data = {"messages": messages}
-    elif "messages" not in a2ui_data:
-        a2ui_data = {**a2ui_data, "messages": messages}
+    messages = result.get("messages")
+    a2ui_part = result.get("a2ui_part")
+    if messages is None:
+        messages = a2ui_part.get("messages", [a2ui_part]) if isinstance(a2ui_part, dict) else []
+    mime_type = a2ui_mime_type_for(messages)
+    # Since v0.9 the data is the list of messages. v0.8 has one message per part.
+    payloads = messages if mime_type == A2UI_LEGACY_MIME_TYPE else [messages]
 
     return Artifact(
         artifact_id=art_id,
         name=name,
         description=description,
-        parts=[
-            DataPart(
-                data=a2ui_data,
-                metadata={"mimeType": result.get("mime_type", A2UI_MIME_TYPE)},
-            )
-        ],
+        parts=[DataPart(data=data, metadata={"mimeType": mime_type}) for data in payloads],
     )
 
 

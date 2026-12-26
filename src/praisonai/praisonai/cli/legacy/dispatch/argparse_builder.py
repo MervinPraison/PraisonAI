@@ -278,13 +278,13 @@ def build_argument_parser(in_test_env: bool):
                       help="Timeout in seconds for each tool call (default: 60)")
 
     # Tool retry policy - handle transient failures with exponential backoff
-    parser.add_argument("--tool-retry-attempts", type=int, default=3,
-                      help="Maximum retry attempts for tool failures (default: 3)")
-    parser.add_argument("--tool-retry-delay", type=int, default=1000,
+    parser.add_argument("--tool-retry-attempts", type=int, default=None,
+                      help="How often a tool that fails is tried in all; 1 means no retry (default: 3)")
+    parser.add_argument("--tool-retry-delay", type=int, default=None,
                       help="Initial retry delay in milliseconds (default: 1000)")
-    parser.add_argument("--tool-retry-backoff", type=float, default=2.0,
+    parser.add_argument("--tool-retry-backoff", type=float, default=None,
                       help="Retry backoff multiplier (default: 2.0)")
-    parser.add_argument("--tool-retry-on", type=str, default="timeout,rate_limit,connection_error",
+    parser.add_argument("--tool-retry-on", type=str, default=None,
                       help="Error types to retry (comma-separated, default: timeout,rate_limit,connection_error)")
 
     # Tool Approval - control tool execution approval
@@ -363,6 +363,7 @@ def build_argument_parser(in_test_env: bool):
     # Agent Scheduler - for schedule command
     parser.add_argument("--interval", dest="schedule_interval", type=str, help="Schedule interval (e.g., 'hourly', '*/30m', 'daily')")
     parser.add_argument("--schedule-max-retries", dest="schedule_max_retries", type=int, help="Maximum retry attempts for scheduled execution")
+    parser.add_argument("--deliver", dest="schedule_deliver", type=str, help="Chat target for each scheduled result (e.g., 'telegram:123456')")
     parser.add_argument("--timeout", type=int, help="Maximum execution time per run in seconds")
     parser.add_argument('--max-cost', type=float, help='Maximum total cost budget in USD')
     parser.add_argument('--daemon', action='store_true', help=argparse.SUPPRESS)  # Hidden flag for daemon mode
@@ -395,6 +396,12 @@ def build_argument_parser(in_test_env: bool):
     args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
     if not args._tool_timeout_explicit:
         args.tool_timeout = 60
+    # As for --tool-timeout: a default must not replace a policy set in YAML.
+    retry_defaults = {"tool_retry_attempts": 3, "tool_retry_delay": 1000, "tool_retry_backoff": 2.0,
+                      "tool_retry_on": "timeout,rate_limit,connection_error"}
+    args._tool_retry_explicit = {flag for flag in retry_defaults if getattr(args, flag, None) is not None}
+    for flag in retry_defaults.keys() - args._tool_retry_explicit:
+        setattr(args, flag, retry_defaults[flag])
     return args, unknown_args, special_commands
 
 

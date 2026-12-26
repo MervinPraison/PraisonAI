@@ -7,6 +7,8 @@ Provides Anthropic-style messages API functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._request import call_kwargs
+
 
 _DEFAULT_MODEL = "claude-sonnet-5-5"
 _ANTHROPIC_MODEL = f"anthropic/{_DEFAULT_MODEL}"
@@ -52,6 +54,41 @@ class TokenCountResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _with_system(messages: List[Dict[str, Any]], system: Optional[str]) -> List[Dict[str, Any]]:
+    all_messages = []
+    if system:
+        all_messages.append({"role": "system", "content": system})
+    all_messages.extend(messages)
+    return all_messages
+
+
+def _to_result(response: Any, model: str, metadata: Optional[Dict[str, Any]]) -> MessageResult:
+    choice = response.choices[0] if response.choices else None
+    message = choice.message if choice else None
+    
+    # Convert to Anthropic-style content blocks
+    content = None
+    if message and message.content:
+        content = [{"type": "text", "text": message.content}]
+    
+    usage = None
+    if hasattr(response, 'usage') and response.usage:
+        usage = {
+            'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
+            'output_tokens': getattr(response.usage, 'completion_tokens', 0),
+        }
+    
+    return MessageResult(
+        id=getattr(response, 'id', ''),
+        content=content,
+        role=getattr(message, 'role', 'assistant') if message else 'assistant',
+        model=getattr(response, 'model', model),
+        stop_reason=getattr(choice, 'finish_reason', None) if choice else None,
+        usage=usage,
+        metadata=metadata or {},
+    )
+
+
 def messages_create(
     messages: List[Dict[str, Any]],
     model: str = _DEFAULT_MODEL,
@@ -89,58 +126,18 @@ def messages_create(
         >>> print(result.content)
     """
     import litellm
-    
-    # Convert to LiteLLM format
-    litellm_messages = []
-    if system:
-        litellm_messages.append({"role": "system", "content": system})
-    litellm_messages.extend(messages)
-    
-    call_kwargs = {
-        **_message_model_options(model, temperature, kwargs),
-        'messages': litellm_messages,
-        'max_tokens': max_tokens,
-        'timeout': timeout,
-    }
-    
-    if tools:
-        call_kwargs['tools'] = tools
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = litellm.completion(**call_kwargs)
-    
-    choice = response.choices[0] if response.choices else None
-    message = choice.message if choice else None
-    
-    # Convert to Anthropic-style content blocks
-    content = None
-    if message and message.content:
-        content = [{"type": "text", "text": message.content}]
-    
-    usage = None
-    if hasattr(response, 'usage') and response.usage:
-        usage = {
-            'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
-            'output_tokens': getattr(response.usage, 'completion_tokens', 0),
-        }
-    
-    return MessageResult(
-        id=getattr(response, 'id', ''),
-        content=content,
-        role=getattr(message, 'role', 'assistant') if message else 'assistant',
-        model=getattr(response, 'model', model),
-        stop_reason=getattr(choice, 'finish_reason', None) if choice else None,
-        usage=usage,
-        metadata=metadata or {},
-    )
+
+    response = litellm.completion(**call_kwargs(
+        {
+            **_message_model_options(model, temperature, kwargs),
+            'messages': _with_system(messages, system),
+            'max_tokens': max_tokens,
+            'timeout': timeout,
+        },
+        {'tools': tools, 'api_key': api_key, 'api_base': api_base},
+        kwargs, metadata,
+    ))
+    return _to_result(response, model, metadata)
 
 
 async def amessages_create(
@@ -162,61 +159,23 @@ async def amessages_create(
     See messages_create() for full documentation.
     """
     import litellm
-    
-    litellm_messages = []
-    if system:
-        litellm_messages.append({"role": "system", "content": system})
-    litellm_messages.extend(messages)
-    
-    call_kwargs = {
-        **_message_model_options(model, temperature, kwargs),
-        'messages': litellm_messages,
-        'max_tokens': max_tokens,
-        'timeout': timeout,
-    }
-    
-    if tools:
-        call_kwargs['tools'] = tools
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = await litellm.acompletion(**call_kwargs)
-    
-    choice = response.choices[0] if response.choices else None
-    message = choice.message if choice else None
-    
-    content = None
-    if message and message.content:
-        content = [{"type": "text", "text": message.content}]
-    
-    usage = None
-    if hasattr(response, 'usage') and response.usage:
-        usage = {
-            'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
-            'output_tokens': getattr(response.usage, 'completion_tokens', 0),
-        }
-    
-    return MessageResult(
-        id=getattr(response, 'id', ''),
-        content=content,
-        role=getattr(message, 'role', 'assistant') if message else 'assistant',
-        model=getattr(response, 'model', model),
-        stop_reason=getattr(choice, 'finish_reason', None) if choice else None,
-        usage=usage,
-        metadata=metadata or {},
-    )
+
+    response = await litellm.acompletion(**call_kwargs(
+        {
+            **_message_model_options(model, temperature, kwargs),
+            'messages': _with_system(messages, system),
+            'max_tokens': max_tokens,
+            'timeout': timeout,
+        },
+        {'tools': tools, 'api_key': api_key, 'api_base': api_base},
+        kwargs, metadata,
+    ))
+    return _to_result(response, model, metadata)
 
 
 def count_tokens(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     system: Optional[str] = None,
     api_key: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
@@ -241,10 +200,7 @@ def count_tokens(
     """
     import litellm
     
-    all_messages = []
-    if system:
-        all_messages.append({"role": "system", "content": system})
-    all_messages.extend(messages)
+    all_messages = _with_system(messages, system)
     
     try:
         token_count = litellm.token_counter(model=model, messages=all_messages)
@@ -271,7 +227,7 @@ def count_tokens(
 
 async def acount_tokens(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     system: Optional[str] = None,
     api_key: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,

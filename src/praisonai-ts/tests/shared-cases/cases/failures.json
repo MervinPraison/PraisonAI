@@ -1,0 +1,189 @@
+[
+  {
+    "name": "too many requests, then an answer",
+    "ask": ["hi"],
+    "server": [{"status": 429, "error": {"message": "slow down", "code": "rate_limit_exceeded"}, "headers": {"retry-after-ms": "1"}}, {"text": "Hello."}],
+    "expect": {
+      "results": ["Hello."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"]}]
+    }
+  },
+  {
+    "name": "a server error, then an answer",
+    "ask": ["hi"],
+    "server": [{"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}}, {"text": "Hello."}],
+    "expect": {
+      "results": ["Hello."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"]}]
+    }
+  },
+  {
+    "name": "a request the server refuses is sent once",
+    "ask": ["hi"],
+    "server": [{"status": 400, "error": {"message": "not like this"}}],
+    "expect": {"results": [{"failed": "…not like this…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
+  },
+  {
+    "name": "a wrong key is not tried again",
+    "ask": ["hi"],
+    "server": [{"status": 401, "error": {"message": "wrong key", "code": "invalid_api_key"}}],
+    "expect": {"results": [{"failed": "…wrong key…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
+  },
+  {
+    "name": "no money left is not tried again",
+    "ask": ["hi"],
+    "server": [
+      {
+        "status": 429,
+        "error": {"message": "no quota", "code": "insufficient_quota", "type": "insufficient_quota"},
+        "headers": {"retry-after-ms": "1"}
+      },
+      {"text": "Hello."}
+    ],
+    "expect": {"results": [{"failed": "…no quota…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]},
+    "differs": {
+      "python": {
+        "why": "Python tries every 429 again, also one that will not go away.",
+        "expect": {
+          "results": ["Hello."],
+          "stopReasons": ["completed"],
+          "order": ["request", "request"],
+          "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"]}]
+        }
+      }
+    }
+  },
+  {
+    "name": "the server stays busy",
+    "agent": {"retries": 0},
+    "ask": ["hi"],
+    "server": [
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}}
+    ],
+    "expect": {"results": [{"failed": "…busy…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
+  },
+  {
+    "name": "the server stays busy, and the agent tries once more",
+    "agent": {"retries": 1},
+    "ask": ["hi"],
+    "server": [
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}}
+    ],
+    "expect": {
+      "results": [{"failed": "…busy…"}],
+      "stopReasons": ["error"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"]}]
+    },
+    "differs": {
+      "python": {
+        "why": "With retries on, the client of Python sends each try up to three times.",
+        "expect": {
+          "order": ["request", "request", "request", "request", "request", "request"],
+          "requests": [
+            {"messages": ["user: hi"]},
+            {"messages": ["user: hi"]},
+            {"messages": ["user: hi"]},
+            {"messages": ["user: hi"]},
+            {"messages": ["user: hi"]},
+            {"messages": ["user: hi"]}
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "a failure after a tool",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"status": 400, "error": {"message": "not now"}}],
+    "expect": {
+      "results": [{"failed": "…not now…"}],
+      "stopReasons": ["error"],
+      "order": ["request", "weather Paris", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]}
+      ]
+    }
+  },
+  {
+    "name": "a server error after a tool does not run the tool again",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [
+      {"tools": [{"name": "weather", "args": {"city": "Paris"}}]},
+      {"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}},
+      {"text": "Sunny."}
+    ],
+    "expect": {
+      "results": ["Sunny."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "request", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]}
+      ]
+    }
+  },
+  {
+    "name": "the fallback model answers when the first one is gone",
+    "agent": {"fallbackModels": ["gpt-4o"]},
+    "ask": ["hi"],
+    "server": [{"status": 404, "error": {"message": "no such model", "code": "model_not_found"}}, {"text": "Hello."}],
+    "expect": {
+      "results": ["Hello."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"], "model": "gpt-4o"}]
+    },
+    "differs": {
+      "python": {
+        "why": "Python takes the fallback model for a server that is busy or down, not for a model that does not exist.",
+        "expect": {"results": [{"failed": "…no such model…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
+      }
+    }
+  },
+  {
+    "name": "the fallback model answers when the first one stays busy",
+    "agent": {"fallbackModels": ["gpt-4o"], "retries": 0},
+    "ask": ["hi"],
+    "server": [{"status": 503, "error": {"message": "busy"}, "headers": {"retry-after-ms": "1"}}, {"text": "Hello."}],
+    "expect": {
+      "results": ["Hello."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"], "model": "gpt-4o"}]
+    }
+  },
+  {
+    "name": "a conversation that is too long for the model",
+    "ask": ["one", "two"],
+    "server": [
+      {"text": "1"},
+      {"status": 400, "error": {"message": "maximum context length is 10 tokens", "code": "context_length_exceeded"}},
+      {"text": "2"},
+      {"text": "3"}
+    ],
+    "expect": {
+      "results": ["1", "2"],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "request", "request"],
+      "requests": [{"messages": ["user: one"]}, {"messages": ["user: one", "assistant: 1", "user: two"]}, {"messages": ["user: two"]}]
+    }
+  }
+]

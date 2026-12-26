@@ -167,10 +167,14 @@ class ActionOrchestrator:
         
         # Analyze prompt for common patterns
         prompt_lower = prompt.lower()
+        # A leading verb decides, not a word inside the path ("edit file create_x.py")
+        verb = re.match(r'(create|edit|modify|change|delete|remove|rename|run|execute)\b', prompt_lower)
+        if verb:
+            prompt_lower = verb.group(1)
         
         if "create" in prompt_lower or "new file" in prompt_lower:
             # Extract file path if mentioned
-            file_match = re.search(r'(?:create|new)\s+(?:a\s+)?(?:file\s+)?(?:called\s+)?([^\s]+\.\w+)', prompt_lower)
+            file_match = re.search(r'(?:create|new)\s+(?:a\s+)?(?:file\s+)?(?:called\s+)?([^\s]+\.\w+)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else "new_file.py"
             
             # Generate default content based on file type
@@ -190,7 +194,7 @@ class ActionOrchestrator:
         
         elif "edit" in prompt_lower or "modify" in prompt_lower or "change" in prompt_lower:
             # Match patterns like "edit file X", "edit X", "modify X"
-            file_match = re.search(r'(?:edit|modify|change)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt_lower)
+            file_match = re.search(r'(?:edit|modify|change)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else ""
             
             if target:
@@ -205,7 +209,7 @@ class ActionOrchestrator:
         
         elif "delete" in prompt_lower or "remove" in prompt_lower:
             # Match patterns like "delete file X", "delete X", "remove X"
-            file_match = re.search(r'(?:delete|remove)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt_lower)
+            file_match = re.search(r'(?:delete|remove)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else ""
             
             if target:
@@ -229,7 +233,7 @@ class ActionOrchestrator:
         
         elif "run" in prompt_lower or "execute" in prompt_lower or "command" in prompt_lower:
             # Match patterns like "run command: X", "execute X", "run X"
-            cmd_match = re.search(r'(?:run|execute)\s+(?:command[:\s]+)?[`"\']?(.+?)[`"\']?$', prompt_lower)
+            cmd_match = re.search(r'(?:run|execute)\s+(?:command[:\s]+)?[`"\']?(.+?)[`"\']?$', prompt, re.IGNORECASE)
             command = cmd_match.group(1).strip() if cmd_match else ""
             
             if command:
@@ -443,8 +447,11 @@ class ActionOrchestrator:
             return None
         
         elif step.action_type == ActionType.SHELL_COMMAND:
-            import subprocess
+            import asyncio
+            import io
             import shlex
+            import subprocess
+            from ...cli_backends._process import communicate
             from . import shell_exec
 
             # Honor an optional per-step working directory (relative to the
@@ -517,21 +524,25 @@ class ActionOrchestrator:
                     "returncode": 126,
                 }
 
-            # Use shell=False with shlex.split for safer execution
+            # No shell: run the arguments directly for safer execution
             args = shlex.split(step.target)
-            result = subprocess.run(
-                args,
-                shell=False,  # Use shell=False for security
-                capture_output=True,
-                text=True,
-                cwd=str(run_cwd),
-                timeout=30
+            process = await asyncio.create_subprocess_exec(
+                *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=str(run_cwd), start_new_session=True,
+            )
+            try:
+                output = await communicate(process, timeout=30)
+            except asyncio.TimeoutError as exc:
+                raise subprocess.TimeoutExpired(args, 30) from exc
+            # Decoded like text=True, but bytes that are not text do not fail the step
+            stdout, stderr = (
+                io.TextIOWrapper(io.BytesIO(data), errors="replace").read() for data in output
             )
             return {
                 "command": step.target,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "returncode": result.returncode
+                "stdout": stdout,
+                "stderr": stderr,
+                "returncode": process.returncode
             }
         
         return None
