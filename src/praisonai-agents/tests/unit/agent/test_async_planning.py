@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock
@@ -32,6 +33,11 @@ def native_agent(monkeypatch, isolated_home):
                      rules=False, **kwargs)
 
     return make_agent, create
+
+
+def search(query: str) -> str:
+    """Search for a source."""
+    return query
 
 
 def completion(content, finish_reason="stop"):
@@ -150,14 +156,35 @@ async def test_astart_timeout_cancels_planning(native_agent):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("planning", [False, PlanningConfig(llm="gpt-4.1-mini")])
-async def test_out_of_scope_native_planning_config_uses_existing_async_path(native_agent, planning):
+@pytest.mark.parametrize("planning", [
+    False,
+    PlanningConfig(llm="gpt-4.1-mini"),
+    PlanningConfig(llm="anthropic/claude-sonnet-4-6", tools=[search]),
+], ids=["off", "planner_model", "planner_model_with_tools"])
+async def test_out_of_scope_native_planning_config_uses_existing_async_path(native_agent, planning, caplog):
+    """A planner model needs LiteLLM. Without it the Agent says so and answers directly."""
     make_agent, create = native_agent
     create.return_value = completion("direct result")
 
-    assert await make_agent(planning=planning).astart("Verify", stream=False) == "direct result"
+    with caplog.at_level(logging.WARNING):
+        assert await make_agent(planning=planning).astart("Verify", stream=False) == "direct result"
 
     assert create.await_count == 1
+    assert ("planning was skipped" in caplog.text) is bool(planning)
+
+
+@pytest.mark.asyncio
+async def test_planning_tools_make_a_plan_without_litellm(native_agent):
+    make_agent, create = native_agent
+    create.side_effect = [completion('{"steps": [{"description": "Verify"}]}'), completion("done")]
+
+    agent = make_agent(planning=PlanningConfig(tools=[search]))
+    assert await agent.astart("Prepare the report", stream=False) == "done"
+
+    planning, step = [call.kwargs for call in create.await_args_list]
+    assert [tool["function"]["name"] for tool in planning["tools"]] == ["search"]
+    assert "Prepare the report" in planning["messages"][-1]["content"]
+    assert step["messages"][-1]["content"] == "Verify"
 
 
 @pytest.mark.asyncio
