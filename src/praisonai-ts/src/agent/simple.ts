@@ -2188,7 +2188,7 @@ export class Agent {
       const printer = !onToken && output.print ? answerPrinter() : undefined;
       const run = (events = onEvent) => tracedTurn(this, prompt, events, own, (sink) =>
         bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)),
-      ).finally(printer?.end);
+      ).finally(() => printer?.end());
       const agent = { name: this.name, model: this.llm, budget: this._budget, meter: log?.meter };
       // Who takes the tokens prints the answer.
       const answer = await Logger.duringRun(onToken ? Logger.withoutAnswers(output.logs) : output.logs, () =>

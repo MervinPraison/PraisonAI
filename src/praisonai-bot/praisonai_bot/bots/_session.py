@@ -44,6 +44,7 @@ from ._model_override import (
 )
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
+from ._turn_outcome import answer_or_raise, may_repeat, recorded_turn
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -232,6 +233,13 @@ def strip_leading_timestamps(content: str) -> str:
     if not content:
         return content
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
+
+
+def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
+    """The error of a run over its limit, which remembers whether a tool had started."""
+    error = BotRunTimeout(f"Agent run timed out after {seconds}s")
+    error._turn_used_tools = any(t["tools"] for turns in record for t in turns or ())
+    return error
 
 
 class BotRunTimeout(Exception):
@@ -455,6 +463,8 @@ class BotSessionManager:
         # replay) yet lose the user's reply. Default False keeps the legacy
         # settle-on-agent-completion behaviour byte-for-byte unchanged.
         self._defer_journal_completion = defer_journal_completion
+        # The other messages of a debounced burst, by the entry of its last one.
+        self._burst_others: Dict[str, List[Dict[str, str]]] = {}
         # Run control for in-flight message handling
         self._run_control = run_control
         # Issue #3296: opt-in surfacing of *why* a turn ended. When True, a turn
@@ -1907,8 +1917,10 @@ class BotSessionManager:
                             them. Ephemeral per-turn (never persisted to history).
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
-        ``agent.chat()`` raises, the failing message is persisted to
-        the dead-letter queue **before** the exception is re-raised.
+        the turn fails, also with a model call that the provider rejects,
+        the message is persisted to the dead-letter queue **before** the
+        exception is raised. Not kept: a turn that was stopped, ran out of
+        time or had run a tool, because a replay would repeat it.
         This makes the error visible to the caller (so the bot adapter
         can log / show the user a friendly message) while preserving
         the message for later replay.
@@ -1992,11 +2004,8 @@ class BotSessionManager:
             if _authority is not None:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
-                platform=self._platform or "unknown",
-                account=":".join(filter(None, (account or "default", self._bot_key))),
-                channel_id=chat_id or user_id,
-                message_id=message_id,
-                payload=payload
+                **self._journal_entry(user_id, chat_id, account, message_id),
+                payload=payload,
             )
             if journal_key is None:
                 # Duplicate message - restore the correlation id before the
@@ -2456,19 +2465,29 @@ class BotSessionManager:
                                         astart_kwargs["attachments"] = attachments
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
+
+                                record: list = []
+
+                                async def stream_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
+                                        )
+
                                 try:
                                     response = await asyncio.wait_for(
-                                        agent.astart(turn_prompt, **astart_kwargs),
+                                        stream_call(),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                     if hasattr(response, "output"):
                                         response = response.output
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(
-                                        f"Agent run timed out after {self._run_timeout}s"
-                                    )
+                                    raise _run_timed_out(self._run_timeout, record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2513,8 +2532,16 @@ class BotSessionManager:
                                     )
                                 ):
                                     _chat_kwargs['attachments'] = attachments
-                                chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
-                                
+
+                                record: list = []
+
+                                def chat_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
+                                        )
+
                                 # Run with timeout and interruption support. Keep
                                 # the worker future shielded so a timeout/cancel
                                 # cannot orphan it while it still holds this
@@ -2528,10 +2555,12 @@ class BotSessionManager:
                                         asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                    raise _run_timed_out(self._run_timeout, record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -2547,8 +2576,8 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn that was stopped: its tools may have run.
-                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
+                            # and for a turn whose tools may have run.
+                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2767,10 +2796,10 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
-                if journal_key is not None and isinstance(e, InterruptedError):
-                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                if journal_key is not None and not may_repeat(e):
+                    # Its tools may have run: a redelivery must not repeat them.
                     try:
-                        self._ingress_journal.complete(journal_key)
+                        self._complete_journal(journal_key)
                     except Exception as error:
                         logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
@@ -2793,7 +2822,7 @@ class BotSessionManager:
                     else:
                         # Legacy behaviour: mark complete on agent completion.
                         try:
-                            self._ingress_journal.complete(journal_key)
+                            self._complete_journal(journal_key)
                             self._last_journal_key = None
                         except Exception as e:
                             logger.warning("Failed to complete journal entry: %s", e)
@@ -3204,6 +3233,35 @@ class BotSessionManager:
             )
         return evicted
 
+    def _journal_entry(
+        self, user_id: str, chat_id: str, account: str, message_id: str
+    ) -> Dict[str, str]:
+        """What the ingress journal knows a message by."""
+        return {
+            "platform": self._platform or "unknown",
+            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "channel_id": chat_id or user_id,
+            "message_id": message_id,
+        }
+
+    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+        """Remember which messages the turn of *entry* answers besides its own."""
+        key = ":".join(entry.values())
+        self._burst_others.pop(key, None)
+        if others:
+            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            if len(self._burst_others) > 1024:
+                del self._burst_others[next(iter(self._burst_others))]
+
+    def _complete_journal(self, journal_key: str) -> None:
+        """Settle a turn's entry, and those of the messages that its burst joined."""
+        journal = self._ingress_journal
+        journal.complete(journal_key)
+        for other in self._burst_others.pop(journal_key.rpartition(":")[0], ()):
+            other_key = journal.receive(**other)
+            if other_key is not None:
+                journal.complete(other_key)
+
     def complete_last_journal_entry(
         self, journal_key: Optional[str] = None
     ) -> bool:
@@ -3231,7 +3289,7 @@ class BotSessionManager:
         if key is None:
             return False
         try:
-            self._ingress_journal.complete(key)
+            self._complete_journal(key)
         except Exception as e:
             logger.warning("Failed to complete journal entry: %s", e)
             return False
@@ -3550,6 +3608,9 @@ class BotSessionManager:
                     None, self._save_history, user_id, history
                 )
             return True
+        except asyncio.CancelledError:
+            logger.warning("A stop may have cut the save of a scheduled answer for %s", self._platform)
+            raise
         except Exception as e:
             logger.warning("_add_mirror_entry_async failed: %s", e)
             return False

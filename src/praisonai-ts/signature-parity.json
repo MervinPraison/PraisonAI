@@ -11,7 +11,7 @@
         "missing": 0,
         "params": 42,
         "ts_only": 19,
-        "ts_total": 65,
+        "ts_total": 66,
         "waived": 7
       },
       "params": [
@@ -691,9 +691,19 @@
               "required": false,
               "type_class": "object",
               "type_text": "BudgetExceededAction"
+            },
+            {
+              "canonical": "outputContinuation",
+              "default": true,
+              "default_kind": "literal",
+              "kind": "property",
+              "name": "outputContinuation",
+              "required": false,
+              "type_class": "union",
+              "type_text": "boolean | number"
             }
           ],
-          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded",
+          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded, outputContinuation",
           "type_class": "union",
           "type_text": "Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]",
           "waived": null,
@@ -1385,7 +1395,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:683",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:684",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1852,7 +1862,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5639",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5668",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1899,7 +1909,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2683",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2688",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2178,7 +2188,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1780",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1783",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -7649,7 +7659,7 @@
     "params": 228,
     "surfaces": 17,
     "ts_only": 103,
-    "ts_total": 336,
+    "ts_total": 337,
     "waived": 30
   },
   "waivers": [
