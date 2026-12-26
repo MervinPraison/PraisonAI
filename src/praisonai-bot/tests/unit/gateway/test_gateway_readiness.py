@@ -18,6 +18,11 @@ def _make_gateway():
     return WebSocketGateway()
 
 
+class _FakeBot:
+    def __init__(self, is_running=True):
+        self.is_running = is_running
+
+
 def test_readiness_startup_pending_before_start():
     """Not started yet -> readiness reports startup-pending and is not ready."""
     gw = _make_gateway()
@@ -67,6 +72,7 @@ def test_failed_channel_degraded_while_another_serves():
     gw._channel_supervisor._channels["discord"] = ChannelStatus(
         state=ChannelState.FAILED
     )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
     failing, degraded = asyncio.run(gw._readiness_state())
     assert failing == []
     assert degraded == ["channel:discord"]
@@ -101,6 +107,7 @@ def test_credential_and_skipped_channels_are_degraded_not_failing():
     gw._channel_supervisor._channels["slack"] = ChannelStatus(
         state=ChannelState.CREDENTIAL_UNAVAILABLE
     )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
     gw._degraded_channels["discord"] = "credential unavailable"
     failing, degraded = asyncio.run(gw._readiness_state())
     assert failing == []
@@ -209,3 +216,44 @@ if __name__ == "__main__":
     test_draining_does_not_report_startup_pending()
     test_draining_reset_clears_ready_after_restart()
     print("All readiness/liveness tests passed")
+
+
+def test_running_supervision_without_transport_is_not_serving():
+    """RUNNING is set before transport start and kept through backoff.
+
+    A channel whose bot never came up must not mask another channel's
+    hard failure: readiness stays 503-tier.
+    """
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert "channel:discord" in failing
+    assert "all-channels-down" in failing
+    assert degraded == []
+
+
+def test_prune_degraded_channels_drops_removed_only():
+    """Reload removing a skipped channel clears its degraded marker."""
+    gw = _make_gateway()
+    gw._degraded_channels["discord"] = "credential unavailable"
+    gw._degraded_channels["slack"] = "credential unavailable"
+    gw._prune_degraded_channels({"slack": {}})
+    assert gw._degraded_channels == {"slack": "credential unavailable"}
+
+
+def test_redact_readiness_hides_channel_names():
+    """Unauthenticated /ready keeps the verdict, not channel names."""
+    failing, degraded = WebSocketGateway._redact_readiness(
+        ["channel:discord", "all-channels-down"],
+        ["channel:slack", "channel:discord"],
+    )
+    assert failing == ["channel", "all-channels-down"]
+    assert degraded == ["channel"]

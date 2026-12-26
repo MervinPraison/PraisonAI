@@ -2042,6 +2042,10 @@ class WebSocketGateway:
             load balancer stops routing new connections before drain begins.
             """
             failing, degraded = await self._readiness_state()
+            # Channel names are operator detail, as on /health: an
+            # unauthenticated probe gets the verdict, not the fleet map.
+            if await _check_auth(request) is not None:
+                failing, degraded = self._redact_readiness(failing, degraded)
             uptime = time.time() - self._started_at if self._started_at else 0
             return JSONResponse(
                 {
@@ -9598,7 +9602,7 @@ class WebSocketGateway:
             for name, status in statuses.items():
                 if status.state == ChannelState.FAILED:
                     failed.append(name)
-                elif status.state == ChannelState.RUNNING:
+                elif status.state == ChannelState.RUNNING and self._channel_serving(name):
                     serving = True
                 elif status.state == ChannelState.CREDENTIAL_UNAVAILABLE:
                     credential_down.append(name)
@@ -9624,6 +9628,49 @@ class WebSocketGateway:
         """Hard readiness failures only ([] when ready); see _readiness_state."""
         failing, _ = await self._readiness_state()
         return failing
+
+    def _channel_serving(self, name: str) -> bool:
+        """Whether a supervised channel's transport is actually up.
+
+        Supervision sets RUNNING before the transport starts and keeps it
+        through recoverable-error backoff, so RUNNING alone would call a
+        channel that never connected (or is between retries) serving.
+        The bot's own ``is_running`` flips only once its transport is up.
+        """
+        bot = self._channel_bots.get(name)
+        return bool(getattr(bot, "is_running", False))
+
+    @staticmethod
+    def _redact_readiness(
+        failing: List[str], degraded: List[str]
+    ) -> Tuple[List[str], List[str]]:
+        """Strip channel names for unauthenticated /ready callers.
+
+        Keeps the verdict (and non-channel reasons) while collapsing
+        ``channel:<name>`` entries to a bare ``channel``, mirroring the
+        detail /health withholds without authentication.
+        """
+
+        def redact(entries: List[str]) -> List[str]:
+            out: List[str] = []
+            for entry in entries:
+                entry = "channel" if entry.startswith("channel:") else entry
+                if entry not in out:
+                    out.append(entry)
+            return out
+
+        return redact(failing), redact(degraded)
+
+    def _prune_degraded_channels(self, keep: Any) -> None:
+        """Drop degraded markers for channels no longer configured.
+
+        A reload that removes a credential-skipped channel must not leave
+        /ready naming a channel the gateway no longer runs.
+        """
+        for name in list(self._degraded_channels):
+            if name not in keep:
+                self._degraded_channels.pop(name, None)
+                self._clear_degraded_owner("channel", name)
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
@@ -11425,6 +11472,9 @@ class WebSocketGateway:
         from praisonaiagents.bots import BotConfig
         from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
 
+        # Full (re)start: channels dropped from config lose their
+        # degraded marker instead of lingering in /ready until restart.
+        self._prune_degraded_channels(channels_cfg)
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
             token = ch_cfg.get("token", "")
@@ -13576,6 +13626,9 @@ class WebSocketGateway:
         if channel_name in channels_cfg:
             ch_cfg = channels_cfg[channel_name]
             await self._start_single_channel(channel_name, ch_cfg)
+        else:
+            # Removed by the reload: drop its degraded marker too.
+            self._prune_degraded_channels(channels_cfg)
     
     async def _start_single_channel(self, channel_name: str, ch_cfg: Dict[str, Any]) -> None:
         """Start a single channel with given configuration.
