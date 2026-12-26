@@ -239,6 +239,13 @@ class MemoryMixin:
         """Remove a stream's own user message (None: it added none)."""
         self._remove_from_chat_history((prompt,))
 
+    def _retain_history(self, kept):
+        """Under _history_lock, keep a subsequence and its saved prefix."""
+        if hasattr(self, "_auto_save_last_index"):
+            saved = {id(m) for m in self.chat_history[:self._auto_save_last_index]}
+            self._auto_save_last_index = sum(id(m) in saved for m in kept)
+        self.chat_history[:] = kept
+
     def _remove_from_chat_history(self, messages):
         """Remove the entries a stream added, by identity.
 
@@ -261,7 +268,7 @@ class MemoryMixin:
                 if start < length < end:
                     length = start
                     break
-            self.chat_history = self.chat_history[:length]
+            self._retain_history(self.chat_history[:length])
 
     def _begin_turn_tracking(self):
         """Start recording the messages appended by the current turn.
@@ -395,11 +402,8 @@ class MemoryMixin:
                 if start < cut < end:
                     cut = end
                     break
-            deleted_count = cut
-            self.chat_history = self.chat_history[cut:]
-            # Reset auto-save index to match new history length
-            self._auto_save_last_index = len(self.chat_history)
-            return deleted_count
+            self._retain_history(self.chat_history[cut:])
+            return cut
 
     def delete_history(self, index: int) -> bool:
         """
@@ -423,17 +427,8 @@ class MemoryMixin:
             for start, end in _exchange_spans(self.chat_history):
                 if start <= index < end:
                     break
-            try:
-                del self.chat_history[start:end]
-                # Adjust auto-save index if deletion affects saved range
-                if hasattr(self, '_auto_save_last_index'):
-                    self._auto_save_last_index = min(
-                        self._auto_save_last_index,
-                        len(self.chat_history)
-                    )
-                return True
-            except IndexError:
-                return False
+            self._retain_history(self.chat_history[:start] + self.chat_history[end:])
+            return True
 
     def delete_history_matching(self, pattern: str) -> int:
         """
@@ -460,15 +455,8 @@ class MemoryMixin:
                     needle in str(m.get("content") or "").lower() for m in unit
                 ):
                     kept.extend(unit)
-            self.chat_history = kept
-            deleted_count = original_len - len(self.chat_history)
-            # Adjust auto-save index if deletion affects saved range
-            if deleted_count > 0 and hasattr(self, '_auto_save_last_index'):
-                self._auto_save_last_index = min(
-                    self._auto_save_last_index,
-                    len(self.chat_history)
-                )
-            return deleted_count
+            self._retain_history(kept)
+            return original_len - len(kept)
 
     def get_history_size(self) -> int:
         """Get the current number of messages in chat history."""

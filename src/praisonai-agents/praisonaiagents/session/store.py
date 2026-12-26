@@ -1850,6 +1850,9 @@ class DefaultSessionStore:
                     if (session.messages[index - 1].metadata or {}).get("compaction"):
                         break  # the synthetic retention summary must stay first
                     index -= 1
+                # A concurrent writer may have completed a tool exchange since staging.
+                while index < len(session.messages) and session.messages[index].role == "tool":
+                    index += 1
                 if session.last_compaction and index < session.last_compaction.message_index:
                     # The summary never saw this prompt. Resume from the transcript instead.
                     session.last_compaction = None

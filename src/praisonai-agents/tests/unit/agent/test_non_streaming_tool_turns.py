@@ -835,3 +835,54 @@ async def test_async_chat_keeps_sync_db_tool_exchange_in_one_worker_call(monkeyp
     batch = calls[1][1]
     assert batch is not None
     assert all(call is batch for _, call in calls[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", ["index", "matching", "prune"])
+async def test_archive_keeps_pending_prompt_when_earlier_history_is_removed(tmp_path, remove):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+
+    class EditingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if remove == "index":
+                assert agent.delete_history(0)
+            elif remove == "matching":
+                assert agent.delete_history_matching("old") == 1
+            else:
+                assert agent.prune_history(keep_last=1) == 2
+            return _response("New answer")
+
+    agent = _agent(EditingClient(), "live", store)
+    agent.auto_save = "archive"
+    agent.chat_history.extend([
+        {"role": "user", "content": "Old"},
+        {"role": "assistant", "content": "Previous answer"},
+    ])
+    agent._auto_save_session()
+    assert await agent.achat("New", stream=False) == "New answer"
+    agent._auto_save_session()
+    agent._auto_save_session()
+    assert [m["content"] for m in store.get_chat_history("archive")] == [
+        "Old", "Previous answer", "New", "New answer",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    calls = [{"id": key, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+             for key in ("first", "second")]
+    store.add_user_message("s", "Look up both")
+    store.add_message("s", "assistant", "", tool_calls=calls)
+
+    class FinishingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            for call in calls:
+                store.add_message("s", "tool", "Found", tool_call_id=call["id"])
+            return _response("Done")
+
+    agent = _agent(FinishingClient(), "s", store)
+    assert await agent.achat("Next", stream=False) == "Done"
+    history = DefaultSessionStore(session_dir=str(tmp_path)).get_chat_history("s")
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user", "assistant"]
+    assert [m["tool_call_id"] for m in history[2:4]] == ["first", "second"]
