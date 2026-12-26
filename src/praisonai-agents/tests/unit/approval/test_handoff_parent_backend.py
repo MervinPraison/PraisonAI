@@ -642,6 +642,6 @@ def test_an_approval_after_the_time_limit_of_the_handoff_runs_nothing(mode):
     answer.set()
     assert answered.wait(30)
     for thread in set(threading.enumerate()) - before:
-        if thread.name.startswith("handoff-"):
+        if thread.name.startswith(("handoff-", "tool-")):
             thread.join(30)  # the turn that got the late answer
     assert not parent.ran and not get_approval_registry()._session_scoped_targets
