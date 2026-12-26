@@ -1836,7 +1836,7 @@ class ScheduledAgentExecutor:
                 raise
             from ._handoff import keep_for_later
 
-            if not await keep_for_later(delivery, text, job):
+            if not await keep_for_later(delivery, text, job, e):
                 raise
             raise RuntimeError(
                 f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"

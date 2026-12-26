@@ -5,7 +5,9 @@ If it can send but the send fails for a temporary reason, it keeps them for a la
 
 import asyncio
 import logging
+import sqlite3
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -661,6 +663,38 @@ def test_kept_result_that_fails_again_waits_before_the_next_try(telegram, monkey
     clock[0] += 3600
     _run_job()
     assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_kept_result_waits_as_long_as_the_platform_asked(telegram, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    telegram.fail = [standalone._HttpSendError(429, "slow down", "600")]
+    _run_job("telegram:7")
+    clock[0] += 590
+    _run_job()
+    assert telegram.sent == []
+    clock[0] += 20
+    _run_job()
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+@pytest.mark.parametrize("payload", ["[]", "{bad", '{"deliver_to": 5}', '{"deliver_to": {}}'])
+@pytest.mark.parametrize("by_gateway", [False, True])
+def test_unreadable_row_does_not_block_the_others(telegram, payload, by_gateway):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    with closing(sqlite3.connect(_handoff.outbox_path())) as conn:
+        conn.execute(
+            "INSERT INTO outbound_queue(ts, idempotency_key, target, payload) VALUES (1, 'bad', 'telegram:9', ?)",
+            (payload,),
+        )
+        conn.commit()
+    bot = _Bot("telegram")
+    if by_gateway:
+        asyncio.run(_gateway(telegram=bot)._drain_scheduled_outbox())
+    else:
+        _run_job()
+    assert ("7", _KEPT_TEXT) in (bot.sent if by_gateway else [(c, t) for c, _, t in telegram.sent])
 
 
 def test_one_shot_repeated_after_a_crash_sends_its_kept_result_once(telegram):

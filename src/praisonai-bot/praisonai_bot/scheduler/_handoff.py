@@ -154,14 +154,18 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
         await asyncio.sleep(_POLL_SECONDS)
 
 
-async def keep_for_later(delivery: Any, text: str, job: Any) -> bool:
+async def keep_for_later(
+    delivery: Any, text: str, job: Any, error: Optional[BaseException] = None,
+) -> bool:
     """Store a result whose direct send failed for a temporary reason.
 
     Returns ``False`` if it could not be stored. ``deliver_to`` marks the row for
-    :func:`send_kept`; a gateway sends it like every other row.
+    :func:`send_kept`; a gateway sends it like every other row. If ``error`` says
+    when to try again, the row waits until then.
     """
     key = _outbox_key(job)
     try:
+        from ..bots._resilience import server_retry_after
         from ..bots.delivery import _format_route_key
 
         head = _format_route_key(delivery.channel, delivery.account)
@@ -170,9 +174,12 @@ async def keep_for_later(delivery: Any, text: str, job: Any) -> bool:
             logger.warning("Scheduled result not kept for a later run: no chat id for channel %r", head)
             return False
         outbox = await asyncio.to_thread(_open_outbox)
-        await outbox.enqueue(key, target, {
+        entry = await outbox.enqueue(key, target, {
             **_payload(key, delivery, f"{_KEPT_NOTE}\n\n{text}"), "deliver_to": delivery.to_dict(),
         })
+        wait = server_retry_after(error) if error else None
+        if wait:
+            await outbox.mark_failed(entry, f"{error} [retry_after: {wait:g}]")
     except Exception as e:
         logger.warning("Scheduled result not kept for a later run: %s: %s", type(e).__name__, e)
         return False
@@ -180,8 +187,12 @@ async def keep_for_later(delivery: Any, text: str, job: Any) -> bool:
 
 
 def kept_target(row: Any) -> Optional[dict]:
-    """Where a row of :func:`keep_for_later` goes; ``None`` for every other row."""
-    return json.loads(row.payload).get("deliver_to")
+    """Where a row of :func:`keep_for_later` goes; ``None`` for every other row, also an unreadable one."""
+    try:
+        kept = json.loads(row.payload).get("deliver_to")
+    except (ValueError, AttributeError):  # the outbox gives up on such a row by itself
+        return None
+    return kept if isinstance(kept, dict) and kept.get("channel") else None
 
 
 async def send_kept() -> None:
