@@ -41,7 +41,7 @@ function runsUnasked(agent: any, seen = new Set<unknown>()): string | undefined 
   };
 
   if (agent.routerAgent) return first([agent.routerAgent]); // Router
-  if (Array.isArray(agent.routes)) return first([...agent.routes.map((route: any) => route.agent), agent.defaultAgent]); // RouterAgent
+  if (Array.isArray(agent.routes) && (agent.routes.length || agent.defaultAgent)) return first([...agent.routes.map((route: any) => route.agent ?? route), agent.defaultAgent]); // RouterAgent
   if (agent.planningSettings) return teamRunsUnasked(agent, first);
 
   const name = `agent '${agent.name ?? agent.constructor?.name}'`;
@@ -55,9 +55,11 @@ function runsUnasked(agent: any, seen = new Set<unknown>()): string | undefined 
   const found = first([...own.handoffs.map((one) => one.targetAgent), ...functions.map(agentBehind)]);
   if (found) return found;
   const asksAlways = own['approvalManager'] && !freeLevel(own);
-  const elsewhere = own['tools']?.map((one) => one.function?.name ?? one.name ?? one.type ?? 'unnamed').find((one) => !(one in own['toolFunctions']));
-  if (elsewhere) return `${name} has the tool '${elsewhere}', which the model provider runs without asking. Take it away`;
-  const tool = unasked(functions, own);
+  // A definition without a function here is a tool of the model provider, or one that is looked up by its name later.
+  const others = (own['tools'] ?? []).filter((one) => !((one.function?.name ?? one.name ?? one.type) in own['toolFunctions']));
+  const elsewhere = others.find((one) => one.type !== 'function');
+  if (elsewhere) return `${name} has the tool '${elsewhere.type ?? 'unnamed'}', which the model provider runs without asking. Take it away`;
+  const tool = unasked(functions, own) ?? (asksAlways ? undefined : others[0]?.function?.name);
   if (tool) return `${name} runs the tool '${tool}' without asking${because(own)}`;
   if (asksAlways) return undefined;
   const skills = own['_skillsPrompt'] === undefined && own['_skillsInput'];

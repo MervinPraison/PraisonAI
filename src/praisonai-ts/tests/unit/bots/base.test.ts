@@ -404,7 +404,9 @@ describe('autoApproveTools: false', () => {
       { backend: { execute: async () => 'x' }, approval: true }, { runtime: { ...runtime, runtimeName: 'elsewhere' }, approval: true },
     ]) expect(make(agent(more))).toThrow(needsApproval);
     expect(make(agent({ web: true }))).toThrow(/gets the tools of `web` when it runs/);
-    for (const more of [{ runtime: true, tools: [clock()], approval: true }, { skills: [] }, { web: { search: false } }]) expect(make(agent(more))).not.toThrow();
+    for (const more of [{ runtime: true, tools: [clock()], approval: true }, { skills: [] }, { web: { search: false } },
+      { tools: [{ type: 'function', function: { name: 'later', parameters: {} } }], toolConfig: { allowGlobalTools: true }, approval: true },
+      { tools: [clock()], autonomy: 'auto_edit' }]) expect(make(agent(more))).not.toThrow();
     const late = agent();
     late.registerToolFunction('clock', () => 'noon');
     expect(make(late)).toThrow(needsApproval);
@@ -474,6 +476,7 @@ describe('autoApproveTools: false', () => {
     } finally { pluginTools.length = 0; }
     expect(make(new AgentTeam({ agents: [plain], tasks: [task({ agentConfig: { name: 'Third' } })] }))).toThrow(needsApproval);
     expect(make({ name: 'own', chat: async () => 'hi' })).toThrow(/cannot see which tools agent 'own' runs/);
+    for (const routes of [[], [{ path: '/' }]]) expect(make({ name: 'own', chat: async () => 'hi', routes })).toThrow(/cannot see which tools/);
   });
 
   it('Bot takes another agent after one that got tools', async () => {
