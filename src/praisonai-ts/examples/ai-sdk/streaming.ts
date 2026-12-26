@@ -4,7 +4,7 @@
  * Demonstrates streaming text generation using the AI SDK backend.
  * 
  * Usage:
- *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
  *   npx tsx examples/ai-sdk/streaming.ts
  * 
  * Required environment variables:

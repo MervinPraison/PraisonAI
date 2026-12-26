@@ -12,6 +12,7 @@ import { Knowledge } from '../../../src/knowledge/knowledge';
 import { createMemoryVectorStore } from '../../../src/integrations/vector';
 import { createCrossEncoderReranker } from '../../../src/knowledge/reranker';
 import { startQdrant } from '../../helpers/vector-servers';
+import { removeFolder } from '../../helpers/remove-folder';
 
 let server: ModelServer;
 const env = { ...process.env };
@@ -169,7 +170,7 @@ describe('an agent with knowledge', () => {
     fs.mkdirSync(path.join(folder, 'docs'));
     fs.writeFileSync(path.join(folder, 'docs', 'faq.txt'), 'Refunds take 5 days.');
   });
-  afterEach(() => fs.rmSync(folder, { recursive: true, force: true }));
+  afterEach(() => removeFolder(folder));
   const embeddingProvider = {
     embed: async (text: string) => [/refund/i.test(text) ? 1 : 0.1, /parking/i.test(text) ? 1 : 0.1],
     embedBatch: async (texts: string[]) => Promise.all(texts.map((text) => embeddingProvider.embed(text))),

@@ -74,6 +74,11 @@ export async function noModelRequests<T>(fn: () => T | Promise<T>): Promise<T> {
   }
 }
 
+/** A stack frame with its path in one form: `D:/app/x.js`, from `D:\app\x.js` and from `file:///D:/app/x.js`. */
+const plain = (frame: string): string => frame
+  .replace(/file:\/\/(\S+)/, (url, path: string) => { try { return decodeURIComponent(path); } catch { return url; } })
+  .replace(/\\/g, '/').replace(/\/(?=[A-Za-z]:\/)/, '');
+
 /** Best-effort caller location, skipping this package's own frames. */
 function describeCallSite(): string | undefined {
   // The caller sits below several of this package's frames, past V8's default of 10.
@@ -84,11 +89,11 @@ function describeCallSite(): string | undefined {
   if (!stack) return undefined;
   const frames = stack.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('at '));
   // This file's own frame gives the folder this package is loaded from. The ESM build,
-  // in `esm` inside that folder, joins this file with others.
-  const root = /^at (?:.*\()?(?:file:\/\/)?(.*?[\\/])(?:esm[\\/])?(?:model-harness[\\/]guard|joined[\\/]\w+)\.[cm]?[jt]s/.exec(frames[0] ?? '')?.[1];
+  // in `esm` inside that folder, joins this file with others. Both can be in one stack: an address and a path.
+  const root = /^at (?:.*\()?(.*?\/)(?:esm\/)?(?:model-harness\/guard|joined\/\w+)\.[cm]?[jt]s/.exec(plain(frames[0] ?? ''))?.[1];
   const caller = frames.find(
     (line) => !/\bnode:/.test(line) && !line.endsWith('(<anonymous>)') &&
-      !(root ? line.includes(root) : /[\\/]model-harness[\\/]/.test(line))
+      !(root ? plain(line).includes(root) : /[\\/]model-harness[\\/]/.test(line))
   );
   return caller?.slice(3);
 }
