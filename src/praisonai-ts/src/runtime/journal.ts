@@ -52,7 +52,7 @@ const REPLACE = `${INSERT} ON CONFLICT(run_id, seq, kind) DO UPDATE SET payload 
  * only (modes 600 and 700). It grows with each run: `deleteRun()` removes what is stored
  * about one, `deleteEndedRuns()` about all that have ended.
  *
- * An Agent writes it with `durable: true`.
+ * An Agent or an AgentTeam writes it with `durable: true`.
  *
  * @example What was a program doing when it was killed?
  * const journal = new RunJournal();
@@ -148,7 +148,7 @@ export class RunJournal {
   }
 
   /**
-   * Ids of the runs that did not end, oldest first. A run that an Agent of this SDK is
+   * Ids of the runs that did not end, oldest first. A run that an Agent or a team of this SDK is
    * working on now, in any process, is not one of them.
    */
   async interruptedRuns(): Promise<string[]> {

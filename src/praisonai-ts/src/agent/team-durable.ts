@@ -197,14 +197,6 @@ export class DurableTeam extends DurableRun {
     return this.over ? Promise.resolve() : this.write(consequence, () => this.journal.append(events));
   }
 
-  row(seq: number, kind: 'tool_call' | 'tool_result' | 'iteration', payload: Record<string, unknown>): JournalEvent {
-    return this.event(seq, kind, payload);
-  }
-
-  get journalOfMembers(): RunJournal {
-    return this.journal;
-  }
-
   hasEnded(step: Step): JournalEvent[] {
     this.working.delete(step);
     this.stepsEnded++;
@@ -217,7 +209,7 @@ export class DurableTeam extends DurableRun {
     const context = items.slice(earlier > 0 ? items.indexOf(answers[earlier - 1]) + 1 : 0)
       .filter(({ role, metadata }) => role !== 'system' && (metadata?.taskId === undefined || !open.has(metadata.taskId)))
       .map(({ role, content, priority, metadata }) => ({ role, content, priority, metadata }));
-    return [this.row(0, 'iteration', { index: this.stepsEnded, context })];
+    return [this.event(0, 'iteration', { index: this.stepsEnded, context })];
   }
 
   /** The values of the team's state, when they have changed: a tool that does not run again may have set them. */
@@ -288,7 +280,7 @@ export class Step {
   }
 
   write(consequence: string): Promise<void> {
-    return this.run.put(consequence, [this.run.row(this.seq, 'tool_call', { ...this.about, turn: this.now })]);
+    return this.run.put(consequence, [this.run.event(this.seq, 'tool_call', { ...this.about, turn: this.now })]);
   }
 
   /**
@@ -309,13 +301,13 @@ export class Step {
     const { now } = this;
     if (now.answer !== undefined) return now.answer;
     const turn = this.turnNow = new MemberTurn(agent, now.text, run.runId, now.from, rows.filter(({ seq }) => seq >= now.from), {
-      path: run.journalOfMembers.path,
+      path: run.journal.path,
       append: async (given, added) => {
         const events = [given].flat() as JournalEvent[];
         this.last = numbersIn(events, this.last ?? numbersIn(rows, this.seq));
         const result = events.find(({ kind }) => kind === 'tool_result');
         if (result) Object.assign(result.payload, run.changedState());
-        await run.journalOfMembers.append(events, added);
+        await run.journal.append(events, added);
       },
     });
     try {
@@ -348,7 +340,7 @@ export class Step {
     }
     this.end = { ...end };
     await this.run.put(`so the run ends here: the end of the task "${this.name}" is not on the disk`,
-      [this.run.row(this.seq, 'tool_result', { ...end, ...this.run.changedState() }), ...this.run.hasEnded(this)]);
+      [this.run.event(this.seq, 'tool_result', { ...end, ...this.run.changedState() }), ...this.run.hasEnded(this)]);
   }
 }
 
