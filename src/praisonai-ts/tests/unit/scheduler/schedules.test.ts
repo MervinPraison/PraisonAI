@@ -6,8 +6,8 @@ import {
   AgentScheduler, FileScheduleStore, ScheduleLoop, parseSchedule, parse_schedule, scheduleAdd, scheduleList, scheduleTools, setDefaultStore,
 } from '../../../src/scheduler';
 import { Agent } from '../../../src/agent/simple';
-import { startModelServer } from '../../helpers/http-model-server';
 import { until } from '../../helpers/wait';
+import { startModelServer } from '../../helpers/http-model-server';
 
 const NY = 'America/New_York';
 let dir: string;

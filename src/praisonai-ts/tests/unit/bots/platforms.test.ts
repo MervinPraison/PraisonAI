@@ -9,10 +9,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
+import { until } from '../../helpers/wait';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
 import { reply, startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
-import { until } from '../../helpers/wait';
 
 let model: ModelServer;
 let api: PlatformApi;
