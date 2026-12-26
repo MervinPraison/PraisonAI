@@ -966,6 +966,7 @@ You are a professional research analyst. When conducting research:
             print("🔍 GEMINI DEEP RESEARCH (Streaming)")
             print("=" * 60 + "\n")
         
+        deadline = time.monotonic() + self.max_wait_time
         try:
             stream = self.gemini_client.interactions.create(**create_params)
             
@@ -1045,7 +1046,9 @@ You are a professional research analyst. When conducting research:
             if interaction_id and not is_complete:
                 if self.verbose:
                     print(f"\n⚠️ Connection interrupted, attempting to resume...")
-                return self._resume_gemini_stream(interaction_id, last_event_id, final_text, reasoning_steps)
+                return self._resume_gemini_stream(
+                    interaction_id, last_event_id, final_text, reasoning_steps, deadline
+                )
             raise
         
         # Fallback: construct response from streamed content
@@ -1062,22 +1065,35 @@ You are a professional research analyst. When conducting research:
         last_event_id: Optional[str],
         accumulated_text: str,
         reasoning_steps: List[ReasoningStep],
+        deadline: float,
     ) -> DeepResearchResponse:
-        """Resume a Gemini stream after connection interruption."""
+        """Resume a Gemini stream within the original research deadline."""
+
+        def remaining() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+            return seconds
+
+        def get_result() -> Any:
+            interaction = self.gemini_client.interactions.get(interaction_id, timeout=remaining())
+            remaining()
+            return interaction
+
+        # A resumed stream can end without a completion event or an exception.
         max_retries = 3
-        retry_count = 0
-        
-        while retry_count < max_retries:
+        for retry_count in range(1, max_retries + 1):
+            time.sleep(min(2, remaining()))
+            get_params = {"id": interaction_id, "stream": True, "timeout": remaining()}
+            if last_event_id:
+                get_params["last_event_id"] = last_event_id
+
+            resume_stream = None
             try:
-                time.sleep(2)  # Brief pause before retry
-                
-                get_params = {"id": interaction_id, "stream": True}
-                if last_event_id:
-                    get_params["last_event_id"] = last_event_id
-                
                 resume_stream = self.gemini_client.interactions.get(**get_params)
                 
                 for chunk in resume_stream:
+                    remaining()
                     if hasattr(chunk, 'event_id') and chunk.event_id:
                         last_event_id = chunk.event_id
                     
@@ -1099,9 +1115,9 @@ You are a professional research analyst. When conducting research:
                                         print(f"💭 {thought}", flush=True)
                     
                     if chunk.event_type == "interaction.complete":
+                        final_interaction = get_result()
                         if self.verbose:
                             print("\n\n✅ Research Complete (resumed)")
-                        final_interaction = self.gemini_client.interactions.get(interaction_id)
                         return self._parse_gemini_response(
                             final_interaction,
                             fallback_text=accumulated_text,
@@ -1109,17 +1125,20 @@ You are a professional research analyst. When conducting research:
                         )
                 
             except Exception as e:
-                retry_count += 1
+                remaining()
                 if self.verbose:
                     from ..secrets import redact_outbound
                     print(f"\n⚠️ Retry {retry_count}/{max_retries} failed: {redact_outbound(str(e))}")
+            finally:
+                if hasattr(resume_stream, "close"):
+                    resume_stream.close()
         
         # Final fallback: poll for completion
         if self.verbose:
             print("\n⚠️ Streaming failed, falling back to polling...")
         
         while True:
-            interaction = self.gemini_client.interactions.get(interaction_id)
+            interaction = get_result()
             if interaction.status == "completed":
                 return self._parse_gemini_response(
                     interaction,
@@ -1128,7 +1147,7 @@ You are a professional research analyst. When conducting research:
                 )
             elif interaction.status in ["failed", "cancelled"]:
                 raise RuntimeError(f"Research {interaction.status}")
-            time.sleep(self.poll_interval)
+            time.sleep(min(self.poll_interval, remaining()))
     
     def research(
         self,
