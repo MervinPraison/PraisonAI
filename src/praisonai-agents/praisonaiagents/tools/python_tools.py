@@ -860,9 +860,12 @@ class PythonTools:
         Returns:
             Formatted code
         """
+        package = {'black': 'black', 'pep8': 'autopep8', 'autopep8': 'autopep8'}.get(style)
+        if package is None:
+            raise ValueError(f"Unknown style {style!r}. Use 'black' or 'pep8'.")
         try:
-            if util.find_spec(style) is None:
-                error_msg = f"{style} package is not available. Please install it using: pip install {style}"
+            if util.find_spec(package) is None:
+                error_msg = f"{package} package is not available. Please install it using: pip install {package}"
                 logger.error(error_msg)
                 return None
 
@@ -893,6 +896,8 @@ class PythonTools:
     ) -> Optional[Dict[str, List[Dict[str, Any]]]]:
         """Lint Python code for potential issues.
 
+        lint_code uses its own settings, not the ones of the folder.
+
         Args:
             code: Python code to lint
 
@@ -905,27 +910,25 @@ class PythonTools:
                 logger.error(error_msg)
                 return None
 
-            # Import pylint only when needed
-            from pylint.reporters import JSONReporter
-            from pylint.lint.run import Run
-
-            # Create temporary file for pylint
-            import tempfile
-            with tempfile.NamedTemporaryFile(
-                mode='w',
-                suffix='.py',
-                delete=False
-            ) as f:
-                f.write(code)
-                temp_path = f.name
-
-            # Run pylint
-            reporter = JSONReporter()
-            Run(
-                [temp_path],
-                reporter=reporter,
-                exit=False
-            )
+            # pylint runs in its own process and in a new folder, with an empty
+            # settings file, so the result depends only on the given code and the installed packages.
+            import site
+            start = "from pylint import run_pylint; run_pylint()"
+            if site.ENABLE_USER_SITE:  # -I leaves out packages from pip install --user
+                start = f"import site; site.addsitedir({site.getusersitepackages()!r}); {start}"
+            with tempfile.TemporaryDirectory() as folder:
+                for name, text in (("snippet.py", code), ("pylintrc", "")):
+                    with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                        f.write(text)
+                done = subprocess.run(
+                    [sys.executable, "-I", "-c", start, "--rcfile=pylintrc",
+                     "--output-format=json", "snippet.py"],
+                    cwd=folder, env={**os.environ, "PYLINTHOME": folder},
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                )
+            if not done.stdout.strip():
+                reason = done.stderr.strip().splitlines()[-1:] or [f"exit code {done.returncode}"]
+                raise RuntimeError(f"pylint did not run: {reason[0]}")
 
             # Process results
             results = {
@@ -934,39 +937,21 @@ class PythonTools:
                 'conventions': []
             }
 
-            for msg in reporter.messages:
-                item = {
-                    'type': msg.category,
-                    'module': msg.module,
-                    'obj': msg.obj,
-                    'line': msg.line,
-                    'column': msg.column,
-                    'path': msg.path,
-                    'symbol': msg.symbol,
-                    'message': msg.msg,
-                    'message-id': msg.msg_id
-                }
-
-                if msg.category in ['error', 'fatal']:
+            for item in json.loads(done.stdout):
+                if item['type'] in ['error', 'fatal']:
                     results['errors'].append(item)
-                elif msg.category == 'warning':
+                elif item['type'] == 'warning':
                     results['warnings'].append(item)
                 else:
                     results['conventions'].append(item)
 
-            # Clean up
-            import os
-            os.unlink(temp_path)
-
             return results
+        except subprocess.TimeoutExpired as e:
+            # Agents run a tool again when its error says "timeout" or "timed out".
+            raise RuntimeError("Error linting code: pylint did not finish within 120 seconds") from e
         except Exception as e:
-            error_msg = f"Error linting code: {str(e)}"
-            logger.error(error_msg)
-            return {
-                'errors': [],
-                'warnings': [],
-                'conventions': []
-            }
+            # An empty report would read as "no problems found".
+            raise RuntimeError(f"Error linting code: {e}") from e
 
     def disassemble_code(
         self,
@@ -1170,11 +1155,9 @@ def build_code_execution_tools(
 def _get_python_tools():
     """Lazy-init PythonTools (requires black/pylint/autopep8)."""
     global _python_tools_instance
-    try:
-        return _python_tools_instance
-    except NameError:
+    if _python_tools_instance is None:
         _python_tools_instance = PythonTools()
-        return _python_tools_instance
+    return _python_tools_instance
 
 _python_tools_instance = None
 
@@ -1187,7 +1170,7 @@ def format_code(code: str, style: str = 'black', line_length: int = 88) -> Optio
     return _get_python_tools().format_code(code, style, line_length)
 
 def lint_code(code: str) -> Optional[Dict[str, List[Dict[str, Any]]]]:
-    """Lint Python code. Requires: pip install black pylint autopep8"""
+    """Lint Python code. Uses its own settings, not the ones of the folder. Requires: pip install black pylint autopep8"""
     return _get_python_tools().lint_code(code)
 
 def disassemble_code(code: str) -> Optional[str]:
