@@ -31,6 +31,7 @@ beforeEach(async () => {
   process.env.PRAISONAI_HOME = folder;
   file = path.join(folder, 'gateway.yaml');
   api = await startPlatformApi(async ({ path: p }) => {
+    if (p.includes('/silent')) return new Promise(() => undefined);
     if (p.includes('getMe')) return { ok: true, result: { id: 1, username: 'test_bot' } };
     await new Promise((resolve) => setTimeout(resolve, 10));
     return { ok: true, result: [] };
@@ -91,5 +92,15 @@ it('does not look with --no-watch, and leaves no listener after a start that fai
 
   const port = new URL(api.url).port; // In use.
   expect((await runCli('gateway', 'start', '--config', file, '--port', port)).err).toContain('EADDRINUSE');
+  expect(process.listenerCount('SIGHUP')).toBe(0);
+});
+
+it('stops at once while a platform does not answer', async () => {
+  save(yaml('one').replace(api.url, `${api.url}/silent`));
+  const running = runCli('gateway', 'start', '--config', file);
+  await api.waitFor('/silent');
+  process.emit('SIGINT');
+  const { code, out } = await running;
+  expect([code, out]).toEqual([0, '']);
   expect(process.listenerCount('SIGHUP')).toBe(0);
 });

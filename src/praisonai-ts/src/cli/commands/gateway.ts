@@ -71,12 +71,23 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
   const unfollow = await followConfig({
     gateway, file, config, readAt, isJson, onHangUp, watch: !options['no-watch'], read: (onFile) => read({ ...options, config: file }, onFile),
   });
-  await gateway.start().catch((error) => {
+  const ended = stopped.then(() => {
+    unfollow();
+    return gateway.stop();
+  });
+  try {
+    // Ctrl+C counts as well while a platform does not answer.
+    await Promise.race([gateway.start(), ended]);
+  } catch (error) {
     unfollow();
     throw error;
-  });
+  }
+  if (!gateway.isRunning) {
+    await ended;
+    process.exit(0); // The question to the platform would hold up the end.
+  }
   const url = `http://${gateway.host.includes(':') ? `[${gateway.host}]` : gateway.host}:${gateway.port}`;
-  const channels = Object.fromEntries(Object.entries(config.channels).map(([name, bot]) => [name, bot.isRunning]));
+  const channels = Object.fromEntries(Object.entries(gateway.health().channels as Record<string, { running: boolean }>).map(([name, { running }]) => [name, running]));
   if (isJson) {
     console.log(JSON.stringify({ success: true, file, url, agents: gateway.listAgents(), channels, hooks: gateway.listHooks() }));
   } else {
@@ -86,9 +97,7 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     for (const path of gateway.listHooks()) console.log(`  Hook: POST ${url}/hooks/${path}`);
     console.log('Press Ctrl+C to stop.');
   }
-  await stopped;
-  unfollow();
-  await gateway.stop();
+  await ended;
 }
 
 /** Everything `start` would trip over, without running anything: the file, the packages, the address, and each token. */
