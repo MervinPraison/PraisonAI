@@ -47,8 +47,8 @@ const sent = () => server.requests.map(({ body, stream }) => [Boolean(body.tools
 describe.each([[true, 'OpenAI'], [false, 'another server']])('%#: on %s %s', (openAI) => {
   const answers = openAI ? [{ text: ROME }] : [{ text: 'Three days in Rome.' }, { text: ROME }];
   /** The requests of `rounds` with tools, and the one after them for a server that does not take both. */
-  const expected = (rounds: number, stream: boolean) =>
-    [...Array(rounds).fill([true, openAI, stream]), ...(openAI ? [] : [[false, true, false]])];
+  const expected = (rounds: number, stream: boolean, events = false) =>
+    [...Array(rounds).fill([true, openAI, stream]), ...(openAI ? [] : [[false, true, events]])];
 
   it.each([true, false])('chat() (stream: %s)', async (stream) => {
     const agent = agentOn(openAI, [LOOK, ...answers], { stream });
@@ -61,7 +61,7 @@ describe.each([[true, 'OpenAI'], [false, 'another server']])('%#: on %s %s', (op
     const events = await eventsOf(agentOn(openAI, [{ ...LOOK, text: 'Let me look.' }, ...answers]));
     expect(events.at(-1)).toEqual({ type: 'finish', text: ROME, output: rome });
     expect(events.map(({ type }) => type)).toEqual(expect.arrayContaining(['text', 'tool_call', 'tool_result']));
-    expect(sent()).toEqual(expected(2, true));
+    expect(sent()).toEqual(expected(2, true, true));
   });
 
   it('at the step limit', async () => {

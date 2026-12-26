@@ -96,7 +96,7 @@ export function responseFormat(schema: Record<string, any>, name: string): Extra
 /** `schemaName` names the schema of a structured answer in the request. */
 export function servicePort(service: OpenAIService, schemaName = 'response'): ModelPort {
   return {
-    async ask({ messages: sent, tools, toolChoice, schema, temperature, signal, onToken, mayBeEmpty }) {
+    async ask({ messages: sent, tools, toolChoice, schema, temperature, signal, onToken, watchObject, mayBeEmpty }) {
       const messages = sent as any[];
       let finishReason: string | undefined;
       const onFinish = (reason: string) => { finishReason = reason; };
@@ -113,10 +113,12 @@ export function servicePort(service: OpenAIService, schemaName = 'response'): Mo
         return { text, finishReason };
       }
       const format = schema && responseFormat(schema, schemaName);
-      // The pieces of an answer that is no object come with a wrapper around them, which nobody is to see.
+      // The pieces of an answer that is no object come with a wrapper around them, which only `watchObject` takes off.
       const show = format && (!tools || withObjectRoot(format.json_schema.schema).wrapped) ? undefined : onToken;
-      const { content, tool_calls: toolCalls, finishReason: reason } = show
-        ? await service.streamChatWithTools(messages, temperature, tools, show, toolChoice, format, signal)
+      const watch = format && await watchObject?.();
+      const listen = show && watch ? (piece: string) => { show(piece); watch(piece); } : show ?? watch;
+      const { content, tool_calls: toolCalls, finishReason: reason } = listen
+        ? await service.streamChatWithTools(messages, temperature, tools, listen, toolChoice, format, signal)
         : await service.generateChat(messages, temperature, tools, toolChoice, format, signal);
       // OpenAI takes the draft along with the schema. A server that has nothing to add to it leaves it as the answer.
       return { text: content || (schema && draftOf(sent)) || '', toolCalls, finishReason: reason };

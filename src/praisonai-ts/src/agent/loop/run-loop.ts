@@ -11,7 +11,7 @@ import { stopReasonFor } from '../finish-reason';
 import type { StopReason } from '../simple';
 import type { LoopMessage, LoopToolCall, ModelPort, ModelReply, ModelRequest } from './types';
 
-export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken'> {
+export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken' | 'watchObject'> {
   port: ModelPort;
   /** The model has to say something in its own words before it answers in `schema`. */
   ownWords?: boolean;
@@ -30,6 +30,8 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   rest?(cut: ModelReply, request: ModelRequest, ask: (request: ModelRequest) => Promise<ModelReply>): Promise<ModelReply>;
   /** Given when somebody wants to know every reply, not only the last one. Added to as they arrive. */
   replies?: ModelReply[];
+  /** Calls at the end of `messages` that have no result yet. They run before the model is asked. */
+  unanswered?: LoopToolCall[];
 }
 
 /** The answer, and how the run came to it. */
@@ -40,7 +42,7 @@ export interface LoopEnd extends Omit<ModelReply, 'toolCalls'> {
 }
 
 export async function runLoop(run: LoopInput): Promise<LoopEnd> {
-  const { port, messages, tools, schema, temperature, signal, onToken } = run;
+  const { port, messages, tools, schema, temperature, signal, onToken, watchObject } = run;
 
   const ask = async (request: ModelRequest): Promise<ModelReply> => {
     if (signal?.aborted) throw cancelledOr(undefined, signal);
@@ -62,6 +64,11 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     return reply;
   };
 
+  if (run.unanswered) {
+    messages.push(...await run.runTools(run.unanswered).catch((error) => { throw cancelledOr(error, signal); }));
+    await run.afterRound?.();
+  }
+
   for (let round = (run.roundsDone ?? 0) + 1; ; round++) {
     // Set when no tool may run any more: this request asks for the answer.
     const wrapUp = tools && wrapUpMessage(round, run.maxRounds, run.repeats);
@@ -69,11 +76,11 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     const request: ModelRequest = tools ? {
       messages: wrapUp ? [...messages, wrapUp] : messages,
       tools,
-      ...(together && { schema }),
+      ...(together && { schema, watchObject }),
       toolChoice: roundToolChoice(run.toolChoice, round, wrapUp),
       onToken,
       wrapUp: Boolean(wrapUp),
-    } : { messages, schema, onToken };
+    } : { messages, schema, onToken, watchObject };
     let reply = await ask(request);
     // Two parts of a structured answer are seldom JSON.
     if (run.rest && reply.finishReason === 'length' && !schema) reply = await run.rest(reply, request, ask);
@@ -89,7 +96,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     // Many providers refuse or ignore a schema beside tools, so it gets a request of its own. So does an answer
     // without any JSON; one that was cut or filtered would only be so again.
     const answered = !schema || !tools || (together && (/^(length|content_filter)$/.test(reply.finishReason ?? '') || jsonIn(reply.text)));
-    const answer = answered ? reply : await ask({ messages, schema });
+    const answer = answered ? reply : await ask({ messages, schema, watchObject });
     const { text, finishReason, fits, decoded } = answer;
     return wrapUp
       ? { ...answerAtLimit(answer, messages), atLimit: true, finishReason, fits, decoded }
@@ -98,7 +105,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
 }
 
 /** Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their results apart. */
-function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
+export function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
   const seen = new Set<string>();
   return calls.map((call) => {
     // At most 40 characters: OpenAI refuses a longer id. A call that has its own stays the same object, which providers remember it by.

@@ -11,7 +11,9 @@ import type { ModelReply, RunStep, RunToolCall } from './types';
 
 /** What the agent notes about a turn while it runs. */
 export interface TurnNotes {
-  turn?: { transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[]; restMissing?: boolean };
+  turn?: {
+    transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[]; restMissing?: boolean; durable?: { restored: RunToolCall[] };
+  };
   /** The answer that was given. */
   answer?: string;
   /** Set once the turn is over. */
@@ -69,7 +71,8 @@ function stepsOf({ turn, answer, calls, cached }: TurnLog): Array<Omit<RunStep, 
     // A runtime or a backend that keeps its own loop: its model calls are not seen here.
     return answer !== undefined || calls.length ? [{ text: answer ?? '', toolCalls: calls }] : [];
   }
-  const left = [...calls];
+  // Of a run that goes on after a crash, the calls from before are not told again.
+  const left = [...(turn.durable?.restored ?? []), ...calls];
   return (turn.replies ?? []).map(({ text, toolCalls = [], finishReason }) => ({
     text,
     toolCalls: toolCalls.map(({ id, function: asked }): RunToolCall => {

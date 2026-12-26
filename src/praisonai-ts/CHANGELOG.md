@@ -4,10 +4,47 @@ What changed in each release of the `praisonai` npm package.
 
 ## 1.15.0 (unreleased)
 
+- `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
+- `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
+  new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
+  language reads what the other wrote. `deleteEndedRuns()` removes the runs that have ended.
+- `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
+  model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
+  `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
+  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
+  not run and the run ends with an error that says so. Only Node.js.
+- A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
+  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
+  it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
+  nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
+  done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
+  run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
+  goes on with one.
 - An answer that the output token limit cut off is asked for further, and the parts are put
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
   `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
-  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before.
+  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
+  `maxBudget`, the rest is asked for only when there is room for it.
+- `new AgentTeam({ agents, tasks, execution: { maxBudget: 0.5 } })` stops the whole team at half a
+  dollar and keeps what was finished; until now the setting was ignored. All model calls of the run
+  count together, also those of the manager, the planner, guardrail judges, handoffs and teams inside
+  the team. `onBudgetExceeded` is `'stop'` (default), `'warn'` or a function, and `result.usage` says
+  what the run cost. A run that goes on from a checkpoint goes on counting. Fields of `execution` that
+  nothing reads are named in a warning.
+- With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
+  spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
+- `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
+  AI SDK that does not fit its schema, and the judge of an `LLMGuardrail` with a model of its own (in the run
+  that it judges for). An agent of a `RouterAgent` counts at the price of the model that answered, not of the
+  first one in its list.
+- `agent.streamEvents(prompt, { output: Person })` shows the object while the model writes it: `partial` events have
+  what is written so far in `event.partial`, with its type (`PartialAnswer`). Nothing in it is checked; the
+  checked answer is still `event.output` of `finish`. Each one replaces the one before. OpenAI and compatible
+  servers with streaming on; other models give `finish` alone, as before.
+- An OpenAI-compatible server may leave `choices` out of a streamed chunk. `OpenAIProvider` stopped there with a `TypeError`.
 - **A typed answer of an agent with tools costs one request less on OpenAI**, as in Python: the
   schema goes along with the tools, and the model writes the answer once, as JSON. `text` events
   of `streamEvents()` have that JSON as a draft; the answer is still `output` of `finish`.
@@ -25,6 +62,9 @@ What changed in each release of the `praisonai` npm package.
   the first part came back as the answer. `maxTokens` limits each request, not the whole
   answer. For one request and the first part, use `outputContinuation: false`. An answer that has
   to fit a schema is never continued.
+- **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
+  and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
+  server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.
 
 ## 1.14.0 (December 2026)
 

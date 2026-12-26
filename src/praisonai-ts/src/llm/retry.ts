@@ -74,7 +74,7 @@ function gaveUpWaiting(error: unknown): boolean {
 }
 
 /** The same, but not after a time-out; and a server that says whether to try again (`x-should-retry`) decides. */
-function worthRetrying(error: unknown): boolean {
+export function worthRetrying(error: unknown): boolean {
   const advice = header(error, 'x-should-retry');
   return advice === 'true' || (advice !== 'false' && isTransientError(error) && !gaveUpWaiting(error));
 }

@@ -4,6 +4,7 @@
  * knowledge, learning, planning, tool search) is loaded by the first turn of an
  * agent that has it; without any, a turn passes them by.
  */
+import type { DurableRun } from './durable';
 import type { TypedOutput } from './typed-output';
 import type { AgentTools } from '../../tools/agent-tools';
 import type { Plan } from '../../planning';
@@ -24,7 +25,7 @@ import { TurnTranscript } from '../features/turn-transcript';
 import type { ProjectInstructions } from '../project-instructions';
 import { runScopeOf, runStepOf, type RunScope } from '../run-scope';
 import type { AgentChatOptions, StopReason } from '../simple';
-import type { LoopToolChoice, ModelReply } from './types';
+import type { LoopToolChoice, ModelReply, ModelRequest } from './types';
 
 /** Options resolved for one turn (agent defaults merged with per-call options), and what the turn keeps of itself. */
 export interface PreparedTurn {
@@ -43,6 +44,8 @@ export interface PreparedTurn {
   ownWords?: boolean;
   /** What the answer is checked against. */
   answerSchema?: Record<string, any> | TypedOutput;
+  /** Given when the caller wants to see the answer to `outputSchema` while it is written. */
+  watchObject?: ModelRequest['watchObject'];
   /** The token limit cut the answer off, and asking for the rest failed. */
   restMissing?: boolean;
   /** The provider has checked the answer already. */
@@ -81,6 +84,8 @@ export interface PreparedTurn {
   doomLoop?: DoomLoopTracker;
   /** The agent whose turn it is, also while a stand-in asks a fallback model. */
   owner: object;
+  /** Writes down what the turn does, with `durable`. */
+  durable?: DurableRun;
   /** How this run ended; published as `lastStopReason`. */
   stopReason: StopReason | null;
   /** Given when somebody wants to know every reply of the model. */
@@ -110,7 +115,7 @@ export interface PrepareHost {
   defaults(): { temperature: number | undefined; streaming: boolean; tools?: any[]; functions: Record<string, Function>; history: readonly any[] };
   /** The definitions of tools given for this call; what runs them goes into `functions`. */
   define(tools: AgentTools, functions: Record<string, Function>): any[];
-  schemasOf(options: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema'>;
+  schemasOf(options: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema' | 'watchObject'>;
 }
 
 // Loaded with the first turn that needs them, and kept: `import()` of a loaded module still costs a few microseconds.

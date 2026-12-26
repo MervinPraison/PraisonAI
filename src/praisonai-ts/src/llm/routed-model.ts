@@ -170,7 +170,7 @@ export class RoutedModel {
     return this.withModel(options, maxRetries, async (client, own, model) => {
       const result = await client.generateText(own);
       this.count(model, result.usage);
-      return result;
+      return answeredBy(model, result);
     });
   }
 
@@ -178,7 +178,7 @@ export class RoutedModel {
     return this.withModel(options, maxRetries, async (client, own, model) => {
       const result = await client.generateObject<T>(own);
       this.count(model, result.usage);
-      return result;
+      return answeredBy(model, result);
     });
   }
 
@@ -193,7 +193,7 @@ export class RoutedModel {
         try {
           for (; !next.done; next = await chunks.next()) {
             if (next.value.usage) usage = next.value.usage;
-            yield next.value;
+            yield answeredBy(model, next.value);
           }
         } finally {
           count(usage);
@@ -202,6 +202,11 @@ export class RoutedModel {
       })();
     });
   }
+}
+
+/** `result`, whose tokens are to be paid at the price of `model`, not of the first one of the table. */
+function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, result: R): R {
+  return result.usage ? { ...result, usage: { ...result.usage, model } } : result;
 }
 
 /** The text of the last message that the user wrote. */

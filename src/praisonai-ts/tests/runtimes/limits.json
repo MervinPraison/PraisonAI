@@ -1,13 +1,13 @@
 {
-  "tarball kB": 2560,
-  "unpacked kB": 10700,
+  "tarball kB": 2397,
+  "unpacked kB": 10255,
   "install MB": 48,
   "installed packages": 121,
   "files loaded by import": 145,
   "files loaded by import of praisonai/core": 20,
   "files loaded by require": 120,
   "start of praisonai, gzip kB": 88,
-  "bundle of praisonai, gzip kB": 218,
-  "bundle of praisonai/core, gzip kB": 218,
-  "bundle of praisonai/mobile, gzip kB": 218
+  "bundle of praisonai, gzip kB": 217,
+  "bundle of praisonai/core, gzip kB": 217,
+  "bundle of praisonai/mobile, gzip kB": 217
 }

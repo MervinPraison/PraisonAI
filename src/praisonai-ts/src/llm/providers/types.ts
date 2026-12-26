@@ -40,6 +40,8 @@ export interface TokenUsage {
   cacheWriteTokens?: number;
   /** The part of `completionTokens` that was reasoning. */
   reasoningTokens?: number;
+  /** The model that answered, from a provider that chooses between several (`RouterAgent`). */
+  model?: string;
 }
 
 /** What an Agent sets for every request. A model takes what it knows. */
