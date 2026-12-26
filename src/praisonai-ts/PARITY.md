@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-25
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-26
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2270 |
+| TypeScript Features | 2275 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -768,7 +768,7 @@ import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentA
 </details>
 
 <details>
-<summary><strong>ai</strong> (168 exports)</summary>
+<summary><strong>ai</strong> (173 exports)</summary>
 
 ```typescript
 import { AIAgentStep, AIEmbedManyResult, AIEmbedOptions, AIEmbedResult, AIFilePart, AIGenerateImageOptions, AIGenerateImageResult, AIGenerateObjectOptions, AIGenerateObjectResult, AIGenerateTextOptions... } from 'praisonai';

@@ -11,10 +11,12 @@ Sub-command groups:
   praisonai managed agents ...        — list / get / update agents
   praisonai managed envs ...          — list / get environments
   praisonai managed ids ...           — save / restore / show ID snapshots
+  praisonai managed deployments ...   — schedules that Anthropic runs, and their runs
 """
 
 import json
 import pathlib
+from contextlib import contextmanager
 from typing import Optional
 
 import typer
@@ -26,6 +28,7 @@ sessions_app = typer.Typer(help="Manage sessions")
 agents_app   = typer.Typer(help="Manage agents")
 envs_app     = typer.Typer(help="Manage environments")
 ids_app      = typer.Typer(help="Save / restore assigned IDs")
+deployments_app = typer.Typer(help="Manage scheduled deployments (Anthropic runs the schedule)")
 
 
 @app.callback()
@@ -41,6 +44,7 @@ def managed_callback(ctx: typer.Context):
         praisonai managed agents list
         praisonai managed envs list
         praisonai managed ids show
+        praisonai managed deployments list
     """
 
 
@@ -864,6 +868,216 @@ def ids_restore(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# deployments sub-commands  (schedules that Anthropic runs)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@contextmanager
+def _deployments(action: str):
+    """Yield a ``DeploymentManager``; report any failure and exit with code 1."""
+    from praisonai.integrations.managed_agents import DeploymentManager
+
+    manager = DeploymentManager(_get_client())
+    try:
+        yield manager
+    except Exception as e:
+        typer.echo(f"Error {action}: {e}")
+        raise typer.Exit(1)
+
+
+def _format_run_time(value, timezone: Optional[str]) -> str:
+    """Format an API time in the schedule's own zone, and name that zone."""
+    from zoneinfo import ZoneInfo
+
+    if value is None:
+        return "-"
+    try:
+        return value.astimezone(ZoneInfo(timezone or "UTC")).strftime("%Y-%m-%d %H:%M %Z")
+    except (AttributeError, KeyError, ValueError, OSError):  # a string, or no zone data
+        return str(value)
+
+
+def _describe_deployment(d: dict) -> dict:
+    """Return the printed form of a deployment's state, times and budget."""
+    schedule = d["schedule"] or {}
+    zone = schedule.get("timezone")
+    # An archived deployment still reports "active".
+    status = "archived" if d["archived_at"] else d["status"] or "-"
+    upcoming = schedule.get("upcoming_runs_at") if status == "active" else None
+    cost = (d["budget"] or {}).get("max_list_cost")
+    return {
+        "status": status,
+        "next": _format_run_time(upcoming[0] if upcoming else None, zone),
+        "last": _format_run_time(schedule.get("last_run_at"), zone),
+        "zone": zone or "-",
+        "budget": f"{float(cost['amount']) / 100:.2f} {cost['currency']}" if cost else "-",
+    }
+
+
+def _print_deployment(d: dict) -> None:
+    text = _describe_deployment(d)
+    typer.echo(f"ID       : {d['id']}")
+    typer.echo(f"Name     : {d['name'] or ''}")
+    typer.echo(f"Status   : {text['status']}")
+    reason = d["paused_reason"]
+    if reason:
+        typer.echo(f"Paused   : {reason.get('type') if isinstance(reason, dict) else reason}")
+    typer.echo(f"Cron     : {(d['schedule'] or {}).get('expression') or '-'}")
+    typer.echo(f"Time zone: {text['zone']}")
+    typer.echo(f"Next run : {text['next']}")
+    typer.echo(f"Last run : {text['last']}")
+    typer.echo(f"Budget   : {text['budget']}{' for each run' if d['budget'] else ''}")
+
+
+@deployments_app.command("list")
+def deployments_list(
+    limit: int = typer.Option(10, "--limit", "-l", help="Max deployments to return"),
+    include_archived: bool = typer.Option(False, "--include-archived", help="Also list archived deployments"),
+):
+    """List scheduled deployments on your Anthropic account.
+
+    Example:
+        praisonai managed deployments list
+        praisonai managed deployments list --include-archived
+    """
+    filters = {"include_archived": True} if include_archived else {}
+    with _deployments("listing deployments") as manager:
+        rows = manager.list(limit=limit, **filters)
+    if not rows:
+        typer.echo("No deployments found.")
+        return
+    typer.echo(f"{'ID':<34} {'STATUS':<9} {'NEXT RUN':<21} {'LAST RUN':<21} {'TIME ZONE':<20} {'BUDGET':<11} NAME")
+    typer.echo("-" * 126)
+    for d in rows:
+        text = _describe_deployment(d)
+        typer.echo(
+            f"{d['id']:<34} {text['status']:<9} {text['next']:<21} {text['last']:<21} "
+            f"{text['zone']:<20} {text['budget']:<11} {d['name'] or ''}"
+        )
+
+
+@deployments_app.command("get")
+def deployments_get(
+    deployment_id: str = typer.Argument(..., help="Deployment ID"),
+):
+    """Get the schedule, state and budget of a deployment.
+
+    Example:
+        praisonai managed deployments get DEPLOYMENT_ID
+    """
+    with _deployments("reading deployment") as manager:
+        deployment = manager.retrieve(deployment_id)
+    _print_deployment(deployment)
+
+
+@deployments_app.command("create")
+def deployments_create(
+    name: str = typer.Argument(..., help="Deployment name"),
+    prompt: str = typer.Option(..., "--prompt", help="Message that starts each session"),
+    cron: str = typer.Option(..., "--cron", help="Five cron fields, e.g. '0 20 * * 5'"),
+    timezone: str = typer.Option(..., "--timezone", help="IANA time zone, e.g. America/New_York"),
+    agent_id: str = typer.Option(..., "--agent", help="Agent ID (agent_01...)"),
+    environment_id: str = typer.Option(..., "--env", help="Environment ID (env_01...)"),
+    budget_usd: Optional[float] = typer.Option(None, "--budget-usd", help="Limit in US dollars for each single run"),
+):
+    """Create a scheduled deployment.
+
+    Anthropic runs the schedule. Each run is a new session. The local
+    'praisonai schedule' timer is not involved.
+
+    The request is not repeated by itself. After a lost connection, check
+    'praisonai managed deployments list' before you try again.
+
+    Example:
+        praisonai managed deployments create "Weekly report" --prompt "Write the report" --cron "0 20 * * 5" --timezone America/New_York --agent agent_01... --env env_01... --budget-usd 20
+    """
+    with _deployments("creating deployment") as manager:
+        deployment = manager.create(
+            name, prompt, cron, timezone, agent_id, environment_id, budget_usd=budget_usd
+        )
+    typer.echo("Deployment created.")
+    _print_deployment(deployment)
+
+
+@deployments_app.command("pause")
+def deployments_pause(
+    deployment_id: str = typer.Argument(..., help="Deployment ID"),
+):
+    """Stop future scheduled runs. Sessions already started continue.
+
+    Example:
+        praisonai managed deployments pause DEPLOYMENT_ID
+    """
+    with _deployments("pausing deployment") as manager:
+        manager.pause(deployment_id)
+    typer.echo(f"Deployment {deployment_id} paused. Sessions already started continue.")
+
+
+@deployments_app.command("unpause")
+def deployments_unpause(
+    deployment_id: str = typer.Argument(..., help="Deployment ID"),
+):
+    """Let a paused deployment run on its schedule again.
+
+    Example:
+        praisonai managed deployments unpause DEPLOYMENT_ID
+    """
+    with _deployments("unpausing deployment") as manager:
+        manager.unpause(deployment_id)
+    typer.echo(f"Deployment {deployment_id} unpaused.")
+
+
+@deployments_app.command("archive")
+def deployments_archive(
+    deployment_id: str = typer.Argument(..., help="Deployment ID"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+):
+    """Archive a deployment. This is final.
+
+    Example:
+        praisonai managed deployments archive DEPLOYMENT_ID
+        praisonai managed deployments archive DEPLOYMENT_ID --yes
+    """
+    if not yes:
+        confirm = typer.confirm(f"Archive deployment {deployment_id}? This is final.")
+        if not confirm:
+            typer.echo("Archiving cancelled.")
+            raise typer.Exit(0)
+
+    with _deployments("archiving deployment") as manager:
+        manager.archive(deployment_id)
+    typer.echo(f"Deployment {deployment_id} archived.")
+
+
+@deployments_app.command("runs")
+def deployments_runs(
+    deployment_id: str = typer.Argument(..., help="Deployment ID"),
+    limit: int = typer.Option(10, "--limit", "-l", help="Max runs to return"),
+):
+    """List the runs of a deployment.
+
+    A run says whether a session was started, not whether its work finished.
+    Look at the session with 'praisonai managed sessions get'.
+
+    Example:
+        praisonai managed deployments runs DEPLOYMENT_ID
+    """
+    with _deployments("listing runs") as manager:
+        rows = manager.runs(deployment_id, limit=limit)
+    if not rows:
+        typer.echo("No runs found.")
+        return
+    typer.echo(f"{'RUN ID':<34} {'SESSION ID':<34} {'CREATED':<21} {'TRIGGER':<9} RESULT")
+    typer.echo("-" * 118)
+    for run in rows:
+        error = run["error"]
+        result = (error["type"] or "error") if error else "session started"
+        typer.echo(
+            f"{run['id']:<34} {run['session_id'] or '-':<34} "
+            f"{_format_run_time(run['created_at'], None):<21} {run['trigger'] or '-':<9} {result}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Register sub-apps onto main app
 # ─────────────────────────────────────────────────────────────────────────────
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1081,3 +1295,4 @@ app.add_typer(sessions_app, name="sessions")
 app.add_typer(agents_app,   name="agents")
 app.add_typer(envs_app,     name="envs")
 app.add_typer(ids_app,      name="ids")
+app.add_typer(deployments_app, name="deployments")
