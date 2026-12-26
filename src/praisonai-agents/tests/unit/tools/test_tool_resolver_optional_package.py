@@ -14,6 +14,8 @@ __all__ = ["probe_arxiv", "probe_weather"]
 def __getattr__(name):
     if name == "probe_arxiv" and not os.getenv("PROBE_ARXIV_INSTALLED"):
         raise ImportError({MISSING!r})
+    if name == "probe_broken":
+        raise RuntimeError()
     if name in __all__:
         def tool(city: str) -> str:
             return city
@@ -31,6 +33,7 @@ def install(monkeypatch, tmp_path):
         monkeypatch.syspath_prepend(str(tmp_path))
         monkeypatch.delitem(sys.modules, "praisonai_tools", raising=False)
         monkeypatch.setattr(resolver, "_praisonai_tools_available", None)
+        monkeypatch.setattr(resolver, "_load_errors", {})
     yield _install
     sys.modules.pop("praisonai_tools", None)
 
@@ -54,9 +57,11 @@ def test_other_tools_still_load_and_one_warning_names_the_package(install, caplo
 def test_unknown_name_beside_it_is_still_reported(install, caplog):
     install(PACKAGE)
     with caplog.at_level(logging.WARNING):
-        Agent(name="a", instructions="x", tools=["probe_arxiv", "probe_wether"])
-    _, unknown = _warnings(caplog)
-    assert unknown.startswith("Unknown tool 'probe_wether'. Did you mean 'probe_weather'")
+        Agent(name="a", instructions="x", tools=["probe_arxiv", "probe_wether", "probe_broken"])
+    (warning,) = _warnings(caplog)
+    assert f"Tool 'probe_arxiv' cannot be loaded: {MISSING}" in warning
+    assert "Unknown tool 'probe_wether'. Did you mean 'probe_weather'" in warning
+    assert "Tool 'probe_broken' cannot be loaded: RuntimeError()" in warning
 
 
 def test_tool_loads_after_the_package_was_installed(install, monkeypatch):

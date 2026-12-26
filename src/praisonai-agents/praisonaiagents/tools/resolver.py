@@ -69,15 +69,15 @@ def resolve_tool_name(name: str) -> Optional[Any]:
             # A partially installed / broken praisonai_tools can raise more than
             # ImportError (AttributeError, SyntaxError, ...). Never crash resolution.
             _praisonai_tools_available = False
-            logger.warning("praisonai-tools cannot be loaded: %s", exc)
+            logger.warning("praisonai-tools cannot be loaded: %s", str(exc) or repr(exc))
             return None
 
+        _load_errors.pop(name, None)
         try:
             return getattr(praisonai_tools, name, None)
         except Exception as exc:
             # Only this tool fails, mostly because its optional package is missing.
             _load_errors[name] = str(exc) or repr(exc)
-            logger.warning("Tool %r cannot be loaded: %s", name, _load_errors[name])
 
     return None
 
@@ -139,10 +139,7 @@ def _format_unknown(unknown: List[str], suggestions: Dict[str, List[str]]) -> st
 
 def _default_report(unknown: List[str], suggestions: Dict[str, List[str]]) -> None:
     """User-visible (not log-only) diagnostic for unresolved tool names."""
-    # resolve_tool_name() has already told why a tool cannot be loaded.
-    unknown = [name for name in unknown if name not in _load_errors]
-    if unknown:
-        logger.warning("%s", _format_unknown(unknown, suggestions))
+    logger.warning("%s", _format_unknown(unknown, suggestions))
 
 
 def resolve_tool_names(
@@ -200,9 +197,7 @@ def resolve_tools_list(
             unknown.append(item)
 
     if unknown:
-        suggestions = {
-            name: [] if name in _load_errors else _closest_names(name) for name in unknown
-        }
+        suggestions = {name: _closest_names(name) for name in unknown}
         if strict:
             raise ToolResolutionError(unknown=unknown, suggestions=suggestions)
         (on_unknown or _default_report)(unknown, suggestions)
