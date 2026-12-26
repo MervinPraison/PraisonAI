@@ -492,7 +492,7 @@ class UIMessageChunks {
   /** The source brings its own chunks. */
   private foreign = false;
 
-  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts, private readonly messageId?: string) {}
+  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts, private readonly messageId?: string, private readonly keepId = false) {}
 
   /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
   next(piece: any): object[] {
@@ -538,7 +538,7 @@ class UIMessageChunks {
         throw event.error;
     }
     this.foreign = true;
-    return [event?.type === 'start' && this.messageId ? { messageId: this.messageId, ...event } : piece];
+    return [event?.type === 'start' && this.messageId && !(this.keepId && event.messageId) ? { ...event, messageId: this.messageId } : piece];
   }
 
   /** The closing chunks. None when the source brought its own chunks. */
@@ -590,11 +590,16 @@ class UIMessageChunks {
 
 const isIterable = (source: UIMessageStreamSource): source is AsyncIterable<any> => Symbol.asyncIterator in source;
 
+/** With an id of the caller's own the answer may continue a message, whose parts stay. */
+export const tasksFor = (messageId?: string): TaskParts => new TaskParts(messageId && `${randomUUID().slice(0, 8)}-`);
+
 /** The server-sent events for `source`, and a way to stop it at once. */
-function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & { messageId?: string }) {
+function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & { messageId?: string; keepId?: boolean }) {
   const pieces = (isIterable(source) ? source : source.textStream)[Symbol.asyncIterator]();
   let stopped = false;
-  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, options?.showTasks ? new TaskParts() : undefined, options?.messageId);
+  const { showTasks, messageId } = options ?? {};
+  const tasks = (showTasks as unknown) instanceof TaskParts ? showTasks as unknown as TaskParts : showTasks ? tasksFor(messageId) : undefined;
+  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, tasks, messageId, options?.keepId);
   const event = (chunk: unknown) => `data: ${JSON.stringify(chunk)}\n\n`;
   async function* events(): AsyncGenerator<string, void> {
     try {

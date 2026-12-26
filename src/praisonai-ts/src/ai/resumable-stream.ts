@@ -1,7 +1,7 @@
 /** Answers for `useChat` that go on while the page reloads: see {@link ResumableStreams}. */
 import { randomUUID } from '../utils/uuid';
 import {
-  defaultErrorText, toUIMessageStreamResponse, UI_MESSAGE_STREAM_HEADERS,
+  defaultErrorText, tasksFor, toUIMessageStreamResponse, UI_MESSAGE_STREAM_HEADERS,
   type UIMessageStreamErrorOptions, type UIMessageStreamSource, type UIMessageStreamTaskOptions,
 } from './ui-message';
 
@@ -39,7 +39,7 @@ function join(pieces: readonly Uint8Array[]): Uint8Array {
   return whole;
 }
 
-const lastWords = (chunk: object) => new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+const lastWords = (chunks: object[]) => new TextEncoder().encode(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`);
 
 /** A timer that does not keep a server from ending. `Infinity`, and what is too long for a timer, never comes. */
 function later(ms: number, action: () => void): ReturnType<typeof setTimeout> | undefined {
@@ -87,6 +87,8 @@ class Answer {
   /** So many of the last `kept` are still small pieces. */
   private small = 0;
   private body?: ReadableStreamDefaultReader<Uint8Array>;
+  /** What is at work, to say that it was stopped with the answer. */
+  private tasks?: ReturnType<typeof tasksFor>;
   private abandoned?: ReturnType<typeof setTimeout>;
 
   constructor(
@@ -102,7 +104,10 @@ class Answer {
       // ai 4 would answer in its own format.
       if (!(Symbol.asyncIterator in stream) && !stream.toUIMessageStreamResponse) stream = stream.textStream;
       const { messageId = randomUUID() } = options;
-      const body = toUIMessageStreamResponse(stream, { ...options, messageId }).body!.getReader();
+      if (options.showTasks) this.tasks = tasksFor(options.messageId);
+      // `keepId`: chunks that come with an id keep it, unless the caller gave one.
+      const settings = { ...options, messageId, showTasks: this.tasks as unknown as boolean, keepId: !options.messageId };
+      const body = toUIMessageStreamResponse(stream, settings).body!.getReader();
       if (this.ended) return void body.cancel().catch(() => {});
       this.body = body;
       for (let piece = await body.read(); !piece.done; piece = await body.read()) this.add(piece.value);
@@ -124,6 +129,9 @@ class Answer {
     if (!this.ended) {
       if (this.readers.size >= MAX_READERS) this.lose([...this.readers][0], 'Too many pages read this answer.');
       this.readers.add(reader);
+      // A page that comes back has the whole time to begin.
+      clearTimeout(this.abandoned);
+      this.abandoned = undefined;
       this.watch();
     }
     return new Response(new ReadableStream<Uint8Array>({
@@ -155,7 +163,7 @@ class Answer {
   /** False when it had ended. Does not wait for the source, which may not listen. */
   stop(): boolean {
     if (this.ended) return false;
-    this.end({ type: 'abort' });
+    this.end(...this.tasks?.end() ?? [], { type: 'abort' });
     this.stopper.abort();
     this.body?.cancel().catch(() => {});
     return true;
@@ -198,9 +206,9 @@ class Answer {
     reader.wake?.();
   }
 
-  private end(chunk?: object): void {
+  private end(...chunks: object[]): void {
     if (this.ended) return;
-    if (chunk) this.add(lastWords(chunk));
+    if (chunks.length) this.add(lastWords(chunks));
     this.ended = true;
     clearTimeout(this.abandoned);
     this.pack();

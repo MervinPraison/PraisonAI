@@ -169,7 +169,12 @@ describe('a page that comes back', () => {
 it('gives chunks that a source makes itself the id too', async () => {
   const source = async function* () { yield { type: 'start' }; yield { type: 'finish' }; };
   const page = reader(new ResumableStreams().start('c', source, { messageId: 'm1' }));
-  expect(chunksOf(await page.rest())).toEqual(['{"messageId":"m1","type":"start"}', '{"type":"finish"}', '[DONE]']);
+  expect(chunksOf(await page.rest())).toEqual(['{"type":"start","messageId":"m1"}', '{"type":"finish"}', '[DONE]']);
+
+  const named = async function* () { yield { type: 'start', messageId: 'own' }; yield { type: 'finish' }; };
+  for (const [messageId, id] of [['m1', 'm1'], [undefined, 'own']]) {
+    expect(await reader(new ResumableStreams().start('c', named, { messageId })).until('finish')).toContain(`"messageId":"${id}"`);
+  }
 });
 
 describe('several pages', () => {
@@ -263,6 +268,17 @@ describe('stop()', () => {
     expect(streams.stop('c')).toBe(false);
     expect(streams.stop('nobody')).toBe(false);
     expect(logged).not.toHaveBeenCalled();
+  });
+
+  it('says that the tasks at work were stopped too', async () => {
+    const streams = new ResumableStreams();
+    const { source, push } = script();
+    const page = reader(streams.start('c', source as any, { showTasks: true, messageId: 'm1' }));
+    push({ type: 'task_start', task: 'write', taskId: 0, agent: 'Ann' });
+    const [, prefix] = /"id":"(\w{8}-)task-0"/.exec(await page.until('running'))!;
+    streams.stop('c');
+    expect(chunksOf(await page.rest()).slice(-3)).toEqual([
+      JSON.stringify({ type: 'data-task', id: `${prefix}task-0`, data: { task: 'write', agent: 'Ann', status: 'cancelled' } }), '{"type":"abort"}', '[DONE]']);
   });
 
   it('before the source is there, lets go of it when it comes', async () => {

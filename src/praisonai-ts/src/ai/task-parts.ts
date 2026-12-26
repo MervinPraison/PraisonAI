@@ -38,11 +38,14 @@ export class TaskParts {
   /** Tasks and steps that have not ended. */
   private readonly open = new Map<string, Part>();
 
+  /** @param prefix - of the ids, in a message that may have the parts of an earlier run */
+  constructor(private readonly prefix = '') {}
+
   /** The part for an event of a team or a flow, or none when it does not change how far a task is. */
   next(event: any): Part[] {
     const [, kind, change] = /^(task|step)_(start|retry|finish)$/.exec(event.type) ?? [];
     if (!kind) return [];
-    const id = `${kind}-${event[`${kind}Id`]}`;
+    const id = `${this.prefix}${kind}-${event[`${kind}Id`]}`;
     const part = { type: `data-${kind}`, id, data: { [kind]: event[kind], agent: event.agent, status: STATUS[change](event) } } as unknown as Part;
     if (change === 'finish') this.open.delete(id);
     else this.open.set(id, part);
