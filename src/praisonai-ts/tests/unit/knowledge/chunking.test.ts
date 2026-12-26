@@ -50,7 +50,7 @@ describe('Chunking', () => {
       ], { timeout: 10000, encoding: 'utf-8' });
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(0);
-    }, 15000);
+    });
 
     it('should chunk text by size', async () => {
       const { Chunking } = await import('../../../src/knowledge/chunking');

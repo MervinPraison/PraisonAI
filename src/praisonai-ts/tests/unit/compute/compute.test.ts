@@ -78,7 +78,7 @@ describe('LocalCompute', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
     }
-  }, 15000);
+  });
 
   it('control: a failing command reports a non-zero exit, not a timeout', async () => {
     const local = new LocalCompute();

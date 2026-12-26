@@ -9,6 +9,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
+import { until } from '../../helpers/wait';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
 import { reply, startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
@@ -20,12 +21,6 @@ let ws: MinimalWsServer | undefined;
 let dir: string;
 const running: Array<{ stop(): Promise<void> }> = [];
 
-const until = async (done: () => unknown, what = 'condition') => {
-  for (const end = Date.now() + 3000; !done();) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-};
 const pairingStore = () => new PairingStore({ storeDir: dir });
 /** Repeats every user message of the conversation, which shows what the agent remembers. */
 const makeAgent = () => new Agent({ instructions: 'You repeat.', llm: 'openai/gpt-6-luna', baseURL: model.url, apiKey: 'dummy', verbose: false } as any);
