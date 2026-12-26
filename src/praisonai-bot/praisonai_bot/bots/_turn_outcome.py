@@ -29,7 +29,8 @@ def recorded_turn() -> Iterator[Optional[list]]:
 def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the turn was cut or its model call failed.
 
-    A core agent returns ``None`` for a failed call, and a room of agents ``""``.
+    A core agent returns ``None`` for a failed call, a room of agents ``""``, and an
+    autonomous run a result with the reason "error".
     ``_last_error`` may be that of another run: it is asked only without a record.
     """
     if turns is not None:
@@ -40,7 +41,9 @@ def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
         error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
     else:
         error = getattr(agent, "_last_error", None)
-    if isinstance(error, Exception) and (result is None or (turns is not None and result == "")):
+    failed = result is None or (turns is not None and (
+        result == "" or getattr(result, "completion_reason", None) == "error"))
+    if failed and isinstance(error, Exception):
         raise error
     return result
 

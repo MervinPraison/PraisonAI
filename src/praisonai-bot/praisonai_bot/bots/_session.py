@@ -44,6 +44,7 @@ from ._model_override import (
 )
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
+from ._turn_outcome import answer_or_raise, may_repeat, recorded_turn
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -1895,8 +1896,10 @@ class BotSessionManager:
                             them. Ephemeral per-turn (never persisted to history).
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
-        ``agent.chat()`` raises, the failing message is persisted to
-        the dead-letter queue **before** the exception is re-raised.
+        the turn fails, also with a model call that the provider rejects,
+        the message is persisted to the dead-letter queue **before** the
+        exception is raised. Not kept: a turn that was stopped, ran out of
+        time or had run a tool, because a replay would repeat it.
         This makes the error visible to the caller (so the bot adapter
         can log / show the user a friendly message) while preserving
         the message for later replay.
@@ -2435,14 +2438,23 @@ class BotSessionManager:
                                         astart_kwargs["attachments"] = attachments
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
+
+                                async def stream_call():
+                                    with recorded_turn() as turns:
+                                        return answer_or_raise(
+                                            turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
+                                        )
+
                                 try:
                                     response = await asyncio.wait_for(
-                                        agent.astart(turn_prompt, **astart_kwargs),
+                                        stream_call(),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                     if hasattr(response, "output"):
                                         response = response.output
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
                                     raise BotRunTimeout(
@@ -2492,8 +2504,13 @@ class BotSessionManager:
                                     )
                                 ):
                                     _chat_kwargs['attachments'] = attachments
-                                chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
-                                
+
+                                def chat_call():
+                                    with recorded_turn() as turns:
+                                        return answer_or_raise(
+                                            turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
+                                        )
+
                                 # Run with timeout and interruption support. Keep
                                 # the worker future shielded so a timeout/cancel
                                 # cannot orphan it while it still holds this
@@ -2507,7 +2524,9 @@ class BotSessionManager:
                                         asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
                                     raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
@@ -2526,8 +2545,8 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn that was stopped: its tools may have run.
-                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
+                            # and for a turn whose tools may have run.
+                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2746,8 +2765,8 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
-                if journal_key is not None and isinstance(e, InterruptedError):
-                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                if journal_key is not None and not may_repeat(e):
+                    # Its tools may have run: a redelivery must not repeat them.
                     try:
                         self._ingress_journal.complete(journal_key)
                     except Exception as error:
@@ -3529,6 +3548,9 @@ class BotSessionManager:
                     None, self._save_history, user_id, history
                 )
             return True
+        except asyncio.CancelledError:
+            logger.warning("A stop may have cut the save of a scheduled answer for %s", self._platform)
+            raise
         except Exception as e:
             logger.warning("_add_mirror_entry_async failed: %s", e)
             return False

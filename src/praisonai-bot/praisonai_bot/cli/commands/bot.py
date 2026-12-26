@@ -675,11 +675,12 @@ def dlq_replay(
 
     Loads the bot YAML, instantiates the agent, and re-runs each entry
     through ``BotSessionManager.chat()``. Successful entries are removed;
-    failed entries are kept for the next attempt.
+    failed entries are kept for the next attempt, unless a tool had run.
     """
     import asyncio
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
     from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._turn_outcome import may_repeat
     from praisonai_bot.cli.features.bots_cli import BotHandler
 
     cfg = load_composed_yaml(config) or {}
@@ -717,7 +718,10 @@ def dlq_replay(
             return True
         except Exception as e:
             typer.echo(f"  entry {entry.id} failed: {e}")
-            return False
+            if may_repeat(e):
+                return False
+            typer.echo(f"  entry {entry.id} is removed: a tool had run, and another replay would run it again")
+            return True
 
     succeeded, failed = asyncio.run(dlq.replay(replayer, limit=limit))
     typer.echo(f"Replay done: succeeded={succeeded}, failed={failed}, "

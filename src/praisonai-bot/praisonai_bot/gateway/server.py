@@ -166,7 +166,7 @@ logger = logging.getLogger(__name__)
 _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
-from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
+from .unicode_utils import safe_log_message
 from .supervisor import ChannelState, ChannelSupervisor
 
 
@@ -12907,9 +12907,12 @@ class WebSocketGateway:
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
             except Exception as e:
+                from praisonai_bot.bots._failure import failure_reply_text
+
                 logger.error(f"Agent error in {name}: {safe_log_message(e)}")
-                user_error = extract_root_cause_from_error(str(e))
-                await update.message.reply_text(f"Error: {safe_error_message(user_error)}")
+                if ack_ctx:
+                    await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                await update.message.reply_text(failure_reply_text(e))
             finally:
                 if streamer is not None and streamer.is_streaming:
                     await streamer.abort()
