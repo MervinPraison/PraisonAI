@@ -8,6 +8,7 @@ beforeEach(async () => {
   (['log', 'warn', 'error'] as const).forEach((level) => jest.spyOn(console, level).mockImplementation(() => undefined));
 });
 afterEach(async () => {
+  delete process.env.PRAISONAI_BACKEND;
   jest.restoreAllMocks();
   await server.close();
 });
@@ -17,6 +18,10 @@ const MODELS = {
   responses: () => ({ llm: { model: 'gpt-6-luna', api: 'responses' as const }, baseURL: server.url }),
   anthropic: () => ({ llm: 'anthropic/claude-sonnet-4-5', baseURL: server.url }),
   gemini: () => ({ llm: 'google/gemini-3-pro', baseURL: server.geminiUrl }),
+  'the ai package': () => {
+    process.env.PRAISONAI_BACKEND = 'ai-sdk';
+    return { llm: 'anthropic/claude-sonnet-4-5', baseURL: server.url };
+  },
 };
 type Vendor = keyof typeof MODELS;
 const VENDORS = Object.keys(MODELS) as Vendor[];

@@ -5,7 +5,8 @@ What changed in each release of the `praisonai` npm package.
 ## 1.15.0 (unreleased)
 
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
-  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
 
 ## 1.14.0 (December 2026)
 
