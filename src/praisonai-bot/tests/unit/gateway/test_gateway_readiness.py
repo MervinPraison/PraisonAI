@@ -275,10 +275,6 @@ def test_health_includes_channel_reason_and_last_inbound():
     assert "last_activity" in ch
 
 
-
-
-
-
 def test_loop_busy_requires_sustained_lag():
     """Busy reads the watchdog's ack-time history, not endpoint polls.
 
@@ -303,16 +299,15 @@ def test_loop_busy_requires_sustained_lag():
     assert gw._loop_busy() is False
     gw._watchdog.lag_samples_ms = (10.0, 601.0, 602.0)
     assert gw._loop_busy() is False
-    # Older core without ack history: never busy, never reconstructed.
+    # Older core without ack history: fall back to the vitals sampler
+    # (mixed-version upgrade), never reconstruct from endpoint reads.
     gw._watchdog = SimpleNamespace(last_lag_ms=900.0)
-    assert gw._loop_busy() is False
-    assert gw._loop_busy() is False
-    assert gw._loop_busy() is False
-
-
-
-
-
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.61))
+    assert gw._loop_busy() is False  # window not full yet
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.61, 0.62))
+    assert gw._loop_busy() is True
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.01, 0.62))
+    assert gw._loop_busy() is False  # healthy sample in between
 
 
 def test_loop_busy_without_watchdog_uses_runtime_vitals():
@@ -327,6 +322,24 @@ def test_loop_busy_without_watchdog_uses_runtime_vitals():
     assert gw._loop_busy() is False  # healthy sample in between
     gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.61, 0.62))
     assert gw._loop_busy() is True
+
+
+def test_health_for_client_hides_vitals_without_read_scope():
+    """Agent-scoped clients without READ get no process-wide vitals."""
+    gw = _make_gateway()
+    gw.health = lambda: {
+        "status": "healthy",
+        "event_loop": {"delay_ms": 600.0},
+        "cpu": {"ratio": 0.9},
+    }
+    gw._client_scopes = {"scoped": {"write"}, "reader": {"read"}}
+    scoped = gw._health_for_client("scoped")
+    assert scoped == {"status": "healthy"}
+    reader = gw._health_for_client("reader")
+    assert reader["cpu"] == {"ratio": 0.9}
+    assert reader["event_loop"] == {"delay_ms": 600.0}
+    # No scope policy tracked: prior behaviour preserved.
+    assert gw._health_for_client("unknown")["cpu"] == {"ratio": 0.9}
 
 
 def _ready_client(gw):
@@ -409,5 +422,6 @@ if __name__ == "__main__":
     test_health_includes_channel_reason_and_last_inbound()
     test_loop_busy_requires_sustained_lag()
     test_loop_busy_without_watchdog_uses_runtime_vitals()
+    test_health_for_client_hides_vitals_without_read_scope()
     test_ready_degraded_response_over_http()
     print("All readiness/liveness tests passed")

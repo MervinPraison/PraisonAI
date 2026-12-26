@@ -3840,7 +3840,6 @@ class WebSocketGateway:
         self._arm_watchdog()
         self._vitals.start(asyncio.get_running_loop())
 
-
         # Issue #2798/#3911: launch the connection-liveness heartbeat/reaper so
         # half-open peers are pinged and, on missing too many beats, reaped with
         # LIVENESS_TIMEOUT — releasing their session/presence/queue state. No-op
@@ -5083,7 +5082,9 @@ class WebSocketGateway:
                 configured; otherwise this is a plain no-op.
         """
         if not self._is_running:
-            self._vitals.stop()
+            vitals = getattr(self, "_vitals", None)
+            if vitals is not None:
+                vitals.stop()
             return
 
         # Issue #5079: arm a wall-clock shutdown deadline so a teardown step
@@ -5636,7 +5637,7 @@ class WebSocketGateway:
                         "server_min_version": MIN_PROTOCOL_VERSION,
                         "server_max_version": MAX_PROTOCOL_VERSION,
                         "presence": presence_snapshot,  # Presence snapshot
-                        "health": self.health(),  # Health status
+                        "health": self._health_for_client(client_id),
                     },
                     replay_events=replay_events,
                     since_cursor=since_cursor,
@@ -9364,6 +9365,19 @@ class WebSocketGateway:
         allowed = self._client_agents.get(client_id)
         return allowed is None or agent_id in allowed
 
+    def _health_for_client(self, client_id: str) -> Dict[str, Any]:
+        """Health payload for a session client (issue #8522 review).
+
+        Process-wide CPU / loop-delay readings sit behind the metrics
+        READ gate, so an agent-scoped client without READ must not
+        receive them in the joined frame either.
+        """
+        data = self.health()
+        if not self._client_has_scope(client_id, OperatorScope.READ):
+            data.pop("event_loop", None)
+            data.pop("cpu", None)
+        return data
+
     def _client_has_scope(self, client_id: str, scope: OperatorScope) -> bool:
         """Whether a connected client holds ``scope`` (ADMIN implies all).
 
@@ -9545,15 +9559,21 @@ class WebSocketGateway:
 
         One delayed probe must not flap /ready to degraded; the window
         must be full, so a single spike never reports busy. Samples come
-        from the watchdog's ack-time history when it is configured, else
-        from the runtime vitals sampler that already feeds /metrics and
+        from the watchdog's ack-time history when it is configured and
+        provides one, else from the runtime vitals sampler that already feeds /metrics and
         /health (issue #8522) — no second sampler.
         """
         watchdog = getattr(self, "_watchdog", None)
         if watchdog is not None:
-            history = getattr(watchdog, "lag_samples_ms", None) or ()
-            samples = [float(sample) for sample in list(history)[-3:]]
-            return len(samples) >= 3 and all(sample >= 500.0 for sample in samples)
+            history = getattr(watchdog, "lag_samples_ms", None)
+            if history is not None:
+                samples = [float(sample) for sample in list(history)[-3:]]
+                return len(samples) >= 3 and all(
+                    sample >= 500.0 for sample in samples
+                )
+            # Older core without ack history: fall back to the vitals
+            # sampler instead of never reporting busy (mixed-version
+            # upgrade, issue #8522 review).
         vitals = getattr(self, "_vitals", None)
         if vitals is None:
             return False
