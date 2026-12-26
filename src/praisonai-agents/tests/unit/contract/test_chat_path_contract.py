@@ -490,13 +490,8 @@ def test_verbose_native_chat_honors_budget_with_stream_usage(stub, mode, monkeyp
         return 0.01 if tokens_in + tokens_out else 0.0
 
     monkeypatch.setattr(agent, "_calculate_llm_cost", price_usage)
-    if mode == "chat":
-        with pytest.raises(BudgetExceededError, match="exceeded budget: "):
-            _turn(agent, mode, stream=False)
-    else:
-        with pytest.warns(FutureWarning, match="BudgetExceededError"):
-            assert _turn(agent, mode, stream=False) is None
-        assert isinstance(agent._last_error, BudgetExceededError)
+    with pytest.raises(BudgetExceededError, match="exceeded budget: "):
+        _turn(agent, mode, stream=False)
 
     assert len(REQUESTS) == 1
     assert agent.cost_summary["llm_calls"] == 1

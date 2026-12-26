@@ -1,4 +1,4 @@
-"""OpenAI-client chat must stop paying once the budget is spent; sync calls raise BudgetExceededError."""
+"""OpenAI-client chat must stop paying once the budget is spent and raise BudgetExceededError."""
 import asyncio
 from threading import Event
 from types import SimpleNamespace
@@ -60,13 +60,10 @@ def _run(monkeypatch, entry, finish_reason, budget, work=lambda: "ok", **kwargs)
         patch.object(OpenAIClient, "_use_responses_api", return_value=False),
         patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=client),
         patch.object(OpenAIClient, "process_stream_response_async", create),
+        pytest.raises((BudgetExceededError, InterruptedError)) as stopped,
     ):
-        try:
-            result = ENTRIES[entry](agent, stream=False, **kwargs)
-        except (BudgetExceededError, InterruptedError) as error:
-            return agent, create, error
-    assert result is None and entry in ("achat", "astart")  # the async calls keep the error on the agent
-    return agent, create, agent._last_error
+        ENTRIES[entry](agent, stream=False, **kwargs)
+    return agent, create, stopped.value
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -78,6 +75,13 @@ def test_no_request_is_sent_once_the_budget_is_spent(monkeypatch, entry, finish_
     assert create.await_count == paid
     assert agent.cost_summary["llm_calls"] == paid
     assert agent.total_cost == pytest.approx(COST * paid)
+
+
+@pytest.mark.parametrize("entry", ["achat", "astart"])
+def test_async_budget_stop_leaves_no_unanswered_prompt(monkeypatch, entry):
+    agent, _, error = _run(monkeypatch, entry, "stop", budget=COST)
+    assert isinstance(error, BudgetExceededError)
+    assert not agent.chat_history
 
 
 @pytest.mark.parametrize("entry", ["chat", "achat"])

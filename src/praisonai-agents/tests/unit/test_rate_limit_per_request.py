@@ -409,13 +409,11 @@ def test_token_limited_responses_does_not_fall_back_after_budget_stop(entry):
                      return_value=_provider(fallback, responses=primary)),
         patch.object(agent, "_calculate_llm_cost", side_effect=actual_cost),
     ):
-        if entry == "chat":
-            with pytest.raises(BudgetExceededError):
+        with pytest.raises(BudgetExceededError):
+            if entry == "chat":
                 agent.chat("Check status", stream=False)
-        else:
-            with pytest.warns(FutureWarning, match="BudgetExceededError"):
-                assert asyncio.run(agent.achat("Check status", stream=False)) is None
-            assert isinstance(agent._last_error, BudgetExceededError)
+            else:
+                asyncio.run(agent.achat("Check status", stream=False))
 
     primary.assert_awaited_once()
     fallback.assert_not_awaited()
