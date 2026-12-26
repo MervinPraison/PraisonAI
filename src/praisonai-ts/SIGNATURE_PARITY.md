@@ -248,7 +248,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3115`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3150`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1542`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
@@ -262,7 +262,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:613`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:636`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
