@@ -22,11 +22,14 @@ contractCase('Two rate limits or server errors in a row are recovered', async ({
 
 contractCase('The Retry-After header is honoured', async ({ serve, agent }) => {
   const server = await serve([{ status: 429, headers: { 'retry-after': '0.1' } }, { text: 'ok' }]);
+  const timers = jest.spyOn(globalThis, 'setTimeout');
   expect(await agent(server).chat('go')).toBe('ok');
-  const waited = server.requests[1].at - server.requests[0].at;
-  // The client's own first back-off is never shorter than 375 ms.
-  expect(waited).toBeGreaterThanOrEqual(95);
-  expect(waited).toBeLessThan(350);
+  const asked = timers.mock.calls.map(([, ms]) => ms ?? 0);
+  timers.mockRestore();
+  expect(server.requests[1].at - server.requests[0].at).toBeGreaterThanOrEqual(95);
+  // The client's own first back-off is between 375 and 1000 ms.
+  expect(asked).toContain(100);
+  expect(asked.filter((ms) => ms >= 375 && ms <= 1000)).toEqual([]);
 });
 
 contractCase('A connection reset before the reply is recovered', async ({ serve, agent }) => {
@@ -69,7 +72,7 @@ contractCase('A lasting rate limit on another provider is tried at most three ti
   const stop = new AbortController();
   const call = outcome(agent(server, { llm: other.llm, stream: false }).chat('go', undefined, stop.signal));
   // A fourth request already answers the question; do not sit out the rest.
-  await Promise.race([call, server.waitForRequests(4, 4000).then(() => stop.abort(), () => undefined)]);
+  await Promise.race([call, server.waitForRequests(4).then(() => stop.abort(), () => undefined)]);
   expect(server.requests.length).toBeLessThanOrEqual(3);
   expect((await call).status).toBe('rejected');
 });
