@@ -228,8 +228,10 @@ export class CheckpointManager {
     if (this.autoSaveTimer) return;
     if (!this.config.autoSave) return;
 
-    this.autoSaveTimer = setInterval(async () => {
-      await this.create('auto-save', { metadata: { auto: true } });
+    this.autoSaveTimer = setInterval(() => {
+      this.create('auto-save', { metadata: { auto: true } }).catch((error) => {
+        console.error(`The automatic checkpoint could not be saved: ${(error as Error)?.message ?? error}`);
+      });
     }, timerDelay(this.config.autoSaveInterval!));
   }
 

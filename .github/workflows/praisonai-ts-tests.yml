@@ -27,6 +27,7 @@ on:
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
       - 'src/praisonai-ts/jest.config.ts'
+      - 'src/praisonai-ts/eslint.config.mjs'
       - 'src/praisonai-ts/tsconfig*.json'
       - '.github/workflows/praisonai-ts-tests.yml'
   pull_request:
@@ -37,6 +38,7 @@ on:
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
       - 'src/praisonai-ts/jest.config.ts'
+      - 'src/praisonai-ts/eslint.config.mjs'
       - 'src/praisonai-ts/tsconfig*.json'
       - '.github/workflows/praisonai-ts-tests.yml'
 
@@ -134,6 +136,10 @@ jobs:
       - name: Typecheck
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npx tsc -p tsconfig.test.json
+      # Mostly for promises that nobody waits for: a failed one ends the program of the user.
+      - name: Lint
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run lint
       # The samples on praison.ai/docs/js, against the dist/ that packing built:
       # shows which pages a renamed option breaks. Only a warning, because the
       # pages are in another repository and may be ahead of the package or
