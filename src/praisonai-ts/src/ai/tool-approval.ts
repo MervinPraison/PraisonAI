@@ -224,6 +224,8 @@ export class ApprovalManager extends SimpleEventEmitter {
   
   /** @internal Set by `setApprovalBackend()`: true while a backend answers for this manager. */
   hasBackend = false;
+  /** @internal Stays among the handlers when the backend is taken away, and then answers nothing. */
+  backendHandler?: ApprovalHandler;
 
   private handlers: ApprovalHandler[] = [];
   private defaultTimeout: number;
@@ -312,9 +314,13 @@ export class ApprovalManager extends SimpleEventEmitter {
     };
 
     // If we have handlers, use them
-    const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
-      ? [fallback]
-      : this.handlers;
+    const turn = this === globalApprovalManager ? turnApproval() : undefined;
+    const hasOwn = this.hasBackend || this.handlers.some((one) => one !== this.backendHandler) || this.listeners.has('approval-request');
+    const inTurn = turn?.isDefault && hasOwn ? undefined : turn?.ask;
+    const handlers = inTurn ? [inTurn]
+      : this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
+        ? [fallback]
+        : this.handlers;
     if (handlers.length > 0) {
       for (const handler of handlers) {
         let details: ToolApprovalDetails | undefined;
@@ -416,6 +422,27 @@ export class ApprovalManager extends SimpleEventEmitter {
 // ============================================================================
 
 let globalApprovalManager: ApprovalManager | null = null;
+
+/** @internal Who answers during one turn, for a chat bot that asks in its chat. */
+export interface TurnApproval {
+  /** Answers in place of the handlers of the shared manager. Its rules still count. */
+  ask?: ApprovalHandler;
+  /** The program's own handlers, listeners and backend come first: nobody wrote down that this bot is to ask in their place. */
+  isDefault?: boolean;
+  /** Asked about every tool of agents without an `approval` of their own. */
+  gate?: ApprovalManager;
+}
+
+interface Turns { run<R>(turn: TurnApproval, body: () => R): R; getStore(): TurnApproval | undefined }
+/** One for the process: `require('praisonai')` and `import 'praisonai'` each have their own copy of this module. */
+const shared = globalThis as { [TURNS]?: Turns };
+const TURNS = Symbol.for('praisonai.approvalTurns');
+
+/** @internal The turns of all bots that ask in their chat. The first one makes the store; without one nothing is looked up. */
+export const openTurns = (make: () => Turns): Turns => (shared[TURNS] ??= make());
+
+/** @internal */
+export const turnApproval = (): TurnApproval | undefined => shared[TURNS]?.getStore();
 
 /**
  * Get the global approval manager.

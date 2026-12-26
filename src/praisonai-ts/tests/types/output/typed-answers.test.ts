@@ -5,7 +5,7 @@
  */
 import { z as z3 } from 'zod';
 import { z as z4 } from 'zod/v4';
-import { Agent, type AgentEvent, type AgentStreamOptions, type Infer, type Schema } from '../../../src/index';
+import { Agent, type AgentEvent, type AgentStreamOptions, type Infer, type PartialAnswer, type Schema } from '../../../src/index';
 import type { Infer as InferOfCore, Schema as SchemaOfCore } from '../../../src/core';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -78,6 +78,26 @@ async function uses(): Promise<unknown> {
     const plain: AgentEvent = event;
     void plain;
   }
+  // `partial` has what is written so far: under another name than the answer, and never of its type.
+  for await (const event of agent.streamEvents('x', { output: zod4 })) {
+    // @ts-expect-error only `finish` has a checked value
+    if (event.type === 'partial') event.output;
+    if (event.type !== 'partial') continue;
+    is<Equal<typeof event.partial.name, string | undefined>>();
+    is<Equal<typeof event.partial.age, number | undefined>>();
+    // @ts-expect-error it is not a person yet
+    const early: Person = event.partial;
+    void early;
+  }
+  // As the model writes it: before a default or a transform, and a date is text.
+  for await (const event of agent.streamEvents('x', { output: changed })) {
+    if (event.type === 'partial') is<Equal<typeof event.partial, { born?: string; size?: string }>>();
+    if (event.type === 'finish') is<Equal<typeof event.output, { born: Date; size: number }>>();
+  }
+  type Deep = PartialAnswer<{ kind: 'a' | 'b'; list: { x: number; y: string[] }[]; maybe: { z: boolean } | null; any: any; open: unknown }>;
+  is<Equal<Deep, { kind?: 'a' | 'b'; list?: { x?: number; y?: string[] }[]; maybe?: { z?: boolean } | null; any?: any; open?: unknown }>>();
+  for await (const event of agent.streamEvents('x', { output: json })) if (event.type === 'partial') is<Equal<typeof event.partial, unknown>>();
+  for await (const event of agent.streamEvents<Person>('x', { output: json })) if (event.type === 'partial') is<Equal<typeof event.partial.age, number | undefined>>();
   for await (const event of agent.streamEvents('x', { output: json })) if (event.type === 'finish') is<Equal<typeof event.output, unknown>>();
   for await (const event of agent.streamEvents('x')) if (event.type === 'finish') is<Equal<typeof event.output, unknown>>();
   for await (const token of agent.stream('x', { output: zod4 })) is<Equal<typeof token, string>>();

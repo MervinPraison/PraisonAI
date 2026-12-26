@@ -1818,13 +1818,24 @@ class OpenAIClient:
         raw_usage = response.get('usage') if isinstance(response, dict) else getattr(response, 'usage', None)
         usage = None
         if raw_usage:
-            def usage_value(name):
-                return raw_usage.get(name, 0) if isinstance(raw_usage, dict) else getattr(raw_usage, name, 0)
+            def usage_value(name, source=raw_usage):
+                return source.get(name, 0) if isinstance(source, dict) else getattr(source, name, 0)
 
+            # Responses API reports cached and reasoning tokens under
+            # input_tokens_details / output_tokens_details; carry them over to
+            # the Chat Completions fields so token tracking does not drop them.
+            input_details = usage_value('input_tokens_details')
+            output_details = usage_value('output_tokens_details')
             usage = CompletionUsage(
                 prompt_tokens=usage_value('input_tokens'),
                 completion_tokens=usage_value('output_tokens'),
                 total_tokens=usage_value('total_tokens'),
+                prompt_tokens_details=PromptTokensDetails(
+                    cached_tokens=usage_value('cached_tokens', input_details) or 0,
+                ) if input_details else None,
+                completion_tokens_details=CompletionTokensDetails(
+                    reasoning_tokens=usage_value('reasoning_tokens', output_details),
+                ) if output_details else None,
             )
 
         message = ChatCompletionMessage(

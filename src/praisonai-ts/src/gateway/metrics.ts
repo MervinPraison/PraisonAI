@@ -57,6 +57,11 @@ export class GatewayMetrics {
     this.entry(this.gauges, name, labels, () => 0).value = value;
   }
 
+  /** Forget a value with all its labels, before it is set again for what is still there. */
+  clearGauge(name: string): void {
+    this.gauges.delete(name);
+  }
+
   /** Record how long something took. */
   observe(name: string, seconds: number, labels: MetricLabels = {}): void {
     const { value } = this.entry(this.durations, name, labels, () => ({ counts: BUCKETS.map(() => 0), sum: 0, count: 0 }));

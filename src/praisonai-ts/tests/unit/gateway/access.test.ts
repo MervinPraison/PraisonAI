@@ -90,7 +90,7 @@ it('refuses settings that would let in more than meant', () => {
   expect(make({ [String(process.env.NOT_SET)]: ['admin'] })).toThrow('environment variable');
   expect(make({ a: { scopes: ['write'], agnts: ['x'] } })).toThrow('agnts');
   expect(make({ a: { scopes: ['write'], agents: 'x' } })).toThrow('list of agent ids');
-  expect(() => new WebSocketGateway({ sessionVisibility: 'shared' as any })).toThrow('read_only');
+  expect(() => new WebSocketGateway({ sessionVisibility: 'public' as any })).toThrow("must be 'private', 'read_only' or 'shared'");
 });
 
 it('keeps a conversation for the token that started it, also after its session is gone', async () => {
