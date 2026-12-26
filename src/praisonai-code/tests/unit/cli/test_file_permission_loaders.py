@@ -85,9 +85,12 @@ def test_a_queued_run_has_the_rules_of_its_agent_file(monkeypatch):
     from praisonai_code.cli.features.queue import QueueConfig, QueueManager
 
     ran = []
-    monkeypatch.setattr("praisonaiagents.Agent", lambda verbose=False, session_id=None, **k: Agent(**k))
-    monkeypatch.setattr(Agent, "start", lambda self, *a, **k: ran.append(self) or "DONE")
-    monkeypatch.setattr(Agent, "chat", lambda self, *a, **k: ran.append(self) or "DONE")
+
+    async def achat(self, *a, **k):
+        ran.append(self)
+        return "DONE"
+
+    monkeypatch.setattr(Agent, "achat", achat)
 
     async def run():
         manager = QueueManager(config=QueueConfig(enable_persistence=False))

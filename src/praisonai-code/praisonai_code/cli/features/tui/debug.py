@@ -62,11 +62,7 @@ def create_debug_app():
         if ctx.invoked_subcommand is not None:
             return
             
-        try:
-            from .app import run_tui
-        except ImportError:
-            console.print("[red]Textual is required for TUI. Install with:[/red]\n  pip install praisonai[tui]")
-            raise typer.Exit(1)
+        from .cli import launch_tui
         
         # Set debug environment
         if debug:
@@ -77,7 +73,7 @@ def create_debug_app():
             import os
             os.environ["PRAISONAI_TUI_JSONL"] = log_jsonl
         
-        run_tui(workspace=workspace, session_id=session, model=model)
+        launch_tui(workspace=workspace, session_id=session, model=model)
     
     @app.command("simulate")
     def tui_simulate(
