@@ -54,8 +54,10 @@ def _with_target(delivery: Any, head: str) -> Tuple[Any, str]:
     """``delivery`` with its chat id, and its outbox target, which is empty if no chat is known."""
     from ._standalone_sender import _with_home
 
-    if not delivery.channel_id and "/" not in head:  # a platform's home chat may belong to another account
-        delivery = _with_home(delivery, head.lower(), f"{head.upper()}_HOME_CHANNEL")
+    platform, _, account = head.lower().partition("/")
+    # A platform's home chat may belong to another account. One named after the platform is its default.
+    if not delivery.channel_id and account in ("", platform):
+        delivery = _with_home(delivery, platform, f"{platform.upper()}_HOME_CHANNEL")
     if not delivery.channel_id:
         return delivery, ""
     return delivery, ":".join(str(part) for part in (head, delivery.channel_id, delivery.thread_id) if part)
@@ -174,25 +176,41 @@ async def keep_for_later(
             logger.warning("Scheduled result not kept for a later run: no chat id for channel %r", head)
             return False
         outbox = await asyncio.to_thread(_open_outbox)
-        entry = await outbox.enqueue(key, target, {
+        payload = {
             **_payload(key, delivery, f"{_KEPT_NOTE}\n\n{text}"), "deliver_to": delivery.to_dict(),
-        })
+        }
         wait = server_retry_after(error) if error else None
-        if wait:
-            await outbox.mark_failed(entry, f"{error} [retry_after: {wait:g}]")
+        await asyncio.to_thread(
+            outbox._sync_enqueue, key, target, payload, {},
+            failed=f"{error} [retry_after: {wait:g}]" if wait else None,
+        )
     except Exception as e:
         logger.warning("Scheduled result not kept for a later run: %s: %s", type(e).__name__, e)
         return False
     return True
 
 
-def kept_target(row: Any) -> Optional[dict]:
+def kept_target(payload: Any) -> Optional[dict]:
     """Where a row of :func:`keep_for_later` goes; ``None`` for every other row, also an unreadable one."""
     try:
-        kept = json.loads(row.payload).get("deliver_to")
-    except (ValueError, AttributeError):  # the outbox gives up on such a row by itself
+        kept = (json.loads(payload) if isinstance(payload, str) else payload).get("deliver_to")
+        readable = all(kept[name] and isinstance(kept[name], str) for name in ("channel", "channel_id"))
+        readable = readable and isinstance(kept.get("account"), (str, type(None)))
+    except (ValueError, TypeError, AttributeError, KeyError):  # the outbox gives up on such a row by itself
         return None
-    return kept if isinstance(kept, dict) and kept.get("channel") else None
+    return kept if readable else None
+
+
+def kept_origin(router: Any, target: str, payload: Any) -> Any:
+    """The chat of a kept row whose id contains ":", which the router would take for a thread."""
+    from ..bots.delivery import SessionSource, _read_channel_id, _split_platform_account
+
+    kept = kept_target(payload)
+    if not kept or ":" not in kept["channel_id"]:
+        return None
+    head = target.split(":", 1)[0]
+    chat = _read_channel_id(router._lookup_bot(*_split_platform_account(head)), kept["channel_id"])
+    return SessionSource(platform=head, channel_id=chat, thread_id=kept.get("thread_id"))
 
 
 async def send_kept() -> None:
@@ -208,6 +226,7 @@ async def send_kept() -> None:
         from praisonaiagents.scheduler.models import DeliveryTarget
 
         from ..bots._delivery import _annotate_recovered_payload
+        from ..bots._resilience import _outbox_managed_send
         from ._standalone_sender import can_send_directly, resolve_standalone_sender
 
         started = time.monotonic()
@@ -215,16 +234,24 @@ async def send_kept() -> None:
         def accept(row: Any) -> bool:
             if time.monotonic() - started >= _KEPT_START_SECONDS:
                 return False
-            kept = kept_target(row)
+            kept = kept_target(row.payload)
             return bool(kept) and can_send_directly(kept["channel"], account=kept.get("account"))
 
         async def send(_target: str, payload: dict) -> bool:
             # Not from the target string: a chat id can contain ":".
             delivery = DeliveryTarget.from_dict(payload["deliver_to"])
             sender = resolve_standalone_sender(delivery.channel, account=delivery.account)
-            result = sender(delivery, payload["text"])
-            if inspect.isawaitable(result):
-                result = await asyncio.wait_for(result, _KEPT_SEND_SECONDS)
+
+            async def call() -> Any:
+                # A plugin's sender may be a plain function, which would block the event loop.
+                result = await asyncio.to_thread(sender, delivery, payload["text"])
+                return await result if inspect.isawaitable(result) else result
+
+            token = _outbox_managed_send.set(True)
+            try:
+                result = await asyncio.wait_for(call(), _KEPT_SEND_SECONDS)
+            finally:
+                _outbox_managed_send.reset(token)
             if result is False:
                 return False
             logger.info("Sent a kept scheduled result to %s:%s", delivery.channel, delivery.channel_id)

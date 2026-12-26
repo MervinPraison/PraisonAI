@@ -178,6 +178,7 @@ async def _run_sync(fn: Callable[[], None]) -> None:
     try:
         from ..bots._resilience import (
             BackoffPolicy,
+            _outbox_managed_send,
             compute_backoff,
             is_recoverable_error,
             server_retry_after,
@@ -199,6 +200,8 @@ async def _run_sync(fn: Callable[[], None]) -> None:
             wait = server_retry_after(e)
             if wait is None:
                 wait = compute_backoff(policy, attempt)
+            elif wait * 1000 > policy.max_ms and _outbox_managed_send.get():
+                raise  # the outbox keeps the message and the wait
             logger.warning(
                 "Standalone delivery attempt %d/%d failed (%s); retrying in %.1fs",
                 attempt, _MAX_ATTEMPTS, e, wait,

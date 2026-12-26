@@ -189,6 +189,7 @@ class ScheduledAgentExecutor:
         # ``claim_due``. Defaults to host+pid+uuid.
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_seconds = lease_seconds
+        self._kept_not_before = 0.0  # when results kept by earlier runs may be sent again
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -290,12 +291,16 @@ class ScheduledAgentExecutor:
         the inner run via ``_maybe_deliver_failure``.
 
         Without a live handler, results that an earlier run could not send are
-        sent first (see :func:`._handoff.send_kept`).
+        sent first (see :func:`._handoff.send_kept`). If that is slow, the jobs
+        claimed together with this one do not wait for it again: their lease runs.
         """
-        if self._deliver is None:
-            from ._handoff import send_kept
+        if self._deliver is None and time.monotonic() >= self._kept_not_before:
+            from ._handoff import _KEPT_START_SECONDS, send_kept
 
+            kept_started = time.monotonic()
             await send_kept()
+            if time.monotonic() - kept_started > _KEPT_START_SECONDS:
+                self._kept_not_before = time.monotonic() + self._lease_seconds
         result = await self._execute_one_inner(job)
         if getattr(result, "status", None) == "succeeded":
             try:

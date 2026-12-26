@@ -316,9 +316,13 @@ class OutboundQueue:
     def _sync_enqueue(
         self, idempotency_key: str, target: str, payload: Dict[str, Any],
         metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None,
-        claim: bool = False,
+        claim: bool = False, failed: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Enqueue in SQLite and return the tracking key and delivery decision."""
+        """Enqueue in SQLite and return the tracking key and delivery decision.
+
+        ``failed`` is the error of a send that was tried before: the row starts
+        as failed, so its wait counts from the moment it exists.
+        """
         lane = lane_key if lane_key is not None else target
         with self._lock, closing(self._connect()) as conn:
             try:
@@ -327,11 +331,13 @@ class OutboundQueue:
                 now = time.time()
                 cur = conn.execute("""
                     INSERT INTO outbound_queue(ts, idempotency_key, target, payload,
-                                               metadata, status, lane_key, last_attempt)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                               metadata, status, lane_key, last_attempt,
+                                               attempts, error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     now, idempotency_key, target, json.dumps(payload), json.dumps(metadata),
-                    "sending" if claim else "pending", lane, now if claim else None,
+                    "sending" if claim else "failed" if failed else "pending", lane,
+                    now if claim or failed else None, int(bool(failed)), failed,
                 ))
 
                 entry_id = cur.lastrowid
