@@ -469,3 +469,118 @@ def test_tunnel_clients_get_own_preauth_buckets(
 
     asyncio.run(scenario())
     assert seen == expected
+
+
+@pytest.mark.asyncio
+async def test_await_settled_returns_completed_result_despite_cancellation():
+    """A second cancellation must not lose a completed spawn's handle."""
+    gate = asyncio.Event()
+
+    async def spawn():
+        await gate.wait()
+        return "process-handle"
+
+    child = asyncio.create_task(spawn())
+    waiter = asyncio.create_task(tunnel_module._await_settled(child))
+    await asyncio.sleep(0.05)
+    gate.set()  # child completes first...
+    waiter.cancel()  # ...then the shielded waiter is cancelled
+    assert await asyncio.wait_for(waiter, timeout=5) == "process-handle"
+
+
+@pytest.mark.asyncio
+async def test_close_during_startup_caller_cleanup_via_task_does_not_hang(
+    monkeypatch,
+):
+    """Shutdown close waits for startup only, not the caller's whole task.
+
+    The opener's cancellation cleanup joins the in-flight close from a
+    separate task; if close awaited the opener task itself, each side
+    would wait for the other forever.
+    """
+    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
+    tunnel = GatewayTunnel("ngrok", 8765)
+
+    async def open_tunnel():
+        try:
+            await tunnel.start()
+        except asyncio.CancelledError:
+            await asyncio.create_task(tunnel.close())
+            raise
+
+    open_task = asyncio.create_task(open_tunnel())
+    await asyncio.sleep(0.05)  # spawned, still waiting for the address
+    close_task = asyncio.create_task(tunnel.close())
+    try:
+        await asyncio.wait_for(close_task, timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(open_task, timeout=5)
+    finally:
+        open_task.cancel()
+        close_task.cancel()
+        await asyncio.gather(open_task, close_task, return_exceptions=True)
+    assert process.terminated
+    assert tunnel._process is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preconfigured,expected_after_close",
+    [
+        (["https://app.example.com"], ["https://app.example.com"]),
+        # Already configured before startup: not tunnel-added, keep it.
+        (
+            ["https://example.trycloudflare.com"],
+            ["https://example.trycloudflare.com"],
+        ),
+    ],
+)
+async def test_tunnel_origin_removed_on_close(
+    monkeypatch, preconfigured, expected_after_close
+):
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    urls = iter(
+        [
+            "https://example.trycloudflare.com",
+            "https://second.trycloudflare.com",
+        ]
+    )
+
+    class _FakeTunnel:
+        def __init__(self, provider, port, host="127.0.0.1"):
+            pass
+
+        async def start(self):
+            return next(urls)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
+    config = GatewayConfig(
+        host="127.0.0.1", port=8765,
+        auth_token="a-strong-token-0123456789",
+        allowed_origins=list(preconfigured),
+    )
+    gateway = WebSocketGateway(config=config)
+    gateway._tunnel_provider = "cloudflared"
+
+    class _Server:
+        started = True
+
+    gateway._server = _Server()
+    await gateway._open_tunnel_when_listening()
+    assert "https://example.trycloudflare.com" in gateway.config.allowed_origins
+    await gateway._close_tunnel()
+    assert gateway.config.allowed_origins == expected_after_close
+    # Restarting the same gateway object must not resurrect the old URL.
+    await gateway._open_tunnel_when_listening()
+    assert gateway.config.allowed_origins == [
+        *expected_after_close,
+        "https://second.trycloudflare.com",
+    ]
+    await gateway._close_tunnel()
+    assert gateway.config.allowed_origins == expected_after_close

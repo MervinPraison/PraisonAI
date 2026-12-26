@@ -46,9 +46,15 @@ async def _await_settled(task: "asyncio.Task"):
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            if task.done():
+            if not task.done():
+                continue
+            if task.cancelled() or task.exception() is not None:
                 raise
-            continue
+            # The task completed successfully before this cancellation
+            # was delivered: return its result so the caller can take
+            # ownership (e.g. terminate a just-spawned process) before
+            # re-raising its own cancellation.
+            return task.result()
     return task.result()
 
 
@@ -68,19 +74,34 @@ class GatewayTunnel:
         self._drain_task: Optional[asyncio.Task] = None
         self._start_task: Optional[asyncio.Task] = None
         self._close_task: Optional[asyncio.Task] = None
-        self._close_waiting_task: Optional[asyncio.Task] = None
 
     async def start(self, timeout: float = 30.0) -> str:
-        # Register before the first await so a concurrent close() can
-        # serialize with startup instead of missing a half-spawned child.
-        # Cleared on exit: the caller's task outlives start(), and a
-        # later close() must never cancel it.
-        self._start_task = asyncio.current_task()
+        # Startup runs as its own task, registered before the first
+        # await so a concurrent close() can serialize with it instead
+        # of missing a half-spawned child. close() cancels and waits
+        # for that task only — never the caller's whole task, whose
+        # cleanup may itself join the in-flight close (a cyclic wait).
+        startup = asyncio.create_task(self._start(timeout))
+        self._start_task = startup
         self._close_task = None
         try:
-            return await self._start(timeout)
+            return await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            # Caller cancelled, or close() cancelled startup: either
+            # way startup must settle (terminating any spawned child)
+            # before the cancellation propagates.
+            startup.cancel()
+            try:
+                await _await_settled(startup)
+            except Exception:
+                pass  # startup failed/cancelled; already cleaned up
+            else:
+                # Startup succeeded as cancellation landed: the public
+                # address is lost, so do not leave the tunnel running.
+                await self.close()
+            raise
         finally:
-            if self._start_task is asyncio.current_task():
+            if self._start_task is startup:
                 self._start_task = None
 
     async def _start(self, timeout: float) -> str:
@@ -161,15 +182,11 @@ class GatewayTunnel:
         live child — ownership (``_process``) is released only once the
         child has exited, and a later ``close()`` joins the same task.
         """
-        if asyncio.current_task() in (
-            self._start_task,
-            self._close_waiting_task,
-        ):
-            # Startup's own cleanup (e.g. address timeout), or the
-            # start caller's cancellation handler after start() has
-            # unwound: _close() is waiting for this task, so joining
-            # _close_task would deadlock. Terminate directly instead;
-            # _close() then finds no process left to stop.
+        if asyncio.current_task() is self._start_task:
+            # Startup's own cleanup (e.g. address timeout): _close()
+            # is waiting for this task, so joining _close_task would
+            # deadlock. Terminate directly instead; _close() then
+            # finds no process left to stop.
             await self._terminate_settled()
             return
         if self._close_task is None:
@@ -177,13 +194,11 @@ class GatewayTunnel:
         await asyncio.shield(self._close_task)
 
     async def _close(self) -> None:
+        # Wait for startup only, not the task that called start():
+        # that caller's cleanup may join this close, and waiting for
+        # the whole caller would deadlock both sides.
         start_task = self._start_task
-        if (
-            start_task is not None
-            and not start_task.done()
-            and start_task is not asyncio.current_task()
-        ):
-            self._close_waiting_task = start_task
+        if start_task is not None and not start_task.done():
             start_task.cancel()
             try:
                 await start_task
@@ -191,8 +206,6 @@ class GatewayTunnel:
                 pass
             except Exception:
                 logger.debug("Tunnel startup failed during close", exc_info=True)
-            finally:
-                self._close_waiting_task = None
         await self._terminate()
 
     async def _terminate_settled(self) -> None:

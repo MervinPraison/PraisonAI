@@ -1617,6 +1617,9 @@ class WebSocketGateway:
         self._tunnel = None
         self._tunnel_provider = None
         self._tunnel_override = None
+        # Origin the tunnel itself added to allowed_origins, removed
+        # again on close; preconfigured origins are never tracked.
+        self._tunnel_origin = None
         
         self._is_running = False
         self._draining = False
@@ -3719,6 +3722,7 @@ class WebSocketGateway:
                     *self.config.allowed_origins,
                     public_url,
                 ]
+                self._tunnel_origin = public_url
             print(f"Public URL: {public_url}")
         except asyncio.CancelledError:
             await self._close_tunnel()
@@ -3743,6 +3747,18 @@ class WebSocketGateway:
             await tunnel.close()
             if getattr(self, "_tunnel", None) is tunnel:
                 self._tunnel = None
+                # The tunnel is down: its public origin must stop
+                # being accepted, including after a restart of this
+                # gateway object. Only the origin startup itself
+                # added is removed, and only once close settled —
+                # a cancelled close keeps handle and origin for the
+                # later cleanup that finishes the job.
+                origin = getattr(self, "_tunnel_origin", None)
+                self._tunnel_origin = None
+                if origin is not None:
+                    self.config.allowed_origins = [
+                        o for o in self.config.allowed_origins if o != origin
+                    ]
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""
