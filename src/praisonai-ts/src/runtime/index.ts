@@ -3,8 +3,8 @@
  *
  * Port of the protocol and registry parts of `praisonaiagents/runtime/`
  * (`protocols.py`, `registry.py`, `builtin.py`). Turn contexts,
- * capabilities, middleware, doctor rules, health checks and the run journal
- * are not yet ported.
+ * capabilities, middleware, doctor rules and health checks are not yet
+ * ported. The run journal is in `journal.ts`.
  */
 export {
   RuntimeConfig,
@@ -45,3 +45,6 @@ export type {
   RuntimeAgentLike,
   PraisonAIRuntimeOptions,
 } from './registry';
+
+export { RunJournal } from './journal';
+export type { JournalEvent, JournalKind, RunMeta } from './journal';

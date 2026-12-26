@@ -31,7 +31,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { createLoopContext } from './loop';
+import { createLoopContext, notAwaited } from './loop';
 import { chatInScope, isTeamTask } from './loop-scope';
 import type { WorkflowContext } from './index';
 import { timerDelay } from '../utils/timers';
@@ -169,7 +169,7 @@ export class Repeat<TStep = any> {
             lastResult = result;
 
             // Call iteration callback
-            this.config.onIteration(result, i);
+            notAwaited('onIteration', this.config.onIteration(result, i));
 
             // Create repeat context for condition check
             const repeatContext: RepeatContext = {

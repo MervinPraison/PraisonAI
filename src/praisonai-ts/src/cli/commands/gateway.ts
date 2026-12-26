@@ -12,10 +12,13 @@ export async function execute(args: string[], options: Record<string, unknown>):
   const isJson = Boolean(options.output === 'json' || options.json);
   const [subcommand = 'help', ...rest] = args;
   if (subcommand === 'help') return showHelp(isJson);
-  if (!['start', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway doctor`);
-  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. Name the file with --config ${rest[0]}`);
+  if (!['start', 'stop', 'status', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway stop, gateway status, gateway doctor`);
+  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${['stop', 'status'].includes(subcommand) ? 'Name the gateway with --host and --port, or with --config' : `Name the file with --config ${rest[0]}`}`);
   try {
     if (subcommand === 'start') await start(options, isJson);
+    else if (['stop', 'status'].includes(subcommand) && options.config !== undefined) return await execute([subcommand], { ...options, ...await addressIn(options), config: undefined });
+    else if (subcommand === 'stop') await (await import('../features/gateway-process')).stopGateway(options, isJson);
+    else if (subcommand === 'status') await (await import('../features/gateway-status')).gatewayStatus(options, isJson);
     else await doctor(options, isJson);
   } catch (error) {
     fail((error as Error).message, isJson);
@@ -42,6 +45,13 @@ async function read(options: Record<string, unknown>): Promise<GatewayConfig & {
   return { ...config, options: config.options, file };
 }
 
+/** Where the gateway of `--config` listens. */
+async function addressIn(options: Record<string, unknown>): Promise<{ host: string; port: number }> {
+  const { makeGateway } = await import('../../gateway/config');
+  const { host, port } = makeGateway(await read(options));
+  return { host, port };
+}
+
 async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const { file, notes, ...config } = await read(options);
   const { makeGateway } = await import('../../gateway/config');
@@ -62,7 +72,8 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     process.once('SIGINT', resolve);
     process.once('SIGTERM', resolve);
   });
-  await gateway.start();
+  const { startAlone } = await import('../features/gateway-process');
+  const release = await startAlone(gateway);
   const url = `http://${gateway.host.includes(':') ? `[${gateway.host}]` : gateway.host}:${gateway.port}`;
   const channels = Object.fromEntries(Object.entries(config.channels).map(([name, bot]) => [name, bot.isRunning]));
   if (isJson) {
@@ -75,7 +86,7 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
     console.log('Press Ctrl+C to stop.');
   }
   await stopped;
-  await gateway.stop();
+  await gateway.stop().finally(release);
 }
 
 /** Everything `start` would trip over, without running anything: the file, the packages, the address, and each token. */
@@ -133,16 +144,19 @@ function showHelp(isJson: boolean): void {
     command: 'gateway',
     description: 'Run the agents and chat bots of a gateway.yaml',
     subcommands: {
-      start: 'Run the gateway until Ctrl+C',
+      start: 'Run the gateway until Ctrl+C or `gateway stop`',
+      stop: 'End the gateway of --host (default: 127.0.0.1) and --port, or of the file in --config. On Windows it ends at once, without finishing its answers',
+      status: 'Say whether the gateway of --host and --port, or of the file in --config, answers, since when, and which bots run. Exit code 0 when it is healthy',
       doctor: 'Check the file, the address and the token of each bot, without starting',
     },
     flags: {
       '--config': 'The file. Default: ./bot.yaml, ~/.praisonai/bot.yaml (PRAISONAI_BOT_CONFIG), ./gateway.yaml',
       '--host': 'Address to listen on, in place of the one in the file (default: 127.0.0.1)',
       '--port': 'Port, in place of the one in the file (default: GATEWAY_PORT, else 8765)',
+      '--force': 'With stop: end a gateway that does not end by itself within 10 seconds',
       '--json': 'Output in JSON format',
     },
-    examples: ['praisonai-ts gateway doctor --config gateway.yaml', 'praisonai-ts gateway start --config gateway.yaml'],
+    examples: ['praisonai-ts gateway doctor --config gateway.yaml', 'praisonai-ts gateway start --config gateway.yaml', 'praisonai-ts gateway stop --port 9000'],
   };
   printPlainHelp(isJson, help, 'Gateway - agents and chat bots of one file', [
     { label: 'Subcommands:', entries: help.subcommands },

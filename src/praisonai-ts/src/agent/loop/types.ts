@@ -24,12 +24,17 @@ export interface ModelRequest {
   /** Tool definitions as the agent keeps them: `{ type: 'function', function: {...} }`. */
   tools?: any[];
   toolChoice?: LoopToolChoice;
-  /** The answer has to fit this schema. Never sent together with `tools`. */
+  /** The answer has to fit this schema. Together with `tools` only where the port says so. */
   schema?: Record<string, any>;
   temperature?: number;
   signal?: AbortSignal;
   /** Given when the reply is streamed: its text, piece by piece. */
   onToken?: (token: string) => void;
+  /**
+   * Given when somebody wants to see the answer to a `schema` while it is written. Called once for each
+   * request that can be streamed; what it gives takes the text of the answer, piece by piece.
+   */
+  watchObject?: () => Promise<(piece: string) => void>;
   /** No tool may run any more: the text of the reply counts, also when it asks for one. */
   wrapUp?: boolean;
   /** An empty reply is no error, but an empty text. */
@@ -49,6 +54,8 @@ export interface ModelReply {
 
 /** One way to a model. Every request of a run goes through it. */
 export interface ModelPort {
+  /** Whether the model takes tools and a schema in one request. Asked before each: a tool may switch the model. */
+  schemaWithTools?(): boolean;
   ask(request: ModelRequest): Promise<ModelReply>;
 }
 

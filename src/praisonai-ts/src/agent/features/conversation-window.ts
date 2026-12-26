@@ -82,6 +82,21 @@ export function completeToolRounds(messages: readonly any[]): any[] {
 }
 
 /**
+ * Without the turn of a `durable` run that was cut off while its rows were saved: it is saved
+ * whole when the run is resumed. Of rows with one id, which not every store replaces, the last counts.
+ */
+function wholeRuns(rows: readonly DbMessage[]): readonly DbMessage[] {
+  // The ids are those of `DurableRun.rowId`.
+  const runOf = ({ id }: DbMessage) => /^(durable:.+):(\d+|answer)$/.exec(String(id))?.[1];
+  if (!rows.some(runOf)) return rows;
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return rows.filter((row) => {
+    const run = runOf(row);
+    return !run || (byId.get(row.id) === row && byId.has(`${run}:answer`));
+  });
+}
+
+/**
  * Saved rows as conversation messages. Rows of 1.11.0 and earlier hold text only.
  * A limited read can begin, and a store without tool columns always ends, in half
  * a tool round, which is left out. With `limited`, so is the half turn at the start:
@@ -90,7 +105,7 @@ export function completeToolRounds(messages: readonly any[]): any[] {
 export function restoredMessages(rows: readonly DbMessage[], limited = false): any[] {
   const answerFirst = limited && (rows[0]?.role === 'assistant' || rows[0]?.role === 'tool');
   if (answerFirst) rows = rows.slice(Math.max(0, rows.findIndex((row) => row.role === 'user')));
-  return completeToolRounds(rows.map((row) => ({
+  return completeToolRounds(wholeRuns(rows).map((row) => ({
     role: row.role,
     content: row.content,
     ...(Array.isArray(row.toolCalls) && row.toolCalls.length ? { tool_calls: row.toolCalls } : {}),
