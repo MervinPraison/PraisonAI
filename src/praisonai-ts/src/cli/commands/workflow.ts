@@ -6,6 +6,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { evaluateWorkflowCondition, substituteWorkflowVariables } from '../../workflows/patterns';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
+import type { StepCacheProtocol } from '../../workflows/step-cache';
+import { EXIT_CODES } from '../spec/cli-spec';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -15,6 +17,8 @@ export interface WorkflowOptions {
   parallel?: boolean;
   model?: string;
   trace?: boolean;
+  /** `--cache`, alone or with a file. */
+  cache?: boolean | string;
   verbose?: boolean;
   profile?: string;
   config?: string;
@@ -66,25 +70,40 @@ export function isFlowFile(content: string, workflow: WorkflowDefinition): boole
 }
 
 /** The flow in a file in the format of AgentFlow, which is also Python's. `input` takes the place of the file's `topic`. */
-export async function readFlowFile(content: string, model?: string, input?: string) {
+export async function readFlowFile(content: string, model?: string, input?: string, cache?: StepCacheProtocol) {
   const { YAMLWorkflowParser, parseYamlDocument } = await import('../../workflows/yaml-parser');
   const parser = new YAMLWorkflowParser();
+  parser.cache = cache;
   const file = parseYamlDocument(content);
   const data = parser.normalizeYamlConfig(input && file && 'topic' in file ? { ...file, topic: input } : file);
   return parser.parseWorkflowData({ ...data, workflow: { default_llm: model, ...data.workflow } });
 }
 
-type StepResults = Record<string, { status: string; output?: unknown; error?: string }>;
+/** Where `--cache` keeps the finished steps of the workflow `name`. */
+async function openCache(given: string | true, name: string) {
+  if (given !== true && !/\.json$/i.test(given)) {
+    throw createError(ERROR_CODES.INVALID_ARGS, `--cache takes the path of a .json file, not "${given}". Write the input before --cache.`, EXIT_CODES.INVALID_ARGUMENTS);
+  }
+  const [{ FileStepCache }, { getDataDir }, { cacheFileName }] = await Promise.all([
+    import('../../workflows/file-step-cache'), import('../../utils/data-dir'), import('../../cache/file-key'),
+  ]);
+  return new FileStepCache(given === true ? path.join(getDataDir(), 'runs', cacheFileName(`flow-${name}`)) : given);
+}
+
+type StepResults = Record<string, { status: string; output?: unknown; error?: string; cached?: true }>;
 
 /** Run a flow file and add how each step ended to `results`. Throws when a step stops it. */
-async function runFlowFile(content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean): Promise<void> {
-  const flow = await readFlowFile(content, model, input);
+async function runFlowFile(content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean, cache?: StepCacheProtocol): Promise<void> {
+  const flow = await readFlowFile(content, model, input, cache);
   for await (const event of flow.streamEvents(input)) {
     if (event.type === 'step_start' && show) await pretty.info(`Running step: ${event.step}`);
     else if (event.type === 'step_finish') {
       let name = event.step;
       for (let turn = 2; name in results; turn++) name = `${event.step} (${turn})`;
-      results[name] = { status: event.status, ...(event.error ? { error: event.error } : { output: event.output ?? event.text }) };
+      results[name] = {
+        status: event.status, ...(event.error ? { error: event.error } : { output: event.output ?? event.text }), ...(event.cached && { cached: true }),
+      };
+      if (show && event.cached) await pretty.info(`${event.step} was taken from the cache`);
       if (show && event.text) console.log(event.text);
     } else if (event.type === 'error') throw event.error;
   }
@@ -192,9 +211,13 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       if (input !== undefined && !/\{\s*(input|topic)\s*\}/.test(content) && (!first || 'action' in first || 'description' in first)) {
         await pretty.warn(`No step of this file says {{input}}, so "${input}" may not reach an agent.`);
       }
-      await runFlowFile(content, results, config.model, input, outputFormat !== 'json');
+      const cache = options.cache ? await openCache(options.cache, workflow.name || 'Unnamed') : undefined;
+      if (cache && outputFormat !== 'json') await pretty.info(`Finished steps are kept in ${cache.path}`);
+      await runFlowFile(content, results, config.model, input, outputFormat !== 'json', cache);
       steps = Object.keys(results).map((name) => ({ name }));
     }
+
+    if (options.cache && !isFlow) throw new Error("--cache does not work with this file: its steps have a 'task'. It keeps the steps of a file whose steps have an 'action'.");
 
     // A scalar `steps: foo` parses to a string, whose `.length` passes the
     // empty check below and then throws `steps.map is not a function`. Reject

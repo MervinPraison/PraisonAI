@@ -464,7 +464,8 @@ export interface AgentFlowConfig {
    * Keep what each step returned, so that a later run does not pay again for the steps
    * whose input is the same: mend what stopped the flow and call `run()` again. `true`
    * keeps it in memory, for this flow. For more than 128 steps, or several flows, give
-   * `new InMemoryStepCache(size)`; for a cache of your own, an object with `get()` and
+   * `new InMemoryStepCache(size)`; to go on after a crash or a new start of the program,
+   * `new FileStepCache('run.json')`; for a cache of your own, an object with `get()` and
    * `set()` (Python: `cache`). Default: off.
    *
    * A step is the same when its place in the flow, its name and what it does are the same
@@ -478,7 +479,8 @@ export interface AgentFlowConfig {
    *
    * What a function reads from outside is not seen: two functions with the same name, text
    * and place but another captured value, or a changed agent that a function calls, count
-   * as the same step. Give the step or the flow another name, or clear the cache.
+   * as the same step. Give the step or the flow another name, or clear the cache. What the
+   * answer depends on belongs into `variables`: for a flow that serves several people, who asks.
    *
    * The cache knows steps by what they are given, in any run. To go on with one certain
    * run at the place where it stopped, for example after an approval, save the run in a

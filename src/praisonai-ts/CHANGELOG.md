@@ -10,6 +10,10 @@ What changed in each release of the `praisonai` npm package.
   agents still know what they said in the steps that were skipped. `new InMemoryStepCache(1000)`
   or an object with `get()` and `set()` may be given in place of `true`. Such a step has
   `cached: true` in the results and in the events of `streamEvents()`.
+- `cache: new FileStepCache('run.json')` keeps the steps of a flow in a file, so that it goes
+  on after a crash or a new start of the program. Several processes may use one file.
+  `praisonai-ts workflow flow.yaml --cache` does so for a YAML file, in `~/.praisonai/runs`
+  or in the file you name.
 
 ## 1.14.0 (December 2026)
 

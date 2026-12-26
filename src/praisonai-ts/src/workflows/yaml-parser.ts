@@ -3,7 +3,7 @@
  * Parse YAML workflow definitions into executable workflows
  */
 
-import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
+import { AgentFlow, Task, TaskConfig, type AgentFlowConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -820,6 +820,8 @@ function answerSchema(asked: any): Record<string, any> | undefined {
 export class YAMLWorkflowParser {
   /** Tool functions referenced by name from `agents.<id>.tools`. */
   toolRegistry: Record<string, ToolFn>;
+  /** The `cache` of the flows this parser makes: see {@link AgentFlowConfig.cache}. */
+  cache?: AgentFlowConfig['cache'];
   private _agents: Record<string, AgentLikeStep> = {};
   private _callbacks: Record<string, ToolFn | null> = {};
   private _registeredAgents: Record<string, AgentLikeStep> = {};
@@ -1032,7 +1034,7 @@ export class YAMLWorkflowParser {
     const input = data.input ?? data.topic ?? undefined;
 
     return new AgentFlow({
-      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true,
+      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true, cache: this.cache,
       defaultInput: typeof input === 'string' ? substituteWorkflowVariables(input, variables) : input,
     });
   }

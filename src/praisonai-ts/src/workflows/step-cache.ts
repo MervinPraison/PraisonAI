@@ -275,7 +275,7 @@ export class CachedRun {
   }
 }
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const messageOf = (error: unknown): string => (error as Error | undefined)?.message ?? String(error);
 
 function attemptTo<T>(make: () => T): { value: T } | { error: unknown } {
   try {
@@ -420,7 +420,7 @@ function isPlainObject(value: object): boolean {
  * A copy of `value`. Throws where JSON would change it, and says where: a `Date` would
  * come back as a text. A field that is `undefined` is left out.
  */
-function plain(value: unknown, at: string, inside: Set<unknown> = new Set()): unknown {
+export function plain(value: unknown, at: string, inside: Set<unknown> = new Set()): unknown {
   const refuse = (what: string): never => { throw new TypeError(`${at || 'it'} ${what}`); };
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : refuse(`is ${value}`);

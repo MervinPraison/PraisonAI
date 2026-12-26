@@ -21,6 +21,8 @@ export interface CommandFlag {
   enum?: string[];
   description?: string;
   required?: boolean;
+  /** It may also be given without a value. */
+  optionalValue?: boolean;
 }
 
 export interface Subcommand {
@@ -87,7 +89,8 @@ export const COMMANDS: Record<string, Command> = {
     flags: [
       { name: 'parallel', type: 'boolean', default: false, description: 'Run workflow steps in parallel where possible' },
       { name: 'model', short: 'm', type: 'string', description: 'Model of the agents that name none' },
-      { name: 'trace', type: 'boolean', default: false, description: 'Print what ran and how long it took to stderr' }
+      { name: 'trace', type: 'boolean', default: false, description: 'Print what ran and how long it took to stderr' },
+      { name: 'cache', type: 'string', optionalValue: true, description: 'Go on after the last step that was finished, when the same workflow is run again. Finished steps are kept in this .json file. Default: one in ~/.praisonai/runs' }
     ]
   },
   agents: {

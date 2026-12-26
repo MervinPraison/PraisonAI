@@ -79,6 +79,7 @@ export {
   Loop, loopPattern, Repeat, repeatPattern,
 } from './workflows';
 export { InMemoryStepCache } from './workflows/step-cache';
+export { FileStepCache } from './workflows/file-step-cache';
 // Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
 export { Task, type TeamTask } from './agent/public-task';
 export type {
