@@ -8,6 +8,7 @@ resolve it with no core change.
 
 Builtins:
     - ``anthropic`` -> :class:`AnthropicManagedAgent`
+    - ``openai-hosted`` -> :class:`OpenAIHostedAgent`
 
 Future entry-point backends (e.g. ``e2b``, ``modal``, ``flyio``) register
 themselves under the ``praisonai.managed_backends`` group.
@@ -29,6 +30,11 @@ def _anthropic_loader() -> Type:
     return AnthropicManagedAgent
 
 
+def _openai_hosted_loader() -> Type:
+    from .openai_hosted_agent import OpenAIHostedAgent
+    return OpenAIHostedAgent
+
+
 # Compute places that cannot host a whole agent loop, so they are never
 # registered as managed backends: `ssh` needs an object rather than a name;
 # `local`/`native`/`subprocess` would run the agent in your own shell (which is
@@ -39,6 +45,8 @@ _COMPUTE_SKIP = {"ssh", "local", "native", "subprocess", "sandlock"}
 
 _BUILTIN_BACKENDS = {
     "anthropic": _anthropic_loader,
+    # Not "openai": that name means a local loop with an OpenAI model.
+    "openai-hosted": _openai_hosted_loader,
     # Compute-backed loaders (docker + every other compute place able to host a
     # whole agent loop) are registered lazily inside the registry -- see
     # ``_ensure_compute_registered`` -- so a bare import of this module pays
@@ -106,7 +114,7 @@ class ManagedBackendRegistry(PluginRegistry):
                 # A broken/absent compute plugin must not be silently invisible.
                 logger.debug(
                     "compute backend discovery failed; falling back to the "
-                    "anthropic-only registry",
+                    "builtin backends",
                     exc_info=True,
                 )
             self._compute_registered = True
