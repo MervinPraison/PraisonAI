@@ -66,6 +66,17 @@ it('removes the runs that have ended', async () => {
   expect(await run('', { interrupted: true })).toContain(id);
 });
 
+it('removes nothing when it was asked for something else as well', async () => {
+  up();
+  await run('Done', { durable: true, output: 'text' });
+  for (const [task, more] of [['Capital of France?', {}], ['yes', {}], ['', { resume: 'x' }], ['', { interrupted: true }], ['', { durable: true }], ['', { agent: 'shop.yaml' }]] as const) {
+    const said = await run(task, { deleteEnded: true, ...more });
+    expect(said).toContain('--delete-ended stands alone');
+    expect(said).toContain('exit 2');
+  }
+  expect(await run('', { deleteEnded: true })).toBe('Removed 1 ended run.\n');
+});
+
 it('does not go on with the run of another agent, or one that nobody knows', async () => {
   const file = join(home, 'shop.yaml');
   writeFileSync(file, 'name: Shop\ninstructions: You sell.\n');
