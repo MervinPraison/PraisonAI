@@ -52,8 +52,10 @@ def _read_policy(path: str, optional: bool = False) -> Dict[str, Any]:
         with open(path, "rb") as file:
             text = file.read()
     except (OSError, ValueError) as e:
-        dangling = any(os.path.islink(p) and not os.path.exists(p) for p in (path, os.path.dirname(path)))
-        if optional and isinstance(e, (FileNotFoundError, NotADirectoryError)) and not dangling:
+        folder = os.path.dirname(path)
+        # In this order: a link's target may appear at any time, and a file that is there now is not absent.
+        present = (os.path.islink(folder) and not os.path.exists(folder)) or os.path.lexists(path)
+        if optional and isinstance(e, (FileNotFoundError, NotADirectoryError)) and not present:
             return {}
         raise ValueError(f"The operator policy {path} cannot be read: {e}") from e
 

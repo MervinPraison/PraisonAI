@@ -13,6 +13,7 @@ import sys
 import textwrap
 import time
 from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -398,6 +399,27 @@ async def test_stop_request_during_the_wait_closes_the_port(programs, serve):
     await gateway.stop()
 
 
+@pytest.mark.parametrize("lines", [[], CLOUDFLARED_LINES], ids=["during the wait", "while serving"])
+async def test_cancelled_start_closes_the_port(programs, lines):
+    programs.lines = lines
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    gateway = _gateway(port=port)
+    gateway._tunnel_override = "cloudflared"
+    task = asyncio.create_task(gateway._start_locked())
+    while not (gateway.config.allowed_origins if lines else programs.processes):
+        await asyncio.sleep(0.01)
+    socket.create_connection(("127.0.0.1", port), 5).close()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), 5).close()
+    assert programs.processes[0].signals == [False]
+    await gateway.stop()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="needs a shell and POSIX signals")
 @pytest.mark.parametrize("number, prints_address", [
     (signal.SIGTERM, False), (signal.SIGTERM, True),
@@ -481,6 +503,44 @@ async def test_removing_the_yaml_key_closes_the_tunnel_on_reload(programs, tmp_p
         gateway._channel_bots.clear()
         assert programs.processes[0].signals == signals
         assert await _get(gateway) == 401  # the access rules stay
+
+
+@pytest.mark.parametrize("lines", [[], CLOUDFLARED_LINES], ids=["no address", "address"])
+async def test_tunnel_removed_while_its_program_is_created_does_not_open(
+    programs, monkeypatch, capsys, lines
+):
+    programs.lines = lines
+    creating, created = asyncio.Event(), asyncio.Event()
+
+    async def slow_start(*command, **kwargs):
+        creating.set()
+        await created.wait()
+        return await programs.start(*command, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_start)
+    gateway = _gateway()
+    gateway._tunnel_provider = "cloudflared"
+    gateway._server = SimpleNamespace(should_exit=False)
+    opening = asyncio.create_task(gateway._open_tunnel())
+    await creating.wait()
+    await gateway._close_tunnel()  # as a reload does
+    created.set()
+    await asyncio.wait_for(opening, 5)
+    assert programs.processes[0].signals == [False]
+    assert gateway.config.allowed_origins == []
+    assert "Public URL" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("override, started", [(None, 0), ("cloudflared", 1)])
+async def test_tunnel_removed_before_it_opens_is_not_started(programs, override, started):
+    """A reload can come while the gateway still resumes interrupted turns."""
+    gateway = _gateway()
+    gateway._tunnel_override, gateway._tunnel_provider = override, "cloudflared"
+    gateway._loaded_config = {"gateway": {"port": 8765}}
+    gateway._server = SimpleNamespace(should_exit=False)
+    await gateway._open_tunnel()
+    await gateway._close_tunnel()
+    assert len(programs.calls) == started
 
 
 async def test_gateway_serves_locally_when_the_tunnel_fails(programs, caplog):

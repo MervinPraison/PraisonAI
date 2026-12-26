@@ -426,6 +426,31 @@ async def test_stop_prefers_the_run_in_its_chat_on_any_replica(replicas, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_stop_for_another_chat_stays_in_redis_for_the_replica_that_runs_it(replicas, monkeypatch):
+    """Not taken out and written again: a failed write would lose it."""
+    monkeypatch.setattr(_session, "_REMOTE_STOP_POLL_SECONDS", 0.1)
+    redis, a, b = replicas
+    async with running(a, chat="-1008") as (other, other_turn):
+        await asyncio.sleep(0.05)  # the run dropped old requests
+        handle_stop_command(b, "5", "-1009")
+        await until(lambda: stop_keys(redis))
+        sent = time.monotonic()
+
+        async def failing_set(*args, **kwargs):
+            raise RuntimeError("redis down")
+
+        monkeypatch.setattr(redis, "set", failing_set)
+        while time.monotonic() < sent + 0.15:  # one poll at least
+            assert stop_keys(redis)
+            await asyncio.sleep(0.005)
+        await asyncio.wait_for(asyncio.shield(other_turn), 5)
+        # Every other replica looked at least once before the run in another chat ends.
+        assert time.monotonic() - sent >= 0.2
+        assert other.stopped == "user_stop_command"
+    assert not stop_keys(redis)
+
+
+@pytest.mark.asyncio
 async def test_stop_from_before_the_run_does_not_end_it(replicas):
     redis, a, b = replicas
     assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS

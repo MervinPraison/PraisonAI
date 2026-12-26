@@ -3779,6 +3779,9 @@ class WebSocketGateway:
             else:
                 await self._server.serve()
         finally:
+            # Uvicorn leaves the port open when ``serve()`` is cancelled.
+            for listener in getattr(server, "servers", ()):
+                listener.close()
             await self._close_tunnel()
             self._disarm_watchdog()
             self._vitals.stop()
@@ -3819,11 +3822,15 @@ class WebSocketGateway:
         """Open the tunnel and print its address; without one, serve locally."""
         from .tunnel import GatewayTunnel
 
+        loaded = self._loaded_config
+        if loaded and not self._tunnel_override and not (loaded.get("gateway") or {}).get("tunnel"):
+            return  # a reload removed it during the start
         tunnel = self._tunnel = GatewayTunnel(self._tunnel_provider, self._port)
         starting = asyncio.create_task(tunnel.start())
         try:
-            # A stop request only sets ``should_exit``, so look at it meanwhile.
-            while not starting.done() and not self._server.should_exit:
+            # A stop request only sets ``should_exit``, and a reload that removes the
+            # tunnel only takes it from ``self``, so look at both meanwhile.
+            while not starting.done() and not self._server.should_exit and self._tunnel is tunnel:
                 await asyncio.wait({starting}, timeout=0.2)
         finally:
             if not starting.done():
@@ -3838,6 +3845,9 @@ class WebSocketGateway:
             logger.error(
                 "No public address, serving locally only: %s", str(exc) or type(exc).__name__
             )
+            return
+        if self._tunnel is not tunnel:
+            await tunnel.close()
             return
         # A browser page served from the public address sends it as its Origin.
         self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
