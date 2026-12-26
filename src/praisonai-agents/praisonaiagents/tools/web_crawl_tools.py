@@ -236,6 +236,13 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             if tag == "title":
                 self._in_title = True
                 return
+            code = self._pre_buffer if self._pre_buffer is not None else self._code_buffer
+            if code is not None and tag in ("a", "br", "strong", "b", "em", "i"):
+                # Markdown markup can't be shown inside code: keep only the
+                # text, and turn <br> into the line break it stands for.
+                if tag == "br":
+                    code.append("\n" if self._pre_buffer is not None else " ")
+                return
             if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
                 level = int(tag[1])
                 self._newline(2)
@@ -296,6 +303,10 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 return
             if tag == "title":
                 self._in_title = False
+                return
+            if (self._pre_buffer is not None or self._code_buffer is not None) and tag in (
+                "a", "strong", "b", "em", "i",
+            ):
                 return
             if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
                 self._newline(2)
