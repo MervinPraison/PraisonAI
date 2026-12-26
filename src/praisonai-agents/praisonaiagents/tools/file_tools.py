@@ -18,6 +18,7 @@ from os import scandir
 from typing import List, Dict, Union, Optional
 from pathlib import Path
 import shutil
+import stat
 import logging
 from ..approval import require_approval
 from . import _file_locks
@@ -600,8 +601,12 @@ class FileTools:
             # Download into a temp file next to the destination and only
             # replace the destination on success, so a failed or oversized
             # download never clobbers an existing file.
-            import tempfile
-            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".part")
+            # mkstemp would create it 0600, which the replace below would
+            # carry over to the download. Create it like open() does (umask
+            # applies), and keep the mode of a file that is being replaced.
+            import secrets
+            tmp_path = os.path.join(dest_dir, f".{os.path.basename(safe_path)}.{secrets.token_hex(6)}.part")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -624,6 +629,8 @@ class FileTools:
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
+                if os.path.isfile(safe_path):
+                    os.chmod(tmp_path, stat.S_IMODE(os.stat(safe_path).st_mode))
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):
