@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from praisonai_bot.bots._config_compose import load_composed_yaml
+from praisonai_bot.bots._config_compose import load_composed_yaml, load_config_to_run
 from praisonai_bot.gateway.port_utils import local_endpoint
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ class ShellReadinessResult:
 def load_channels_mapping(config_path: str) -> dict:
     """Load the ``channels`` mapping from a gateway/bot YAML file."""
 
-    cfg = load_composed_yaml(config_path) or {}
+    cfg = load_config_to_run(config_path) or {}
     return cfg.get("channels") or {}
 
 
@@ -275,7 +275,10 @@ async def run_turn_test(
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
     from praisonai_bot.bots._session import BotSessionManager
 
-    cfg = load_composed_yaml(config_path) or {}
+    try:
+        cfg = load_config_to_run(config_path) or {}
+    except ValueError as exc:
+        return False, str(exc)
 
     channels = cfg.get("channels") or {}
     if channel_name not in channels:

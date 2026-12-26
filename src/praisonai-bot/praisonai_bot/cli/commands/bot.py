@@ -694,11 +694,15 @@ def dlq_replay(
     """
     import asyncio
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
     from praisonai_bot.bots._turn_outcome import may_repeat
     from praisonai_bot.cli.features.bots_cli import _AGENT_FILE_KEYS, BotHandler, _fill_env
 
-    cfg = load_composed_yaml(config) or {}
+    try:
+        cfg = load_config_to_run(config) or {}
+    except ValueError as exc:
+        typer.echo(f"Error: Invalid config: {exc}", err=True)
+        raise typer.Exit(1) from None
 
     agent_config_dict = _fill_env(cfg["agent"]) if isinstance(cfg.get("agent"), dict) else None
     # A bot file without an agent block runs the default assistant, as `bot start` does.
