@@ -801,3 +801,57 @@ class TestReplaySafetyTlsLabels:
         )
         assert decision.is_retryable is True
         assert decision.action == "retry"
+
+
+class TestFallbackModelClassification:
+    """Regression tests for #8044: fallback_models on 429 and model_not_found."""
+
+    def test_rate_limit_enables_model_fallback(self):
+        err = Exception("HTTP 429: Rate limit exceeded")
+        err.status_code = 429  # type: ignore[attr-defined]
+        res = classify_llm_error(err, provider="openai", model="gpt-4o-mini")
+        assert res.error_category == "rate_limit"
+        assert res.is_retryable is True
+        assert res.should_fallback_model is True
+
+    def test_model_unavailable_enables_model_fallback(self):
+        class _NotFoundError(Exception):
+            status_code = 404
+
+        code_err = _NotFoundError("not found")
+        code_err.code = "model_not_found"  # type: ignore[attr-defined]
+
+        body_err = _NotFoundError("resource missing")
+        body_err.body = {"error": {"code": "DeploymentNotFound"}}  # type: ignore[attr-defined]
+
+        cases = [
+            code_err,
+            body_err,
+            _NotFoundError("The model `gpt-5-retired` does not exist or you do not have access to it."),
+            _NotFoundError("No such model: legacy-model"),
+            _NotFoundError("Model foo-1 has been deprecated and is no longer available"),
+        ]
+        for err in cases:
+            res = classify_llm_error(err, provider="openai", model="gpt-5-retired")
+            assert res.error_category == "model_error"
+            assert res.is_retryable is False
+            assert res.should_fallback_model is True, f"Expected fallback for {err!r}"
+
+    def test_ordinary_invalid_request_does_not_fallback(self):
+        class _BadRequest(Exception):
+            status_code = 400
+
+        class _WrongEndpoint(Exception):
+            status_code = 404
+
+        cases = [
+            _BadRequest("Invalid request format: malformed JSON"),
+            _BadRequest("Invalid parameter: temperature must be between 0 and 2"),
+            _WrongEndpoint("404 page not found"),
+        ]
+        for err in cases:
+            res = classify_llm_error(err, provider="openai", model="gpt-4o-mini")
+            assert res.error_category == "model_error"
+            assert res.is_retryable is False
+            assert res.should_fallback_model is False, f"Unexpected fallback for {err!r}"
+

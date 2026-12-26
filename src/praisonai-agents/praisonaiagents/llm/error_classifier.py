@@ -248,6 +248,42 @@ def _is_unreachable(exc: BaseException, _depth: int = 0) -> bool:
     return False
 
 
+_MODEL_UNAVAILABLE_CODES = frozenset({
+    "model_not_found",
+    "deploymentnotfound",
+    "model_not_available",
+})
+
+_MODEL_UNAVAILABLE_PATTERNS = (
+    re.compile(r"model_not_found|deploymentnotfound|model\s+not\s+found|no\s+such\s+model", re.IGNORECASE),
+    re.compile(
+        r"\bmodel\b.{0,80}\b(?:does\s+not\s+exist|not\s+found|not\s+available|unavailable|decommissioned|deprecated|retired|do\s+not\s+have\s+access)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:does\s+not\s+exist|do\s+not\s+have\s+access)\b.{0,80}\bmodel\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _is_model_unavailable(exc: Exception) -> bool:
+    """Return True when an invalid-request error indicates the model itself is unavailable."""
+    code = getattr(exc, "code", None)
+    if not code:
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            err_obj = body.get("error")
+            if isinstance(err_obj, dict):
+                code = err_obj.get("code")
+            if not code:
+                code = body.get("code")
+    if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
+        return True
+    msg = str(exc)
+    return any(p.search(msg) for p in _MODEL_UNAVAILABLE_PATTERNS)
+
+
 def classify_llm_error(
     exc: Exception,
     *,
@@ -309,7 +345,7 @@ def classify_llm_error(
             is_retryable=True,
             should_compress_context=False,
             should_rotate_credential=False,
-            should_fallback_model=False,
+            should_fallback_model=True,
             backoff_seconds=backoff_time,
             user_message=f"Rate limit exceeded for {provider}. Retrying with exponential backoff.",
         )
@@ -350,16 +386,23 @@ def classify_llm_error(
             user_message=f"Service {provider} temporarily unavailable. Falling back to alternate model.",
         )
     
-    # Invalid request errors (generally not retryable)
+    # Invalid request errors (generally not retryable; fall back when the
+    # specific model is missing, retired, or inaccessible so fallback_models
+    # can take over, while keeping ordinary parameter/schema errors fatal).
     if category == ErrorCategory.INVALID_REQUEST:
+        model_unavailable = _is_model_unavailable(exc)
         return LLMErrorClassification(
             error_category="model_error",
             is_retryable=False,
             should_compress_context=False,
             should_rotate_credential=False,
-            should_fallback_model=False,
+            should_fallback_model=model_unavailable,
             backoff_seconds=0.0,
-            user_message=f"Model {model} returned an error. Check your request parameters.",
+            user_message=(
+                f"Model {model} is unavailable. Falling back to alternate model."
+                if model_unavailable
+                else f"Model {model} returned an error. Check your request parameters."
+            ),
         )
     
     # Permanent errors
