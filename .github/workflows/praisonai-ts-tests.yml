@@ -23,6 +23,7 @@ on:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -33,6 +34,7 @@ on:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -113,6 +115,10 @@ jobs:
       - name: Typecheck
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npx tsc -p tsconfig.test.json
+      # Compiled only: some examples need a key, a server or the network.
+      - name: Typecheck the examples
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:examples
       - uses: actions/setup-node@v4
         with:
           node-version: '18'
