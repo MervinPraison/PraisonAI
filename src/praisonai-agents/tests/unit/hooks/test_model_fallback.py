@@ -385,3 +385,46 @@ def test_custom_llm_does_not_fall_back_after_a_tool_ran():
     assert agent.chat("hello") is None  # existing error handling, no replay
     assert calls == ["primary-model"]
     assert sent == ["send_email"]
+
+
+def test_custom_llm_falls_back_on_rate_limit_429():
+    err = Exception("HTTP 429: Too many requests, rate limit exceeded")
+    err.status_code = 429  # type: ignore[attr-defined]
+    agent, primary, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") == "answer from backup"
+    assert calls == ["primary-model", "backup"]
+    assert len(seen) == 1 and seen[0].reason_category == "rate_limit"
+    assert agent.llm_instance is primary
+
+    agent_a, primary_a, calls_a, seen_a = _custom_agent(err, ["backup"])
+    assert asyncio.run(agent_a.achat("hello")) == "answer from backup"
+    assert calls_a == ["primary-model", "backup"]
+    assert len(seen_a) == 1 and seen_a[0].reason_category == "rate_limit"
+    assert agent_a.llm_instance is primary_a
+
+
+def test_custom_llm_falls_back_on_model_not_found_404():
+    err = Exception("The model `primary-model` does not exist or you do not have access to it.")
+    err.status_code = 404  # type: ignore[attr-defined]
+    err.code = "model_not_found"  # type: ignore[attr-defined]
+    agent, primary, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") == "answer from backup"
+    assert calls == ["primary-model", "backup"]
+    assert len(seen) == 1 and seen[0].reason_category == "model_error"
+    assert agent.llm_instance is primary
+
+    agent_a, primary_a, calls_a, seen_a = _custom_agent(err, ["backup"])
+    assert asyncio.run(agent_a.achat("hello")) == "answer from backup"
+    assert calls_a == ["primary-model", "backup"]
+    assert len(seen_a) == 1 and seen_a[0].reason_category == "model_error"
+    assert agent_a.llm_instance is primary_a
+
+
+def test_custom_llm_ordinary_bad_request_does_not_walk_chain():
+    err = Exception("400 Bad Request: invalid parameter temperature")
+    err.status_code = 400  # type: ignore[attr-defined]
+    agent, _, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") is None
+    assert calls == ["primary-model"]
+    assert seen == []
+
