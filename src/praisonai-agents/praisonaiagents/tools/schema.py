@@ -487,6 +487,23 @@ def _refused_by_openai(function: Any) -> Optional[str]:
     return None
 
 
+def _offered_name(tool: Any) -> Optional[str]:
+    """The name under which *tool*, of any supported kind, is offered to the model."""
+    from .base import BaseTool
+
+    if isinstance(tool, dict):
+        function = tool.get("function")
+        return (function if isinstance(function, dict) else tool).get("name")
+    name = getattr(tool, "name", None)
+    if isinstance(tool, BaseTool):
+        return name
+    if isinstance(getattr(tool, "__original_name__", None), str):
+        name = getattr(tool, "__name__", name)  # an MCP tool goes by the name with its server's prefix
+    if isinstance(name, str) and name:
+        return name
+    return getattr(tool, "__name__", None) if callable(tool) else None
+
+
 # An object with one of these describes or runs itself as a tool.
 _TOOL_METHODS = ("to_openai_tool", "get_schema", "run", "_run", "as_tools")
 # Settings that the Agent reads from the tool object itself.
@@ -569,6 +586,7 @@ def _named_function(tool: Any) -> Any:
     function = getattr(inner, "__func__", inner)
     if inspect.isfunction(function):
         vars(call).update(vars(function))  # as functools.wraps() does
+        vars(call).pop("approval_actions", None)  # read behind __wrapped__, where a partial shows the action it binds
     call.__name__ = call.__qualname__ = "lambda_tool" if name == "<lambda>" else name
     call.__doc__ = doc
     call.__signature__ = signature
@@ -576,6 +594,7 @@ def _named_function(tool: Any) -> Any:
         p.name: p.annotation for p in signature.parameters.values() if p.annotation is not p.empty}
     call.__wrapped__ = tool  # approval reads the tool behind a function from here
     call._names_a_callable = True  # see _tool_fingerprint()
+    call._bound_arguments = fixed
     for setting in _TOOL_SETTINGS:
         value = getattr(tool, setting, None)
         if value is None:

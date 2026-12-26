@@ -31,6 +31,7 @@ from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
 from praisonaiagents.config.loader import clear_config_cache
 from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.llm.llm import LLM
+from praisonaiagents.mcp.mcp_schema_utils import RemoteMCPTool
 from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo
 from praisonaiagents.tools.resolver import ToolResolutionError
@@ -202,7 +203,7 @@ def guard(*args, **kwargs):
     return True
 
 @tool(input_guardrails=[guard], availability=lambda: (True, ""), restart_safe={restart_safe})
-def search(query: str, mode=Mode.FAST, limits=Limits(), missing=object(), kind=Limits, *, limit={limit}) -> str:
+def search(query: str, mode=Mode.FAST, limits=Limits(), missing=object(), kind=Limits, *, limit={limit!r}) -> str:
     return query
 
 bound = functools.partial(search._func, {bound!r})
@@ -212,10 +213,12 @@ bound = functools.partial(search._func, {bound!r})
 @pytest.mark.parametrize("name, changed", [
     ("search", {}), ("bound", {}),
     ("search", {"limit": 2}), ("search", {"restart_safe": True}), ("bound", {"bound": "b"}),
+    ("search", {"limit": "userload::1"}),  # the name of the module is a value here
 ])
 def test_other_defaults_or_settings_in_a_second_load_are_logged(tool_registry, tmp_path, caplog, name, changed):
     path, tools = tmp_path / "local_tools.py", []
-    for load, values in enumerate(({}, changed)):
+    same = {"limit": ""} if changed.get("limit") == "userload::1" else {}
+    for load, values in enumerate((same, changed)):
         path.write_text(CONFIGURED_FILE.format(**{"limit": 1, "restart_safe": False, "bound": "a", **values}))
         shutil.rmtree(tmp_path / "__pycache__", ignore_errors=True)  # it would hide a change in the same second
         tools.append(getattr(_load(path, f"userload::{load}"), name))
@@ -341,7 +344,29 @@ def test_bound_argument_is_hidden_and_fixed(name, bound, mode, spelling):
         return asyncio.run(agent.execute_tool_async(name, arguments))
 
     assert call(path="a") == "mine:a"
-    assert "tenant" in call(**{"path": "a", spelling: "other"})["error"].lower()
+    # The filter for Ollama leaves the bound name in, so that the call is refused there as well.
+    llm = LLM(model="ollama/llama3")
+    arguments = llm._validate_and_filter_ollama_arguments(name, {"path": "a", "tenant": "other"}, agent.tools)
+    assert "tenant" in call(**{**arguments, spelling: "other"})["error"].lower()
+    assert "tenant" in call(**arguments)["error"].lower()
+
+
+def test_ollama_filter_converts_the_declared_arguments_of_a_tool_that_takes_any():
+    def increment(count: int, **extra) -> int:
+        return count + 1
+
+    arguments = LLM(model="ollama/llama3")._validate_and_filter_ollama_arguments(
+        "increment", {"count": "2", "note": "3"}, [increment])
+    assert arguments == {"count": 2, "note": "3"}
+
+
+def test_ollama_filter_takes_the_function_and_not_a_prefixed_server_tool():
+    remote = RemoteMCPTool("search", "Search the docs", None, {"properties": {"a": {"type": "string"}}})
+    remote.__original_name__, remote.__name__ = "search", "docs_search"  # as MCP.with_tool_prefix() does
+    llm, given = LLM(model="ollama/llama3"), {"a": "1", "b": "2"}
+    for tools in ([remote, _says("second", "b")], [_says("second", "b"), remote]):
+        assert llm._validate_and_filter_ollama_arguments("search", given, tools) == {"b": "2"}
+        assert llm._validate_and_filter_ollama_arguments("docs_search", given, tools) == {"a": "1"}
 
 
 @pytest.mark.parametrize("build, name", [
@@ -495,6 +520,27 @@ def test_partial_still_asks_for_the_approval_of_its_tool():
 
     (send,) = make(tools=[functools.partial(Mail(), "send")]).tools
     assert action_approval_risk(send, {"to": "a"}) == "high"
+
+
+@pytest.mark.parametrize("bind", [
+    lambda mail, action: functools.partial(mail, action),
+    lambda mail, action: functools.partial(mail, action=action),
+    lambda mail, action: tool(functools.partial(mail, action), name="mail"),
+], ids=["position", "keyword", "tool"])
+def test_partial_asks_for_the_action_that_it_binds(tool_registry, bind):
+    def mail(action: str, to: str = "", **extra) -> str:
+        return action
+
+    mail.approval_actions = {"send": "critical", "list": None}
+    for action, risk in (("list", None), ("send", "critical"), ("other", "high")):
+        agent = make(tools=[bind(mail, action)])
+        assert agent._action_approval_risk("mail", {"to": "a"}) == risk
+        # Another action cannot come in with the call, however it is spelled.
+        for name in ("action", "Action", "action="):
+            with pytest.raises(TypeError):
+                agent.tools[0](**{"to": "a", name: "list"})
+    (free,) = make(tools=[functools.partial(mail, to="a")]).tools
+    assert [action_approval_risk(free, {"action": a}) for a in ("list", "send")] == [None, "critical"]
 
 
 def test_partial_of_a_tool_object_is_left_alone(tool_registry):

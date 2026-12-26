@@ -1158,11 +1158,13 @@ def _same_tool(first, second):
         return all(one.get(key) == other.get(key) for key in settings)
 
     def configuration(tool):
-        # As text without addresses and the module's name: objects of two loads are never equal.
+        # As text without the addresses and the module in "<module.X object at 0x1>" and "<class 'module.X'>":
+        # objects of two loads are never equal.
         run, bound = _tool_function(tool)
         values = [getattr(tool, "__dict__", {}).get(key) for key in settings]
         text = repr([values, run.__defaults__, run.__kwdefaults__, bound])
-        return re.sub(r" at 0x\w+", "", text).replace(str(run.__module__), "")
+        module = re.escape(str(run.__module__))
+        return re.sub(rf" at 0x\w+|(?<=<){module}\.|(?<=<class '){module}\.", "", text)
 
     one, other = (getattr(_tool_function(tool)[0], "__code__", None) for tool in (first, second))
     return (one is not other and one == other and one.co_filename == other.co_filename

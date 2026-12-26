@@ -1138,12 +1138,8 @@ class ToolExecutionMixin:
     @staticmethod
     def _tool_name_for_plugin_merge(tool):
         """Return the runtime name for a plugin-provided tool, if available."""
-        if isinstance(tool, dict):
-            function = tool.get("function")
-            if isinstance(function, dict):
-                return function.get("name")
-            return tool.get("name")
-        return getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        from ..tools.schema import _offered_name
+        return _offered_name(tool)
 
     @staticmethod
     def _is_supported_plugin_tool(tool):
@@ -5189,21 +5185,9 @@ class ToolExecutionMixin:
 
     @staticmethod
     def _get_tool_display_name(tool):
-        """Best-effort display name for an agent tool of any supported kind."""
-        try:
-            from ..tools.base import BaseTool
-            if isinstance(tool, BaseTool):
-                return getattr(tool, 'name', None)
-        except ImportError:
-            pass
-        name = getattr(tool, 'name', None)
-        if isinstance(getattr(tool, "__original_name__", None), str):
-            name = getattr(tool, "__name__", name)  # an MCP tool goes by the name with its server's prefix
-        if isinstance(name, str) and name:
-            return name
-        if callable(tool) or inspect.isclass(tool):
-            return getattr(tool, '__name__', None)
-        return None
+        """Best-effort display name for an agent tool of any supported kind but a definition."""
+        from ..tools.schema import _offered_name
+        return None if isinstance(tool, dict) else _offered_name(tool)
 
     def _resolve_model_facing_result(self, function_name, result):
         """Return a tool's compact, model-facing view for ``result``, or ``None``.

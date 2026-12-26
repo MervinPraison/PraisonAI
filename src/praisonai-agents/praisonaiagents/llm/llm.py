@@ -34,7 +34,7 @@ from ..tools.call_executor import (
     DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
-from ..tools.schema import build_tool_definition
+from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
     _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
@@ -3287,9 +3287,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # Find the target function
         target_function = None
         # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
-        for tool in sorted(available_tools, key=lambda t: (
-                (t.get("function") or {}).get("name") if isinstance(t, dict)
-                else getattr(t, 'name', None) or getattr(t, '__name__', None)) != function_name):
+        for tool in sorted(available_tools, key=lambda t: _offered_name(t) != function_name):
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")
@@ -3309,9 +3307,9 @@ Respond with ONLY a valid JSON tool call in this format:
         try:
             # Get function signature
             sig = inspect.signature(target_function)
-            if any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values()):
-                return arguments  # it takes every name
             valid_params = set(sig.parameters.keys())
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+            bound = getattr(target_function, "_bound_arguments", ())  # kept, so that the tool refuses them
             
             # Filter arguments to only include valid parameters
             filtered_args = {}
@@ -3335,6 +3333,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             filtered_args[param_name] = param_value
                     else:
                         filtered_args[param_name] = param_value
+                elif takes_any or param_name in bound:
+                    filtered_args[param_name] = param_value
                 else:
                     invalid_params.append(param_name)
                     
