@@ -211,6 +211,13 @@ export const childSteps = (step: any): any[] => (Array.isArray(step) ? step : [
   step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
 ]);
 
+/** Whether `step` or something inside it is one of `kinds`. */
+export function holds(step: any, kinds: ReadonlyArray<new (...args: any[]) => unknown>, seen = new Set<unknown>()): boolean {
+  if (!step || typeof step !== 'object' || seen.has(step)) return false;
+  seen.add(step);
+  return kinds.some((kind) => step instanceof kind) || (!agentOfStep(step) && childSteps(step).some((child) => holds(child, kinds, seen)));
+}
+
 /** The agents that more than one of `branches` runs on. */
 export function sharedAgents(branches: readonly unknown[]): Set<object> {
   const used = new Set<object>();

@@ -517,6 +517,10 @@ class UIMessageChunks {
         // An answer that was not streamed arrives here.
         return this.answered && !this.toolsDone ? said : [...said, ...this.say(event.text)];
       }
+      case 'paused':
+        // A flow that waits: what it asks takes the place of the answer.
+        if (typeof event.message !== 'string') break;
+        return [...this.begin(), ...this.release(), ...this.say(event.message)];
       case 'error':
         if (typeof event.error !== 'object') break;
         throw event.error;

@@ -13,7 +13,8 @@ import { Logger } from '../utils/logger';
 import { nodeBuiltin } from '../utils/node-builtin';
 import type { StepResult, Task, WorkflowContext } from './index';
 import { agentOfStep, childSteps, contentsOf, conversationOf, isTeamTask, reporterOf, savedConversation, sharedVariable, writtenIn } from './loop-scope';
-import type { FlowStep } from './patterns';
+import { Pause, type FlowStep } from './patterns';
+import type { Pauses } from './pause';
 import { routedBy, textOf } from './step-prompt';
 
 /** What a cache keeps of a step that completed: plain data, as JSON holds it. */
@@ -33,6 +34,11 @@ type Conversation = NonNullable<StepCacheEntry['conversation']>;
 export interface StepCacheProtocol {
   get(key: string): StepCacheEntry | undefined | null | Promise<StepCacheEntry | undefined | null>;
   set(key: string, value: StepCacheEntry): unknown;
+  /**
+   * Store `value` unless there is an entry under `key`, in one step, and say whether it was stored.
+   * Without it, two answers to a `pause()` that arrive at the same moment may both count.
+   */
+  add?(key: string, value: StepCacheEntry): boolean | Promise<boolean>;
 }
 
 /**
@@ -63,6 +69,12 @@ export class InMemoryStepCache implements StepCacheProtocol {
     if (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value!);
   }
 
+  add(key: string, value: StepCacheEntry): boolean {
+    if (this.entries.has(key)) return false;
+    this.set(key, value);
+    return true;
+  }
+
   clear(): void {
     this.entries.clear();
   }
@@ -82,10 +94,13 @@ export interface CacheScope {
   generated?: readonly string[];
   /** How often this run came to a step with the same key. */
   seen?: Map<number, number>;
+  /** The pauses of the outermost flow. */
+  pauses?: Pauses;
 }
 
 /** One run of a flow that has a cache. */
 export class CachedRun {
+  readonly pauses?: Pauses;
   private readonly store: StepCacheProtocol;
   private readonly path: readonly string[];
   private readonly generated: string[];
@@ -97,6 +112,7 @@ export class CachedRun {
   /** @param warned - what the user was told already, by any run of this flow. */
   constructor(private readonly name: string, steps: readonly FlowStep[], private readonly warned: Set<string>, scope: CacheScope) {
     this.store = scope.store;
+    this.pauses = scope.pauses;
     this.path = [...(scope.path ?? []), name];
     this.generated = [...(scope.generated ?? [])];
     this.seen = scope.seen ?? new Map();
@@ -105,8 +121,8 @@ export class CachedRun {
 
   /** For the flow that `include` runs. */
   inside(include: unknown): CacheScope {
-    const { store, generated, seen } = this;
-    return { store, generated, seen, path: [...this.path, this.places.get(include) ?? ''] };
+    const { store, generated, seen, pauses } = this;
+    return { store, generated, seen, pauses, path: [...this.path, this.places.get(include) ?? ''] };
   }
 
   /** Note where a step stands, with those inside it. One that stands in several places has the first. */
@@ -271,8 +287,13 @@ export class CachedRun {
     return reading;
   }
 
+  /** The key of a pause at which this run arrives. The same question after the same steps has the same one in every process. */
+  pauseKey(step: Pause, given: unknown, context: WorkflowContext): Promise<string> {
+    return digest(this.numbered(this.describe(step, step, given, context, variablesOf(context))));
+  }
+
   /** All that the answer of a step may depend on, as far as it can be seen. */
-  private describe(step: FlowStep, task: Task, given: unknown, context: WorkflowContext, variables: Map<string, string>): string {
+  private describe(step: FlowStep, task: Pick<Task, 'name'>, given: unknown, context: WorkflowContext, variables: Map<string, string>): string {
     return this.nameless(stable([
       'praisonai step 1', this.path, this.places.get(step), task.name, definitionOf(step), given, context.input, [...variables],
       [...context.stepResults].map(([name, { status, output }]) => [name, status, output]), routedBy(context),
@@ -319,7 +340,7 @@ const isEntry = ({ variables, deleted = [], conversation }: Partial<StepCacheEnt
   typeof variables === 'object' && variables !== null && Array.isArray(deleted) && (!conversation || Array.isArray(conversation.said));
 
 /** The first half of a SHA-256. Where a page has no crypto, the text itself, which does as well in memory. */
-async function digest(text: string): Promise<string> {
+export async function digest(text: string): Promise<string> {
   // Node 18 has no `crypto` without an import.
   const subtle = (globalThis.crypto ?? (await nodeBuiltin('crypto').catch(() => undefined))?.webcrypto)?.subtle;
   if (!subtle) return text;
@@ -358,6 +379,7 @@ const sourceOf = (fn: Function): string => Function.prototype.toString.call(fn);
 /** What a step does, as far as it can be seen: a changed step is another one. */
 function definitionOf(step: any): unknown {
   if (typeof step === 'function') return sourceOf(step);
+  if (step instanceof Pause) return ['pause', step.message, step.output];
   if (isTeamTask(step)) {
     const { description, expected_output, agent, tools, context, images, handler, guardrail, variables, agentConfig, outputVariable } = step;
     return {
@@ -417,7 +439,7 @@ class Inside extends Set<unknown> {
  * `value` as a text that is the same in every process, and another one for another value
  * or type. JSON does neither: it keeps the order of keys, and writes a `Map` as `{}`.
  */
-function stable(value: unknown, inside = new Inside()): string {
+export function stable(value: unknown, inside = new Inside()): string {
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'bigint') return `${value}n`;
   if (typeof value === 'function') return isSchemaObject(value) ? schemaText(value, inside) : `function ${JSON.stringify([value.name, sourceOf(value)])}`;

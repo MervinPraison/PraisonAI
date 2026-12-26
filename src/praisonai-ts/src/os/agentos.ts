@@ -402,7 +402,7 @@ export class AgentOS implements AgentOSProtocol {
             if (failed) throw failed.error ?? new Error(`Step ${failed.stepName} failed`);
             const output = run && typeof run === 'object' && 'output' in run ? run.output : run;
             const result = typeof output === 'string' ? output : JSON.stringify(output) ?? '';
-            res.json({ flow: req.params.name, result, session_id: req.body.session_id });
+            res.json({ flow: req.params.name, result, ...(run?.paused && { paused: run.paused }), session_id: req.body.session_id });
         }));
 
         // The description of all of this, and a page that shows it.

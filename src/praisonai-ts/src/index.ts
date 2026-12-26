@@ -77,6 +77,7 @@ export {
   AgentFlow, Workflow, Pipeline, parallel, route, loop, repeat,
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
+  Pause, pause,
 } from './workflows';
 export { InMemoryStepCache } from './workflows/step-cache';
 export { FileStepCache } from './workflows/file-step-cache';
@@ -86,8 +87,8 @@ export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
   StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig,
-  StepCacheProtocol, StepCacheEntry,
-  AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
+  StepCacheProtocol, StepCacheEntry, PauseConfig, FlowPause,
+  AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowRun, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
 } from './workflows';
 
 // AgentOS - Production deployment platform for AI agents

@@ -372,7 +372,7 @@ import { unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
-  If, Parallel, Route, Include,
+  If, Parallel, Route, Include, Pause,
   evaluateWorkflowCondition, substituteWorkflowVariables,
   type FlowStep, type ParallelOnFailure, type AgentLikeStep,
 } from './patterns';
@@ -722,7 +722,7 @@ export function parseYamlDocument(text: string): any {
 
 type ToolFn = (...args: any[]) => any;
 
-const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if'] as const;
+const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if', 'pause'] as const;
 
 /** Keys that Python reads and this parser does not, by where they stand. */
 const UNSUPPORTED = {
@@ -1168,7 +1168,7 @@ export class YAMLWorkflowParser {
       }
       for (const key of ['on_error', 'timeout']) {
         if (stepData[key] && !(key === 'timeout' && pattern === 'parallel')) {
-          warn(`'${key}' on a '${pattern}' step has no effect: set it on the steps inside it`);
+          warn(`'${key}' on a '${pattern}' step has no effect${pattern === 'pause' ? '' : ': set it on the steps inside it'}`);
         }
       }
     }
@@ -1178,6 +1178,7 @@ export class YAMLWorkflowParser {
     if ('repeat' in stepData) return this.parseRepeatStep(stepData);
     if ('include' in stepData) return this.parseIncludeStep(stepData);
     if ('if' in stepData) return this.parseIfStep(stepData);
+    if ('pause' in stepData) return this.parsePauseStep(stepData);
     if ('agent' in stepData) return this.parseAgentStep(stepData);
     return this.parseGenericStep(stepData);
   }
@@ -1272,6 +1273,14 @@ export class YAMLWorkflowParser {
     const thenSteps = this.parseSteps(Array.isArray(cfg.then) ? cfg.then : []);
     const elseSteps = this.parseSteps(Array.isArray(cfg.else) ? cfg.else : []);
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
+  }
+
+  /** `pause: {name, message, output}`, `pause: name`, or `name:` next to it. `output` is written as `output_json` of an agent step. */
+  parsePauseStep(stepData: Record<string, any>): Pause {
+    const cfg = typeof stepData.pause === 'string' ? { name: stepData.pause } : stepData.pause ?? {};
+    return new Pause({
+      name: cfg.name ?? stepData.name, message: cfg.message ?? undefined, output: answerSchema(cfg.output) ?? cfg.output ?? undefined,
+    });
   }
 
   /** Python: _parse_route_step — values are agent ids (or lists of ids). */
