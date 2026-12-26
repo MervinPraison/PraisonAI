@@ -2,7 +2,9 @@
  * NVIDIA NIM live tests (issue #5823): one chat, one tool call, one stream.
  *
  * Run with:
- *   LIVE_TESTS=1 NVIDIA_API_KEY=nvapi-... npx jest --testPathIgnorePatterns=/node_modules/ tests/live/nvidia-nim-live.test.ts
+ *   NVIDIA_API_KEY=nvapi-... npm run test:live -- nvidia-nim
+ *
+ * The spending limit of the other live tests does not count what this costs.
  */
 import { Agent } from '../../src';
 
