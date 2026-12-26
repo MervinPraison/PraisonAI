@@ -4586,7 +4586,9 @@ Respond with ONLY a valid JSON tool call in this format:
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                        reasoning_content = (
+                            resp["choices"][0]["message"].get("provider_specific_fields") or {}
+                        ).get("reasoning_content")
                         response_text = resp["choices"][0]["message"]["content"]
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
@@ -4616,9 +4618,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         tokens_in = 0
                         tokens_out = 0
                         if isinstance(final_response, dict):
-                            usage = final_response.get("usage", {})
-                            tokens_in = usage.get("prompt_tokens", 0)
-                            tokens_out = usage.get("completion_tokens", 0)
+                            usage = final_response.get("usage") or {}
+                            tokens_in = usage.get("prompt_tokens", 0) or 0
+                            tokens_out = usage.get("completion_tokens", 0) or 0
                         else:
                             # ModelResponse object
                             usage = getattr(final_response, 'usage', None)
@@ -5598,7 +5600,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                    reasoning_content = (
+                        reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
+                    ).get("reasoning_content")
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
@@ -7073,7 +7077,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     self._record_finish_reason(resp)
                     _final_llm_response = resp
-                    reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                    reasoning_content = (
+                        resp["choices"][0]["message"].get("provider_specific_fields") or {}
+                    ).get("reasoning_content")
                     response_text = resp["choices"][0]["message"]["content"]
                     
                     if verbose and reasoning_content and not interaction_displayed:
@@ -7552,7 +7558,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                reasoning_content = (
+                    reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
+                ).get("reasoning_content")
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
