@@ -1502,6 +1502,11 @@ def gateway_test(
                     probe = getattr(runtime_result, key)
                     mark = "✓" if probe.ok else "✗"
                     print(f"gateway {name:<6} {mark}  HTTP {probe.status_code or '—'}")
+                ready_body = runtime_result.ready.body
+                degraded = ready_body.get("degraded") if isinstance(ready_body, dict) else None
+                if degraded and isinstance(degraded, list):
+                    # ascii(): the body comes from the network, so escape it.
+                    print(f"  - degraded: {', '.join(map(ascii, degraded))}")
         else:
             running_ok, running_msg = _check_gateway_running(config)
             payload["running"] = {"ok": running_ok, "message": running_msg}
