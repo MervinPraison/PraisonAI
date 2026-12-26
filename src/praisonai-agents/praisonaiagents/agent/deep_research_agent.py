@@ -968,13 +968,9 @@ You are a professional research analyst. When conducting research:
         
         deadline = time.monotonic() + self.max_wait_time
         stream = None
-        interactions, _ = self._gemini_stream_interactions()
-        timeout = deadline - time.monotonic()
-        if timeout <= 0:
-            raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
         try:
-            stream = interactions.create(timeout=timeout, **create_params)
-            
+            stream = self._create_gemini_stream(create_params, deadline)
+
             for chunk in stream:
                 if time.monotonic() >= deadline:
                     break
@@ -1073,25 +1069,51 @@ You are a professional research analyst. When conducting research:
             interaction_id=interaction_id
         )
     
-    def _gemini_stream_interactions(self):
+    def _gemini_stream_interactions(self, *, creating: bool = False):
         from copy import copy
 
-        poll_retries = 0
+        retries = 0
         interactions = self.gemini_client.interactions
         # Disable fixed-timeout retries on a local copy, keeping Vertex routing and the transport.
         module = type(interactions).__module__
         if module.startswith("google.genai._interactions."):
             client = copy(interactions._client)
-            poll_retries = client.max_retries
+            retries = client.max_retries
             client.max_retries = 0
             interactions = type(interactions)(client)
         elif module == "google.genai._gaos.google_genai":
             interactions = copy(interactions)
             config = copy(interactions.sdk_configuration)
-            poll_retries = getattr(config.retry_config, "max_retries", 0) or 0
+            retries = getattr(config.retry_config, "max_retries", 0) or 0
+            codes = getattr(config.retry_config, "status_codes_override", None)
+            if creating and codes and "429" not in codes:
+                retries = 0
             config.retry_config = None
             interactions.sdk_configuration = config
-        return interactions, poll_retries
+        return interactions, min(3, retries)
+
+    def _create_gemini_stream(self, create_params: Dict[str, Any], deadline: float):
+        interactions, retries = self._gemini_stream_interactions(creating=True)
+        while True:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+            try:
+                return interactions.create(timeout=timeout, **create_params)
+            except Exception as exc:
+                # Only an explicit rejection is safe to replay. A lost response can hide a live job.
+                if retries <= 0 or getattr(exc, "status_code", None) != 429:
+                    raise
+                headers = getattr(getattr(exc, "response", None), "headers", {})
+                if headers.get("x-should-retry") == "false":
+                    raise
+                from ..llm.error_classifier import extract_retry_after
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    raise
+                retries -= 1
+                hint = extract_retry_after(exc, cap_seconds=budget)
+                time.sleep(hint if hint is not None else min(1, budget))
 
     def _close_gemini_stream(self, stream) -> None:
         if hasattr(stream, "close"):
@@ -1172,7 +1194,7 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
-        retries_left = max_retries - retry_count if saw_completion else min(max_retries, poll_retries)
+        retries_left = max_retries - retry_count if saw_completion else poll_retries
         while True:
             timeout = remaining()
             try:

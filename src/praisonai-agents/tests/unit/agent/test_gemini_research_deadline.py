@@ -61,6 +61,39 @@ def test_initial_request_does_not_retry_a_stalled_post(dropped_stream):
     assert 0 < requests[0].extensions["timeout"]["read"] <= 8
 
 
+@pytest.mark.parametrize("retry_after", ["3", "30"])
+def test_rate_limited_create_uses_the_remaining_budget(dropped_stream, retry_after):
+    genai = pytest.importorskip("google.genai")
+    pytest.importorskip("google.genai._interactions")
+    import httpx
+
+    agent, _, clock = dropped_stream
+    timeouts = []
+
+    def reply(request):
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) == 1:
+            clock.sleep(1)
+            return httpx.Response(
+                429, headers={"Retry-After": retry_after}, json={"error": {"message": "slow down"}},
+            )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
+
+    options = {"client_args": {"transport": httpx.MockTransport(reply)}}
+    with genai.Client(api_key="test-key", http_options=options) as client:
+        agent._gemini_client = client
+        if retry_after == "30":
+            with pytest.raises(TimeoutError, match="8s"):
+                agent.research("question")
+            assert clock.now == 8
+            assert len(timeouts) == 1
+        else:
+            agent.research("question")
+            assert clock.now == 4
+            assert len(timeouts) == 2
+            assert 0 < timeouts[1] <= 4
+
+
 def test_silent_initial_stream_uses_remaining_time_and_closes(dropped_stream):
     agent, interactions, clock = dropped_stream
 
