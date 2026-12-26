@@ -291,7 +291,7 @@ class TrustedProxyAuthConfig:
         )
 
 
-def _parse_auth_mode(gw_data: Mapping[str, Any]) -> "Optional[AuthMode]":
+def parse_auth_mode(gw_data: Mapping[str, Any]) -> "Optional[AuthMode]":
     """Parse ``gateway.auth_mode`` or ``gateway.auth.mode``."""
     raw = gw_data.get("auth_mode")
     if raw is None:
@@ -308,7 +308,7 @@ def _parse_auth_mode(gw_data: Mapping[str, Any]) -> "Optional[AuthMode]":
     return mode  # type: ignore[return-value]
 
 
-def _parse_trusted_proxy_auth(
+def parse_trusted_proxy_auth(
     gw_data: Mapping[str, Any],
 ) -> Optional[TrustedProxyAuthConfig]:
     """Parse ``gateway.trusted_proxy_auth`` or ``gateway.auth.trusted_proxy``."""
@@ -320,6 +320,10 @@ def _parse_trusted_proxy_auth(
     if isinstance(raw, TrustedProxyAuthConfig):
         return raw
     return TrustedProxyAuthConfig.from_dict(raw)
+
+
+_parse_auth_mode = parse_auth_mode
+_parse_trusted_proxy_auth = parse_trusted_proxy_auth
 
 
 def _parse_auth_scopes(gw_data: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1746,8 +1750,8 @@ class GatewayConfig:
             port=data.get("port", 8765),
             trusted_proxies=trusted_proxies,
             trust_operator_header=data.get("trust_operator_header") is True,
-            auth_mode=_parse_auth_mode(data),
-            trusted_proxy_auth=_parse_trusted_proxy_auth(data),
+            auth_mode=parse_auth_mode(data),
+            trusted_proxy_auth=parse_trusted_proxy_auth(data),
             cors_origins=_parse_gateway_origins(
                 data.get("cors_origins"), "cors_origins", strict=strict_origins
             ),

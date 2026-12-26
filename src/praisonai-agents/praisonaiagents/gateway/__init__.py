@@ -295,6 +295,8 @@ _LAZY_IMPORTS = {
     # config.py (always available)
     "GatewayConfig": ("praisonaiagents.gateway.config", "GatewayConfig"),
     "TrustedProxyAuthConfig": ("praisonaiagents.gateway.config", "TrustedProxyAuthConfig"),
+    "parse_auth_mode": ("praisonaiagents.gateway.config", "parse_auth_mode"),
+    "parse_trusted_proxy_auth": ("praisonaiagents.gateway.config", "parse_trusted_proxy_auth"),
     "SessionConfig": ("praisonaiagents.gateway.config", "SessionConfig"),
     "ApiConfig": ("praisonaiagents.gateway.config", "ApiConfig"),
     "EmergencyStopConfig": ("praisonaiagents.gateway.config", "EmergencyStopConfig"),
@@ -670,6 +672,8 @@ __all__ = [
     # Config (always available)
     "GatewayConfig",
     "TrustedProxyAuthConfig",
+    "parse_auth_mode",
+    "parse_trusted_proxy_auth",
     "SessionConfig",
     "ApiConfig",
     "EmergencyStopConfig",

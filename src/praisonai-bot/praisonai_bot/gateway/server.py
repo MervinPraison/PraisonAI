@@ -14712,11 +14712,11 @@ class WebSocketGateway:
         # Issue #8279: apply YAML trusted-proxy auth settings when declared.
         _auth_block = gw_cfg.get("auth") if isinstance(gw_cfg.get("auth"), dict) else {}
         if "auth_mode" in gw_cfg or "mode" in _auth_block:
-            from praisonaiagents.gateway.config import _parse_auth_mode
-            self.config.auth_mode = _parse_auth_mode(gw_cfg)
+            from praisonaiagents.gateway.config import parse_auth_mode
+            self.config.auth_mode = parse_auth_mode(gw_cfg)
         if "trusted_proxy_auth" in gw_cfg or "trusted_proxy" in _auth_block:
-            from praisonaiagents.gateway.config import _parse_trusted_proxy_auth
-            self.config.trusted_proxy_auth = _parse_trusted_proxy_auth(gw_cfg)
+            from praisonaiagents.gateway.config import parse_trusted_proxy_auth
+            self.config.trusted_proxy_auth = parse_trusted_proxy_auth(gw_cfg)
         # Issue #3593: the multi-bot CLI builds this gateway with a *default*
         # session config, so ``__init__`` already picked a store before this
         # YAML loaded. Re-read the ``session:`` block here and re-select the
