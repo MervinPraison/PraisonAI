@@ -45,17 +45,11 @@ _DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 def _new_file_mode(directory: str) -> int:
     """Return the mode open() would give a new file in ``directory``.
 
-    Never calls os.umask(): reading it means setting it, which is
-    process-wide and races with other threads. Use the umask from /proc when
-    available, otherwise create an empty probe file and look at its mode.
+    Create an empty probe file there and look at its mode, so a default ACL
+    on the directory is honoured as well as the umask. Never calls
+    os.umask(): reading it means setting it, which is process-wide and races
+    with other threads.
     """
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("Umask:"):
-                    return 0o666 & ~int(line.split()[1], 8)
-    except (OSError, ValueError, IndexError):
-        pass
     import secrets
     probe = os.path.join(directory, f".dl-probe-{secrets.token_hex(8)}")
     fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
@@ -656,6 +650,9 @@ class FileTools:
                             mode = os.stat(safe_path).st_mode & 0o777
                         else:
                             mode = _new_file_mode(dest_dir)
+                        # Flush first so a failing final write raises
+                        # while the file is still 0600.
+                        f.flush()
                         if hasattr(os, "fchmod"):
                             os.fchmod(f.fileno(), mode)
                             mode = None

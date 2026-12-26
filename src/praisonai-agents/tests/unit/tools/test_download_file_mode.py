@@ -2,6 +2,7 @@
 import contextlib
 import os
 import stat
+import struct
 import sys
 
 import pytest
@@ -120,21 +121,46 @@ def test_setuid_bits_are_not_copied(tools, tmp_path):
     assert _mode(target) == 0o755
 
 
-def test_without_proc_umask_is_left_alone(tools, tmp_path, monkeypatch, umask_022):
-    from praisonaiagents.tools import file_tools
-
-    def no_proc(*args, **kwargs):
-        raise OSError("no /proc")
-
+def test_new_file_mode_does_not_touch_umask(tools, tmp_path, monkeypatch, umask_022):
     calls = []
     real_umask = os.umask
-    monkeypatch.setattr(file_tools, "open", no_proc, raising=False)
     monkeypatch.setattr(os, "umask", lambda m: calls.append(m) or real_umask(m))
     result = tools.download_file("https://example.com/b.txt", "b.txt")
     assert result["success"], result
     assert calls == []
     assert _mode(tmp_path / "b.txt") == 0o644
     assert sorted(p.name for p in tmp_path.iterdir()) == ["b.txt"]
+
+
+def test_new_download_honours_default_acl(tools, tmp_path, umask_022):
+    # Default ACL user::rw-,group::---,other::--- (binary xattr format v2).
+    entry = struct.Struct("<HHI")
+    acl = struct.pack("<I", 2) + b"".join(
+        entry.pack(tag, perm, 0xFFFFFFFF) for tag, perm in ((0x01, 6), (0x04, 0), (0x20, 0))
+    )
+    try:
+        os.setxattr(str(tmp_path), "system.posix_acl_default", acl)
+    except (AttributeError, OSError):
+        pytest.skip("POSIX ACLs not supported here")
+    result = tools.download_file("https://example.com/e.txt", "e.txt")
+    assert result["success"], result
+    assert _mode(tmp_path / "e.txt") == 0o600
+
+
+def test_data_is_flushed_before_mode_is_widened(tools, tmp_path, monkeypatch, umask_022):
+    if not hasattr(os, "fchmod"):
+        pytest.skip("no os.fchmod")
+    sizes = []
+    real_fchmod = os.fchmod
+
+    def fchmod(fd, mode):
+        sizes.append(os.fstat(fd).st_size)
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    result = tools.download_file("https://example.com/f.txt", "f.txt")
+    assert result["success"], result
+    assert sizes == [5]
 
 
 def test_mode_is_set_on_the_descriptor(tools, tmp_path, monkeypatch, umask_022):
