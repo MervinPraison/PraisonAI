@@ -18,7 +18,6 @@ import { completeToolRounds, ConversationWindow, followModel, replayedMessages, 
 import { flatTools, providerPort, servicePort } from './loop/model-port';
 import { runLoop } from './loop/run-loop';
 import type { LoopMessage, ModelPort } from './loop/types';
-import { untilAnswered } from './loop/try-again';
 import type { SideRequest } from './loop/side-requests';
 import { linkAbortSignal } from '../utils/abort-link';
 import { connectionOf, getEnv, isOpenAIHost } from '../llm/openaiClientOptions';
@@ -2283,13 +2282,15 @@ export class Agent {
     };
     // A cancelled run is not a transient failure.
     const mayRepeat = () => !signal?.aborted && turn.transcript.canRepeatModelCall();
-    // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
-    const ask = () => untilAnswered(this, (agent) => ConversationWindow.attempt(
+    const askOf = (agent: this) => ConversationWindow.attempt(
       () => withTurnSeed(agent, turn.seed, () => agent.runTurnOnce(turn, countingSink, signal, onEvent)),
       turn.transcript,
       mayRepeat,
       (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
-    ), mayRepeat, signal);
+    );
+    // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
+    const ask = async () => (this.retryConfig || this._llmConfig?.fallbackModels
+      ? (await import('./loop/try-again')).untilAnswered(this, askOf, mayRepeat, signal) : askOf(this));
     // Guardrail retry: a rejected answer goes back to the model with the
     // reason appended to THIS conversation, so it patches its previous answer
     // rather than the caller restarting the task. Bounded by
