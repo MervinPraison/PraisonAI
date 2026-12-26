@@ -13,6 +13,7 @@ import difflib
 import importlib.util
 import logging
 import os
+from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,22 @@ class ToolResolutionError(ValueError, PraisonAIError):
         self.unknown = unknown
         self.suggestions = suggestions
         super().__init__(_format_unknown(unknown, suggestions))
+
+
+def get_builtin_tool(name: str) -> Any:
+    """Return ``praisonaiagents.tools.<name>``, or raise ``AttributeError``.
+
+    ``web_search`` and ``clarify`` are tools and also the submodules that define
+    them. Once Python has imported the submodule, it hides the tool on the
+    package, so ask the package's lazy loader again. Names of whole modules,
+    like ``file_tools`` and ``jira_tools``, still give the module.
+    """
+    import praisonaiagents.tools as agent_tools
+
+    tool = getattr(agent_tools, name)
+    if isinstance(tool, ModuleType) and callable(getattr(tool, name, None)):
+        return agent_tools.__getattr__(name)
+    return tool
 
 
 def resolve_tool_name(name: str) -> Optional[Any]:
@@ -46,9 +63,7 @@ def resolve_tool_name(name: str) -> Optional[Any]:
         from . import TOOL_MAPPINGS
 
         if name in TOOL_MAPPINGS:
-            import praisonaiagents.tools as agent_tools
-
-            return getattr(agent_tools, name)
+            return get_builtin_tool(name)
     except AttributeError as exc:
         logger.warning("Tool %r exists in TOOL_MAPPINGS but failed to load: %s", name, exc)
         return None
