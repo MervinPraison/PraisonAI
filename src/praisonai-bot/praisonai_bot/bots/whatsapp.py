@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -54,6 +55,7 @@ from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
+from ._debounce import InboundDebouncer, should_debounce_inbound
 from ._outbound_resilience import OutboundResilienceMixin
 from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
@@ -278,6 +280,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             done_emoji=self.config.done_emoji,
             scope=getattr(self.config, "ack_scope", "group-mentions"),
         )
+        self._debouncer = InboundDebouncer(debounce_ms=self.config.debounce_ms)
+        self._arrivals = itertools.count()  # Order in which messages came in
 
         # Web mode adapter (lazy initialized)
         self._web_adapter: Any = None
@@ -670,6 +674,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 await self._web_adapter.disconnect()
             except Exception as e:
                 logger.warning(f"Web adapter disconnect error: {e}")
+        self._debouncer.cancel_all()
         # Cancel pending background tasks
         for task in self._background_tasks:
             task.cancel()
@@ -753,6 +758,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
     async def _process_webhook_data(self, data: dict) -> None:
         """Process webhook data and route to appropriate handler."""
+        together: List[tuple] = []  # With debounce on, so that texts of one payload can join
         try:
             entry = data.get("entry", [])
             for e in entry:
@@ -764,14 +770,23 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
                     for msg in messages:
                         contact = contacts[0] if contacts else {}
-                        await self._handle_incoming_message(msg, contact, value)
+                        if self.config.debounce_ms > 0:
+                            together.append((msg, contact, value))
+                        else:
+                            await self._handle_incoming_message(msg, contact, value)
         except Exception as e:
             logger.error(f"Error processing webhook data: {e}")
+        for result in await asyncio.gather(
+            *(self._handle_incoming_message(*args) for args in together), return_exceptions=True
+        ):
+            if isinstance(result, BaseException):
+                logger.error(f"Error processing webhook data: {result}")
 
     async def _handle_incoming_message(
         self, msg: dict, contact: dict, value: dict
     ) -> None:
         """Handle a single incoming WhatsApp message."""
+        arrival = next(self._arrivals)
         msg_type = msg.get("type", "text")
         sender_id = msg.get("from", "")
         msg_id = msg.get("id", "")
@@ -944,8 +959,23 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 ack_ctx = await self._ack.ack(react_fn=_wa_react)
             
             try:
+                # Quoted before a burst is merged, so each message keeps its referent.
+                prompt = self._with_quote(bot_message, content)
+                if should_debounce_inbound(
+                    content, has_media=bool(attachments) or msg_type != "text"
+                ):
+                    batch = await self._debouncer.debounce(
+                        (sender_id,), prompt, item=(arrival, prompt)
+                    )
+                    if batch is None:
+                        # A later message of the burst carries this text in its turn.
+                        if ack_ctx:
+                            await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
+                        return
+                    # The ack requests above may finish in another order.
+                    prompt = "\n".join(text for _, text in sorted(batch.items))
                 response = await self._session_mgr.chat(
-                    self._agent, sender_id, self._with_quote(bot_message, content),
+                    self._agent, sender_id, prompt,
                     chat_id=sender_id,
                     user_name=sender.display_name or "",
                     message_id=msg_id,

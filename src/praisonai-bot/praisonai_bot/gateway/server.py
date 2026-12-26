@@ -525,6 +525,30 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
         config_kwargs["bot_loop_protection"] = dict(_raw_loop)
 
 
+def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
+    """Fold a channel's debounce and acknowledgement settings into BotConfig.
+
+    Only keys that are written are set, so BotConfig keeps the defaults.
+    """
+    for key in ("ack_emoji", "done_emoji", "ack_scope"):
+        value = ch_cfg.get(key)
+        if value is not None:
+            # YAML reads a bare ``off`` as False.
+            config_kwargs[key] = "off" if key == "ack_scope" and value is False else value
+    raw = ch_cfg.get("debounce_ms")
+    if raw is None:
+        return
+    try:
+        # A ``${VAR}`` arrives as text.
+        debounce_ms = int(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        debounce_ms = None
+    if isinstance(debounce_ms, int) and not isinstance(debounce_ms, bool) and debounce_ms >= 0:
+        config_kwargs["debounce_ms"] = debounce_ms
+    else:
+        logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
+
+
 def _should_bypass_loopback_auth(
     bind_host: Optional[str],
     client_host: Optional[str],
@@ -11388,6 +11412,7 @@ class WebSocketGateway:
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
             # runaway A<->B reply loop using the per-pair sliding-window budget.
             _apply_bot_loop_config(config_kwargs, ch_cfg)
+            _apply_turn_settings(config_kwargs, ch_cfg)
 
             # Only pass default_tools when the channel explicitly overrides it,
             # so BotConfig's own default_factory stays the single source of truth.
@@ -13534,6 +13559,7 @@ class WebSocketGateway:
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
+        _apply_turn_settings(config_kwargs, ch_cfg)
 
         # Only pass default_tools when the channel explicitly overrides it
         _raw_yaml_tools = ch_cfg.get("default_tools")
