@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from openai import APIError
+from openai import APIConnectionError, APIError, APITimeoutError
 from openai.types.responses import (
     Response,
     ResponseError,
@@ -131,7 +131,9 @@ def research_agent(monkeypatch, tmp_path):
     ("incomplete", "max_output_tokens"),
 ])
 async def test_unsuccessful_research_never_returns_a_report(research_agent, entry, status, reason):
-    response = Response.model_construct(id="resp_1", status=status, output=[])
+    response = _make_reasoning_then_message_response("partial report")
+    response.id = "resp_1"
+    response.status = status
     if status == "failed":
         response.error = ResponseError(code=reason, message="private provider message")
     else:
@@ -148,6 +150,9 @@ async def test_unsuccessful_research_never_returns_a_report(research_agent, entr
             await research_agent.aresearch("question")
         else:
             research_agent.research("question", stream=entry == "stream")
+    assert caught.value.is_retryable is (status == "failed")
+    if status == "incomplete":
+        assert caught.value.context["partial_text"] == "partial report"
     assert reason in str(caught.value)
     assert "private provider message" not in str(caught.value)
     assert "partial report" not in str(caught.value)
@@ -165,6 +170,7 @@ def test_stream_failure_without_a_response_stops_partial_output(research_agent, 
     def stream():
         nonlocal closed
         try:
+            yield SimpleNamespace(type="response.created", response=SimpleNamespace(id="resp_1"))
             yield SimpleNamespace(type="response.output_text.delta", delta="partial report")
             yield event
         finally:
@@ -174,6 +180,9 @@ def test_stream_failure_without_a_response_stops_partial_output(research_agent, 
     with pytest.raises(LLMError) as caught:
         research_agent.research("question")
     assert closed
+    assert caught.value.run_id == "resp_1"
+    if event.type == "response.incomplete":
+        assert caught.value.context["partial_text"] == "partial report"
     if event.type in ("error", None):
         assert "server_error" in str(caught.value)
 
@@ -216,6 +225,35 @@ def test_research_keeps_each_executed_query(research_agent, action):
     assert [search.query for search in result.web_searches] == ["ice cores", "glaciers"]
 
 
+@pytest.mark.parametrize("code, retryable", [
+    ("server_error", True),
+    ("rate_limit_exceeded", True),
+    ("vector_store_timeout", True),
+    ("invalid_prompt", False),
+    ("image_content_policy_violation", False),
+])
+def test_failed_response_retry_policy(research_agent, code, retryable):
+    research_agent.openai_client.responses.create.return_value = Response.model_construct(
+        status="failed", error=ResponseError(code=code, message="private provider message"),
+    )
+    with pytest.raises(LLMError, match=code) as caught:
+        research_agent.research("question", stream=False)
+    assert caught.value.is_retryable is retryable
+
+
+@pytest.mark.parametrize("failure", [APIConnectionError, APITimeoutError])
+def test_stream_connection_loss_can_retry_with_the_response_id(research_agent, failure):
+    def stream():
+        yield SimpleNamespace(type="response.created", response=SimpleNamespace(id="resp_1"))
+        raise failure(request=MagicMock())
+
+    research_agent.openai_client.responses.create.return_value = stream()
+    with pytest.raises(LLMError, match="connection lost") as caught:
+        research_agent.research("question")
+    assert caught.value.is_retryable
+    assert caught.value.run_id == "resp_1"
+
+
 def test_sdk_error_during_iteration_does_not_log_provider_text(research_agent, caplog):
     def stream():
         yield SimpleNamespace(type="response.output_text.delta", delta="partial report")
@@ -227,6 +265,7 @@ def test_sdk_error_during_iteration_does_not_log_provider_text(research_agent, c
 
     assert "private provider message" not in str(caught.value)
     assert "private provider message" not in caplog.text
+    assert caught.value.is_retryable
 
 
 @pytest.mark.parametrize("partial", ["", "unfinished report"])

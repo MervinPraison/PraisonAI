@@ -37,8 +37,7 @@ import os
 from praisonaiagents._logging import get_logger
 import time
 import asyncio
-from contextlib import contextmanager
-from typing import List, Optional, Any, Dict, Iterator, Literal
+from typing import List, Optional, Any, Dict, Literal
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -415,7 +414,9 @@ You are a professional research analyst. When conducting research:
         
         return tools
     
-    def _raise_openai_failure(self, status: str, response: Any) -> None:
+    def _raise_openai_failure(
+        self, status: str, response: Any, *, run_id: Optional[str] = None, partial_text: str = "",
+    ) -> None:
         from ..errors import LLMError
 
         # The caller logs this exception. Keep the reason, never the provider's message or output.
@@ -426,23 +427,19 @@ You are a professional research analyst. When conducting research:
         message = f"OpenAI Deep Research {status}"
         if reason:
             message += f" ({reason})"
+        retryable = status == "connection lost" or (
+            status in ("failed", "error") and code in ("server_error", "rate_limit_exceeded", "vector_store_timeout")
+        )
+        context = {}
+        if status == "incomplete":
+            text = getattr(response, "output_text", None) or partial_text
+            if text:
+                context["partial_text"] = text
         raise LLMError(
-            message, agent_id=self.name, run_id=getattr(response, "id", None),
+            message, agent_id=self.name, run_id=getattr(response, "id", None) or run_id,
             model_name=getattr(response, "model", None) or self.model,
+            is_retryable=retryable, context=context,
         ) from None
-
-    @contextmanager
-    def _openai_stream(self, stream: Any) -> Iterator[Any]:
-        from openai import APIError
-
-        try:
-            yield stream
-        except APIError as exc:
-            # For a nested error payload the SDK raises before yielding the event.
-            self._raise_openai_failure("error", exc)
-        finally:
-            if hasattr(stream, "close"):
-                stream.close()
 
     def _parse_openai_response(self, response: Any) -> DeepResearchResponse:
         """Parse OpenAI Deep Research API response."""
@@ -675,7 +672,9 @@ You are a professional research analyst. When conducting research:
         - Web search progress updates
         - Incremental text output
         """
-        started_response = None
+        from openai import APIConnectionError, APIError
+
+        run_id = None
         final_text = ""
         citations = []
         reasoning_steps = []
@@ -698,16 +697,16 @@ You are a professional research analyst. When conducting research:
             tools=tools if tools else None,
             stream=True
         )
-        with self._openai_stream(stream) as events:
-            for event in events:
+        try:
+            for event in stream:
                 # Older OpenAI clients wrap named SSE errors in event/data.
                 event_type = getattr(event, "type", None) or getattr(event, "event", None)
                 
                 # Capture response ID
                 if event_type == "response.created":
-                    started_response = event.response
+                    run_id = getattr(event.response, "id", None)
                     if self.verbose:
-                        print(f"📋 Research started: {getattr(started_response, 'id', None)}\n")
+                        print(f"📋 Research started: {run_id}\n")
                 
                 # Handle reasoning/thinking updates - buffer tokens
                 elif event_type == "response.reasoning_summary_text.delta":
@@ -762,7 +761,8 @@ You are a professional research analyst. When conducting research:
                 
                 elif event_type in ("response.failed", "response.incomplete", "error"):
                     self._raise_openai_failure(
-                        event_type.removeprefix("response."), getattr(event, "response", event)
+                        event_type.removeprefix("response."), getattr(event, "response", event),
+                        run_id=run_id, partial_text=final_text,
                     )
 
                 elif event_type == "response.completed":
@@ -776,7 +776,14 @@ You are a professional research analyst. When conducting research:
                         return result
                     break
             else:
-                self._raise_openai_failure("stream ended before response.completed", started_response)
+                self._raise_openai_failure("stream ended before response.completed", None, run_id=run_id)
+        except APIError as exc:
+            # The SDK can raise before yielding a nested error event.
+            status = "connection lost" if isinstance(exc, APIConnectionError) else "error"
+            self._raise_openai_failure(status, exc, run_id=run_id)
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
 
         # A completion without a response object still confirms the streamed text.
         return DeepResearchResponse(
@@ -787,7 +794,7 @@ You are a professional research analyst. When conducting research:
             code_executions=code_executions,
             mcp_calls=mcp_calls,
             provider="openai",
-            interaction_id=getattr(started_response, 'id', None)
+            interaction_id=run_id
         )
     
     def _research_litellm(
