@@ -98,6 +98,7 @@ export class DiscordBot extends ChatBot {
   /** One Gateway connection, from hello to close. */
   private async gateway(url: string, signal: AbortSignal, onReady: () => void): Promise<SocketEnd> {
     let worked = false;
+    let greeted = false;
     let answered = true;
     let heart: ReturnType<typeof setTimeout> | undefined;
     const beat = (socket: BotSocket) => socket.send({ op: 1, d: this.sequence });
@@ -108,6 +109,7 @@ export class DiscordBot extends ChatBot {
       if (typeof event.s === 'number') this.sequence = event.s;
       switch (event.op) {
         case 10: { // Hello
+          greeted = true;
           const every = event.d.heartbeat_interval;
           const next = (wait: number) => {
             heart = setTimeout(() => {
@@ -143,6 +145,8 @@ export class DiscordBot extends ChatBot {
     });
     clearTimeout(heart);
     if (NEW_SESSION.has(code)) this.session = undefined;
+    // The address for resuming can be gone, so the next attempt goes to the first one.
+    if (this.session && !greeted) this.session.url = url;
     if (!this.session) this.sequence = null;
     return { worked, fatal: FATAL[code] ? new Error(`Discord closed the connection: ${FATAL[code]}.`) : undefined };
   }

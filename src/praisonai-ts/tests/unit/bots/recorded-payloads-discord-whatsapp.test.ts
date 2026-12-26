@@ -14,7 +14,7 @@ import * as path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { Agent, Bot } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
-import { startMinimalWsServer, type MinimalWsConnection, type MinimalWsServer } from '../../helpers/minimal-ws-server';
+import { reservedClosedPort, startMinimalWsServer, type MinimalWsConnection, type MinimalWsServer } from '../../helpers/minimal-ws-server';
 import { reply, startPlatformApi, type ApiRequest, type PlatformApi } from '../../helpers/platform-api';
 
 const FIXTURES = path.join(__dirname, '../../fixtures/platforms');
@@ -269,6 +269,24 @@ describe('Discord', () => {
     expect(ws!.connections.map((connection) => hello(connection).op)).toEqual([2, 6, 2]);
     marker();
     await api.waitFor('/channels/marker/messages');
+  });
+
+  it('goes back to the first address when the one for resuming does not answer', async () => {
+    const nobody = await reservedClosedPort();
+    await start({
+      greet: (connection, index) => {
+        if (index !== 0) return false;
+        const payload = ready();
+        payload.d.resume_gateway_url = `ws://127.0.0.1:${nobody}`;
+        connection.send(payload);
+        return true;
+      },
+    });
+    ws!.connections[0].close(4000);
+    await until(() => ws!.connections[1] && hello(ws!.connections[1]), 'a second connection');
+    expect(ws!.connections[1].url).toContain('/v1/realtime?');
+    // The session goes on, so that nothing is lost.
+    expect(hello(ws!.connections[1])).toMatchObject({ op: 6, d: { seq: 1 } });
   });
 
   it('waits as long as a 429 says, then sends the same answer', async () => {
