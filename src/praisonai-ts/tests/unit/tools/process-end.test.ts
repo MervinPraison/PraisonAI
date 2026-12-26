@@ -50,10 +50,11 @@ it('a running program, when this process is interrupted', async () => {
   process.on('SIGINT', other);
   try {
     const before = process.listenerCount('SIGINT');
-    const running = runProcess('sh', ['-c', 'sleep 30'], { timeoutMs: 20_000 });
+    const running = runProcess(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { timeoutMs: 20_000 });
     while (process.listenerCount('SIGINT') === before) await new Promise((done) => setTimeout(done, 5));
     process.emit('SIGINT', 'SIGINT');
-    expect(await running).toMatchObject({ exitCode: null });
+    // Windows knows no signals: the program is ended with a code.
+    expect(await running).toMatchObject({ exitCode: process.platform === 'win32' ? 1 : null });
     expect(other).toHaveBeenCalledTimes(1);
     expect(process.listenerCount('SIGINT')).toBe(before);
   } finally {

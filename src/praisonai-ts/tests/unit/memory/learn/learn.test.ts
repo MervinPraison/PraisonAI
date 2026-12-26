@@ -25,6 +25,7 @@ import {
 import { PraisonAIError } from '../../../../src/errors';
 import { LearnBackend, LearnScope } from '../../../../src/config/index';
 import { Logger } from '../../../../src/utils/logger';
+import { removeFolder } from '../../../helpers/remove-folder';
 
 let tmpRoot: string;
 const originalHome = process.env.PRAISONAI_HOME;
@@ -38,7 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   if (originalHome === undefined) delete process.env.PRAISONAI_HOME;
   else process.env.PRAISONAI_HOME = originalHome;
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  removeFolder(tmpRoot);
 });
 
 function readJson(p: string): Record<string, any> {
