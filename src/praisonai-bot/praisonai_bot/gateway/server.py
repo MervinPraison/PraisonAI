@@ -13234,7 +13234,8 @@ class WebSocketGateway:
                     return True
                 if sent_to and not channel._respond_to_all:
                     return False
-                return access.is_web_sender_allowed(channel, ids[0], sent_to or chat)
+                # For its own message, the chat decides, as when it comes in.
+                return access.is_web_sender_allowed(channel, "" if sent_to else ids[0], sent_to or chat)
             if platform == "whatsapp":
                 return access.is_open_channel_sender_allowed(channel, ids[0], ids[0])
             if platform in ("telegram", "discord", "slack", "email", "agentmail"):

@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, split_ids, user_ids,
-    web_responds_to_all, whatsapp_filter,
+    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, is_sender_blocked, split_ids,
+    user_ids, web_responds_to_all, whatsapp_filter,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -821,7 +821,9 @@ class BotHandler:
             numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
             groups = split_ids(allowed_groups)
             everyone = bot.config.unknown_user_policy == "allow" and not chats
-            owner = " + the owner" if bot.config.owner_user_id and not everyone else ""
+            answers_owner = bot.config.owner_user_id and not is_sender_blocked(
+                bot.config, bot.config.owner_user_id, "whatsapp")
+            owner = " + the owner" if answers_owner and not everyone else ""
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
             elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
@@ -845,7 +847,8 @@ class BotHandler:
             elif chats:
                 print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")
             else:
-                print("Filtering: self-only (message yourself to interact)")
+                print("Filtering: self-only (message yourself to interact). To answer others, list them "
+                      "in allowed_users, or set respond_to_all: true, in the bot file.")
         else:
             self._print_startup_info("WhatsApp", capabilities)
             print(f"Webhook server on port {webhook_port}")
