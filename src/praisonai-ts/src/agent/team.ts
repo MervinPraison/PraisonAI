@@ -361,6 +361,9 @@ function assertDurableMember(agent: Agent): void {
   agent['checkDurable']();
 }
 
+/** Whether a task that this one depends on has failed, and it did not opt into running without it. */
+const isHeldBack = (entry: TeamTask): boolean => dependenciesFailed(entry) && !entry.task?.continuesOnDependencyFailure();
+
 /** The raw text of a Task's stored result, in either of the shapes it can take. */
 function rawOfResult(result: TaskOutput | string | null | undefined): string | undefined {
   if (result === null || result === undefined) return undefined;
@@ -799,7 +802,7 @@ export class AgentTeam extends TeamState {
     // `skipOnFailure` / `onError`: a task whose dependency failed is failed with
     // it unless it opted into running degraded
     // (Python `Agents._should_continue_on_dep_failure`).
-    if (task && dependenciesFailed(entry) && !task.continuesOnDependencyFailure()) {
+    if (task && isHeldBack(entry)) {
       entry.status = 'failed';
       entry.result = '';
       entry.error = 'Not run: a task it depends on failed.';
@@ -1234,7 +1237,8 @@ export class AgentTeam extends TeamState {
   /** {@link runTask}; with `durable` it is written down, and what had ended before the run was cut off is taken from there. */
   private async runStep(entry: TeamTask, index: number, agent: Agent | undefined, prompt: string, previousResult?: string): Promise<string> {
     const { durable } = this._run;
-    if (!durable) return this.runTask(entry, agent, prompt, previousResult);
+    // Not run because of another task: not written down, as that one may go on after an error and succeed.
+    if (!durable || (entry.task?.needsRun() && isHeldBack(entry))) return this.runTask(entry, agent, prompt, previousResult);
     // One that was made from `agentConfig` was not there before.
     if (agent && !entry.task?.handler) assertDurableMember(agent);
     const step = await durable.step(entry.name, prompt, index);
