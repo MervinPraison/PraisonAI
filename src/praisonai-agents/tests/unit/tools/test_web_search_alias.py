@@ -11,6 +11,12 @@ from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 search_web = search_module.search_web
 
 
+@pytest.fixture(autouse=True)
+def _own_home(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
+
 def test_agent_offers_the_search_tool_to_the_model():
     agent = Agent(name="a", instructions="x", tools=["web_search"])
     assert agent.tools == [search_web]

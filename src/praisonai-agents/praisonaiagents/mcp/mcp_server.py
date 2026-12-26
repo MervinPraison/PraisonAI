@@ -428,7 +428,7 @@ def launch_tools_mcp_server(
                 if callable(tool_func) and hasattr(tool_func, "__name__"):
                     server.register_tool(tool_func)
                 else:
-                    logger.warning(f"Tool '{tool_name}' is not callable")
+                    logger.warning(f"Tool '{tool_name}' cannot be served, it is not a function")
             else:
                 logger.warning(f"Tool '{tool_name}' not found in praisonaiagents.tools")
     
