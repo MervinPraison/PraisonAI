@@ -242,7 +242,7 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
 
         # A file that cannot be loaded does not switch off the rules of the others.
         # The managed one goes before the user's own, which names it.
-        sources = ("env", "project", "managed", "global")
+        sources = ("env", "personal", "project", "managed", "global")
         for skip in chain.from_iterable(combinations(sources, n) for n in range(len(sources))):
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings
