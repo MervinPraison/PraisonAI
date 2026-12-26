@@ -332,6 +332,40 @@ async def test_cancelled_start_terminates_spawned_process(monkeypatch):
     assert tunnel._process is None
 
 
+@pytest.mark.asyncio
+async def test_close_during_startup_with_caller_cleanup_does_not_hang(monkeypatch):
+    """Shutdown during startup must not deadlock on the caller's cleanup.
+
+    Mirrors ``_open_tunnel_when_listening``: the task that ran ``start()``
+    calls ``close()`` again from its cancellation handler, while the
+    shutdown ``close()`` is already waiting for that task to finish.
+    """
+    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
+    tunnel = GatewayTunnel("ngrok", 8765)
+
+    async def open_tunnel():
+        try:
+            await tunnel.start()
+        except asyncio.CancelledError:
+            await tunnel.close()
+            raise
+
+    open_task = asyncio.create_task(open_tunnel())
+    await asyncio.sleep(0.05)  # spawned, still waiting for the address
+    close_task = asyncio.create_task(tunnel.close())
+    try:
+        # Timeout guard: a regression fails here instead of hanging.
+        await asyncio.wait_for(close_task, timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(open_task, timeout=5)
+    finally:
+        open_task.cancel()
+        close_task.cancel()
+        await asyncio.gather(open_task, close_task, return_exceptions=True)
+    assert process.terminated
+    assert tunnel._process is None
+
+
 @pytest.mark.parametrize(
     "provider, expected",
     [

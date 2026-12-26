@@ -68,6 +68,7 @@ class GatewayTunnel:
         self._drain_task: Optional[asyncio.Task] = None
         self._start_task: Optional[asyncio.Task] = None
         self._close_task: Optional[asyncio.Task] = None
+        self._close_waiting_task: Optional[asyncio.Task] = None
 
     async def start(self, timeout: float = 30.0) -> str:
         # Register before the first await so a concurrent close() can
@@ -160,9 +161,15 @@ class GatewayTunnel:
         live child — ownership (``_process``) is released only once the
         child has exited, and a later ``close()`` joins the same task.
         """
-        if asyncio.current_task() is self._start_task:
-            # Startup's own cleanup (e.g. address timeout): terminate
-            # directly instead of cancelling ourselves via _close().
+        if asyncio.current_task() in (
+            self._start_task,
+            self._close_waiting_task,
+        ):
+            # Startup's own cleanup (e.g. address timeout), or the
+            # start caller's cancellation handler after start() has
+            # unwound: _close() is waiting for this task, so joining
+            # _close_task would deadlock. Terminate directly instead;
+            # _close() then finds no process left to stop.
             await self._terminate_settled()
             return
         if self._close_task is None:
@@ -176,6 +183,7 @@ class GatewayTunnel:
             and not start_task.done()
             and start_task is not asyncio.current_task()
         ):
+            self._close_waiting_task = start_task
             start_task.cancel()
             try:
                 await start_task
@@ -183,6 +191,8 @@ class GatewayTunnel:
                 pass
             except Exception:
                 logger.debug("Tunnel startup failed during close", exc_info=True)
+            finally:
+                self._close_waiting_task = None
         await self._terminate()
 
     async def _terminate_settled(self) -> None:
