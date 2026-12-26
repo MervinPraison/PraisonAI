@@ -753,6 +753,6 @@ async def test_an_older_core_without_the_turn_record_still_runs_jobs(scenario, m
     from praisonaiagents.agent import chat_mixin
 
     _, _, executor, delivered, _ = scenario(["update"])
-    monkeypatch.delattr(chat_mixin, "chat_or_raise_if_cut")
+    monkeypatch.delattr(chat_mixin, "record_turns")
     assert (await executor._execute_one(Job(delivery=Delivery(), session_target="isolated"))).status == "succeeded"
     assert delivered == ["update"]

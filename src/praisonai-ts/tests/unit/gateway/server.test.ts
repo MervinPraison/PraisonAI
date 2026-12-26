@@ -393,3 +393,15 @@ describe('what must not wait for ever', () => {
     expect(frames[0]).toEqual({ type: 'error', message: 'Not joined to any session', request_id: 'r1' });
   });
 });
+
+it('runs without a bot that refuses the first agent', async () => {
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  const helper = makeAgent({ tools: [{ name: 'clock', description: 'The time', execute: async () => 'noon' }] });
+  const bot = new Bot('telegram', { token: 'T', apiUrl: 'http://127.0.0.1:1', autoApproveTools: false });
+  gateway = new WebSocketGateway({ port: 0, agents: { helper }, channels: [bot] });
+  await gateway.start();
+  expect(errors.mock.calls.flat().join(' ')).toMatch(/the telegram bot did not start.*autoApproveTools: false needs/s);
+  expect(gateway.health()).toMatchObject({ channels: { telegram: { running: false } } });
+  expect(await (await connect()).send('hi')).toBe('heard hi');
+  errors.mockRestore();
+});

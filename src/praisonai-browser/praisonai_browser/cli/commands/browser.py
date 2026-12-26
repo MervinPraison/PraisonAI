@@ -319,6 +319,13 @@ def _require_bridge(port: int = 8765) -> None:
         console.print("  Tip: use --engine cdp for extension-free automation")
         raise typer.Exit(2)
 
+    from praisonai_browser.launcher import INCOMPATIBLE_EXTENSION, extension_state
+    state = extension_state(data)
+    if state == "incompatible":
+        console.print(f"[red]{INCOMPATIBLE_EXTENSION}[/red]")
+        raise typer.Exit(2)
+    console.print(f"[dim]   Extension state: {state}[/dim]")
+
 
 def _exit_for_status(result: Optional[dict]) -> None:
     """Map a run result status to a CLI exit code (shared by all engine modes).
@@ -1892,19 +1899,21 @@ def doctor_extension(
     # Ground truth: is the extension connected to the bridge server?
     # Prefer the extension-specific count; fall back to raw connections only
     # when talking to an older server that doesn't report it.
+    from praisonai_browser.launcher import INCOMPATIBLE_EXTENSION, count_extensions, extension_state
     bridge_connected = False
     try:
         resp = requests.get(f"http://localhost:{server_port}/health", timeout=5)
         data = resp.json()
-        ext_connections = data.get("extension_connections")
-        if ext_connections is None:
-            ext_connections = data.get("connections", 0)
-        if ext_connections >= 1:
-            bridge_connected = True
-            console.print(f"[green]✅ Extension connected to bridge ({ext_connections} connection(s))[/green]")
-        else:
+        state = extension_state(data)
+        if state == "none":
             console.print("[yellow]⚠️ No extension connected to bridge (extension connections: 0)[/yellow]")
             console.print("   Open the PraisonAI side panel in your daily Chrome, then re-check.")
+        elif state == "incompatible":
+            console.print(f"[red]❌ {INCOMPATIBLE_EXTENSION}[/red]")
+        else:
+            bridge_connected = True
+            console.print(f"[green]✅ Extension connected to bridge ({count_extensions(data)} connection(s))[/green]")
+        console.print(f"   Extension state: {state}")
     except requests.exceptions.ConnectionError:
         console.print(f"[yellow]⚠️ Bridge server not running on port {server_port}[/yellow]")
         console.print("   Start with: praisonai browser start")
@@ -1930,7 +1939,7 @@ def doctor_extension(
     except Exception as e:
         console.print(f"[dim]ℹ️ CDP check skipped:[/dim] {e}")
 
-    # Fail only when the ground-truth bridge connection is absent.
+    # Fail only when no usable extension is connected to the bridge.
     if not bridge_connected:
         raise typer.Exit(1)
 
@@ -1974,7 +1983,7 @@ def doctor_test_extension(
         # Display diagnostics
         console.print("[dim]Diagnostics:[/dim]")
         for diag in result.get("diagnostics", []):
-            console.print(f"  {diag}")
+            console.print(f"  {diag}", markup=False)  # has text an extension sent
         console.print()
         
         # Summary table
@@ -2343,7 +2352,7 @@ def launch_browser(
     record_video: bool = typer.Option(False, "--record-video", help="Record video of browser session"),
     screenshot: bool = typer.Option(False, "--screenshot", help="Capture screenshots per step"),
     log_file: Optional[str] = typer.Option(None, "--log-file", help="Save debug logs to file (auto-generated if --debug without path)"),
-    engine: str = typer.Option("auto", "--engine", help="Automation engine: extension, cdp, auto (default: auto)"),
+    engine: str = typer.Option("auto", "--engine", help="Automation engine: extension, cdp, auto (default: auto). auto uses CDP when no extension is connected or the connected one is incompatible; extension stops with an error"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling with timing summary"),
     deep_profile: bool = typer.Option(False, "--deep-profile", help="Enable deep profiling with cProfile trace"),
     no_verify: bool = typer.Option(False, "--no-verify", help="Disable action verification (faster but less reliable)"),
@@ -2361,8 +2370,8 @@ def launch_browser(
     Engine modes:
         extension: Use Chrome extension via bridge server (recommended)
         cdp:       Direct Chrome DevTools Protocol (no extension)
-        auto:      Try extension first, fall back to CDP if unavailable
-    
+        auto:      Try extension first, fall back to CDP if unavailable or incompatible
+
     The extension provides better reliability, visual feedback, and
     enhanced element detection compared to pure CDP mode.
     
@@ -2797,7 +2806,7 @@ def launch_browser(
                         import aiohttp
                         async with aiohttp.ClientSession() as session:
                             # Get page target
-                            async with session.get(f"http://localhost:{port}/json") as resp:
+                            async with session.get(f"http://localhost:{port}/json", timeout=aiohttp.ClientTimeout(total=5)) as resp:
                                 if resp.status == 200:
                                     targets = await resp.json()
                                     page_target = next((t for t in targets if t.get('type') == 'page'), None)
@@ -2808,11 +2817,11 @@ def launch_browser(
                                             async with websockets.connect(ws_url) as ws:
                                                 # Enable Page events
                                                 await ws.send('{"id":1,"method":"Page.enable"}')
-                                                await ws.recv()
-                                                
-                                                # Navigate to start URL
+                                                await asyncio.wait_for(ws.recv(), 5)
+
+                                                # Navigate to start URL (a site that never answers must not block)
                                                 await ws.send('{"id":2,"method":"Page.navigate","params":{"url":"' + url + '"}}')
-                                                await ws.recv()
+                                                await asyncio.wait_for(ws.recv(), 15)
                                                 if debug:
                                                     console.print(f"[dim]   [DEBUG] Navigated to {url} via CDP[/dim]")
                                                 
@@ -2843,7 +2852,7 @@ def launch_browser(
                     try:
                         import aiohttp
                         async with aiohttp.ClientSession() as session:
-                            async with session.get(f"http://localhost:{port}/json") as resp:
+                            async with session.get(f"http://localhost:{port}/json", timeout=aiohttp.ClientTimeout(total=5)) as resp:
                                 if resp.status == 200:
                                     targets = await resp.json()
                                     # Find the PraisonAI extension service worker or background
@@ -2878,12 +2887,12 @@ def launch_browser(
                                                     async with websockets.connect(ws_url) as ws:
                                                         # Enable Runtime and trigger bridge connection
                                                         await ws.send('{"id":1,"method":"Runtime.enable"}')
-                                                        await ws.recv()
+                                                        await asyncio.wait_for(ws.recv(), 5)
                                                         import json
                                                         wake_expr = 'console.log("[CDP-WAKE] Triggering bridge connection..."); typeof initBridgeConnection !== "undefined" ? initBridgeConnection() : "initBridgeConnection not found";'
                                                         wake_cmd = json.dumps({"id": 2, "method": "Runtime.evaluate", "params": {"expression": wake_expr, "awaitPromise": True}})
                                                         await ws.send(wake_cmd)
-                                                        response = await ws.recv()
+                                                        response = await asyncio.wait_for(ws.recv(), 5)
                                                         if debug:
                                                             console.print(f"[dim]   [DEBUG] Runtime.evaluate response: {response[:200]}...[/dim]")
                                                             console.print("[green]   [DEBUG] ✓ Sent wake command to extension service worker[/green]")
@@ -2929,6 +2938,8 @@ def launch_browser(
                             console.print(f"[dim]   [DEBUG] CDP target check failed: {e}[/dim]")
                     
                     import aiohttp
+                    from praisonai_browser.launcher import INCOMPATIBLE_EXTENSION, count_extensions, extension_state
+                    state = "none"
                     check_count = 0
                     while asyncio.get_event_loop().time() - wait_start < max_wait:
                         try:
@@ -2939,19 +2950,19 @@ def launch_browser(
                                 ) as resp:
                                     if resp.status == 200:
                                         health = await resp.json()
-                                        connections = health.get("extension_connections")
-                                        if connections is None:
-                                            connections = health.get("connections", 0)
+                                        state = extension_state(health)
                                         sessions = health.get("sessions", 0)
-                                        if connections >= 1:
+                                        # An outdated extension in another Chrome does not end the wait:
+                                        # the one this command loaded may still connect.
+                                        if state in ("compatible", "unverified"):
                                             extension_connected = True
-                                            console.print(f"[green]✓ Extension connected ({connections} connection(s), {sessions} session(s))[/green]")
+                                            console.print(f"[green]✓ Extension connected ({count_extensions(health)} connection(s), {sessions} session(s), {state})[/green]")
                                             break
                                         else:
                                             check_count += 1
                                             if check_count == 1 or (check_count % 3 == 0):
                                                 elapsed = int(asyncio.get_event_loop().time() - wait_start)
-                                                console.print(f"[dim]   No extension connections yet ({elapsed}s)...[/dim]")
+                                                console.print(f"[dim]   No usable extension yet (state: {state}, {elapsed}s)...[/dim]")
                                                 if debug and check_count == 1:
                                                     console.print("[dim]   [DEBUG] Extension service worker may not be running[/dim]")
                                                     console.print("[dim]   [DEBUG] Try: chrome://extensions/ -> PraisonAI -> Click 'Reload'[/dim]")
@@ -2961,6 +2972,8 @@ def launch_browser(
                         
                         await asyncio.sleep(1.0)  # Check every second
                     
+                    if state == "incompatible":
+                        raise Exception(INCOMPATIBLE_EXTENSION)
                     if not extension_connected:
                         elapsed = int(asyncio.get_event_loop().time() - wait_start)
                         console.print(f"[red]✗ Extension did not connect after {elapsed}s[/red]")
@@ -2993,7 +3006,7 @@ def launch_browser(
                 # Auto mode: try extension first, fall back to CDP
                 if selected_engine == "auto":
                     # Check if extension is connected to bridge server
-                    extension_available = False
+                    state = "none"
                     try:
                         import aiohttp
                         async with aiohttp.ClientSession() as session:
@@ -3003,16 +3016,16 @@ def launch_browser(
                             ) as resp:
                                 if resp.status == 200:
                                     health = await resp.json()
-                                    from praisonai_browser.launcher import count_extensions
-                                    extension_available = count_extensions(health) >= 1
+                                    from praisonai_browser.launcher import extension_state
+                                    state = extension_state(health)
                                     if debug:
-                                        console.print(f"[dim]Bridge server: {health}[/dim]")
+                                        console.print(f"Bridge server: {health}", style="dim", markup=False)
                     except Exception as e:
                         if debug:
                             console.print(f"[dim]Bridge server check failed: {e}[/dim]")
                     
-                    if extension_available:
-                        console.print("[green]🧩 Using Extension mode (extension connected)[/green]")
+                    if state in ("compatible", "unverified"):
+                        console.print(f"[green]🧩 Using Extension mode (extension connected, {state})[/green]")
                         try:
                             # Wait a moment for extension to fully initialize
                             await asyncio.sleep(0.5)
@@ -3022,8 +3035,7 @@ def launch_browser(
                                 return result
                             # Extension returned error, try CDP
                             console.print(f"[yellow]Extension mode incomplete, falling back to CDP[/yellow]")
-                            if debug:
-                                console.print(f"[dim]Extension error: {result.get('error')}[/dim]")
+                            console.print(f"Extension error: {result.get('error')}", style="dim", markup=False)
                         except asyncio.TimeoutError:
                             console.print("[yellow]Extension timed out, falling back to CDP[/yellow]")
                         except Exception as e:
@@ -3031,6 +3043,8 @@ def launch_browser(
                             if debug:
                                 import traceback
                                 traceback.print_exc()
+                    elif state == "incompatible":
+                        console.print("[yellow]🔌 Using CDP mode (extension incompatible with this bridge, update it)[/yellow]")
                     else:
                         console.print("[cyan]🔌 Using CDP mode (extension not connected)[/cyan]")
                     
@@ -3201,6 +3215,7 @@ def launch_browser(
                                 # Fall through to CDP on error
                                 if selected_engine == "extension":
                                     return result  # Don't fallback if explicitly requested
+                                console.print(f"Using CDP mode: {result['error']}", style="yellow", markup=False)
                             except Exception as e:
                                 console.print(f"[dim]Extension: {e}[/dim]")
                                 if selected_engine == "extension":
