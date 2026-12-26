@@ -11,6 +11,10 @@ the config and prompt that actually reach it.
 """
 
 import ast
+import asyncio
+import io
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,7 @@ from typer.testing import CliRunner
 
 import praisonai_code.cli.commands.chat as chat_module
 import praisonai_code.cli.commands.code as code_module
+from praisonai_code.cli.interactive.async_tui import AsyncTUI
 
 
 class _CapturingTUI:
@@ -293,3 +298,171 @@ def _unread_params(module, func_name, exempt=frozenset({"ctx", "pure"})):
 def test_code_declares_no_option_it_ignores():
     """`code` has no unwired-option warning, so it must have none to warn about."""
     assert _unread_params(code_module, "code_main") == []
+
+
+# --------------------------------------------------------------------------
+# --approval
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def approval_registry(monkeypatch, tmp_path):
+    from praisonaiagents.approval import get_approval_registry
+
+    # Before a backend is made: it loads the saved permissions of the user and the project.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    registry = get_approval_registry()
+    before = registry._configured_backend()  # get_backend() makes one where none is set
+    registry.set_backend(None)
+    yield registry
+    registry.set_backend(before)
+
+
+def _tui_of(config, monkeypatch, tmp_path, tools=()):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda *_a: False))
+    tui = AsyncTUI(config=config)
+    monkeypatch.setattr(tui, "_load_tools", lambda: list(tools))
+    return tui
+
+
+@pytest.mark.parametrize("mode", ["console", "plan", "accept-edits", "bypass", "auto"])
+def test_chat_approval_reaches_the_agent(mode, tui, approval_registry, monkeypatch, tmp_path):
+    result = _invoke(chat_module.chat_main, ["hi", "--approval", mode])
+
+    assert result.exit_code == 0, result.output
+    backend = approval_registry.get_backend()
+    real_tui = _tui_of(tui.last_config, monkeypatch, tmp_path)
+    assert real_tui._get_agent()._approval_backend is backend
+    # A review does not take over what the session may do.
+    assert real_tui._get_agent(read_only=True)._approval_backend is None
+
+
+@pytest.mark.parametrize("args", [[], ["--approval", "none"]])
+def test_chat_without_a_backend_keeps_the_default_approval(args, tui, approval_registry, monkeypatch, tmp_path):
+    result = _invoke(chat_module.chat_main, ["hi", *args])
+
+    assert result.exit_code == 0, result.output
+    assert tui.last_config.approval is None
+    assert _tui_of(tui.last_config, monkeypatch, tmp_path)._get_agent()._approval_backend is None
+
+
+@pytest.mark.parametrize("mode, runs", [
+    ("none", False), ("console", False), ("plan", False), ("accept-edits", False), ("bypass", True), ("auto", True),
+])
+def test_chat_approval_decides_about_a_command(mode, runs, tui, approval_registry, monkeypatch, tmp_path):
+    ran = []
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        ran.append(command)
+        return "ran"
+
+    _invoke(chat_module.chat_main, ["hi", "--approval", mode])
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    real_tui = _tui_of(tui.last_config, monkeypatch, tmp_path, [execute_command])
+
+    def call():
+        ran.clear()
+        real_tui._get_agent().execute_tool("execute_command", {"command": "echo hi"})
+        return bool(ran)
+
+    assert call() is runs
+    if mode == "bypass":
+        real_tui._handle_command("/plan off")  # nothing to leave
+        assert call() is True
+        real_tui._handle_command("/plan")
+        assert call() is False
+        real_tui._handle_command("/plan off")
+        assert call() is True
+
+
+def test_chat_approval_does_not_wait_or_hide(tui, approval_registry, tmp_path):
+    """A silent stdin is no answer, and "always allow" counts for the workspace."""
+    result = _invoke(chat_module.chat_main, ["hi", "--approval", "console", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    backend = tui.last_config.approval
+    assert (backend.ready_answers_only, backend.project_dir) == (True, str(tmp_path))
+
+
+@pytest.mark.parametrize("mode, available", [("auto", False), ("agent", False), ("http", False), ("stream", True)])
+def test_chat_plan_sends_no_task_that_it_cannot_keep_read_only(
+        mode, available, tui, approval_registry, monkeypatch, tmp_path):
+    if mode == "http":
+        pytest.importorskip("praisonai_bot")
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    result = _invoke(chat_module.chat_main, ["hi", "--approval", mode])
+    assert result.exit_code == 0, result.output
+    real_tui = _tui_of(tui.last_config, monkeypatch, tmp_path)
+    sent = []
+    monkeypatch.setattr(real_tui, "_queue_or_execute", sent.append)
+
+    real_tui._handle_command("/plan tidy up")
+
+    assert (bool(sent), real_tui.config.plan_mode) == (available, available)
+    assert ("not available" in real_tui.messages[-1].content) is not available
+
+
+def test_a_deny_rule_of_the_user_wins_over_approval_bypass(tui, approval_registry, monkeypatch, tmp_path):
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    ran = []
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        ran.append(command)
+        return "ran"
+
+    (tmp_path / "config.yaml").write_text('permissions:\n  "bash:touch *": deny\n')
+    monkeypatch.setenv("PRAISONAI_CONFIG", str(tmp_path / "config.yaml"))
+    before = set_user_permissions(None)
+    try:
+        apply_user_permissions()  # as the app does before each command
+        _invoke(chat_module.chat_main, ["hi", "--approval", "bypass"])
+        agent = _tui_of(tui.last_config, monkeypatch, tmp_path, [execute_command])._get_agent()
+        for command in ("touch x", "echo hi"):
+            agent.execute_tool("execute_command", {"command": command})
+    finally:
+        set_user_permissions(before)
+    assert ran == ["echo hi"]
+
+
+def test_the_chat_screen_leaves_the_keys_to_the_question(monkeypatch, tmp_path):
+    """Else the answer lands in the chat box, and the tool call waits for ever."""
+    pytest.importorskip("prompt_toolkit")
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+    from praisonaiagents.approval import ApprovalRequest
+    from prompt_toolkit import Application
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.output import DummyOutput
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    backend = InteractiveCLIApprovalBackend(str(tmp_path))
+    taken, during, approved, kb = [], [], [], KeyBindings()
+    kb.add("a")(lambda event: taken.append("a"))
+
+    with create_pipe_input() as keys:
+        app = Application(input=keys, output=DummyOutput(), key_bindings=kb)
+
+        def prompt_user(request):
+            keys.send_text("a")
+            time.sleep(0.3)
+            during.extend(taken)
+            return (True, False, "command", None)
+
+        def turn():
+            request = ApprovalRequest(tool_name="execute_command", arguments={"command": "ls"}, risk_level="high")
+            try:
+                approved.append(asyncio.run(backend.request_approval(request)).approved)
+            finally:
+                app.loop.call_soon_threadsafe(app.exit)
+
+        monkeypatch.setattr(backend, "_prompt_user", prompt_user)
+        app.run(pre_run=lambda: threading.Thread(target=turn, daemon=True).start())
+
+    assert (approved, during) == ([True], [])

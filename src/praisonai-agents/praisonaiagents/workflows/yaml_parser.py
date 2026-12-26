@@ -855,11 +855,10 @@ class YAMLWorkflowParser:
             else:
                 # Fallback: try to import from praisonaiagents.tools
                 try:
-                    from praisonaiagents import tools as builtin_tools
-                    if hasattr(builtin_tools, tool_name):
-                        tool_func = getattr(builtin_tools, tool_name)
-                        if callable(tool_func):
-                            tools.append(tool_func)
+                    from ..tools.resolver import get_builtin_tool
+                    tool_func = get_builtin_tool(tool_name)
+                    if callable(tool_func):
+                        tools.append(tool_func)
                 except (ImportError, AttributeError):
                     pass
         return tools
