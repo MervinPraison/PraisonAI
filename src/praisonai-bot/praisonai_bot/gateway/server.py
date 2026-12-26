@@ -543,10 +543,15 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
 
 
 def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
-    """Fold a channel's debounce and acknowledgement settings into BotConfig.
+    """Fold a channel's busy mode, debounce and acknowledgement settings into BotConfig.
 
     Only keys that are written are set, so BotConfig keeps the defaults.
     """
+    busy_mode = ch_cfg.get("busy_mode")
+    if busy_mode in ("queue", "interrupt", "steer"):
+        config_kwargs["busy_mode"] = busy_mode
+    elif busy_mode is not None:
+        logger.warning("Ignoring busy_mode %r: use queue, interrupt or steer", busy_mode)
     for key in ("ack_emoji", "done_emoji", "ack_scope"):
         value = ch_cfg.get(key)
         if value is not None:
@@ -13270,6 +13275,11 @@ class WebSocketGateway:
                     message_text = batch.final
                 # Control/empty/media-bearing message: dispatch as its own
                 # turn, unchanged.
+                if not getattr(message, "is_command", False):
+                    # ``chat()`` is only reached once the running turn has ended.
+                    bot._session.supersede_run(
+                        user_id, chat_id or "", _session_ids["message_id"], message.content,
+                    )
                 async with turn_lock:
                     if resets_done.get(
                         _session_key(message, chat_id or ""), 0
