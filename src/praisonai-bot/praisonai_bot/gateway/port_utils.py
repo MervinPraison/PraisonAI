@@ -195,23 +195,27 @@ class GatewayPIDLock:
                     lines = lock_content.split('\n')
                     if lines:
                         existing_pid = int(lines[0])
-                        if existing_pid == current_pid:
-                            # Re-acquire by the same process (in-process restart).
-                            return True
                         existing_create_time = None
                         if len(lines) >= 5 and lines[4]:
                             try:
                                 existing_create_time = float(lines[4])
                             except ValueError:
                                 existing_create_time = None
-                        
+
+                        if (existing_pid == current_pid
+                                and self._create_time_matches(existing_pid, existing_create_time)):
+                            # Re-acquire by the same process (in-process restart).
+                            # A container's gateway is always PID 1, so a lock that a
+                            # killed one left on a volume can carry our PID too.
+                            return True
+
                         # A recycled PID must not be mistaken for the original
                         # holder: if the fingerprint no longer matches, the
                         # original process is gone even though the number is live.
                         if (self._is_process_running(existing_pid)
                                 and self._create_time_matches(existing_pid, existing_create_time)):
                             return False  # Lock held by active process
-                        
+
                         # Process dead or recycled PID, remove stale lock
                         self._remove_stale_lock()
             except (ValueError, OSError):

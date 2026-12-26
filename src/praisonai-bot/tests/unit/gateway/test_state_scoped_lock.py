@@ -123,3 +123,16 @@ def test_collision_error_no_longer_suggests_bare_port_change():
     msg = format_collision_error("127.0.0.1", 8765, {"pid": 1, "is_running": True})
     assert "Or use a different port" not in msg
     assert "HOME=" in msg and "PRAISONAI_HOME" not in msg
+
+
+def test_lock_of_a_killed_gateway_with_our_pid_is_replaced(tmp_path):
+    # In a container the gateway is always PID 1, so a lock left on a volume by a
+    # killed one has our PID. Kept as it is, it would report "not running".
+    pytest.importorskip("psutil")
+    lock = state_lock(tmp_path)
+    lock.lock_file.write_text(f"{os.getpid()}\n0.0.0.0\n8765\n0\n1.0\n")
+    assert lock.get_lock_info()["is_running"] is False
+    assert lock.acquire_lock("127.0.0.1", 9000)
+    info = lock.get_lock_info()
+    assert info["is_running"] is True and info["port"] == 9000
+    assert lock.acquire_lock("127.0.0.1", 9000)  # the same process may claim again
