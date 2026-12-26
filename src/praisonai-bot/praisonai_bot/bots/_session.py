@@ -235,6 +235,13 @@ def strip_leading_timestamps(content: str) -> str:
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
 
 
+def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
+    """The error of a run over its limit, which remembers whether a tool had started."""
+    error = BotRunTimeout(f"Agent run timed out after {seconds}s")
+    error._turn_used_tools = any(t["tools"] for turns in record for t in turns or ())
+    return error
+
+
 class BotRunTimeout(Exception):
     """Exception raised when a bot run times out."""
     pass
@@ -2439,8 +2446,11 @@ class BotSessionManager:
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
 
+                                record: list = []
+
                                 async def stream_call():
                                     with recorded_turn() as turns:
+                                        record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
                                         )
@@ -2457,9 +2467,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(
-                                        f"Agent run timed out after {self._run_timeout}s"
-                                    )
+                                    raise _run_timed_out(self._run_timeout, record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2505,8 +2513,11 @@ class BotSessionManager:
                                 ):
                                     _chat_kwargs['attachments'] = attachments
 
+                                record: list = []
+
                                 def chat_call():
                                     with recorded_turn() as turns:
+                                        record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
                                         )
@@ -2529,7 +2540,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                    raise _run_timed_out(self._run_timeout, record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")

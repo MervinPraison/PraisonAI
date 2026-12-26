@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from contextlib import contextmanager, suppress
 from typing import Any, Iterator, Optional
+
+
+class TurnTimeout(asyncio.TimeoutError):
+    """The turn itself timed out. Python before 3.12 copies a plain TimeoutError between threads."""
 
 
 @contextmanager
@@ -21,8 +27,13 @@ def recorded_turn() -> Iterator[Optional[list]]:
         try:
             yield turns
         except Exception as exc:
+            used_tools = any(t["tools"] for t in turns)
+            if type(exc) in (asyncio.TimeoutError, concurrent.futures.TimeoutError):
+                timeout = TurnTimeout(*exc.args)
+                timeout._turn_used_tools = used_tools
+                raise timeout from exc
             with suppress(AttributeError):  # an error that is frozen
-                exc._turn_used_tools = any(t["tools"] for t in turns)
+                exc._turn_used_tools = used_tools
             raise
 
 

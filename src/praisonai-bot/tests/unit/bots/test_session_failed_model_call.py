@@ -1,12 +1,14 @@
 """A chat message whose model call fails is a failed turn, not one without an answer."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from praisonaiagents import Agent
 from praisonai_bot.bots import BotSessionManager, InboundDLQ, InboundJournal
+from praisonai_bot.bots._failure import failure_reply_text
 
 TOOL_CALL = {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "book", "arguments": "{}"}}]}
 
@@ -74,10 +76,11 @@ def test_a_replay_that_fails_again_keeps_the_message_unless_a_tool_ran(provider,
     config.write_text("platform: telegram\nagent: {name: a}\n")
     result = CliRunner().invoke(app, ["dlq", "replay", "--config", str(config), "--path", str(tmp_path / "dlq.sqlite")])
     assert ("a tool had run" in result.output, dlq.size()) == (tool_ran, 0 if tool_ran else 1)
+    assert "succeeded=0, failed=1" in result.output and result.exit_code == 1
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_timeout_of_the_turn_itself_is_not_the_limit_of_the_run(chat, stream):
+def test_a_timeout_of_the_turn_itself_is_not_the_limit_of_the_run(chat, stream):  # Python 3.11 copies it
     class Slow:
         chat_history: list = []
 
@@ -88,7 +91,25 @@ def test_a_timeout_of_the_turn_itself_is_not_the_limit_of_the_run(chat, stream):
             return self.chat(prompt)
 
     error, saved, _ = chat(Slow(), **({"stream_callback": lambda _event: None} if stream else {}))
-    assert (type(error), saved) == (asyncio.TimeoutError, 1)
+    assert (isinstance(error, asyncio.TimeoutError), saved) == (True, 1)
+
+
+def test_a_run_over_its_limit_is_not_repeated_after_a_tool(chat, provider):
+    calls, provider.answers = [], [TOOL_CALL]
+    agent = _agent(calls)
+    tool = agent.tools[0]
+
+    def book() -> str:
+        """Book a room."""
+        tool()
+        time.sleep(1)
+        return "booked"
+
+    agent.tools = [book]
+    chat.manager._run_timeout = 0.5
+    error, saved, pending = chat(agent)
+    assert (type(error).__name__, calls, saved, pending) == ("BotRunTimeout", ["book"], 0, 0)
+    assert "already be done" in failure_reply_text(error)
 
 
 def test_an_autonomous_run_that_fails_has_failed(chat):
@@ -109,7 +130,6 @@ def test_an_agent_that_says_nothing_has_not_failed(chat):
 
 def test_the_user_gets_a_reply(provider, monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    from praisonai_bot.bots._failure import failure_reply_text
     from praisonai_bot.bots.local import LocalBot
 
     bot, sent = LocalBot(agent=_agent([])), []
@@ -123,7 +143,6 @@ def test_the_user_gets_a_reply(provider, monkeypatch, tmp_path):
 
 
 def test_the_user_of_a_relay_gets_a_reply(provider):
-    from praisonai_bot.bots._failure import failure_reply_text
     from praisonai_bot.bots._relay_adapter import RelayAdapter
 
     adapter, sent = RelayAdapter(SimpleNamespace(), "telegram", agent=_agent([])), []
