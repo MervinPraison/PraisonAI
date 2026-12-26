@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2046 |
-| ✅ Plugins | 8 | 8 | 5197 |
+| ✅ Plugins | 8 | 8 | 5198 |
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 8946 |
 | ✅ Query | 1 | 2 | 736 |
