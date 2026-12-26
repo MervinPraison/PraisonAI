@@ -1978,11 +1978,12 @@ export class Agent {
 
   /** This agent as a run of several turns sees it. */
   private runHost(options?: AgentChatOptions, onToken?: (token: string) => void, onEvent?: (event: AgentEvent) => void): RunHost {
+    const run = {};
     return {
       name: this.name,
       instructions: this.instructions,
       signal: this.signal,
-      turn: (prompt, step, signal) => this.runRecorded(prompt, undefined, onToken, signal, onEvent, withRunStep(options, step)),
+      turn: (prompt, step, signal) => this.runRecorded(prompt, undefined, onToken, signal, onEvent, withRunStep(options, Object.assign(step, { run }))),
       ask: (prompt, asked) => this.completeOnce([{ role: 'user', content: prompt }], asked),
       usage: () => this.costSummary,
       forget: () => this.clearHistory(false),

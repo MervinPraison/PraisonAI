@@ -19,7 +19,7 @@ export const agentsAsTools = shared<object, object>('agentsAsTools');
  */
 export const durableCalls: {
   /** The key of a call of such an agent, or nothing when it is not inside one. */
-  inside?(agent: object, prompt: string | undefined, turn: object | undefined, name: string, args: unknown): DurableCall | undefined;
+  inside?(agent: object, prompt: string | undefined, turn: { run?: object } | undefined, name: string, args: unknown): DurableCall | undefined;
   /** Do the work of `call`. */
   during?<T>(call: DurableCall, work: () => Promise<T>): Promise<T>;
 } = {};

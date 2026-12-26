@@ -78,6 +78,8 @@ export interface PreparedTurn {
   doomLoop?: DoomLoopTracker;
   /** The agent whose turn it is, also while a stand-in asks a fallback model. */
   owner: object;
+  /** The same object in every turn of a run that takes several. */
+  run?: object;
   /** Writes down what the turn does, with `durable`. */
   durable?: DurableRun;
   /** How this run ended; published as `lastStopReason`. */
@@ -193,6 +195,7 @@ export async function prepareTurn(
     // on, so an agent that loops twice does not get the gentlest advice again.
     doomLoop: host.doomLoop?.forTurn(),
     owner: agent,
+    run: runStepOf(options)?.run,
     stopReason: null,
   };
 }

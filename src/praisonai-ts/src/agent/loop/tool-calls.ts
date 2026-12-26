@@ -58,6 +58,8 @@ export interface ToolTurn {
   prompt?: string;
   /** The agent whose turn it is, also while a stand-in asks a fallback model. */
   owner?: object;
+  /** The same object in every turn of a run that takes several. */
+  run?: object;
   toolSearch?: ToolSearchAssembly;
   /** Receives the name of every tool that the model used. */
   toolsUsed?: string[];

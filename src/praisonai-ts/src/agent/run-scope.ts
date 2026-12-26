@@ -62,6 +62,8 @@ export interface RunStep {
   planned?: boolean;
   /** Not the final answer: an output schema does not apply to it. */
   draft?: boolean;
+  /** The same object in every turn of the run. */
+  run?: object;
   /** Receives the tool calls and results of the turn. */
   toolRounds: any[];
   /** Receives what the model wrote, of which an output schema keeps only the JSON. */
