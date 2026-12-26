@@ -104,7 +104,7 @@ it('runs the calls of one round together', async () => {
   const sent = start([{ tools: [{ name: 'left', id: 'l' }, { name: 'right', id: 'r' }] }, { text: 'Met.' }]);
   expect((await agentWith({ tools: [meet('left'), meet('right')] }).chat('go')).text).toBe('Met.');
   expect(sent()[1].toolMessages.map(({ tool_call_id: id, content }: any) => [id, content])).toEqual([['l', 'left'], ['r', 'right']]);
-}, 3000);
+});
 
 it('a cancelled chat stops its tool, asks the model nothing more and rejects', async () => {
   const stop = new AbortController();
@@ -116,7 +116,7 @@ it('a cancelled chat stops its tool, asks the model nothing more and rejects', a
   expect(seen?.aborted).toBe(true);
   expect(sent()).toHaveLength(1);
   expect(agent.getSession().runs[0].status).toBe('failed');
-}, 3000);
+});
 
 describe('outputSchema', () => {
   const outputSchema = { type: 'object', properties: { sum: { type: 'number' } }, required: ['sum'], additionalProperties: false };

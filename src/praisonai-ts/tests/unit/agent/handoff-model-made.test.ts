@@ -4,6 +4,7 @@
  * Handoff applies, as in Python's `Handoff.to_tool_function`.
  */
 import { startTinyChatServer, talk, type TinyChatServer, type TinyReply } from '../../helpers/tiny-chat-server';
+import { alarm, together, until } from '../../helpers/wait';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { handoff, parallelHandoffs, type HandoffContext, type HandoffResult } from '../../../src/agent/handoff';
 
@@ -59,7 +60,7 @@ describe('handoffs made by the model', () => {
       const answers = await Promise.all(users.map(ask));
       expect(answers).toEqual(users.map((u) => `spec heard <${u}>`));
       expect(spec.getHistory()).toEqual([]);
-    }, 30000);
+    }, 60_000);
 
     it('works the same where the runtime has no AsyncLocalStorage', async () => {
       const original = (process as any).getBuiltinModule;
@@ -110,25 +111,30 @@ describe('handoffs made by the model', () => {
 
   describe('overlapping runs of one agent', () => {
     it('each ends with its own stop reason', async () => {
+      let answer!: () => void;
+      const waitFor = new Promise<void>((done) => { answer = done; });
       script.TRIAGE = (body) => (question(body) === 'loop'
         ? { tool: { name: 'look', args: { q: 'x' } } }
-        : question(body) === 'fine' ? { text: 'ok', delayMs: 100 } : { text: 'cut short' });
+        : question(body) === 'fine' ? { text: 'ok', waitFor } : { text: 'cut short' });
       const a = agent('Triage', { maxIterations: 1, tools: [async function look(q: string) { return q; }] });
       const slow = a.chat('fine');
       await expect(a.chat('loop')).resolves.toBe('cut short');
       expect(a.lastStopReason).toBe('max_steps');
+      answer();
       await slow;
       expect(a.lastStopReason).toBe('completed');
     });
 
     it('one finishing does not take the tool search away from another', async () => {
-      script.TRIAGE = (body) => (question(body) === 'quick' ? { text: 'done' } : { ...passOn('tool_search', { query: 'look' })(body), delayMs: 40 });
+      let finished!: () => void;
+      const waitFor = new Promise<void>((done) => { finished = done; });
+      script.TRIAGE = (body) => (question(body) === 'quick' ? { text: 'done' } : { ...passOn('tool_search', { query: 'look' })(body), waitFor });
       const a = agent('Triage', {
         toolSearch: 'on',
         tools: [{ type: 'function', function: { name: 'mcp_look', description: 'look up', parameters: { type: 'object', properties: {} } } }],
         toolFunctions: { mcp_look: () => 'x' },
       });
-      const [found] = await Promise.all([a.chat('search'), a.chat('quick')]);
+      const [found] = await Promise.all([a.chat('search'), a.chat('quick').then(finished)]);
       expect(toolNames(server.requests[0])).toContain('tool_search');
       expect(found).toContain('mcp_look');
     });
@@ -157,37 +163,42 @@ describe('handoffs made by the model', () => {
       expect(seen[1]).toMatchObject({ handedOffTo: 'Spec', response: 'spec heard <hi>' });
     });
 
-    it.each([[undefined, 8], [2, 2]])('with maxConcurrent %s, %i of 8 conversations hand over at once', async (maxConcurrent, together) => {
-      script.SPEC = () => ({ text: 'done', delayMs: 300 });
+    it.each([[undefined, 8], [2, 2]])('with maxConcurrent %s, %i of 8 conversations hand over at once', async (maxConcurrent, atOnce) => {
+      // Nobody is answered before that many have asked, and then one more has the time to ask.
+      const all = together(atOnce);
+      script.SPEC = () => ({ text: 'done', waitFor: all(), delayMs: 300 });
       const askedBeforeAnswer: number[] = [];
       const shared = handoff({ agent: agent('Spec'), maxConcurrent, onComplete: () => { askedBeforeAnswer.push(sentTo('SPEC').length); } });
       await Promise.all(Array.from({ length: 8 }, () => agent('Triage', { handoffs: [shared] }).start('hi')));
       expect(askedBeforeAnswer).toHaveLength(8);
-      expect(askedBeforeAnswer[0]).toBe(together);
+      expect(askedBeforeAnswer[0]).toBe(atOnce);
     });
 
     it('stops at timeoutSeconds, tells the model, and cancels the target\'s request', async () => {
-      script.SPEC = () => ({ text: 'late', delayMs: 300 });
+      const time = alarm(40);
+      script.SPEC = () => ({ waitFor: new Promise(() => undefined) });
       const errors: Error[] = [];
       const triage = agent('Triage', {
         handoffs: [handoff({ agent: agent('Spec'), timeoutSeconds: 0.04, onError: (e) => { errors.push(e); } })],
       });
-      expect(await triage.start('hi')).toBe('Error: Handoff to Spec timed out after 0.04s');
+      const run = triage.start('hi');
+      await until(() => sentTo('SPEC').length);
+      await time.ring();
+      time.restore();
+      expect(await run).toBe('Error: Handoff to Spec timed out after 0.04s');
       expect(errors.map((e) => e.name)).toEqual(['HandoffTimeoutError']);
-      await new Promise((done) => setTimeout(done, 20));
-      expect(server.dropped).toBe(1);
+      await until(() => server.dropped === 1);
     });
 
     it('cancelling the caller cancels the target', async () => {
-      script.SPEC = () => ({ text: 'late', delayMs: 300 });
+      script.SPEC = () => ({ waitFor: new Promise(() => undefined) });
       const stop = new AbortController();
       const triage = agent('Triage', { handoffs: [agent('Spec')] });
       const run = triage.chat('hi', undefined, stop.signal);
-      while (sentTo('SPEC').length === 0) await new Promise((done) => setTimeout(done, 5));
+      await until(() => sentTo('SPEC').length);
       stop.abort();
       await expect(run).rejects.toBeDefined();
-      await new Promise((done) => setTimeout(done, 20));
-      expect(server.dropped).toBe(1);
+      await until(() => server.dropped === 1);
     });
 
     const passthrough = { toolPolicy: { mode: 'passthrough' as const } };

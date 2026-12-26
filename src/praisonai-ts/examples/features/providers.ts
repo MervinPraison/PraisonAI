@@ -1,10 +1,10 @@
 /**
  * LLM Providers Example - Using different LLM providers
  * 
- * Run: npx ts-node examples/features/providers.ts
+ * Run: npx tsx examples/features/providers.ts
  */
 
-import { Agent } from '../../src';
+import { Agent } from 'praisonai';
 
 async function main() {
   // OpenAI (default)
@@ -19,7 +19,7 @@ async function main() {
   console.log("\n=== Anthropic Agent ===");
   const anthropicAgent = new Agent({
     instructions: "You are a helpful assistant.",
-    llm: "anthropic/claude-3-haiku-20240307"
+    llm: "anthropic/claude-haiku-5-5"
   });
   // Uncomment if you have ANTHROPIC_API_KEY set
   // await anthropicAgent.chat("Hello from Anthropic!");
@@ -28,7 +28,7 @@ async function main() {
   console.log("\n=== Google Agent ===");
   const googleAgent = new Agent({
     instructions: "You are a helpful assistant.",
-    llm: "google/gemini-1.5-flash"
+    llm: "google/gemini-3.5-flash-lite"
   });
   // Uncomment if you have GOOGLE_API_KEY set
   // await googleAgent.chat("Hello from Google!");
@@ -38,8 +38,8 @@ async function main() {
   console.log("Supported formats:");
   console.log("  - 'gpt-6-luna' (defaults to OpenAI)");
   console.log("  - 'openai/gpt-6-luna'");
-  console.log("  - 'anthropic/claude-3-sonnet-20240229'");
-  console.log("  - 'google/gemini-1.5-pro'");
+  console.log("  - 'anthropic/claude-sonnet-5-5'");
+  console.log("  - 'google/gemini-3.8-flash'");
 }
 
 main().catch(console.error);

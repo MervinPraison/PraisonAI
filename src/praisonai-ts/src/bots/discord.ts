@@ -39,7 +39,7 @@ export class DiscordBot extends ChatBot {
   });
   private online?: { stop: AbortController; done: Promise<unknown> };
   /** What is needed to continue after a dropped connection without losing messages. */
-  private declare session: { id: string; url: string } | undefined;
+  private declare session: { id: string; url: string; silent?: boolean } | undefined;
   private sequence: number | null = null;
 
   constructor(options: DiscordBotOptions = {}) {
@@ -99,16 +99,18 @@ export class DiscordBot extends ChatBot {
   /** One Gateway connection, from hello to close. */
   private async gateway(url: string, signal: AbortSignal, onReady: () => void): Promise<SocketEnd> {
     let worked = false;
+    let greeted = false;
     let answered = true;
     let heart: ReturnType<typeof setTimeout> | undefined;
     const beat = (socket: BotSocket) => socket.send({ op: 1, d: this.sequence });
-    const target = new URL(this.session?.url ?? url);
+    const target = new URL(!this.session || this.session.silent ? url : this.session.url);
     target.search = '?v=10&encoding=json';
 
     const code = await runSocket('The Discord bot', target.toString(), signal, (event, socket) => {
       if (typeof event.s === 'number') this.sequence = event.s;
       switch (event.op) {
         case 10: { // Hello
+          greeted = true;
           const every = event.d.heartbeat_interval;
           const next = (wait: number) => {
             heart = setTimeout(() => {
@@ -145,6 +147,8 @@ export class DiscordBot extends ChatBot {
     });
     clearTimeout(heart);
     if (NEW_SESSION.has(code)) this.session = undefined;
+    // The address for resuming can be out of reach: until one says hello, it and the general one take turns.
+    if (this.session) this.session.silent = !greeted && !this.session.silent;
     if (!this.session) this.sequence = null;
     return { worked, fatal: FATAL[code] ? new Error(`Discord closed the connection: ${FATAL[code]}.`) : undefined };
   }

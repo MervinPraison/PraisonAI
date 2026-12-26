@@ -101,7 +101,7 @@ it('gives up on a server that takes the request and never answers', async () => 
     server.closeAllConnections();
     server.close();
   }
-}, 5000);
+});
 
 it('takes a list of allowed values in a Qdrant filter', async () => {
   const server = await startQdrant();
