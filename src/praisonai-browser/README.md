@@ -39,7 +39,7 @@ An extension can also state what it supports:
 | `version` | string, at most 32 printable characters, shown in `/health` |
 | `commands` | list of at most 50 strings of at most 64 characters; must include `start_automation` |
 
-All three are optional, and values of the wrong type or size are ignored. When `protocol` was sent, the `registered` reply has the bridge's own `protocol` and the resulting `compatibility`. `/health` lists `version`, `protocol` and `compatibility` of each extension under `extensions`.
+All three are optional, and values of the wrong type or size are ignored. An extension that sends `protocol` must send `commands` too, otherwise it counts as `incompatible`. When `protocol` was sent, the `registered` reply has the bridge's own `protocol` and the resulting `compatibility`. `/health` lists `version`, `protocol` and `compatibility` of each extension under `extensions`.
 
 `praisonai-browser doctor extension` shows one of four states:
 
