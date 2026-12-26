@@ -95,6 +95,12 @@ it('does not touch the prototype', () => {
   expect(Object.getPrototypeOf(value.a)).toBe(Object.prototype);
 });
 
+it('leaves half of an enum word out also when the server put no object around the answer', () => {
+  const status = { enum: ['open', 'open late'] };
+  expect(told(['["open', ' late"]'], { type: 'array', items: status })).toEqual([['open late']]);
+  expect(told(['{"s":"open', ' late"}'], { anyOf: [{ type: 'object', properties: { s: status } }, { type: 'null' }] })).toEqual([{ s: 'open late' }]);
+});
+
 it('leaves half of an enum word out, wherever the schema says it', () => {
   const status = { type: 'string', enum: ['open', 'open late'] };
   const schema = {

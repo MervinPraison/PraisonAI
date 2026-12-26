@@ -79,9 +79,18 @@ it('begins again with a second attempt', async () => {
   expect(events[events.length - 1]).toEqual(finish);
 });
 
-it('gives an error, and no answer, when the connection breaks', async () => {
-  serve([{ chunks: ['{"city":"Lon', 'don","days":['], cutAfter: 2 }]);
+it.each(['reset', 'end'] as const)('asks for the whole answer when the connection breaks (%s), as it does without a stream', async (cutWith) => {
+  serve([{ chunks: ['{"city":"Lon', 'don","days":['], cutAfter: 2, cutWith }, { text: PARIS }]);
   const events = await eventsOf(agent().streamEvents('hi', { output: Trip }));
+  expect(partialsOf(events).pop()).toEqual({ city: 'London', days: [] });
+  expect(events.pop()).toEqual(finish);
+  expect(events.every(({ type }) => type === 'partial')).toBe(true);
+  expect(server.requests.map(({ stream }) => stream)).toEqual([true, false]);
+});
+
+it('gives an error, and no answer, when the connection breaks and nothing may be sent again', async () => {
+  serve([{ chunks: ['{"city":"Lon', 'don","days":['], cutAfter: 2 }]);
+  const events = await eventsOf(agent({ retry: { maxRetries: 0 } }).streamEvents('hi', { output: Trip }));
   expect(partialsOf(events).pop()).toEqual({ city: 'London', days: [] });
   expect(events.pop()).toMatchObject({ type: 'error', error: { partialText: '{"city":"London","days":[' } });
   expect(events.every(({ type }) => type === 'partial')).toBe(true);
@@ -174,6 +183,24 @@ it('asks a server that cannot stream a structured answer for the whole one, and 
   serve(() => ({ status: 400, error: { message: 'No such model.' } }));
   expect(await eventsOf(agent().streamEvents('hi', { output: Trip }))).toMatchObject([{ type: 'error', error: { message: expect.stringContaining('No such model') } }]);
   expect(server.requests).toHaveLength(4);
+});
+
+it.each<[string, ScriptedReply]>([
+  ['says so with another status', { status: 501, error: { message: 'Streaming is not implemented.' } }],
+  ['sends the answer in one piece all the same', { body: { choices: [{ index: 0, message: { role: 'assistant', content: PARIS }, finish_reason: 'stop' }] } }],
+])('gives the answer of a server that cannot stream and %s', async (_, refusal) => {
+  serve(({ stream }) => (stream ? { ...refusal, headers: { 'retry-after-ms': '1' } } : { text: PARIS }));
+  const a = agent();
+  expect((await eventsOf(a.streamEvents('hi', { output: Trip }))).pop()).toEqual(finish);
+  const { length } = server.requests;
+  expect((await eventsOf(a.streamEvents('again', { output: Trip }))).pop()).toEqual(finish);
+  expect(server.requests.slice(length).map(({ stream }) => stream)).toEqual([false]);
+});
+
+it('takes no error of a gateway for a server that cannot stream', async () => {
+  serve(() => ({ status: 400, error: { message: 'The upstream model is gone.' } }));
+  expect(await eventsOf(agent().streamEvents('hi', { output: Trip }))).toMatchObject([{ type: 'error' }]);
+  expect(server.requests).toHaveLength(1);
 });
 
 it('takes a list out of the object that OpenAI needs around it, also for hooks and history', async () => {

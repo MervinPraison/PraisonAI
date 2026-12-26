@@ -3,7 +3,8 @@ import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { setHidden } from '../utils/hidden';
 import { checkModelRequest } from '../model-harness/guard';
-import { cancelledOr, readUntilFinished, refusedError, spokenText, tokenLimitError } from './answer-outcome';
+import { cancelledOr, ModelAnswerError, readUntilFinished, refusedError, spokenText, tokenLimitError } from './answer-outcome';
+import { worthRetrying } from './retry';
 import { askedOf, OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
 import { nameModel } from './model-error';
 import { LLMError } from '../errors-base';
@@ -239,9 +240,12 @@ export function isUnverifiedStreamError(err: unknown): boolean {
     return false;
 }
 
-/** Whether a server refused a request because it wants to be asked without `stream`, as some do for an answer with a schema. */
+/** Whether a server cannot stream, as some cannot for an answer with a schema: it says so, or did not send a stream. */
 const refusesToStream = (err: any): boolean =>
-    (err?.status === 400 || err?.status === 422) && /stream/i.test(`${JSON.stringify(err.error ?? '')} ${err.message}`);
+    !(err instanceof ModelAnswerError) && ![401, 403, 429].includes(err?.status) && /\bstream/i.test(`${JSON.stringify(err?.error ?? '')} ${err?.message}`);
+
+/** Whether a stream that had begun failed in a way that a request without one is repeated for. */
+const brokeOff = (err: any): boolean => (err instanceof ModelAnswerError ? err.code === 'INCOMPLETE' : worthRetrying(err));
 
 export async function warnUnverifiedStreamFallback(model: string, warned: Set<string>): Promise<void> {
     if (warned.has(model)) return;
@@ -419,18 +423,18 @@ export class OpenAIService {
             ...(format ? { response_format: format } : {})
         };
 
+        let stream: AsyncIterable<any> | undefined;
         if (onToken && !(format && this.structuredOnlyWhole)) {
-            let stream: AsyncIterable<any> | undefined;
             try {
                 stream = await this.createChatStream(client, params, signal);
-            } catch (error) {
-                if (isUnverifiedStreamError(error)) await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
-                else if (format && refusesToStream(error)) this.structuredOnlyWhole = true;
-                else throw error;
-            }
-            if (stream) {
-                const answer = await this.readStream(stream, call);
+                const answer = await this.readStream(stream!, call);
                 return wrapped ? { ...answer, content: unwrappedText(answer.content) } : answer;
+            } catch (error) {
+                if (!stream && isUnverifiedStreamError(error)) await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                else if (!format || signal?.aborted) throw error;
+                else if (refusesToStream(error)) this.structuredOnlyWhole = true;
+                // Half of such an answer is of no use to anybody, so it is asked for again, as it would be without a stream.
+                else if (!stream || this.options.maxRetries === 0 || !brokeOff(error)) throw error;
             }
         }
 
@@ -443,7 +447,8 @@ export class OpenAIService {
         this.reportFinish(finishReason, onFinish);
         if (!message && !onToken) throw new LLMError('No response from OpenAI');
         const content = wrapped ? unwrappedText(spokenText(message)) : spokenText(message);
-        if (content) onToken?.(content);
+        // After a stream that broke off, its pieces and this one do not fit together.
+        if (content && !stream) onToken?.(content);
         if (onToolCall) for (const toolCall of message?.tool_calls ?? []) onToolCall(toolCall);
         return {
             content,

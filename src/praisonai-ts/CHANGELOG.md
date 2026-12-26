@@ -7,8 +7,14 @@ What changed in each release of the `praisonai` npm package.
 - `agent.streamEvents(prompt, { output: Person })` shows the object while the model writes it: `partial` events have
   what is written so far in `event.partial`, with its type (`PartialAnswer`). Nothing in it is checked; the
   checked answer is still `event.output` of `finish`. Each one replaces the one before. OpenAI and compatible
-  servers with streaming on; other models give `finish` alone, as before. Such a call now asks these servers for a
-  stream, and one that refuses to stream a structured answer is asked for the whole one.
+  servers with streaming on; other models give `finish` alone, as before.
+- An OpenAI-compatible server may leave `choices` out of a streamed chunk. `OpenAIProvider` stopped there with a `TypeError`.
+
+### Behaviour changes in 1.15.0
+
+- **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
+  and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
+  server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.
 
 ## 1.14.0 (December 2026)
 

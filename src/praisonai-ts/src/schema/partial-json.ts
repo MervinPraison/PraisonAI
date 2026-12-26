@@ -48,7 +48,9 @@ const ESCAPES: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b: '\b
  */
 export function watchJson(json: Json, tell: (value: unknown) => void): (piece: string) => void {
   const { schema, wrapped } = withObjectRoot(json);
-  const reader = new JsonReader(schema, wrapped || !isObjectSchema(schema));
+  // A server that does not look at the schema may leave the object around the answer out.
+  const roots = wrapped ? [schema, ...Object.values<Json>(schema.properties)] : [schema];
+  const reader = new JsonReader(schema, roots, wrapped || !isObjectSchema(schema));
   return (piece) => {
     const found = reader.add(piece);
     if (!found) return;
@@ -87,7 +89,8 @@ class JsonReader {
   private cost = 0;
   private credit = 4000;
 
-  constructor(private readonly root: Json, private readonly mayBeList: boolean) {}
+  /** `roots`: what the outermost value may have to fit. */
+  constructor(private readonly root: Json, private readonly roots: Json[], private readonly mayBeList: boolean) {}
 
   /** The value so far, if `piece` added to it. */
   add(piece: string): { value: object } | undefined {
@@ -127,7 +130,7 @@ class JsonReader {
         next.lastIndex = at;
         const found = next.exec(piece);
         if (!found) return piece.length;
-        if (found[0] === '{' || this.mayBeList) this.begin(found[0] === '[', choicesOf(this.root, [this.root]));
+        if (found[0] === '{' || this.mayBeList) this.begin(found[0] === '[', choicesOf(this.root, this.roots));
         return found.index + 1;
       }
     }
