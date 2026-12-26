@@ -86,7 +86,9 @@ export interface ToolConfig<TParams = any, TResult = any> {
    * that may be re-run after a crash; `false` marks an effectful tool that
    * must never be silently re-executed on resume; `undefined` falls back to
    * the read-only name heuristic ({@link isReadOnlyToolName}). Enforced by
-   * `execute()` when the context carries `resumed: true`.
+   * `execute()` when the context carries `resumed: true`. An Agent that goes on
+   * with a run (`resumeRunId`) runs an undeclared tool again only when its name
+   * also begins like that of a reader: `get_…`, `read_…`, `list_…`, `search_…`.
    */
   restartSafe?: boolean;
   /**

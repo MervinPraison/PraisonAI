@@ -39,6 +39,7 @@ import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
 import { pointAtModel, type Home } from './features/fallback-models';
 import { isOnNode, loadNodeOnly } from './features/node-only';
+import type { DurableRun } from './loop/durable';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
 import { currentTurnSeed, registerScopedAgent, runMarkOf, runScopeOf, runStepOf, withRunMark, withRunStep, withTurnSeed } from './run-scope';
@@ -1740,8 +1741,11 @@ export class Agent {
     });
   }
   
-  /** Whether this agent can write down its runs, or an error that says why not. */
-  private checkDurable(): void {
+  /** Whether this agent can write down its runs, or an error that says why not. With `resume`, also go on with one. */
+  private checkDurable(resume = false): void {
+    if (resume && (this.planning || (this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative'))) {
+      throw new TypeError('resumeRunId does not work with planning or autonomy');
+    }
     if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
     if (this._managedBackend || this._runtime) throw new TypeError('durable does not work with backend, runOn or runtime, which run the tools themselves.');
   }
@@ -1845,7 +1849,7 @@ export class Agent {
       return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, own));
     };
     // The events of a cached run are gone, and a task or a handoff is not part of this conversation.
-    const answer = !this.cache || onEvent || runScopeOf(options)
+    const answer = !this.cache || onEvent || runScopeOf(options) || options?.resumeRunId !== undefined
       ? await run()
       : await this.fromCache(this.cacheKeyFor(task, previousResult, turnOptions), run, task, turnOptions, onToken);
     return typed ? typed.read(answer) : answer;
@@ -1896,6 +1900,7 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
+    if (options?.resumeRunId !== undefined) this.checkDurable(true);
     const iterative = this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative';
     if (!(iterative || this.planning) || runScopeOf(options) || runStepOf(options) || this._managedBackend || this._runtime) {
       return this.runRecorded(prompt, previousResult, onToken, signal, onEvent, options);
@@ -2099,7 +2104,8 @@ export class Agent {
     [prompt, options] = readPromptParts(prompt, options);
     const run = (own = options) => runWithHooks(this, prompt, signal ?? this.signal, (asked) =>
       this.runAndRecord(asked, previousResult, onToken, signal, onEvent, own));
-    if (!this.durable) return run();
+    if (options?.resumeRunId !== undefined) this.checkDurable(true);
+    else if (!this.durable) return run();
     durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
     return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run);
   }
@@ -2116,12 +2122,21 @@ export class Agent {
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     await this.initDbSession();
     const askedAt = Date.now();
+    const { durable, log } = runMarkOf(options) ?? {};
 
     // runTurn() replays this.messages AND appends the prompt itself, so the
     // user message goes into history only AFTER the call — pushing it first
     // sent every prompt to the model twice.
     const toolRounds: any[] = scope?.toolRounds ?? runStepOf(options)?.toolRounds ?? [];
-    const saved = runStepOf(options)?.saved?.() ?? (this.dbAdapter && this.autoPersist ? await this.startRecordedRun(this.dbAdapter) : undefined);
+    const saved = runStepOf(options)?.saved?.() ?? (this.dbAdapter && this.autoPersist ? await this.startRecordedRun(this.dbAdapter, durable) : undefined);
+    const before = durable?.resumed && saved && !scope ? await durable.savedAnswer(this.dbAdapter!, this.sessionId) : undefined;
+    if (before !== undefined) {
+      // Cut off between its last row and its end: the turn is in the history, and only the run was open.
+      await saved!.keep([], 0, 0);
+      log?.turns.push({ prompt, answer: before, stopReason: 'completed', calls: [], cached: true });
+      this.lastStopReason = 'completed';
+      return (this._lastResult = before);
+    }
     let response: string;
     try {
       response = await this.runTurn(prompt, previousResult, onToken, signal, saved ? saved.watch(onEvent) : onEvent, options, toolRounds);
@@ -2138,17 +2153,17 @@ export class Agent {
       // rows share a time: not every store keeps such rows in the order they came.
       const questionAt = Math.max(askedAt, this._lastSavedAt + 1);
       const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length + 1));
-      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored);
+      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored, durable && ((at) => durable.rowId(at)));
     }
     return response;
   }
 
   /** The next turn is saved under an id of its own, unless the agent was given a `runId`. */
-  private async startRecordedRun(db: DbAdapter) {
-    if (this._ownRunId && this._runRecorded) this.runId = randomUUID();
+  private async startRecordedRun(db: DbAdapter, durable?: DurableRun) {
+    if (this._ownRunId && (durable || this._runRecorded)) this.runId = durable?.runId ?? randomUUID();
     this._runRecorded = true;
     const run = {
-      agent: this, id: this.runId, given: !this._ownRunId, sessionId: this.sessionId, agentName: this.name, model: this.llm,
+      agent: this, id: this.runId, given: !this._ownRunId || durable?.resumed, sessionId: this.sessionId, agentName: this.name, model: this.llm,
       usage: () => this._budget.summary(),
     };
     return (await import('./loop/saved-turn')).openSavedTurn(db, run);
@@ -2461,7 +2476,7 @@ export class Agent {
         ...replayedMessages(history, transcript.sentFrom),
         { role: 'user', content: turn.promptContent },
       ];
-      const roundsDone = transcript.begin(messages);
+      const roundsDone = transcript.begin(messages) || (turn.durable?.restore(messages, turn.replies) ?? 0);
       const fitContext = () => {
         this._window?.fit(transcript, this.contextManager, tools);
         return this._window?.summarize(transcript, this.contextManager, (content) => this.askForSummary(content, messages, signal), signal);
@@ -2484,6 +2499,7 @@ export class Agent {
         maxRounds: this.maxIterations,
         repeats: turn.repeats,
         replies: turn.replies,
+        unanswered: turn.durable?.takeUnanswered(),
         runTools: (calls) => {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
@@ -2808,7 +2824,7 @@ export class Agent {
     const run = async (own = options) => {
       return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
     };
-    if (!this.cache) return run();
+    if (!this.cache || options?.resumeRunId !== undefined) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run, prompt, options);
   }
 

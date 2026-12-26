@@ -136,7 +136,17 @@ export async function runToolCalls(
     await answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`, modelErrorIn(error));
   };
 
+  /** With `durable`: the call has its result from before the run was cut off, and nobody is told again. */
+  const isRestored = (at: number): boolean => {
+    const done = durable?.resultBefore(toolCalls[at].id);
+    if (!done) return false;
+    answers[at] = { role: 'tool', tool_call_id: done.callId, name: done.name, content: done.output };
+    if (record) record[at] = done;
+    return true;
+  };
+
   const begin = async (at: number): Promise<(() => Promise<void>) | undefined> => {
+    if (isRestored(at)) return undefined;
     const call = callAt(at);
     const json = asked[at].function.arguments;
     await Logger.debug(`Processing tool call: ${call.name}`, { arguments: json });
@@ -164,9 +174,10 @@ export async function runToolCalls(
         throw new Error(`Tool ${name} is not available in this handoff`);
       }
       if (repeated) return answer(call, false, repeated);
-      if (!toolFunction(host, name, turn) && !(await findGlobalTool(host, name))) {
-        throw new Error(`Function ${name} not registered`);
-      }
+      const found = toolFunction(host, name, turn) || await findGlobalTool(host, name);
+      const refusal = durable?.refusal(id, name, hookedCall(host, name, call.args, id, turn).tool);
+      if (refusal) return answer(call, false, refusal);
+      if (!found) throw new Error(`Function ${name} not registered`);
 
       const hooked = hookedCall(host, name, call.args, id, turn);
       const { args: hookedArgs, blockedBy } = await beforeTool(host.agent, hooked);
@@ -215,6 +226,7 @@ export async function runToolCalls(
   turn?.repeats?.record(asked, answers);
 
   for (let at = asked.length; at < toolCalls.length; at++) {
+    if (isRestored(at)) continue;
     const call = callAt(at);
     announce(call);
     await answer(call, false, `Error: Tool call limit reached (${host.maxCalls} calls in one round); "${call.name}" was not run.`);

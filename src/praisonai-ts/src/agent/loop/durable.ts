@@ -10,21 +10,48 @@
  *   4. `iteration`       with the last result of the round
  *
  * Each call has a number `seq` of its own, counted over the whole run.
+ *
+ * A run that was cut off goes on with {@link DurableRun.resume}: the rounds that were done are
+ * put back into the conversation, and the calls of the last one that have no result are looked
+ * at again (loop/tool-calls.ts), without asking the model what it wanted.
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
 import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/journal';
 import { Logger } from '../../utils/logger';
+import type { DbAdapter } from '../../db/types';
+import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
+import { isReadTool } from '../features/tool-round';
 import type { AgentChatOptions } from '../options';
 import { createAsyncStore, withRunMark } from '../run-scope';
 import type { Agent } from '../simple';
-import type { LoopToolCall } from './types';
+import { withOwnIds } from './run-loop';
+import type { LoopMessage, LoopToolCall, ModelReply, RunToolCall } from './types';
 
 /** What a tool is told about the call that it runs for. */
 export interface DurableCall {
   runId: string;
   /** The same for every attempt at the call. */
   idempotencyKey: string;
+  /** The call had begun when the run was cut off, and is made again. */
+  resumed?: true;
+}
+
+/** A call of a run that was cut off, and how far it came. */
+interface EarlierCall {
+  seq: number;
+  call: LoopToolCall;
+  /** Its `tool_call` row: the tool began. */
+  begun?: Record<string, unknown>;
+  /** What the model reads. */
+  result?: string;
+  ok: boolean;
+}
+
+interface EarlierRound {
+  round: unknown;
+  text: unknown;
+  calls: EarlierCall[];
 }
 
 /** The run that a piece of work belongs to. */
@@ -40,9 +67,11 @@ export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
 ): Promise<string> {
   const outer = around.getStore();
-  if (outer && !outer.over) return run(options);
+  const { resumeRunId } = options ?? {};
+  if (outer && !outer.over && resumeRunId === undefined) return run(options);
   const durable = new DurableRun(agent, task);
   try {
+    if (resumeRunId !== undefined) await durable.resume(resumeRunId);
     const answer = await around.run(durable, () => run(withRunMark(options, { durable })));
     await durable.close('succeeded');
     return answer;
@@ -53,7 +82,7 @@ export async function runDurably(
 }
 
 export class DurableRun {
-  readonly runId: string = randomUUID();
+  runId: string = randomUUID();
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
   private readonly journal: RunJournal;
@@ -64,6 +93,13 @@ export class DurableRun {
   private readonly open = new Map<string, number>();
   private seq = 0;
   private round = 0;
+  /** Set when the run goes on: what it did before. The last round may have calls without a result. */
+  private earlier?: EarlierRound[];
+  /** The calls of that last round. */
+  private readonly cutOff = new Map<string, EarlierCall>();
+  private unanswered?: LoopToolCall[];
+  /** The calls that have their result from before, for who reports the steps of the run. */
+  readonly restored: RunToolCall[] = [];
 
   constructor(private readonly agent: Agent, private readonly task: string) {
     this.journal = new RunJournal(agent.journalPath);
@@ -73,6 +109,7 @@ export class DurableRun {
   async begin(signal?: AbortSignal): Promise<this> {
     this.signal = signal;
     this.agent.lastDurableRunId = this.runId;
+    if (this.earlier) return this;
     await (this.beginning = this.write('so the run did not begin', async () => {
       this.release = await this.journal.claim(this.runId);
       await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: { version: 1, explicit_resume: false } });
@@ -80,8 +117,109 @@ export class DurableRun {
     return this;
   }
 
+  /** Go on with a run that was cut off. Throws before a model is asked when that cannot be. */
+  async resume(runId: string): Promise<void> {
+    const { journal } = this;
+    const read = <T>(work: () => Promise<T>) => this.write('so the run was not resumed', work);
+    const check = async () => {
+      const meta = await read(() => journal.runMeta(runId));
+      if (!meta) throw new Error(`Cannot resume unknown durable run '${runId}'`);
+      if (meta.status !== 'running') throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')`);
+      if (meta.task !== this.task) {
+        throw new Error(`Resume prompt does not match the prompt recorded for durable run '${runId}'; resume with (await journal.runMeta('${runId}')).task`);
+      }
+    };
+    await check();
+    this.release = await read(() => journal.claim(runId));
+    if (!this.release) {
+      throw Object.assign(new Error(`Cannot resume durable run '${runId}': another program, or another call of this one, is working on it`), { code: 'RUN_IN_USE' });
+    }
+    // It may have ended before this program had it.
+    await check();
+    const events = await read(() => journal.events(runId));
+    this.round = ((await read(() => journal.lastIteration(runId))) ?? -1) + 1;
+    this.seq = events.reduce((last, { seq }) => Math.max(last, seq), -1) + 1;
+    this.earlier = roundsOf(events);
+    this.runId = runId;
+    await read(() => journal.openRun(runId));
+  }
+
+  /** The run goes on. */
+  get resumed(): boolean {
+    return this.earlier !== undefined;
+  }
+
+  /**
+   * Add what the run did before to `messages`, once. Returns the number of model calls in it.
+   *
+   * @param replies - gets those calls too, when somebody wants to know every reply of the model
+   */
+  restore(messages: LoopMessage[], replies?: ModelReply[]): number {
+    const rounds = this.earlier?.splice(0) ?? [];
+    for (const { text, calls } of rounds) {
+      const toolCalls = calls.map(({ call }) => call);
+      messages.push({ role: 'assistant', content: text as string, tool_calls: toolCalls });
+      replies?.push({ text: String(text ?? ''), toolCalls, finishReason: 'tool_calls' });
+      const done = calls.flatMap((one) => doneOf(one) ?? []);
+      this.restored.push(...done);
+      if (done.length === calls.length) {
+        messages.push(...done.map(({ callId, name, output }) => ({ role: 'tool', tool_call_id: callId, name, content: output })));
+        continue;
+      }
+      // The last one: `roundsOf` sees to it.
+      this.unanswered = toolCalls;
+      for (const one of calls) {
+        this.cutOff.set(one.call.id, one);
+        if (!isAnswered(one)) this.open.set(one.call.id, one.seq);
+      }
+    }
+    return rounds.length;
+  }
+
+  /** The calls at the end of the restored conversation that still need an answer. Given once. */
+  takeUnanswered(): LoopToolCall[] | undefined {
+    const calls = this.unanswered;
+    this.unanswered = undefined;
+    return calls;
+  }
+
+  /** A call of the round that the run was cut off in, when it has its result. */
+  resultBefore(id: string): RunToolCall | undefined {
+    const earlier = this.cutOff.get(id);
+    return earlier && doneOf(earlier);
+  }
+
+  /**
+   * What the model reads when the tool was at work as the run was cut off, and must not run again: it
+   * may have done its work. It runs again when it says that it can, or says nothing and has the name of
+   * one that only reads. (`isReadOnlyToolName` alone, which Python asks here, says yes to `pay`.)
+   */
+  refusal(id: string, name: string, tool: unknown): string | undefined {
+    if (!this.cutOff.get(id)?.begun) return undefined;
+    const safe = (tool as { restartSafe?: unknown } | undefined)?.restartSafe ?? (isReadTool(name) && isReadOnlyToolName(name));
+    if (safe === true) return undefined;
+    const { message, errorType } = new ToolNotRestartSafeError(name);
+    return JSON.stringify({ error: message, error_type: errorType, not_safely_resumable: true, restart_safe: false });
+  }
+
+  /** The answer, when the run was cut off after its turn was saved in the `db` of the agent. */
+  async savedAnswer(db: DbAdapter, sessionId: string): Promise<string | undefined> {
+    if (!this.resumed) return undefined;
+    const rows = await db.getMessages(sessionId).catch(() => []);
+    const last = rows.filter(({ id }) => String(id).startsWith(this.rowId(''))).pop();
+    return last?.role === 'assistant' && !(last.toolCalls as unknown[] | undefined)?.length ? last.content ?? undefined : undefined;
+  }
+
+  /** The id of a message of this run in the `db`, the same after a resume, so that it is not kept twice. */
+  rowId(at: number | ''): string {
+    return `durable:${this.runId}:${at}`;
+  }
+
   /** The model wants these tools. Written before the first of them is looked at. */
   async decided(text: unknown, calls: readonly LoopToolCall[]): Promise<void> {
+    // The round that the run was cut off in.
+    if (this.open.size) return;
+    this.cutOff.clear();
     const { round } = this;
     const events = calls.map((call, at) => {
       this.open.set(call.id, this.seq + at);
@@ -96,12 +234,15 @@ export class DurableRun {
 
   /** The tool begins now. */
   async begins({ id, name, args }: { id: string; name: string; args: unknown }): Promise<DurableCall> {
+    const late = () => { if (this.over) throw new Error(`The run was over before the tool "${name}" began.`); };
+    late();
     const seq = this.open.get(id)!;
-    const idempotencyKey = `${this.runId}:${seq}:${name}`;
+    const begun = this.cutOff.get(id)?.begun;
+    const idempotencyKey = String(begun?.idempotency_key ?? `${this.runId}:${seq}:${name}`);
     await this.write(`so the tool "${name}" was not run`,
-      () => this.journal.append(this.event(seq, 'tool_call', { name, args, tool_call_id: id, idempotency_key: idempotencyKey }), true));
-    if (this.over) throw new Error(`The run was over before the tool "${name}" began.`);
-    return { runId: this.runId, idempotencyKey };
+      () => this.journal.append(this.event(seq, 'tool_call', { name, args, tool_call_id: id, idempotency_key: idempotencyKey }), !begun));
+    late();
+    return { runId: this.runId, idempotencyKey, ...(begun && { resumed: true }) };
   }
 
   /** The call has its result, also when it was refused or failed: `result` is the text that the model reads. */
@@ -145,9 +286,9 @@ export class DurableRun {
   }
 
   /** `work`, or an error that ends the run, because the next step must not be taken. */
-  private async write(consequence: string, work: () => Promise<void>): Promise<void> {
+  private async write<T>(consequence: string, work: () => Promise<T>): Promise<T> {
     try {
-      await work();
+      return await work();
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // Python does not know the lock of a run.
@@ -157,4 +298,40 @@ export class DurableRun {
       });
     }
   }
+}
+
+const isAnswered = ({ result }: EarlierCall): boolean => result !== undefined;
+
+function doneOf({ call, begun, result, ok }: EarlierCall): RunToolCall | undefined {
+  if (result === undefined) return undefined;
+  // Of a call through the tool search, `begun` has the tool inside it.
+  return { callId: call.id, name: String(begun?.name ?? call.function.name), args: (begun?.args ?? {}) as RunToolCall['args'], ok, output: result };
+}
+
+/**
+ * The rounds of a run, from its rows. Only the last one has calls without a result. Python notes
+ * no round, so there each call is one of its own; those without a result are put together.
+ */
+function roundsOf(events: readonly JournalEvent[]): EarlierRound[] {
+  const rowOf = (kind: JournalKind) => new Map(events.filter((event) => event.kind === kind).map(({ seq, payload }) => [seq, payload]));
+  const [begun, results] = [rowOf('tool_call'), rowOf('tool_result')];
+  const rounds: EarlierRound[] = [];
+  for (const [seq, { message, round }] of rowOf('model_decision')) {
+    const { content: text, tool_calls: [call] = [] } = (message ?? {}) as LoopMessage;
+    if (!call?.function) continue;
+    const answered = results.get(seq);
+    const one: EarlierCall = {
+      seq, call, begun: begun.get(seq), ok: answered?.ok !== false,
+      ...(answered && { result: typeof answered.result === 'string' ? answered.result : JSON.stringify(answered.result ?? null) }),
+    };
+    const last = rounds[rounds.length - 1];
+    if (last && round !== undefined && last.round === round) last.calls.push(one);
+    else rounds.push({ round, text, calls: [one] });
+  }
+  const done = rounds.filter(({ calls }) => calls.every(isAnswered));
+  const open = rounds.filter((round) => !done.includes(round));
+  if (open.length < 2) return [...done, ...open];
+  const calls = open.flatMap((round) => round.calls);
+  const own = withOwnIds(calls.map(({ call }) => call));
+  return [...done, { ...open[0], calls: calls.map((one, at) => ({ ...one, call: own[at] })) }];
 }

@@ -138,9 +138,9 @@ export interface AgentOptions {
   /** Saved messages to load at most. Default: 100. */
   historyLimit?: number;
   /**
-   * Write each step of a run to a file before it is acted on, so that the program can see after a crash which tools
-   * ran. The file holds the prompt, the tool arguments and the tool results. `agent.lastDurableRunId` is the id of the
-   * latest run. Needs Node.js. Default: `false`.
+   * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
+   * The file holds the prompt, the tool arguments and the tool results. `agent.lastDurableRunId` is the id of the latest
+   * run. Needs Node.js. Default: `false`.
    */
   durable?: boolean;
   /** The file of `durable`, which {@link RunJournal} reads. Default: `~/.praisonai/runs/journal.db`. */
@@ -346,6 +346,20 @@ export interface RunOptions {
   taskDescription?: string;
   /** Id of the task, for hooks and `getTaskContext()`. Default: none. */
   taskId?: string;
+  /**
+   * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The prompt has to
+   * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
+   * a `tool({ restartSafe: true })`, or says nothing and its name says that it only reads (`get_…`, `read_…`, `list_…`);
+   * else the model is told that nobody knows whether it did its work. Turns `durable` on for this call. Default: none.
+   *
+   * @example
+   * const journal = new RunJournal();
+   * for (const id of await journal.interruptedRuns()) {
+   *   const { agent: name, task } = (await journal.runMeta(id))!;
+   *   if (name === agent.name) await agent.start(task, { resumeRunId: id });
+   * }
+   */
+  resumeRunId?: string;
   /** Settings for the managed runtime of `runOn` or `backend`. Default: none; without one nothing reads it. */
   config?: Record<string, unknown>;
   /** `true` gives a `RunOutcome` in place of the answer. For `run()`, `start()` and `chat()`: see {@link AgentRunOptions}. */

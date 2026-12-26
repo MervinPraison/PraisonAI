@@ -12,6 +12,14 @@ What changed in each release of the `praisonai` npm package.
   `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
   `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
   not run and the run ends with an error that says so. Only Node.js.
+- A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
+  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
+  it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
+  nothing and its name begins like that of a reader (`get_…`, `read_…`, `list_…`); else the model is told that
+  nobody knows whether it did its work. Of two programs that resume one run, one gets it. A turn with a
+  `sessionId` or a `db` is not saved twice.
+- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
+  goes on with one.
 
 ## 1.14.0 (December 2026)
 
