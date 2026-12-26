@@ -354,10 +354,19 @@ def _imap_connect(readonly: bool = True, folder: str = "INBOX"):
     email_addr, password, imap_server, imap_port = _get_imap_config()
     mail = imaplib.IMAP4_SSL(imap_server, imap_port)
     mail.login(email_addr, password)
-    # imaplib sends the name as is: quote it so "Sent Items" stays one argument.
-    status, _ = mail.select(_imap_quote(folder), readonly=readonly)
+    # imaplib sends the name as is and only accepts ASCII: encode it as
+    # modified UTF-7 and quote it so "Sent Items" or "Envoyés" stays one argument.
+    status, _ = mail.select(_imap_quote(_imap_utf7_encode(folder)), readonly=readonly)
     if status != "OK":
-        mail.logout()
+        try:
+            mail.logout()
+        except Exception:
+            # The server may already have dropped us; keep the folder error.
+            logger.debug("IMAP logout failed after select error", exc_info=True)
+            try:
+                mail.shutdown()
+            except Exception:
+                logger.debug("IMAP shutdown failed after logout error", exc_info=True)
         raise ValueError(f"Could not open mailbox folder: {folder}")
     return mail, email_addr
 
@@ -541,6 +550,30 @@ def _imap_sanitize(value: str) -> str:
     if any(c in value for c in "\r\n\x00"):
         raise ValueError("Invalid IMAP search value")
     return value
+
+
+def _imap_utf7_encode(name: str) -> str:
+    """Encode a mailbox name as IMAP modified UTF-7 (RFC 3501 section 5.1.3)."""
+    import base64
+
+    out = []
+    pending = []
+
+    def flush():
+        if pending:
+            raw = "".join(pending).encode("utf-16-be")
+            b64 = base64.b64encode(raw).decode("ascii").rstrip("=").replace("/", ",")
+            out.append(f"&{b64}-")
+            pending.clear()
+
+    for ch in name:
+        if 0x20 <= ord(ch) <= 0x7E:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            pending.append(ch)
+    flush()
+    return "".join(out)
 
 
 def _imap_quote(value: str) -> str:
@@ -945,7 +978,8 @@ def smtp_read_inbox(limit: int = 10, folder: str = "INBOX") -> str:
 
     Args:
         limit: Maximum number of emails to return (default 10)
-        folder: Mailbox folder to read from (default INBOX)
+        folder: Mailbox folder to read from (default INBOX). Pass the name as
+            shown in the mail client; non-ASCII names are encoded for IMAP.
 
     Returns:
         Summary of recent emails with sender, subject, and preview

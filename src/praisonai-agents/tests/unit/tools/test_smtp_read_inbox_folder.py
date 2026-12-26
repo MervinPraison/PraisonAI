@@ -20,7 +20,7 @@ class _FakeIMAP:
 
     def select(self, mailbox="INBOX", readonly=False):
         type(self).selected.append(mailbox)
-        if mailbox.strip('"') not in ("INBOX", "Sent Items"):
+        if mailbox.strip('"') not in ("INBOX", "Sent Items", "Envoy&AOk-s"):
             return "NO", [b"Mailbox does not exist"]
         return "OK", [b"1"]
 
@@ -56,5 +56,26 @@ def test_default_folder_is_inbox(fake_imap):
 
 
 def test_missing_folder_is_reported(fake_imap):
+    result = email_tools.smtp_read_inbox(folder="Nope")
+    assert result == "Could not open mailbox folder: Nope"
+
+
+def test_non_ascii_folder_is_sent_as_modified_utf7(fake_imap):
+    result = email_tools.smtp_read_inbox(folder="Envoyés")
+    assert fake_imap.selected == ['"Envoy&AOk-s"']
+    assert "Subject: Hello" in result
+
+
+def test_ampersand_in_folder_is_escaped(fake_imap):
+    email_tools.smtp_read_inbox(folder="R&D")
+    assert fake_imap.selected == ['"R&-D"']
+
+
+def test_folder_error_survives_failed_logout(fake_imap, monkeypatch):
+    def broken_logout(self):
+        raise imaplib.IMAP4.abort("socket error: EOF")
+
+    monkeypatch.setattr(fake_imap, "logout", broken_logout)
+    monkeypatch.setattr(fake_imap, "shutdown", lambda self: None, raising=False)
     result = email_tools.smtp_read_inbox(folder="Nope")
     assert result == "Could not open mailbox folder: Nope"
