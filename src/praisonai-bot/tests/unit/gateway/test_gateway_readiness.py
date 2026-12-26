@@ -162,15 +162,75 @@ def test_loop_delay_measured_without_watchdog():
 
     gw = _make_gateway()
     assert gw._watchdog is None
+    gw._is_running = True
 
     async def scenario():
         assert gw._loop_delay_ms() == 0.0  # starts the sampler
         await asyncio.sleep(0.15)  # let a tick land
         time.sleep(0.3)  # stall the loop past the next tick
         await asyncio.sleep(0.05)
-        return gw._loop_delay_ms()
+        delay = gw._loop_delay_ms()
+        gw._stop_runtime_vitals()
+        return delay
 
     assert asyncio.run(scenario()) > 100.0
+
+
+def test_loop_lag_sampler_single_and_cancelled_on_stop():
+    """Repeated probe reads reuse one sampler; stop cancels it."""
+    gw = _make_gateway()
+
+    async def scenario():
+        # Not running yet: a probe must not start a sampler that outlives us.
+        gw._loop_delay_ms()
+        assert gw._loop_lag_handle is None
+        gw._is_running = True
+        handles = set()
+        for _ in range(20):
+            gw._loop_delay_ms()
+            handles.add(gw._loop_lag_handle)
+        assert len(handles) == 1  # no duplicate timers per read
+        handle = gw._loop_lag_handle
+        gw._is_running = False
+        await gw.stop()  # not-running stop still tears the sampler down
+        assert handle.cancelled()
+        assert gw._loop_lag_handle is None
+        assert gw._loop_lag_samples == []
+        # A later start can create a fresh sampler.
+        gw._is_running = True
+        gw._loop_delay_ms()
+        assert gw._loop_lag_handle is not None
+        assert gw._loop_lag_handle is not handle
+        gw._stop_runtime_vitals()
+
+    asyncio.run(scenario())
+
+
+def test_loop_busy_requires_sustained_lag():
+    """One spike never reports busy; a full window >= 500 ms does."""
+    from types import SimpleNamespace
+
+    gw = _make_gateway()
+    gw._watchdog = SimpleNamespace(last_lag_ms=600.0)
+    assert gw._loop_busy() is False  # single sample
+    assert gw._loop_busy() is False  # same ack re-read, not a new sample
+    gw._watchdog.last_lag_ms = 601.0
+    assert gw._loop_busy() is False  # window not full yet
+    gw._watchdog.last_lag_ms = 602.0
+    assert gw._loop_busy() is True  # sustained across the window
+    gw._watchdog.last_lag_ms = 10.0
+    assert gw._loop_busy() is False  # one healthy sample clears it
+
+
+def test_cpu_baseline_seeded_by_first_health_read():
+    """Without a /metrics scrape, /health must still seed the baseline."""
+    gw = _make_gateway()
+    assert gw._cpu_sample is None
+    assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0  # seeds, no window yet
+    seeded = gw._cpu_sample
+    assert seeded is not None
+    gw._runtime_vitals()
+    assert gw._cpu_sample == seeded  # later reads do not move it
 
 
 def test_cpu_baseline_only_advances_on_metrics_scrape():
@@ -249,6 +309,13 @@ def test_ready_degraded_response_over_http():
     client = _ready_client(gw)
     gw._watchdog = SimpleNamespace(last_lag_ms=500.0)
     with client:
+        # A single lag sample is a spike, not sustained busy.
+        resp = client.get("/ready")
+        assert resp.status_code == 200
+        assert "degraded" not in resp.json()
+        gw._watchdog.last_lag_ms = 501.0
+        client.get("/ready")
+        gw._watchdog.last_lag_ms = 502.0
         resp = client.get("/ready")
         assert resp.status_code == 200
         body = resp.json()
@@ -285,6 +352,9 @@ if __name__ == "__main__":
     test_runtime_vitals_report_cpu_and_loop_delay()
     test_runtime_vitals_nonzero_watchdog_delay_and_cpu()
     test_loop_delay_measured_without_watchdog()
+    test_loop_lag_sampler_single_and_cancelled_on_stop()
+    test_loop_busy_requires_sustained_lag()
+    test_cpu_baseline_seeded_by_first_health_read()
     test_cpu_baseline_only_advances_on_metrics_scrape()
     test_metrics_snapshot_exposes_saturation_gauges()
     test_health_includes_runtime_vitals()

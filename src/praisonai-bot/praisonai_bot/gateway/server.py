@@ -1621,6 +1621,15 @@ class WebSocketGateway:
         # serving loop only when a ``gateway.watchdog`` block (or the CLI
         # ``--watchdog`` flag) enables it; ``None`` means zero cost.
         self._watchdog = None
+        # Issue #8522: runtime saturation vitals state. The loop-lag sampler
+        # only runs while the gateway is running and is cancelled on every
+        # shutdown path; ``_loop_lag_samples`` holds the last few lag samples
+        # (watchdog or sampler) for the sustained-lag readiness check.
+        self._loop_lag_handle: Optional[asyncio.TimerHandle] = None
+        self._loop_lag_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_lag_ms = 0.0
+        self._loop_lag_samples: List[float] = []
+        self._cpu_sample: Optional[Tuple[float, float]] = None
         # Issue #6123: systemd READY=1/WATCHDOG=1 notifier; only started when
         # running under a ``Type=notify`` unit (``$NOTIFY_SOCKET`` set).
         self._sd_notify_task: Optional[asyncio.Task] = None
@@ -2051,12 +2060,12 @@ class WebSocketGateway:
             # balancer backs off briefly instead of flapping to the watchdog.
             if not failing:
                 try:
-                    # Delay only: a public probe must not touch the CPU
-                    # measurement baseline used by the metrics scrape.
-                    delay_ms = self._loop_delay_ms()
+                    # Sustained delay only: a public probe must not touch
+                    # the CPU measurement baseline used by the metrics scrape.
+                    busy = self._loop_busy()
                 except Exception:  # pragma: no cover — defensive
-                    delay_ms = 0.0
-                if delay_ms >= 500.0:
+                    busy = False
+                if busy:
                     payload["degraded"] = ["event-loop-busy"]
                     payload["retry_after"] = 2
             return JSONResponse(
@@ -3534,6 +3543,7 @@ class WebSocketGateway:
             await self._server.serve()
         finally:
             self._disarm_watchdog()
+            self._stop_runtime_vitals()
             if self._hook_coalescer is not None:
                 # SIGTERM can unwind serve() without ever calling stop().
                 own_deadline = self._watchdog is not None and not self._watchdog.deadline_armed
@@ -4698,6 +4708,7 @@ class WebSocketGateway:
                 configured; otherwise this is a plain no-op.
         """
         if not self._is_running:
+            self._stop_runtime_vitals()
             return
 
         # Issue #5079: arm a wall-clock shutdown deadline so a teardown step
@@ -4762,6 +4773,7 @@ class WebSocketGateway:
         # Issue #3410: a deliberate stop is not a wedge — disarm the liveness
         # watchdog so it never hard-exits the process during graceful shutdown.
         self._disarm_watchdog()
+        self._stop_runtime_vitals()
 
         # Issue #2798/#3911: stop the connection-liveness heartbeat/reaper.
         await self._cancel_liveness_task()
@@ -9076,43 +9088,94 @@ class WebSocketGateway:
         watchdog = getattr(self, "_watchdog", None)
         if watchdog is not None:
             try:
-                return max(0.0, float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0))
+                lag_ms = max(0.0, float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0))
             except Exception:  # pragma: no cover — defensive
                 return 0.0
+            # Record each distinct watchdog sample once; repeated probe
+            # reads of the same ack must not fake a sustained window.
+            samples = getattr(self, "_loop_lag_samples", None)
+            if samples is None or not samples or samples[-1] != lag_ms:
+                self._record_lag_sample(lag_ms)
+            return lag_ms
         self._ensure_loop_lag_sampler()
         try:
             return max(0.0, float(getattr(self, "_loop_lag_ms", 0.0) or 0.0))
         except Exception:  # pragma: no cover — defensive
             return 0.0
 
+    def _record_lag_sample(self, lag_ms: float) -> None:
+        """Keep the last few lag samples for the sustained-lag check."""
+        samples = getattr(self, "_loop_lag_samples", None)
+        if samples is None:
+            samples = self._loop_lag_samples = []
+        samples.append(lag_ms)
+        del samples[:-3]
+
+    def _loop_busy(self) -> bool:
+        """True only under sustained lag: every recent sample >= 500 ms.
+
+        One delayed probe ack must not flap /ready to degraded; the
+        window must be full, so a single spike never reports busy.
+        """
+        self._loop_delay_ms()  # refresh/record the latest sample
+        samples = getattr(self, "_loop_lag_samples", [])
+        return len(samples) >= 3 and all(s >= 500.0 for s in samples)
+
     def _ensure_loop_lag_sampler(self) -> None:
         """Start the periodic loop-lag tick if not already running."""
+        if not getattr(self, "_is_running", False):
+            return  # never outlive (or precede) the running gateway
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # sync caller outside the loop; nothing to measure yet
         handle = getattr(self, "_loop_lag_handle", None)
         if handle is not None and not handle.cancelled():
-            try:
-                if handle.get_loop() is loop:
-                    return
-            except Exception:  # pragma: no cover — defensive
-                pass
+            # TimerHandle has no get_loop(); compare the stored owner.
+            if getattr(self, "_loop_lag_loop", None) is loop:
+                return
+            handle.cancel()  # stale sampler on a previous loop
+            self._loop_lag_samples = []
         interval = 0.1
 
         def _tick(expected: float) -> None:
+            if getattr(self, "_loop_lag_loop", None) is not loop or not getattr(
+                self, "_is_running", False
+            ):
+                self._loop_lag_handle = None
+                self._loop_lag_loop = None
+                return
             now = time.monotonic()
             self._loop_lag_ms = max(0.0, (now - expected) * 1000.0)
+            self._record_lag_sample(self._loop_lag_ms)
             try:
                 self._loop_lag_handle = loop.call_later(
                     interval, _tick, now + interval
                 )
             except RuntimeError:  # loop closed between ticks
                 self._loop_lag_handle = None
+                self._loop_lag_loop = None
 
+        self._loop_lag_loop = loop
         self._loop_lag_handle = loop.call_later(
             interval, _tick, time.monotonic() + interval
         )
+
+    def _stop_runtime_vitals(self) -> None:
+        """Cancel the lag sampler and reset vitals state (issue #8522).
+
+        Called from both shutdown paths so the sampler never keeps a
+        stopped gateway alive on a shared loop, and a later start
+        re-seeds the CPU baseline instead of spanning the downtime.
+        """
+        handle = getattr(self, "_loop_lag_handle", None)
+        if handle is not None:
+            handle.cancel()
+        self._loop_lag_handle = None
+        self._loop_lag_loop = None
+        self._loop_lag_ms = 0.0
+        self._loop_lag_samples = []
+        self._cpu_sample = None
 
     def _runtime_vitals(self, advance_cpu: bool = False) -> Dict[str, Any]:
         """Sample runtime saturation vitals (issue #8522).
@@ -9121,9 +9184,10 @@ class WebSocketGateway:
         sample (1.0 = one fully busy core, may exceed 1.0 across
         threads). Only the authorized metrics scrape passes
         ``advance_cpu=True`` to move the baseline; /health and /ready
-        reads are read-only so public probe callers cannot reset the
-        measurement window. Before the first scrape there is no baseline
-        and the ratio reports 0.0. Never raises.
+        reads never move an existing baseline, so public probe callers
+        cannot reset the measurement window. The first read of any kind
+        seeds the baseline, otherwise /health would report 0.0 until
+        someone scrapes /metrics. Never raises.
         """
         delay_ms = self._loop_delay_ms()
         ratio = 0.0
@@ -9131,7 +9195,7 @@ class WebSocketGateway:
             now_wall = time.monotonic()
             now_cpu = time.process_time()
             prev = getattr(self, "_cpu_sample", None)
-            if advance_cpu:
+            if advance_cpu or prev is None:
                 self._cpu_sample = (now_wall, now_cpu)
             if prev is not None:
                 wall_delta = now_wall - prev[0]
