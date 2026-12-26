@@ -84,6 +84,8 @@ export class DurableTeam extends DurableRun {
   private stepsEnded = 0;
   /** The steps at work. */
   private readonly working = new Set<Step>();
+  /** The latest question to the manager or the planner. */
+  private asked?: Step;
   private stateNumber = 0;
   private stateWritten = '{}';
   private readonly warned = new Set<string>();
@@ -175,12 +177,17 @@ export class DurableTeam extends DurableRun {
 
   /** One question to the manager or the planner, which is not asked again for what it said before. */
   coordinate = async (agent: Agent, prompt: string, ask: (options?: AgentChatOptions) => Promise<string>): Promise<string> => {
-    const step = await this.step(agent.name, prompt);
+    const step = this.asked = await this.step(agent.name, prompt);
     const before = step.now?.answer;
     if (before === undefined) return step.turn(agent, prompt, 0, 0, undefined, (_, options) => ask(options));
     // The next question goes on from here.
     agent['messages'].push({ role: 'user', content: prompt }, { role: 'assistant', content: before });
     return before;
+  };
+
+  /** The last answer to {@link coordinate} ended the run. Kept, it would do so each time that the run goes on. */
+  unusable = async (): Promise<void> => {
+    await this.asked?.forget();
   };
 
   // ------------------------------------------------------------------ for a step
@@ -318,6 +325,12 @@ export class Step {
     }
     await this.write(`so the run ends here: the answer of the task "${name}" is not on the disk`);
     return now.answer;
+  }
+
+  /** The next process asks again. */
+  forget(): Promise<void> {
+    this.now = undefined;
+    return this.write(`so "${this.name}" is not asked again when the run goes on`);
   }
 
   /** Nothing of the turn is written any more. */

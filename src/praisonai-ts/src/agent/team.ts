@@ -1495,6 +1495,7 @@ export class AgentTeam extends TeamState {
       agentNames,
       onManagerUsage: (name, usage) => this.countCoordinator(name, usage),
       coordinate: this._run.durable?.coordinate,
+      unusable: this._run.durable?.unusable,
       snapshot: (): ManagerTaskView[] => this.tasks.map((task, index) => ({
         task_id: index,
         name: task.name,

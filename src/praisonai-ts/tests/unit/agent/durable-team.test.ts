@@ -236,6 +236,20 @@ it('keeps the answers in the shared context also of tasks with one name', async 
   expect(JSON.stringify(last.requests[0].messages)).toContain('Here is the input: one\\n\\ntwo');
 });
 
+it('asks the manager again whose last answer could not be used', async () => {
+  const team = (script: Parameters<typeof mockModel>[0]) => {
+    const managerLlm = mockModel(script);
+    return { managerLlm, team: make([agent('A', ['one'])], { process: 'hierarchical', managerLlm }) };
+  };
+  for (const bad of [['?'], Array(4).fill('{"task_id":7,"agent_name":"A","action":"execute"}')]) {
+    const { team: first } = team(bad);
+    await expect(first.start('Go')).rejects.toThrow('The manager of the team failed');
+    const { team: second, managerLlm } = team(['{"task_id":0,"agent_name":"A","action":"execute"}']);
+    expect(await second.start('Go', { resumeRunId: first.lastDurableRunId })).toEqual(['one']);
+    expect(managerLlm.requests).toHaveLength(1);
+  }
+});
+
 it('is cancelled while the journal is opened', async () => {
   const stop = new AbortController();
   const team = make([agent('A', [])]);
