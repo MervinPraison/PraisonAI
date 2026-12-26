@@ -2608,11 +2608,12 @@ Respond with ONLY a valid JSON tool call in this format:
         if (params.get("stream") and "stream_options" not in params
                 and self._stream_usage_supported(params.get("model", self.model), params.get("custom_llm_provider"))):
             params["stream_options"] = {"include_usage": True}
-        # DeepSeek refuses a tool turn without its reasoning; other providers refuse the field.
-        if "deepseek" in str(params.get("model", self.model)).lower():
+        # With tools, DeepSeek refuses an earlier answer without its reasoning. Other providers refuse
+        # the field. A space stands for reasoning that was not kept, as LiteLLM does it.
+        if params.get("tools") and "deepseek" in str(params.get("model", self.model)).lower():
             params["messages"] = [
-                {**m, "reasoning_content": m["_reasoning_content"]}
-                if isinstance(m, dict) and m.get("_reasoning_content") else m
+                {**m, "reasoning_content": m.get("_reasoning_content") or m.get("reasoning_content") or " "}
+                if isinstance(m, dict) and m.get("role") == "assistant" else m
                 for m in params.get("messages") or ()]
         return complete(**_drop_private_keys(params))
 

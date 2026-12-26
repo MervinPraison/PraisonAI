@@ -26,8 +26,8 @@ class _ThinkingServer(BaseHTTPRequestHandler):
         for message in body["messages"]:
             rounds = {"user": 0, "tool": rounds + 1}.get(message["role"], rounds)
         turns = [m for m in body["messages"] if m.get("tool_calls")]
-        if self.server.strict and any(
-                m.get("reasoning_content") != f"thought {m['tool_calls'][0]['id']}" for m in turns):
+        answers = [m for m in body["messages"] if m["role"] == "assistant"]
+        if self.server.strict and not all(m.get("reasoning_content") for m in answers):
             return self._send(400, "application/json", json.dumps({"error": {
                 "message": "The reasoning_content in the thinking mode must be passed back to the API.",
                 "type": "invalid_request_error"}}))
@@ -77,13 +77,18 @@ def server(tmp_path, monkeypatch):
     httpd.server_close()
 
 
-def _agent(server, model):
+def _reasoning(server):
+    """What the last request sent back, one entry for each assistant message."""
+    return [m.get("reasoning_content") for m in server.seen[-1]["messages"] if m["role"] == "assistant"]
+
+
+def _agent(server, model, **options):
     def lookup(key: str) -> str:
         """Look up a key."""
         return f"value of {key}"
 
     return Agent(name="a", instructions="Use the tool.", tools=[lookup], llm={
-        "model": model, "api_key": "k", "base_url": f"http://127.0.0.1:{server.server_port}", "max_retries": 0})
+        "model": model, "api_key": "k", "base_url": f"http://127.0.0.1:{server.server_port}", "max_retries": 0}, **options)
 
 
 ASK = {
@@ -100,19 +105,29 @@ ASK = {
 def test_the_reasoning_of_a_tool_turn_goes_back_to_deepseek(server, way):
     assert ASK[way](_agent(server, "deepseek/deepseek-flash")) == "done"
     assert len(server.seen) == 3
+    assert _reasoning(server) == ["thought call0", "thought call1"]
 
 
 def test_the_stream_that_cannot_carry_tools_sends_it_too(server, monkeypatch):
     agent = _agent(server, "deepseek/deepseek-flash")
     monkeypatch.setattr(agent.llm_instance, "_supports_streaming_tools", lambda: False)
     assert "".join(agent.start("go", stream=True)) == "done"
+    assert _reasoning(server) == ["thought call0", "thought call1"]
 
 
 def test_the_next_question_sends_the_reasoning_of_earlier_tool_turns(server):
-    agent = _agent(server, "deepseek/deepseek-flash")
+    agent = _agent(server, "together_ai/deepseek-ai/DeepSeek-V4.1-Flash")
     assert agent.chat("go", stream=False) == "done"
     assert agent.chat("again", stream=False) == "done"
-    assert sum("reasoning_content" in m for m in server.seen[-1]["messages"]) == 4
+    # The history keeps no reasoning of a final answer: a space takes its place.
+    assert _reasoning(server) == ["thought call0", "thought call1", " ", "thought call2", "thought call3"]
+
+
+def test_a_resumed_session_can_go_on(server):
+    for question in ("go", "again"):
+        agent = _agent(server, "deepseek/deepseek-flash", memory={"session_id": "s1"})
+        assert agent.chat(question, stream=False) == "done"
+    assert any(m.get("content") == "go" for m in server.seen[-1]["messages"])
 
 
 @pytest.mark.parametrize("way", ["chat", "start, streamed"])
