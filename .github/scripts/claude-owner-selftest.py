@@ -72,7 +72,9 @@ elif args[1].endswith("/pulls/17"):
         print(json.dumps({
             "state": os.environ.get("PR_STATE", "open"),
             "head": {"sha": head, "ref": os.environ.get("PR_HEAD_REF", "contributor"), "repo": head_repo},
-            "base": {"sha": os.environ.get("PR_BASE", os.environ["GITHUB_SHA"]), "ref": "main"},
+            "base": {"sha": os.environ.get("PR_BASE", os.environ["GITHUB_SHA"]),
+                     "ref": os.environ.get("PR_BASE_REF", "main")},
+            "draft": bool(os.environ.get("PR_DRAFT")),
         }))
 elif args[1].endswith("/issues/17"):
     state = os.environ.get("ISSUE_STATE", "open")
@@ -659,11 +661,18 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("skip=true", out_path.read_text())
         self.assertFalse((self.handoff / "prompt").read_text().count("--- PR diff ---"))
 
+        for changed in ({"PR_HEAD_REPO": "MervinPraison/PraisonAI"}, {"PR_DRAFT": "1"}, {"PR_BASE_REF": "release"}):
+            out_path.write_text("")
+            self.run_handler("review-pr", "prepare", EXPECTED_HEAD=self.pr_head,
+                             **{"PR_HEAD_REPO": "outsider/PraisonAI", **changed})
+            self.assertIn("skip=true", out_path.read_text())
+
         def skipped(commit, login="github-actions[bot]"):
             out_path.write_text("")
             reviews = [{"user": {"login": login}, "commit_id": commit,
                         "body": f"<!-- claude-owner-review:42:{self.pr_head} -->"}]
-            self.run_handler("review-pr", "prepare", EXPECTED_HEAD=self.pr_head, GH_REVIEWS=json.dumps(reviews))
+            self.run_handler("review-pr", "prepare", EXPECTED_HEAD=self.pr_head,
+                             PR_HEAD_REPO="outsider/PraisonAI", GH_REVIEWS=json.dumps(reviews))
             return "skip=true" in out_path.read_text()
 
         self.assertTrue(skipped(self.pr_head))
@@ -792,7 +801,10 @@ else:
     elif "/reviews?" in path:
         data = os.environ.get("REVIEWS", "[]")
     else:
-        data = json.dumps({"user": {"login": json.loads(os.environ["AUTHORS"])[path.split("/")[-1]]}})
+        author = json.loads(os.environ["AUTHORS"]).get(path.split("/")[-1])
+        if not author:
+            raise SystemExit(1)  # A hidden pull request answers 404.
+        data = json.dumps({"user": {"login": author}})
     subprocess.run(["jq", "-cr", args[-1]], input=data, text=True, check=True)
 """
 
@@ -856,8 +868,9 @@ else:
         old = "a" * 40
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, old)]), [1])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, old, None)]), [])
-        self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")]), [1])
-        self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")] * 2), [])
+        for days_ago, count, expected in ((0, 1, []), (0.2, 1, []), (0.3, 1, [1]), (1, 2, [])):
+            failed = [self.run_record(1, conclusion="failure", days_ago=days_ago)] * count
+            self.assertEqual(self.started([self.pull(1)], failed), expected)
         # Only a posted review counts: a run that was skipped is green as well.
         def review(sha, login="github-actions[bot]", body="<!-- claude-owner-review:1:x -->"):
             return json.dumps([{"id": 1, "user": {"login": login}, "commit_id": sha, "body": body}])
@@ -865,7 +878,7 @@ else:
         now = format(1, "040x")
         self.assertEqual(self.started([self.pull(1)], REVIEWS=review(now)), [])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1)], REVIEWS=review(now)), [])
-        self.assertEqual(self.started([self.pull(1)], [self.run_record(1)]), [1])
+        self.assertEqual(self.started([self.pull(1)], [self.run_record(1, days_ago=1)]), [1])
         with self.assertRaises(subprocess.CalledProcessError):
             self.started([self.pull(1)], total=1000)
         for other in (review(old), review(now, login="outsider"), review(now, body="Another bot")):
@@ -886,6 +899,7 @@ else:
         closed = [self.run_record(900 + n) for n in range(6)]
         authors = {900 + n: "busy" for n in range(6)}
         self.assertEqual(self.started([self.pull(1, "busy"), self.pull(2, "new")], closed, authors), [2])
+        self.assertEqual(self.started([self.pull(2, "new")], closed, {900: "busy"}), [2])
         used = [self.run_record(900 + n) for n in range(28)]
         self.assertEqual(self.started(many, used), [1, 2])
         yesterday = [self.run_record(900 + n, days_ago=1) for n in range(28)]

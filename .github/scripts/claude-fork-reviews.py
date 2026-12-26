@@ -14,7 +14,8 @@ import subprocess
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 HISTORY_DAYS = 14
-MAX_ATTEMPTS = 2  # A commit without a posted review is tried once more.
+MAX_ATTEMPTS = 2  # A commit without a posted review is tried once more,
+RETRY_HOURS = 6  # but not at once, so that a short outage can't use up both.
 MAX_STARTS = 5  # Per timer run, so that a backlog does not hold up other jobs.
 BOT = "github-actions[bot]"
 # The run-name of claude.yml. The commit is only named in runs of this timer.
@@ -61,7 +62,8 @@ def main():
         " | .workflow_runs[] | {title: .display_title, actor: .actor.login, status, conclusion,"
         " created: .created_at}")
 
-    attempts, busy, used_today = Counter(), set(), Counter()
+    retry_after = (now - timedelta(hours=RETRY_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    attempts, recent, busy, used_today = Counter(), set(), set(), Counter()
     for run in runs:
         match = TITLE.fullmatch(run["title"])
         if not match:
@@ -74,6 +76,8 @@ def main():
         if run["actor"] != BOT or not sha:
             continue
         attempts[number, sha] += 1
+        if run["created"] > retry_after:
+            recent.add((number, sha))
         if run["created"].startswith(today):
             used_today[number] += 1
 
@@ -83,14 +87,18 @@ def main():
     by_author = Counter()
     for number, used in used_today.items():
         if number not in authors:
-            [authors[number]] = gh_lines(f"repos/{REPO}/pulls/{number}", ".user.login | tojson")
+            try:
+                [authors[number]] = gh_lines(f"repos/{REPO}/pulls/{number}", ".user.login | tojson")
+            except subprocess.CalledProcessError:
+                # GitHub hides pull requests of removed accounts. They count only in total.
+                authors[number] = None
         by_author[authors[number]] += used
 
     # Pull requests with the fewest reviews today go first, then the oldest.
     for pull in sorted(pulls, key=lambda pull: (used_today[pull["number"]], pull["number"])):
         number, sha, author = pull["number"], pull["sha"], pull["author"]
         key = number, sha
-        if number in busy or attempts[key] >= MAX_ATTEMPTS:
+        if number in busy or key in recent or attempts[key] >= MAX_ATTEMPTS:
             continue
         if total >= max_daily:
             print(f"Daily limit of {max_daily} fork reviews reached. The rest waits.")

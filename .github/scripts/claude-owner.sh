@@ -191,6 +191,11 @@ PROMPT
         skip_automatic_run "PR #$number moved to $head_sha. The next timer run reviews the new commit."
         return
       fi
+      if [[ -n "${EXPECTED_HEAD:-}" ]] && ! jq -e --arg repo "$repo" \
+        '.draft != true and .base.ref == "main" and .head.repo.full_name != $repo' <<< "$pr" > /dev/null; then
+        skip_automatic_run "PR #$number is not a ready pull request from a fork to main. Skipping the timer review."
+        return
+      fi
       if automatic_review; then
         reviews=$(own_reviews "$head_sha")
         if grep -F ":$head_sha -->" <<< "$reviews" > /dev/null; then
