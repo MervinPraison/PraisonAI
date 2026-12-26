@@ -3182,7 +3182,7 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Try to parse arguments
             try:
-                arguments = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                arguments = parse_tool_arguments(arguments_str) if isinstance(arguments_str, str) else (arguments_str or {})
             except json.JSONDecodeError as e:
                 return f"Invalid arguments JSON: {str(e)}"
             
