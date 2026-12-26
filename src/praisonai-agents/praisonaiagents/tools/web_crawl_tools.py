@@ -210,6 +210,11 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             self._in_pre = 0
             self._in_code = 0
             self._li_depth = 0
+            # One entry per open <table> (plus one for stray cells): cells seen
+            # in the current row, where that row's output starts, and whether
+            # we're inside a cell. Nested tables get their own entry so they
+            # don't clobber the outer row.
+            self._tables: List[List[Any]] = [[0, 0, False]]
             self._href: Optional[str] = None
             self._link_start: Optional[int] = None
             self._pre_buffer: Optional[List[str]] = None
@@ -291,16 +296,40 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 self.parts.append("**")
             elif tag in ("em", "i"):
                 self.parts.append("*")
+            elif tag in ("td", "th"):
+                row = self._tables[-1]
+                if row[0]:
+                    # Separate this cell from the previous one so "<td>Bob</td>
+                    # <td>3</td>" doesn't come out as "Bob3". Whitespace between
+                    # the cells is dropped so the row stays on one line.
+                    i = len(self.parts)
+                    while i > row[1] and not self.parts[i - 1].strip():
+                        i -= 1
+                        self.parts[i] = ""
+                    # A closing code fence has to stay on its own line.
+                    if i and self.parts[i - 1].endswith(_CODE_CLOSE):
+                        self.parts.append("\n| ")
+                    else:
+                        self.parts.append(" | ")
+                row[0] += 1
+                row[2] = True
             elif tag in self._BLOCK_TAGS:
-                # Inside a list item, block children (e.g. <p>) must not split the
-                # bullet from its text; keep them on the same line. Only insert a
-                # separating space when the marker line already has content so we
-                # don't produce a double space right after the bullet.
-                if self._li_depth:
+                # Inside a list item or table cell, block children (e.g. <p>)
+                # must not split the bullet/row from its text; keep them on the
+                # same line. Only insert a separating space when the line already
+                # has content so we don't produce a double space.
+                if tag == "tr":
+                    # </td> may be omitted; a new row always closes the cell.
+                    self._tables[-1][2] = False
+                if self._li_depth or self._tables[-1][2]:
                     if self.parts and not self.parts[-1].endswith((" ", "\n")):
                         self.parts.append(" ")
                 else:
                     self._newline(2)
+                if tag == "table":
+                    self._tables.append([0, len(self.parts), False])
+                elif tag == "tr":
+                    self._tables[-1][:] = [0, len(self.parts), False]
 
         def handle_endtag(self, tag):
             if tag in self._SKIP_TAGS and tag != "head":
@@ -361,8 +390,17 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 self.parts.append("**")
             elif tag in ("em", "i"):
                 self.parts.append("*")
+            elif tag in ("td", "th"):
+                self._tables[-1][2] = False
             elif tag in self._BLOCK_TAGS:
-                if not self._li_depth:
+                if tag == "table" and len(self._tables) > 1:
+                    self._tables.pop()
+                elif tag == "tr":
+                    self._tables[-1][2] = False
+                if self._tables[-1][2]:
+                    if self.parts and not self.parts[-1].endswith((" ", "\n")):
+                        self.parts.append(" ")
+                elif not self._li_depth:
                     self._newline(2)
 
         def _resolve_href(self, href: Optional[str]) -> Optional[str]:
