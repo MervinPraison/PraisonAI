@@ -36,8 +36,8 @@ describe('event streams that arrive in pieces', () => {
   });
 
   it('take time in proportion to the length of a line', async () => {
-    // Searching the whole pending line for every piece took several seconds.
-    const line = `data: {"x":"${'a'.repeat(4 * 1024 * 1024)}"}`;
+    // Searching the whole pending line for every piece took twenty seconds.
+    const line = `data: {"x":"${'a'.repeat(8 * 1024 * 1024)}"}`;
     expect(await processorTime(async () => {
       expect((await data(`${line}\n\n`, 1400))[0]).toHaveLength(line.length - 6);
       expect(await fixed(`${line}\n\n`, 1400)).toHaveLength(line.length + 2);

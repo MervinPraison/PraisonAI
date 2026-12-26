@@ -18,8 +18,8 @@ describe('facts a user states', () => {
   it('reads a phone\'s apostrophe, and a very long line quickly', async () => {
     expect(found('I’m from Oslo')).toEqual([['location', 'Oslo']]);
     expect(await processorTime(() => {
-      found(`${'i like '.repeat(20_000)}\n`);
-      found(`I live in ${'Aa '.repeat(20_000)}`);
+      found(`${'i like '.repeat(80_000)}\n`);
+      found(`I live in ${'Aa '.repeat(80_000)}`);
     })).toBeLessThan(5000);
   });
 
