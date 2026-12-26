@@ -19,7 +19,8 @@ What changed in each release of the `praisonai` npm package.
   `flow.answer(data, input)` goes on, in any process with the same `cache`. The steps before it
   do not run again. `output` is a schema for the data. It works in routes, loops, parallel
   branches and included flows, in `streamEvents()` (last event `paused`), as `pause:` in a YAML
-  file and with `praisonai-ts workflow flow.yaml --cache --answer '{"ok":true}'`.
+  file and with `praisonai-ts workflow flow.yaml --cache --answer '{"ok":true}'`, where `--json`
+  has `paused` too.
 - An async `onIteration` or `onError` of a loop or repeat that fails no longer ends the program:
   the failure is logged, and the flow goes on.
 - Two commands that waited for the lock of a killed one could both get it, and the later one

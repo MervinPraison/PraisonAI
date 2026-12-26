@@ -518,8 +518,14 @@ steps:
       expect(refused.err + refused.out).toContain('--answer is not valid JSON');
       const { json } = await runCli('workflow', 'flow.yaml', 'tea', '--cache', 'run.json', '--answer', '{"ok":true}', '--json');
       expect(json.data.results).toEqual({ check: { status: 'completed', output: { ok: true } }, sure: { status: 'paused', message: '{"ok":true}' } });
+      // A program need not look for it among the steps.
+      expect(json.data.paused).toEqual({ step: 'sure', message: '{"ok":true}', id: expect.any(String) });
       const done = await runCli('workflow', 'flow.yaml', 'tea', '--cache', 'run.json', '--answer', 'yes');
       expect(done.out).toContain('Workflow completed');
+      expect((await runCli('workflow', 'flow.yaml', 'tea', '--cache', 'run.json', '--json')).json.data).not.toHaveProperty('paused');
+      fs.writeFileSync('none.yaml', 'name: none\nsteps:\n  - if: { condition: "1 == 2", then: [] }\n');
+      const nothing = await runCli('workflow', 'none.yaml', '--answer', 'yes');
+      expect(nothing.err + nothing.out).toContain('Flow none has no pause() to answer.');
     } finally {
       process.chdir(cwd);
     }

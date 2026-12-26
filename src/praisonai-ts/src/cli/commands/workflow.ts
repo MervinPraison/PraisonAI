@@ -4,7 +4,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { evaluateWorkflowCondition, substituteWorkflowVariables } from '../../workflows/patterns';
+import { evaluateWorkflowCondition, substituteWorkflowVariables, type FlowPause } from '../../workflows/patterns';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 import type { StepCacheProtocol } from '../../workflows/step-cache';
 import { EXIT_CODES } from '../spec/cli-spec';
@@ -104,10 +104,10 @@ function readAnswer(given: string): unknown {
   }
 }
 
-/** Run a flow file and add how each step ended to `results`. Returns what a pause at the end asks. Throws when a step stops it. */
+/** Run a flow file and add how each step ended to `results`. Returns the pause at which it waits. Throws when a step stops it. */
 async function runFlowFile(
   content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean, cache?: StepCacheProtocol, answer?: string,
-): Promise<string | undefined> {
+): Promise<FlowPause | undefined> {
   const flow = await readFlowFile(content, model, input, cache);
   for await (const event of flow.streamEvents(input, { ...(answer !== undefined && { answer: { data: readAnswer(answer) } }) })) {
     if (event.type === 'step_start' && show) await pretty.info(`Running step: ${event.step}`);
@@ -116,7 +116,7 @@ async function runFlowFile(
       for (let turn = 2; name in results; turn++) name = `${event.step} (${turn})`;
       if (event.type === 'paused') {
         results[name] = { status: 'paused', message: event.message };
-        return event.message;
+        return event.result.paused;
       }
       results[name] = {
         status: event.status, ...(event.error ? { error: event.error } : { output: event.output ?? event.text }), ...(event.cached && { cached: true }),
@@ -223,7 +223,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
     // Execute workflow steps
     let steps = workflow.steps || [];
-    let question: string | undefined;
+    let paused: FlowPause | undefined;
     const isFlow = isFlowFile(content, workflow);
     if (isFlow) {
       if (options.parallel) throw new Error("--parallel does not work with this file. Put the steps under a 'parallel:' step instead.");
@@ -233,7 +233,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       }
       const cache = options.cache ? await openCache(options.cache, workflow.name || 'Unnamed') : undefined;
       if (cache && outputFormat !== 'json') await pretty.info(`Finished steps are kept in ${cache.path}`);
-      question = await runFlowFile(content, results, config.model, input, outputFormat !== 'json', cache, options.answer);
+      paused = await runFlowFile(content, results, config.model, input, outputFormat !== 'json', cache, options.answer);
       steps = Object.keys(results).map((name) => ({ name }));
     }
 
@@ -403,7 +403,8 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         {
           workflow: workflow.name || 'Unnamed',
           steps: steps.length,
-          results
+          results,
+          ...(paused && { paused })
         },
         {
           duration_ms: duration,
@@ -411,8 +412,8 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         }
       ));
     } else {
-      if (question === undefined) await pretty.success(`Workflow completed in ${duration}ms`);
-      else await pretty.info(`The workflow waits for an answer. Run the same command again with --answer\n${question}`);
+      if (!paused) await pretty.success(`Workflow completed in ${duration}ms`);
+      else await pretty.info(`The workflow waits for an answer. Run the same command again with --answer\n${paused.message}`);
       await pretty.newline();
       await pretty.keyValue({
         'Steps executed': Object.values(results).filter(({ status }) => status !== 'skipped' && status !== 'paused').length,

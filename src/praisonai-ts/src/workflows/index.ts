@@ -880,11 +880,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
   /** The pauses of a run that starts. A flow that another one includes uses those of that one. */
   private async openPauses(context: WorkflowContext, { includeChain, answer }: AgentFlowRunOptions): Promise<Pauses | undefined> {
     if (!answer && includeChain && cachesAround.has(includeChain)) return undefined;
+    if (!this.mayPause) throw new Error(`Flow ${this.name} has no pause() to answer.`);
     if (!this.cache) {
       if (answer || holds(this.steps, [Pause])) throw new Error(NEEDS_CACHE);
       return undefined;
     }
-    if (!this.mayPause) throw new Error(`Flow ${this.name} has no pause() to answer.`);
     const [{ Pauses }, { InMemoryStepCache }] = await Promise.all([import('./pause'), import('./step-cache')]);
     if (this.cache === true) this.cache = new InMemoryStepCache();
     return Pauses.open(this.name, this.cache, context, answer);
