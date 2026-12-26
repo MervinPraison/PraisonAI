@@ -33,7 +33,10 @@ createInterface({ input: process.stdin })
     if (kind === 'done') end(rest === '0' ? undefined : `the app counted failures: ${rest}`);
     // A name that failed once stays failed.
     if (kind === 'fail' || (kind === 'ok' && !result.has(rest))) result.set(rest, kind);
-    // The rest of the crash report follows in the same moment.
-    if (/Process: com\.praisontest\b/.test(line)) setTimeout(() => end('the app crashed'), 1000);
+    if (/Process: com\.praisontest\b/.test(line)) {
+      problems.push('the app crashed');
+      // The rest of the crash report follows in the same moment.
+      setTimeout(end, 1000);
+    }
   })
   .on('close', () => end('the log stopped before the app was done'));

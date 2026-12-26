@@ -13,6 +13,10 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 what=${1:-all}
 WORK=${WORK:-$(mktemp -d)}
+case $WORK in
+  /*) ;;
+  *) WORK="$PWD/$WORK" ;;
+esac
 app=$WORK/app
 apk=$app/android/app/build/outputs/apk/release/app-release.apk
 

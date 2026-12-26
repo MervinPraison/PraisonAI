@@ -14,6 +14,7 @@ const { buildNativeEntry } = require('../../../scripts/native-entry.js');
 
 const names = [...fs.readFileSync(path.join(APP, 'read-log.mjs'), 'utf8').match(/const CHECKS = \[(.*)\]/)![1].matchAll(/'([\w-]+)'/g)].map((match) => match[1]);
 const good = [...names.map((name) => `I/ReactNativeJS( 1): PRAISON_CHECK ok ${name} 5ms`), 'I/ReactNativeJS( 1): PRAISON_CHECK done 0'];
+const crash = 'E/AndroidRuntime( 1): Process: com.praisontest, PID: 1';
 
 function read(lines: string[], seconds = 30) {
   const { status, stdout } = spawnSync(process.execPath, [path.join(APP, 'read-log.mjs'), String(seconds)], { input: lines.join('\n'), encoding: 'utf8' });
@@ -29,13 +30,14 @@ describe('the reader of the log', () => {
     ['a check that failed', good.map((line) => line.replace('ok tool 5ms', 'fail tool: x')), /tool: failed/],
     ['a check that did not run', good.filter((line) => !line.includes(' tool ')), /tool: did not run/],
     ['a count of failures', good.map((line) => line.replace('done 0', 'done 1')), /counted failures: 1/],
+    ['a crash before completion', [...good.slice(0, -1), crash, good[good.length - 1]], /the app crashed/],
     ['a log without an end', good.slice(0, -1), /stopped before the app was done/],
     ['nothing', [], /answer: did not run/],
   ])('fails on %s', (_name, lines, problem) => {
     expect(read(lines)).toEqual({ status: 1, problems: expect.stringMatching(problem) });
   });
 
-  it.each([['crashed', '30', 'E/AndroidRuntime( 1): Process: com.praisontest, PID: 1\n'], ['no end after', '1', 'x\n']])(
+  it.each([['crashed', '30', `${crash}\n`], ['no end after', '1', 'x\n']])(
     'fails while the log goes on: %s', async (problem, seconds, input) => {
       const reader = spawn(process.execPath, [path.join(APP, 'read-log.mjs'), seconds]);
       let output = '';
