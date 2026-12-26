@@ -252,6 +252,14 @@ def _current_turn_id(agent):
     return _turn_ids.get().get(id(agent))
 
 
+def _forget_events(agent, run_id):
+    """Drop the record of outside events (see ``without_events``) of a turn that ended, and of no turn."""
+    turns = getattr(agent, "_external_events", None)
+    if turns:
+        turns.pop(run_id, None)
+        turns.pop(None, None)
+
+
 @contextmanager
 def _bind_turn_id(agent, run_id=None):
     active = _turn_ids.get()
@@ -261,6 +269,8 @@ def _bind_turn_id(agent, run_id=None):
         yield
     finally:
         _turn_ids.reset(token)
+        if id(agent) not in active:  # else the turn around this one goes on
+            _forget_events(agent, run_id)
 
 
 def _thread_lock(agent) -> threading.Lock:
@@ -381,6 +391,7 @@ def serial_stream_turn(method):
                 advance(gen.close)
             finally:
                 mark.clear()
+                _forget_events(self, run_id)
                 _owners.pop(lock, None)
                 # Not reset(token): streams can end out of order, and a token
                 # restore would drop or revive another agent's mark.

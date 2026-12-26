@@ -17,6 +17,7 @@ import { MemorySource } from '../../../src/memory/source';
 import { Logger } from '../../../src/utils/logger';
 import { mockModel } from '../../../src/testing';
 import { startChromaServer } from '../../helpers/chroma-server';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const FACT = 'I am allergic to peanuts';
 const QUESTION = 'Which foods should I avoid because of my allergies?';
@@ -37,7 +38,7 @@ describe('Agent memory backends', () => {
   afterEach(() => {
     for (const [name, value] of Object.entries({ REDIS_URL, DATABASE_URL })) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     process.chdir(cwd);
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeFolder(dir);
     warn.mockRestore();
     always.mockRestore();
   });

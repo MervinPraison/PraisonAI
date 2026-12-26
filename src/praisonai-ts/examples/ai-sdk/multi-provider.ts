@@ -5,7 +5,7 @@
  * 
  * Usage:
  *   npm install ai @ai-sdk/openai @ai-sdk/anthropic @ai-sdk/google
- *   (Node 18 and 20: ai@6 @ai-sdk/openai@3 @ai-sdk/anthropic@3 @ai-sdk/google@3)
+ *   # Node 18 and 20: ai@6 @ai-sdk/openai@3 @ai-sdk/anthropic@3 @ai-sdk/google@3
  *   npx tsx examples/ai-sdk/multi-provider.ts
  * 
  * Required environment variables (set at least one):
