@@ -1,0 +1,52 @@
+{
+  "$source": [
+    "https://core.telegram.org/bots/webhooks#testing-your-bot-with-updates",
+    "https://core.telegram.org/bots/api#callbackquery"
+  ],
+  "update_id": 10009,
+  "callback_query": {
+    "id": "4382bfdwdsb323b2d9",
+    "from": {
+      "id": 1111111,
+      "is_bot": false,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "language_code": "en"
+    },
+    "message": {
+      "message_id": 1370,
+      "from": {
+        "id": 7000000001,
+        "is_bot": true,
+        "first_name": "Helper",
+        "username": "helper_bot"
+      },
+      "chat": {
+        "id": 1111111,
+        "first_name": "Ann",
+        "last_name": "Example",
+        "username": "ann_example",
+        "type": "private"
+      },
+      "date": 1766701370,
+      "text": "Shall I book it?",
+      "reply_markup": {
+        "inline_keyboard": [
+          [
+            {
+              "text": "Yes",
+              "callback_data": "book:yes"
+            },
+            {
+              "text": "No",
+              "callback_data": "book:no"
+            }
+          ]
+        ]
+      }
+    },
+    "chat_instance": "-3820000000000000001",
+    "data": "book:yes"
+  }
+}
