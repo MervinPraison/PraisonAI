@@ -109,9 +109,10 @@ export class Ledger {
   }
 }
 
-/** What an answer says about waiting and what is left, or that it says nothing. The log is public: not how much the account may use. */
+/** What an answer says about waiting, and which limits are used up. The log is public: no number tells how much the account may use. */
 const limitsIn = (headers: Headers): string =>
-  [...headers].filter(([name]) => /^(retry-after|x-should-retry|(anthropic-|x-)ratelimit-.*remaining)/.test(name)).map((each) => each.join(' ')).join(', ') || 'no limit';
+  [...headers].flatMap(([name, value]) => (/^(retry-after|x-should-retry)/.test(name) ? [`${name} ${value}`]
+    : /^(anthropic-|x-)ratelimit-.*remaining/.test(name) && value.trim() === '0' ? [`${name} 0`] : [])).join(', ') || 'no limit that is used up';
 
 const usd = ({ input, output, cacheWrite, dearer }: Tokens, { price }: { price: { input: number; output: number; cacheWrite: number } }): number =>
   ((input * price.input + output * price.output + cacheWrite * price.cacheWrite) / 1e6) * (dearer ? DEARER : 1);

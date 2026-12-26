@@ -107,7 +107,7 @@ it('stops a client that tries again and again', async () => {
 });
 
 it.each([429, 503])('leaves a provider alone that only fails (%i), and asks the others', async (status) => {
-  serve(({ protocol }, index) => (protocol === 'anthropic' && index !== 3 ? { status, headers: { 'retry-after': '7', 'anthropic-ratelimit-tokens-limit': '50000', 'anthropic-ratelimit-tokens-remaining': '0' } } : { text: 'one', usage: { prompt: 10, completion: 1 } }));
+  serve(({ protocol }, index) => (protocol === 'anthropic' && index !== 3 ? { status, headers: { 'retry-after': '7', 'anthropic-ratelimit-tokens-limit': '50000', 'anthropic-ratelimit-tokens-remaining': '0', 'anthropic-ratelimit-requests-remaining': '3999' } } : { text: 'one', usage: { prompt: 10, completion: 1 } }));
   const { ledger, send } = capped();
   // Three failures, an answer, and five failures.
   for (let i = 0; i < 4 + FAILURES_IN_A_ROW; i++) {
@@ -119,7 +119,7 @@ it.each([429, 503])('leaves a provider alone that only fails (%i), and asks the 
   const { message } = (await refused.json()).error;
   expect(message).toContain('Claude failed 5 times in a row');
   expect(message).toContain('It named: anthropic-ratelimit-tokens-remaining 0, retry-after 7.');
-  expect(message).not.toContain('50000');
+  expect(message).not.toMatch(/50000|3999/);
   expect(server.requests).toHaveLength(4 + FAILURES_IN_A_ROW);
   expect(ledger.stopped()).toBeUndefined();
   for (const way of ['openai', 'google'] as const) expect((await send(...request(way))).status).toBe(200);
