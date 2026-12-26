@@ -51,10 +51,6 @@ What changed in each release of the `praisonai` npm package.
   each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
   each request, not the whole answer. For one request and the first part, use
   `outputContinuation: false`. An answer that has to fit a schema is never continued.
-- **An answer that the token limit cut off costs up to three more requests**, as in Python. Before,
-  the first part came back as the answer. `maxTokens` limits each request, not the whole
-  answer. For one request and the first part, use `outputContinuation: false`. An answer that has
-  to fit a schema is never continued.
 
 ## 1.14.0 (December 2026)
 
