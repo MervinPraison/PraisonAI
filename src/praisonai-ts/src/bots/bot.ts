@@ -114,7 +114,9 @@ export class Bot<P extends string = string> {
 
   /** Start, and wait until the bot is stopped or Ctrl+C is pressed. */
   async run(): Promise<void> {
-    await (await this.adapter()).run();
+    const { stops } = this;
+    const bot = await this.adapter();
+    if (stops === this.stops) await bot.run();
   }
 
   /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */

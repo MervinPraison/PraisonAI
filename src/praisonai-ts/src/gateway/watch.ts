@@ -15,6 +15,8 @@
 import { createHash } from 'crypto';
 import { readFileSync, realpathSync, statSync, watch as watchFolder, type FSWatcher } from 'fs';
 import { dirname, resolve } from 'path';
+import { callAndForget } from '../utils/callback';
+import { Logger } from '../utils/logger';
 
 export interface GatewayConfigWatch {
   /** Watch these files from now on. `since`: tell also of a change after this time, in milliseconds since 1970. */
@@ -81,7 +83,7 @@ export function watchGatewayConfig(files: string[], onChange: () => void, since?
     const now = readContent();
     if (now === content) return;
     content = now;
-    onChange();
+    callAndForget(onChange, (error) => void Logger.error('watchGatewayConfig: onChange failed:', error));
   };
 
   const unfollow = () => {

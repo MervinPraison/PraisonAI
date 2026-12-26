@@ -15,7 +15,7 @@
  */
 import { existsSync, readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { Agent, type SimpleAgentConfig } from '../agent/simple';
 import { loadTools } from '../agent/features/toolsets';
 import { Bot, listBotPlatforms } from '../bots';
@@ -107,11 +107,15 @@ async function readFileWithIncludes(file: string, root: string, onFile: (path: s
   let merged: Fields = {};
   for (const name of files as string[]) {
     const path = resolve(dirname(file), name);
-    onFile(path);
-    if (!existsSync(path)) throw new Error(`$include '${name}' in ${file} was not found.`);
-    const real = realpathSync(path);
+    const there = existsSync(path);
+    const folder = dirname(path);
+    const real = there ? realpathSync(path) : existsSync(folder) ? join(realpathSync(folder), basename(path)) : path;
     const inside = relative(root, real);
-    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`$include '${name}' in ${file} is outside of ${root}.`);
+    const outside = inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+    // Also of one that is missing: it may come. One that may not be read is not watched either.
+    if (!outside) onFile(path);
+    if (!there) throw new Error(`$include '${name}' in ${file} was not found.`);
+    if (outside) throw new Error(`$include '${name}' in ${file} is outside of ${root}.`);
     if ([...above, file].includes(real)) throw new Error(`$include goes in a circle: ${[...above, file, real].join(' -> ')}`);
     merged = merge(merged, await readFileWithIncludes(real, root, onFile, [...above, file]));
   }

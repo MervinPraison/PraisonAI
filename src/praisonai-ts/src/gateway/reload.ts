@@ -91,7 +91,7 @@ const PLATFORM_MS = 30_000;
 const LAST_ANSWERS_MS = 30_000;
 /** Settings that say who may write. After a change of these nobody gets an answer under the old ones. */
 const ACCESS = ['allowed_users', 'allowlist', 'blocklist', 'allowed_channels', 'unknown_user_policy', 'owner_user_id', 'group_policy'];
-const LATE = Symbol('late');
+const LATE: unique symbol = Symbol('late');
 
 /** What `work` gives, or LATE when it takes too long or the gateway stops. */
 function within<T>(work: Promise<T>, signal: AbortSignal, ms?: number): Promise<T | typeof LATE> {
@@ -198,7 +198,19 @@ export class GatewayReloads {
       swaps.push({ name, source, bot, known, access, before: host.channels.get(name) });
       bot.limitTo();
       // Whom the file does not let in any more gets no answer from now on, also when the new bot cannot take over.
-      if (access) known?.bot.limitTo(bot);
+      known?.bot.limitTo(access ? bot : undefined);
+    }
+    // A channel that the file does not have any more waits for no platform either.
+    const removing = [...this.channels].filter(([name]) => !(name in sources.channels)).map(async ([name, { bot }]) => {
+      applied.push(`channels.${name}`);
+      if (host.channels.get(name) !== bot) return; // The program took it out, or put another one there.
+      host.channels.delete(name);
+      await this.takeOffline(bot);
+      this.letGo(bot, true);
+    });
+    for (const path of Object.keys(this.hooks)) if (!(path in sources.hooks)) {
+      host.unregisterHook(path);
+      applied.push(`hooks.${path}`);
     }
     // The bots from before stay online until the platform knows the new ones.
     if (host.isRunning()) await Promise.all(swaps.map(async (swap) => { swap.why = await this.refusal(swap.bot, signal); }));
@@ -211,13 +223,8 @@ export class GatewayReloads {
       if (paths.length) host.registerHook(hook);
       applied.push(...paths.map((path) => `hooks.${path}`));
     }
-    for (const path of Object.keys(this.hooks)) if (!(path in sources.hooks)) {
-      host.unregisterHook(path);
-      applied.push(`hooks.${path}`);
-    }
     this.hooks = sources.hooks;
 
-    const removed = [...this.channels].filter(([name]) => !(name in sources.channels));
     const next = new Map<string, Channel>();
     for (const [name, channel] of kept) {
       const known = this.channels.get(name)!;
@@ -239,25 +246,18 @@ export class GatewayReloads {
     this.channels = next;
 
     // All go offline before one goes online: two of Telegram's bots cannot read one token, and a channel may only have a new name.
-    await Promise.all([
-      ...removed.map(async ([name, { bot }]) => {
-        applied.push(`channels.${name}`);
-        if (host.channels.get(name) !== bot) return; // The program took it out, or put another one there.
-        host.channels.delete(name);
-        await this.takeOffline(bot);
-        this.letGo(bot, true);
-      }),
-      ...accepted.map(({ before }) => before && this.takeOffline(before)),
-    ]);
+    await Promise.all([...removing, ...accepted.map(({ before }) => before && this.takeOffline(before))]);
     await Promise.all(accepted.map(async (swap) => {
-      const { name, source, bot, before, known, access } = swap;
+      const { name, source, bot, before, known } = swap;
       this.leaving.delete(bot); // A program can give a configuration again whose bot still writes.
       host.addChannel(bot, name);
       const failure = host.isRunning() ? await this.bringOnline(bot, name, signal) : undefined;
-      if (failure === undefined) {
+      if (failure === LATE) errors.push(`channels.${name}: the new bot has not connected yet. It goes on trying.`);
+      if (failure === undefined || failure === LATE) {
         next.set(name, { bot, source });
         applied.push(...changedPaths({ [name]: known?.source }, { [name]: source }).map((path) => `channels.${path}`));
-        if (before) this.letGo(before, access);
+        // `limitTo` has cancelled the answers for those who may not write any more.
+        if (before) this.letGo(before, !known);
         return;
       }
       host.channels.delete(name);
@@ -265,7 +265,7 @@ export class GatewayReloads {
       if (before) {
         host.channels.set(name, before);
         const again = host.isRunning() ? await this.bringOnline(before, name, signal) : undefined;
-        then = again === undefined ? `, so the one from before runs again${forWhom(swap)}` : `, and the one from before did not start again (${again})`;
+        then = again === undefined || again === LATE ? `, so the one from before runs again${forWhom(swap)}` : `, and the one from before did not start again (${again})`;
       }
       if (known) next.set(name, this.keep(swap, agents, applied));
       errors.push(`channels.${name}: the new bot did not start${then}: ${failure}`);
@@ -321,11 +321,13 @@ export class GatewayReloads {
     }
   }
 
-  private async bringOnline(bot: Bot, name: string, signal: AbortSignal): Promise<string | undefined> {
+  /** Why it did not start, LATE when that is not known yet, or undefined. */
+  private async bringOnline(bot: Bot, name: string, signal: AbortSignal): Promise<string | typeof LATE | undefined> {
     const start = bot.start({ server: false }).then(() => (this.host.isRunning() ? undefined : bot.stop()));
     try {
       if (await within(start, signal, PLATFORM_MS) === LATE) {
         start.catch((error) => void Logger.error(`Gateway: the ${name} bot did not start:`, redactError(error)));
+        if (!signal.aborted) return LATE;
       }
       return undefined;
     } catch (error) {

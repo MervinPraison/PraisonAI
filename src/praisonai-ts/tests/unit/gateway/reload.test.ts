@@ -208,6 +208,8 @@ it('lets a bot that is replaced send the answer it was writing, unless who may w
   await model.waitForRequests(1);
   expect((await reload(file({ channels: { tg: telegram({ allow_silence: true }) } }))).last_result).toBe('ok');
   expect(gateway.health().channels).toEqual({ tg: { running: true } });
+  // Somebody more may write: that stops nobody.
+  expect((await reload(file({ channels: { tg: telegram({ allow_silence: true, allowed_users: ['9', '10'] }) } }))).last_result).toBe('ok');
   releases[0]();
   await until(() => sent().length === 1);
 
@@ -484,6 +486,25 @@ describe('who may write changes in a save whose bot cannot take over', () => {
     await until(() => sent().length === 3);
     expect(api.to('sendMessage')[2].body.chat_id).toEqual(expect.anything());
     expect(String(api.to('sendMessage')[2].body.chat_id)).toBe('10');
+  });
+
+  it('ends when a later file lets them in again, also when its bot is refused', async () => {
+    await run(file({ channels: { tg: telegram(both) } }));
+    await reload(file({ channels: { tg: telegram({ token: TOKENS.bad }) } }));
+    expect((await reload(file({ channels: { tg: telegram({ ...both, token: TOKENS.bad }) } }))).last_result).toBe('failed');
+    say(TOKENS.a, 'ten', 10);
+    await until(() => sent().length === 1);
+  });
+
+  it('a channel and a hook that are taken out wait for no platform', async () => {
+    const hooks = [{ path: 'news', agent: 'helper', secret: 's'.repeat(16) }];
+    await run(file({ channels: { tg: telegram() }, hooks }));
+    let release = () => {};
+    getMe = new Promise<void>((resolve) => (release = resolve));
+    const status = reload(file({ channels: { other: telegram({ token: TOKENS.b }) } }));
+    await until(() => !('tg' in (gateway.health().channels as object)) && !gateway.listHooks().length);
+    release();
+    expect((await status).changed_paths).toEqual(['channels.other', 'channels.tg', 'hooks.news']);
   });
 
   it('holds while the platform is asked, and after a new bot that did not start', async () => {
