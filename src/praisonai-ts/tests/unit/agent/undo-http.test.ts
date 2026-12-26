@@ -8,6 +8,9 @@ import { Agent } from '../../../src/agent/simple';
 import { FileHistory } from '../../../src/snapshot/file-history';
 import { Logger } from '../../../src/utils/logger';
 
+// The first test starts git more than sixty times, and a process starts slowly on some machines.
+jest.setTimeout(60_000);
+
 let server: ModelServer;
 let dir: string;
 let store: string;

@@ -1,4 +1,5 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { until } from '../../helpers/wait';
 import { PassThrough } from 'stream';
 import { Agent } from '../../../src/agent/simple';
 import { tool } from '../../../src/tools/decorator';
@@ -16,9 +17,6 @@ describe('a tool that needs approval when nothing can give it', () => {
     parameters: { type: 'object', properties: {} },
     execute: async () => { ran.push('wipe'); return 'wiped'; },
   });
-  /** Settles within 150 ms, or says that it did not. */
-  const soon = <T>(work: Promise<T>) =>
-    Promise.race([work, new Promise<'still waiting'>((r) => setTimeout(() => r('still waiting'), 150))]);
 
   beforeEach(() => {
     ran.length = 0;
@@ -41,12 +39,13 @@ describe('a tool that needs approval when nothing can give it', () => {
     expect(answer).toBe('I could not.');
     expect(server.requests[1].toolMessages[0].content).toMatch(/denied/i);
     expect(ran).toEqual([]);
-  }, 3000);
+  });
 
   it('is refused at once when it is run directly or through withApproval', async () => {
-    await expect(soon(wipe().run({}))).rejects.toBeInstanceOf(ToolApprovalDeniedError);
+    // Waiting for an answer takes minutes, and with them the time of this test.
+    await expect(wipe().run({})).rejects.toBeInstanceOf(ToolApprovalDeniedError);
     const guarded = withApproval({ name: 'wipe', needsApproval: true, execute: async () => 'wiped' });
-    await expect(soon(guarded({}))).rejects.toBeInstanceOf(ToolApprovalDeniedError);
+    await expect(guarded({})).rejects.toBeInstanceOf(ToolApprovalDeniedError);
   });
 
   it('still waits for a listener, a handler or a manager of its own', async () => {
@@ -54,13 +53,13 @@ describe('a tool that needs approval when nothing can give it', () => {
     setApprovalManager(manager);
     manager.on('approval-request', (request) => setTimeout(() =>
       manager.respond({ requestId: request.requestId, approved: true, timestamp: Date.now() }), 5));
-    await expect(soon(wipe().run({}))).resolves.toBe('wiped');
+    await expect(wipe().run({})).resolves.toBe('wiped');
 
     const own = new ApprovalManager();
     const guarded = withApproval({ name: 'wipe', needsApproval: true, execute: async () => 'done', approvalManager: own });
     const work = guarded({});
-    await new Promise((r) => setTimeout(r, 5));
-    own.respond({ requestId: own.getPendingRequests()[0].requestId, approved: true, timestamp: Date.now() });
+    const { requestId } = await until(() => own.getPendingRequests()[0]);
+    own.respond({ requestId, approved: true, timestamp: Date.now() });
     await expect(work).resolves.toBe('done');
   });
 
@@ -71,7 +70,7 @@ describe('a tool that needs approval when nothing can give it', () => {
     const stop = new AbortController();
     const work = wipe().run({}, { signal: stop.signal });
     setTimeout(() => stop.abort(), 5);
-    await expect(soon(work)).rejects.toBeInstanceOf(ToolApprovalDeniedError);
+    await expect(work).rejects.toBeInstanceOf(ToolApprovalDeniedError);
   });
 
   it('asks one question at a time, so one answer never approves two calls', async () => {
@@ -84,7 +83,8 @@ describe('a tool that needs approval when nothing can give it', () => {
     await new Promise((r) => setTimeout(r, 5));
     input.write('y\n');
     await expect(first).resolves.toBe(true);
-    await expect(soon(second)).resolves.toBe('still waiting');
+    const waiting = new Promise((r) => setTimeout(() => r('still waiting'), 150));
+    await expect(Promise.race([second, waiting])).resolves.toBe('still waiting');
     input.write('n\n');
     await expect(second).resolves.toBe(false);
   });

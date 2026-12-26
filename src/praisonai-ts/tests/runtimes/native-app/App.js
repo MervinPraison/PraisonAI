@@ -63,6 +63,21 @@ const CHECKS = {
     for await (const event of agent({ tools: [weather] }).streamEvents('weather')) seen.push(event.output ?? event.type);
     same([seen[0], seen[1], seen.at(-1)], ['tool_call', 'Rome sunny', 'finish']);
   },
+  /** Hermes keeps no parameter names, so one warning for each function names `tool()`, and values are never mixed up. */
+  async 'plain-function-tool'() {
+    const hermes = Boolean(global.HermesInternal);
+    const resultOf = async (tool) => {
+      for await (const event of agent({ tools: [tool] }).streamEvents('weather')) if (event.type === 'tool_result') return event;
+    };
+    const one = { async weather({ city }) { return `${city} sunny`; } };
+    for (let i = 0; i < 2; i++) same((await resultOf(one.weather)).output, 'Rome sunny');
+    const told = warnings.filter((text) => text.includes("'weather'") && text.includes('tool({ name, description, parameters, execute })'));
+    same(told.length, hermes ? 1 : 0);
+
+    const two = { weather(city, unit) { return `${city} ${unit ?? 'C'}`; } };
+    const { ok, output } = await resultOf(two.weather);
+    same([ok, output.includes('Use tool({')], [!hermes, hermes]);
+  },
   async typed() {
     const output = { type: 'object', properties: { city: { type: 'string' }, degrees: { type: 'number' } }, required: ['city', 'degrees'] };
     same(await agent().chat('Where?', { output }), { city: 'Rome', degrees: 21 });

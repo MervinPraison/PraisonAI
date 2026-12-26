@@ -48,11 +48,11 @@ export async function highlight(message: string): Promise<void> {
   console.log(paint('cyan', message));
 }
 
-export function plain(message: string): void {
+export async function plain(message: string): Promise<void> {
   console.log(message);
 }
 
-export function newline(): void {
+export async function newline(): Promise<void> {
   console.log();
 }
 

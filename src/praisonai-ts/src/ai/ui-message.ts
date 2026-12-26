@@ -721,7 +721,7 @@ export function pipeUIMessageStreamToResponse(
       if (!res.hasHeader?.(name)) res.setHeader(name, value);
     }
   }
-  (async () => {
+  void (async () => {
     try {
       for await (const event of events) {
         if (gone) return;
@@ -730,8 +730,15 @@ export function pipeUIMessageStreamToResponse(
       response.end();
     } catch (error) {
       if (gone) return;
-      response.write(`data: ${JSON.stringify({ error: publicText(error, String(error)) })}\n\n`);
-      response.end();
+      try {
+        response.write(`data: ${JSON.stringify({ error: publicText(error, String(error)) })}\n\n`);
+      } finally {
+        response.end();
+      }
     }
-  })();
+  })().catch((error) => {
+    console.error('The answer could not be sent:', redactError(error));
+    // The visitor must not wait for the rest.
+    if (!res.writableEnded) res.destroy?.();
+  });
 }

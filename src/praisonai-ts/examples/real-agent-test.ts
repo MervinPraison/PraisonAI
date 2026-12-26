@@ -2,10 +2,10 @@
  * Real Agent Integration Test
  * Tests actual agent execution with real API calls
  * 
- * Run with: npx ts-node examples/real-agent-test.ts
+ * Run with: npx tsx examples/real-agent-test.ts
  */
 
-import { Agent, tool } from '../src';
+import { Agent, tool } from 'praisonai';
 
 async function testBasicAgent() {
   console.log('\n🔹 Test 1: Basic Agent with simple prompt');

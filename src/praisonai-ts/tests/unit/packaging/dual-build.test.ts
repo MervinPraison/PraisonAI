@@ -234,7 +234,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
       // One extra that is installed: a bundler must still take it in.
       fs.mkdirSync(path.join(modules, 'pg'));
       fs.writeFileSync(path.join(modules, 'pg', 'index.js'),
-        "exports.Pool = class { query() { throw new Error('BUNDLED_PG'); } };");
+        "exports.Pool = class { on() {} query() { throw new Error('BUNDLED_PG'); } };");
     });
 
     afterAll(() => fs.rmSync(app, { recursive: true, force: true }));
