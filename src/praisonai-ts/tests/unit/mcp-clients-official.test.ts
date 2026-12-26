@@ -325,7 +325,8 @@ describe('MCP', () => {
     await mcp.initialize();
     expect(mcp.isConnected).toBe(true);
     expect(() => new MCP(base, 'telepathy' as any)).toThrow('Unknown transport type');
-    await expect(new MCP('no-such-program-here').initialize()).rejects.toThrow('ENOENT');
+    // On Windows the shell looks for the program, and only ends.
+    await expect(new MCP('no-such-program-here').initialize()).rejects.toThrow(process.platform === 'win32' ? /ENOENT|Connection closed/ : 'ENOENT');
   });
 });
 

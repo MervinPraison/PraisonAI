@@ -5,6 +5,7 @@ import path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startOfficialServer } from '../../helpers/official-mcp-server';
 import { runCli } from '../../helpers/run-cli';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const saved = { ...process.env };
 const sdk = path.resolve(__dirname, '../../../node_modules/@modelcontextprotocol/sdk/dist/cjs');
@@ -24,7 +25,7 @@ afterEach(async () => {
   process.chdir(cwd);
   process.env = { ...saved };
   await server.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeFolder(dir);
 });
 const system = (index: number) => JSON.stringify(server.requests[index].body.messages.filter((m: any) => m.role === 'system'));
 
