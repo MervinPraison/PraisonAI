@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-25
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-26
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2270 |
+| TypeScript Features | 2274 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -1011,10 +1011,10 @@ import { AdapterBackendNotAvailableError, AdapterClass, AdapterCreationError, Ad
 </details>
 
 <details>
-<summary><strong>workflows</strong> (66 exports)</summary>
+<summary><strong>workflows</strong> (70 exports)</summary>
 
 ```typescript
-import { AgentFlow, AgentFlowConfig, AgentFlowRunOptions, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult, FlowStep... } from 'praisonai';
+import { AgentFlow, AgentFlowConfig, AgentFlowRunOptions, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FileStepCache, FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult... } from 'praisonai';
 ```
 
 </details>
