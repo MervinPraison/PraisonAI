@@ -85,6 +85,20 @@ def test_a_channel_with_bindings_needs_a_written_default(caplog):
     assert _answering(["helper"], bindings + "    routes: {default: helper}\n") == "helper"
 
 
-def test_an_unknown_file_default_does_not_stop_a_channel_from_the_environment(monkeypatch):
+@pytest.mark.parametrize("target", ["nobody", "room:nobody"])
+def test_an_unknown_file_default_does_not_stop_a_channel_from_the_environment(monkeypatch, target):
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "t")
-    assert _answering(["helper"], top="routing: {default: nobody}\n") == "helper"
+    assert _answering(["helper"], top=f"routing: {{default: {target}}}\n") == "helper"
+
+
+def test_an_auto_enabled_channel_keeps_a_declared_room_default(monkeypatch):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "t")
+    config = WebSocketGateway.load_gateway_config({
+        "agents": {"helper": {"instructions": "Help"}, "other": {"instructions": "Assist"}},
+        "rooms": {"standup": {"agents": ["helper", "other"]}},
+        "channels": {"local": {}},
+        "routing": {"default": "room:standup"},
+    })
+    assert config["channels"]["discord"]["routes"]["default"] == "room:standup"

@@ -1599,8 +1599,11 @@ class GatewayConfigSchema(BaseModel):
         hand-written channel's ``routes.default`` would name its agent.
         """
         default = self.routing.default if self.routing else ""
-        # Rooms are checked with the other route targets.
-        if default and (not self.agents or default in self.agents or default.startswith("room:")):
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
             return default
         if self.agents:
             return next(iter(self.agents))
