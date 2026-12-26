@@ -3670,6 +3670,15 @@ class WebSocketGateway:
             await uvicorn.Server.shutdown(server, sockets)
 
         server.shutdown = announce_and_shutdown
+
+        async def startup_then_tunnel(sockets: Any = None) -> None:
+            # Here the port is ours, so no other program's service gets public,
+            # and uvicorn handles SIGTERM, which else ends us without the tunnel.
+            await uvicorn.Server.startup(server, sockets)
+            await self._open_tunnel()
+
+        if self._tunnel_provider:
+            server.startup = startup_then_tunnel
         
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
@@ -3761,8 +3770,11 @@ class WebSocketGateway:
             if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
                 self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
             if self._tunnel_provider:
-                await self._open_tunnel()
-            await self._server.serve()
+                from .tunnel import stop_on_hangup
+                with stop_on_hangup(server):
+                    await self._server.serve()
+            else:
+                await self._server.serve()
         finally:
             await self._close_tunnel()
             self._disarm_watchdog()
@@ -3804,7 +3816,7 @@ class WebSocketGateway:
         """Open the tunnel and print its address; without one, serve locally."""
         from .tunnel import GatewayTunnel
 
-        tunnel = GatewayTunnel(self._tunnel_provider, self._port)
+        tunnel = self._tunnel = GatewayTunnel(self._tunnel_provider, self._port)
         starting = asyncio.create_task(tunnel.start())
         try:
             # A stop request only sets ``should_exit``, so look at it meanwhile.
@@ -3824,7 +3836,6 @@ class WebSocketGateway:
                 "No public address, serving locally only: %s", str(exc) or type(exc).__name__
             )
             return
-        self._tunnel = tunnel
         # A browser page served from the public address sends it as its Origin.
         self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
         print(f"Public URL: {address}", flush=True)
@@ -9973,6 +9984,11 @@ class WebSocketGateway:
                 status.state == ChannelState.RUNNING or not status.last_error
             ):
                 serving = True
+            # Still connecting, or the adapter retries inside its own start().
+            elif getattr(self._channel_bots.get(name), "is_running", None) is False and (
+                status.state == ChannelState.RUNNING or status.last_error
+            ):
+                degraded.add(f"channel:{name}")
         if serving:
             degraded.update(failing)
             failing = []
@@ -14573,6 +14589,14 @@ class WebSocketGateway:
         self.config.notifications = notifications
         if self._delivery_router is not None:
             self._delivery_router.set_notifications(notifications)
+
+        # Issue #8519: a removed tunnel closes now. Its access rules stay until the
+        # restart, and any other change of the key needs one too.
+        tunnels = [(cfg.get("gateway") or {}).get("tunnel") for cfg in (self._loaded_config, new_cfg)]
+        if tunnels[0] != tunnels[1] and not self._tunnel_override:
+            if not tunnels[1]:
+                await self._close_tunnel()
+            logger.warning("gateway.tunnel changed; restart the gateway to apply it fully")
 
         # Issue #2661: pick up a rotated shared gateway secret and force-close
         # every live session that authenticated under the previous secret, so a

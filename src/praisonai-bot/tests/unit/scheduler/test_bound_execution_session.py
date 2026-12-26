@@ -181,6 +181,32 @@ async def test_copy_of_an_agent_without_session_keeps_its_settings(monkeypatch, 
     assert cloned._yaml_tool_choice == "required"
 
 
+@pytest.mark.asyncio
+async def test_later_runs_resume_the_cli_conversation_of_the_named_session(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    turns = []
+
+    class Backend:
+        config = None
+
+        async def execute(self, prompt, *, session=None, **kwargs):
+            turns.append((session.session_id, session.is_resume))
+            return Mock(content="done", error=None, metadata={})
+
+        async def stream(self, *args, **kwargs):
+            yield None
+
+    agent = Agent(instructions="Track decisions", output="silent", rules=False, cli_backend=Backend())
+    executor, _ = _executor(agent)
+
+    for session_id in ("B", "B", "C"):
+        result = await executor._execute_one(_job(session_target="main", session_id=session_id))
+        assert (result.status, result.error) == ("succeeded", None)
+
+    assert turns == [("B", False), ("B", True), ("C", False)]
+
+
 def test_copy_keeps_the_endpoint_of_fallback_models(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))

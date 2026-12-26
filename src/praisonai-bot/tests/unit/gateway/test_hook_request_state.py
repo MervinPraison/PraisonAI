@@ -63,7 +63,7 @@ def serve(monkeypatch, tmp_path):
     monkeypatch.setattr("uvicorn.Server", capture_server)
 
     @asynccontextmanager
-    async def build(agent, *, backend="sqlite", agents=None, **hook):
+    async def build(agent, /, *, backend="sqlite", agents=None, **hook):
         scopes = {TOKEN: {"scopes": ["read", "write"], "agents": agents}} if agents else None
         gateway = WebSocketGateway(config=GatewayConfig(
             auth_token=TOKEN, auth_scopes=scopes, session_config=SessionConfig(persist=False),
