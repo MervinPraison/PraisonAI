@@ -72,12 +72,14 @@ def resolve_tool_name(name: str) -> Optional[Any]:
             logger.warning("praisonai-tools cannot be loaded: %s", str(exc) or repr(exc))
             return None
 
-        _load_errors.pop(name, None)
         try:
-            return getattr(praisonai_tools, name, None)
+            tool = getattr(praisonai_tools, name, None)
         except Exception as exc:
             # Only this tool fails, mostly because its optional package is missing.
             _load_errors[name] = str(exc) or repr(exc)
+            return None
+        _load_errors.pop(name, None)
+        return tool
 
     return None
 
@@ -125,8 +127,9 @@ def _closest_names(name: str, limit: int = 3) -> List[str]:
 def _format_unknown(unknown: List[str], suggestions: Dict[str, List[str]]) -> str:
     parts = []
     for name in unknown:
-        if name in _load_errors:
-            parts.append("Tool {!r} cannot be loaded: {}".format(name, _load_errors[name]))
+        reason = _load_errors.get(name)
+        if reason:
+            parts.append("Tool {!r} cannot be loaded: {}".format(name, reason))
             continue
         near = suggestions.get(name) or []
         if near:

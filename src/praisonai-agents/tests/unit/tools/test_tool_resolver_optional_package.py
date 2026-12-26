@@ -33,7 +33,8 @@ def install(monkeypatch, tmp_path):
         monkeypatch.syspath_prepend(str(tmp_path))
         monkeypatch.delitem(sys.modules, "praisonai_tools", raising=False)
         monkeypatch.setattr(resolver, "_praisonai_tools_available", None)
-        monkeypatch.setattr(resolver, "_load_errors", {})
+        monkeypatch.setattr(resolver, "_load_errors", {}, raising=False)
+        monkeypatch.delenv("PRAISONAI_STRICT_TOOLS", raising=False)
     yield _install
     sys.modules.pop("praisonai_tools", None)
 
