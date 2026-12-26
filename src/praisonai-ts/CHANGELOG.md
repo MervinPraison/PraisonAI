@@ -2,6 +2,15 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
+  changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
+  conversations, and a running answer is finished by the agent that began it. The bot from
+  before runs on when the platform refuses the new one. The result, also in `health().reload`,
+  says what changed and which settings need a restart. New: `gateway.removeChannel(name)` and
+  `bot.stop({ answers: 'finish' })`.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

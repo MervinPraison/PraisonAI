@@ -78,6 +78,14 @@ export interface BotStartOptions {
   server?: boolean;
 }
 
+export interface BotStopOptions {
+  /**
+   * What happens to answers being written. `'finish'` takes the bot offline and lets them go out
+   * after `stop()` returned; `idle()` waits for them, and a second `stop()` cancels them. Default: `'cancel'`.
+   */
+  answers?: 'cancel' | 'finish';
+}
+
 /** Settings of BotConfig that the JavaScript bots do not act on. Asking for one is said out loud. */
 const NOT_SUPPORTED: Array<keyof BotConfigOptions> = [
   'pollingInterval', 'defaultTools', 'debounceMs', 'ackEmoji', 'doneEmoji', 'ackScope', 'busyAck', 'threadThreshold',
@@ -103,7 +111,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   /** The bot's own name on the platform, known once it started. */
   botName = '';
   declare readonly config: BotConfig;
-  declare protected readonly options: ChatBotOptions;
+  declare protected options: ChatBotOptions;
 
   /** The webhook of the platform, where it has one. */
   readonly webhook?: WebhookHandler;
@@ -129,6 +137,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare identified: Promise<void> | undefined;
   private declare server: WebhookServer | undefined;
   private declare ownServer: boolean;
+  /** Offline, and still writing its last answers. */
+  private declare leaving: boolean;
 
   constructor(options: ChatBotOptions = {}) {
     super();
@@ -139,7 +149,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
       warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true,
+      identified: undefined, server: undefined, ownServer: true, leaving: false,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -171,6 +181,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   async start(options: BotStartOptions = {}): Promise<void> {
     if (this.finished) return;
     this.ownServer = options.server ?? true;
+    this.leaving = false;
     this.finished = new Promise<void>((resolve, reject) => {
       this.finish = (error) => (error === undefined ? resolve() : reject(error as Error));
     });
@@ -178,6 +189,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     this.finished.catch(() => undefined);
     try {
       await this.connect();
+      // Stopped while it was connecting.
+      if (!this.finished) return await this.disconnect();
     } catch (error) {
       this.finished = undefined;
       await this.disconnect().catch(() => undefined);
@@ -207,12 +220,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     }
   }
 
-  /** Go offline. Answers being written are cancelled. */
-  async stop(): Promise<void> {
-    if (!this.finished) return;
-    const finish = this.finish;
+  /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */
+  async stop({ answers = 'cancel' }: BotStopOptions = {}): Promise<void> {
+    if (!this.finished && !this.leaving) return;
+    const finish = this.finished && this.finish;
     this.finished = undefined;
-    await this.disconnect();
+    this.leaving = answers === 'finish';
+    if (finish) await this.disconnect();
+    if (answers === 'finish') return finish?.();
     for (const key of [...this.active.keys()]) this.cancelTurns(key);
     await this.idle();
     finish?.();
@@ -291,10 +306,11 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return this.options.routes?.[isGroup ? 'group' : 'dm'] ?? this.agent;
   }
 
-  /** Give the bot another agent. Conversations start again. */
-  setAgent(agent: BotAgent): void {
-    requireToolApproval(this.config, agent);
+  /** Give the bot another agent. Conversations start again. `routes`, when given, replaces the agents for direct messages and groups. */
+  setAgent(agent: BotAgent, routes?: ChatBotOptions['routes']): void {
+    requireToolApproval(this.config, agent, ...Object.values(routes ?? {}));
     this.agent = agent;
+    if (routes) this.options = { ...this.options, routes };
   }
 
   /** Handle one message without holding up the connection it came from. */

@@ -13,7 +13,7 @@
  * is loaded when its bot starts, so a program pays only for what it runs.
  */
 import type { SendResult } from './base';
-import type { BotAgent, BotStartOptions, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
+import type { BotAgent, BotStartOptions, BotStopOptions, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
 import type { DiscordBotOptions } from './discord';
 import type { WebhookHandler } from './http';
 import type { BotOSProtocol } from './protocols';
@@ -23,7 +23,7 @@ import type { WhatsAppBotOptions } from './whatsapp';
 import { requireToolApproval } from './tool-approval';
 import { setHidden } from '../utils/hidden';
 
-export type { BotAgent, BotStartOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
+export type { BotAgent, BotStartOptions, BotStopOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
 export type { DiscordBotOptions } from './discord';
 export type { WebhookContext, WebhookHandler } from './http';
 export type { SlackBotOptions } from './slack';
@@ -113,8 +113,9 @@ export class Bot<P extends string = string> {
     await (await this.adapter()).run();
   }
 
-  async stop(): Promise<void> {
-    await this.loaded?.stop();
+  /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */
+  async stop(options?: BotStopOptions): Promise<void> {
+    await this.loaded?.stop(options);
   }
 
   /** Whether an agent was given. */
@@ -122,11 +123,11 @@ export class Bot<P extends string = string> {
     return this.options.agent !== undefined;
   }
 
-  /** Give the bot its agent, or another one. */
-  setAgent(agent: BotAgent): this {
-    requireToolApproval(this.options, agent);
-    this.options = { ...this.options, agent };
-    return this.configure((bot) => bot.setAgent(this.options.agent!));
+  /** Give the bot its agent, or another one. `routes`, when given, replaces the agents for direct messages and groups. */
+  setAgent(agent: BotAgent, routes?: ChatBotOptions['routes']): this {
+    requireToolApproval(this.options, agent, ...Object.values(routes ?? {}));
+    this.options = { ...this.options, agent, ...(routes && { routes }) };
+    return this.configure((bot) => bot.setAgent(this.options.agent!, routes));
   }
 
   /** Answer messages yourself, before the agent sees them. */

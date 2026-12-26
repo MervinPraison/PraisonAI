@@ -39,11 +39,12 @@ async function read(options: Record<string, unknown>): Promise<GatewayConfig & {
       return (await loadTools(name))[0];
     },
   });
-  return { ...config, options: config.options, file };
+  return Object.assign(config, { file });
 }
 
 async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {
-  const { file, notes, ...config } = await read(options);
+  const config = await read(options);
+  const { file, notes } = config;
   const { makeGateway } = await import('../../gateway/config');
   const gateway = makeGateway(config);
   for (const note of notes) console.error(`Note: ${note}`);

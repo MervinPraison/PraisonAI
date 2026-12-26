@@ -32,9 +32,11 @@ import { randomUUID } from '../utils/uuid';
 import { requestUrl, toolErrorText } from '../utils/web-server';
 import { GatewayAccess, scopeFor, type Operator, type OperatorGrant } from './access';
 import { GatewayApprovals } from './approvals';
+import type { GatewayConfig } from './config';
 import { GatewayHooks, type GatewayHook } from './hooks';
 import { GatewayEventType } from './index';
 import { GatewayMetrics } from './metrics';
+import type { GatewayReloads, ReloadStatus } from './reload';
 
 export type { OperatorGrant, OperatorScope } from './access';
 
@@ -137,6 +139,14 @@ export class WebSocketGateway {
   private declare beat: ReturnType<typeof setInterval> | undefined;
   private declare store: PairingStore | undefined;
   private startedAt = 0;
+  /** How the last `reload()` went, also in `health()`. */
+  readonly reloadStatus: ReloadStatus = { watcher: 'disabled', last_result: 'never', last_at: null, changed_paths: [], error: null };
+  private declare starting: Promise<void> | undefined;
+  /** The configuration it was made from, set by `makeGateway()`. */
+  private declare loaded: GatewayConfig | undefined;
+  private declare reloads: Promise<GatewayReloads> | undefined;
+  /** The bots whose messages are counted, with the name they are counted under. */
+  private declare readonly counted: WeakMap<Bot, string>;
 
   constructor(options: WebSocketGatewayOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
@@ -153,7 +163,7 @@ export class WebSocketGateway {
     this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120);
     setHidden(this, {
       options, server: undefined, sockets: undefined, beat: undefined,
-      store: options.pairingStore,
+      store: options.pairingStore, starting: undefined, loaded: undefined, reloads: undefined, counted: new WeakMap(),
     });
     const { agents = [] } = options;
     if (Array.isArray(agents)) agents.forEach((agent) => this.registerAgent(agent));
@@ -197,7 +207,18 @@ export class WebSocketGateway {
     if (agentId !== undefined && !this.agents.has(agentId)) throw new Error(`The gateway has no agent '${agentId}'.`);
     if (agentId !== undefined) bot.setAgent(this.agents.get(agentId)!);
     this.channels.set(name, bot);
-    bot.onMessage(() => this.metrics.inc('messages_inbound_total', 1, { channel: name }));
+    const isNew = !this.counted.has(bot);
+    this.counted.set(bot, name);
+    if (isNew) bot.onMessage(() => this.metrics.inc('messages_inbound_total', 1, { channel: this.counted.get(bot)! }));
+  }
+
+  /** Stop a bot and take it out. False when there is none of this name. */
+  async removeChannel(name: string): Promise<boolean> {
+    const bot = this.channels.get(name);
+    if (!bot) return false;
+    this.channels.delete(name);
+    await bot.stop();
+    return true;
   }
 
   /** Serve `POST /hooks/<path>`. A hook of the same path is replaced. Returns the path. */
@@ -229,7 +250,31 @@ export class WebSocketGateway {
   }
 
   /** Listen, and start the bots. A bot that cannot start is logged; the gateway runs without it. */
-  async start(): Promise<void> {
+  start(): Promise<void> {
+    this.starting ??= this.open().finally(() => (this.starting = undefined));
+    return this.starting;
+  }
+
+  /**
+   * Use the changed agents, bots and hooks of a configuration, while clients stay connected and
+   * unchanged agents keep their conversations. What is not in use, and why, is in `error`.
+   * Give a function to read the file, so that a file that cannot be read is in the status as well:
+   * `gateway.reload(() => readGatewayConfig('gateway.yaml'))`.
+   */
+  async reload(next: GatewayConfig | (() => Promise<GatewayConfig>)): Promise<ReloadStatus> {
+    this.reloads ??= import('./reload').then(({ GatewayReloads }) => new GatewayReloads({
+      agents: this.agents, channels: this.channels, status: this.reloadStatus,
+      addChannel: (bot, name) => this.addChannel(bot, undefined, name),
+      registerHook: (hook) => this.registerHook(hook),
+      unregisterHook: (path) => this.unregisterHook(path),
+      isRunning: () => this.isRunning,
+      started: () => this.starting,
+    }, this.loaded));
+    this.reloads.catch(() => (this.reloads = undefined)); // Such as a package that is being updated: the next one tries again.
+    return (await this.reloads).reload(next);
+  }
+
+  private async open(): Promise<void> {
     if (this.server) return;
     if (!this.access.needsToken) requireBindToken(this.host, undefined, { server: 'The gateway', hint: 'Pass authToken or set GATEWAY_AUTH_TOKEN' });
     // @ts-ignore - optional dependency
@@ -274,6 +319,7 @@ export class WebSocketGateway {
     for (const session of this.sessions.values()) this.abort(session, true);
     this.hooks.stop();
     await Promise.all([...this.channels.values()].map((bot) => bot.stop()));
+    await (await this.reloads?.catch(() => undefined))?.stop();
     this.sockets.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -291,6 +337,7 @@ export class WebSocketGateway {
       sessions: this.sessions.size,
       clients: this.clients.size,
       channels: Object.fromEntries([...this.channels].map(([name, bot]) => [name, { running: bot.isRunning }])),
+      reload: { ...this.reloadStatus },
     };
   }
 
@@ -400,6 +447,7 @@ export class WebSocketGateway {
   private renderMetrics(): string {
     this.metrics.setGauge('active_sessions', this.sessions.size);
     this.metrics.setGauge('connected_clients', this.clients.size);
+    this.metrics.clearGauge('channel_running');
     for (const [name, bot] of this.channels) this.metrics.setGauge('channel_running', bot.isRunning ? 1 : 0, { channel: name });
     return this.metrics.render();
   }
