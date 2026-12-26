@@ -18,7 +18,6 @@ from os import scandir
 from typing import List, Dict, Union, Optional
 from pathlib import Path
 import shutil
-import stat
 import logging
 from ..approval import require_approval
 from . import _file_locks
@@ -43,22 +42,28 @@ _NOT_FOUND_MAX_ENTRIES = 10
 _DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 
-def _current_umask() -> int:
-    """Return the process umask.
+def _new_file_mode(directory: str) -> int:
+    """Return the mode open() would give a new file in ``directory``.
 
-    os.umask() can only be read by setting it, which is process-wide and races
-    with other threads, so read it from /proc where available.
+    Never calls os.umask(): reading it means setting it, which is
+    process-wide and races with other threads. Use the umask from /proc when
+    available, otherwise create an empty probe file and look at its mode.
     """
     try:
         with open("/proc/self/status") as f:
             for line in f:
                 if line.startswith("Umask:"):
-                    return int(line.split()[1], 8)
+                    return 0o666 & ~int(line.split()[1], 8)
     except (OSError, ValueError, IndexError):
         pass
-    mask = os.umask(0o077)
-    os.umask(mask)
-    return mask
+    import secrets
+    probe = os.path.join(directory, f".dl-probe-{secrets.token_hex(8)}")
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return os.fstat(fd).st_mode & 0o777
+    finally:
+        os.close(fd)
+        os.unlink(probe)
 
 
 def _render_with_line_numbers(lines, start_index, max_line_chars):
@@ -623,6 +628,7 @@ class FileTools:
             # long destination names don't hit the filename length limit.
             import tempfile
             fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-", suffix=".part")
+            mode = None
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -640,18 +646,27 @@ class FileTools:
                         if progress_callback and total_size:
                             progress_callback(downloaded, total_size)
 
+                    if downloaded <= max_bytes:
+                        # Don't let mkstemp's 0600 carry over: keep the
+                        # permission bits of a file being replaced (without
+                        # setuid/setgid/sticky), otherwise use what open()
+                        # would have given. Set it through the descriptor so
+                        # a swapped staging path can't redirect the chmod.
+                        if os.path.isfile(safe_path):
+                            mode = os.stat(safe_path).st_mode & 0o777
+                        else:
+                            mode = _new_file_mode(dest_dir)
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(f.fileno(), mode)
+                            mode = None
+
                 if downloaded > max_bytes:
                     return {
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
-                # Don't let mkstemp's 0600 carry over: keep the mode of a file
-                # being replaced, otherwise use what open() would have given.
-                if os.path.isfile(safe_path):
-                    mode = stat.S_IMODE(os.stat(safe_path).st_mode)
-                else:
-                    mode = 0o666 & ~_current_umask()
-                os.chmod(tmp_path, mode)
+                if mode is not None:
+                    os.chmod(tmp_path, mode)
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):

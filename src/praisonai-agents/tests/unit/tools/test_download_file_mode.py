@@ -107,3 +107,49 @@ def test_long_destination_name(tools, tmp_path):
     result = tools.download_file("https://example.com/f", name)
     assert result["success"], result
     assert (tmp_path / name).read_bytes() == b"hello"
+
+
+def test_setuid_bits_are_not_copied(tools, tmp_path):
+    target = tmp_path / "tool"
+    target.write_text("old")
+    os.chmod(target, 0o6755)
+    if _mode(target) != 0o6755:
+        pytest.skip("filesystem does not keep setuid/setgid bits")
+    result = tools.download_file("https://example.com/tool", "tool")
+    assert result["success"], result
+    assert _mode(target) == 0o755
+
+
+def test_without_proc_umask_is_left_alone(tools, tmp_path, monkeypatch, umask_022):
+    from praisonaiagents.tools import file_tools
+
+    def no_proc(*args, **kwargs):
+        raise OSError("no /proc")
+
+    calls = []
+    real_umask = os.umask
+    monkeypatch.setattr(file_tools, "open", no_proc, raising=False)
+    monkeypatch.setattr(os, "umask", lambda m: calls.append(m) or real_umask(m))
+    result = tools.download_file("https://example.com/b.txt", "b.txt")
+    assert result["success"], result
+    assert calls == []
+    assert _mode(tmp_path / "b.txt") == 0o644
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b.txt"]
+
+
+def test_mode_is_set_on_the_descriptor(tools, tmp_path, monkeypatch, umask_022):
+    if not hasattr(os, "fchmod"):
+        pytest.skip("no os.fchmod")
+    chmods = []
+    monkeypatch.setattr(os, "chmod", lambda *a, **kw: chmods.append(a))
+    result = tools.download_file("https://example.com/c.txt", "c.txt")
+    assert result["success"], result
+    assert chmods == []
+    assert _mode(tmp_path / "c.txt") == 0o644
+
+
+def test_falls_back_to_chmod_without_fchmod(tools, tmp_path, monkeypatch, umask_022):
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    result = tools.download_file("https://example.com/d.txt", "d.txt")
+    assert result["success"], result
+    assert _mode(tmp_path / "d.txt") == 0o644
