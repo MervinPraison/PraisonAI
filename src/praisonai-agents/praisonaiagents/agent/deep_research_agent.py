@@ -1075,6 +1075,8 @@ You are a professional research analyst. When conducting research:
                 raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
             return seconds
 
+        max_retries = 3
+        poll_retries = 0
         interactions = self.gemini_client.interactions
         # Legacy google-genai retries each GET with the full timeout. Its
         # with_options() drops Vertex routing. Bind a fresh resource to a
@@ -1083,11 +1085,11 @@ You are a professional research analyst. When conducting research:
             from copy import copy
 
             client = copy(interactions._client)
+            poll_retries = min(max_retries, client.max_retries)
             client.max_retries = 0
             interactions = type(interactions)(client)
 
         # A resumed stream can end without a completion event or an exception.
-        max_retries = 3
         saw_completion = False
         for retry_count in range(1, max_retries + 1):
             time.sleep(min(2, remaining()))
@@ -1143,15 +1145,14 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
-        # A transient result GET failure can use the remaining reconnect
-        # attempts without replaying the completed stream.
-        retries_left = max_retries - retry_count if saw_completion else 0
+        # Only replace SDK retries disabled above when falling back to polling.
+        retries_left = max_retries - retry_count if saw_completion else poll_retries
         while True:
             timeout = remaining()
             try:
                 interaction = interactions.get(interaction_id, timeout=timeout)
             except Exception as exc:
-                delay = min(2, remaining())
+                delay = min(2 if saw_completion else 1, remaining())
                 status = getattr(exc, "status_code", None)
                 if not retries_left or (isinstance(status, int) and 400 <= status < 500
                                         and status not in (408, 409, 429)):

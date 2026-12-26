@@ -238,3 +238,32 @@ def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, mon
     if vertex:
         assert requests[0].url.path.endswith("/projects/test-project/locations/us-central1/interactions/i1")
     assert clock.now == 8
+
+
+def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(dropped_stream, monkeypatch):
+    genai = pytest.importorskip("google.genai")
+    pytest.importorskip("google.genai._interactions")
+    import httpx
+    from google.oauth2.credentials import Credentials
+
+    agent, interactions, clock = dropped_stream
+    timeouts = []
+
+    def reply(request):
+        if request.url.params.get("stream") == "true":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) == 1:
+            return httpx.Response(503, json={"error": {"message": "temporary"}})
+        return httpx.Response(200, json={"id": "i1", "status": "completed"})
+
+    options = {"client_args": {"transport": httpx.MockTransport(reply)}}
+    with genai.Client(vertexai=True, project="test-project", location="us-central1",
+                      credentials=Credentials(token="test-token"), http_options=options) as client:
+        monkeypatch.setattr(client.interactions, "create", interactions.create)
+        agent._gemini_client = client
+        assert agent.research("question").interaction_id == "i1"
+
+    assert len(timeouts) == 2
+    assert 0 < timeouts[1] < timeouts[0] == 2
+    assert clock.now < 8
