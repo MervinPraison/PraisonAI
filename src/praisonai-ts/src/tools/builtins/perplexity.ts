@@ -76,7 +76,10 @@ export function perplexitySearch(config?: PerplexitySearchConfig): PraisonTool<P
         );
       }
       return fetchJson<PerplexitySearchResult>('Perplexity', 'https://api.perplexity.ai/search', {
-        headers: { authorization: `Bearer ${key}` },
+        headers: {
+          authorization: `Bearer ${key}`,
+          'X-Pplx-Integration': 'praisonai',
+        },
         body: {
           query: input.query,
           max_results: config?.maxResults,
