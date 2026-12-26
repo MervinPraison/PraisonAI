@@ -156,6 +156,13 @@ class WebSocketTransport:
         # Always include MCP subprotocol
         subprotocols.append("mcp")
         
+        # websockets>=14 renamed extra_headers to additional_headers
+        headers_kwarg = (
+            "additional_headers"
+            if int(websockets.__version__.split(".")[0]) >= 14
+            else "extra_headers"
+        )
+
         # Connect with retry logic
         last_error = None
         for attempt in range(self.max_retries + 1):
@@ -163,7 +170,7 @@ class WebSocketTransport:
                 self._ws = await asyncio.wait_for(
                     websockets.connect(
                         self.url,
-                        extra_headers=extra_headers if extra_headers else None,
+                        **{headers_kwarg: extra_headers or None},
                         subprotocols=subprotocols if subprotocols else None,
                         ping_interval=self.ping_interval,
                         ping_timeout=self.ping_timeout,
@@ -302,6 +309,7 @@ class WebSocketMCPClient:
         
         self.session = None
         self.transport = None
+        self._pumps: List[asyncio.Task] = []
         self.tools: List[WebSocketMCPTool] = []
         self._closed = False
         # The loop that owns ``self.session``. ``get_event_loop()`` is
@@ -357,8 +365,8 @@ class WebSocketMCPClient:
         async with AsyncExitStack() as startup:
             startup.push_async_callback(self.transport.close)
             await self.transport.connect()
-            read_stream = self._create_read_stream()
-            write_stream = self._create_write_stream()
+            read_stream, write_stream = self._create_streams()
+            startup.callback(self._cancel_pumps)
             self._session_context = ClientSession(read_stream, write_stream)
             self.session = await startup.enter_async_context(self._session_context)
             await self.session.initialize()
@@ -369,27 +377,39 @@ class WebSocketMCPClient:
         
         return [WebSocketMCPTool.from_listed(tool, self.session, self.timeout) for tool in tools_data]
     
-    def _create_read_stream(self):
-        """Create async iterator for reading from transport."""
+    def _create_streams(self):
+        """Bridge the transport to the memory streams ``ClientSession`` expects."""
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from mcp.types import JSONRPCMessage
+
+        incoming, read_stream = anyio.create_memory_object_stream(0)
+        write_stream, outgoing = anyio.create_memory_object_stream(0)
+
         async def read():
-            while not self._closed:
+            async with incoming:
                 try:
-                    message = await self.transport.receive()
-                    yield message
+                    while not self._closed:
+                        message = await self.transport.receive()
+                        await incoming.send(SessionMessage(JSONRPCMessage.model_validate(message)))
                 except Exception as e:
                     if not self._closed:
                         logger.error(f"Read error: {e}")
-                    break
-        return read()
-    
-    def _create_write_stream(self):
-        """Create write function for transport."""
-        async def write(message):
-            if hasattr(message, 'to_dict'):
-                message = message.to_dict()
-            await self.transport.send(message)
-        return write
-    
+
+        async def write():
+            async with outgoing:
+                async for item in outgoing:
+                    await self.transport.send(
+                        item.message.model_dump(by_alias=True, mode="json", exclude_none=True)
+                    )
+
+        self._pumps = [asyncio.create_task(read()), asyncio.create_task(write())]
+        return read_stream, write_stream
+
+    def _cancel_pumps(self):
+        for task in getattr(self, "_pumps", ()):
+            task.cancel()
+
     def __iter__(self):
         """Return iterator over tools."""
         return iter(self.tools)
@@ -410,6 +430,8 @@ class WebSocketMCPClient:
                 await self._session_context.__aexit__(None, None, None)
         except Exception:
             logger.debug("WebSocket MCP: session context exit failed", exc_info=True)
+
+        self._cancel_pumps()
         
         try:
             if self.transport:

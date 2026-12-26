@@ -300,5 +300,68 @@ class TestWebSocketPerformance:
         assert callable(calculate_backoff)
 
 
+@pytest.fixture
+def ws_server():
+    """A real local MCP-over-WebSocket server; yields (url, handshake headers)."""
+    import json
+    import threading
+    from websockets.sync.server import serve
+
+    seen = []
+
+    def handler(ws):
+        seen.append(ws.request.headers)
+        for raw in ws:
+            msg = json.loads(raw)
+            if "id" not in msg:
+                continue
+            if msg["method"] == "initialize":
+                result = {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test", "version": "1"},
+                }
+            elif msg["method"] == "tools/list":
+                result = {"tools": [{"name": "echo", "inputSchema": {
+                    "type": "object", "properties": {"text": {"type": "string"}}}}]}
+            else:
+                text = msg["params"]["arguments"]["text"]
+                result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
+            ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+
+    with serve(handler, "127.0.0.1", 0, subprotocols=["mcp"]) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", seen
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+class TestWebSocketLiveConnection:
+    """Round trips against a local server, using the installed websockets."""
+
+    async def test_transport_sends_session_header(self, ws_server):
+        from praisonaiagents.mcp.mcp_websocket import WebSocketTransport
+
+        url, seen = ws_server
+        transport = WebSocketTransport(url, session_id="abc", max_retries=0)
+        await transport.connect()
+        await transport.close()
+
+        assert seen[0]["Mcp-Session-Id"] == "abc"
+
+    def test_mcp_lists_and_calls_tools(self, ws_server):
+        pytest.importorskip("mcp")
+        from praisonaiagents import MCP
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=10)
+        try:
+            tools = list(mcp)
+            assert [t.__name__ for t in tools] == ["echo"]
+            assert "echo: hi" in str(tools[0](text="hi"))
+        finally:
+            mcp.shutdown()
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

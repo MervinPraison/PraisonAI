@@ -28,7 +28,12 @@ class WebSocketTransport:
 
     @property
     def is_connected(self) -> bool:
-        return self._ws is not None and self._ws.open
+        if self._ws is None:
+            return False
+        # ``.open`` is gone from the websockets>=14 connection; ``.state`` exists in both.
+        from websockets.protocol import State
+
+        return self._ws.state is State.OPEN
 
     async def connect(self) -> None:
         try:
@@ -44,7 +49,10 @@ class WebSocketTransport:
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
 
-        self._ws = await websockets.connect(url, extra_headers=headers)
+        # websockets>=14 renamed extra_headers to additional_headers
+        major = int(websockets.__version__.split(".")[0])
+        headers_kwarg = "additional_headers" if major >= 14 else "extra_headers"
+        self._ws = await websockets.connect(url, **{headers_kwarg: headers})
         logger.debug("WebSocket transport connected to %s", self._url)
 
     async def disconnect(self) -> None:
