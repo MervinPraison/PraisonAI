@@ -96,6 +96,25 @@ counted per agent copy until restart), `max_execution_time` (seconds per turn) a
 [`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
 for four Telegram bots in one group and a 07:00 briefing.
 
+### Limit every member of a room
+
+`max_steps` and `permission_mode` on the room apply to every member turn:
+
+```yaml
+rooms:
+  team:
+    agents: [lead, researcher, writer]
+    max_steps: 8               # model and tool steps per member turn
+    permission_mode: dont_ask  # or plan
+```
+
+`dont_ask` refuses every tool that would need approval; `plan` allows only
+read-only tools, judged by their name and approval rules. Both keys can only
+make a member stricter, and only in this room. A member that cannot keep a
+limit is left out and logged: an agent with a `cli_backend`, or for
+`permission_mode` one with `all_tools=True` approval. A guardrail retry starts a
+new step count. Agents that a member hands work to keep their own limits.
+
 ### Route a room message to selected agents
 
 Set `routing: auto` on a gateway room to let the configured auxiliary model

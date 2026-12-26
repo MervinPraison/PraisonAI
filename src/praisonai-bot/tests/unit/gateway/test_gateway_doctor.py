@@ -218,6 +218,101 @@ def test_render_ssl_error_mentions_ssl_not_credentials(capsys):
     assert "--no-preflight" in out
 
 
+SCOPE_WARNING = (
+    "Slack scope reactions:write is missing: acknowledgement reactions will not work."
+)
+APP_TOKEN_WARNING = "SLACK_APP_TOKEN missing — Socket Mode will not start"
+
+
+def test_render_prints_warnings_under_their_channel(capsys):
+    """Warnings follow their own channel and leave the verdict alone (#8477)."""
+    from praisonai_bot.cli.commands.gateway import _render_probe_results
+
+    results = {
+        "slack": ProbeResult(
+            ok=True, platform="slack", bot_username="bot",
+            details={"warnings": [SCOPE_WARNING, APP_TOKEN_WARNING]},
+        ),
+        "telegram": ProbeResult(ok=True, platform="telegram", bot_username="tg"),
+    }
+    assert _render_probe_results(results) is True
+    assert capsys.readouterr().out.splitlines() == [
+        "slack        ✓  @bot",
+        f"  ⚠ {SCOPE_WARNING}",
+        f"  ⚠ {APP_TOKEN_WARNING}",
+        "telegram     ✓  @tg",
+    ]
+
+
+def test_render_without_warnings_prints_as_before(capsys):
+    """Absent, None and empty details all print the single channel line (#8477)."""
+    from types import SimpleNamespace
+
+    from praisonai_bot.cli.commands.gateway import _render_probe_results
+
+    results = {
+        "absent": SimpleNamespace(ok=True, platform="slack", bot_username="bot"),
+        "none": ProbeResult(ok=True, platform="slack", bot_username="bot", details=None),
+        "empty": ProbeResult(ok=True, platform="slack", details={"warnings": None}),
+    }
+    assert _render_probe_results(results) is True
+    assert capsys.readouterr().out.splitlines() == [
+        "absent       ✓  @bot",
+        "none         ✓  @bot",
+        "empty        ✓  slack",
+    ]
+
+
+@pytest.mark.parametrize("app_token_yaml, env_token, app_token_missing", [
+    ("", None, True),
+    ("", "xapp-env", False),
+    ("    app_token: xapp-config\n", None, False),
+    ("    app_token: ''\n", "xapp-env", True),  # an explicit value wins at run time too
+])
+def test_doctor_reports_slack_warnings_in_text_and_json(
+    monkeypatch, tmp_path, app_token_yaml, env_token, app_token_missing
+):
+    """Scope and app-token warnings appear together and the exit code stays 0 (#8477)."""
+    typer_testing = pytest.importorskip("typer.testing")
+    import json
+
+    async def probe(self):
+        return ProbeResult(
+            ok=True, platform="slack", bot_username="bot",
+            details={"warnings": [SCOPE_WARNING]},
+        )
+
+    monkeypatch.setattr(Bot, "probe", probe)
+    monkeypatch.setattr(
+        "praisonai_bot.cli.features.gateway._load_praisonai_env_file", lambda: {}
+    )
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.admin._check_gateway_secret_strength", lambda _cfg: None
+    )
+    for key in ("SLACK_APP_TOKEN", "PRAISONAI_SSL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    if env_token:
+        monkeypatch.setenv("SLACK_APP_TOKEN", env_token)
+
+    cfg = tmp_path / "gateway.yaml"
+    cfg.write_text(
+        "channels:\n  slack:\n    platform: slack\n    token: s\n" + app_token_yaml
+    )
+    expected = [SCOPE_WARNING] + ([APP_TOKEN_WARNING] if app_token_missing else [])
+
+    from praisonai_bot.cli.commands.gateway import app
+
+    args = ["doctor", "--config", str(cfg)]
+    result = typer_testing.CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    printed = [line for line in result.stdout.splitlines() if line.startswith("  ⚠ ")]
+    assert printed == [f"  ⚠ {warning}" for warning in expected]
+
+    result = typer_testing.CliRunner().invoke(app, args + ["--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["probes"]["slack"]["details"]["warnings"] == expected
+
+
 def test_apply_probe_ca_bundle_honors_env(monkeypatch, tmp_path):
     """Custom CA bundle env vars must be propagated to the probe SSL stack (#2845)."""
     import os
