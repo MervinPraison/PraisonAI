@@ -7,7 +7,8 @@ What changed in each release of the `praisonai` npm package.
 - An answer that the output token limit cut off is asked for further, and the parts are put
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
   `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
-  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before.
+  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
+  `maxBudget`, the rest is asked for only when there is room for it.
 
 ### Behaviour changes in 1.15.0
 

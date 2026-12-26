@@ -143,6 +143,33 @@ describe('when the rest cannot be had', () => {
     expect(server.requests).toHaveLength(3);
   });
 
+  it.each([true, false])('asks again for a part that broke off, unless the caller has seen it (seen: %s)', async (seen) => {
+    const retry = { maxRetries: 1, baseDelay: 0.001, shouldRetry: () => true };
+    const agent = agentWith([{ text: 'one ', finish: 'length' }, { chunks: ['two ', 'three'], cutAfter: 1 }, { text: 'two three' }], { retry });
+    let text = '';
+    if (seen) for await (const token of agent.stream('hi')) text += token;
+    else text = await agent.chat('hi');
+    expect(text).toBe(seen ? 'one two ' : 'one two three');
+    expect(server.requests).toHaveLength(seen ? 2 : 3);
+  });
+
+  it('does not cache what there is, but caches the whole answer', async () => {
+    const agent = agentWith([{ text: 'one ', finish: 'length' }, { status: 400 }, { text: 'one ', finish: 'length' }, { text: 'two' }], { cache: true });
+    expect(await agent.chat('hi')).toBe('one ');
+    expect(await agent.chat('hi')).toBe('one two');
+    expect(await agent.chat('hi')).toBe('one two');
+    expect(agent.lastStopReason).toBe('completed');
+    expect(server.requests).toHaveLength(4);
+  });
+
+  it('gives what there is when the budget has no room for the rest', async () => {
+    const usage = { prompt: 1000, completion: 1000 };
+    const agent = agentWith([{ text: 'one ', finish: 'length', usage }, { text: 'two', usage }], { llm: { model: 'gpt-4o', maxTokens: 1000 }, maxBudget: 0.02 });
+    expect(await agent.chat('hi')).toBe('one ');
+    expect(agent.lastStopReason).toBe('length_truncated');
+    expect(server.requests).toHaveLength(1);
+  });
+
   it('throws with the whole text so far when the run is cancelled', async () => {
     const controller = new AbortController();
     const agent = agentWith([{ text: 'one ', finish: 'length' }, { hang: true }]);

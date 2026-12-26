@@ -2467,7 +2467,7 @@ export class Agent {
         replies: turn.replies,
         runTools: (calls) => this.processToolCalls(calls, signal, onEvent, turn),
         afterRound: fitContext,
-        rest: async (...cut) => (await import('./loop/continuation')).withRest(this, this.outputContinuation, ...cut),
+        rest: async (...cut) => (await import('./loop/continuation')).withRest(this, turn, ...cut),
       });
       turn.answerFits = end.fits;
       turn.answerDecoded = end.decoded;
@@ -2810,7 +2810,9 @@ export class Agent {
     // Not `lastStopReason`: another run of this agent may end meanwhile.
     const { turns = [] } = runMarkOf(options) ?? {};
     const response = await run(withRunMark(options, { turns }));
-    this.cacheResponse(key, response, turns[turns.length - 1]?.stopReason);
+    const last = turns[turns.length - 1];
+    // The next try may get the rest.
+    if (!last?.turn?.restMissing) this.cacheResponse(key, response, last?.stopReason);
     return response;
   }
 
