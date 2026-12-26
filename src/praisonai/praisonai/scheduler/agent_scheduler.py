@@ -13,7 +13,7 @@ from typing import Optional, Dict, Any, Callable
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
 from .base import ScheduleParser, PraisonAgentExecutor
-from .shared import ScheduleTicker, backoff_delay
+from .shared import ScheduleTicker, backoff_delay  # noqa: F401 - backoff_delay stays importable here
 from ._base_scheduler import (
     _BaseAgentScheduler,
     _BlueprintCost,
@@ -461,19 +461,13 @@ class AgentScheduler(_BaseAgentScheduler):
                 logger.error(f"Agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
 
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
-                    logger.error(
-                        "Not retrying: the agent was stopped, or a tool or handler that is not "
-                        "marked restart_safe=True may already have run"
-                    )
+                wait_time = self._retry_delay(attempt, max_retries, e, turns)
+                if wait_time is None:
                     break
-
-                if attempt < max_retries - 1:
-                    wait_time = backoff_delay(attempt, initial=30.0, cap=300.0)
-                    logger.debug(f"Waiting {wait_time}s before retry...")
-                    if self._stop_event.wait(wait_time):
-                        # stop() was called during backoff — exit immediately
-                        return
+                logger.debug(f"Waiting {wait_time}s before retry...")
+                if self._stop_event.wait(wait_time):
+                    # stop() was called during backoff — exit immediately
+                    return
         
         if not success:
             with self._stats_lock:

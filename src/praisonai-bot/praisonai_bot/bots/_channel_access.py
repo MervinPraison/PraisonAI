@@ -166,13 +166,37 @@ def whatsapp_filter(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         return [i for v in written for i in split_ids(v)] or ([""] if written else None)
 
     everyone = cfg.get("respond_to_all")
-    if isinstance(everyone, str):
-        everyone = everyone.strip().lower() in ("1", "true", "yes", "on")
+    if not isinstance(everyone, (bool, int, type(None))):  # a list of people is not a yes
+        everyone = str(everyone).strip().lower() in ("1", "true", "yes", "on")
     return {
         "allowed_numbers": ids("allowed_numbers", "respond_to"),
         "allowed_groups": ids("allowed_groups", "respond_to_groups"),
         "respond_to_all": everyone,
     }
+
+
+def _own_filter(channel: Any) -> Dict[str, Any]:
+    """The ``whatsapp_filter`` of a channel block of the config schema."""
+    keys = ("allowed_numbers", "allowed_groups", *RESPOND_KEYS)
+    return whatsapp_filter({key: getattr(channel, key, None) for key in keys})
+
+
+def web_responds_to_all(channel: Any) -> bool:
+    """``respond_to_all`` of WhatsApp Web for a channel block of the config schema.
+
+    Web mode runs on a personal account, so by default it answers the account itself.
+    ``respond_to_all: true`` or a written ``unknown_user_policy: allow`` opens it to
+    everyone, ``allowed_channels`` to everyone in the chats it lists. A user list, a
+    blocklist, ``deny`` or ``pair`` wins over all three.
+    """
+    policy = channel.unknown_user_policy
+    if channel.allowed_users or channel.allowlist or channel.blocklist or policy in ("deny", "pair"):
+        return False
+    only = _own_filter(channel)
+    if only["respond_to_all"] is not None:
+        return bool(only["respond_to_all"])
+    opened = policy == "allow" or bool(split_ids(getattr(channel, "allowed_channels", None)))
+    return opened and not (only["allowed_numbers"] or only["allowed_groups"])
 
 
 def with_numbers(config: Any, only: Mapping[str, Any]) -> Any:
@@ -333,36 +357,33 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
             "unknown_user_policy have no effect. " + (
                 "Whoever types in this terminal is answered." if platform == "local"
                 else "Every request with a valid signature reaches the agent.")
+    web = everyone is not None
     if everyone is None:
         block = not hasattr(type(config), "unknown_user_policy")  # there, an unset policy is None
         users = user_ids({k: getattr(config, k, None) for k in ("allowed_users", "allowlist")})
         everyone = (relayed or platform in _PHONE_PLATFORMS) and not (
             users or policy in ("allow", "pair") or denies_unknown(config) or (block and policy == "deny"))
-        # A block is read by each command in its own way, so say which one it means.
-        web = block and platform == "whatsapp" and getattr(config, "whatsapp_mode", None) == "web"
-        if block and platform == "whatsapp":
-            keys = ("allowed_numbers", "allowed_groups", *RESPOND_KEYS)
-            only = whatsapp_filter({key: getattr(config, key, None) for key in keys})
-            limited = only["allowed_numbers"] or (
-                web and (only["allowed_groups"] or only["respond_to_all"] is False))
-            everyone = everyone and not (limited and not only["respond_to_all"]) and not (
-                web and getattr(config, "blocklist", None))
-            web = web and not only["respond_to_all"]
-    else:
-        web = False
+        if everyone and block and platform == "whatsapp":
+            web = str(getattr(config, "whatsapp_mode", None)).strip().lower() == "web"
+            only = _own_filter(config)
+            everyone = web_responds_to_all(config) if web else (
+                only["respond_to_all"] or not only["allowed_numbers"])
     if not everyone:
         return ""
     whom = "everyone who can message it"
-    if split_ids(getattr(config, "allowed_channels", None)):
+    if chats := split_ids(getattr(config, "allowed_channels", None)):
         whom = "everyone in the chats in allowed_channels"
     if split_ids(access_setting(config, "blocklist")):
         whom += ", except users on the blocklist"
-    if web:
-        whom += " when `praisonai bot start` runs it (on the gateway, only the account itself)"
-    return (
+    note = (
         f"no setting limits who may write, so the bot answers {whom}. To limit it, "
         "set allowed_users, or set unknown_user_policy to deny or pair."
     )
+    if web or chats:
+        return note
+    return note + (" In a later release this channel answers only listed users by default. To keep "
+                   "answering everyone, set unknown_user_policy: allow for it in bot.yaml, "
+                   "gateway.yaml or BotConfig.")
 
 
 def is_sender_blocked(config: Any, user_id: Any, platform: str = "", username: Any = None) -> bool:

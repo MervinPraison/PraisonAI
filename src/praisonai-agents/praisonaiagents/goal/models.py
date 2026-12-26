@@ -189,6 +189,7 @@ class GoalState:
         last_verdict: Most recent judge verdict (``done`` | ``continue``).
         last_reason: Most recent judge reason.
         consecutive_parse_failures: Consecutive unparseable judge responses.
+        deadline: When the goal must stop, as a UTC ISO 8601 string, or None.
     """
 
     goal: str
@@ -199,6 +200,7 @@ class GoalState:
     last_verdict: str = ""
     last_reason: str = ""
     consecutive_parse_failures: int = 0
+    deadline: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -210,6 +212,7 @@ class GoalState:
             "last_verdict": self.last_verdict,
             "last_reason": self.last_reason,
             "consecutive_parse_failures": self.consecutive_parse_failures,
+            "deadline": self.deadline,
         }
 
     @classmethod
@@ -228,6 +231,7 @@ class GoalState:
             consecutive_parse_failures=int(
                 data.get("consecutive_parse_failures", 0)
             ),
+            deadline=data.get("deadline"),
         )
 
 

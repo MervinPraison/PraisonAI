@@ -22,14 +22,12 @@ import { resolveUnderlyingCall } from '../features/tool-search-option';
 import type { Handoff } from '../handoff';
 import type { RunScope } from '../run-scope';
 import type { AgentEvent } from '../simple';
+import { handoffTools, toolObjects } from './tool-objects';
 import type { LoopMessage, LoopToolCall, RunToolCall } from './types';
 
 type Args = Record<string, unknown>;
 
-/** The Handoff behind each transfer tool, so the call can be given its run. The function belongs to one agent. */
-export const handoffTools = new WeakMap<Function, Handoff>();
-/** The tool object behind each registered `execute`, which also takes a call context. */
-export const toolObjects = new WeakMap<Function, { parallel?: boolean; needsApproval?: unknown }>();
+export { handoffTools, toolObjects };
 
 /** What running tools needs of an agent, as it is when the round begins. */
 export interface ToolHost {
