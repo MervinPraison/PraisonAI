@@ -1989,28 +1989,41 @@ class AgentsGenerator:
             registry.resolve_or_default(workflow_framework),
         )
 
-        # The framework-level check above passes for 'praisonai' because the
-        # sequential/hierarchical adapter does support cli_backend — but
-        # workflow YAMLs run through YAMLWorkflowParser, which builds agents
-        # natively and has no cli_backend wiring. Fail fast instead of
-        # silently executing on the native LLM path with different tools,
-        # credentials, and workspace behavior than the declared backend.
+        # YAMLWorkflowParser does not read cli_backend (core cannot resolve
+        # backend ids), so collect the agents that name one here and give each
+        # its backend once the parser has built it.
         workflow_entities = {
             **(config.get('roles') or {}),
             **(config.get('agents') or {}),
         }
         cli_backend_entities = sorted(
-            name
-            for name, details in workflow_entities.items()
-            if isinstance(details, dict) and details.get('cli_backend')
+            (
+                name
+                for name, details in workflow_entities.items()
+                if isinstance(details, dict) and details.get('cli_backend')
+            ),
+            key=str,
         )
-        if cli_backend_entities:
+        # The CLI runs its own tools on this machine, so it would silently
+        # escape the sandbox the file asks for ('run_on' is the old spelling).
+        if cli_backend_entities and (
+            config.get('tools_run_on', config.get('run_on')) is not None
+        ):
             raise ValueError(
-                f"cli_backend (declared by: {', '.join(cli_backend_entities)}) is not "
-                "supported for 'process: workflow' YAMLs; the workflow engine runs "
-                "agents natively. Remove cli_backend or convert to a "
-                "sequential/hierarchical process."
+                f"cli_backend (declared by: {', '.join(map(str, cli_backend_entities))}) "
+                "cannot be combined with tools_run_on: the CLI runs its tools on "
+                "this machine, not in the sandbox. Remove one of the two fields."
             )
+        for name in cli_backend_entities:
+            # Specialised agents (ImageAgent, AudioAgent, ...) call their own
+            # media or research APIs and would never use the backend.
+            agent_type = workflow_entities[name].get('agent')
+            if agent_type:
+                raise ValueError(
+                    f"Agent {name!r} sets both cli_backend and agent: {agent_type}. "
+                    "Specialised agents do not support cli_backend; remove one "
+                    "of the two fields."
+                )
 
         # The parser gives each agent its own YAML tool_timeout. As on the
         # sequential path, an explicit --tool-timeout wins over the YAML value.
@@ -2035,6 +2048,27 @@ class AgentsGenerator:
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+
+        for name in cli_backend_entities:
+            cli_backend_config = workflow_entities[name]['cli_backend']
+            backend = _resolve_yaml_cli_backend(cli_backend_config, self.logger)
+            if backend is None:
+                # Fail closed, as on the sequential path: the native LLM path
+                # would use other tools, credentials, and billing.
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    "but it could not be resolved. Install praisonai-code and use "
+                    "an id from 'praisonai backends', or remove the cli_backend field."
+                )
+            agent = parser._agents.get(name)
+            if agent is None:
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    "but the workflow does not define it. When a file has both "
+                    "'agents' and 'roles', only 'agents' is used."
+                )
+            agent._cli_backend = agent._resolve_cli_backend(backend)
+
         from ._approval_spec import apply_workflow_approvals, cli_approval
         apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
 

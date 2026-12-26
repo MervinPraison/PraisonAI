@@ -494,24 +494,37 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             logger.error("Approval callback error: %s", e)
             handled = False
 
+        username = getattr(getattr(query, "from_user", None), "username", None)
+        who = f"@{username}" if username else f"user {ctx.user_id}"
+        verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
+        note = f"{verdict} by {who}" if handled else (
+            "⚠️ Approval could not be processed "
+            "(expired, already resolved, or not authorised)."
+        )
+        state = "stale"
         try:
-            if handled:
-                verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
-                await query.edit_message_text(
-                    text=f"{query.message.text}\n\n{verdict}",
-                    parse_mode="Markdown",
-                )
-            else:
-                await query.edit_message_text(
-                    text=(
-                        f"{query.message.text}\n\n"
-                        "⚠️ Approval could not be processed "
-                        "(expired, already resolved, or not authorised)."
-                    ),
-                    parse_mode="Markdown",
-                )
+            if not handled and hasattr(self._approval_backend, "card_state"):
+                state = self._approval_backend.card_state(approval_id, ctx.user_id)
+            if state == "settled":
+                # Keep the outcome on the card, only make sure no button is left.
+                await query.edit_message_reply_markup(reply_markup=None)
+            elif state != "open":  # someone else can still answer an open one
+                body = query.message.text
+                # Telegram counts UTF-16 units. A full card has no room for the note.
+                if len(f"{body}\n\n{note}".encode("utf-16-le")) > 2 * 4096:
+                    body = f"{body[:len(body) // 2]}…"
+                # Plain text, as the card was sent: markup in an argument could
+                # make Telegram refuse the edit and leave the buttons.
+                await query.edit_message_text(text=f"{body}\n\n{note}")
         except Exception as e:  # noqa: BLE001 — message edit is best-effort
-            logger.debug("Failed to update approval message: %s", e)
+            # A settled card usually has no buttons left, which Telegram refuses.
+            level = logging.DEBUG if state == "settled" else logging.WARNING
+            logger.log(level, "Failed to update approval message: %s", e)
+            if handled:
+                try:
+                    await self.send_message(ctx.chat_id, note)
+                except Exception as e2:  # noqa: BLE001 — the decision stands without it
+                    logger.warning("Failed to send approval outcome: %s", e2)
 
         return f"Approval {approval_id} {'resolved' if handled else 'unresolved'}"
 
@@ -569,6 +582,14 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             else:
                 logger.debug(f"Unhandled callback: {query.data}")
 
+    async def _edit_approval_card(self, target: str, message_id: str, text: str) -> None:
+        """Replace an approval card by *text*. An edit without markup drops its buttons."""
+        await deliver_with_retry(
+            lambda: self.edit_message(target, message_id, text),
+            policy=self._outbound_backoff,
+            platform="telegram",
+        )
+
     def register_approval_backend(self, backend, target: Optional[str] = None) -> None:
         """Wire a durable :class:`PresentationApprovalBackend` to this channel.
 
@@ -577,7 +598,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
 
         * gives the backend a ``channel_send_func`` (:meth:`render_presentation`)
           and default ``target`` so it can render Allow/Deny buttons onto the
-          chat; and
+          chat, and a ``channel_edit_func`` to close cards nobody answered; and
         * enables the ``/approve`` interactive route so inbound taps resolve
           against the backend's SQLite-persisted, actor-authorised store.
 
@@ -599,6 +620,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 backend._channel_send_func = self.render_presentation
                 if target is not None:
                     backend._target = str(target)
+                backend._channel_edit_func = self._edit_approval_card
             except Exception:  # noqa: BLE001
                 pass
         elif target is not None:

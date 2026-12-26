@@ -162,6 +162,20 @@ def test_approvals_that_are_not_asked_in_a_chat(channel, elsewhere, backend, cap
     assert "are answered by" not in caplog.text
 
 
+@pytest.mark.parametrize("cfg, used", [
+    ({"approval_mode": "gateway"}, True),
+    ({"approval_channel": None}, True),
+    ({"approval_users": "9"}, False),
+    ({"approval_mode": "http"}, False),
+    ({"approval_webhook_url": "http://127.0.0.1:9"}, False),
+])
+def test_a_notify_url_that_is_not_used_is_logged(cfg, used, caplog):
+    with caplog.at_level(logging.WARNING):
+        backend = _wire("telegram", {**cfg, "approval_notify_url": "http://127.0.0.1:9/push"})
+    assert (getattr(backend, "_notify_url", None) == "http://127.0.0.1:9/push") is used
+    assert ("approval_notify_url of the telegram channel is not used" in caplog.text) is not used
+
+
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_the_log_names_the_setting_that_decides(channel, caplog):
     with caplog.at_level(logging.INFO):

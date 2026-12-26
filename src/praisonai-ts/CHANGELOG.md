@@ -16,11 +16,12 @@ What changed in each release of the `praisonai` npm package.
 - `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
   model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
   `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
-  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
-  not run and the run ends with an error that says so. Only Node.js.
+  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the run ends with
+  an error that says whether the tool ran: a tool whose begin cannot be written does not run. Only Node.js, from
+  22.13 on or with `better-sqlite3`.
 - A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
-  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
-  it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
+  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for tools
+  that it had decided on. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
   nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
   done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
@@ -28,7 +29,7 @@ What changed in each release of the `praisonai` npm package.
   goes on with one.
 - An answer that the output token limit cut off is asked for further, and the parts are put
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
-  `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
+  `execution:` in YAML, says how often: 3 times unless you set a number, and `retry` repeats each that fails. When that is not
   enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
   `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
   budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.

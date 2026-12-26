@@ -270,15 +270,14 @@ describe('shell tools', () => {
   });
 
   it('stops a command, and what it started, after the timeout or when the run is cancelled', async () => {
-    const started = Date.now();
-    const nested = `node -e "require('child_process').spawn('sleep', ['31.7'], { stdio: 'inherit' }); setTimeout(() => {}, 30000)"`;
+    // Each command takes longer than the time limit of this test.
+    const nested = `node -e "require('child_process').spawn('sleep', ['121.7'], { stdio: 'inherit' }); setTimeout(() => {}, 120000)"`;
     expect(await tools.execute_command.execute({ command: nested, timeout: 0.4 })).toMatchObject({ success: false, error: 'Stopped after 0.4 seconds' });
     const { stdout } = await tools.execute_command.execute({ command: 'ps -A -o args' });
-    expect(stdout).not.toContain('sleep 31.7');
+    expect(stdout).not.toContain('sleep 121.7');
     const cancel = new AbortController();
     setTimeout(() => cancel.abort(), 50);
-    expect((await tools.execute_command.execute({ command: 'sleep 20' }, { signal: cancel.signal })).error).toMatch(/cancelled/);
-    expect(Date.now() - started).toBeLessThan(8000);
+    expect((await tools.execute_command.execute({ command: 'sleep 120' }, { signal: cancel.signal })).error).toMatch(/cancelled/);
   });
 
   it('keeps the start and end of a long output', async () => {
