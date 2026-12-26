@@ -108,7 +108,9 @@ export class OpenAIProvider extends BaseProvider {
         let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
-          const delta = chunk.choices?.[0]?.delta;
+          // The chunk with the usage has no choice, and on some servers no `choices`.
+          const choice = chunk.choices?.[0];
+          const delta = choice?.delta;
           
           const text = spokenText(delta);
           if (text) {
@@ -118,11 +120,11 @@ export class OpenAIProvider extends BaseProvider {
           
           for (const piece of delta?.tool_calls ?? []) toolCalls.add(piece);
           
-          const finishReason = chunk.choices[0]?.finish_reason;
+          const finishReason = choice?.finish_reason;
           if (!usageSent && chunk.usage) {
             latestUsage = openaiUsage(chunk.usage);
           }
-          const hasTerminalUsage = chunk.usage && (finishReason || chunk.choices.length === 0);
+          const hasTerminalUsage = chunk.usage && (finishReason || !choice);
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
