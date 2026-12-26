@@ -4,6 +4,7 @@
 
 import { EventEmitter } from 'events';
 import { EventEmitterPubSub, AgentEventBus, AgentEvents, createEventBus, createPubSub, type Event } from '../../../src/events';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 describe('EventEmitterPubSub', () => {
   let pubsub: EventEmitterPubSub;
@@ -305,5 +306,26 @@ describe('Factory functions', () => {
   it('should create PubSub', () => {
     const pubsub = createPubSub();
     expect(pubsub).toBeInstanceOf(EventEmitterPubSub);
+  });
+});
+
+describe('An async handler that fails', () => {
+  it('is logged, and neither ends the program nor keeps the event from others', async () => {
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const bus = createEventBus('writer');
+    const pubsub = createPubSub();
+    const heard: string[] = [];
+    await bus.on('done', async () => { throw new Error('first'); });
+    await bus.on('done', () => { heard.push('done'); });
+    await bus.onBroadcast('all', async () => { throw new Error('second'); });
+    await pubsub.subscribe('topic', async () => { throw new Error('third'); });
+    await bus.emit('done', {});
+    await bus.broadcast('all', {});
+    await pubsub.publish('topic', {});
+    await reportUnhandledRejections();
+    expect(heard).toEqual(['done']);
+    const lines = logged.mock.calls.flat().join('\n');
+    for (const text of ['agent:writer:done', 'first', 'second', 'third']) expect(lines).toContain(text);
+    logged.mockRestore();
   });
 });

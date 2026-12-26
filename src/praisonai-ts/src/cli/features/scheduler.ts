@@ -2,6 +2,7 @@
  * Agent Scheduler - Cron-like scheduling for agent tasks
  */
 
+import { callAndForget, ignoreResult } from '../../utils/callback';
 import { timerDelay } from '../../utils/timers';
 import { nextCronTime } from './cron';
 
@@ -224,21 +225,20 @@ export class Scheduler {
       entry.task.lastError = undefined;
       this.stats.totalRuns++;
 
-      entry.config.onComplete?.(result);
+      ignoreResult(entry.config.onComplete?.(result), (error) => this.callbackFailed(entry.task, 'onComplete', error));
     } catch (error: any) {
       entry.task.status = 'error';
-      entry.task.lastError = error.message;
+      entry.task.lastError = error?.message ?? String(error);
       this.stats.errors++;
-
-      try {
-        entry.config.onError?.(error);
-      } catch (handlerError) {
-        console.error(`Scheduled task ${entry.task.name}: onError failed: ${(handlerError as Error)?.message ?? handlerError}`);
-      }
+      callAndForget(() => entry.config.onError?.(error), (failure) => this.callbackFailed(entry.task, 'onError', failure));
     }
 
     // Schedule next run
     this.scheduleTask(id);
+  }
+
+  private callbackFailed({ name }: ScheduledTask, callback: string, error: unknown): void {
+    console.error(`Scheduled task ${name}: ${callback} failed: ${(error as Error)?.message ?? error}`);
   }
 
   /**
@@ -260,7 +260,7 @@ export class Scheduler {
       return result;
     } catch (error: any) {
       entry.task.status = 'error';
-      entry.task.lastError = error.message;
+      entry.task.lastError = error?.message ?? String(error);
       this.stats.errors++;
       throw error;
     }

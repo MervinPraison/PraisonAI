@@ -3,6 +3,7 @@
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { alarm, until } from '../../helpers/wait';
 
 import { Agent } from '../../../src/agent';
 import { FunctionTool } from '../../../src/tools/decorator';
@@ -272,12 +273,15 @@ describe('delivery', () => {
   });
 
   it('sends in batches, by itself, and keeps a bounded number', async () => {
-    const out = exporter({ batchSize: 2, flushInterval: 5 });
+    const time = alarm(4321);
+    const out = exporter({ batchSize: 2, flushInterval: 4321 });
     for (let i = 0; i < 5; i++) out.startSpan(`s${i}`).end();
     await out.flush();
     expect(received.map((r) => r.spans.length)).toEqual([2, 2, 1]);
     out.startSpan('later').end();
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await time.ring();
+    time.restore();
+    await until(() => received.length > 3);
     expect(received).toHaveLength(4);
 
     const full = new OtlpExporter({ name: 'vendor', url: 'http://127.0.0.1:1/v1/traces', batchSize: 10_000 });

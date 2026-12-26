@@ -101,9 +101,9 @@ describe('without a token', () => {
     expect(String(log.mock.calls[0])).toContain('no file /srv/orders.db for [REDACTED]');
   });
 
-  it('answers a handler that returns nothing', async () => {
+  it('answers a handler that returns nothing with an empty object, which n8n can read', async () => {
     handler.mockResolvedValue(undefined);
-    expect(await send()).toEqual({ status: 200, text: '' });
+    expect(await send()).toEqual({ status: 200, text: '{}' });
   });
 });
 

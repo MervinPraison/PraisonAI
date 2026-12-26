@@ -168,6 +168,14 @@ describe('when the rest cannot be had', () => {
     expect(server.requests).toHaveLength(4);
   });
 
+  it('caches the whole answer that came after a rejected one', async () => {
+    const guardrails = (text: string) => text === 'all';
+    const agent = agentWith([{ text: 'one ', finish: 'length' }, { status: 400 }, { text: 'all' }], { cache: true, guardrails });
+    expect(await agent.chat('hi')).toBe('all');
+    expect(await agent.chat('hi')).toBe('all');
+    expect(server.requests).toHaveLength(3);
+  });
+
   it('gives what there is when the budget has no room for the rest', async () => {
     const usage = { prompt: 1000, completion: 1000 };
     const agent = agentWith([{ text: 'one ', finish: 'length', usage }, { text: 'two', usage }], { llm: { model: 'gpt-4o', maxTokens: 1000 }, maxBudget: 0.02 });
