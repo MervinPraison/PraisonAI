@@ -33,7 +33,10 @@ class ApprovalRequest:
                      ``apply_patch`` …) the agent populates ``context["diff"]``
                      with a pre-apply unified diff so any frontend (CLI,
                      gateway, Python callback) can show the reviewer the
-                     concrete change before approving.
+                     concrete change before approving. ``context["ask_rule"]``
+                     is true when an ``ask`` rule of another agent caused the
+                     request: a person has to answer it, not a mode or an allow
+                     rule of the backend.
         approval_id: Stable correlation id that survives a process restart
                      and can be matched to an inbound channel callback.
                      Auto-generated when not supplied.

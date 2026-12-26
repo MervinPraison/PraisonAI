@@ -3207,7 +3207,8 @@ class ToolExecutionMixin:
                 or (trust_level == "external")  # External tools need approval
             )
             if needs_approval:
-                sticky = sticky and approval_registry._reuses_answers(backend, None)
+                sticky = (sticky and approval_registry._reuses_answers(backend, None)
+                          and not approval_registry._handoff_released(scope_id))
                 # Consult the registry's standing grants before prompting.
                 # This branch used to go straight to the backend, skipping
                 # is_env_auto_approve / is_yaml_approved / is_auto_approved /
@@ -3267,6 +3268,9 @@ class ToolExecutionMixin:
                 # the existing argument summary.
                 from ..approval.utils import build_diff_preview
                 diff_preview = build_diff_preview(tool_name, tool_args)
+                context = {"diff": diff_preview} if diff_preview else {}
+                if manager_forces_approval and scope_id != own_scope:
+                    context["ask_rule"] = True  # the backend does not know this rule
                 request = ApprovalRequest(
                     tool_name=tool_name,
                     arguments=self._in_declared_order(tool_name, tool_args),
@@ -3277,7 +3281,7 @@ class ToolExecutionMixin:
                         or DEFAULT_DANGEROUS_TOOLS.get(tool_name, "medium")
                     ),
                     agent_name=getattr(self, 'name', None),
-                    context={"diff": diff_preview} if diff_preview else {},
+                    context=context,
                     liveness=self._current_turn_liveness(),
                 )
                 
@@ -3482,6 +3486,7 @@ class ToolExecutionMixin:
             approver = getattr(backend, "_approver_agent", None)
             if (isinstance(backend, AutoApproveBackend)
                     or getattr(backend, "permission_mode", None) == "bypass_permissions"
+                    or source._is_bypass_mode()
                     or any(approver is one for one in waiting)):
                 continue
             return backend, tuple(

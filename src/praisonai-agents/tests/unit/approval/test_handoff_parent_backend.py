@@ -1,5 +1,6 @@
 """In a handoff, the approval backend of the agent that handed over answers for a target without one."""
 import asyncio
+import contextvars
 import threading
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from praisonaiagents.approval.backends import AgentApproval
 from praisonaiagents.approval.protocols import ApprovalConfig
 from praisonaiagents.errors import HandoffTimeoutError
 from praisonaiagents.model_harness import ScriptedModel
-from praisonaiagents.permissions import PermissionAction, PermissionMode, PermissionRule
+from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionMode, PermissionRule
 
 MODES = pytest.mark.parametrize("mode", ["sync", "async"])
 
@@ -40,6 +41,7 @@ def console(tmp_path, monkeypatch):
     """The answer where nobody was configured: a refusal instead of the server console."""
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "store"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
     monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: False))
@@ -195,7 +197,9 @@ def test_the_parent_replaces_a_console_that_was_attached_by_default(mode):
 
 
 @MODES
-@pytest.mark.parametrize("approval", [True, Backend(permission_mode=PermissionMode.BYPASS)])
+@pytest.mark.parametrize("approval", [
+    True, Backend(permission_mode=PermissionMode.BYPASS),
+    ApprovalConfig(backend=Backend(), permission_mode=PermissionMode.BYPASS)])
 def test_a_parent_that_approves_everything_does_not_answer(approval, mode, console):
     child = _calls(_agent("child"))
     assert _handoff(mode, _agent("parent", approval=approval, handoffs=[child]), child).success
@@ -354,6 +358,29 @@ def test_what_the_child_was_allowed_for_the_session_counts_in_a_handoff(given, a
 
 
 @MODES
+def test_an_always_answer_of_the_parent_is_not_saved_for_the_name_of_the_child(mode):
+    """The store has no place for the parent, so it would count under any other agent after a restart."""
+    child = _calls(_agent("child"))
+    parent = _agent("parent", approval=Scoped("always"))
+    for _ in range(2):
+        assert _handoff(mode, parent, child).success
+    assert child.ran == ["a"] * 2 and len(parent._approval_backend.requests) == 1
+    assert not PermissionManager(agent_name="child").check("write:a.txt", "child").approved
+    get_approval_registry().set_backend(Scoped("always"), agent_name="child")
+    child.chat("do it")  # an answer to the child itself is saved
+    assert PermissionManager(agent_name="child").check("write:a.txt", "child").approved
+
+
+@MODES
+def test_the_backend_is_told_that_a_rule_of_the_child_asks(mode):
+    for permissions, told in (({"write:*": "ask"}, True), (None, None)):
+        backend = Backend()
+        child = _calls(_agent("child", approval=ApprovalConfig(permissions=permissions) if permissions else None))
+        assert _handoff(mode, _agent("parent", approval=backend), child).success
+        assert backend.requests[0].context.get("ask_rule") is told
+
+
+@MODES
 def test_all_uses_allowed_to_the_child_itself_count_in_a_handoff(mode):
     child = _calls(_agent("child", approval=ApprovalConfig(permissions={"read:*": "allow"})),
                    ("read_file", {"filepath": ".env"}))
@@ -458,6 +485,42 @@ def test_all_uses_allowed_in_a_handoff_go_with_either_agent(closed, monkeypatch)
     assert parent.handoff_to(child, "do it").success and registry.allows_all_uses("read_file", scope)
     (parent if closed == "parent" else child).close()
     assert not registry.allows_all_uses("read_file", scope)
+
+
+@MODES
+@pytest.mark.parametrize("when", ["before the answer", "after the answer"])
+@pytest.mark.parametrize("scope", ["once", "session", "all uses"])
+def test_after_the_parent_is_closed_its_answer_covers_no_later_call(scope, when, mode, monkeypatch):
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_required_tools", {*registry._required_tools, "read_file"})
+    backend = AllUses() if scope == "all uses" else Scoped(scope)
+    child, parent = _agent("child"), _agent("parent", approval=backend)
+    call = _read() if scope == "all uses" else _write()
+    answer = backend.request_approval_sync
+
+    def answers(request):
+        if when == "before the answer" and not backend.requests:
+            parent.close()
+        return answer(request)
+
+    backend.request_approval_sync = answers
+
+    def chat(prompt, tools=None, **kwargs):
+        child.execute_tool(*call)
+        contextvars.copy_context().run(parent.close)  # as from another thread
+        child.execute_tool(*call)
+        return "done"
+
+    async def achat(prompt, tools=None, **kwargs):
+        await child.execute_tool_async(*call)
+        await asyncio.create_task(parent.aclose())
+        await child.execute_tool_async(*call)
+        return "done"
+
+    child.chat, child.achat = chat, achat
+    assert _handoff(mode, parent, child).success
+    assert len(backend.requests) == len(child.ran) == 2
+    assert not registry._session_scoped_targets
 
 
 @MODES

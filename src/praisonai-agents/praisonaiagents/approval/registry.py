@@ -570,6 +570,13 @@ class ApprovalRegistry:
                         del self._dead_scopes[old]
         return self._dead_scopes
 
+    def _handoff_released(self, scope) -> bool:
+        """Whether *scope* is that of a handoff and one of its two agents was closed.
+
+        Its answers count for the call that asked, not for later ones.
+        """
+        return type(scope) is tuple and _scope_of(scope, self._drain_dead_scopes())
+
     @contextlib.contextmanager
     def active_scope(self, scope_id: Optional[str]):
         """Bind *scope_id* for the duration of a single approved tool call."""
@@ -668,10 +675,14 @@ class ApprovalRegistry:
         approval stored without an agent boundary matches *any* later agent
         making the same target call, so a nameless grant is not persisted where
         it could cross agent boundaries (it still gets the in-memory fast-path).
+        Nor is an answer given in a handoff: the store has no place for the agent
+        whose approver gave it, and it does not count for another one.
 
         Any failure is swallowed — the in-memory fast-path still applies, so a
         persistence hiccup never blocks execution.
         """
+        if self._handoff_released(scope_id):
+            return  # answered after the agent was closed
         if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
             with self._scope_lock:
                 self._session_scoped_targets.add(
@@ -703,7 +714,7 @@ class ApprovalRegistry:
                 "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
                 exc_info=True,
             )
-        if scope == "session":
+        if scope == "session" or type(scope_id) is tuple:
             return
 
         # scope == "always" — persist to the durable store.
