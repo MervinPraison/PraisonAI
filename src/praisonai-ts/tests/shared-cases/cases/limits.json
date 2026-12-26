@@ -188,13 +188,7 @@
       "order": ["request", "request"],
       "requests": [{"messages": ["user: a story"]}, {"messages": ["user: a story", "assistant: Once upon ", "user: …Continue exactly where you left off…"]}]
     },
-    "wording": "The full text is long.",
-    "differs": {
-      "javascript": {
-        "why": "JavaScript gives back the part it has, with the stop reason length_truncated.",
-        "expect": {"results": ["Once upon "], "stopReasons": ["length_truncated"], "order": ["request"], "requests": [{"messages": ["user: a story"]}]}
-      }
-    }
+    "wording": "The full text is long."
   },
   {
     "name": "a filtered answer",
@@ -205,8 +199,7 @@
       "javascript": {
         "why": "JavaScript fails with an error that says so; Python answers with an empty text.",
         "expect": {
-          "results": [{"failed": "The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model."}],
-          "stopReasons": ["error"]
+          "results": [{"failed": "The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model."}]
         }
       }
     }

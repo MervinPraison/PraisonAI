@@ -49,6 +49,9 @@ flattened:
         maxToolCallsPerTurn: max_tool_calls_per_turn
         maxBudget: max_budget
         onBudgetExceeded: on_budget_exceeded
+        outputContinuation: output_continuation
+        durable: durable
+        journalPath: journal_path
     # This is why `flattened` resolves before `alias`: with the alias
     # `caching -> cache` tried first, this stricter two-field rule never ran.
     caching:
