@@ -296,6 +296,9 @@ def _resolve_uncached(spec, per_request, total, transport):
     include = [engine] if engine else None
     results = discover(include=include, timeout=per_request, budget=total,
                        transport=transport)
+    if engine is not None:
+        # Discovery narrows ports, but a port can serve another engine.
+        results = tuple(d for d in results if d.engine in (engine, LocalEngine.UNKNOWN))
     usable = [d for d in results if not d.blocked]
     if usable:
         return _finish(usable[0], spec_model, model_evidence, per_request, transport)

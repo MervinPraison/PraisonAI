@@ -6,7 +6,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from praisonaiagents import Agent
-from praisonaiagents.local import InvalidLocalSpecError, LocalEngine, NoLocalEngineError, parse_spec
+from praisonaiagents.local import (
+    HttpReply, InvalidLocalSpecError, LocalEngine, NoLocalEngineError, parse_spec, resolve,
+)
 
 
 class _Ollama(BaseHTTPRequestHandler):
@@ -59,6 +61,38 @@ def test_an_engine_name_is_a_spec(name):
 def test_an_unknown_engine_is_still_refused(spec):
     with pytest.raises(InvalidLocalSpecError, match="'<engine>/<model>'"):
         parse_spec(spec)
+
+
+@pytest.fixture
+def shared_port_transport(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_LOCAL_TTL", "0")
+    monkeypatch.setenv("PRAISONAI_LOCAL_NEG_TTL", "0")
+
+    def make_transport(versions):
+        responses = {
+            "http://127.0.0.1:8000/version": versions,
+            "http://127.0.0.1:8000/v1/models": HttpReply(200, b'{"data": [{"id": "tiny"}]}'),
+        }
+        return lambda method, url, body, timeout: responses.get(url, HttpReply(404))
+
+    return make_transport
+
+
+def test_automatic_discovery_rejects_a_different_engine_on_the_same_port(shared_port_transport):
+    transport = shared_port_transport(HttpReply(200, b'{"version": "0.12.0"}'))
+
+    assert resolve("vllm", refresh=True, transport=transport).engine == LocalEngine.VLLM
+    with pytest.raises(NoLocalEngineError):
+        resolve("transformers_serve", refresh=True, transport=transport)
+
+
+def test_automatic_discovery_preserves_unidentified_server_fallback(shared_port_transport):
+    transport = shared_port_transport(HttpReply(404))
+
+    target = resolve("transformers_serve", refresh=True, transport=transport)
+
+    assert target.engine == LocalEngine.UNKNOWN
+    assert target.model_id == "tiny"
 
 
 @pytest.mark.parametrize("name", ["llamafile", "localai", "ramalama", "unknown"])
