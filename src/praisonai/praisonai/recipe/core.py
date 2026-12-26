@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from .models import (
     RecipeResult,
@@ -939,7 +939,7 @@ def _load_yaml_file(path: Path) -> Dict[str, Any]:
 
 
 def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
-    """Union tools from requires, workflow agents, and approve lists."""
+    """Union tools from requires, workflow agents and tasks, and approve lists."""
     tools: set = set(recipe_config.get_required_tools())
     if not recipe_config.path:
         return tools
@@ -961,23 +961,27 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
     return tools
 
 
-def _agent_tool_names(data: Dict[str, Any]) -> set:
-    """Tool names listed by the agents of a workflow config.
+def _tool_list(tools: Any) -> list:
+    """The ``tools`` of an agent or task as a list; a single name is a list of one."""
+    if isinstance(tools, (list, tuple, set, dict)):
+        return list(tools)
+    return [tools] if tools else []
 
-    Agents may be a mapping, a list, or the classic ``roles:`` mapping; the
-    policy check must see the tools of every layout.
+
+def _agent_tool_names(data: Dict[str, Any]) -> set:
+    """Tool names listed by the agents and tasks of a workflow config.
+
+    Agents may be a mapping, a list, or the classic ``roles:`` mapping, and
+    tasks a mapping or a list, inside an agent or beside them; the policy
+    check must see the tools of every layout.
     """
-    tools: set = set()
-    for group in (data.get("agents"), data.get("roles")):
+    def entries(group: Any) -> list:
         cfgs = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
-        for agent_cfg in cfgs:
-            if isinstance(agent_cfg, dict):
-                agent_tools = agent_cfg.get("tools", [])
-                if isinstance(agent_tools, str):
-                    agent_tools = [agent_tools]
-                if isinstance(agent_tools, list):
-                    tools.update(str(t) for t in agent_tools)
-    return tools
+        return [cfg for cfg in cfgs if isinstance(cfg, dict)]
+
+    agents = entries(data.get("agents")) + entries(data.get("roles"))
+    tasks = [task for owner in (data, *agents) for task in entries(owner.get("tasks"))]
+    return {str(tool) for cfg in (*agents, *tasks) for tool in _tool_list(cfg.get("tools"))}
 
 
 def _tool_name_key(name: Any) -> str:
@@ -993,7 +997,8 @@ def _check_tool_policy(
     """Check if recipe uses denied tools. Returns error message or None.
 
     With ``workflow_config``, the loaded workflow with its variables filled in,
-    the tools of its agents are checked instead of those in the recipe's files.
+    the tools of its agents and tasks are checked instead of those in the
+    recipe's files.
     """
     options = options or {}
     if options.get("allow_dangerous_tools", False):
@@ -1119,6 +1124,81 @@ def _checked(output: Any, error: Optional[str]) -> Any:
     return output
 
 
+def _build_agents_team(
+    workflow_config: Dict[str, Any],
+    tool_registry: Any,
+    *,
+    agent_output: Callable[[Dict[str, Any]], Any],
+    team_output: Any = None,
+    template_dir: Optional[str] = None,
+    variables: Optional[Dict[str, Any]] = None,
+) -> tuple:
+    """Build the team of an agents/tasks workflow, for a recipe and a template.
+
+    ``agent_output`` gives an agent's ``output=`` from its config. With
+    ``variables``, they are filled into the task descriptions. Returns
+    ``(team, tasks)``; the team is not started.
+    """
+    from praisonaiagents import Agent, Task, AgentTeam
+    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
+    from praisonai.templates.tool_override import resolve_tools
+
+    def resolve(names: list) -> Optional[list]:
+        return resolve_tools(names, registry=tool_registry, template_dir=template_dir) or None
+
+    agents_cfg = workflow_config.get("agents", [])
+    if isinstance(agents_cfg, dict):
+        # The key is the name of an agent that has none
+        agents_cfg = [{"name": k, **cfg} for k, cfg in agents_cfg.items() if isinstance(cfg, dict)]
+
+    agents = []
+    agent_map = {}  # name -> (agent, the tools it lists)
+    for agent_cfg in agents_cfg:
+        listed = _tool_list(agent_cfg.get("tools"))
+        agent = Agent(
+            name=agent_cfg.get("name", "Agent"),
+            role=agent_cfg.get("role", ""),
+            goal=agent_cfg.get("goal", ""),
+            backstory=agent_cfg.get("backstory", ""),
+            tools=resolve(listed),
+            llm=agent_cfg.get("llm"),
+            output=agent_output(agent_cfg),
+        )
+        attach_file_permissions(agent, agent_cfg, workflow_config)
+        apply_file_approval(agent, agent_cfg.get("approval"))
+        agents.append((agent, listed))
+        agent_map[agent_cfg.get("name") or "Agent"] = agents[-1]
+
+    tasks = []
+    for task_cfg in workflow_config.get("tasks", []):
+        agent, listed = agent_map.get(task_cfg.get("agent"), agents[0] if agents else (None, []))
+
+        description = task_cfg.get("description", "")
+        if variables is not None:
+            try:
+                description = description.format(**variables)
+            except (KeyError, IndexError, ValueError):  # other braces, such as JSON
+                pass
+
+        tasks.append(Task(
+            name=task_cfg.get("name", "Task"),
+            description=description,
+            expected_output=task_cfg.get("expected_output", ""),
+            agent=agent,
+            # A task gets its agent's tools too: do not offer one of them twice
+            tools=resolve([t for t in _tool_list(task_cfg.get("tools")) if t not in listed]),
+        ))
+
+    team = AgentTeam(
+        agents=[agent for agent, _ in agents],
+        tasks=tasks,
+        process=workflow_config.get("process", "sequential"),
+        manager_llm=workflow_config.get("manager_llm"),
+        output=team_output,
+    )
+    return team, tasks
+
+
 def _execute_praisonai_workflow(
     workflow_config: Dict[str, Any],
     config: Dict[str, Any],
@@ -1126,81 +1206,18 @@ def _execute_praisonai_workflow(
     options: Dict[str, Any],
 ) -> Any:
     """Execute a PraisonAI agents/tasks workflow."""
-    from praisonaiagents import Agent, Task, AgentTeam
-    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
     from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
-    from praisonai.templates.tool_override import resolve_tools
-    
-    agents = []
-    agent_map = {}
-    
-    agents_cfg = workflow_config.get("agents", [])
-    if isinstance(agents_cfg, dict):
-        # Convert dict of agents to list of dicts, including the key as 'name'
-        agents_list = []
-        for name, cfg in agents_cfg.items():
-            if isinstance(cfg, dict):
-                cfg["name"] = cfg.get("name", name)
-                agents_list.append(cfg)
-        agents_cfg = agents_list
-    
-    for agent_cfg in agents_cfg:
-        agent_tools = resolve_tools(
-            agent_cfg.get("tools", []),
-            registry=tool_registry,
-        )
-        
-        # Use output= instead of verbose= (DRY: same as Workflow)
-        output_mode = options.get("output")
-        if not output_mode and options.get("verbose"):
-            output_mode = "verbose"
-        
-        agent = Agent(
-            name=agent_cfg.get("name", "Agent"),
-            role=agent_cfg.get("role", ""),
-            goal=agent_cfg.get("goal", ""),
-            backstory=agent_cfg.get("backstory", ""),
-            tools=agent_tools if agent_tools else None,
-            llm=agent_cfg.get("llm"),
-            output=output_mode,  # Use output= instead of deprecated verbose=
-        )
-        attach_file_permissions(agent, agent_cfg, workflow_config)
-        apply_file_approval(agent, agent_cfg.get("approval"))
-        agents.append(agent)
-        agent_map[agent_cfg.get("name")] = agent
-    
-    tasks = []
-    for task_cfg in workflow_config.get("tasks", []):
-        agent_name = task_cfg.get("agent")
-        agent = agent_map.get(agent_name, agents[0] if agents else None)
-        
-        # Substitute config values in description
-        description = task_cfg.get("description", "")
-        try:
-            description = description.format(**config)
-        except (KeyError, IndexError, ValueError):  # other braces, such as JSON
-            pass
-        
-        task = Task(
-            name=task_cfg.get("name", "Task"),
-            description=description,
-            expected_output=task_cfg.get("expected_output", ""),
-            agent=agent,
-        )
-        tasks.append(task)
-    
-    # Use output mode for Agents as well (DRY approach)
+
+    # Use output= instead of verbose= (DRY: same as Workflow)
     output_mode = options.get("output")
     if not output_mode and options.get("verbose"):
         output_mode = "verbose"
-    
-    praison = AgentTeam(
-        agents=agents,
-        tasks=tasks,
-        process=workflow_config.get("process", "sequential"),
+
+    team, tasks = _build_agents_team(
+        workflow_config, tool_registry,
+        agent_output=lambda _: output_mode, variables=config,
     )
-    
-    output = praison.start()
+    output = team.start()
     error = PraisonAIAdapter._run_failure(output, tasks, ())
     if error and isinstance(output, dict):
         if output.get("task_errors"):
