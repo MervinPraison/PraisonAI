@@ -9,6 +9,10 @@ What changed in each release of the `praisonai` npm package.
   `claimTask()` from it: one gets the task, and when that process dies the task goes back.
   `linkTasks()` holds a task back until those before it are done, and comments and the history of
   attempts are kept.
+- `getKanbanTools()` from `praisonai/kanban` lets agents plan and do the work of that board, with the
+  tools of Python: `kanban_create`, `kanban_list`, `kanban_complete` and six more. As in Python,
+  `kanban_create` and `kanban_link` ask for approval.
+- `praisonai-ts kanban list|show|create|move|complete` shows and changes the board.
 
 ## 1.14.0 (December 2026)
 

@@ -568,6 +568,29 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'model', short: 'm', type: 'string', description: 'With start and process: the model to use' }
     ]
   },
+  kanban: {
+    description: 'The shared task board, the same as in Python',
+    subcommands: {
+      list: { description: 'List tasks, the most important first' },
+      show: { description: 'Show a task with its comments and attempts', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
+      create: { description: 'Create a task', args: [{ name: 'title', type: 'string', required: true, position: 0 }] },
+      move: {
+        description: 'Move a task to another status',
+        args: [{ name: 'id', type: 'string', required: true, position: 0 }, { name: 'status', type: 'string', required: true, position: 1 }]
+      },
+      complete: { description: 'Mark a task as done', args: [{ name: 'id', type: 'string', required: true, position: 0 }] }
+    },
+    flags: [
+      { name: 'board', type: 'string', description: 'Name of the board (default: default)' },
+      { name: 'status', short: 's', type: 'string', description: 'With list and create: triage, todo, ready, running, blocked, review, done or archived' },
+      { name: 'assignee', short: 'a', type: 'string', description: 'With list and create: who does the task' },
+      { name: 'limit', short: 'l', type: 'integer', description: 'With list: how many tasks to show (default: 50)' },
+      { name: 'body', type: 'string', description: 'With create: the description' },
+      { name: 'priority', type: 'integer', description: 'With create: a higher number comes first' },
+      { name: 'summary', type: 'string', description: 'With complete: what was done' },
+      { name: 'comment', type: 'string', description: 'With complete: a comment to add' }
+    ]
+  },
   checkpoints: {
     description: 'Session state checkpointing',
     subcommands: {

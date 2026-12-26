@@ -20,3 +20,4 @@
  */
 export * from './protocols';
 export { SQLiteKanbanStore, getKanbanDbPath, type SQLiteKanbanStoreOptions } from './sqlite-store';
+export { getKanbanTools, type KanbanToolsOptions, type KanbanToolStore } from './tools';

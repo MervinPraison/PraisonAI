@@ -278,6 +278,34 @@ Reuse the same idempotency key when retrying the same submission. The server giv
 
 For unsuccessful HTTP responses, `JobsApiError` exposes `status`, the server's `detail`, and the raw `retryAfter` header when present. Fetch and JSON decoding errors propagate to the caller. See the [TypeScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.ts) and [JavaScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.mjs) examples.
 
+## Shared Task Board
+
+Agents in several processes, in JavaScript and Python, can work on one board of tasks. It is a SQLite file, `~/.praisonai/kanban.db`, and the same one as in Python. Node 22.13 and later need nothing else; on older versions install `better-sqlite3`.
+
+```js
+import { Agent } from 'praisonai';
+import { getKanbanTools } from 'praisonai/kanban';
+
+const planner = new Agent({ instructions: 'Split the goal into tasks on the board.', tools: getKanbanTools() });
+await planner.start('Release version 2');
+```
+
+`kanban_create` and `kanban_link` ask in the terminal first, because a task that is ready may start another agent. A program without a terminal allows them with `getApprovalManager().addAutoApprove(/^kanban_/)`. `praisonai-ts kanban list` shows the board.
+
+A worker in code takes a task with `claimTask()`. Only one worker gets it, and when that process dies, `reclaimStaleClaims()` gives the task back.
+
+```js
+import { SQLiteKanbanStore } from 'praisonai/kanban';
+
+const board = new SQLiteKanbanStore();
+await board.reclaimStaleClaims();
+for (const { id, title } of await board.listTasks({ claimable: true })) {
+  if (!(await board.claimTask(id, 'worker-1'))) continue; // another worker was faster
+  await doTheWork(title); // for more than half an hour, call board.heartbeat(id, 'worker-1') in between
+  await board.moveTask(id, 'done', { workerId: 'worker-1' });
+}
+```
+
 ## Development
 
 ```bash
