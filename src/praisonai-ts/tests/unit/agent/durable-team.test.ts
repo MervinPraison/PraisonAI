@@ -223,6 +223,19 @@ it('runs a task later that was not run because an error of the model had ended t
   expect(await team(['one']).start('Go', { resumeRunId: first.lastDurableRunId })).toEqual(['one', 'two']);
 });
 
+it('keeps the answers in the shared context also of tasks with one name', async () => {
+  const team = (...models: ReturnType<typeof mockModel>[]) => {
+    const members = models.map((llm, i) => agent('ABC'[i], [], { llm }));
+    return make(members, { context: true, tasks: members.map((member, i) =>
+      new Task({ name: i < 2 ? 'same' : 'last', description: `t${i}`, agent: member, asyncExecution: i < 2 })) });
+  };
+  const first = team(mockModel(['one']), mockModel([() => new Promise((_, fail) => { setImmediate(fail, new Error('503')); })]), mockModel([]));
+  await expect(first.start('Go')).rejects.toThrow('503');
+  const last = mockModel(['three']);
+  await team(mockModel([]), mockModel(['two']), last).start('Go', { resumeRunId: first.lastDurableRunId });
+  expect(JSON.stringify(last.requests[0].messages)).toContain('Here is the input: one\\n\\ntwo');
+});
+
 it('is cancelled while the journal is opened', async () => {
   const stop = new AbortController();
   const team = make([agent('A', [])]);

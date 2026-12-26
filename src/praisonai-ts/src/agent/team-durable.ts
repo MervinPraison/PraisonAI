@@ -203,11 +203,12 @@ export class DurableTeam extends DurableRun {
     this.stepsEnded++;
     const { manager, earlier } = this.host.context();
     if (!manager) return [];
-    const open = new Set([...this.working].map(({ name }) => name));
+    // Not by their names: two tasks can have the same.
+    const open = new Set([...this.working].map(({ task }) => task));
     const items = manager.getAll();
     const answers = manager.getByRole('assistant');
     const context = items.slice(earlier > 0 ? items.indexOf(answers[earlier - 1]) + 1 : 0)
-      .filter(({ role, metadata }) => role !== 'system' && !open.has(metadata?.task))
+      .filter(({ role, metadata }) => role !== 'system' && (metadata?.taskId === undefined || !open.has(metadata.taskId)))
       .map(({ role, content, priority, metadata }) => ({ role, content, priority, metadata }));
     return [this.row(0, 'iteration', { index: this.stepsEnded, context })];
   }
@@ -263,6 +264,11 @@ export class Step {
 
   get name(): string {
     return String(this.about.name);
+  }
+
+  /** The number of the task. None for a question to the manager or the planner. */
+  get task(): number | undefined {
+    return this.about.task as number | undefined;
   }
 
   get key(): string {
