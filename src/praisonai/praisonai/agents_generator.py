@@ -655,7 +655,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int, optional): The logging level to use. Defaults to logging.INFO.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             agent_yaml (str, optional): The content of the YAML file. Defaults to None.
             tools (dict, optional): A dictionary containing the tools to be used for the agents. Defaults to None.
             cli_config (dict, optional): CLI configuration to override YAML settings. Defaults to None.
@@ -670,7 +670,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int): The logging level to use.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             tools (dict): A dictionary containing the tools to be used for the agents.
         """
         # Wire the built-in readers/retrievers/rerankers into the core-SDK
@@ -2081,6 +2081,57 @@ class AgentsGenerator:
 
         return workflow, input_data
 
+    def _attach_workflow_callbacks(self, workflow):
+        """Make ``agent_callback`` / ``task_callback`` fire for a workflow file.
+
+        ``task_callback`` runs after each step that reports ``on_step_complete``
+        (core does not for patterns such as ``parallel``), ``agent_callback``
+        after each model call of the file's own agents, not of included recipes.
+        """
+        task_callback = getattr(self, 'task_callback', None)
+        if task_callback:
+            from praisonaiagents.output.models import TaskOutput
+            from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+
+            hooks = workflow._hooks_config = workflow._hooks_config or WorkflowHooksConfig()
+            earlier = hooks.on_step_complete
+
+            # Exactly two parameters: core gives a hook that takes three the old
+            # hierarchical arguments. Core logs what it raises; the run goes on.
+            def on_step_complete(step_name, result):
+                try:
+                    if earlier:
+                        earlier(step_name, result)
+                finally:
+                    name = str(step_name)  # YAML reads ``name: 1`` as a number
+                    outcome = task_callback(TaskOutput(description=name, raw=result.raw, agent=name))
+                    if inspect.isawaitable(outcome):  # as for Task.callback
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        run_coroutine_from_any_context(outcome)
+
+            hooks.on_step_complete = on_step_complete
+
+        agent_callback = getattr(self, 'agent_callback', None)
+        if agent_callback:
+            from praisonaiagents.hooks.middleware import as_step_hook
+
+            step_hook = as_step_hook(agent_callback)
+            prepare = getattr(workflow, '_prepare_step_agent', None)
+
+            def add_step_hook(agent):
+                agent._hooks = [*(getattr(agent, '_hooks', None) or []), step_hook]
+                agent._middleware_manager = None  # built from _hooks on first use
+
+            def prepare_step_agent(agent):
+                if prepare:
+                    prepare(agent)
+                add_step_hook(agent)
+
+            for agent in workflow._collect_agents():
+                add_step_hook(agent)
+            # Agents that action-only steps build while the workflow runs.
+            workflow._prepare_step_agent = prepare_step_agent
+
     @staticmethod
     def _finalise_workflow_result(result):
         """Normalize a workflow execution result into a string."""
@@ -2103,6 +2154,7 @@ class AgentsGenerator:
         """
         import asyncio
         workflow, input_data = await asyncio.to_thread(self._build_yaml_workflow, config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.info(f"Starting async YAML workflow with topic: {input_data}")
 
@@ -2128,6 +2180,7 @@ class AgentsGenerator:
             str: Result of the workflow execution
         """
         workflow, input_data = self._build_yaml_workflow(config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.debug(f"Running workflow: {workflow.name}")
         # Isolate this sync run's sync→async work onto its own loop+thread,

@@ -40,6 +40,27 @@ def _without_exit(fn, *args):
     except SystemExit as e:
         raise RuntimeError(f"job exited with status {e.code}") from None
 
+
+def _count_steps(agent_file: str) -> Optional[int]:
+    """How many steps an agents file asks for, or None if that is not clear."""
+    try:
+        from praisonaiagents.utils.text_file import read_text
+        from ..agents_generator import _normalize_yaml_config, _yaml_safe_load
+
+        # Normalised as for the run: named lists become mappings, and a
+        # top-level ``tasks`` list moves to the agents it names.
+        config = _normalize_yaml_config(_yaml_safe_load(read_text(agent_file)), strict=False)
+        steps = config.get("steps")
+        if isinstance(steps, list) and steps:
+            return len(steps)
+        roles = {**(config.get("agents") or {}), **(config.get("roles") or {})}
+        return sum(len((role or {}).get("tasks") or ()) or 1 for role in roles.values()) or None
+    except Exception as e:
+        # Only the type: a YAML error quotes the file, which can hold a key.
+        logger.debug(f"Could not count the steps of {agent_file}: {type(e).__name__}")
+        return None
+
+
 class JobExecutor:
     """
     Executes jobs in the background using asyncio.
@@ -418,8 +439,10 @@ class JobExecutor:
         
         job.agent_id = job.agent_id or f"yaml:{os.path.basename(agent_file)}"
         
+        total = await asyncio.to_thread(_count_steps, agent_file)
+
         # Update progress
-        job.update_progress(percentage=30.0, step="Running agent workflow")
+        job.update_progress(percentage=30.0, step="Running agent workflow", steps_total=total)
         await self.store.save(job)
         await self._notify_progress(job)
         
@@ -435,12 +458,54 @@ class JobExecutor:
             cli_config.update(job.config)
 
         from ..framework_adapters.registry import get_default_registry
-        result = await arun(
-            agent_file=agent_file,
-            framework=get_default_registry().resolve_or_default(job.framework),
-            cli_config=cli_config or None,
-        )
-        
+
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        stopped = False
+
+        def advance():
+            if stopped or job.is_terminal:  # a worker thread can outlive its run
+                return
+            done = job.steps_completed + 1
+            known = total and done <= total
+            job.update_progress(
+                percentage=30.0 + 60.0 * min(done, total) / total if total else None,
+                step=f"Completed {done} of {total} steps" if known else f"Completed {done} step(s)",
+                steps_completed=done,
+            )
+            changed.set()
+
+        def on_task_complete(_output):
+            # Runs in the worker thread of the step, so only wake the loop.
+            loop.call_soon_threadsafe(advance)
+
+        async def publish():
+            while True:
+                await changed.wait()
+                changed.clear()
+                if stopped:
+                    return
+                try:
+                    await self.store.save(job)
+                    await self._notify_progress(job)
+                except Exception as e:
+                    logger.warning(f"Could not publish progress for {job.id}: {e}")
+
+        publisher = asyncio.create_task(publish())
+        try:
+            result = await arun(
+                agent_file=agent_file,
+                framework=get_default_registry().resolve_or_default(job.framework),
+                cli_config=cli_config or None,
+                task_callback=on_task_complete,
+            )
+        finally:
+            # Let a save in progress end first, so that it cannot replace the
+            # finished, failed or cancelled state that is saved next.
+            stopped = True
+            changed.set()
+            await publisher
+
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
         await self.store.save(job)
