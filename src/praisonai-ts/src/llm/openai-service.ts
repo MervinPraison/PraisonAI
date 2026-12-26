@@ -137,6 +137,10 @@ export interface OpenAIServiceOptions {
      * ask for usage (`stream_options.include_usage`).
      */
     onUsage?: (usage: unknown) => void;
+    /** Called before each request is made. What it throws refuses the request. */
+    beforeRequest?: () => void;
+    /** Called after an answer for which the server did not report its tokens, also one that broke off. */
+    onUncounted?: (model: string) => void;
     /** Warn when a server cannot count its streamed answers, as a spending cap then misses them. */
     warnUncounted?: boolean;
     /**
@@ -333,7 +337,7 @@ export class OpenAIService {
     }
 
     private reportUsage(usage: unknown, onUsage?: (usage: unknown) => void): void {
-        if (!usage) return;
+        if (!usage) return this.options.onUncounted?.(this.model);
         onUsage?.(usage);
         this.options.onUsage?.(usage);
     }
@@ -371,6 +375,7 @@ export class OpenAIService {
      */
     private async request<T>(call: ChatCall, failed: string, read: (answer: LLMResponse) => T): Promise<T> {
         const streaming = Boolean(call.onToken);
+        this.options.beforeRequest?.();
         try {
             // Before the first await: after it, the stack no longer leads to the code that asked, which a blocked request names.
             checkModelRequest(this.model);
@@ -450,8 +455,10 @@ export class OpenAIService {
         let finishReason: string | undefined;
         // A server may repeat the usage as it grows: the last one is the call's.
         let usage: unknown;
+        let answered = false;
         const toolCalls = new ToolCallCollector();
         await readUntilFinished(stream, (chunk) => {
+            answered = true;
             usage = chunk.usage ?? usage;
             const choice = chunk.choices?.[0];
             const finished = choice?.finish_reason;
@@ -469,7 +476,7 @@ export class OpenAIService {
                 onToolCall?.(toolCall);
             }
             return { text, finished };
-        }, signal, () => this.reportUsage(usage, onUsage));
+        }, signal, () => answered && this.reportUsage(usage, onUsage));
         const collected = toolCalls.list();
         return {
             content,

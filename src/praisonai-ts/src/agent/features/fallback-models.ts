@@ -49,6 +49,8 @@ export function pointAtModel(agent: Agent, model: string, connection?: Connectio
 
 /** The model did not answer, and another one may: it is overloaded, out of reach, or gone. */
 function isUnavailable(error: any): boolean {
+  // Not the model: the journal of a durable run is locked, for example.
+  if (error?.code === 'JOURNAL_NOT_WRITTEN') return false;
   return isTransientError(error) || (error?.status ?? error?.statusCode) === 404;
 }
 

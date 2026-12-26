@@ -6,6 +6,7 @@
 import type { Agent, AgentChatOptions, AgentEvent } from './simple';
 import type { Task } from './types';
 import type { TeamTaskStatus } from './team-options';
+import type { AgentCostSummary } from './features/budget';
 import { answerOf } from './engine/task-output';
 import { linkAbortSignal } from '../utils/abort-link';
 
@@ -69,6 +70,8 @@ export interface TeamResult {
   tasks: TeamTaskResult[];
   /** What ended the run before every task had its turn. */
   error?: string;
+  /** What the model calls of the run used and cost (USD), when the team has a limit: `execution: { maxBudget }`. */
+  usage?: AgentCostSummary;
 }
 
 /** What {@link AgentTeam.start} throws: the original error, with the answers that were finished. */
@@ -96,6 +99,8 @@ export interface TeamRun<Entry> {
   emit?: (event: TeamEvent) => void;
   /** Why the run ended early without an error to throw. */
   problem?: string;
+  /** What it has used, when the team has a limit. */
+  usage?: AgentCostSummary;
 }
 
 export const messageOf = (error: unknown): string => (error as Error | undefined)?.message || String(error);
@@ -119,6 +124,7 @@ export function teamResultOf(run: TeamRun<TaskState>, error?: string): TeamResul
     text: answered.length > 0 ? answered[answered.length - 1].result : '',
     tasks,
     ...(reason !== undefined && { error: reason }),
+    ...(run.usage && { usage: { ...run.usage } }),
   };
 }
 

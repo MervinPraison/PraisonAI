@@ -69,6 +69,40 @@ What changed in each release of the `praisonai` npm package.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
+- `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
+  new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
+  language reads what the other wrote. `deleteEndedRuns()` removes the runs that have ended.
+- `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
+  model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
+  `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
+  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
+  not run and the run ends with an error that says so. Only Node.js.
+- A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
+  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
+  it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
+  nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
+  done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
+  run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
+  goes on with one.
+- An answer that the output token limit cut off is asked for further, and the parts are put
+  together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
+  `execution:` in YAML, says how often: 3 times unless you set a number, and `retry` repeats each that fails. When that is not
+  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
+  `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
+  budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.
+- `new AgentTeam({ agents, tasks, execution: { maxBudget: 0.5 } })` stops the whole team at half a
+  dollar and keeps what was finished; until now the setting was ignored. All model calls of the run
+  count together, also those of the manager, the planner, guardrail judges, handoffs and teams inside
+  the team. `onBudgetExceeded` is `'stop'` (default), `'warn'` or a function, and `result.usage` says
+  what the run cost. A run that goes on from a checkpoint goes on counting. Fields of `execution` that
+  nothing reads are named in a warning.
+- With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
+  spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
+- `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
+  AI SDK that does not fit its schema. The `usage` of a run and the `maxBudget` of a team also count the judge
+  of an `LLMGuardrail` with a model of its own; the `maxBudget` of the agent that it judges does not. An agent
+  of a `RouterAgent` counts at the price of the model that answered, not of the first one in its list.
 
 ### Teams and workflows
 
@@ -76,6 +110,13 @@ What changed in each release of the `praisonai` npm package.
   `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
   `variables` given to `resume()` win over the saved ones, so they can answer a step that
   waited for an approval. `streamEvents()` takes the same options.
+
+### Behaviour changes in 1.15.0
+
+- **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
+  each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
+  each request, not the whole answer. For one request and the first part, use
+  `outputContinuation: false`. An answer that has to fit a schema is never continued.
 
 ## 1.14.0 (December 2026)
 
