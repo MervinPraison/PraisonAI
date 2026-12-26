@@ -36,7 +36,6 @@ What changed in each release of the `praisonai` npm package.
   same one again and again before, and stayed offline.
 - A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
   connection has ended, so the bot waited 30 seconds each time.
-- The gateway client does so too.
 - These failures no longer end the program. They are logged, and the work goes on: a callback
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
@@ -157,6 +156,7 @@ What changed in each release of the `praisonai` npm package.
   when the gateway is healthy. `GATEWAY_AUTH_TOKEN` is sent to this machine only.
 - A second `praisonai-ts gateway start` on the same address names the process that has it. In a
   folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
+- The gateway client does so too.
 - `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
   changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
   conversations, and a running answer is finished by the agent that began it. The bot from
