@@ -30,6 +30,7 @@ def servers(monkeypatch, tmp_path):
 def open_memory(backend, config):
     agent = Agent(name="t", instructions="x", memory=MemoryConfig(backend=backend, config=config))
     assert agent._memory_instance.provider == backend
+    return agent._memory_instance
 
 
 SHAPES = pytest.mark.parametrize("wrap", [lambda c: c, lambda c: {"config": c}], ids=["flat", "nested"])
@@ -76,3 +77,15 @@ def test_without_settings_the_variables_are_used(servers, monkeypatch):
     monkeypatch.setenv("MEM0_API_KEY", "key-from-env")
     open_memory("mem0", {})
     servers.mem0.MemoryClient.assert_called_once_with(api_key="key-from-env")
+
+
+@pytest.mark.parametrize("method", ["search_short_term", "search_long_term"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["legacy-list", "results-envelope"])
+def test_mem0_recall_accepts_list_and_results_envelope(servers, method, wrapped):
+    graph = {"provider": "neo4j", "config": {"url": "bolt://localhost:7687"}}
+    memory = open_memory("mem0", {"graph_store": graph})
+    row = {"id": "test", "memory": "tea", "metadata": {"quality": 0.9}, "score": 0.8}
+    local_client = servers.mem0.Memory.from_config.return_value
+    local_client.search.return_value = {"results": [row], "relations": []} if wrapped else [row]
+
+    assert getattr(memory, method)("tea", min_quality=0.5, relevance_cutoff=0.5) == [row]

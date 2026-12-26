@@ -924,7 +924,7 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_recall_rows(**search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
             if min_quality > 0:
                 filtered = [
@@ -1290,7 +1290,7 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_recall_rows(**search_params)
             # Filter by quality
             filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
@@ -2700,6 +2700,13 @@ class Memory(MemoryCoreMixin):
         """Ensure connections are closed when leaving a context manager block."""
         self.close_connections()
     
+    def _mem0_recall_rows(self, **search_params) -> List[Dict[str, Any]]:
+        """Unwrap Mem0's search envelope for the SDK's filtered recall methods."""
+        response = self._safe_mem0_search(self.mem0_client, **search_params)
+        if isinstance(response, dict):
+            return response.get("results") or []
+        return response
+
     def _safe_mem0_search(self, mem0_client, **kwargs):
         """
         Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.
