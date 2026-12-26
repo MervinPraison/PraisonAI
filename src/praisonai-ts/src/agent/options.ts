@@ -55,6 +55,8 @@ export interface AgentOptions {
   /**
    * What the agent can call: a list of plain functions, `tool({ ... })`, AI SDK tools, `MCP` connections or OpenAI tool
    * definitions; or a named set of tool objects, `{ weather: tool({ ... }) }`. Default: none. Anything else throws.
+   * The model learns the inputs of a plain function from its parameter names. Minified code loses them, and so does
+   * React Native: use `tool({ name, description, parameters, execute })` there.
    */
   tools?: AgentTools;
   /** How much the model thinks before it answers. `'off'` is as little as it allows. Default: the model's own. A model that cannot reason ignores it. */

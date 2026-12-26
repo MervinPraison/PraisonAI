@@ -14,6 +14,8 @@ export interface TinyReply {
   text?: string;
   tool?: { name: string; args?: Record<string, unknown> };
   delayMs?: number;
+  /** Hold the reply until this resolves. */
+  waitFor?: Promise<unknown>;
   status?: number;
 }
 
@@ -37,6 +39,7 @@ export async function startTinyChatServer(
     const index = requests.push(body) - 1;
     res.on('close', () => { if (!res.writableEnded) dropped++; });
     const r = reply(body, index);
+    if (r.waitFor) await r.waitFor;
     if (r.delayMs) await new Promise((done) => setTimeout(done, r.delayMs));
     if (res.destroyed) return;
     // The real API refuses an empty tools list.
