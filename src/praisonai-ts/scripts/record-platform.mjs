@@ -11,9 +11,9 @@
  *
  * Each payload becomes one file in --out (./recorded-<platform>). In it, every word and number that a person
  * or the platform made up is replaced: tokens, phone numbers, names, ids, and the text of messages. The same
- * word is replaced in the same way everywhere, and keeps its length unless it can be a phone number, so a mention still
- * names its user. What is kept are the names of fields, small numbers, symbols, and the few values in KEEP.
- * Look at a file before you share it.
+ * word is replaced in the same way everywhere, so a mention still names its user, and the places in `entities` are
+ * moved with the text. What is kept are the names of fields, small numbers, symbols, the values listed in KEEP, and
+ * a command of the bot at the start of a `text`. Look at a file before you share it.
  *
  * For a person with a real test bot. Not part of CI. It needs the `ws` package for Slack and Discord.
  */
@@ -30,12 +30,68 @@ const API = {
 
 // ---- Replacing ------------------------------------------------------------
 
-/** Fields whose value is a word of the platform, such as `"type": "text"`. */
-const KEEP = new Set([
-  't', 'type', 'subtype', 'object', 'field', 'status', 'messaging_product', 'channel_type', 'mime_type', 'content_type', 'mimetype', 'filetype',
-  'language_code', 'locale', 'guild_locale', 'source_type', 'media_type', 'category', 'pricing_model', 'session_type', 'emoji',
-]);
-const PLATFORM_WORD = /^(?:[a-zA-Z_]+|[a-z]{2}-[A-Z]{2}|[a-z]+\/[\w.+-]+(?:; codecs=\w+)?|[^\p{L}\p{N}]+)$/u;
+const oneOf = (words) => new RegExp(`^(?:${words.trim().split(/\s+/).join('|')})$`);
+const MIME = oneOf(`
+  image/(?:jpeg|png|gif|webp|heic) audio/(?:aac|amr|mp4|mpeg|ogg|opus|wav)(?:;.codecs=opus)? video/(?:mp4|3gpp|quicktime|webm)
+  text/(?:plain|csv|html|markdown|vcard)(?:;.charset=utf-8)? application/(?:json|msword|octet-stream|pdf|zip|vnd[.](?:ms-|openxmlformats-)[a-z.-]+)
+`);
+const LANGUAGE = /^[a-z]{2}(?:[-_][A-Z]{2})?$/;
+/**
+ * The values of the platforms that are kept, by field. The same fields can hold a word of a person, such as "Mum" as
+ * the `type` of a phone number, so a value that is not here is replaced. Add it when a platform has a new one.
+ */
+const KEEP = {
+  t: oneOf(`
+    READY RESUMED INTERACTION_CREATE TYPING_START PRESENCE_UPDATE USER_UPDATE VOICE_STATE_UPDATE WEBHOOKS_UPDATE
+    MESSAGE_(?:CREATE|UPDATE|DELETE|DELETE_BULK|REACTION_ADD|REACTION_REMOVE|REACTION_REMOVE_ALL|REACTION_REMOVE_EMOJI|POLL_VOTE_ADD|POLL_VOTE_REMOVE)
+    (?:CHANNEL|GUILD|THREAD|INTEGRATION|STAGE_INSTANCE|GUILD_ROLE|GUILD_MEMBER)_(?:CREATE|UPDATE|DELETE|ADD|REMOVE)
+    CHANNEL_PINS_UPDATE THREAD_LIST_SYNC THREAD_MEMBERS?_UPDATE GUILD_(?:EMOJIS|STICKERS|INTEGRATIONS)_UPDATE GUILD_BAN_(?:ADD|REMOVE)
+  `),
+  type: oneOf(`
+    private group supergroup channel mention hashtag cashtag bot_command url email phone_number bold italic underline strikethrough
+    spoiler blockquote expandable_blockquote code pre text_link text_mention custom_emoji
+    hello disconnect events_api event_callback url_verification slash_commands interactive block_actions block_suggestion view_submission
+    view_closed shortcut message_action message app_mention app_home_opened reaction_added reaction_removed file_shared team_join
+    member_(?:joined|left)_channel channel_(?:created|renamed?|deleted|archive|unarchive) pin_(?:added|removed) im_created
+    rich_text(?:_(?:section|list|quote|preformatted))? section header context divider actions input mrkdwn plain_text (?:static|users|channels)_select
+    link user usergroup broadcast emoji color date modal home
+    text image audio voice video document sticker location contacts button button_reply list_reply nfm_reply order system
+    reaction unsupported unknown edit revoke request_welcome user_changed_number user_changed_user_id individual
+    rich gifv article poll_result role member regular free_customer_service free_entry_point
+    business_initiated user_initiated referral_conversion marketing utility authentication service
+  `),
+  subtype: oneOf(`
+    (?:bot|me)_message message_(?:changed|deleted|replied) thread_broadcast reply_broadcast file_(?:share|comment|mention) (?:un)?pinned_item
+    (?:channel|group)_(?:join|leave|topic|purpose|name|archive|unarchive|posting_permissions) bot_(?:add|remove) assistant_app_thread reminder_add
+  `),
+  object: oneOf('whatsapp_business_account'),
+  field: oneOf(`
+    messages message_echoes smb_message_echoes smb_app_state_sync history calls user_preferences security flows business_capability_update
+    account_(?:update|alerts|review_update|settings_update) phone_number_(?:quality|name)_update template_category_update
+    message_template_(?:status|quality|components)_update
+  `),
+  status: oneOf(`
+    sent delivered read played failed deleted warning accepted online idle dnd offline invisible
+    creator administrator member restricted left kicked
+  `),
+  messaging_product: oneOf('whatsapp'),
+  channel_type: oneOf('im mpim channel group app_home'),
+  mime_type: MIME,
+  mimetype: MIME,
+  content_type: MIME,
+  filetype: oneOf('text markdown csv json html pdf zip docx? xlsx? pptx? jpe?g png gif webp heic mp3 mp4 m4a mov ogg wav webm'),
+  language_code: LANGUAGE,
+  locale: LANGUAGE,
+  guild_locale: LANGUAGE,
+  source_type: oneOf('ad post'),
+  media_type: oneOf('image video'),
+  category: oneOf('marketing marketing_lite utility authentication authentication-international service referral_conversion'),
+  pricing_model: oneOf('CBP PMP'),
+  session_type: oneOf('normal'),
+};
+const keeps = (field, value) => Object.hasOwn(KEEP, field) && KEEP[field].test(value);
+/** The commands that every bot of the SDK has. A command with another name can be a word of a person. */
+const COMMAND = /^\/(?:help|status|new|stop|whoami|approve|deny)(?=\s|@|$)/;
 const TIME_FIELD = /^(?:date|time|timestamp|.*_(?:date|time|timestamp))$/;
 const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/;
 const ID_FIELD = /(?:^|_)id$/;
@@ -46,7 +102,7 @@ const SLACK_ID = /^[A-Z](?=[A-Z]*\d)[A-Z0-9]{7,}$/;
 const isFieldName = (key) => /^(?:\d{1,4}|[a-z_][\w-]*)$/i.test(key) && !/^[A-Z][A-Z0-9]{7,}$/.test(key);
 const WORD = String.raw`(?:(?!\p{Variation_Selector})[\p{Alphabetic}\p{M}\p{N}])+`;
 /** Parts of a text that carry no secret and give it its form, then an address, then a word. */
-const PARTS = new RegExp(String.raw`^\/[a-z_]+(?=\s|@|$)|&(?:amp|lt|gt);|<!(?:here|channel|everyone)>|\bwamid\b|\b((?:https?|wss?):\/\/)([^\s|<>")\]]+)|${WORD}`, 'gu');
+const PARTS = new RegExp(String.raw`&(?:amp|lt|gt);|<!(?:here|channel|everyone)>|\bwamid\b|\b((?:https?|wss?):\/\/)([^\s|<>")\]]+)|${WORD}`, 'gu');
 
 /** A function that replaces everything personal in a payload, and remembers what it put in place of what. */
 export function createScrubber() {
@@ -61,7 +117,8 @@ export function createScrubber() {
   }).join('');
   /** The same length and kind; the first digit stays other than 0, so that a number keeps its length. */
   const replacement = (word, phone) => {
-    // Never by chance the number of a real person: 555-01xx is reserved for made-up numbers.
+    // 555-01xx is reserved for made-up numbers. Only a number in one piece gets here, with 11 to 15 digits or in a field
+    // for phone numbers. One with spaces, or with 10 digits in a text, becomes random digits: they can be a real number.
     if (phone) return `1${randomInt(201, 990)}55501${String(randomInt(100)).padStart(2, '0')}`;
     const made = random(word);
     return made.startsWith('0') && !word.startsWith('0') ? `1${made.slice(1)}` : made;
@@ -84,10 +141,36 @@ export function createScrubber() {
     if (word === word.toUpperCase()) return made.toUpperCase();
     return [...made].map((char, i) => (/\p{Lu}/u.test(word[i] ?? '') ? char.toUpperCase() : char)).join('');
   };
-  const text = (value, phone) => value.replace(PARTS, (part, scheme, rest) => {
-    if (scheme) return `${scheme}example.com/${rest.replace(/^[^/]*\/?/, '').replace(new RegExp(WORD, 'gu'), (word) => replaceWord(word))}`;
-    return /^[/&<]/.test(part) || part === 'wamid' ? part : replaceWord(part, phone);
-  });
+  /** `moves` gets the place, the old length and the new length of each part. */
+  const text = (value, field = '', moves = []) => {
+    const command = field === 'text' ? COMMAND.exec(value)?.[0] ?? '' : '';
+    return command + value.slice(command.length).replace(PARTS, (part, scheme, rest, at) => {
+      let made = part;
+      if (scheme) made = `${scheme}example.com/${rest.replace(/^[^/]*\/?/, '').replace(new RegExp(WORD, 'gu'), (word) => replaceWord(word))}`;
+      else if (!/^[&<]/.test(part) && part !== 'wamid') made = replaceWord(part, PHONE_FIELD.test(field));
+      moves.push([command.length + at, part.length, made.length]);
+      return made;
+    });
+  };
+  /** Telegram says where in a text a mention or a link is: `entities` of `text`, `caption_entities` of `caption`. */
+  const moveEntities = (entities, value, field) => {
+    const moves = [];
+    text(value, field, moves);
+    const moved = (place) => {
+      let by = 0;
+      for (const [at, before, after] of moves) {
+        if (place <= at) break;
+        if (place < at + before) return at + by + Math.min(place - at, after);
+        by += after - before;
+      }
+      return place + by;
+    };
+    return entities.map((entity) => {
+      const { offset, length } = entity ?? {};
+      if (!Number.isInteger(offset) || !Number.isInteger(length)) return entity;
+      return { ...entity, offset: moved(offset), length: moved(offset + length) - moved(offset) };
+    });
+  };
   const number = (value) => {
     // The ids of Telegram's groups and channels are a number behind -100.
     const [, before = '', rest] = /^(100(?=\d{10}$))?(\d+)$/.exec(String(Math.abs(value)));
@@ -97,13 +180,18 @@ export function createScrubber() {
   return function scrub(value, field = '') {
     if (Array.isArray(value)) return value.map((item) => scrub(item, field));
     if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [isFieldName(key) ? key : text(key), scrub(item, key)]));
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+        const about = /^(?:(\w+)_)?entities$/.exec(key);
+        const where = about?.[1] ?? 'text';
+        const moved = about && Array.isArray(item) && typeof value[where] === 'string' ? moveEntities(item, value[where], where) : item;
+        return [isFieldName(key) ? key : text(key), scrub(moved, key)];
+      }));
     }
     if (typeof value === 'string') {
-      if (KEEP.has(field) && PLATFORM_WORD.test(value)) return value;
+      if (keeps(field, value)) return value;
       if (ISO_TIME.test(value)) return '2026-01-01T00:00:00.000000+00:00';
       if (TIME_FIELD.test(field) && /^\d{10}$/.test(value)) return '1767225600';
-      return text(value, PHONE_FIELD.test(field));
+      return text(value, field);
     }
     if (typeof value !== 'number') return value;
     if (TIME_FIELD.test(field) && value > 1e9) return 1767225600;
@@ -128,6 +216,9 @@ const parse = (body) => {
     return undefined;
   }
 };
+
+/** Whether a request was made to this machine. Through a tunnel it was made to the address of the tunnel. */
+const isLocal = ({ headers: { host = '' } }) => /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host);
 
 /** What to call the file of a payload. */
 const nameOf = (payload) => String(
@@ -184,6 +275,9 @@ export async function startRecorder({
         answer = await forward(`${bot}${search}`, req, body);
         // What the bot refuses is not from the platform.
         if (answer.status !== 401) record(sent);
+      } else if (!isLocal(req)) {
+        // A tunnel is for the webhook. It must not lead anybody else to the platform.
+        answer = { status: 403, headers: {}, body: Buffer.from('only /webhook is open to other machines') };
       } else if (platformUrl) {
         answer = await forward(platformUrl.replace(/\/+$/, '') + pathname + search, req, body);
         const json = parse(answer.body);
@@ -212,7 +306,7 @@ export async function startRecorder({
     accept.on('connection', (toBot, req) => {
       const { pathname, search } = new URL(req.url, 'http://localhost');
       const real = sockets[Number(/^\/socket\/(\d+)$/.exec(pathname)?.[1])];
-      if (!real) return toBot.close(1008);
+      if (!real || !isLocal(req)) return toBot.close(1008);
       const address = new URL(real);
       if (search) address.search = search; // Discord's version and encoding, which the bot chooses.
       const toPlatform = new WebSocket(address);
