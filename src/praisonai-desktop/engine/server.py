@@ -1374,9 +1374,15 @@ def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
         return []
     if row.get("oauth") and not _connector_token(row):
         # Paused as well: renewing an expired token is a request that can hang.
-        store({**old, "retry_at": time.monotonic() + CONNECTOR_RETRY_S})
+        # On the entry itself: a call may have marked it "stale" meanwhile.
+        with _CONNECTOR_LOCK:
+            if _CONNECTOR_REVISIONS.get(name, 0) == revision:
+                _CONNECTOR_CLIENTS.setdefault(name, {})["retry_at"] = (
+                    time.monotonic() + CONNECTOR_RETRY_S)
         return []
     if "client" in old and not old.get("stale"):
+        with _CONNECTOR_LOCK:           # the sign-in is back, so the pause is over
+            _CONNECTOR_CLIENTS.get(name, {}).pop("retry_at", None)
         return old["tools"]
 
     client, tools, failure = None, [], ""

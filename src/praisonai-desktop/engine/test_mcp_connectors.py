@@ -587,6 +587,41 @@ class ConnectorChat(_EngineCase):
         _FakeProvider.stored.clear()
         self.assertEqual(list(self.tools()), BUILTINS)
 
+    def test_the_tools_return_after_the_sign_in_was_gone_for_a_while(self):
+        self.add("github")
+        _FakeProvider.stored["github"] = TOKEN
+        clock = mock.Mock(wraps=time)
+        with mock.patch.object(server, "time", clock):
+            for start in (1000, 2000):                  # it can happen more than once
+                clock.monotonic.return_value = start
+                self.assertIn("github_search", self.tools())
+                _FakeProvider.stored.clear()
+                self.assertEqual(list(self.tools()), BUILTINS)
+                _FakeProvider.stored["github"] = TOKEN
+                clock.monotonic.return_value = start + 59
+                self.assertEqual(list(self.tools()), BUILTINS)
+                clock.monotonic.return_value = start + 61
+                self.tools()                            # looks again in the background
+                self.wait_until(
+                    lambda: "retry_at" not in server._CONNECTOR_CLIENTS["github"])
+                self.assertIn("github_search", self.tools())
+        self.assertEqual([c.closed for c in _FakeMCP.opened], [0], "the client was still good")
+
+    def test_a_connection_lost_during_a_failed_sign_in_lookup_is_opened_again(self):
+        self.add("github")
+        _FakeProvider.stored["github"] = TOKEN
+        tool = self.tools()["github_search"]
+        server._always_allow.add("github_search")       # the lookup's thread has no window
+        _FakeMCP.answer = {"error": "MCP tool 'search' failed: ConnectError", "mcp_error": True}
+        with mock.patch.object(_FakeProvider, "get_valid_token",
+                               lambda provider: tool(query="a") and None):
+            self.assertEqual(list(self.tools()), BUILTINS)
+        server._CONNECTOR_CLIENTS["github"]["retry_at"] = 0
+        self.tools()                                    # tries again in the background
+        self.wait_until(lambda: "retry_at" not in server._CONNECTOR_CLIENTS["github"])
+        self.assertIn("github_search", self.tools())
+        self.assertEqual([c.closed for c in _FakeMCP.opened], [1, 0])
+
     def test_names_a_provider_would_reject_or_mix_up(self):
         _FakeMCP.tool_names = ["repo.search", "repo_search", "x" * 80]
         self.add()
