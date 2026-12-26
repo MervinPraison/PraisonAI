@@ -148,10 +148,13 @@ def test_a_tool_without_a_server_url_still_runs(transport, loop):
     assert _run([tool], _engine(create_network_policy(allow_hosts=["api.example.com"])), False) == "answer"
 
 
-def test_a_url_that_does_not_parse_matters_only_under_a_policy(transport, loop):
-    tool = _tool(transport, loop, server_url=f"https://user:p[w@{HOST}/mcp")
-    assert _run([tool], None, False) == "answer"
-    assert _run([tool], _engine(create_network_policy(allow_hosts=[HOST])), False)["error"]
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("url", [f"https://user:p[w@{HOST}/mcp", f"https://user:p\u2100w@{HOST}/mcp", "https:///mcp"])
+def test_a_url_without_a_readable_host_matters_only_under_a_policy(transport, loop, url, is_async):
+    tool = _tool(transport, loop, server_url=url)
+    assert _run([tool], None, is_async) == "answer"
+    result = _run([tool], _engine(create_network_policy(deny_hosts=["other.example.com"])), is_async)
+    assert result["policy_denied"] is True and "user" not in result["error"]
     assert tool.session.calls == 1
 
 
