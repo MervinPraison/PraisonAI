@@ -319,6 +319,24 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
 
     return 0
 
+def _load_raw_yaml(yaml_file: str) -> dict:
+    from praisonaiagents.utils.text_file import open_text
+
+    with open_text(yaml_file) as f:
+        data = yaml.safe_load(f)
+    return data if isinstance(data, dict) else {}
+
+def _no_steps_error(yaml_file: str, raw: dict) -> str:
+    """Say why the file has no step to run, and what to do."""
+    nested = raw.get("workflow")
+    if isinstance(nested, dict) and nested.get("steps"):
+        hint = "Move `steps:` and `agents:` out of `workflow:` to the top level of the file."
+    elif (raw.get("agents") or raw.get("roles")) and raw.get("type") not in ("job", "hybrid"):
+        hint = f"Add `steps:`, or run the agents without steps: praisonai {yaml_file}"
+    else:
+        hint = "Add `steps:` to the file."
+    return f"[red]ERROR: {yaml_file} has no steps to run. {hint}[/red]"
+
 def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict = None, args=None):
     """
     Run a YAML workflow file using the new YAMLWorkflowParser.
@@ -346,6 +364,16 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         from rich.console import Console
         import uuid
         
+        raw = _load_raw_yaml(yaml_file)
+        if raw.get("type") in ("job", "hybrid"):
+            # Shell, Python and action steps have their own executor.
+            if not raw.get("steps"):
+                print(_no_steps_error(yaml_file, raw))
+                return 1
+            from ..features.workflow import WorkflowHandler
+            outcome = WorkflowHandler().action_run(action_args)
+            return 0 if outcome and outcome.get("ok") else 1
+
         console = Console()
         manager = WorkflowManager()
         
@@ -428,6 +456,10 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         
         # Load and execute the YAML workflow with tool registry
         workflow = manager.load_yaml(yaml_file, tool_registry=tool_registry)
+        if not workflow.steps:
+            _finish_replay(failed=True)
+            print(_no_steps_error(yaml_file, raw))
+            return 1
         from praisonai._approval_spec import apply_workflow_approvals
         apply_workflow_approvals(workflow)
 
@@ -573,6 +605,9 @@ def _validate_yaml_workflow(self, yaml_file: str):
         
         parser = YAMLWorkflowParser()
         workflow = parser.parse_file(yaml_file)
+        if not workflow.steps:
+            print(_no_steps_error(yaml_file, raw_data))
+            return 1
 
         validate_workflow_framework = _fw_workflow_module().validate_workflow_framework
         validate_workflow_framework(
