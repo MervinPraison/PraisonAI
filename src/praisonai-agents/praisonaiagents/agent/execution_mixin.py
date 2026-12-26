@@ -21,7 +21,7 @@ from uuid import uuid4
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import approver_edits_scope
+from .tool_execution import _answer_scope, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn
 from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -2589,7 +2589,7 @@ Write the complete compiled report:"""
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)
 
                 from ..approval import get_approval_registry
-                _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+                _approval_scope = _answer_scope(self, function_name)
 
                 from ..tools.path_safety import read_filter_scope
                 _filter_for = getattr(self, "_read_filter_for", None)
