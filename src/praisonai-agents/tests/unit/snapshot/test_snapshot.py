@@ -531,3 +531,69 @@ def test_restore_replays_committed_ignored_file_tracked_by_project_git(tmp_path)
     assert snapshot.restore(target.commit_hash)
     assert tracked.read_text() == "saved baseline"
     assert extra.read_text() == "local contents"
+
+
+def test_diff_reports_real_paths_for_non_ascii_renamed_and_bracketed_files(tmp_path):
+    project = tmp_path / "project"
+    (project / "docs").mkdir(parents=True)
+    (project / "docs" / "café.md").write_text("one\ntwo\n")
+    (project / "del é.txt").write_text("gone\n")
+    (project / "old.txt").write_text("alpha\nbeta\ngamma\n")
+    (project / "a[1].txt").write_text("a1 one\n")
+    (project / "a1.txt").write_text("plain one\n")
+    (project / "latin.txt").write_bytes(b"caf\xe9\n")
+    (project / "binary.bin").write_bytes(b"\x00\x01\x02")
+
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    first = snapshot.track().commit_hash
+
+    (project / "docs" / "café.md").write_text("one\nTWO\nthree\n")
+    (project / "ü").mkdir()
+    (project / "ü" / "neu.md").write_text("a\n")
+    (project / "del é.txt").unlink()
+    os.rename(project / "old.txt", project / "new.txt")
+    (project / "a[1].txt").write_text("a1 one\nextra\n")
+    (project / "a1.txt").write_text("changed\n")
+    (project / "latin.txt").write_bytes(b"caf\xe9 au lait\n")
+    (project / "binary.bin").write_bytes(b"\x00\x01\x03\x04")
+    second = snapshot.track().commit_hash
+
+    diffs = {entry.path: entry for entry in snapshot.diff(first, second)}
+    assert set(diffs) == {
+        "docs/café.md",
+        "ü/neu.md",
+        "del é.txt",
+        "old.txt",
+        "new.txt",
+        "a[1].txt",
+        "a1.txt",
+        "latin.txt",
+        "binary.bin",
+    }
+
+    café = diffs["docs/café.md"]
+    assert (café.status, café.additions, café.deletions) == ("modified", 2, 1)
+
+    neu = diffs["ü/neu.md"]
+    assert (neu.status, neu.additions, neu.deletions) == ("added", 1, 0)
+
+    gone = diffs["del é.txt"]
+    assert (gone.status, gone.additions, gone.deletions) == ("deleted", 0, 1)
+
+    old = diffs["old.txt"]
+    assert (old.status, old.additions, old.deletions) == ("deleted", 0, 3)
+
+    new = diffs["new.txt"]
+    assert (new.status, new.additions, new.deletions) == ("added", 3, 0)
+
+    bracketed = diffs["a[1].txt"]
+    assert (bracketed.status, bracketed.additions, bracketed.deletions) == ("modified", 1, 0)
+
+    plain = diffs["a1.txt"]
+    assert (plain.status, plain.additions, plain.deletions) == ("modified", 1, 1)
+
+    latin = diffs["latin.txt"]
+    assert (latin.status, latin.additions, latin.deletions) == ("modified", 1, 1)
+
+    binary = diffs["binary.bin"]
+    assert (binary.status, binary.additions, binary.deletions) == ("modified", 0, 0)
