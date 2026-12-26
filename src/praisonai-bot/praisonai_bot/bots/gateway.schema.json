@@ -2202,6 +2202,18 @@
           "default": null,
           "title": "Logging"
         },
+        "tracing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tracing"
+        },
         "hooks_idempotency": {
           "anyOf": [
             {

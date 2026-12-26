@@ -181,6 +181,15 @@ def _goes_by_another_name(tool, name) -> bool:
     return getattr(tool, "__original_name__", None) == name != getattr(tool, "__name__", name)
 
 
+def _offered_first(tools, name):
+    """*tools*, with the ones offered to the model as *name* in front.
+
+    A call also finds a tool by its ``__name__``. ``tool(search, name="search_a")`` must not
+    take the calls of another tool that is offered as ``search``.
+    """
+    return sorted(tools, key=lambda tool: ToolExecutionMixin._get_tool_display_name(tool) != name)
+
+
 def _permission_rules(agent):
     """The agent's ``PermissionManager``, or the view of it in :func:`_server_name_check`."""
     view = _server_name_rules.get()
@@ -229,7 +238,7 @@ def _reported_by_tool(agent, function_name, attribute):
     if tools is None or owner is not agent:
         find = getattr(agent, "_dispatch_tools", None)
         tools = find() if find else ()
-    for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+    for tool in _offered_first(tools if isinstance(tools, (list, tuple)) else [tools], function_name):
         if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
             return getattr(tool, attribute, None)
     return None
@@ -1139,12 +1148,8 @@ class ToolExecutionMixin:
     @staticmethod
     def _tool_name_for_plugin_merge(tool):
         """Return the runtime name for a plugin-provided tool, if available."""
-        if isinstance(tool, dict):
-            function = tool.get("function")
-            if isinstance(function, dict):
-                return function.get("name")
-            return tool.get("name")
-        return getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        from ..tools.schema import _offered_name
+        return _offered_name(tool)
 
     @staticmethod
     def _is_supported_plugin_tool(tool):
@@ -1163,6 +1168,10 @@ class ToolExecutionMixin:
             return is_hosted_tool(tool)
         except Exception:
             return False
+
+    def _active_named_tools_for(self, name):
+        """:meth:`_iter_active_named_tools`, with the tools offered as *name* in front (see ``_offered_first``)."""
+        return sorted(self._iter_active_named_tools(), key=lambda named: named[0] != name)
 
     def _is_plugin_tool_active(self, tool):
         """Return whether the plugin owning ``tool`` is still enabled."""
@@ -1248,7 +1257,14 @@ class ToolExecutionMixin:
             for tool in current_tools
             if (name := self._tool_name_for_plugin_merge(tool))
         } | {name for name, _tool in self._iter_active_named_tools()}
+        named = {}  # one function for a nameless callable that several plugins share
         for owner, tool in plugin_entries:
+            if callable(tool) and self._tool_name_for_plugin_merge(tool) in (None, "", "<lambda>"):
+                # Named here and not when the agent is cloned: the owner is recorded by id.
+                from ..tools.schema import _named_function
+                if id(tool) not in named:
+                    named[id(tool)] = _named_function(tool)
+                tool = named[id(tool)]
             if id(tool) in existing_ids:
                 # Multiple enabled plugins may intentionally expose the same
                 # callable or hosted-tool object. Keep every owner so disabling
@@ -3515,7 +3531,8 @@ class ToolExecutionMixin:
         try:
             agent, tools = _checked_tools.get() or (None, None)  # the tools of this call, if it has its own
             tool = self._find_declared_tool(tool_name, tools) if agent is self and tools is not None else next(
-                (t for n, t in self._iter_active_named_tools() if tool_name in (n, getattr(t, "__name__", None))), None)
+                (t for n, t in self._active_named_tools_for(tool_name)
+                 if tool_name in (n, getattr(t, "__name__", None))), None)
             target = getattr(tool, "_signature_target", None)
             if tool is not None:
                 names = list(inspect.signature(target() if target else tool).parameters)
@@ -4025,7 +4042,7 @@ class ToolExecutionMixin:
         """Return annotation/override-derived risk level for an active MCP tool, or None."""
         if not hasattr(self, "tools") and not self._turn_scope_tools():
             return None
-        for name, tool in self._iter_active_named_tools():
+        for name, tool in self._active_named_tools_for(tool_name):
             if name == tool_name or getattr(tool, "__name__", None) == tool_name:
                 risk = getattr(tool, "_approval_risk_level", None)
                 if risk is not None:
@@ -4778,7 +4795,7 @@ class ToolExecutionMixin:
         if not isinstance(candidates, (list, tuple, set, frozenset)):
             return None
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
-        for tool_obj in candidates:
+        for tool_obj in _offered_first(candidates, function_name):
             if plugin_owners and not self._is_plugin_tool_active(tool_obj):
                 continue
             if getattr(tool_obj, "name", None) == function_name and not _goes_by_another_name(tool_obj, function_name):
@@ -5118,7 +5135,7 @@ class ToolExecutionMixin:
         # Try to find the function in the agent's tools list first
         func = None
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
-        for tool in self._dispatch_tools():
+        for tool in _offered_first(self._dispatch_tools(), function_name):
             if plugin_owners and not self._is_plugin_tool_active(tool):
                 continue
             # Check for BaseTool instances (plugin system)
@@ -5243,22 +5260,11 @@ class ToolExecutionMixin:
         logger.error(error_msg)
         return {"error": error_msg, "available_tools": available}
 
-    def _get_tool_display_name(self, tool):
-        """Best-effort display name for an agent tool of any supported kind."""
-        try:
-            from ..tools.base import BaseTool
-            if isinstance(tool, BaseTool):
-                return getattr(tool, 'name', None)
-        except ImportError:
-            pass
-        name = getattr(tool, 'name', None)
-        if isinstance(getattr(tool, "__original_name__", None), str):
-            name = getattr(tool, "__name__", name)  # an MCP tool goes by the name with its server's prefix
-        if isinstance(name, str) and name:
-            return name
-        if callable(tool) or inspect.isclass(tool):
-            return getattr(tool, '__name__', None)
-        return None
+    @staticmethod
+    def _get_tool_display_name(tool):
+        """Best-effort display name for an agent tool of any supported kind but a definition."""
+        from ..tools.schema import _offered_name
+        return None if isinstance(tool, dict) else _offered_name(tool)
 
     def _resolve_model_facing_result(self, function_name, result):
         """Return a tool's compact, model-facing view for ``result``, or ``None``.
@@ -5431,7 +5437,7 @@ class ToolExecutionMixin:
                 found = _find(tool)
                 if found is not None:
                     return found
-            elif function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
+            elif self._get_tool_display_name(tool) == function_name:
                 return None  # native dispatch runs the per-turn tool
 
         for tool in self.tools if isinstance(self.tools, (list, tuple, set, frozenset)) else (self.tools,):
@@ -5481,7 +5487,7 @@ class ToolExecutionMixin:
             return function_name
         if tools is not None:
             tools = tools if isinstance(tools, (list, tuple)) else [tools]
-            for tool in tools:
+            for tool in _offered_first(tools, function_name):
                 name = self._get_tool_display_name(tool)
                 if name == function_name or (name and getattr(tool, '__name__', None) == function_name):
                     return name
@@ -5491,7 +5497,7 @@ class ToolExecutionMixin:
             return function_name
         # Dispatch also accepts a tool's ``__name__`` (e.g. ``@tool(name="delete_file")``
         # on ``def remove_file``); map that alias to the declared name so gates see it.
-        for name, tool in self._iter_active_named_tools():
+        for name, tool in self._active_named_tools_for(function_name):
             if name == function_name or getattr(tool, '__name__', None) == function_name:
                 return name
         for name, tool in self._iter_active_named_tools():  # an MCP server's own name for its tool

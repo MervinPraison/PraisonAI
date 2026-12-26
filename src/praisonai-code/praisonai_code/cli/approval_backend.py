@@ -455,7 +455,16 @@ class InteractiveCLIApprovalBackend:
             with lock or contextlib.nullcontext(), visible():
                 return self._prompt_user(request)
 
-        return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+        toolkit = sys.modules.get("prompt_toolkit.application")
+        app = toolkit.get_app_or_none() if toolkit else None
+        if app is None or not app.is_running:
+            return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+
+        # The full-screen chat reads the same keys, so it has to pause for the answer.
+        async def _paused():
+            return await toolkit.run_in_terminal(_prompt, in_executor=True)
+
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_paused(), app.loop))
 
     def _rules_for(self, request: ApprovalRequest) -> PermissionManager:
         """The manager whose rules answer *request*.

@@ -126,6 +126,16 @@ class SQLiteKanbanStore:
                 )
             """)
             
+            # The chat a task was created in, and the last outcome sent to it.
+            # Kept out of ``tasks`` so chat ids never reach Task.to_dict().
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS task_origins (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL,  -- JSON blob
+                    notified TEXT  -- outcome key of the last message
+                )
+            """)
+
             # Run migrations for pre-existing databases
             self._migrate_schema(conn)
             
@@ -311,8 +321,29 @@ class SQLiteKanbanStore:
             return 'worktree'
         return explicit or 'default'
 
+    @staticmethod
+    def _session_origin() -> Optional[str]:
+        """The chat this call is made from, as JSON; ``None`` outside a chat."""
+        try:
+            from praisonaiagents.session.context import get_session_context
+        except Exception as e:  # praisonaiagents not installed / too old
+            _logger.debug("kanban task gets no origin: %s", e)
+            return None
+        ctx = get_session_context()
+        if not (ctx.platform and ctx.chat_id):
+            return None
+        return json.dumps({
+            'channel': ctx.platform,
+            'channel_id': str(ctx.chat_id),
+            'thread_id': str(ctx.thread_id) if ctx.thread_id else None,
+            'account': getattr(ctx, 'account', '') or None,
+        })
+
     def create_task(self, task_data: Dict[str, Any], *, idempotency_key: Optional[str] = None) -> Task:
         """Create a new task.
+
+        A task created while handling a chat message remembers that chat, see
+        :meth:`pending_outcomes`. ``task_data`` cannot name another one.
 
         Args:
             task_data: Task creation fields.
@@ -382,6 +413,7 @@ class SQLiteKanbanStore:
             row = cursor.fetchone()
             return Task.from_dict(dict(row)) if row else None
 
+        origin = self._session_origin()  # imports, so not under the write lock
         with self._get_connection() as conn:
             # Idempotent create: return existing task if key already used
             # (scoped per board + tenant to avoid cross-tenant collisions).
@@ -414,6 +446,12 @@ class SQLiteKanbanStore:
                         return existing
                 raise
 
+            if origin:
+                # REPLACE: a tool that deletes tasks without foreign keys leaves the row.
+                conn.execute(
+                    "INSERT OR REPLACE INTO task_origins (task_id, origin) VALUES (?, ?)",
+                    (task_id, origin),
+                )
             self._log_event(conn, task_id, 'created', task.to_dict())
 
         # Committed: a KANBAN_TASK_CREATED subscriber now sees a real task.
@@ -1597,6 +1635,56 @@ class SQLiteKanbanStore:
                 error=(error or '')[:500],
             )
         return blocked
+
+    def pending_outcomes(self) -> List[Dict[str, Any]]:
+        """Finished or blocked tasks whose chat has not been told yet.
+
+        Tasks without an origin and tasks with an open run are left out: the
+        dispatcher moves a task to 'done' before it saves the run's summary.
+
+        Returns:
+            Dicts with ``task_id``, ``title``, ``status``, ``key`` (names this
+            outcome, for :meth:`mark_outcome_sent`), ``origin`` and ``detail``:
+            the latest run's summary or error. If it has none, the last comment
+            made since the task ended; without a run, the last comment.
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute("""
+                SELECT t.id AS task_id, t.title, t.status, o.origin,
+                       'kanban:' || t.id || ':' || t.status || ':' || COALESCE(r.id, 0)
+                           AS outcome_key,
+                       CASE t.status WHEN 'done' THEN r.summary ELSE r.error END AS result,
+                       (SELECT c.text FROM task_comments c
+                        WHERE c.task_id = t.id
+                          AND (r.id IS NULL OR c.created_at >= t.updated_at)
+                        ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1) AS comment
+                FROM task_origins o
+                JOIN tasks t ON t.id = o.task_id
+                LEFT JOIN task_runs r
+                    ON r.id = (SELECT MAX(id) FROM task_runs WHERE task_id = t.id)
+                WHERE t.status IN ('done', 'blocked')
+                  AND t.current_run_id IS NULL
+                  AND o.notified IS NOT outcome_key
+                ORDER BY t.updated_at
+            """).fetchall()
+        return [
+            {
+                'task_id': row['task_id'],
+                'title': row['title'],
+                'status': row['status'],
+                'key': row['outcome_key'],
+                'origin': json.loads(row['origin']),
+                'detail': row['result'] or row['comment'] or '',
+            }
+            for row in rows
+        ]
+
+    def mark_outcome_sent(self, task_id: str, key: str) -> None:
+        """Remember that the chat was told about the outcome named ``key``."""
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE task_origins SET notified = ? WHERE task_id = ?", (key, task_id)
+            )
 
     def get_retry_context(self, task_id: str) -> List[Dict[str, Any]]:
         """Prior attempts' outcomes/summaries/errors for a retrying worker.
