@@ -2518,10 +2518,10 @@ Your Role: {self.role}
             elif k in ("_db_run_context", "_db_session_init_lock"):
                 # A clone starts outside the source agent's active DB turn.
                 continue
-            elif k == "_tool_executor":
-                # Thread pools can't be copied; the clone lazily builds its own.
+            elif k in ("_tool_executor", "_cli_backend_session_locks"):
+                # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_cli_backend_session_locks"):
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
                 # Per-agent lazy locks. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
