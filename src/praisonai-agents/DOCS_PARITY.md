@@ -61,14 +61,14 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 2016 |
 | ✅ Plugins | 8 | 8 | 5191 |
 | ✅ Prompts | 2 | 9 | 2165 |
-| ✅ Providers | 1 | 52 | 8947 |
+| ✅ Providers | 1 | 52 | 8946 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 3131 |
-| ✅ Realtime | 2 | 5 | 709 |
+| ✅ Realtime | 2 | 5 | 707 |
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
-| ✅ Sandbox | 5 | 7 | 3686 |
+| ✅ Sandbox | 5 | 7 | 3706 |
 | ✅ Security | 1 | 3 | 3418 |
 | ✅ Sessions | 4 | 20 | 8704 |
 | ✅ Skills | 6 | 15 | 5995 |
@@ -78,7 +78,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tools | 13 | 136 | 45637 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
-| ✅ Video | 2 | 12 | 1774 |
+| ✅ Video | 2 | 13 | 1967 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2908 |
 | ✅ Workflows | 5 | 22 | 10210 |
