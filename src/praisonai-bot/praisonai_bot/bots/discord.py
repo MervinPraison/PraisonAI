@@ -806,7 +806,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
         send_kwargs = {"reference": reference} if reference is not None else {}
-        for chunk in self._split(text):
+        for chunk in self._chunk_message(text):
             sent = await self.deliver_outbound(
                 partial(channel.send, chunk, **send_kwargs),
                 channel_id=channel_id,
@@ -882,7 +882,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             author="bot" if self._is_reply_to_bot(message) else "user",
         )
 
-    def _split(self, text: str) -> List[str]:
+    def _chunk_message(self, text: str) -> List[str]:
         """The markdown-aware parts of ``text`` that fit into one message each."""
         max_len = min(self.config.max_message_length, 2000)
         if len(text) <= max_len:
@@ -897,7 +897,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
 
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
-        for i, chunk in enumerate(self._split(text)):
+        for i, chunk in enumerate(self._chunk_message(text)):
             if i == 0 and reference:
                 await channel.send(chunk, reference=reference)
             else:

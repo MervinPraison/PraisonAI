@@ -292,6 +292,36 @@ def test_a_reset_during_the_turn_is_not_undone():
     assert asyncio.run(run()) == ({}, [("123", "ok", "9")])
 
 
+def test_a_reset_while_the_turn_waits_sends_the_result_as_text():
+    entered, release = threading.Event(), threading.Event()
+
+    def during(prompt, _):
+        if prompt == "a long one":
+            entered.set()
+            assert release.wait(5)
+
+    async def run():
+        manager, bot = _session()
+        agent = _Agent(during=during)
+        messenger = await _launch(manager, agent)
+        running = asyncio.create_task(
+            manager.chat(agent, "u1", "a long one", chat_id="123", thread_id="9"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert await messenger.continue_turn("job done", **JOB) is True
+            await asyncio.sleep(0.05)  # it waits for the running turn
+            assert manager.reset("u1") is True
+        finally:
+            release.set()
+        await running
+        await _settle(manager)
+        return agent.prompts, bot.sent
+
+    prompts, sent = asyncio.run(run())
+    assert prompts == ["start the job", "a long one"]
+    assert sent == [("123", JOB["fallback"], "9")]
+
+
 def test_a_reset_and_then_a_message_that_interrupts_the_turn():
     """``busy_mode: interrupt`` keeps the cut turn in the history, but not after ``/new``."""
     entered, release = threading.Event(), threading.Event()

@@ -76,6 +76,8 @@ RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message agai
 # message starts counts as 0, and each turn that a job starts as one more.
 _MAX_JOB_TURNS = 5
 _JOB_TURNS: "contextvars.ContextVar[int]" = contextvars.ContextVar("praisonai_bot_job_turns", default=0)
+# The controllers of the turn that launched the job, see ``_was_reset()``.
+_JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
@@ -1917,26 +1919,27 @@ class BotSessionManager:
         if (
             self._draining
             or self._delivery_router is None  # the gateway stopped this channel
-            or any(  # /stop, or /new: its conversation is gone
-                controller.is_set()
-                or self._last_reset.get(controller.session_key) != controller.last_reset
-                for controller in controllers
-            )
+            or any(controller.is_set() for controller in controllers)  # /stop
+            or self._was_reset(controllers)
             or context.get(_JOB_TURNS, 0) >= _MAX_JOB_TURNS
             or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
         ):
             return False
         task = context.run(
             loop.create_task,
-            self._run_job_turn(bound, route, messenger, prompt, job_id, fallback),
+            self._run_job_turn(bound, route, messenger, prompt, job_id, fallback, controllers),
         )
         self._job_turn_tasks.add(task)  # the loop keeps only a weak reference
         task.add_done_callback(self._job_turn_tasks.discard)
         return True
 
+    def _was_reset(self, controllers: list) -> bool:
+        """Whether ``/new`` cleared the conversation since these runs started."""
+        return any(self._last_reset.get(c.session_key) != c.last_reset for c in controllers)
+
     async def _run_job_turn(
         self, bound: tuple, route: Dict[str, str], messenger: Any,
-        prompt: str, job_id: str, fallback: str,
+        prompt: str, job_id: str, fallback: str, controllers: list,
     ) -> None:
         """Run the turn of a finished job and send its reply to the chat.
 
@@ -1947,6 +1950,7 @@ class BotSessionManager:
 
         agent = bound[0]
         _JOB_TURNS.set(_JOB_TURNS.get() + 1)
+        _JOB_LAUNCHED_BY.set(controllers)
         self.bind_turn(*bound)
         if getattr(agent, "voices", None):
             from ._room import REPLY_TARGET
@@ -2457,6 +2461,9 @@ class BotSessionManager:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
                             logger.info("Dropped a waiting message: its run was cancelled")
                             raise InterruptedError("Run cancelled")
+                        if job_turn and self._was_reset(_JOB_LAUNCHED_BY.get()):
+                            # ``/new`` came while this turn waited: its result goes out as text.
+                            raise RuntimeError("The conversation was reset")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2890,7 +2897,7 @@ class BotSessionManager:
                                     self._active_runs.pop(storage_key, None)
                                 if getattr(controller, "superseded", False) and (
                                     # else ``/new`` cleared this conversation
-                                    self._last_reset.get(_inflight_key) == controller.last_reset
+                                    not self._was_reset([controller])
                                 ):
                                     # The next message is often about this one.
                                     try:
@@ -2919,10 +2926,7 @@ class BotSessionManager:
                     # otherwise the save would land in the unscoped key.
                     # An adapter keeps ``/new`` behind the turns of messages, but not
                     # behind a job's turn: do not bring back what it cleared.
-                    if not (
-                        job_turn and controller
-                        and self._last_reset.get(_inflight_key) != controller.last_reset
-                    ):
+                    if not (job_turn and controller and self._was_reset([controller])):
                         _save_ctx = contextvars.copy_context()
                         await loop.run_in_executor(
                             None,
