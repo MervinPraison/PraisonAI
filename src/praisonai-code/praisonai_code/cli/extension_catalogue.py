@@ -4,18 +4,22 @@ Entries are the tools shipped by ``praisonai-tools`` that declare an install
 extra, read lazily from the installed package. Tools without a declared extra
 stay discoverable through the existing tool search but are not offered for
 install by name. Nothing is installed here.
+
+Also tells which distribution an installed plugin comes from, and the trust
+level shown for it. The level is a label for people and grants nothing.
 """
 
 import logging
 import re
 from dataclasses import dataclass
 from importlib import metadata
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 _EXTRA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PACKAGE = "praisonai-tools"
+PLUGIN_PACKAGE = "praisonai-plugins"
 _NORMALIZE_NAME = re.compile(r"[-_.]+")
 
 
@@ -32,9 +36,41 @@ class CatalogueEntry:
         """The pip requirement, e.g. ``praisonai-tools[wordpress]``."""
         return f"{_PACKAGE}[{','.join(self.extras)}]"
 
+    @property
+    def trust(self) -> str:
+        """Trust level of the package that ships the tool."""
+        return trust_level(_PACKAGE)
+
 
 def _canonical_name(name: str) -> str:
     return _NORMALIZE_NAME.sub("-", name).lower()
+
+
+def trust_level(distribution: str, source: str = "") -> str:
+    """Return ``official``, ``local`` or ``third-party`` for an extension.
+
+    Decided here from the distribution name, never from what a package says
+    about itself. An unknown origin is ``third-party``.
+    """
+    if source == "single_file":
+        return "local"
+    if _canonical_name(distribution or "") in (_PACKAGE, PLUGIN_PACKAGE):
+        return "official"
+    return "third-party"
+
+
+def plugin_distributions() -> Dict[str, str]:
+    """Map installed ``praisonai.plugins`` entry-point names to distributions.
+
+    The distribution is empty when it is unknown, or when several claim the
+    same name. Reads metadata only; no plugin code is imported.
+    """
+    found: Dict[str, str] = {}
+    for ep in metadata.entry_points(group="praisonai.plugins"):
+        dist = getattr(getattr(ep, "dist", None), "name", None) or ""
+        if _canonical_name(found.setdefault(ep.name, dist)) != _canonical_name(dist):
+            found[ep.name] = ""
+    return found
 
 
 def load_catalogue() -> List[CatalogueEntry]:

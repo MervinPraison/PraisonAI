@@ -1,0 +1,257 @@
+"""A goal's deadline is saved with the goal and kept on resume — issue #8457.
+
+``timeout_seconds`` starts a new clock on every call, so a goal resumed after a
+pause or crash used to get its full time limit again.
+"""
+
+import asyncio
+import time
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import pytest
+
+import praisonaiagents.goal.judge as goal_judge
+import praisonaiagents.goal.loop as goal_loop
+from praisonaiagents import Agent
+from praisonaiagents.agent.autonomy import AutonomyResult
+from praisonaiagents.goal.models import GoalState
+from praisonaiagents.model_harness import ScriptedModel
+
+SESSION_ID = "goal-deadline-8457"
+GOAL = "all tests pass"
+
+both_modes = pytest.mark.parametrize("mode", ["sync", "async"])
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        goal_judge, "judge_goal", lambda state, *a, **k: ("continue", "not yet")
+    )
+
+
+def _make_agent(script=None):
+    """Return a fresh Agent (a simulated new process) and its scripted model."""
+    model = ScriptedModel(script or [f"Working, step {i}." for i in range(20)])
+    agent = Agent(
+        name="worker",
+        instructions="Fix the tests.",
+        llm=model,
+        memory={"session_id": SESSION_ID, "history": True},
+        output="silent",
+    )
+    return agent, model
+
+
+def _run(agent, mode, **kwargs):
+    if mode == "sync":
+        return agent.run_goal("Fix the failing tests", goal=GOAL, **kwargs)
+    return asyncio.run(
+        agent.run_goal_async("Fix the failing tests", goal=GOAL, **kwargs)
+    )
+
+
+def _persisted(agent):
+    return agent._session_store.get_session(SESSION_ID).metadata.get("goal_state")
+
+
+def _seed(**state):
+    """Save a goal state as an earlier process would have left it."""
+    agent, _ = _make_agent()
+    agent._init_session_store()
+    agent._goal_state = GoalState(goal=GOAL, **state)
+    agent._persist_goal_state()
+
+
+def _from_now(**delta):
+    return (datetime.now(timezone.utc) + timedelta(**delta)).isoformat()
+
+
+def _record_timeout(agent, monkeypatch):
+    """Replace the loop and return the ``timeout_seconds`` values it receives."""
+    seen = []
+
+    async def fake_loop(
+        prompt,
+        max_iterations=None,
+        timeout_seconds=None,
+        completion_promise=None,
+        clear_context=False,
+    ):
+        seen.append(timeout_seconds)
+        return AutonomyResult(success=True)
+
+    # The sync entry point runs the async one, so this covers both.
+    monkeypatch.setattr(agent, "run_autonomous_async", fake_loop)
+    return seen
+
+
+@both_modes
+def test_fresh_agent_keeps_saved_deadline(mode):
+    deadline = _from_now(hours=1)
+    first, _ = _make_agent()
+    result = _run(first, mode, max_turns=2, deadline=deadline)
+    assert result.completion_reason == "budget_paused"
+
+    fresh, _ = _make_agent()
+    result = _run(fresh, mode, max_turns=3)
+    assert result.iterations == 1  # resumed at turn 2
+    assert _persisted(fresh)["deadline"] == deadline
+
+
+@both_modes
+def test_expired_deadline_calls_no_model_and_later_one_continues(mode):
+    _seed(turns_used=2, deadline=_from_now(hours=-1))
+
+    expired, model = _make_agent()
+    result = _run(expired, mode, max_turns=3)
+    assert result.success is False
+    assert result.output == "Goal deadline reached"
+    assert result.completion_reason == "timeout"
+    assert result.iterations == 0
+    assert model.request_count == 0
+    assert expired._goal_state is None
+    saved = _persisted(expired)
+    assert saved["status"] == "paused"
+    assert saved["last_reason"] == "deadline reached"
+    assert saved["turns_used"] == 2
+
+    later = _from_now(hours=1)
+    fresh, model = _make_agent()
+    result = _run(fresh, mode, max_turns=3, deadline=later)
+    assert result.completion_reason == "budget_paused"
+    assert result.iterations == 1
+    assert model.request_count == 1
+    assert _persisted(fresh)["turns_used"] == 3
+    assert _persisted(fresh)["deadline"] == later
+
+
+@both_modes
+def test_running_goal_stops_at_deadline_and_stays_stopped(mode, monkeypatch):
+    first, _ = _make_agent()
+    end = datetime.now(timezone.utc) + timedelta(seconds=0.5)
+
+    def slow_judge(state, *args, **kwargs):
+        while datetime.now(timezone.utc) <= end:
+            time.sleep(0.01)
+        return "continue", "not yet"
+
+    monkeypatch.setattr(goal_judge, "judge_goal", slow_judge)
+    assert _run(first, mode, deadline=end).completion_reason == "timeout"
+
+    fresh, model = _make_agent()
+    assert _run(fresh, mode).completion_reason == "timeout"
+    assert model.request_count == 0
+
+
+@both_modes
+@pytest.mark.parametrize("timeout", [None, 0, 3600])
+def test_remaining_time_is_passed_when_it_is_the_smaller_limit(
+    mode, timeout, monkeypatch
+):
+    agent, _ = _make_agent()
+    seen = _record_timeout(agent, monkeypatch)
+    _run(agent, mode, deadline=_from_now(seconds=600), timeout_seconds=timeout)
+    assert len(seen) == 1
+    assert 0 < seen[0] <= 600
+
+
+@both_modes
+def test_smaller_timeout_seconds_is_passed(mode, monkeypatch):
+    agent, _ = _make_agent()
+    seen = _record_timeout(agent, monkeypatch)
+    _run(agent, mode, deadline=_from_now(hours=1), timeout_seconds=5)
+    assert seen == [5]
+
+
+@both_modes
+@pytest.mark.parametrize("kwargs", [{}, {"timeout_seconds": 0}, {"timeout_seconds": 5}])
+def test_timeout_seconds_is_unchanged_without_deadline(mode, kwargs, monkeypatch):
+    agent, _ = _make_agent()
+    seen = _record_timeout(agent, monkeypatch)
+    _run(agent, mode, **kwargs)
+    _run(agent, mode, **kwargs)  # a resume gets the full time again
+    assert seen == [kwargs.get("timeout_seconds")] * 2
+
+
+@both_modes
+@pytest.mark.parametrize("resume, turns_used", [(True, 1), (False, 0)])
+def test_deadline_is_saved_before_first_model_call(mode, resume, turns_used):
+    _seed(turns_used=1, deadline=_from_now(hours=-1))
+    deadline = _from_now(hours=1)
+    seen = []
+
+    def first_reply(request):
+        seen.append(dict(_persisted(agent)))
+        return "Working."
+
+    agent, _ = _make_agent([first_reply])
+    assert agent._session_store is None  # store not created yet
+    _run(agent, mode, max_turns=turns_used + 1, resume=resume, deadline=deadline)
+    assert [(s["deadline"], s["turns_used"]) for s in seen] == [(deadline, turns_used)]
+
+
+@both_modes
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        datetime(2030, 1, 1),
+        "2030-01-01T00:00:00",
+        "2030-01-01Z",
+        "soon",
+        "",
+        1893456000,
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+    ],
+)
+def test_naive_or_invalid_deadline_raises(mode, deadline):
+    agent, model = _make_agent()
+    with pytest.raises(ValueError, match="Invalid goal deadline"):
+        _run(agent, mode, deadline=deadline)
+    assert model.request_count == 0
+    assert agent._goal_state is None
+    assert not agent.autonomy_enabled  # the rejected call changed nothing
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        "2030-01-01T00:00:00Z",
+        "2030-01-01T02:00:00+02:00",
+        datetime(2030, 1, 1, 2, tzinfo=timezone(timedelta(hours=2))),
+    ],
+)
+def test_deadline_is_stored_in_utc(deadline):
+    agent, _ = _make_agent()
+    state = agent._resume_or_new_goal_state(GOAL, None, 5, True, deadline)
+    assert state.deadline == "2030-01-01T00:00:00+00:00"
+
+
+@both_modes
+def test_old_state_without_deadline_loads(mode):
+    data = GoalState(goal=GOAL, turns_used=2).to_dict()
+    del data["deadline"]
+    assert GoalState.from_dict(data).deadline is None
+
+    seed, _ = _make_agent()
+    seed._init_session_store()
+    seed._session_store.update_session_metadata(SESSION_ID, goal_state=data)
+    fresh, _ = _make_agent()
+    result = _run(fresh, mode, max_turns=3)
+    assert result.iterations == 1  # resumed at turn 2
+    assert _persisted(fresh)["deadline"] is None
+
+
+@both_modes
+@pytest.mark.parametrize("saved", ["soon", "2030-01-01T00:00:00", 5])
+def test_unreadable_saved_deadline_is_ignored_with_a_warning(mode, saved):
+    _seed(turns_used=2, deadline=saved)
+    agent, _ = _make_agent()
+    with patch.object(goal_loop.logger, "warning") as warning:
+        result = _run(agent, mode, max_turns=3)
+    assert warning.call_count == 1
+    assert result.iterations == 1
+    assert _persisted(agent)["turns_used"] == 3

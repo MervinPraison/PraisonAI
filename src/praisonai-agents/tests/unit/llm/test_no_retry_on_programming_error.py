@@ -4,6 +4,7 @@ A ``TypeError`` (e.g. an unexpected keyword argument) was classified "unknown"
 and called two more times, although each call fails the same way.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,3 +75,12 @@ def test_decision_surfaces_a_programming_error():
         TypeError("bad call"), {"attempt": 1, "max_retries": 3})
     assert decision.action == "surface_error"
     assert decision.is_retryable is False
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_null_content_in_a_responses_answer_is_no_type_error(as_dict):
+    """A provider's null is read as no text: it must not look like a mistake in the code."""
+    item = {"type": "message", "content": None}
+    response = {"status": "completed", "output": [item if as_dict else SimpleNamespace(**item)]}
+    text, calls, _ = LLM(model="openai/gpt-4o-mini")._extract_from_responses_output(response)
+    assert text == "" and not calls
