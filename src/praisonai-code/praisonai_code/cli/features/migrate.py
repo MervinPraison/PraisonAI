@@ -1068,25 +1068,29 @@ class ConfigMigrator:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
 
 
-def handle_migrate_command(args) -> None:
+def handle_migrate_command(args) -> int:
     """Handle migrate CLI command.
     
     Supports both Python code migration and YAML config migration.
     Uses pattern-based detection or AI-driven migration.
+    Returns the exit code: 0, or 1 when nothing could be migrated.
     """
     try:
         from rich.console import Console
     except ImportError:
         print("Error: Rich library required")
-        return
+        return 1
     
     console = Console()
     
     source = getattr(args, "source", None)
     target = getattr(args, "target", None) or getattr(args, "output", None)
-    dry_run = getattr(args, "dry_run", True)
+    dry_run = getattr(args, "dry_run", None)
+    preview = dry_run is not False
     backup = getattr(args, "backup", True)
     source_format = getattr(args, "from_format", None)
+    if source_format in ("auto", "yaml", "python"):
+        source_format = None  # a kind of file, not a framework: detect that
     target_format = getattr(args, "to_format", "praisonai")
     use_ai = not getattr(args, "no_ai", False)  # AI is default
     max_retries = getattr(args, "max_retries", 3)
@@ -1094,42 +1098,43 @@ def handle_migrate_command(args) -> None:
     
     if not source:
         console.print("[red]Error: Source file or directory required[/red]")
-        return
+        return 1
     
     if not os.path.exists(source):
         console.print(f"[red]Error: Path not found: {source}[/red]")
-        return
+        return 1
     
     # Use AI-driven migration if requested
     if use_ai:
-        _handle_ai_migration(console, source, target, dry_run, max_retries, llm)
-        return
+        return _handle_ai_migration(console, source, target, preview, max_retries, llm)
     
     # Determine if this is Python code or YAML config
     is_python = source.endswith(".py") or (os.path.isdir(source) and not source.endswith((".yaml", ".yml")))
     is_yaml = source.endswith((".yaml", ".yml"))
+    # An explicit output still saves converted YAML unless preview was requested.
+    config_target = None if dry_run else target
     
     if is_python or os.path.isdir(source):
         # Python code migration
-        _handle_code_migration(console, source, target, dry_run, backup)
+        return _handle_code_migration(console, source, target, preview, backup)
     elif is_yaml:
         # YAML config migration
-        _handle_config_migration(console, source, target, source_format, target_format)
+        return _handle_config_migration(console, source, config_target, source_format, target_format)
     else:
         # Try to detect
         try:
             with open(source, "r") as f:
                 content = f.read()
             if content.strip().startswith(("import ", "from ", "class ", "def ", "#")):
-                _handle_code_migration(console, source, target, dry_run, backup)
+                return _handle_code_migration(console, source, target, preview, backup)
             else:
-                _handle_config_migration(console, source, target, source_format, target_format)
+                return _handle_config_migration(console, source, config_target, source_format, target_format)
         except Exception:
             console.print("[yellow]Could not determine file type, trying config migration...[/yellow]")
-            _handle_config_migration(console, source, target, source_format, target_format)
+            return _handle_config_migration(console, source, config_target, source_format, target_format)
 
 
-def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: bool, max_retries: int, llm: str) -> None:
+def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: bool, max_retries: int, llm: str) -> int:
     """Handle AI-driven migration using AgentFlow."""
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn
@@ -1144,7 +1149,7 @@ def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: b
         from .migration_flow import MigrationFlow
     except ImportError as e:
         console.print(f"[red]Error importing MigrationFlow: {e}[/red]")
-        return
+        return 1
     
     # Create and run the migration flow
     flow = MigrationFlow(
@@ -1205,8 +1210,10 @@ def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: b
             for warning in result.warnings:
                 console.print(f"  • {warning}")
 
+    return 0 if result.success else 1
 
-def _handle_code_migration(console, source: str, target: Optional[str], dry_run: bool, backup: bool) -> None:
+
+def _handle_code_migration(console, source: str, target: Optional[str], dry_run: bool, backup: bool) -> int:
     """Handle Python code migration."""
     from rich.panel import Panel
     from rich.syntax import Syntax
@@ -1221,13 +1228,13 @@ def _handle_code_migration(console, source: str, target: Optional[str], dry_run:
     
     if analysis.files_scanned == 0:
         console.print("[yellow]No Python files found to analyze.[/yellow]")
-        return
+        return 1
     
     console.print(f"   Scanned [bold]{analysis.files_scanned}[/bold] Python file(s)")
     
     if not analysis.patterns:
         console.print("[yellow]   No convertible patterns found.[/yellow]")
-        return
+        return 0
     
     # Count patterns by type
     pattern_counts = {}
@@ -1297,6 +1304,8 @@ def _handle_code_migration(console, source: str, target: Optional[str], dry_run:
         
         for warning in result.warnings:
             console.print(f"   [yellow]⚠ {warning}[/yellow]")
+
+        return 0 if result.success else 1
     
     elif os.path.isdir(source):
         results = converter.convert_directory(source, target, dry_run, backup)
@@ -1312,8 +1321,10 @@ def _handle_code_migration(console, source: str, target: Optional[str], dry_run:
                 for error in result.errors:
                     console.print(f"   [red]{error}[/red]")
 
+        return 1 if fail_count else 0
 
-def _handle_config_migration(console, source: str, target: Optional[str], source_format: Optional[str], target_format: str) -> None:
+
+def _handle_config_migration(console, source: str, target: Optional[str], source_format: Optional[str], target_format: str) -> int:
     """Handle YAML config migration."""
     from rich.panel import Panel
     from rich.syntax import Syntax
@@ -1329,7 +1340,7 @@ def _handle_config_migration(console, source: str, target: Optional[str], source
     
     if not result["success"]:
         console.print(f"[red]Migration failed: {result['error']}[/red]")
-        return
+        return 1
     
     # Use generic terminology in output
     source_desc = "detected format" if result['source_format'] != "praisonai" else "PraisonAI"
@@ -1348,6 +1359,7 @@ def _handle_config_migration(console, source: str, target: Optional[str], source
         yaml_str = yaml.dump(result["config"], default_flow_style=False, sort_keys=False)
         console.print("\nConverted configuration:")
         console.print(Syntax(yaml_str, "yaml"))
+    return 0
 
 
 def add_migrate_parser(subparsers) -> None:
@@ -1375,8 +1387,8 @@ def add_migrate_parser(subparsers) -> None:
     migrate_parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=True,
-        help="Preview changes without writing files (default)",
+        default=None,
+        help="Preview changes without writing files",
     )
     migrate_parser.add_argument(
         "--apply",
@@ -1422,9 +1434,19 @@ def add_migrate_parser(subparsers) -> None:
     migrate_parser.set_defaults(func=_migrate_command_wrapper)
 
 
-def _migrate_command_wrapper(args) -> None:
+def _migrate_command_wrapper(args) -> int:
     """Wrapper to handle --apply flag."""
-    # If --apply is set, disable dry_run
-    if getattr(args, "apply_changes", False):
+    # An explicit dry run takes precedence over --apply.
+    if getattr(args, "apply_changes", False) and getattr(args, "dry_run", None) is None:
         args.dry_run = False
-    handle_migrate_command(args)
+    return handle_migrate_command(args)
+
+
+def run_migrate_command(argv) -> int:
+    """Run ``praisonai migrate`` with the arguments that follow the verb."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="praisonai")
+    add_migrate_parser(parser.add_subparsers())
+    args = parser.parse_args(["migrate", *argv])
+    return args.func(args)

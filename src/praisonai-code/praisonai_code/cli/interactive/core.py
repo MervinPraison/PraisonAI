@@ -642,12 +642,15 @@ class InteractiveCore:
         session.metadata["title"] = data.get("title", "Imported Session")
         session.metadata.update(data.get("metadata", {}))
         
-        # Add messages
-        for msg in data.get("messages", []):
-            if msg.get("role") == "user":
-                session.add_user_message(msg.get("content", ""))
-            elif msg.get("role") == "assistant":
-                session.add_assistant_message(msg.get("content", ""))
+        # `praisonai session export` writes "chat_history", `/export` writes "messages".
+        history = [
+            msg for msg in data.get("messages") or data.get("chat_history") or []
+            if msg.get("role") in ("user", "assistant")
+        ]
+        # A second import of the same file adds only what is new.
+        known = self.session_store._messages_common_prefix(session.messages, history)
+        for msg in history[known:]:
+            session.add_message(msg["role"], msg.get("content", ""))
         
         self.session_store.save(session)
         return session_id
