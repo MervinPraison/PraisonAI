@@ -75,6 +75,29 @@ describe('model request guard', () => {
     expect(err.callSite).toBeTruthy();
   });
 
+  // `import` and `require` load two copies, and V8 names a file of the first with an address.
+  it.each([
+    ['Windows', 'file:///D:/my%20app/node_modules/praisonai/dist', 'D:\\my app\\node_modules\\praisonai\\dist', '\\', 'D:\\my app\\orders.test.js'],
+    ['Linux', 'file:///home/my%20app/node_modules/praisonai/dist', '/home/my app/node_modules/praisonai/dist', '/', '/home/my app/orders.test.js'],
+  ])('names the caller when both module formats are in the stack, on %s', (_system, address, folder, slash, test) => {
+    const before = Error.prepareStackTrace;
+    Error.prepareStackTrace = () => ['Error',
+      `at describeCallSite (${address}/esm/joined/agent.js:2170:17)`,
+      `at async Agent.chat (${address}/esm/joined/agent.js:9000:22)`,
+      `at async noModelRequests (${folder}${slash}model-harness${slash}guard.js:33:8)`,
+      `at async refund (${test}:12:5)`].join('\n    ');
+    allowModelRequests(false);
+    let err: any;
+    try {
+      checkModelRequest('gpt-4o');
+    } catch (e) {
+      err = e;
+    } finally {
+      Error.prepareStackTrace = before;
+    }
+    expect(err.callSite).toBe(`async refund (${test}:12:5)`);
+  });
+
   it('control: allowed by default', () => {
     expect(modelRequestsAllowed()).toBe(true);
     expect(() => checkModelRequest('gpt-4o')).not.toThrow();
