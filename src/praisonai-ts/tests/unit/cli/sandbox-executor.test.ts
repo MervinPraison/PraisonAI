@@ -4,6 +4,8 @@ import * as path from 'path';
 import { sleep, until } from '../../helpers/wait';
 import { CommandValidator, SandboxExecutor } from '../../../src/cli/features/sandbox-executor';
 
+const SHOW_WORDS = "process.stdout.write(process.argv.slice(2).map((word) => '[' + word + ']').join(''))";
+
 describe('sandbox command filter', () => {
   const saved = { ...process.env };
   let dir: string;
@@ -64,13 +66,16 @@ describe('sandbox command filter', () => {
   });
 
   it.each(['basic', 'strict'] as const)('stops a command, and what it started, at the time limit in %s mode', async (mode) => {
-    const pidFile = path.join(dir, `pid-${mode}`);
-    const script = path.join(dir, 'wait.sh');
-    fs.writeFileSync(script, 'echo started\nsleep 60 &\necho $! > "$1"\nwait\n');
-    const result = await new SandboxExecutor({ mode, cwd: dir, timeout: 2000 }).execute(`sh ${script} ${pidFile}`);
+    // Node on both sides, as the shell of Windows has process numbers of its own.
+    fs.writeFileSync(path.join(dir, 'wait.js'), `
+      const { pid } = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit' });
+      require('fs').writeFileSync(process.argv[2], String(pid));
+      console.log('started');`);
+    const result = await new SandboxExecutor({ mode, cwd: dir, timeout: 2000 }).execute(`node wait.js pid-${mode}`);
     expect(result).toMatchObject({ success: false, exitCode: 124, stdout: 'started\n', stderr: expect.stringContaining('2000 ms') });
-    expect(result.duration).toBeLessThan(20_000);
-    const child = Number(fs.readFileSync(pidFile, 'utf8'));
+    expect(result.duration).toBeLessThan(18_000);
+    const child = Number(fs.readFileSync(path.join(dir, `pid-${mode}`), 'utf8'));
+    expect(child).toBeGreaterThan(0);
     await until(() => {
       // A process that has ended stays listed until it is collected.
       try { process.kill(child, 0); return /^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${child}/stat`, 'utf8')); } catch { return true; }
@@ -79,17 +84,20 @@ describe('sandbox command filter', () => {
 
   it('runs without a shell in strict mode, and with one by default', async () => {
     fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
-    expect(await new SandboxExecutor({ cwd: dir, mode: 'strict' }).execute('echo *.txt')).toMatchObject({ success: true, stdout: '*.txt\n' });
+    fs.writeFileSync(path.join(dir, 'words.js'), SHOW_WORDS);
+    // Not `echo`: the one of Git for Windows fills in the names itself.
+    expect(await new SandboxExecutor({ cwd: dir, mode: 'strict' }).execute('node words.js *.txt')).toMatchObject({ success: true, stdout: '[*.txt]' });
     const plain = new SandboxExecutor({ cwd: dir });
     expect(plain.getMode()).toBe('basic');
-    expect((await plain.execute('echo *.txt')).stdout).toBe('a.txt\n');
+    expect((await plain.execute('node words.js *.txt')).stdout).toBe('[a.txt]');
   });
 
   it.each([
-    ['printf "[%s]" --name="a b" x"y z"w', '[--name=a b][xy zw]'],
-    ['printf "[%s]" "it\'s" \'say "hi"\' ""', '[it\'s][say "hi"][]'],
-    ['printf "[%s]" a\\ b "say \\"hi\\""', '[a b][say "hi"]'],
+    ['node words.js --name="a b" x"y z"w', '[--name=a b][xy zw]'],
+    ['node words.js "it\'s" \'say "hi"\' ""', '[it\'s][say "hi"][]'],
+    ['node words.js a\\ b "say \\"hi\\""', '[a b][say "hi"]'],
   ])('splits words as a shell does: %s', async (command, expected) => {
+    fs.writeFileSync(path.join(dir, 'words.js'), SHOW_WORDS);
     for (const mode of ['strict', 'basic'] as const) {
       expect((await new SandboxExecutor({ cwd: dir, mode }).execute(command)).stdout).toBe(expected);
     }
@@ -104,7 +112,9 @@ describe('sandbox command filter', () => {
     expect(stdout).not.toContain('host-value');
     expect(stdout).toContain('allowed-value');
     expect(stdout).toContain('GIVEN=explicit');
-    expect(stdout).toContain(`PATH=${saved.PATH}`);
+    // The `env` of Git for Windows writes the folders its own way: /c/Windows.
+    if (process.platform === 'win32') expect(stdout).toMatch(/^PATH=./im);
+    else expect(stdout).toContain(`PATH=${saved.PATH}`);
   });
 
   it('ends at the time limit, with everything the command started', async () => {

@@ -13,6 +13,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { tool } from '../decorator';
 import { hasSandboxCredentials, runInSandbox } from '../builtins/code-execution';
+import { pythonProgram } from '../../utils/python-program';
 import { runProcess } from './run-process';
 import { fields } from './workspace';
 
@@ -175,7 +176,7 @@ print(json.dumps(answer))
 `;
 
 export function pythonTools() {
-  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const python = pythonProgram();
 
   /** Run one action of PROGRAM in an empty folder. Resolves to undefined when it ran out of time. */
   const run = async (request: { action: string; code: string; [key: string]: unknown }, seconds: number, signal?: AbortSignal) => {
