@@ -1,8 +1,10 @@
 /**
  * N8N Integration - Webhook triggers and workflow export for n8n
  */
-import { requireBindToken, tokenMatches } from '../../utils/bind-guard';
+import { redactError } from '../../observability/redact';
+import { isLoopbackRequest, requireBindToken, tokenMatches } from '../../utils/bind-guard';
 import { setHidden } from '../../utils/hidden';
+import { jsonResponse, readAnyJsonBody, toNodeHandler } from '../../utils/web-server';
 
 export interface N8NConfig {
   baseUrl?: string;
@@ -297,7 +299,11 @@ return input;
   /**
    * Create a webhook listener (for local development). Binds 127.0.0.1 by
    * default; a non-loopback `host` requires `token`, which every request must
-   * send as `Authorization: Bearer <token>` or `X-Auth-Token`.
+   * send as `Authorization: Bearer <token>` or `X-Auth-Token`. Without a token
+   * it answers only requests that call it by a name of this machine, such as
+   * `localhost`, and no web page of another site. A body may have 10 MB.
+   * When `handler` throws, the caller gets a 500 and the log the reason: return
+   * what the caller should read.
    */
   async createWebhookListener(
     port: number,
@@ -311,7 +317,24 @@ return input;
     });
     const http = await import('http');
 
+    const answer = toNodeHandler(async (request) => {
+      const payload: N8NWebhookPayload = await readAnyJsonBody(request);
+      try {
+        // A step of n8n takes an object, so a handler that returns nothing answers `{}`.
+        const result = JSON.stringify(await handler(payload)) ?? '{}';
+        return new Response(result, { headers: { 'Content-Type': 'application/json' } });
+      } catch (error) {
+        console.error('N8N webhook listener: the handler failed:', redactError(error));
+        return jsonResponse({ error: 'Internal server error' }, 500);
+      }
+    });
     const server = http.createServer((req, res) => {
+      if (!token && !isLoopbackRequest(req)) {
+        res.writeHead(403);
+        res.end('Refused: without a token this listener answers only localhost. '
+          + 'Pass { token } to createWebhookListener() and send it as Authorization: Bearer <token>.');
+        return;
+      }
       if (req.method !== 'POST') {
         res.writeHead(405);
         res.end('Method not allowed');
@@ -323,23 +346,7 @@ return input;
         res.end('Unauthorized');
         return;
       }
-
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      const answer = async () => {
-        try {
-          const payload = JSON.parse(body) as N8NWebhookPayload;
-          // Before the headers: a result that is no JSON has to become the 500 below.
-          // `{}` for a handler that returns nothing: a step of n8n gives an object, never `null`.
-          const result = JSON.stringify(await handler(payload)) ?? '{}';
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(result);
-        } catch (error: any) {
-          res.writeHead(500);
-          res.end(JSON.stringify({ error: error?.message ?? String(error) }));
-        }
-      };
-      req.on('end', () => void answer());
+      void answer(req, res);
     });
 
     server.listen(port, host);

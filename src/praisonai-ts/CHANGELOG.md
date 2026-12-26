@@ -2,10 +2,11 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.15.0 (unreleased)
 
-### Fixed
-
+- `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
 - These failures no longer end the program. They are logged, and the work goes on: a callback
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic

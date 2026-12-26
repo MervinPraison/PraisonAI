@@ -35,7 +35,7 @@ const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
 test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
-function makeFetch(calls) {
+function makeFetch(calls, { root = '/project' } = {}) {
   return async (url, opts = {}) => {
     calls.push(`${opts.method || 'GET'} ${String(url).replace(`http://127.0.0.1:${PORT}`, '')}`);
     const u = String(url);
@@ -48,7 +48,7 @@ function makeFetch(calls) {
       : u.includes('/workspace/list') ? { ok: true, path: '', entries: [
           { name: 'README.md', path: 'README.md', dir: false }] }
       : u.includes('/workspace/preview') ? { ok: true, text: '<b>example</b>' }
-      : u.includes('/workspace') ? { ok: true, root: '/project' }
+      : u.includes('/workspace') ? { ok: true, root: opts.method === 'POST' ? '/project' : root }
       : u.includes('/logs')   ? { lines: ['12:00:00  turn start'] }
       : u.includes('/search') ? { hits: [{ id: 'c1', title: 'Hi', snippet: 'hi' }] }
       : u.includes('/mcp')    ? { servers: [{ name: 'fs', command: 'npx x', enabled: false }] }
@@ -59,13 +59,14 @@ function makeFetch(calls) {
   };
 }
 
-async function boot() {
+async function boot({ root, terminal = async () => null } = {}) {
   const calls = [];
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously', resources: 'usable', url: ORIGIN + '/',
     beforeParse(w) {
-      w.__TAURI__ = { core: { invoke: async () => ({ state: 'ready', port: PORT, python: '/py' }) } };
-      w.fetch = makeFetch(calls);
+      w.__TAURI__ = { core: { invoke: async (cmd, args) => cmd === 'open_workspace_terminal'
+        ? terminal(args) : { state: 'ready', port: PORT, python: '/py' } } };
+      w.fetch = makeFetch(calls, { root });
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       w.navigator.clipboard = { writeText: async () => {} };
       w.confirm = () => true;
@@ -128,6 +129,46 @@ test('workspace previews a file as text and inserts the selected preview', async
   click(doc.getElementById('wsInsert'));
   assert.ok(doc.getElementById('p').value.includes('<b>example</b>'));
   assert.ok(calls.includes('GET /workspace/preview?path=README.md'));
+});
+
+test('the terminal button waits for a folder, then asks the shell for a terminal', async (t) => {
+  const opened = [];
+  const { doc, window } = await boot({ root: '', terminal: async (args) => { opened.push(args); } });
+  t.after(() => window.close());
+  const button = doc.getElementById('wsTerminal');
+  assert.equal(button.textContent, 'Open terminal here');
+  assert.equal(button.disabled, true, 'enabled before the pane was opened');
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  assert.equal(button.disabled, true, 'enabled without a folder');
+  button.click();
+  await settle();
+  assert.equal(opened.length, 0, 'a disabled button opened a terminal');
+
+  click(doc.getElementById('wsOpen'));
+  await settle();
+  doc.querySelector('.confirm-back .txt').value = '/project';
+  click(doc.querySelector('.confirm-back .ok'));
+  await settle();
+  assert.equal(button.disabled, false, 'still disabled with a folder open');
+  assert.equal(opened.length, 0, 'opening a folder must not open a terminal');
+  button.click();
+  await settle();
+  // The page passes no path: the shell reads the folder itself.
+  assert.deepEqual(opened, [undefined]);
+});
+
+test('a terminal that cannot be opened is reported', async (t) => {
+  // A Rust `Err(String)` rejects with a plain string.
+  const { doc, window } = await boot({ terminal: () => Promise.reject('No terminal program was found.') });
+  t.after(() => window.close());
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  const button = doc.getElementById('wsTerminal');
+  assert.equal(button.disabled, false, 'disabled although a folder was open already');
+  button.click();
+  await settle();
+  assert.equal(doc.getElementById('toast').textContent, 'No terminal program was found.');
 });
 
 test('Tools button toggles its own state', async () => {
