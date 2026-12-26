@@ -48,10 +48,12 @@ _RECOVERY_NOT_APPLIED = object()
 
 _turns_lock = threading.Lock()
 
-# Per-turn loop guard: ``[agent, LoopGuard | None]`` bound by ``_enter_turn``. Copied
-# into tool worker threads with the context, so each turn has its own counters and
-# overlapping turns on a shared agent never exhaust each other's limits.
+# Per-turn loop state: ``[agent, LoopGuard | None, loop detector window]`` bound by
+# ``_enter_turn``. Copied into tool worker threads with the context, so each turn has its
+# own counters and overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
+# ``(agent, window)`` while an autonomous run is in a turn: its iterations share one window.
+_run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=None)
 
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
@@ -414,7 +416,8 @@ def _enter_turn(agent, cancel):
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None]), limit
+    slot = [agent, None, _new_loop_window(agent)]
+    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
 def _exit_turn(agent, ctx_token):
@@ -448,6 +451,28 @@ def _current_turn_loop_guard(agent):
             from ..escalation.loop_guard import LoopGuard
             slot[1] = LoopGuard(agent._loop_guard.config)
         return slot[1]
+
+
+def _new_loop_window(agent):
+    """The loop detector window for a new turn: ``agent``'s autonomous run's, else an empty one."""
+    run = _run_loop_window.get()
+    return run[1] if run is not None and run[0] is agent else []
+
+
+def _current_turn_loop_window(agent):
+    """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
+    slot = _turn_loop_guard.get()
+    return slot[2] if slot is not None and slot[0] is agent else None
+
+
+@contextlib.contextmanager
+def _loop_window_scope(agent, window):
+    """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
+    token = _run_loop_window.set((agent, window))
+    try:
+        yield
+    finally:
+        _run_loop_window.reset(token)
 
 
 def _redacted(exc):
@@ -7633,7 +7658,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter

@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -557,12 +557,17 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         that name+args+result-hash fingerprinting actually runs in the tool loop.
         A polling tool returning changing output is NOT flagged (streak breaks on
         result-hash change); a genuinely stuck repeat or A->B->A->B oscillation is.
+
+        Inside a chat turn, the history is that turn's own window (the run's in
+        an autonomous run), so repeats across a long conversation do not add up.
         """
         if self._loop_detector_config is None:
             from .loop_detection import LoopDetectionConfig
             self._loop_detector_config = LoopDetectionConfig(enabled=True)
             self._loop_detector_history = []
-        return self._loop_detector_history, self._loop_detector_config
+        from .chat_mixin import _current_turn_loop_window
+        window = _current_turn_loop_window(self)
+        return (window if window is not None else self._loop_detector_history), self._loop_detector_config
     
     @classmethod
     def _configure_logging(cls):
@@ -4291,7 +4296,8 @@ Summary:"""
         self._reset_doom_loop()
         # Clear any stale loop-warning latch/nudge from a previous run.
         self._reset_loop_warnings()
-        
+        loop_calls = []  # the tool-loop window all iterations of this run share
+
         # Autonomy callbacks for CLI/UI visibility, as run_autonomous emits them.
         from ..main import execute_callback
 
@@ -4340,7 +4346,8 @@ Summary:"""
                 # Reset the per-turn warning latch and inject any queued nudge.
                 turn_prompt = self._consume_self_correction(prompt)
                 try:
-                    with _deadline_scope(timeout_seconds and timeout_seconds - (time_module.time() - start_time)):
+                    with _deadline_scope(timeout_seconds and timeout_seconds - (time_module.time() - start_time)), \
+                            _loop_window_scope(self, loop_calls):
                         response = await self.achat(turn_prompt)
                 except Exception as e:
                     # The run deadline or max_execution_time cancels an overrunning turn; report
@@ -4621,8 +4628,8 @@ Summary:"""
                 
                 # Clear context between iterations if enabled
                 if effective_clear_context:
-                    # One run, so a tool loop that spans iterations must still
-                    # be caught: keep the loop window clear_history() resets.
+                    # Same run, not a new conversation: keep the agent's own loop
+                    # window, which clear_history() resets. The turns use loop_calls.
                     loop_window = list(self._loop_detector_history or [])
                     self.clear_history()
                     if loop_window and self._loop_detector_history is not None:
