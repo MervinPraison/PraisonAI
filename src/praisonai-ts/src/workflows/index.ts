@@ -1349,14 +1349,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
     // Python: a list runs in order, once per round.
     const steps: FlowStep[] = Array.isArray(repeatStep.step) ? repeatStep.step : [repeatStep.step];
 
+    let cached = false;
     for (let i = 0; i < maxIterations; i++) {
-      if (i > 0 && delayMs > 0) await wait(delayMs, context.signal);
+      if (i > 0 && delayMs > 0 && !cached) await wait(delayMs, context.signal);
       const outcome = await this.executeSequence(steps, current, context, depth + 1, state);
       results.push(...outcome.results);
       if (outcome.error !== undefined && error === undefined) error = outcome.error;
       if (outcome.stop) {
         return { output: outcome.output, results, stop: true, paused: outcome.paused, passthrough: false, error };
       }
+      cached = outcome.results.length > 0 && outcome.results.every((result) => result.cached);
       current = outcome.output;
       const text = textOf(current);
       allResults.push(text);

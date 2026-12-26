@@ -382,6 +382,20 @@ it('a variable that a step changed in place is what it was when the same flow go
   expect(notes).toEqual([]);
 });
 
+it('a repeat does not wait again after a round that comes from the cache', async () => {
+  const steps = () => [new Repeat(step('poll', () => 'none'), { maxIterations: 3, delayMs: 7 }), pause({ name: 'check' })];
+  const waits = () => timer.mock.calls.filter(([, ms]) => ms === 7).length;
+  const timer = jest.spyOn(globalThis, 'setTimeout');
+  try {
+    await flowOf(steps()).run('x');
+    expect(waits()).toBe(2);
+    await flowOf(steps()).answer('yes', 'x');
+    expect(waits()).toBe(2);
+  } finally {
+    timer.mockRestore();
+  }
+});
+
 it('an agent knows after the pause what it said before it', async () => {
   const asked: string[][] = [];
   const steps = () => {
