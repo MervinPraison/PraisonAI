@@ -355,9 +355,16 @@ class RemoteMCPTool:
         if self.server_url:
             # Checked here: the session's loop runs in another thread, without the policy
             from urllib.parse import urlsplit
-            from ..tools.url_safety import check_egress_host, egress_policy_active
+            from ..tools.url_safety import EgressBlockedError, check_egress_host, egress_policy_active
             if egress_policy_active():
-                check_egress_host(urlsplit(self.server_url).hostname or "", purpose="mcp")
+                try:
+                    host = urlsplit(self.server_url).hostname
+                except ValueError:  # its text repeats parts of the URL, so it is not passed on
+                    host = None
+                if not host:
+                    raise EgressBlockedError(
+                        f"Host of the MCP server of '{self.name}' is unknown, so the egress policy cannot check it.")
+                check_egress_host(host, purpose="mcp")
 
         self._logger.debug(f"Tool {self.name} called with args: {kwargs}")
 
