@@ -41,6 +41,17 @@ _ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
 
 
+def _mongo_vector_documents(collection, pipeline):
+    """Fall back to text when MongoDB rejects the vector query."""
+    from pymongo.errors import OperationFailure
+
+    try:
+        return list(collection.aggregate(pipeline))
+    except OperationFailure as exc:
+        logger.warning("MongoDB vector search failed (%s); falling back to text search", type(exc).__name__)
+        return []
+
+
 class Memory(MemoryCoreMixin):
     """
     A single-file memory manager covering:
@@ -366,8 +377,19 @@ class Memory(MemoryCoreMixin):
             return {
                 "verbose": base_config.get("verbose", 0)
             }
-        elif provider_name in ["mem0", "chroma", "mongodb"]:
-            # Factory-based adapters accept full config
+        elif provider_name in ["mem0", "mongodb", "dakera"]:
+            # These adapters read their own keys (connection_string, api_key,
+            # url, ...) from a nested "config". MemoryConfig(config={...}) puts
+            # the same keys next to "provider", so collect them from there.
+            if "config" not in base_config:
+                own = {
+                    key: value for key, value in self.cfg.items()
+                    if key not in base_config and key not in ("provider", "db_path", "learn")
+                }
+                if own:
+                    base_config["config"] = own
+            return base_config
+        elif provider_name == "chroma":
             return base_config
         else:
             # Default: return base config and let adapter handle filtering
@@ -913,7 +935,7 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_recall_rows(**search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
             if min_quality > 0:
                 filtered = [
@@ -958,7 +980,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_short_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_short_term, pipeline):
                             results.append({
                                 "id": str(doc["_id"]),
                                 "text": doc["content"],
@@ -1279,7 +1301,7 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_recall_rows(**search_params)
             # Filter by quality
             filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
@@ -1317,7 +1339,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_long_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_long_term, pipeline):
                             text = doc["content"]
                             # Add memory record citation
                             if "(Memory record:" not in text:
@@ -2689,6 +2711,13 @@ class Memory(MemoryCoreMixin):
         """Ensure connections are closed when leaving a context manager block."""
         self.close_connections()
     
+    def _mem0_recall_rows(self, **search_params) -> List[Dict[str, Any]]:
+        """Unwrap Mem0's search envelope for the SDK's filtered recall methods."""
+        response = self._safe_mem0_search(self.mem0_client, **search_params)
+        if isinstance(response, dict):
+            return response.get("results") or []
+        return response
+
     def _safe_mem0_search(self, mem0_client, **kwargs):
         """
         Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.

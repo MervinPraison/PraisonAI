@@ -31,6 +31,7 @@ Usage:
     )
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
 from typing import Dict, List, Any, Optional, Callable, Tuple, Union, FrozenSet, TYPE_CHECKING
@@ -298,6 +299,13 @@ class MemoryConfig:
     def __post_init__(self):
         # Reject a backend we cannot provide instead of substituting another.
         self.backend = validate_memory_backend(self.backend)
+        # Agent copies ``config`` with dict(), which also takes a list of pairs.
+        # Config files are checked by key, so only a mapping is accepted.
+        if self.config and not isinstance(self.config, Mapping):
+            raise TypeError(
+                "MemoryConfig.config must be a dict of provider settings, "
+                f"not {type(self.config).__name__}."
+            )
         # Fail fast on a non-adapter ``db``. The memory bridge drives this object
         # through the ``DbAdapter`` lifecycle hooks
         # (``on_agent_start``/``on_user_message``/``on_agent_message``). A bare
