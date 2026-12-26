@@ -1125,6 +1125,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {safe_log_message(e)}")
+                    if ack_ctx:
+                        await self._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     await update.message.reply_text(failure_reply_text(e))
                 finally:
                     # Inbound media is cached to temp files for this turn only;

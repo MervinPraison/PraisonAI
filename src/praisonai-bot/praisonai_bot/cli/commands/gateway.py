@@ -1118,6 +1118,9 @@ def _render_probe_results(results: dict, json_output: bool = False) -> bool:
         else:
             detail = getattr(r, "error", None) or "unknown error"
         print(f"{name:<12} {mark}  {detail}")
+        # Advisory only: a warning never changes the verdict or the exit code.
+        for warning in (getattr(r, "details", None) or {}).get("warnings") or []:
+            print(f"  ⚠ {warning}")
 
     return all_ok
 

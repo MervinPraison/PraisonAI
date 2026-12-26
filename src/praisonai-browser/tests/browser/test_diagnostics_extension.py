@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("aiohttp")
 
-from praisonai_browser.diagnostics import DiagnosticStatus, check_extension_loaded
+from praisonai_browser.diagnostics import DiagnosticStatus, check_bridge_server, check_extension_loaded
 
 
 class _CM:
@@ -21,17 +21,33 @@ class _CM:
         return False
 
 
-def _status(targets):
+def _run(check, body):
     resp = MagicMock(status=200)
 
     async def _json():
-        return targets
+        return body
 
     resp.json = _json
     session = MagicMock()
     session.get = lambda *a, **k: _CM(resp)
     with patch("aiohttp.ClientSession", lambda: _CM(session)):
-        return asyncio.run(check_extension_loaded()).status
+        return asyncio.run(check())
+
+
+def _status(targets):
+    return _run(check_extension_loaded, targets).status
+
+
+@pytest.mark.parametrize("health, state", [
+    ({"connections": 1, "extension_connections": 0, "extensions": []}, "none"),
+    ({"extension_connections": 1, "extensions": [{"compatibility": "incompatible"}]}, "incompatible"),
+    ({"connections": 1}, "unverified"),
+    ({"extension_connections": 1, "extensions": [{"compatibility": "compatible"}]}, "compatible"),
+])
+def test_bridge_check_reports_extension_state(health, state):
+    result = _run(check_bridge_server, health)
+    assert result.status == DiagnosticStatus.PASS
+    assert result.details["extension_state"] == state
 
 
 @pytest.mark.parametrize("target", [

@@ -44,6 +44,7 @@ from ._model_override import (
 )
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
+from ._turn_outcome import answer_or_raise, may_repeat, recorded_turn
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -232,6 +233,13 @@ def strip_leading_timestamps(content: str) -> str:
     if not content:
         return content
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
+
+
+def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
+    """The error of a run over its limit, which remembers whether a tool had started."""
+    error = BotRunTimeout(f"Agent run timed out after {seconds}s")
+    error._turn_used_tools = any(t["tools"] for turns in record for t in turns or ())
+    return error
 
 
 class BotRunTimeout(Exception):
@@ -490,6 +498,9 @@ class BotSessionManager:
         # (model + optional provider/base_url), never bare strings, so a switch
         # can rebuild the client instead of only renaming the model.
         self._model_overrides: dict[str, ModelOverride] = {}
+        # Switches for the next turn only (/model --once), same keys. chat()
+        # pops them; they are never persisted.
+        self._model_override_once: dict[str, ModelOverride] = {}
         # Rebuilt clients for active overrides, per (agent, storage_key), so a
         # warm shared agent builds one client per switch instead of one per
         # turn. Restored/never leaked across users by chat()'s finally block.
@@ -965,8 +976,8 @@ class BotSessionManager:
     # in a rebuilt client when the provider/endpoint changed, and restores the
     # shared agent afterwards. The non-secret parts are written through the
     # session store's existing metadata surface so a gateway restart keeps the
-    # switch; the API key is re-resolved from the agent/environment, never
-    # stored.
+    # switch (except a --once switch, which stays in memory); the API key is
+    # re-resolved from the agent/environment, never stored.
 
     def _remember_agent_config(self, agent: Agent) -> None:
         """Capture the agent's unchanged configured LLM settings."""
@@ -1017,8 +1028,12 @@ class BotSessionManager:
         override: Any,
         *,
         agent: Agent | None = None,
+        once: bool = False,
     ) -> tuple[ModelOverride, bool]:
         """Store a runtime model switch and persist its non-secret parts.
+
+        With *once* the switch applies to the next turn only: it stays in
+        memory and leaves a saved switch untouched.
 
         When *agent* is given the switch is validated (and its client built)
         up front, so an unusable provider/base_url fails at the command rather
@@ -1038,7 +1053,11 @@ class BotSessionManager:
                     agent, storage_key, resolved, kind, client,
                     settings_key=getattr(view, "_snapshot_key", None),
                 )
+        if once:
+            self._model_override_once[storage_key] = resolved
+            return resolved, False
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             self._model_overrides[storage_key] = resolved
             self._mark_model_override_loaded(storage_key)
             persisted = self._persist_model_override(storage_key, resolved)
@@ -1101,6 +1120,7 @@ class BotSessionManager:
         """
         storage_key = self._storage_key(user_id)
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             override = self._model_overrides.pop(storage_key, None)
             if (
                 override is None
@@ -1895,8 +1915,10 @@ class BotSessionManager:
                             them. Ephemeral per-turn (never persisted to history).
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
-        ``agent.chat()`` raises, the failing message is persisted to
-        the dead-letter queue **before** the exception is re-raised.
+        the turn fails, also with a model call that the provider rejects,
+        the message is persisted to the dead-letter queue **before** the
+        exception is raised. Not kept: a turn that was stopped, ran out of
+        time or had run a tool, because a replay would repeat it.
         This makes the error visible to the caller (so the bot adapter
         can log / show the user a friendly message) while preserving
         the message for later replay.
@@ -2338,14 +2360,21 @@ class BotSessionManager:
                             # installs a rebuilt client; a model-only switch
                             # invalidates the cached dispatcher so the next turn
                             # rebuilds against the new name (Issue #7486).
-                            _override = self.get_model_override(user_id)
-                            if _override is not None and route:
+                            # A one-time switch (/model --once) is taken here, so
+                            # exactly one turn uses it even if that turn fails.
+                            _override = None
+                            for _candidate in (
+                                self._model_override_once.pop(storage_key, None),
+                                self.get_model_override(user_id),
+                            ):
+                                if _candidate is None:
+                                    continue
                                 # A per_chat/group transcript is shared across
                                 # participants: only let an override keep the
                                 # approved connection (model-only) or a trusted
                                 # operator-approved endpoint receive it.
-                                if not override_allowed_in_shared_session(
-                                    self._configured_agent_view(agent), _override
+                                if route and not override_allowed_in_shared_session(
+                                    self._configured_agent_view(agent), _candidate
                                 ):
                                     logger.warning(
                                         "Skipping model override for shared session %s: "
@@ -2353,7 +2382,9 @@ class BotSessionManager:
                                         "this transcript",
                                         storage_key,
                                     )
-                                    _override = None
+                                    continue
+                                _override = _candidate
+                                break
                             if _override is not None:
                                 _restore_model = self._apply_model_override(
                                     agent, storage_key, _override
@@ -2435,19 +2466,29 @@ class BotSessionManager:
                                         astart_kwargs["attachments"] = attachments
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
+
+                                record: list = []
+
+                                async def stream_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
+                                        )
+
                                 try:
                                     response = await asyncio.wait_for(
-                                        agent.astart(turn_prompt, **astart_kwargs),
+                                        stream_call(),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                     if hasattr(response, "output"):
                                         response = response.output
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(
-                                        f"Agent run timed out after {self._run_timeout}s"
-                                    )
+                                    raise _run_timed_out(self._run_timeout, record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2492,8 +2533,16 @@ class BotSessionManager:
                                     )
                                 ):
                                     _chat_kwargs['attachments'] = attachments
-                                chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
-                                
+
+                                record: list = []
+
+                                def chat_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
+                                        )
+
                                 # Run with timeout and interruption support. Keep
                                 # the worker future shielded so a timeout/cancel
                                 # cannot orphan it while it still holds this
@@ -2507,10 +2556,12 @@ class BotSessionManager:
                                         asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                    raise _run_timed_out(self._run_timeout, record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -2526,8 +2577,8 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn that was stopped: its tools may have run.
-                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
+                            # and for a turn whose tools may have run.
+                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2746,8 +2797,8 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
-                if journal_key is not None and isinstance(e, InterruptedError):
-                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                if journal_key is not None and not may_repeat(e):
+                    # Its tools may have run: a redelivery must not repeat them.
                     try:
                         self._ingress_journal.complete(journal_key)
                     except Exception as error:
@@ -3529,6 +3580,9 @@ class BotSessionManager:
                     None, self._save_history, user_id, history
                 )
             return True
+        except asyncio.CancelledError:
+            logger.warning("A stop may have cut the save of a scheduled answer for %s", self._platform)
+            raise
         except Exception as e:
             logger.warning("_add_mirror_entry_async failed: %s", e)
             return False
@@ -3570,6 +3624,7 @@ class BotSessionManager:
                 else:
                     self._model_override_pending_clear.add(storage_key)
                 self._model_overrides.pop(storage_key, None)
+        self._model_override_once.clear()
         self._model_override_clients.clear()
         return count
 

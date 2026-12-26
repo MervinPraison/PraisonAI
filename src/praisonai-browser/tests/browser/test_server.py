@@ -208,9 +208,9 @@ class TestStartSession:
         server = BrowserServer()
         conn = ClientConnection(websocket=Mock(), is_cli=True)
         # An available extension connection is required to accept the session
-        ext = ClientConnection(websocket=AsyncMock())
+        ext = ClientConnection(websocket=AsyncMock(), is_extension=True)
         server._connections["ext"] = ext
-        
+
         message = {
             "type": "start_session",
             "goal": "Find restaurants",
@@ -236,9 +236,9 @@ class TestStartSession:
         
         server = BrowserServer()
         conn = ClientConnection(websocket=Mock(), is_cli=True)
-        ext = ClientConnection(websocket=AsyncMock())
+        ext = ClientConnection(websocket=AsyncMock(), is_extension=True)
         server._connections["ext"] = ext
-        
+
         await server._handle_start_session(
             {"type": "start_session", "goal": "Test"},
             conn
@@ -326,7 +326,7 @@ class TestStartSession:
         
         server = BrowserServer()
         # The extension itself is the caller and the only connection.
-        ext = ClientConnection(websocket=AsyncMock(), is_cli=False)
+        ext = ClientConnection(websocket=AsyncMock(), is_extension=True)
         server._connections["ext"] = ext
         
         response = await server._handle_start_session(
@@ -336,11 +336,9 @@ class TestStartSession:
         
         assert response["type"] == "status"
         assert response["status"] == "running"
-        assert response.get("start_automation_sent") is True
-        # The delivery loop claims the extension connection.
+        # The side panel claims its own connection and runs the goal itself.
         assert ext.session_id is not None
-        ext.websocket.send_json.assert_awaited()
-        
+
         if server._sessions:
             server._sessions.close()
     
@@ -602,3 +600,131 @@ class TestRegisterRole:
             )
             assert response["code"] == "INVALID_ROLE"
         assert not conn.is_extension and not conn.is_cli
+
+
+COMPATIBLE = {"protocol": 1, "version": "1.4.0", "commands": ["start_automation"]}
+INCOMPATIBLE = {"protocol": 2, "version": "2.0.0", "commands": ["start_automation"]}
+
+
+class TestExtensionCompatibility:
+    """An extension states its protocol and commands when it registers (#8473)."""
+
+    @staticmethod
+    def _server(**clients):
+        """A bridge with these clients; sessions stay off the disk."""
+        from praisonai_browser.server import BrowserServer, ClientConnection
+
+        server = BrowserServer()
+        server._sessions = Mock()
+        server._sessions.create_session.return_value = {"session_id": "s1"}
+        for name, flags in clients.items():
+            server._connections[name] = ClientConnection(websocket=AsyncMock(), **flags)
+        return server, server._connections
+
+    @staticmethod
+    def _register(server, conn, **fields):
+        return server._handle_register({"type": "register", "client": "extension", **fields}, conn)
+
+    @pytest.mark.parametrize("fields, state", [
+        (COMPATIBLE, "compatible"),
+        ({**COMPATIBLE, "commands": ["other", "start_automation"]}, "compatible"),
+        (INCOMPATIBLE, "incompatible"),
+        ({"protocol": 1, "commands": ["other"]}, "incompatible"),
+        ({"protocol": 1}, "incompatible"),
+    ])
+    def test_register_with_protocol_reports_compatibility(self, fields, state):
+        server, conns = self._server(ext={"is_extension": True})
+        assert self._register(server, conns["ext"], **fields) == {
+            "type": "status", "status": "registered", "role": "extension",
+            "protocol": 1, "compatibility": state,
+        }
+        assert conns["ext"].compatibility == state
+
+    @pytest.mark.parametrize("protocol", [None, "1", True, 1.0, [1], {}])
+    def test_register_without_a_usable_protocol_is_unverified(self, protocol):
+        server, conns = self._server(ext={"is_extension": True})
+        reply = self._register(server, conns["ext"], protocol=protocol, commands=["start_automation"])
+        assert reply == {"type": "status", "status": "registered", "role": "extension"}
+        assert conns["ext"].compatibility == "unverified"
+
+    def test_malformed_version_and_commands_are_ignored(self):
+        server, conns = self._server(ext={"is_extension": True})
+        ext = conns["ext"]
+        self._register(server, ext, protocol=1, version="x" * 33, commands=["start_automation", 5, None, "y" * 65])
+        assert (ext.version, ext.commands) == (None, ("start_automation",))
+        for commands in ("start_automation", {"start_automation": 1}, ["start_automation"] * 51):
+            self._register(server, ext, protocol=1, version=7, commands=commands)
+            assert (ext.version, ext.commands, ext.compatibility) == (None, (), "incompatible")
+        self._register(server, ext, version="\ud800")  # /health could not encode it
+        assert (ext.version, ext.compatibility) == (None, "unverified")
+        commands = ["start_automation"] + ["y" * 64] * 49
+        self._register(server, ext, protocol=1, version="x" * 32, commands=commands)
+        assert (ext.version, ext.commands) == ("x" * 32, tuple(commands))
+
+    @pytest.mark.asyncio
+    async def test_health_lists_extensions_without_private_data(self):
+        server, conns = self._server(
+            cli={"is_cli": True}, page={}, old={"is_extension": True, "session_id": "s0"},
+            new={"is_extension": True}, wrong={"is_extension": True},
+        )
+        self._register(server, conns["new"], **COMPATIBLE)
+        self._register(server, conns["wrong"], **INCOMPATIBLE)
+        health = next(
+            r.endpoint for r in server._get_app().routes if getattr(r, "path", None) == "/health"
+        )
+        data = await health()
+        assert data["extension_connections"] == 3
+        assert data["extensions"] == [
+            {"version": None, "protocol": None, "compatibility": "unverified"},
+            {"version": "1.4.0", "protocol": 1, "compatibility": "compatible"},
+            {"version": "2.0.0", "protocol": 2, "compatibility": "incompatible"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_web_page_is_never_chosen(self):
+        """An allowed web page is neither a CLI nor an extension."""
+        goal = {"type": "start_session", "goal": "Test"}
+        server, conns = self._server(page={}, cli={"is_cli": True})
+        for caller in ("cli", "page"):
+            response = await server._handle_start_session(goal, conns[caller])
+            assert response["code"] == "NO_EXTENSION"
+
+        for caller in ("cli", "page"):
+            server, conns = self._server(page={}, cli={"is_cli": True}, ext={"is_extension": True})
+            response = await server._handle_start_session(goal, conns[caller])
+            assert response["start_automation_sent"] is True
+            conns["ext"].websocket.send_json.assert_awaited_once()
+            conns["page"].websocket.send_json.assert_not_awaited()
+            assert conns[caller].session_id == "s1"  # so it gets the progress messages
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller", ["cli", "wrong"])
+    async def test_incompatible_extension_is_refused(self, caller):
+        server, conns = self._server(cli={"is_cli": True}, wrong={"is_extension": True})
+        self._register(server, conns["wrong"], **INCOMPATIBLE)
+        response = await server._handle_start_session(
+            {"type": "start_session", "goal": "Test"}, conns[caller]
+        )
+        assert (response["type"], response["code"]) == ("error", "EXTENSION_INCOMPATIBLE")
+        assert "protocol 2" in response["error"] and "protocol 1" in response["error"]
+        assert "--engine cdp" in response["error"]
+        assert not server._agents and conns["cli"].session_id is None
+        server._sessions.create_session.assert_not_called()
+        conns["wrong"].websocket.send_json.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_usable_extension_is_chosen_over_an_incompatible_one(self):
+        goal = {"type": "start_session", "goal": "Test"}
+        for fields in (COMPATIBLE, {}):
+            server, conns = self._server(
+                cli={"is_cli": True}, wrong={"is_extension": True}, ext={"is_extension": True},
+            )
+            self._register(server, conns["wrong"], **INCOMPATIBLE)
+            self._register(server, conns["ext"], **fields)
+            # The incompatible side panel cannot run its own goal either.
+            response = await server._handle_start_session(goal, conns["wrong"])
+            assert response["code"] == "EXTENSION_INCOMPATIBLE"
+            response = await server._handle_start_session(goal, conns["cli"])
+            assert response["start_automation_sent"] is True
+            conns["ext"].websocket.send_json.assert_awaited_once()
+            conns["wrong"].websocket.send_json.assert_not_awaited()

@@ -166,7 +166,7 @@ logger = logging.getLogger(__name__)
 _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
-from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
+from .unicode_utils import safe_log_message
 from .supervisor import ChannelState, ChannelSupervisor
 
 
@@ -9821,9 +9821,11 @@ class WebSocketGateway:
         # lost. Fall back to the row's ``target`` for any legacy payload written
         # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
+            origin = kept_origin(router, target, payload)
             return await router.deliver(
-                target,
+                "origin" if origin else target,
                 payload.get("text", ""),
+                origin,
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
@@ -9832,6 +9834,7 @@ class WebSocketGateway:
             )
 
         from praisonai_bot.bots._delivery import _annotate_recovered_payload
+        from praisonai_bot.scheduler._handoff import kept_origin
 
         # A send that a crash cut off may have arrived, so its repeat says so.
         await outbox.drain(
@@ -9844,9 +9847,10 @@ class WebSocketGateway:
 
         Channels are drained side by side, so a slow one holds up only itself.
         One that an earlier call still drains is skipped. The router logs failed
-        sends.
+        sends. A result that another process keeps for a channel this gateway
+        does not have, or has not started, is left alone, with all its attempts.
         """
-        from praisonai_bot.scheduler._handoff import outbox_path
+        from praisonai_bot.scheduler._handoff import kept_target, outbox_path
 
         def channel_of(row: Any) -> str:
             return row.target.split(":", 1)[0].lower()
@@ -9859,7 +9863,9 @@ class WebSocketGateway:
                 await self._drain_outbox(
                     outbox, router,
                     lambda row: channel_of(row) == channel
-                    and row.idempotency_key not in self._outbox_own_keys,
+                    and row.idempotency_key not in self._outbox_own_keys
+                    and (kept_target(row.payload) is None
+                         or getattr(self._resolve_channel_bot(channel), "is_running", False)),
                 )
             except Exception:
                 logger.exception("Could not send queued scheduled results to %s", channel)
@@ -12907,9 +12913,12 @@ class WebSocketGateway:
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
             except Exception as e:
+                from praisonai_bot.bots._failure import failure_reply_text
+
                 logger.error(f"Agent error in {name}: {safe_log_message(e)}")
-                user_error = extract_root_cause_from_error(str(e))
-                await update.message.reply_text(f"Error: {safe_error_message(user_error)}")
+                if ack_ctx:
+                    await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                await update.message.reply_text(failure_reply_text(e))
             finally:
                 if streamer is not None and streamer.is_streaming:
                     await streamer.abort()
