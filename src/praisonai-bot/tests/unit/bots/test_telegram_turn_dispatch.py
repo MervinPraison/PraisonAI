@@ -183,6 +183,26 @@ async def test_burst_runs_as_one_turn(start):
         await stop()
 
 
+@pytest.mark.parametrize("handlers", [False, True])  # they hold a burst at another place
+@pytest.mark.asyncio
+async def test_a_redelivered_message_does_not_take_a_new_one_down(start, handlers):
+    api, agent, stop = await start(debounce_ms=100)
+    agent.release.set()
+    if handlers:
+        api.bot.on_message(lambda message: None)
+    try:
+        api.say("one", "two")
+        answered = list(api.updates)
+        await api.until(lambda: api.sent)
+        for number, update in enumerate(answered):
+            api.say(f"new {number}")
+            api.updates.append(update)
+            await api.until(lambda: len(api.sent) == number + 2)
+        assert agent.calls == ["one\ntwo", "new 0", "new 1"]
+    finally:
+        await stop()
+
+
 @pytest.mark.asyncio
 async def test_each_message_of_a_burst_keeps_its_quote(start):
     api, agent, stop = await start(debounce_ms=100)

@@ -71,20 +71,53 @@ def test_two_quick_texts_give_one_turn(deliver):
     assert bot._session_mgr.prompts == ["hello\nworld"]
 
 
-@both_deliveries
-def test_a_redelivered_message_neither_runs_again_nor_hides_a_new_one(deliver):
+class _Agent:
+    def __init__(self, failures=0):
+        self.prompts, self.chat_history, self.tools = [], [], []
+        self.failures = failures
+
+    def chat(self, prompt, **kwargs):
+        self.prompts.append(prompt)
+        if len(self.prompts) <= self.failures:
+            raise RuntimeError("offline")
+        return "answer"
+
+
+def _bot_with_journal(agent):
     from praisonai_bot.bots._session import build_session_manager
 
-    class Agent:
-        prompts, chat_history, tools = [], [], []
-
-        def chat(self, prompt, **kwargs):
-            self.prompts.append(prompt)
-            return "answer"
-
     bot = _bot(debounce_ms=50)  # skip_waits does not pass over a wait beside a real turn
-    bot._agent = Agent()
+    bot._agent = agent
     bot._session_mgr = build_session_manager(bot.config, platform="whatsapp")
+    return bot
+
+
+@both_deliveries
+@pytest.mark.parametrize("again", ["one", "two"])
+def test_a_message_answered_before_a_restart_does_not_take_a_new_one_down(deliver, again):
+    agent = _Agent()
+    asyncio.run(deliver(_bot_with_journal(agent), _text("one"), _text("two")))
+    asyncio.run(deliver(_bot_with_journal(agent), _text("three"), _text(again)))
+    assert agent.prompts == ["one\ntwo", "three"]
+
+
+def test_a_burst_that_failed_may_run_again():
+    agent = _Agent(failures=1)
+    bot = _bot_with_journal(agent)
+
+    async def run():
+        await _separately(bot, _text("one"), _text("two"))
+        await _separately(bot, _text("two"))  # alone: "one" is still not answered
+        await _separately(bot, _text("one"), _text("two"))
+
+    asyncio.run(run())
+    assert agent.prompts == ["one\ntwo", "two", "one"]
+
+
+@both_deliveries
+def test_a_redelivered_message_neither_runs_again_nor_hides_a_new_one(deliver):
+    agent = _Agent()
+    bot = _bot_with_journal(agent)
 
     async def run():
         await deliver(bot, _text("one"), _text("two"), _text("one"))
@@ -92,7 +125,7 @@ def test_a_redelivered_message_neither_runs_again_nor_hides_a_new_one(deliver):
         await deliver(bot, _text("three"), _text("two"))
 
     asyncio.run(run())
-    assert Agent.prompts == ["one\ntwo", "three"]
+    assert agent.prompts == ["one\ntwo", "three"]
     assert bot.send_message.await_count == 2
 
 

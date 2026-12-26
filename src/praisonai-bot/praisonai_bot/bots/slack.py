@@ -80,7 +80,7 @@ from ._streaming import (
     DraftStreamer,
     build_streaming_config,
 )
-from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._ack import AckReactor
 from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
 from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
@@ -844,7 +844,12 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         text, has_media=bool(event.get("files"))
                     ):
                         key = (user_id, channel_id, event.get("thread_ts"))
-                        batch = await self._debouncer.debounce(key, text)
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, text,
+                            user_id=user_id, chat_id=str(channel_id),
+                            message_id=event.get("ts", ""),
+                            account=getattr(self.config, "account", "default"),
+                        )
                         if batch is None:
                             # Superseded by a later message in the same
                             # burst: that caller's single turn already

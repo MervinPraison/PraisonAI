@@ -58,7 +58,7 @@ from ._commands import (
 )
 from . import _automations
 from ._session import RESTART_NOTICE, BotSessionManager
-from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
+from ._debounce import ArrivalOrder, InboundDebouncer, join_burst, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
     resolve_album_window_ms,
@@ -807,10 +807,14 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         message.content, has_media=not update.message.text
                     )
                 ):
-                    batch = await self._debouncer.debounce(
-                        (message.sender.user_id if message.sender else "unknown",
-                         update.message.chat_id, message.thread_id, burst),
+                    sender_id = message.sender.user_id if message.sender else "unknown"
+                    batch = await join_burst(
+                        self._debouncer, self._session,
+                        (sender_id, update.message.chat_id, message.thread_id, burst),
                         message.content, item=message,
+                        user_id=sender_id, chat_id=str(update.message.chat_id or ""),
+                        message_id=str(update.message.message_id),
+                        account=getattr(self.config, "account", "default"),
                     )
                     if batch is None:
                         return
@@ -908,7 +912,12 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         has_media=bool(attachments) or _native_media,
                     ):
                         key = (user_id, chat_id, message.thread_id, burst)
-                        batch = await self._debouncer.debounce(key, message_text)
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, message_text,
+                            user_id=user_id, chat_id=str(chat_id),
+                            message_id=str(update.message.message_id),
+                            account=getattr(self.config, "account", "default"),
+                        )
                         if batch is None:
                             # Superseded by a later message in the same burst:
                             # that caller's single turn already carries this

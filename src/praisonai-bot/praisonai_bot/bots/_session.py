@@ -455,6 +455,8 @@ class BotSessionManager:
         # replay) yet lose the user's reply. Default False keeps the legacy
         # settle-on-agent-completion behaviour byte-for-byte unchanged.
         self._defer_journal_completion = defer_journal_completion
+        # The other messages of a debounced burst, by the entry of its last one.
+        self._burst_others: Dict[str, List[Dict[str, str]]] = {}
         # Run control for in-flight message handling
         self._run_control = run_control
         # Issue #3296: opt-in surfacing of *why* a turn ended. When True, a turn
@@ -1980,11 +1982,8 @@ class BotSessionManager:
             if _authority is not None:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
-                platform=self._platform or "unknown",
-                account=":".join(filter(None, (account or "default", self._bot_key))),
-                channel_id=chat_id or user_id,
-                message_id=message_id,
-                payload=payload
+                **self._journal_entry(user_id, chat_id, account, message_id),
+                payload=payload,
             )
             if journal_key is None:
                 # Duplicate message - restore the correlation id before the
@@ -2749,7 +2748,7 @@ class BotSessionManager:
                 if journal_key is not None and isinstance(e, InterruptedError):
                     # A stopped turn may have run its tools: a redelivery must not repeat them.
                     try:
-                        self._ingress_journal.complete(journal_key)
+                        self._complete_journal(journal_key)
                     except Exception as error:
                         logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
@@ -2772,7 +2771,7 @@ class BotSessionManager:
                     else:
                         # Legacy behaviour: mark complete on agent completion.
                         try:
-                            self._ingress_journal.complete(journal_key)
+                            self._complete_journal(journal_key)
                             self._last_journal_key = None
                         except Exception as e:
                             logger.warning("Failed to complete journal entry: %s", e)
@@ -3183,6 +3182,35 @@ class BotSessionManager:
             )
         return evicted
 
+    def _journal_entry(
+        self, user_id: str, chat_id: str, account: str, message_id: str
+    ) -> Dict[str, str]:
+        """What the ingress journal knows a message by."""
+        return {
+            "platform": self._platform or "unknown",
+            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "channel_id": chat_id or user_id,
+            "message_id": message_id,
+        }
+
+    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+        """Remember which messages the turn of *entry* answers besides its own."""
+        key = ":".join(entry.values())
+        self._burst_others.pop(key, None)
+        if others:
+            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            if len(self._burst_others) > 1024:
+                del self._burst_others[next(iter(self._burst_others))]
+
+    def _complete_journal(self, journal_key: str) -> None:
+        """Settle a turn's entry, and those of the messages that its burst joined."""
+        journal = self._ingress_journal
+        journal.complete(journal_key)
+        for other in self._burst_others.pop(journal_key.rpartition(":")[0], ()):
+            other_key = journal.receive(**other)
+            if other_key is not None:
+                journal.complete(other_key)
+
     def complete_last_journal_entry(
         self, journal_key: Optional[str] = None
     ) -> bool:
@@ -3210,7 +3238,7 @@ class BotSessionManager:
         if key is None:
             return False
         try:
-            self._ingress_journal.complete(key)
+            self._complete_journal(key)
         except Exception as e:
             logger.warning("Failed to complete journal entry: %s", e)
             return False

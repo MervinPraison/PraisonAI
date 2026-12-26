@@ -55,7 +55,7 @@ from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
-from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._outbound_resilience import OutboundResilienceMixin
 from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
@@ -979,6 +979,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     return await self._ack.ack(react_fn=_wa_react)
                 return None
 
+            held: List[str] = []
             try:
                 # Quoted before a burst is merged, so each message keeps its referent.
                 prompt = self._with_quote(bot_message, content)
@@ -986,7 +987,12 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     # Side by side: a slow reaction must not keep a text out of its burst.
                     ack_ctx, batch = await asyncio.gather(
                         _start_ack(),
-                        self._debouncer.debounce((sender_id,), prompt, item=(arrival, prompt)),
+                        join_burst(
+                            self._debouncer, self._session_mgr, (sender_id,), prompt,
+                            item=(arrival, prompt, msg_id),
+                            user_id=sender_id, chat_id=sender_id, message_id=msg_id,
+                            account=getattr(self.config, "account", "default"),
+                        ),
                     )
                     if batch is None:
                         # A later message of the burst carries this text in its turn.
@@ -994,7 +1000,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
                         return
                     # A slow message handler may have let a later text pass.
-                    prompt = "\n".join(text for _, text in sorted(batch.items))
+                    items = sorted(batch.items)
+                    prompt = "\n".join(text for _, text, _ in items)
+                    held = [held_id for *_, held_id in items]
                 else:
                     ack_ctx = await _start_ack()
                 response = await self._session_mgr.chat(
@@ -1018,6 +1026,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
             except Exception as e:
                 logger.error(f"Agent chat error: {e}")
+                # Like without debounce, a message delivered again after this may retry.
+                for held_id in held:
+                    self._held_ids.pop(held_id, None)
                 await self.send_message(sender_id, failure_reply_text(e))
             finally:
                 # Inbound media is cached to temp files for this turn only;

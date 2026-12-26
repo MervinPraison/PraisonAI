@@ -12742,7 +12742,7 @@ class WebSocketGateway:
                 # binds the core predicate when the installed core has it and a
                 # dependency-free mirror otherwise, so this handler cannot fail
                 # to import on an older core.
-                from praisonai_bot.bots._debounce import should_debounce_inbound
+                from praisonai_bot.bots._debounce import join_burst, should_debounce_inbound
 
                 # Media eligibility comes from the native update: this
                 # handler also serves voice/audio delegations whose
@@ -12769,7 +12769,11 @@ class WebSocketGateway:
                     # A reset starts a fresh window, even while the previous
                     # window for this topic is still waiting to flush.
                     key = (user_id, chat_id, thread_id, generation)
-                    batch = await bot._debouncer.debounce(key, message_text)
+                    batch = await join_burst(
+                        bot._debouncer, getattr(bot, "_session", None),
+                        key, message_text, user_id=user_id,
+                        **{k: _session_ids[k] for k in ("chat_id", "message_id", "account")},
+                    )
                     if batch is None:
                         # Superseded by a later message in the same burst:
                         # that caller's single turn already carries this
