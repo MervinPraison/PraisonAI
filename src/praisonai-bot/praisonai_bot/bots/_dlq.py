@@ -559,14 +559,28 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         try:
             # Read again: the row may have been sent since it was listed.
             with self._lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")  # one process at a time reads and takes the row
                 row = conn.execute(
                     "SELECT owner_until, COALESCE(owner_pid, 0) FROM outbound_entries WHERE id = ?", (row_id,)
                 ).fetchone()
-            claimed = row is not None and not self._sent_by_another_process(*row)
+                if row is not None and not self._sent_by_another_process(*row):
+                    conn.execute(
+                        "UPDATE outbound_entries SET owner_pid = ?, owner_until = ? WHERE id = ?",
+                        (os.getpid(), time.time() + _OWNER_TRUST_SECONDS, row_id),
+                    )
+                    claimed = True
         finally:
             if not claimed:
                 _sending.discard(key)
         return claimed
+
+    def _increment_attempts(self, entry_id: int) -> None:
+        """Count a failed resend and give the row up, so another process can take it."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE outbound_entries SET attempts = attempts + 1, owner_pid = 0 WHERE id = ?",
+                (entry_id,),
+            )
 
     @staticmethod
     def _sent_by_another_process(owner_until: float, owner_pid: int) -> bool:

@@ -356,6 +356,30 @@ class TestOutboundRowInFlight:
         assert dlq.size() == (0 if resent else 1)
 
     @pytest.mark.asyncio
+    async def test_a_resend_is_not_done_by_two_processes(self, monkeypatch, tmp_path):
+        from praisonai_bot.bots import _dlq
+        from praisonai_bot.gateway import port_utils
+
+        monkeypatch.setattr(port_utils, "is_process_running", lambda pid: True)
+        first, second = (_dlq.OutboundDLQ(path=tmp_path / "outbound.sqlite") for _ in range(2))
+        await first.enqueue_outbound(platform="slack", channel_id="C1", reply_text="answer", error="")
+        own_pid, sent = _dlq.os.getpid(), []
+
+        async def as_second_process():
+            with monkeypatch.context() as other:
+                other.setattr(_dlq, "_sending", set())
+                other.setattr(_dlq.os, "getpid", lambda: own_pid + 1)
+                return await self._replay(second)
+
+        async def fails(entry):
+            sent.append(await as_second_process())
+            return False
+
+        assert await first.replay(fails) == 0
+        assert sent == [[]]  # it was left alone during the resend
+        assert await as_second_process() == ["answer"]  # and is free after the failure
+
+    @pytest.mark.asyncio
     async def test_cancel_before_the_row_id_is_known_releases_the_row(self, tmp_path):
         import asyncio
 
