@@ -67,6 +67,8 @@ What changed in each release of the `praisonai` npm package.
     Windows line endings.
 - The offsets of a paragraph chunk select exactly its content.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
+- When a provider refuses a request and only says "Error", the message names the provider and the
+  status: "anthropic answered 429 and gave no reason."
 
 ## 1.14.0 (December 2026)
 
