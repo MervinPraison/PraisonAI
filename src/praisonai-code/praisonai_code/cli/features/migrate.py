@@ -1085,7 +1085,8 @@ def handle_migrate_command(args) -> int:
     
     source = getattr(args, "source", None)
     target = getattr(args, "target", None) or getattr(args, "output", None)
-    dry_run = getattr(args, "dry_run", True)
+    dry_run = getattr(args, "dry_run", None)
+    preview = dry_run is not False
     backup = getattr(args, "backup", True)
     source_format = getattr(args, "from_format", None)
     if source_format in ("auto", "yaml", "python"):
@@ -1105,30 +1106,32 @@ def handle_migrate_command(args) -> int:
     
     # Use AI-driven migration if requested
     if use_ai:
-        return _handle_ai_migration(console, source, target, dry_run, max_retries, llm)
+        return _handle_ai_migration(console, source, target, preview, max_retries, llm)
     
     # Determine if this is Python code or YAML config
     is_python = source.endswith(".py") or (os.path.isdir(source) and not source.endswith((".yaml", ".yml")))
     is_yaml = source.endswith((".yaml", ".yml"))
+    # An explicit output still saves converted YAML unless preview was requested.
+    config_target = None if dry_run else target
     
     if is_python or os.path.isdir(source):
         # Python code migration
-        return _handle_code_migration(console, source, target, dry_run, backup)
+        return _handle_code_migration(console, source, target, preview, backup)
     elif is_yaml:
         # YAML config migration
-        return _handle_config_migration(console, source, target, source_format, target_format)
+        return _handle_config_migration(console, source, config_target, source_format, target_format)
     else:
         # Try to detect
         try:
             with open(source, "r") as f:
                 content = f.read()
             if content.strip().startswith(("import ", "from ", "class ", "def ", "#")):
-                return _handle_code_migration(console, source, target, dry_run, backup)
+                return _handle_code_migration(console, source, target, preview, backup)
             else:
-                return _handle_config_migration(console, source, target, source_format, target_format)
+                return _handle_config_migration(console, source, config_target, source_format, target_format)
         except Exception:
             console.print("[yellow]Could not determine file type, trying config migration...[/yellow]")
-            return _handle_config_migration(console, source, target, source_format, target_format)
+            return _handle_config_migration(console, source, config_target, source_format, target_format)
 
 
 def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: bool, max_retries: int, llm: str) -> int:
@@ -1384,8 +1387,8 @@ def add_migrate_parser(subparsers) -> None:
     migrate_parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=True,
-        help="Preview changes without writing files (default)",
+        default=None,
+        help="Preview changes without writing files",
     )
     migrate_parser.add_argument(
         "--apply",
@@ -1433,8 +1436,8 @@ def add_migrate_parser(subparsers) -> None:
 
 def _migrate_command_wrapper(args) -> int:
     """Wrapper to handle --apply flag."""
-    # If --apply is set, disable dry_run
-    if getattr(args, "apply_changes", False):
+    # An explicit dry run takes precedence over --apply.
+    if getattr(args, "apply_changes", False) and getattr(args, "dry_run", None) is None:
         args.dry_run = False
     return handle_migrate_command(args)
 

@@ -59,12 +59,30 @@ def test_migrate_gets_its_path_and_options(tmp_path, monkeypatch):
     assert "from praisonaiagents import Agent" in Path("new.py").read_text()
 
 
-def test_migrate_converts_a_yaml_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("apply", [[], ["--apply"]])
+def test_migrate_converts_a_yaml_file(tmp_path, monkeypatch, apply):
     monkeypatch.chdir(tmp_path)
     Path("crew.yaml").write_text(yaml.safe_dump({
         "agents": [{"role": "Writer"}], "tasks": [{"description": "Write", "agent": "writer"}]}))
-    assert _migrate(monkeypatch, "crew.yaml", "--no-ai", "-o", "new.yaml") == 0
+    assert _migrate(monkeypatch, "crew.yaml", "--no-ai", "-o", "new.yaml", *apply) == 0
     assert yaml.safe_load(Path("new.yaml").read_text())["steps"][0]["action"] == "Write"
+
+
+@pytest.mark.parametrize("output_exists", [False, True])
+def test_migrate_yaml_dry_run_leaves_output_untouched(tmp_path, monkeypatch, capsys, output_exists):
+    monkeypatch.chdir(tmp_path)
+    Path("crew.yaml").write_text(yaml.safe_dump({
+        "agents": [{"role": "Writer"}], "tasks": [{"description": "Write", "agent": "writer"}]}))
+    output = Path("new.yaml")
+    if output_exists:
+        output.write_text("existing: true\n")
+
+    assert _migrate(monkeypatch, "crew.yaml", "--no-ai", "--dry-run", "-o", str(output)) == 0
+    if output_exists:
+        assert output.read_text() == "existing: true\n"
+    else:
+        assert not output.exists()
+    assert "Converted configuration:" in capsys.readouterr().out
 
 
 def test_migrate_help_and_a_wrong_path(tmp_path, monkeypatch, capsys):
