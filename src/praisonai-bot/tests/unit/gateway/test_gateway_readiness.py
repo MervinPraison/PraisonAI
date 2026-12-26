@@ -291,7 +291,12 @@ def test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop():
         assert handle is not None
         gw._ensure_cpu_sampler()  # idempotent: no duplicate timers
         assert gw._cpu_handle is handle
+        # Sampler start reseeds: a baseline left by a stopped read
+        # must not make the first window span the stopped interval.
+        assert gw._cpu_sample != baseline
+        assert gw._cpu_ratio is None
         assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0  # no window yet
+        gw._cpu_sample = baseline  # controlled seed for the tick below
         # Controlled clocks + direct tick: 1s CPU over 2s wall = 0.5,
         # independent of runner scheduling or process pauses.
         with patch.object(

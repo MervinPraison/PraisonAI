@@ -9201,8 +9201,12 @@ class WebSocketGateway:
             self._cpu_sample = None
             self._cpu_ratio = None
         interval = 1.0
-        if getattr(self, "_cpu_sample", None) is None:
-            self._cpu_sample = (time.monotonic(), time.process_time())
+        # Always seed fresh on sampler start: a health/metrics read
+        # while stopped may have seeded a baseline, and preserving it
+        # would make the first window span the stopped interval and
+        # dilute the ratio with idle time.
+        self._cpu_sample = (time.monotonic(), time.process_time())
+        self._cpu_ratio = None
 
         def _tick() -> None:
             if getattr(self, "_cpu_loop", None) is not loop or not getattr(
