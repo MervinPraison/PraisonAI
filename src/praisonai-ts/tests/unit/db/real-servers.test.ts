@@ -319,6 +319,13 @@ describe.each([['PostgreSQL', POSTGRES], ['Redis', REDIS]])('An agent on %s', (_
     }
   });
 
+  it('changes a record whose text is not UTF-8', async () => {
+    await admin.set(`${keyPrefix}session:bytes`, Buffer.from('{"id":"bytes","t":"a\xffb"}', 'latin1'));
+    const one = store();
+    await one.updateSession('bytes', { metadata: { a: 1 }, updatedAt: 2 });
+    expect(await one.getSession('bytes')).toEqual({ id: 'bytes', t: 'a\ufffdb', metadata: { a: 1 }, updatedAt: 2 });
+  });
+
   describe('behind a connection that breaks', () => {
     let way: net.Server;
     let port: number;
@@ -368,6 +375,29 @@ describe.each([['PostgreSQL', POSTGRES], ['Redis', REDIS]])('An agent on %s', (_
       while (aware.isConnected()) await new Promise((resolve) => setImmediate(resolve));
       await Promise.all([disconnected, aware.disconnect()]);
       expect([unaware.isConnected(), aware.isConnected()]).toEqual([false, false]);
+    });
+
+    it('disconnects after 10 seconds from a server that hangs', async () => {
+      const one = through();
+      await one.connect();
+      // The connection stays, and nothing goes through.
+      for (const socket of sockets) socket.unpipe().pause();
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'performance', 'Date'] });
+      try {
+        let done = false;
+        const disconnected = one.disconnect().then(() => { done = true; });
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(done).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        await disconnected;
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+      while (sockets.size > 0) {
+        for (const socket of sockets) socket.resume(); // to see that the client has closed it
+        await new Promise((resolve) => setImmediate(resolve));
+      }
     });
   });
 
