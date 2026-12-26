@@ -189,7 +189,7 @@ it('Redis: the connection keeps the program running until it is closed', async (
   jest.doMock('redis', () => ({
     createClient: () => ({
       isOpen: true, on() {}, ref() { held = true; }, unref() { held = false; }, connect: async () => undefined,
-      sendCommand: async () => { heldAt.command = held; }, quit: async () => { heldAt.quit = held; },
+      sendCommand: async ([name]: string[]) => { heldAt[name] = held; }, disconnect: async () => { heldAt.disconnect = held; },
     }),
   }));
   try {
@@ -197,7 +197,7 @@ it('Redis: the connection keeps the program running until it is closed', async (
     await adapter.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'x', createdAt: 1 });
     expect(held).toBe(false);
     await adapter.disconnect();
-    expect(heldAt).toEqual({ command: true, quit: true });
+    expect(heldAt).toEqual({ SET: true, ZADD: true, PING: true, disconnect: true });
   } finally {
     jest.dontMock('redis');
     jest.resetModules(); // the next test has a `redis` of its own

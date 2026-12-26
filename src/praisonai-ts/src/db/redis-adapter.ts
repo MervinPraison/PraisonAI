@@ -25,6 +25,9 @@ type Kind = 'session' | 'message' | 'run' | 'tool_call' | 'trace' | 'span';
 /** The owner of the list of all sessions. */
 const ALL = '*';
 
+const SET_IF_UNCHANGED =
+  "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end redis.call('SET', KEYS[1], ARGV[2]) return 1";
+
 export class RedisDbAdapter implements DbAdapter {
   private readonly url!: string;
   private readonly prefix: string;
@@ -77,7 +80,9 @@ export class RedisDbAdapter implements DbAdapter {
     if (!client?.isOpen) return;
     // Nothing else may keep the program running until the server has answered.
     client.ref();
-    await client.quit();
+    // The answer to PING comes after all others. Not quit(): it never returns when the connection breaks.
+    await client.sendCommand(['PING']).catch(() => undefined);
+    if (client.isOpen) await client.disconnect();
   }
 
   isConnected(): boolean {
@@ -123,9 +128,20 @@ export class RedisDbAdapter implements DbAdapter {
     return text === null ? null : JSON.parse(text);
   }
 
+  /** Change some fields of a record, and keep what another program writes to the others at the same time. */
   private async change(kind: Kind, id: string, updates: object): Promise<void> {
-    const record = await this.read<object>(kind, id);
-    if (record) await this.send('SET', this.key(kind, id), JSON.stringify({ ...record, ...updates }));
+    const key = this.key(kind, id);
+    let written = false;
+    while (!written) {
+      const before = await this.send('GET', key);
+      if (before === null) return;
+      const after = JSON.stringify({ ...JSON.parse(before), ...updates });
+      written = Boolean(await this.send('EVAL', SET_IF_UNCHANGED, 1, key, before, after).catch((error) => {
+        // For a user of the server who may not run scripts.
+        if (/^(NOPERM|ERR unknown command)/.test(error?.message)) return this.send('SET', key, after);
+        throw error;
+      }));
+    }
   }
 
   private async ids(kind: Kind, owner: string, from = 0, to = -1): Promise<string[]> {
