@@ -2550,21 +2550,26 @@ def gateway_portal_open(
     Anyone who has the link can use whatever listens on that port until the
     link expires, is closed, or the gateway stops. It is shown only once.
 
-    The page must use relative addresses (for Vite: base './'). WebSockets do
-    not work.
+    Publish a built app that uses relative addresses (for Vite: base './', then
+    'vite preview'). Development servers, WebSockets and browser storage do not
+    work.
 
     Examples:
-        praisonai gateway portal open 5173 --name dashboard --ttl 3600
-        praisonai gateway portal open 5173 --public-url https://bots.example.com
+        praisonai gateway portal open 4173 --name dashboard --ttl 3600
+        praisonai gateway portal open 4173 --public-url https://bots.example.com
     """
     import time
 
     if public_url:
         from urllib.parse import urlsplit
 
-        parts = urlsplit(public_url)
-        local = parts.hostname in ("127.0.0.1", "localhost", "::1")
-        if not (parts.scheme == "https" and parts.hostname or parts.scheme == "http" and local):
+        try:
+            parts = urlsplit(public_url)
+            scheme, hostname = parts.scheme, parts.hostname
+        except ValueError:  # such as an IPv6 address without its closing bracket
+            scheme, hostname = "", None
+        local = hostname in ("127.0.0.1", "localhost", "::1")
+        if not (scheme == "https" and hostname or scheme == "http" and local):
             # The token is in the link, so it must not cross a network in the clear.
             print("Error: --public-url must start with https://, or http:// for this computer")
             raise typer.Exit(1)

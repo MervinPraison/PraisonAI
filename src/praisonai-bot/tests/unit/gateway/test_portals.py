@@ -293,7 +293,7 @@ async def test_answer_headers_protect_the_origin_of_the_gateway(monkeypatch, ser
         (b"Referrer-Policy", b"unsafe-url"), (b"Cache-Control", b"public"), (b"Content-Length", b"999"),
         (b"Connection", b"close, X-Hop"), (b"X-Hop", b"1"), (b"Transfer-Encoding", b"chunked"),
         (b"Clear-Site-Data", b'"*"'), (b"Strict-Transport-Security", b"max-age=1"), (b"Alt-Svc", b"h3"),
-        (b"NEL", b"{}"), (b"Report-To", b"{}"), (b"Server", b"dev"),
+        (b"NEL", b"{}"), (b"Report-To", b"{}"), (b"Server", b"dev"), (b"WWW-Authenticate", b"Basic"),
         (b"Access-Control-Allow-Origin", b"null"), (b"Access-Control-Allow-Credentials", b"true"),
     ]
     gateway, app = await _start(monkeypatch)
@@ -312,7 +312,7 @@ async def test_answer_headers_protect_the_origin_of_the_gateway(monkeypatch, ser
     assert not set(answer.headers) & {
         "set-cookie", "connection", "x-hop", "transfer-encoding", "clear-site-data",
         "strict-transport-security", "alt-svc", "nel", "report-to", "server",
-        "access-control-allow-credentials",
+        "access-control-allow-credentials", "www-authenticate",
     }
 
 
@@ -486,7 +486,7 @@ def test_cli_uses_https_for_a_gateway_that_serves_it(monkeypatch, operator_api):
     assert operator_api.calls[0][0] == ("127.0.0.1", 8765, {"context": "ctx"})
 
 
-@pytest.mark.parametrize("url", ["bots.example.com", "http://bots.example.com", "https://"])
+@pytest.mark.parametrize("url", ["bots.example.com", "http://bots.example.com", "https://", "https://[::1"])
 def test_cli_refuses_a_public_url_that_is_not_private(operator_api, url):
     result = CliRunner().invoke(cli, ["portal", "open", "5173", "--public-url", url])
     assert result.exit_code == 1 and operator_api.calls == []

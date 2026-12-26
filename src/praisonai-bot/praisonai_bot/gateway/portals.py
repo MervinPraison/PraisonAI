@@ -42,6 +42,7 @@ _ANSWER_DROP = _HOP_BY_HOP | {
     "set-cookie", "content-security-policy", "referrer-policy", "cache-control", "content-length",
     "date", "server", "clear-site-data", "strict-transport-security", "alt-svc",
     "nel", "report-to", "reporting-endpoints", "access-control-allow-origin", "access-control-allow-credentials",
+    "www-authenticate",  # a password typed for it would not reach the service
 }
 # A portal page shares the gateway's address. Without ``allow-same-origin`` the
 # browser gives it an origin of its own, so it cannot use an operator's session.
