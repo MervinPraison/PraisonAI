@@ -3167,15 +3167,16 @@ class ToolExecutionMixin:
         own_name_risk = _server_name_risk(self, tool_name)
 
         backend = getattr(self, '_approval_backend', None)
+        own_scope = scope_id = getattr(self, '_approval_scope_id', None) or getattr(self, 'name', None)
         if asking and self not in asking and (
                 backend is None or getattr(backend, "attached_by_default", False) is True
         ) and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None:
             # Nobody was named to answer for this agent: ask whom the agent asks whose rule it is.
             # One that approves everything does not answer for the rule of another agent.
             from ..approval.backends import AutoApproveBackend
-            backends = [source._approval_backend for source in reversed(asking)]
-            backend = next((b for b in backends if not isinstance(b, AutoApproveBackend)), backends[0])
-            self._rule_owner_asked = True  # see _grant_scopes
+            owners = asking[::-1]
+            owner = next((o for o in owners if not isinstance(o._approval_backend, AutoApproveBackend)), owners[0])
+            backend, scope_id = owner._approval_backend, self._scope_with(owner)
         approve_all = getattr(self, '_approve_all_tools', False)
         
         # Check tool trust level if available
@@ -3197,7 +3198,7 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
-        own_scope = scope_id = getattr(self, '_approval_scope_id', None) or getattr(self, 'name', None)
+        inherited = None
         if getattr(backend, "attached_by_default", False) is True or (backend is None and (
                 manager_forces_approval or mcp_risk or own_name_risk
                 or get_approval_registry().is_required(tool_name, getattr(self, "name", None)))):
@@ -3292,7 +3293,7 @@ class ToolExecutionMixin:
                 from ..approval.utils import build_diff_preview
                 diff_preview = build_diff_preview(tool_name, tool_args)
                 context = {"diff": diff_preview} if diff_preview else {}
-                if manager_forces_approval and scope_id != own_scope:
+                if manager_forces_approval and inherited is not None:
                     context["ask_rule"] = True  # the backend does not know this rule
                 request = ApprovalRequest(
                     tool_name=tool_name,
@@ -3512,18 +3513,20 @@ class ToolExecutionMixin:
                     or source._is_bypass_mode()
                     or any(approver is one for one in waiting)):
                 continue
-            return backend, tuple(
-                getattr(one, "_approval_scope_id", None) or getattr(one, "name", None) for one in (self, source))
+            return backend, self._scope_with(source)
         return None, None
+
+    def _scope_with(self, other) -> tuple:
+        """The scope of the answers that the approver of *other* gives for this agent."""
+        return tuple(getattr(one, "_approval_scope_id", None) or getattr(one, "name", None) for one in (self, other))
 
     def _grant_scopes(self, scope) -> tuple:
         """The scopes whose answers for the session cover a call that is asked about under *scope*.
 
-        In a handoff, what the user allowed this agent itself counts too. If the approver of another
-        agent was ever asked because of a rule, only the answers under *scope* count.
+        What the user allowed this agent itself counts too where the approver of another agent is asked.
         """
         own = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
-        return (scope,) if scope == own or getattr(self, "_rule_owner_asked", False) else (scope, own)
+        return (scope,) if scope == own else (scope, own)
 
     def _in_declared_order(self, tool_name, arguments):
         """*arguments* in the order of the tool's parameters: some rules name the first one."""

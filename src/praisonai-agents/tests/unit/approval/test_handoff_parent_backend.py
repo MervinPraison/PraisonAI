@@ -393,17 +393,20 @@ def test_all_uses_allowed_to_the_child_itself_count_in_a_handoff(mode):
 
 
 @MODES
-def test_what_one_parent_allows_by_its_rule_does_not_count_for_another(mode):
-    first, second = Scoped("session"), Backend(approved=False)
+@pytest.mark.parametrize("scope", ["session", "always"])
+@pytest.mark.parametrize("second_rule", [None, {"write:*": "ask"}])
+def test_what_one_parent_allows_by_its_rule_does_not_count_for_another(second_rule, scope, mode, console):
+    first, second = Scoped(scope), Backend(approved=False)
     parents = [_agent("one", approval=ApprovalConfig(backend=first, permissions={"write:*": "ask"})),
-               _agent("two", approval=second)]
+               _agent("two", approval=ApprovalConfig(backend=second, permissions=second_rule))]
     ran = parents[0].ran  # the child has the same tools, so the rule of the first one holds for it
     child = Agent(name="child", instructions="x", output="silent", tools=parents[0].tools,
-                  llm=ScriptedModel([ScriptedModel.tool_call(*_write()), "done"] * 2))
+                  llm=ScriptedModel([ScriptedModel.tool_call(*_write()), "done"] * 4))
     parents[1].tools = parents[0].tools
-    for parent in parents:
+    for parent in (parents[0], parents[0], parents[1]):
         assert _handoff(mode, parent, child).success
-    assert ran == ["a"] and first.asked_by == second.asked_by == ["child"]
+    child.chat("x")  # nor for the child on its own
+    assert ran == ["a"] * 2 and first.asked_by == second.asked_by == console.asked_by == ["child"]
 
 
 @MODES
