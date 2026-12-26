@@ -23,6 +23,7 @@ import type { Handoff } from '../handoff';
 import type { RunScope } from '../run-scope';
 import type { AgentEvent } from '../simple';
 import { handoffTools, toolObjects } from './tool-objects';
+import type { DurableCall, DurableRun } from './durable';
 import type { LoopMessage, LoopToolCall, RunToolCall } from './types';
 
 type Args = Record<string, unknown>;
@@ -64,6 +65,8 @@ export interface ToolTurn {
   toolCalls?: number;
   repeats?: RepeatGuard;
   doomLoop?: DoomLoopTracker;
+  /** Writes down, with `durable`, that a tool begins and what came of it. */
+  durable?: DurableRun;
 }
 
 export interface ToolCallOptions {
@@ -96,12 +99,14 @@ interface Call {
  * Run the calls of one reply and give one answer for each, in the order of the
  * calls. They are checked in order and then run together, unless
  * `toolConfig.parallel` is false or a call must run alone (features/tool-round.ts).
- * Whatever goes wrong is an answer to the model; only a cancelled run rejects, at once.
+ * Whatever goes wrong is an answer to the model; only a cancelled run rejects, at once,
+ * and a `durable` one whose journal cannot be written.
  */
 export async function runToolCalls(
   host: ToolHost, toolCalls: readonly LoopToolCall[], { turn, signal, onEvent, record }: ToolCallOptions = {},
 ): Promise<ToolAnswer[]> {
   const answers: ToolAnswer[] = new Array(toolCalls.length);
+  const durable = turn?.durable;
   const asked = toolCalls.slice(0, host.maxCalls);
   if (turn?.toolCalls !== undefined) turn.toolCalls += asked.length;
 
@@ -114,11 +119,13 @@ export async function runToolCalls(
     call.announced = true;
   };
   // `ok` is said, never guessed: a tool that failed with a message reads like one that succeeded with it.
-  const answer = ({ at, id, name, args }: Call, ok: boolean, content: string, failure?: unknown): undefined => {
-    answers[at] = { role: 'tool', tool_call_id: id, name, content };
-    if (record) record[at] = { callId: id, name, args, ok, output: content };
-    onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content, ...(failure !== undefined && { [MODEL_FAILURE]: failure }) });
-    return undefined;
+  const answer = ({ at, id, name, args }: Call, ok: boolean, content: string, failure?: unknown): Promise<undefined> | undefined => {
+    const tell = (): undefined => {
+      answers[at] = { role: 'tool', tool_call_id: id, name, content };
+      if (record) record[at] = { callId: id, name, args, ok, output: content };
+      onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content, ...(failure !== undefined && { [MODEL_FAILURE]: failure }) });
+    };
+    return durable ? durable.ended(id, content, ok).then(tell) : tell();
   };
   const failed = async (call: Call, error: any): Promise<void> => {
     if (signal?.aborted) throw signal.reason ?? error;
@@ -126,7 +133,7 @@ export async function runToolCalls(
     // Every result has its call before it, also when the arguments could not be read.
     if (!call.announced) announce(call);
     // A tool can throw anything, also a text or nothing at all.
-    answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`, modelErrorIn(error));
+    await answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`, modelErrorIn(error));
   };
 
   const begin = async (at: number): Promise<(() => Promise<void>) | undefined> => {
@@ -182,15 +189,19 @@ export async function runToolCalls(
 
       // Everything above happens in call order; from here calls may overlap.
       return async () => {
+        const noted = durable && await durable.begins({ id, name, args: input });
+        let result: unknown;
+        let content: string;
         try {
-          const result = await runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
-            () => invokeTool(host, name, input, turn, signal, id));
-          const content = asText(result);
-          answer(call, true, host.config ? truncateToolOutput(host.config, content) : content);
-          await Logger.debug(`Tool call result for ${name}:`, { result });
+          result = await runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
+            () => invokeTool(host, name, input, turn, signal, id, noted));
+          content = asText(result);
+          if (host.config) content = truncateToolOutput(host.config, content);
         } catch (error) {
-          await failed(call, error);
+          return failed(call, error);
         }
+        await answer(call, true, content);
+        await Logger.debug(`Tool call result for ${name}:`, { result });
       };
     } catch (error) {
       await failed(call, error);
@@ -206,7 +217,7 @@ export async function runToolCalls(
   for (let at = asked.length; at < toolCalls.length; at++) {
     const call = callAt(at);
     announce(call);
-    answer(call, false, `Error: Tool call limit reached (${host.maxCalls} calls in one round); "${call.name}" was not run.`);
+    await answer(call, false, `Error: Tool call limit reached (${host.maxCalls} calls in one round); "${call.name}" was not run.`);
   }
   if (asked.length < toolCalls.length) {
     await Logger.warn(`Agent ${host.agent.name}: ${toolCalls.length} tool calls in one round; only the first ${asked.length} ran (maxToolCallsPerTurn).`);
@@ -292,7 +303,7 @@ function refuseLoop(turn: ToolTurn | undefined, name: string, args: Args): strin
 
 /** Run a tool, where `toolsRunOn` says and within `toolConfig`. Every tool of an agent runs through here. */
 export function invokeTool(
-  host: ToolHost, name: string, args: Args, turn?: ToolTurn, signal?: AbortSignal, callId?: string,
+  host: ToolHost, name: string, args: Args, turn?: ToolTurn, signal?: AbortSignal, callId?: string, noted?: DurableCall,
 ): Promise<unknown> {
   return traced('tool', name, () => ({ input: args }), async () => {
     const { place, config } = host;
@@ -302,16 +313,16 @@ export function invokeTool(
     const input = place ? await askBeforePlacing(name, tool, args, { agentName: host.agent.name, signal, toolCallId: callId }) : args;
     const here = handoff
       ? () => host.handOff(handoff, input, turn, signal)
-      : async () => (tool ? fn(input, contextOf(host, input, signal, callId)) : fn(input));
+      : async () => (tool ? fn(input, contextOf(host, input, signal, callId, noted)) : fn(input));
     const placed = place ? () => place.runTool(name, input, here, tool) : here;
     return config ? executeWithToolConfig(config, name, placed, (ms) => wait(ms, signal), signal) : placed();
   });
 }
 
 /** What a tool object is told besides its arguments, so that a cancelled run can stop its work. */
-function contextOf(host: ToolHost, args: Args, signal?: AbortSignal, callId?: string) {
+function contextOf(host: ToolHost, args: Args, signal?: AbortSignal, callId?: string, noted?: DurableCall) {
   const context: ToolContext = {
-    agentName: host.agent.name, sessionId: host.agent.getSessionId(), signal, ...(wasApproved(args) && { approved: true }),
+    agentName: host.agent.name, sessionId: host.agent.getSessionId(), signal, ...(wasApproved(args) && { approved: true }), ...noted,
   };
   // The AI SDK's names for the same things.
   return { ...context, abortSignal: signal, toolCallId: callId };

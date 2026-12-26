@@ -7,6 +7,11 @@ What changed in each release of the `praisonai` npm package.
 - `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
   new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
   language reads what the other wrote.
+- `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
+  model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
+  `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
+  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
+  not run and the run ends with an error that says so. Only Node.js.
 
 ## 1.14.0 (December 2026)
 

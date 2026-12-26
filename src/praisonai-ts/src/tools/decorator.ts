@@ -112,10 +112,13 @@ export interface ToolConfig<TParams = any, TResult = any> {
 export interface ToolContext {
   agentName?: string;
   sessionId?: string;
+  /** Id of the run in the journal, when the Agent is `durable`. */
   runId?: string;
   signal?: AbortSignal;
   /** The model's id for this call, when an Agent runs the tool. */
   toolCallId?: string;
+  /** Set with `durable`. The same for every attempt at this call: hand it to a service that can tell repeated requests. */
+  idempotencyKey?: string;
   /**
    * Set by a durable-resume caller when this call was in flight at the time
    * of a crash and is being replayed. Tools that are not restart-safe refuse

@@ -38,7 +38,7 @@ import type {
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
 import { pointAtModel, type Home } from './features/fallback-models';
-import { loadNodeOnly } from './features/node-only';
+import { isOnNode, loadNodeOnly } from './features/node-only';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
 import { currentTurnSeed, registerScopedAgent, runMarkOf, runScopeOf, runStepOf, withRunMark, withRunStep, withTurnSeed } from './run-scope';
@@ -343,6 +343,7 @@ const KEPT_ELSEWHERE = /^(?:output|model|fetch|stream|approval|maxBudget|onBudge
 let typedOutput: typeof import('./loop/typed-output') | undefined;
 let instructionFiles: typeof import('./project-instructions') | undefined;
 let attachedTools: typeof import('./features/attached-tools') | undefined;
+let durableRuns: typeof import('./loop/durable') | undefined;
 
 /** Tells functions of one name apart. */
 const functionIds = new WeakMap<Function, number>();
@@ -502,6 +503,12 @@ export class Agent {
    * `Agent.last_stop_reason`). `null` until the agent has run at least once.
    */
   public lastStopReason: StopReason | null = null;
+  /** Id of the latest run in the journal, with `durable` (Python `last_durable_run_id`). */
+  public declare lastDurableRunId?: string;
+  /** Each step of a run is written down before it is acted on. */
+  readonly durable: boolean;
+  /** The file of `durable`. */
+  readonly journalPath?: string;
   /**
    * Text the agent last produced, for {@link Agent.getResult}. `null` until the
    * agent has completed a turn; set by {@link Agent.runTurn}, which every
@@ -771,6 +778,8 @@ export class Agent {
     this.cacheTTL = config.cacheTTL ?? 3600;
     this.telemetryEnabled = config.telemetry;
     this.signal = config.signal;
+    this.durable = config.durable ?? false;
+    this.journalPath = config.journalPath;
 
     // Python-parity options with a non-null Python default.
     this.planning = config.planning ?? false;
@@ -1020,6 +1029,7 @@ export class Agent {
         if (config[name] !== undefined && config[name] !== false) hasNoEffect('Agent', name, 'The `runtime` runs the whole turn.');
       }
     }
+    if (this.durable) this.checkDurable();
     this._reflectionConfig = resolveReflection(config.reflection);
     this._templates = resolveTemplates(config.templates);
     this._toolSearchConfig = resolveToolSearch(config.toolSearch);
@@ -1730,6 +1740,12 @@ export class Agent {
     });
   }
   
+  /** Whether this agent can write down its runs, or an error that says why not. */
+  private checkDurable(): void {
+    if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
+    if (this._managedBackend || this._runtime) throw new TypeError('durable does not work with backend, runOn or runtime, which run the tools themselves.');
+  }
+
   /** What running this agent's tools needs of it (loop/tool-calls.ts). */
   private hostOfToolCalls(): ToolHost {
     return {
@@ -2081,8 +2097,11 @@ export class Agent {
     options?: AgentChatOptions,
   ): Promise<string> {
     [prompt, options] = readPromptParts(prompt, options);
-    return runWithHooks(this, prompt, signal ?? this.signal, (asked) =>
-      this.runAndRecord(asked, previousResult, onToken, signal, onEvent, options));
+    const run = (own = options) => runWithHooks(this, prompt, signal ?? this.signal, (asked) =>
+      this.runAndRecord(asked, previousResult, onToken, signal, onEvent, own));
+    if (!this.durable) return run();
+    durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
+    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run);
   }
 
   private async runAndRecord(
@@ -2237,6 +2256,8 @@ export class Agent {
       printer.end();
     });
     if (signal?.aborted) throw cancelledOr(undefined, signal);
+    const durable = runMarkOf(options)?.durable;
+    if (durable) turn.durable = await durable.begin(signal);
     // Token sink: when a caller (e.g. stream()) supplies onToken, tokens go
     // there instead of the terminal; `output` and `verbose` say what else is printed.
     const sink = onToken ?? printer?.write;
@@ -2463,7 +2484,10 @@ export class Agent {
         maxRounds: this.maxIterations,
         repeats: turn.repeats,
         replies: turn.replies,
-        runTools: (calls) => this.processToolCalls(calls, signal, onEvent, turn),
+        runTools: (calls) => {
+          const run = () => this.processToolCalls(calls, signal, onEvent, turn);
+          return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
+        },
         afterRound: fitContext,
       });
       turn.answerFits = end.fits;

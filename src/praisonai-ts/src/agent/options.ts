@@ -137,6 +137,14 @@ export interface AgentOptions {
   autoPersist?: boolean;
   /** Saved messages to load at most. Default: 100. */
   historyLimit?: number;
+  /**
+   * Write each step of a run to a file before it is acted on, so that the program can see after a crash which tools
+   * ran. The file holds the prompt, the tool arguments and the tool results. `agent.lastDurableRunId` is the id of the
+   * latest run. Needs Node.js. Default: `false`.
+   */
+  durable?: boolean;
+  /** The file of `durable`, which {@link RunJournal} reads. Default: `~/.praisonai/runs/journal.db`. */
+  journalPath?: string;
   /** Id of the run in the `db` and in traces. Given one, all turns count as one run. Default: a new id for the agent, or for each turn with a `db`. */
   runId?: string;
   /**
