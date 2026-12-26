@@ -56,6 +56,72 @@ def test_readiness_failed_channel():
     assert "channel:telegram" in failing
 
 
+def test_failed_channel_degraded_while_another_serves():
+    """Issue #8521: one FAILED channel must not 503 a serving gateway."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:discord"]
+    assert asyncio.run(gw._readiness_failures()) == []
+
+
+def test_all_channels_failed_is_hard_failure():
+    """No serving channel left -> hard failure, not degraded."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.PAUSED
+    )
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert "channel:telegram" in failing
+    assert "all-channels-down" in failing
+    assert degraded == []
+
+
+def test_credential_and_skipped_channels_are_degraded_not_failing():
+    """Credential-unavailable / skipped channels surface as degraded."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["slack"] = ChannelStatus(
+        state=ChannelState.CREDENTIAL_UNAVAILABLE
+    )
+    gw._degraded_channels["discord"] = "credential unavailable"
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:slack", "channel:discord"]
+
+
+def test_supervisor_error_fails_closed():
+    """Uninspectable supervision stays a hard failure."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+
+    def _boom():
+        raise RuntimeError("supervisor down")
+
+    gw._channel_supervisor.get_all_status = _boom
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:supervisor-error"]
+    assert degraded == []
+
+
 def test_paused_channel_does_not_block_readiness():
     """A PAUSED channel does not block readiness."""
     gw = _make_gateway()
