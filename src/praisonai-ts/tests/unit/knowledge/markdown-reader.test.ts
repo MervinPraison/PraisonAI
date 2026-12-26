@@ -1,4 +1,4 @@
-import { MarkdownReader, type ParsedDocument } from '../../../src/knowledge/readers';
+import { CodeReader, HTMLReader, MarkdownReader, TextReader, type ParsedDocument } from '../../../src/knowledge/readers';
 
 /** The parts of a document that do not depend on its line endings. */
 const comparable = ({ title, content, metadata, sections }: ParsedDocument) =>
@@ -159,4 +159,10 @@ describe('MarkdownReader Windows line endings', () => {
   it('keeps list items on their own lines in the plain text', () => {
     expect(parse('Steps:', '- a', '  * b', '1. c', '2. d').content).toBe('Steps:\r\na\r\nb\r\nc\r\nd');
   });
+});
+
+it.each([['/docs/notes.txt'], ['C:\\docs\\notes.txt'], ['https://a.example/docs/notes.txt'], ['notes.txt']])('names a document without a title after its file: %s', (source) => {
+  const titles = [new TextReader(), new MarkdownReader(), new HTMLReader(), new CodeReader()]
+    .map((reader) => reader.parse('1', source).title);
+  expect(titles).toEqual(Array(4).fill('notes.txt'));
 });

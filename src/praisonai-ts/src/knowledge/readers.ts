@@ -54,6 +54,9 @@ export interface Reader {
     parse(content: string, source?: string): ParsedDocument;
 }
 
+/** The name at the end of a path or an address. A path of Windows has backslashes. */
+const fileName = (source?: string): string | undefined => source?.split(/[\\/]/).pop();
+
 /** A reader of files that hold text. */
 abstract class TextFileReader implements Reader {
     abstract extensions: string[];
@@ -77,7 +80,7 @@ export class TextReader extends TextFileReader {
 
     parse(content: string, source?: string): ParsedDocument {
         const lines = content.split('\n');
-        const title = source?.split('/').pop() ?? 'Untitled';
+        const title = fileName(source) ?? 'Untitled';
 
         return {
             id: randomUUID(),
@@ -188,7 +191,7 @@ export class MarkdownReader extends TextFileReader {
         const lines = content.split('\n');
         const { isCode, codeText } = findFencedCode(lines);
         const prose = lines.filter((_, index) => !isCode[index]).join('\n');
-        const title = this.extractTitle(prose) ?? source?.split('/').pop() ?? 'Untitled';
+        const title = this.extractTitle(prose) ?? fileName(source) ?? 'Untitled';
         const headers = this.extractHeaders(prose);
         const links = this.extractLinks(prose);
         const sections = this.extractSections(lines, isCode);
@@ -294,7 +297,7 @@ export class HTMLReader extends TextFileReader {
     extensions = ['html', 'htm'];
 
     parse(content: string, source?: string): ParsedDocument {
-        const title = this.extractTitle(content) ?? source?.split('/').pop() ?? 'Untitled';
+        const title = this.extractTitle(content) ?? fileName(source) ?? 'Untitled';
         const plainText = this.stripHTML(content);
         const links = this.extractLinks(content);
 
@@ -386,7 +389,7 @@ export class CodeReader extends TextFileReader {
     extensions = ['ts', 'js', 'py', 'go', 'rs', 'java', 'cpp', 'c', 'rb', 'php'];
 
     parse(content: string, source?: string): ParsedDocument {
-        const title = source?.split('/').pop() ?? 'Untitled';
+        const title = fileName(source) ?? 'Untitled';
         const language = this.detectLanguage(source ?? '');
         const sections = this.extractFunctions(content, language);
 
@@ -486,7 +489,7 @@ export class PDFReader implements Reader {
         // PDF needs binary, this is for text fallback
         return {
             id: randomUUID(),
-            title: source?.split('/').pop() ?? 'Untitled',
+            title: fileName(source) ?? 'Untitled',
             content,
             format: 'pdf',
             metadata: {
@@ -501,7 +504,7 @@ export class PDFReader implements Reader {
     async parseBuffer(buffer: Buffer, source?: string): Promise<ParsedDocument> {
         this.pdfParse ??= await loadPdfParse();
         const data = await this.pdfParse(buffer);
-        const title = source?.split('/').pop() ?? 'Untitled PDF';
+        const title = fileName(source) ?? 'Untitled PDF';
 
         return {
             id: randomUUID(),
@@ -536,7 +539,7 @@ export class OfficeReader implements Reader {
     parse(content: string, source?: string): ParsedDocument {
         return {
             id: randomUUID(),
-            title: source?.split('/').pop() ?? 'Untitled',
+            title: fileName(source) ?? 'Untitled',
             content,
             format: extensionOf(source ?? '') || 'office',
             metadata: {
