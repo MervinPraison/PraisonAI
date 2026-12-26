@@ -206,6 +206,15 @@ function stepAgents(step: any, found = new Set<object>(), seen = new Set<object>
   return found;
 }
 
+/** Every `Task({ description, agent })` in `step`, including inside nested patterns, in the order they are written. */
+export function teamTasksIn(step: unknown, found = new Set<TeamTask>(), seen = new Set<unknown>()): Set<TeamTask> {
+  if (!step || typeof step !== 'object' || seen.has(step)) return found;
+  seen.add(step);
+  if (isTeamTask(step)) found.add(step);
+  else if (!agentOfStep(step)) for (const child of childSteps(step)) teamTasksIn(child, found, seen);
+  return found;
+}
+
 /** What a list, a pattern or an included flow is made of. */
 export const childSteps = (step: any): any[] => (Array.isArray(step) ? step : [
   step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
