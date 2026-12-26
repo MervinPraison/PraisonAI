@@ -14,6 +14,8 @@ What changed in each release of the `praisonai` npm package.
   Compatible servers, Claude, Gemini and AI SDK models get the schema in a request of its own, as before.
 - A streamed answer in which OpenAI's model refuses, in words, to answer a schema rejects with the
   code `REFUSED`, as one that is not streamed.
+- When a provider's filter, or the model, refuses and leaves no text, `lastStopReason` is `content_filtered`
+  instead of `error`, as in Python. The call still rejects with the code `REFUSED`.
 
 ### Behaviour changes in 1.15.0
 

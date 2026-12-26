@@ -2489,7 +2489,7 @@ export class Agent {
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.
       // `runTurn` says how a stopped run ended: this may be what it left behind.
-      if (!signal?.aborted) this.lastStopReason = turn.stopReason ??= 'error';
+      if (!signal?.aborted) this.lastStopReason = turn.stopReason ??= (error as { code?: unknown } | undefined)?.code === 'REFUSED' ? 'content_filtered' : 'error';
       const { providerId: provider, modelId: model } = parseModelString(this.llm);
       if ((error as { modelName?: string } | undefined)?.modelName === 'unknown') nameModel(error, { provider, model });
       await logErrorOnce('Error in agent execution', error, signal);

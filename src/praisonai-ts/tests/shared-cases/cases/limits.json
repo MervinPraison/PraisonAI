@@ -199,8 +199,7 @@
       "javascript": {
         "why": "JavaScript fails with an error that says so; Python answers with an empty text.",
         "expect": {
-          "results": [{"failed": "The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model."}],
-          "stopReasons": ["error"]
+          "results": [{"failed": "The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model."}]
         }
       }
     }

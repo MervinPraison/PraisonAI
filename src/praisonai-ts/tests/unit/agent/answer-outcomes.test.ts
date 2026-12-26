@@ -123,6 +123,26 @@ it.each([true, false])('an empty answer of a model that finished is an empty tex
   expect(await agent.chat('hi').finally(() => silent.close())).toBe('');
 });
 
+describe.each([true, false])('a filter that leaves no answer (stream: %s)', (stream) => {
+  it.each([true, false])('is told from a failure of the service (tools: %s)', async (tools) => {
+    const filter = await startModelServer(() => ({ text: '', finish: 'content_filter' }));
+    try {
+      const agent = new Agent({
+        instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: filter.url, stream, verbose: false,
+        ...(tools && { tools: [function look() { return 'sun'; }] }),
+      });
+      await expect(agent.chat('hi')).rejects.toMatchObject({ code: 'REFUSED' });
+      expect(agent.lastStopReason).toBe('content_filtered');
+      expect(await agent.chat('hi', { returnOutcome: true } as any)).toMatchObject({ reason: 'refused', stopReason: 'content_filtered' });
+      filter.setScript(() => ({ status: 400 }));
+      await expect(agent.chat('hi')).rejects.toBeInstanceOf(LLMError);
+      expect(agent.lastStopReason).toBe('error');
+    } finally {
+      await filter.close();
+    }
+  });
+});
+
 /** `ai` 7 throws when a model calls a tool although it was told not to. */
 class DisobedientModel extends ScriptedModel {
   async generateText(options: any): Promise<any> {
