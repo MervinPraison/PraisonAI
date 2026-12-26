@@ -46,6 +46,9 @@ from .protocols import ApprovalProtocol, ApprovalRequest, ApprovalConfig  # noqa
 from .protocols import ApprovalDecision, ApprovalStoreProtocol  # noqa: F401
 from .backends import AutoApproveBackend, ConsoleBackend, CallbackBackend, AgentApproval  # noqa: F401
 from .registry import ApprovalRegistry, DEFAULT_DANGEROUS_TOOLS, PERMISSION_PRESETS  # noqa: F401
+from .utils import (
+    approved_arguments, bare_argument_name, kept_arguments, match_name, removed_names, warn_left_out,
+)
 
 logger = get_logger(__name__)
 
@@ -249,25 +252,45 @@ def _call_with_names(func: Callable, values: Dict, given: int = 0, flat: bool = 
     return (*args, *rest), {**options, **named}
 
 
-def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: ApprovalDecision,
+def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: ApprovalDecision, tool_name: str,
                      flat: bool = False) -> tuple:
-    """``(args, kwargs)`` of the call with the approver's changes, also to arguments passed by position."""
-    edits = decision.modified_args
-    if not edits:
+    """``(args, kwargs)`` of the call with the approver's changes, also to arguments passed by position.
+
+    The approver was shown the tool's ``**kwargs`` as one entry, or each under its own name when *flat*;
+    the name of that entry means all of them, or when *flat* an option with that name.
+    Names match the parameters as in the tool loop: ``Path`` and ``path=`` are ``path``.
+    """
+    edits, removed = decision.modified_args or {}, removed_names(decision)
+    if not edits and not removed:
         return args, kwargs
     try:
-        sig = inspect.signature(func)
-        values = dict(sig.bind_partial(*args, **kwargs).arguments)
+        params = inspect.signature(func).parameters
+        values = dict(inspect.signature(func).bind_partial(*args, **kwargs).arguments)
     except (TypeError, ValueError):  # no signature, or a call that fails anyway
-        return args, {**kwargs, **edits}
-    rest = next((p.name for p in sig.parameters.values() if p.kind is p.VAR_KEYWORD), None)
-    if flat and rest:  # an option may have the name of **kwargs, or of *args that the call leaves out
-        own = {p.name for p in sig.parameters.values()
-               if p.name == rest or p.kind is p.VAR_POSITIONAL and p.name not in values}
-        values[rest] = {**values.get(rest, {}), **{k: v for k, v in edits.items() if k in own}}
-        edits = {k: v for k, v in edits.items() if k not in own}
-    values.update(edits)
-    return _call_with_names(func, values, len(args))
+        return args, approved_arguments(decision, kwargs, tool_name)
+    rest = next((p.name for p in params.values() if p.kind is p.VAR_KEYWORD), None)
+    options = values.pop(rest, {})
+    own = [n for n, p in params.items() if n != rest and not (
+        flat and rest and p.kind is p.VAR_POSITIONAL and n not in values)]  # there an option may have that name
+    names = {match_name(name): name for name in own}
+    edits = {name if name in params or name in options else names.get(match_name(name), name): v
+             for k, v in edits.items() for name in ([k] if k in options else [bare_argument_name(k)])}
+    shown = {k: v for k, v in values.items() if k not in ("self", "cls")}
+    if rest and (match_name(rest) in removed and not (flat and rest in options)
+                 or rest in edits and not flat):  # all at once
+        warn_left_out(decision, {**shown, rest: options}, tool_name)
+        options = edits.pop(rest, {})
+    else:
+        warn_left_out(decision, {**shown, **options}, tool_name)
+    for name in own:
+        if match_name(name) in removed:
+            values.pop(name, None)
+            if params[name].default is not params[name].empty:
+                values[name] = params[name].default  # later arguments by position stay in place
+        elif name in edits:
+            values[name] = edits.pop(name)
+    options = {**kept_arguments(options, edits, removed), **edits}
+    return _call_with_names(func, {**values, rest: options} if rest else {**values, **options}, len(args))
 
 
 def require_approval(risk_level: RiskLevel = "high"):
@@ -313,7 +336,7 @@ def require_approval(risk_level: RiskLevel = "high"):
                 raise PermissionError(f"Approval request failed for {tool_name}: {e}") from e
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            args, kwargs = _call_with_edits(func, args, kwargs, decision)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
             mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return func(*args, **kwargs)
 
@@ -331,7 +354,7 @@ def require_approval(risk_level: RiskLevel = "high"):
             decision = await request_approval(tool_name, approval_args)
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            args, kwargs = _call_with_edits(func, args, kwargs, decision)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
             mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return await func(*args, **kwargs)
 

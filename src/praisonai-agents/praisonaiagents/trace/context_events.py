@@ -255,7 +255,7 @@ def _approval_end(token, decision: Any = None, error: Optional[BaseException] = 
         approved = getattr(decision, "approved", False) is True
         reason = getattr(decision, "reason", None)
         approver = getattr(decision, "approver", None)
-        modified = bool(getattr(decision, "modified_args", None))
+        modified = bool(getattr(decision, "modified_args", None) or getattr(decision, "removed_args", None))
     emitter.approval_decided(
         getattr(request, "approval_id", None) or "",
         approved,

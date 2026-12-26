@@ -28,6 +28,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
+from .utils import approved_arguments, removed_names
 
 logger = get_logger(__name__)
 
@@ -674,7 +675,9 @@ class ApprovalRegistry:
         if decision.approved is not True:
             return
         # An answer that changes the call is about the call as changed.
-        arguments = getattr(decision, "modified_args", None) or arguments
+        if removed_names(decision):
+            return  # a removal counts for this call: the next one asks again
+        arguments = approved_arguments(decision, arguments)
 
         # In-memory "this session" grants are keyed per Agent instance
         # (scope_id) when available, so a session approval granted on one worker
@@ -963,7 +966,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True and sticky and not getattr(decision, "modified_args", None):
+            if decision.approved is True and sticky and approved_arguments(decision, arguments) is arguments:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
@@ -1058,7 +1061,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True and sticky and not getattr(decision, "modified_args", None):
+            if decision.approved is True and sticky and approved_arguments(decision, arguments) is arguments:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
