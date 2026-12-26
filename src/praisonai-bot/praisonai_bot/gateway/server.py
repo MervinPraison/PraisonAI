@@ -3673,6 +3673,12 @@ class WebSocketGateway:
             # and uvicorn handles SIGTERM, which else ends us without the tunnel.
             await uvicorn.Server.startup(server, sockets)
             await self._open_tunnel()
+            if server.should_exit and server.started:
+                # Stopped during the wait. Uvicorn before 0.45 then returns without
+                # ``shutdown()``, which leaves the port open. Newer ones call it if
+                # ``started`` is set, so clear that: once is enough.
+                await server.shutdown(sockets)
+                server.started = False
 
         if self._tunnel_provider:
             server.startup = startup_then_tunnel

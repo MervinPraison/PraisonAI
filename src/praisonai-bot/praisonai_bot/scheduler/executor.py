@@ -143,9 +143,12 @@ def _bind_to_session(agent: Any, session_id: str) -> Any:
         cloned._using_custom_llm = agent._using_custom_llm
         # The setter above clears these; fallback models take the endpoint from them.
         cloned._llm_init_params = copy.copy(agent._llm_init_params)
-    if getattr(agent, "_cli_backend", None) is not None:
+    cli_config = getattr(getattr(agent, "_cli_backend", None), "config", None)
+    if getattr(cli_config, "session_arg", None) and getattr(cli_config, "session_mode", "none") != "none":
         # Every run makes a new copy. With its own record of started sessions, the
         # second run would start the CLI conversation again instead of resuming it.
+        # Only for a CLI that gets our session id in its first run, as Claude does:
+        # Codex, Gemini and Grok choose their own, and cannot resume ours.
         _, started, locks = agent._cli_backend_session_state(session_id)
         cloned._cli_backend_sessions_started = started
         cloned._cli_backend_session_locks = locks

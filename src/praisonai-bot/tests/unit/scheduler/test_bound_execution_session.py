@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents import Agent, CliBackendConfig, MemoryConfig
 from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 from praisonaiagents.scheduler import FileScheduleStore
 from praisonaiagents.scheduler.models import DeliveryTarget, Schedule, ScheduleJob
@@ -182,13 +182,20 @@ async def test_copy_of_an_agent_without_session_keeps_its_settings(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_later_runs_resume_the_cli_conversation_of_the_named_session(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cli_config, second_resumes", [
+    (CliBackendConfig("claude", session_arg="--session-id", session_mode="always"), True),
+    # Its CLI never got our session id, so it has nothing to resume.
+    (CliBackendConfig("codex"), False),
+])
+async def test_later_runs_resume_only_a_cli_conversation_that_has_our_session_id(
+    monkeypatch, tmp_path, cli_config, second_resumes,
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     turns = []
 
     class Backend:
-        config = None
+        config = cli_config
 
         async def execute(self, prompt, *, session=None, **kwargs):
             turns.append((session.session_id, session.is_resume))
@@ -204,7 +211,7 @@ async def test_later_runs_resume_the_cli_conversation_of_the_named_session(monke
         result = await executor._execute_one(_job(session_target="main", session_id=session_id))
         assert (result.status, result.error) == ("succeeded", None)
 
-    assert turns == [("B", False), ("B", True), ("C", False)]
+    assert turns == [("B", False), ("B", second_resumes), ("C", False)]
 
 
 def test_copy_keeps_the_endpoint_of_fallback_models(monkeypatch, tmp_path):

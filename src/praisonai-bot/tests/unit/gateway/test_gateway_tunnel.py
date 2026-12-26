@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 pytest.importorskip("starlette")
-pytest.importorskip("uvicorn")
+uvicorn = pytest.importorskip("uvicorn")
 
 from praisonai_bot.gateway import tunnel as tunnel_module
 from praisonai_bot.gateway.auth import GatewayStartupError
@@ -357,6 +357,44 @@ async def test_stop_request_ends_the_wait_for_an_address(programs):
         gateway._server.should_exit = True
         await asyncio.wait_for(task, 5)
     assert programs.processes[0].signals == [False]
+    await gateway.stop()
+
+
+async def _serve_of_old_uvicorn(server, sockets=None):
+    """``uvicorn.Server._serve`` of 0.34, which the package allows."""
+    server.config.load()
+    server.lifespan = server.config.lifespan_class(server.config)
+    await server.startup(sockets=sockets)
+    if server.should_exit:
+        return
+    await server.main_loop()
+    await server.shutdown(sockets=sockets)
+
+
+@pytest.mark.parametrize("serve", [_serve_of_old_uvicorn, uvicorn.Server._serve])
+async def test_stop_request_during_the_wait_closes_the_port(programs, serve):
+    programs.lines = []
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    gateway = _gateway(port=port)
+    gateway._tunnel_override = "cloudflared"
+    shutdowns, shutdown = [], uvicorn.Server.shutdown
+
+    async def counted(server, sockets=None):
+        shutdowns.append(server)
+        await shutdown(server, sockets)
+
+    with patch("uvicorn.Server._serve", serve), patch("uvicorn.Server.shutdown", counted):
+        task = asyncio.create_task(gateway._start_locked())
+        while not programs.processes:
+            await asyncio.sleep(0.01)
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        gateway._server.should_exit = True
+        await asyncio.wait_for(task, 10)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), 5).close()
+    assert len(shutdowns) == 1
     await gateway.stop()
 
 
