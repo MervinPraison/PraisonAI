@@ -367,7 +367,7 @@ class AutoRagAgent:
         """Trim retrieved context to ``max_context_tokens`` and keep citations aligned."""
         context = getattr(context_pack, "context", None)
         budget = self.config.max_context_tokens
-        if not isinstance(context, str) or not budget:
+        if not isinstance(context, str) or budget is None:
             return context_pack
         from praisonaiagents.rag.context import truncate_context
         trimmed = truncate_context(context, budget)
@@ -375,7 +375,10 @@ class AutoRagAgent:
             return context_pack
         updates = {
             "context": trimmed,
-            "citations": self._citations_for_context(context_pack, trimmed, context),
+            "citations": (
+                self._citations_for_context(context_pack, trimmed, context)
+                if trimmed.strip() else []
+            ),
         }
         try:
             return replace(context_pack, **updates)

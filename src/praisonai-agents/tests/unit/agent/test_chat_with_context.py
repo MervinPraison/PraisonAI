@@ -545,3 +545,22 @@ def test_auto_rag_budget_ignores_unhashable_citation_metadata():
 
     assert "[doc.pdf]" in trimmed.context and "[b.pdf]" not in trimmed.context
     assert [c.source for c in trimmed.citations] == ["doc.pdf"]
+
+
+def test_auto_rag_zero_context_budget_removes_context_and_citations():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    pack = ContextPack(
+        context="[doc.pdf]\nretrieved text",
+        citations=[Citation(id="1", source="doc.pdf", text="retrieved text")],
+        query="q",
+    )
+    auto_rag = AutoRagAgent(Mock(rag=None), config=AutoRagConfig(max_context_tokens=0))
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert trimmed.context == ""
+    assert trimmed.citations == []
+    assert pack.context == "[doc.pdf]\nretrieved text"
+    assert len(pack.citations) == 1
