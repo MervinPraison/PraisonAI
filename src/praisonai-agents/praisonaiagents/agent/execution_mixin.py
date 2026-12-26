@@ -1471,7 +1471,7 @@ Write the complete compiled report:"""
                                     steering_msg = self._check_steering_messages()
                                     if steering_msg:
                                         # Inject steering message into prompt with clear separator
-                                        chat_prompt = f"{prompt}\n\n{steering_msg}"
+                                        chat_prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
                                         current_status[0] = "Processing steering guidance..."
                                 except Exception as e:
                                     logger.warning(f"Steering check failed, continuing without steering: {e}")

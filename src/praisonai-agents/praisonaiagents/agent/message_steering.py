@@ -4,11 +4,9 @@ Message Steering Implementation.
 Core implementation of real-time message steering during agent execution.
 Integrates with existing message queue infrastructure.
 """
-import inspect
-import re
 import time
 import logging
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from .message_queue import AgentMessageQueue, MessagePriority
 from .protocols import (
     MessageSteeringProtocol, 
@@ -19,13 +17,21 @@ from .protocols import (
 
 logger = logging.getLogger(__name__)
 
-# A note as ``steer(..., source=...)`` writes it; its fence cannot be closed from inside.
-_EXTERNAL_EVENT = re.compile(r"\[EXTERNAL EVENT from .*?</external_request_payload>", re.DOTALL)
+
+class _ExternalEvent(str):
+    """A note that ``steer(..., source=...)`` has labelled as outside data.
+
+    The type travels with the text through any steering object, so the note is
+    never presented as user guidance.
+    """
 
 
-def without_external_events(text: str) -> str:
-    """``text`` without the external events that were added to a user's prompt."""
-    return _EXTERNAL_EVENT.sub("", text)
+def without_events(agent: Any, text: str) -> str:
+    """``text`` without the events this turn of ``agent`` added to it: they are not the user's words."""
+    own = text
+    for event in getattr(agent, "_external_events", ()):
+        own = own.replace(event, "")
+    return text if own == text else own.strip()
 
 
 class MessageSteering:
@@ -49,35 +55,30 @@ class MessageSteering:
         self._last_check = 0.0
         self._check_interval = 0.1  # Check every 100ms
         
-    def queue_message(self, message: str, priority: int = 5, source: Optional[str] = None) -> str:
-        """Queue a steering message.
-
-        ``source`` marks text that :meth:`SteeringMixin.steer` has already
-        labelled as outside data, so it is not presented as user guidance. Such
-        messages fill at most half of the queue; the rest is for the user.
-        """
-        if not self._enabled:
-            return ""
-
-        if source is not None and self._max_external > 0:
-            external = sum("source" in (m.metadata or {}) for m in self.get_pending_messages())
-            if external >= self._max_external:
+    def _queue_event(self, event: _ExternalEvent, priority: int) -> str:
+        """Queue an outside event; these fill at most half of the queue, the rest is for the user."""
+        with self._message_queue._lock:  # two MCP connections may send at the same moment
+            pending = sum(isinstance(m.content, _ExternalEvent) for m in self.get_pending_messages())
+            if 0 < self._max_external <= pending:
                 logger.warning("Dropped a message from an outside source - too many are pending")
                 return ""
+            return self.queue_message(event, priority)
 
+    def queue_message(self, message: str, priority: int = 5) -> str:
+        """Queue a steering message."""
+        if not self._enabled:
+            return ""
+            
         # Convert priority to SteeringPriority
         try:
             steering_priority = SteeringPriority(priority)
         except ValueError:
             steering_priority = SteeringPriority.NORMAL
-
-        metadata: Dict[str, Any] = {"timestamp": time.time()}
-        if source is not None:
-            metadata["source"] = source
+            
         steering_msg = SteeringMessage(
             content=message,
             priority=steering_priority,
-            metadata=metadata
+            metadata={"timestamp": time.time()}
         )
         
         # Use existing message queue with priority mapping
@@ -164,8 +165,7 @@ class MessageSteering:
             context["steering_messages"].append({
                 "content": msg_content.content,
                 "priority": msg_content.priority.name,
-                "timestamp": msg_content.metadata.get("timestamp") if msg_content.metadata else None,
-                "source": msg_content.metadata.get("source") if msg_content.metadata else None
+                "timestamp": msg_content.metadata.get("timestamp") if msg_content.metadata else None
             })
             
         logger.info(f"Processed steering message: {msg_content.content[:50]}...")
@@ -200,7 +200,11 @@ class SteeringMixin:
     This provides the agent interface for message steering while
     delegating implementation to MessageSteering.
     """
-    
+
+    # Events given to the model since the last finished turn. Replaced, never
+    # changed in place: a fork of the agent starts with the same tuple.
+    _external_events: Tuple[str, ...] = ()
+
     def _init_message_steering(self, message_steering=False):
         """Initialize message steering if enabled."""
         if message_steering is True:
@@ -258,19 +262,13 @@ class SteeringMixin:
 
             source = neutralize_untrusted_text(source)
             priority = min(priority, SteeringPriority.NORMAL.value)
-            message = (
+            message = _ExternalEvent(
                 f"[EXTERNAL EVENT from {source}]\n"
                 f"{request_payload_notice()}\n{wrap_request_payload(message)}"
             )
-        return self._queue_note(message, priority, source)
-
-    def _queue_note(self, message: str, priority: int, source: Optional[str]) -> str:
-        """Queue a note; a custom steering object or override need not know ``source``."""
-        steering = self._message_steering
-        if (source is not None and isinstance(steering, MessageSteering)
-                and "source" in inspect.signature(steering.queue_message).parameters):
-            return steering.queue_message(message, priority, source=source)
-        return steering.queue_message(message, priority)
+            if isinstance(self._message_steering, MessageSteering):
+                return self._message_steering._queue_event(message, priority)
+        return self._message_steering.queue_message(message, priority)
 
     def get_steering_status(self) -> Dict[str, Any]:
         """Get current steering status."""
@@ -288,20 +286,20 @@ class SteeringMixin:
         """Whether message steering is enabled for this agent."""
         return self._message_steering is not None and self._message_steering.enabled
     
-    @staticmethod
-    def _format_steering_note(content: str, priority: str, source: Optional[str] = None) -> str:
+    def _format_steering_note(self, content: str, priority: str) -> str:
         """
         Format a steering message according to its priority.
 
-        A note with a ``source`` is not user guidance: ``steer`` has already
-        labelled it as external data, so it is returned as it is.
+        An external event is not user guidance: ``steer`` has already labelled
+        it, so it is returned as it is and remembered for the end of the turn.
 
         Shared by ``_check_steering_messages`` (pre-turn) and
         ``_drain_steering_messages`` (mid-run) so INTERRUPT/URGENT priority is
         preserved consistently on every injection path.
         """
-        if source is not None:
-            return content
+        if isinstance(content, _ExternalEvent):
+            self._external_events = (*self._external_events, str(content))[-1000:]
+            return str(content)
         if priority == "INTERRUPT":
             return f"\n[INTERRUPT USER GUIDANCE]: {content}\nPlease stop current work and follow this guidance immediately."
         elif priority in ("HIGH", "URGENT"):
@@ -329,7 +327,7 @@ class SteeringMixin:
             if steering_messages:
                 # Get the most recent message
                 latest = steering_messages[-1]
-                return self._format_steering_note(latest["content"], latest["priority"], latest.get("source"))
+                return self._format_steering_note(latest["content"], latest["priority"])
         
         return None
 
@@ -345,14 +343,11 @@ class SteeringMixin:
         context: Dict[str, Any] = {}
         steering.process_steering(context)
         notes = context.get("steering_messages") or []
-        if not notes:
-            return None
-        note = notes[-1]
-        if self._interrupts(note):
-            return self._format_steering_note(note["content"], note["priority"], note.get("source"))
+        if not notes or self._interrupts(notes[-1]):
+            return self._format_steering_note(notes[-1]["content"], notes[-1]["priority"]) if notes else None
         # A parallel call took the interrupt first: this is the note behind it.
         for note in notes:
-            self._queue_note(note["content"], SteeringPriority[note["priority"]].value, note.get("source"))
+            steering.queue_message(note["content"], SteeringPriority[note["priority"]].value)
         return None
 
     @staticmethod
@@ -396,8 +391,7 @@ class SteeringMixin:
                 if not content:
                     continue
                 priority = getattr(getattr(msg, "priority", None), "name", "NORMAL")
-                source = (getattr(msg, "metadata", None) or {}).get("source")
-                notes.append(self._format_steering_note(str(content), priority, source))
+                notes.append(self._format_steering_note(content, priority))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f"Draining steering messages failed: {e}")
         return notes

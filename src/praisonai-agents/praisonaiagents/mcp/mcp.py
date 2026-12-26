@@ -228,6 +228,7 @@ class MCPToolRunner(threading.Thread):
         finally:
             if self.initialized.is_set() and not self._init_error and not self._dead:
                 self._dead = "MCP server session ended"
+            self._on_channel_event = None  # it may hold an agent
             self._fail_pending()
 
     def _tap_channel(self, read):
@@ -1721,6 +1722,7 @@ class MCP:
         timeout inside the garbage collector) and releases the server-name
         registration without waiting on its lock."""
         self._closing = True  # stop _live_stdio_runner from installing a replacement
+        self._channel_options = {}  # the callable may hold an agent
         # Shutdown stdio runner if present
         if hasattr(self, 'runner') and self.runner is not None:
             try:

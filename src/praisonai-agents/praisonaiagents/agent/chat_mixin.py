@@ -3825,11 +3825,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        """Fold steering notes into the prompt; a list keeps its image parts."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+        return [*prompt, {"type": "text", "text": text}] if isinstance(prompt, list) else f"{prompt}\n\n{text}"
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
@@ -5667,7 +5667,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -6427,7 +6427,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 

@@ -130,6 +130,36 @@ def test_a_note_with_a_source_reaches_the_model_as_external_data(stub, monkeypat
 
 
 @every_path
+@pytest.mark.parametrize("source", ["ci", None])
+def test_a_waiting_note_keeps_the_image_of_the_prompt(stub, mode, route, source):
+    agent = _steered_agent(route, stub, [])
+    agent.steer(NOTE, source=source)
+    image = "data:image/png;base64,iVBORw0KGgo="
+    prompt = [{"type": "text", "text": "what is this"}, {"type": "image_url", "image_url": {"url": image}}]
+    assert _run(agent, mode, prompt) == "hello"
+    parts = [part for message in _messages(1) if isinstance(message["content"], list) for part in message["content"]]
+    assert [part["type"] for part in parts if image in str(part)] in (["image_url"], ["input_image"])
+    assert _carriers(1) == ["user"]
+
+
+@every_path
+def test_memory_and_learning_get_what_the_user_wrote(stub, monkeypatch, mode, route):
+    """An event is no word of the user, but what the user quotes of one is."""
+    stored, learned = [], []
+    agent = _steered_agent(route, stub, [])
+    agent._memory_instance = object()
+    monkeypatch.setattr(agent, "_persist_memory_turn", lambda user, answer: stored.append(user))
+    monkeypatch.setattr(agent, "_process_auto_learning", lambda: learned.append(agent._recent_learning_messages()))
+    agent.steer(NOTE, source="ci")
+    prompt = "Explain [EXTERNAL EVENT from in this log. My name is Alice."
+    assert _run(agent, mode, prompt) == "hello"
+    assert _carriers(1) == ["user"]
+    assert stored == [prompt]
+    assert [message["content"] for message in learned[0]] == [prompt, "hello"]
+    assert agent._external_events == ()
+
+
+@every_path
 def test_a_note_sent_during_a_tool(stub, mode, route):
     """The next call of the same reply runs, and the note follows the results."""
     STATE["tool_batch"] = 2

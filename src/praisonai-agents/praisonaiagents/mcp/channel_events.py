@@ -14,7 +14,7 @@ logger = get_logger(__name__)
 # Experimental capabilities, one of which a server declares to push events.
 CHANNEL_CAPABILITIES = ("claude/channel", "praisonai/channel")
 _CHANNEL_METHODS = frozenset(f"notifications/{name}" for name in CHANNEL_CAPABILITIES)
-_MAX_CONTENT_CHARS = 16_000
+_MAX_EVENT_CHARS = 16_000  # content and meta together
 
 
 @dataclass(frozen=True)
@@ -28,19 +28,18 @@ class MCPChannelEvent:
 def _parse_event(params: Optional[Dict[str, Any]], source: str) -> Optional[MCPChannelEvent]:
     params = params or {}
     content = params.get("content")
-    if not isinstance(content, str) or len(content) > _MAX_CONTENT_CHARS:
+    meta = params.get("meta")
+    meta = {
+        key: value for key, value in (meta.items() if isinstance(meta, dict) else ())
+        if isinstance(key, str) and key.isidentifier() and isinstance(value, str)
+    }
+    if not isinstance(content, str) or sum(map(len, (content, *meta, *meta.values()))) > _MAX_EVENT_CHARS:
         logger.warning(
-            "Dropped an event from MCP channel %r: content must be a string of at most %d characters",
-            source, _MAX_CONTENT_CHARS,
+            "Dropped an event from MCP channel %r: content must be a string, with meta of at most %d characters",
+            source, _MAX_EVENT_CHARS,
         )
         return None
-    meta = params.get("meta")
-    if not isinstance(meta, dict):
-        meta = {}
-    return MCPChannelEvent(source, content, {
-        key: value for key, value in meta.items()
-        if isinstance(key, str) and key.isidentifier() and isinstance(value, str)
-    })
+    return MCPChannelEvent(source, content, meta)
 
 
 @asynccontextmanager

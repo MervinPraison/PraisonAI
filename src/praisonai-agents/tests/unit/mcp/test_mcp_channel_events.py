@@ -133,6 +133,7 @@ def test_bad_content_and_meta_are_dropped(connect):
         {"content": 5},
         {},
         {"content": "x" * 16_001},
+        {"content": "x" * 15_990, "meta": {"key": "12345678"}},
         {"content": "x" * 16_000},
         {"content": "a", "meta": {"ok": "1", "not-ok": "2", "count": 3}},
         {"content": "b", "meta": ["ok"]},
@@ -165,6 +166,23 @@ def test_a_restarted_server_keeps_its_channel(connect):
     client.runner._dead = "lost"
     _push(client)
     assert [(event.source, event.content) for event in events] == [("ci", "early"), ("ci", "early"), ("ci", "again")]
+
+
+def test_shutdown_releases_the_callable(connect):
+    import gc
+    import weakref
+
+    class Target:
+        def receive(self, event):
+            pass
+
+    target = Target()
+    client = connect([], on_channel_event=target.receive)
+    runner, released = client.runner, weakref.ref(target)
+    client.shutdown()
+    del target
+    gc.collect()
+    assert released() is None and not runner.is_alive()
 
 
 def test_without_a_callable_events_are_ignored(connect):

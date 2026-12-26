@@ -28,6 +28,7 @@ from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
 from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..utils.turn_limit import run_deadline, time_left, tool_limit
+from .message_steering import without_events
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
 logger = get_logger(__name__)
@@ -2808,7 +2809,7 @@ class ToolExecutionMixin:
         """
         # Auto-memory extraction (opt-in via MemoryConfig(auto_memory=True))
         if response and process_auto_memory:
-            prompt_str = _memory_prompt_text(prompt)
+            prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, "_auto_memory", False):
                 self._process_auto_memory(prompt_str, str(response))
             # Persist the raw turn whenever memory is enabled so a later Agent
@@ -2822,6 +2823,7 @@ class ToolExecutionMixin:
 
         # Auto-learning extraction (opt-in via LearnConfig(mode=LearnMode.AGENTIC))
         self._process_auto_learning()
+        self._external_events = ()
 
         # Periodic nudge (opt-in via LearnConfig(nudge_interval>0)).
         # Appends a system note to chat_history so it is visible on the NEXT
@@ -2918,7 +2920,7 @@ class ToolExecutionMixin:
             response = self._apply_after_agent_results(response, after_agent_input, results)
 
         if response and getattr(self, '_memory_instance', None):
-            prompt_str = _memory_prompt_text(prompt)
+            prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, '_auto_memory', False):
                 await asyncio.to_thread(self._process_auto_memory, prompt_str, str(response))
             else:

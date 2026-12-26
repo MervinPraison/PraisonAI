@@ -123,6 +123,7 @@ def _complete_exchanges(history: list) -> list:
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .message_steering import without_events
 
 logger = get_logger(__name__)
 
@@ -1188,7 +1189,6 @@ class MemoryMixin:
 
         try:
             from ..memory.auto_memory import AutoMemory
-            from .message_steering import without_external_events
             # Lazy-create AutoMemory wrapper on first use
             with _auto_memory_init_lock:
                 if not hasattr(self, '_auto_memory_instance') or self._auto_memory_instance is None:
@@ -1198,8 +1198,7 @@ class MemoryMixin:
                         verbose=1 if getattr(self, 'verbose', False) else 0,
                     )
             self._auto_memory_instance.process_interaction(
-                # A pending event is part of the prompt, but states no facts about the user.
-                user_message=without_external_events(str(user_message)),
+                user_message=str(user_message),
                 assistant_response=str(assistant_response),
                 # Per turn: one agent can serve several people.
                 metadata=self._turn_memory_metadata(),
@@ -1242,9 +1241,7 @@ class MemoryMixin:
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)
         if long_store is None and short_store is None:
             return
-        from .message_steering import without_external_events
-        # Outside events in the prompt are not what the user said: keep them out of the store.
-        text = f"User: {without_external_events(str(user_message))}\nAssistant: {assistant_response}"
+        text = f"User: {user_message}\nAssistant: {assistant_response}"
         metadata = self._turn_memory_metadata()
 
         def _do_store():
@@ -1282,18 +1279,17 @@ class MemoryMixin:
 
     def _recent_learning_messages(self):
         """The user's message and the final answer, without the tool traffic and outside events between."""
-        from .message_steering import without_external_events
         recent = []
         for message in reversed(self.chat_history):
             if message.get("role") == "tool" or message.get("tool_calls"):
                 continue
             content = message.get("content")
             if message.get("role") == "user" and isinstance(content, str):
-                own = without_external_events(content)
+                own = without_events(self, content)
                 if own != content:
-                    if own.strip() in ("", "[steering]"):
+                    if own in ("", "[steering]"):
                         continue
-                    message = {**message, "content": own.strip()}
+                    message = {**message, "content": own}
             recent.append(message)
             if len(recent) == 2:
                 break
