@@ -2,8 +2,11 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.15.0 (unreleased)
 
+- `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
