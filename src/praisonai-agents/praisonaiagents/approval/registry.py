@@ -593,6 +593,12 @@ class ApprovalRegistry:
         finally:
             self._active_scope.reset(token)
 
+    def _leave_handoff(self) -> None:
+        """In this context, only what the running agent itself was allowed counts from now on."""
+        scope = self._active_scope.get(None)
+        if type(scope) is tuple:
+            self._active_scope.set(scope[0])
+
     def is_already_approved(
         self,
         tool_name: str,

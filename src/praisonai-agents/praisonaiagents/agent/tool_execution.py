@@ -260,6 +260,8 @@ def leave_turn():
     from .handoff import _handoff_sources_var
     run_deadline.set(None)
     _handoff_sources_var.set(())  # it outlives the handoff too: those agents no longer answer for it
+    from ..approval import get_approval_registry
+    get_approval_registry()._leave_handoff()
     _turn_counters.set(())  # its turns are not a result of whoever started it
     _run_loop_window.set(None)  # nor iterations of the autonomous run that started it
     # A team or parallel step sets its stop when it returns. The runner's own stop stays.

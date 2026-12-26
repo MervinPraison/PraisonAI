@@ -438,6 +438,32 @@ def test_a_tool_that_asks_itself_finds_the_answer_of_the_parent(mode, console):
 
 
 @MODES
+@pytest.mark.parametrize("by_parent", [True, False])
+def test_background_work_does_not_keep_the_answer_of_the_parent(mode, by_parent):
+    from praisonaiagents.agent.tool_execution import leave_turn
+    counts, registry = [], get_approval_registry()
+
+    @require_approval(risk_level="high")
+    def send_report(text: str) -> str:
+        """Send a report."""
+        def in_background():
+            counts.append(registry.is_already_approved("send_report", {"text": text}))
+            leave_turn()
+            counts.append(registry.is_already_approved("send_report", {"text": text}))
+        contextvars.copy_context().run(in_background)
+        return "sent"
+
+    child, backend = _agent("child", **({} if by_parent else {"approval": Backend()})), Backend()
+    child.tools.append(send_report)
+    _calls(child, ("send_report", {"text": "a"}))
+    try:
+        assert _handoff(mode, _agent("parent", approval=backend, handoffs=[child]), child).success
+    finally:
+        registry.remove_requirement("send_report")
+    assert counts == [True, not by_parent]  # as on main, its own answer goes on
+
+
+@MODES
 def test_what_a_skill_allows_the_child_is_not_asked(mode):
     child, backend, ran = _agent("child"), Backend(approved=False), []
 
