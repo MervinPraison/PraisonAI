@@ -779,10 +779,11 @@ class Task:
                         # For standard model strings
                         llm_model = self.agent.llm
 
-                metrics = self.memory.calculate_quality_metrics(
+                metrics = await asyncio.to_thread(
+                    self.memory.calculate_quality_metrics,
                     task_output.raw,
                     self.expected_output,
-                    llm=llm_model
+                    llm=llm_model,
                 )
                 logger.info(f"Task {self.id}: Quality metrics calculated: {metrics}")
 
@@ -791,23 +792,25 @@ class Task:
 
                 # Store in both short and long-term memory with higher threshold
                 logger.info(f"Task {self.id}: Finalizing task output in memory...")
-                self.memory.finalize_task_output(
+                await asyncio.to_thread(
+                    self.memory.finalize_task_output,
                     content=task_output.raw,
                     agent_name=self.agent.name if self.agent else "Agent",
                     quality_score=quality_score,
                     threshold=0.7,  # Only high quality outputs in long-term memory
                     metrics=metrics,
-                    task_id=self.id
+                    task_id=self.id,
                 )
                 logger.info(f"Task {self.id}: Finalized task output in memory")
 
                 # Store quality metrics separately
                 logger.info(f"Task {self.id}: Storing quality metrics...")
-                self.memory.store_quality(
+                await asyncio.to_thread(
+                    self.memory.store_quality,
                     text=task_output.raw,
                     quality_score=quality_score,
                     task_id=self.id,
-                    metrics=metrics
+                    metrics=metrics,
                 )
 
                 # Build context for next tasks
@@ -816,23 +819,26 @@ class Task:
                     # Use cache-optimized context if available for better prompt caching
                     if hasattr(self.memory, 'build_cache_optimized_context'):
                         try:
-                            cache_result = self.memory.build_cache_optimized_context(
+                            cache_result = await asyncio.to_thread(
+                                self.memory.build_cache_optimized_context,
                                 task_descr=task_output.raw,
                                 max_items=5,
-                                include_cache_boundary=False  # Don't include boundary for task context
+                                include_cache_boundary=False,  # Don't include boundary for task context
                             )
                             context = cache_result.get('stable_prefix', '')
                         except Exception as e:
                             # Fall back to standard context building
                             logger.debug(f"Cache-optimized context failed for task '{self.id}', falling back to standard: {e}")
-                            context = self.memory.build_context_for_task(
+                            context = await asyncio.to_thread(
+                                self.memory.build_context_for_task,
                                 task_descr=task_output.raw,
-                                max_items=5
+                                max_items=5,
                             )
                     else:
-                        context = self.memory.build_context_for_task(
+                        context = await asyncio.to_thread(
+                            self.memory.build_context_for_task,
                             task_descr=task_output.raw,
-                            max_items=5
+                            max_items=5,
                         )
                     logger.info(f"Task {self.id}: Built context for next tasks: {len(context)} items")
 
@@ -991,6 +997,12 @@ Context:
             logger.warning(f"Task {self.id}: Callback signature inspection failed, falling back to single parameter: {e}")
             param_count = 1
 
+        async def _call(*args):
+            if inspect.iscoroutinefunction(self.callback):
+                return await self.callback(*args)
+            result = await asyncio.to_thread(self.callback, *args)
+            return await result if inspect.isawaitable(result) else result
+
         if param_count >= 2:
             # Enhanced: two parameter callback with metadata
             metadata = {
@@ -1011,17 +1023,15 @@ Context:
             except TypeError:
                 # Optional keyword-only arguments and **kwargs do not accept
                 # a second positional argument. Preserve the one-argument call.
-                result = self.callback(task_output)
+                await _call(task_output)
             else:
-                result = self.callback(task_output, metadata)
+                await _call(task_output, metadata)
         elif param_count == 1:
             # Backward compatible: single parameter callback
-            result = self.callback(task_output)
+            await _call(task_output)
         else:
             # No parameter callback - unusual but handle gracefully
-            result = self.callback()
-        if inspect.isawaitable(result):
-            await result
+            await _call()
 
     def evaluate_when(self, context: Dict[str, Any]) -> bool:
         """
