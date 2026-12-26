@@ -357,7 +357,7 @@ export interface RunOptions {
    * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
    * word such as `update`; else the model is told that it may have done its work.
    *
-   * The journal has this run only. The turns before it come from the `sessionId` or the `db`: without them the model
+   * The journal has this run only. The turns before it come from the `sessionId`, also with a `db`: without it the model
    * answers a second turn as if it were the first. Pictures are not in the journal either: a run that had some is only
    * resumed with as many `attachments`. Give the other options of the call again, such as `tools` and `output`.
    * `maxBudget` counts from zero. Turns `durable` on for this call. Default: none.
@@ -365,11 +365,11 @@ export interface RunOptions {
    * @example
    * const journal = new RunJournal();
    * for (const id of await journal.interruptedRuns()) {
-   *   const { agent: name, task, attempts } = (await journal.runMeta(id))!;
+   *   const run = await journal.runMeta(id);
    *   // An error that stays would cost money at every start.
-   *   if (name !== agent.name || attempts >= 3) continue;
+   *   if (run?.agent !== agent.name || run.attempts >= 3) continue;
    *   try {
-   *     await agent.start(task, { resumeRunId: id });
+   *     await agent.start(run.task, { resumeRunId: id });
    *   } catch (error) {
    *     console.error(id, error); // the next one has its turn
    *   }
