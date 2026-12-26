@@ -6,6 +6,9 @@ import { Agent, setApprovalBackend } from '../../src/index';
 import { approvalRequest, type ApprovalBackend } from '../../src/approval/backends';
 import { mockModel, toolCall } from '../../src/testing';
 
+// A bot that asks leaves its AsyncLocalStorage on, and other test files of this worker look whether one is.
+afterAll(() => (globalThis as any)[Symbol.for('praisonai.approvalTurns')]?.disable());
+
 export interface AskedQuestion {
   /** The text that a person sees. */
   text: string;

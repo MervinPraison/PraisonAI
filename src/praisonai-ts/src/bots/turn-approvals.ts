@@ -43,6 +43,7 @@ export class BotApprovals {
       requestApprovalSync: () => refused('A chat cannot be asked synchronously.'),
     });
     try {
+      // Stays on after the turn, unlike `createAsyncStore()`: what a tool left running has to find that its turn is over.
       return await openTurns(() => new AsyncLocalStorage<TurnApproval>()).run({ ask, gate: askAll ? this.gate : undefined }, run);
     } finally {
       over = true;
