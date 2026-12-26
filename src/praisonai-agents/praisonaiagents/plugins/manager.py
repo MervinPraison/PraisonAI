@@ -1478,8 +1478,7 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
                 return decision
             if (isinstance(new_prompt, str) and hasattr(data, "prompt")
                     and new_prompt != data.prompt):
-                data.prompt = new_prompt
-                # The agent reads the rewrite from the result, not the event.
+                # The runner hands it on. A write here could come after a timeout.
                 return HookResult(modified_input={"prompt": new_prompt})
             return HookResult.allow()
         yield HookEvent.BEFORE_AGENT, before_agent_hook
@@ -1602,7 +1601,6 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
             # a None would make it fall back to the message before any rewrite.
             if (isinstance(content, str) and hasattr(data, "content")
                     and content != data.content):
-                data.content = content
                 return HookResult(modified_input={"content": content})
             return HookResult.allow()
         yield HookEvent.MESSAGE_RECEIVED, before_message_hook
@@ -1618,10 +1616,8 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
                 return decision
             if (isinstance(new, dict) and isinstance(new.get("content"), str)
                     and hasattr(data, "content")):
-                data.content = new["content"]
-                # Bot delivery reads the canonical rewrite field on the result,
-                # not just the mutated event payload.
-                return HookResult(modified_input={"content": data.content})
+                # Bot delivery reads the canonical rewrite field on the result.
+                return HookResult(modified_input={"content": new["content"]})
             return HookResult.allow()
         yield HookEvent.MESSAGE_SENDING, after_message_hook
 

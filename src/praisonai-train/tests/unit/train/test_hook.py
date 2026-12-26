@@ -383,12 +383,16 @@ class TestSharedRegistry:
         {"role": "Helper"},
     ])
     @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-    def test_a_real_agent_is_guided(self, options):
+    def test_a_real_agent_is_guided(self, options, tmp_path, monkeypatch):
         import asyncio
         from praisonaiagents import Agent
         from praisonaiagents.cli_backend.protocols import CliBackendResult
         from praisonaiagents.hooks import HookRegistry
 
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.chdir(tmp_path)
         prompts = []
 
         class Backend:
