@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,40 @@ def test_concurrent_claims_have_exactly_one_winner(tmp_path):
     for p in procs:
         p.join(timeout=60)
     assert sum(outcomes) == 1
+
+
+def _hold(d, acquired, finish, release):
+    lock = state_lock(Path(d))
+    acquired.put(lock.acquire_lock("127.0.0.1", 8765))
+    finish.wait()
+    if release:
+        lock.release_lock()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file locks")
+@pytest.mark.parametrize("release", [True, False])
+def test_live_gateway_of_another_container_is_not_replaced(tmp_path, release):
+    """Two containers on one volume: the lock's PID and start time say nothing here."""
+    ctx = multiprocessing.get_context("spawn")
+    acquired, finish = ctx.Queue(), ctx.Event()
+    old = ctx.Process(target=_hold, args=(str(tmp_path), acquired, finish, release))
+    old.start()
+    assert acquired.get(timeout=60) is True
+    lock = state_lock(tmp_path)
+    # What a new container sees: its own PID, with the start time of another process.
+    seen = f"{os.getpid()}\n0.0.0.0\n8765\n0\n1.0\n"
+    lock.lock_file.write_text(seen)
+
+    try:
+        assert lock.acquire_lock("127.0.0.1", 8765) is False
+        assert lock.lock_file.read_text() == seen
+        finish.set()
+        old.join(timeout=60)
+        assert lock.acquire_lock("127.0.0.1", 8765) is True  # stopped, or just died
+        assert state_lock(tmp_path).acquire_lock("127.0.0.1", 8765) is True  # same process
+    finally:
+        finish.set()
+        lock.release_lock()
 
 
 def test_claim_never_overwrites_existing_lock(tmp_path):

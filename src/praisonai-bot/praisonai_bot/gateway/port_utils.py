@@ -12,9 +12,8 @@ import re
 import socket
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 def is_port_in_use(host: str = "127.0.0.1", port: int = 8765) -> bool:
@@ -134,6 +133,11 @@ def is_process_running(pid: Optional[int]) -> bool:
         return False
 
 
+# Kernel locks by (PID, path); a forked child inherits this but not the locks.
+# The file must stay open: the kernel drops the lock when it is closed.
+_kernel_locks: Dict[Tuple[int, str], Any] = {}
+
+
 class GatewayPIDLock:
     """Manages PID lock file for single-instance gateway enforcement."""
     
@@ -164,25 +168,48 @@ class GatewayPIDLock:
         Returns:
             True if lock acquired successfully, False if conflict
         """
-        # Serialise check-then-claim across processes so two simultaneous
-        # starts can never both observe "no live holder" and both win.
-        with self._claim_guard():
-            return self._acquire_locked(host, port)
+        # The kernel lock is held until ``release_lock`` or the end of the process.
+        # It lets only one of several simultaneous starts win, and it also works
+        # between containers that share the folder, where a PID says nothing.
+        if not self._acquire_kernel_lock():
+            return False
+        acquired = False
+        try:
+            acquired = self._acquire_locked(host, port)
+        finally:
+            if not acquired:
+                self._release_kernel_lock()
+        return acquired
 
-    @contextmanager
-    def _claim_guard(self):
-        """Hold an OS advisory lock on a sidecar file for the claim (POSIX)."""
+    def _kernel_lock_key(self) -> Tuple[int, str]:
+        return os.getpid(), os.path.realpath(self.lock_file) + ".guard"
+
+    def _acquire_kernel_lock(self) -> bool:
+        """Lock a sidecar file (POSIX). False if another process holds the lock."""
+        key = self._kernel_lock_key()
+        if key in _kernel_locks:
+            return True
         try:
             import fcntl
-        except ImportError:  # Windows: exclusive link() below still applies
-            yield
-            return
-        guard = open(self.lock_file.with_name(self.lock_file.name + ".guard"), "a")
+        except ImportError:  # Windows: the PID check and link() still apply
+            return True
+        guard = open(key[1], "a")
         try:
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            yield
-        finally:
-            guard.close()  # closing drops the flock
+            # ``lockf``, not ``flock``: a forked child must not keep the lock.
+            fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            guard.close()
+            return False
+        except OSError:  # file system without locks: only the PID check applies
+            guard.close()
+            return True
+        _kernel_locks[key] = guard
+        return True
+
+    def _release_kernel_lock(self) -> None:
+        guard = _kernel_locks.pop(self._kernel_lock_key(), None)
+        if guard is not None:
+            guard.close()
 
     def _acquire_locked(self, host: str, port: int) -> bool:
         current_pid = os.getpid()
@@ -263,6 +290,7 @@ class GatewayPIDLock:
                 self.lock_file.unlink()
         except OSError:
             pass
+        self._release_kernel_lock()  # last, so the next owner's file is not removed
     
     def get_lock_info(self) -> Optional[dict]:
         """Get information about the current lock.
