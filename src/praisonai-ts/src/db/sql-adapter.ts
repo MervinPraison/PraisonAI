@@ -162,6 +162,7 @@ function toRun({ promptTokens, completionTokens, totalTokens, ...run }: any): Db
 export abstract class SqlDbAdapter implements DbAdapter {
   private connection: SqlConnection | null = null;
   private connecting: Promise<void> | null = null;
+  private readonly running = new Set<Promise<unknown>>();
 
   protected constructor(protected readonly dialect: SqlDialect) {}
 
@@ -177,8 +178,9 @@ export abstract class SqlDbAdapter implements DbAdapter {
   }
 
   async disconnect(): Promise<void> {
-    // Do not leave a half-open handle behind if disconnect races connect.
-    await this.connecting?.catch(() => undefined);
+    // What was called before is finished first. Its next statement would open a connection
+    // that nothing closes, and a pg pool that ends never answers the queries that wait in it.
+    while (this.connecting || this.running.size > 0) await Promise.allSettled([this.connecting, ...this.running]);
     const { connection } = this;
     this.connection = null;
     await connection?.close();
@@ -191,10 +193,15 @@ export abstract class SqlDbAdapter implements DbAdapter {
   /**
    * The Agent never calls `connect()`, so every operation opens on demand. One
    * that cannot rejects: no operation ever quietly succeeds against memory.
+   * All statements of an operation belong in one `use`: disconnect() waits for it.
    */
-  private async db(): Promise<SqlConnection> {
-    while (!this.connection) await this.connect();
-    return this.connection;
+  private use<T>(operation: (db: SqlConnection) => T | Promise<T>): Promise<T> {
+    const result: Promise<T> = (async () => {
+      while (!this.connection) await this.connect();
+      return operation(this.connection);
+    })().finally(() => { this.running.delete(result); });
+    this.running.add(result);
+    return result;
   }
 
   private async openAndMigrate(): Promise<void> {
@@ -271,23 +278,21 @@ export abstract class SqlDbAdapter implements DbAdapter {
     const cols = TABLES[table];
     const names = cols.map((c) => this.quoted(c.name));
     const insert = `INSERT INTO ${this.name(table)} (${names.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
-    await (await this.db()).run(
-      this.dialect.upsert(insert, names.slice(1)),
-      cols.map((c) => toColumn(record[c.field], c)),
-    );
+    const values = cols.map((c) => toColumn(record[c.field], c));
+    await this.use((db) => db.run(this.dialect.upsert(insert, names.slice(1)), values));
   }
 
   private async update(table: Table, id: string, updates: Record<string, any>): Promise<void> {
     const changed = TABLES[table].slice(1).filter((c) => updates[c.field] !== undefined);
     if (changed.length === 0) return;
-    await (await this.db()).run(
+    await this.use((db) => db.run(
       `UPDATE ${this.name(table)} SET ${changed.map((c) => `${this.quoted(c.name)} = ?`).join(', ')} WHERE id = ?`,
       [...changed.map((c) => toColumn(updates[c.field], c)), id],
-    );
+    ));
   }
 
   private async select(table: Table, rest: string, params: SqlValue[]): Promise<any[]> {
-    const rows = await (await this.db()).all(`SELECT * FROM ${this.name(table)} ${rest}`, params);
+    const rows = await this.use((db) => db.all(`SELECT * FROM ${this.name(table)} ${rest}`, params));
     return rows.map((row) =>
       Object.fromEntries(TABLES[table].map((c) => [c.field, fromColumn(row[c.name], c.type)])));
   }
@@ -304,8 +309,8 @@ export abstract class SqlDbAdapter implements DbAdapter {
     return (await this.select(table, `${order('DESC')} LIMIT ${count(limit)}`, [owner])).reverse();
   }
 
-  private async removeToolCalls(sessionId: string): Promise<void> {
-    await (await this.db()).run(
+  private async removeToolCalls(db: SqlConnection, sessionId: string): Promise<void> {
+    await db.run(
       `DELETE FROM ${this.name('tool_calls')} WHERE run_id IN (SELECT id FROM ${this.name('runs')} WHERE session_id = ?)`,
       [sessionId],
     );
@@ -327,16 +332,17 @@ export abstract class SqlDbAdapter implements DbAdapter {
 
   /** Remove the session with everything recorded in it. */
   async deleteSession(id: string): Promise<void> {
-    const db = await this.db();
-    await this.removeToolCalls(id);
-    await db.run(
-      `DELETE FROM ${this.name('spans')} WHERE trace_id IN (SELECT id FROM ${this.name('traces')} WHERE session_id = ?)`,
-      [id],
-    );
-    for (const table of ['traces', 'runs', 'messages'] as const) {
-      await db.run(`DELETE FROM ${this.name(table)} WHERE session_id = ?`, [id]);
-    }
-    await db.run(`DELETE FROM ${this.name('sessions')} WHERE id = ?`, [id]);
+    await this.use(async (db) => {
+      await this.removeToolCalls(db, id);
+      await db.run(
+        `DELETE FROM ${this.name('spans')} WHERE trace_id IN (SELECT id FROM ${this.name('traces')} WHERE session_id = ?)`,
+        [id],
+      );
+      for (const table of ['traces', 'runs', 'messages'] as const) {
+        await db.run(`DELETE FROM ${this.name(table)} WHERE session_id = ?`, [id]);
+      }
+      await db.run(`DELETE FROM ${this.name('sessions')} WHERE id = ?`, [id]);
+    });
   }
 
   async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
@@ -358,8 +364,10 @@ export abstract class SqlDbAdapter implements DbAdapter {
 
   /** Remove what was said: the messages, and the tool calls, which hold the same text. */
   async deleteMessages(sessionId: string): Promise<void> {
-    await this.removeToolCalls(sessionId);
-    await (await this.db()).run(`DELETE FROM ${this.name('messages')} WHERE session_id = ?`, [sessionId]);
+    await this.use(async (db) => {
+      await this.removeToolCalls(db, sessionId);
+      await db.run(`DELETE FROM ${this.name('messages')} WHERE session_id = ?`, [sessionId]);
+    });
   }
 
   // -- Runs and tool calls --------------------------------------------------
@@ -419,15 +427,16 @@ export abstract class SqlDbAdapter implements DbAdapter {
 
   /** Schema version recorded in the database. */
   async getSchemaVersion(): Promise<string | null> {
-    const [row] = await (await this.db()).all(
+    const [row] = await this.use((db) => db.all(
       `SELECT value FROM praisonai_meta WHERE ${this.quoted('key')} = ?`, ['schema_version'],
-    );
+    ));
     return row ? String(row.value) : null;
   }
 
   /** Remove every row of these tables, keeping the schema. */
   async clear(): Promise<void> {
-    const db = await this.db();
-    for (const table of (Object.keys(TABLES) as Table[]).reverse()) await db.run(`DELETE FROM ${this.name(table)}`);
+    await this.use(async (db) => {
+      for (const table of (Object.keys(TABLES) as Table[]).reverse()) await db.run(`DELETE FROM ${this.name(table)}`);
+    });
   }
 }

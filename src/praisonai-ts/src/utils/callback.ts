@@ -11,7 +11,12 @@ export function callAndForget(call: () => unknown, failed: (error: unknown) => v
   }
 }
 
-/** The same for a result that is there already. */
+/**
+ * The same for a result that is there already. Only for a real promise, also one of
+ * another realm: `.then()` of a query builder would start the query.
+ */
 export function ignoreResult(result: unknown, failed: (error: unknown) => void): void {
-  if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function') void Promise.resolve(result).catch(failed);
+  if (result instanceof Promise || (result as Promise<unknown> | undefined)?.[Symbol.toStringTag] === 'Promise') {
+    void Promise.resolve(result).catch(failed);
+  }
 }

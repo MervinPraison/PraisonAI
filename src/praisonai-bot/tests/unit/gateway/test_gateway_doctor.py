@@ -673,6 +673,45 @@ def test_gateway_test_check_runtime_json(monkeypatch, tmp_path):
     assert payload["runtime"]["ok"] is True
 
 
+def test_gateway_test_check_runtime_prints_degraded_channels(monkeypatch, tmp_path):
+    """A ready gateway with a channel down passes, but names the channel."""
+    typer_testing = pytest.importorskip("typer.testing")
+    from praisonai_bot.gateway.preflight import RuntimeCheckResult, RuntimeProbeResult
+
+    async def all_ok_probe(self):
+        return ProbeResult(ok=True, platform=self._platform, bot_username="bot")
+
+    up = RuntimeProbeResult(ok=True, status_code=200, body={})
+    ready = RuntimeProbeResult(
+        ok=True,
+        status_code=200,
+        body={"ready": True, "failing": [], "degraded": ["channel:discord"]},
+    )
+    monkeypatch.setattr(Bot, "probe", all_ok_probe)
+    monkeypatch.setattr(
+        "praisonai_bot.cli.commands.gateway._check_gateway_secret_strength",
+        lambda _cfg: None,
+    )
+    monkeypatch.setattr(
+        "praisonai_bot.cli.commands.gateway._check_runtime",
+        lambda _cfg: RuntimeCheckResult(
+            ok=True, host="127.0.0.1", port=8765,
+            info=up, health=up, ready=ready, live=up,
+        ),
+    )
+
+    cfg = tmp_path / "gateway.yaml"
+    cfg.write_text("channels:\n  slack:\n    platform: slack\n    token: s\n")
+
+    from praisonai_bot.cli.commands.gateway import app
+
+    result = typer_testing.CliRunner().invoke(
+        app, ["test", "--config", str(cfg), "--check-runtime"]
+    )
+    assert result.exit_code == 0
+    assert "degraded: 'channel:discord'" in result.stdout
+
+
 def test_gateway_test_check_inbound_fails(monkeypatch, tmp_path):
     typer_testing = pytest.importorskip("typer.testing")
 

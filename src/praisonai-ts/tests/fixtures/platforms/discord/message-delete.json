@@ -1,0 +1,11 @@
+{
+  "$source": "https://docs.discord.com/developers/events/gateway-events#message-delete",
+  "op": 0,
+  "s": 3,
+  "t": "MESSAGE_DELETE",
+  "d": {
+    "id": "1200000000000000001",
+    "channel_id": "1100000000000000901",
+    "guild_id": "1100000000000000900"
+  }
+}

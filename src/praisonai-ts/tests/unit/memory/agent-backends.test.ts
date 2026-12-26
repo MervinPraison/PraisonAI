@@ -184,7 +184,7 @@ describe('Agent memory backends', () => {
         urls.push(url);
         return { isOpen: true, on() {}, ref() {}, unref() {}, connect: async () => undefined, sendCommand: async ([name, ...args]: string[]) => commands[name](...args) };
       },
-    }), { virtual: true });
+    }));
     process.env.REDIS_URL = 'redis://localhost:1/0';
     try {
       const memory = (userId: string) => ({ backend: 'redis', userId });
@@ -199,7 +199,6 @@ describe('Agent memory backends', () => {
     }
   });
 
-  // With the packages `redis` and `pg` installed.
   for (const [backend, url] of [['redis', process.env.PRAISONAI_TEST_REDIS_URL], ['postgres', process.env.PRAISONAI_TEST_POSTGRES_URL]]) {
     (url ? it : it.skip)(`recalls from a real ${backend} server`, async () => {
       process.env.REDIS_URL = process.env.DATABASE_URL = url;

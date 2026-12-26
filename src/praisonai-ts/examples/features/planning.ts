@@ -1,10 +1,10 @@
 /**
  * Planning Example - Using planning mode for complex tasks
  * 
- * Run: npx ts-node examples/features/planning.ts
+ * Run: npx tsx examples/features/planning.ts
  */
 
-import { Agent, Plan, PlanStep, TodoList, TodoItem } from '../../src';
+import { Agent, Plan, PlanStep, TodoList, TodoItem } from 'praisonai';
 
 async function main() {
   // Create a plan for a complex task
