@@ -8,7 +8,12 @@ across the approval system.
 import hashlib
 import json
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
+from collections.abc import Iterable, Mapping
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TypeVar
+
+from praisonaiagents._logging import get_logger
+
+logger = get_logger(__name__)
 
 T = TypeVar('T')
 
@@ -35,6 +40,56 @@ def explicit_approval(value: Any) -> bool:
     return False
 
 
+def match_name(name: Any) -> str:
+    """The name as compared with a tool's parameters, which also ignores capitals."""
+    return bare_argument_name(name).lower()
+
+
+def kept_arguments(arguments: Dict[str, Any], edits: Iterable[str], removed: Iterable[str]) -> Dict[str, Any]:
+    """The *arguments* that an approver's answer leaves as they are.
+
+    A change replaces every spelling of its name (``path`` and ``path=``), and also other
+    capitals when the call has no argument of that exact name. A removal covers all of them.
+    """
+    changed = {bare_argument_name(name) for name in edits}
+    other_capitals = changed - {bare_argument_name(name) for name in arguments}
+    gone = {match_name(name) for name in (*other_capitals, *removed)}
+    return {k: v for k, v in arguments.items() if bare_argument_name(k) not in changed and match_name(k) not in gone}
+
+
+def removed_names(decision: Any) -> Set[str]:
+    """The names in ``removed_args``, as :func:`match_name` compares them."""
+    names = getattr(decision, "removed_args", None) or ()
+    return {match_name(name) for name in ([names] if isinstance(names, str) else names)}
+
+
+def approved_arguments(decision: Any, arguments: Dict[str, Any], tool_name: Optional[str] = None) -> Dict[str, Any]:
+    """The arguments that an approved call runs with; ``arguments`` itself when nothing was edited.
+
+    Arguments the approver left out stay; with *tool_name*, a warning names them. Changed
+    values come last, so that they are the ones that run.
+    """
+    edits, removed = getattr(decision, "modified_args", None) or {}, removed_names(decision)
+    if not edits and not removed:
+        return arguments
+    if tool_name:
+        warn_left_out(decision, arguments, tool_name)
+    return {**kept_arguments(arguments or {}, edits, removed), **edits}
+
+
+def warn_left_out(decision: Any, arguments: Dict[str, Any], tool_name: str) -> None:
+    """Name the arguments that an edit left as they are, and the removed ones that the call does not have."""
+    edits, removed = getattr(decision, "modified_args", None), removed_names(decision)
+    left_out = edits and list(kept_arguments(arguments or {}, edits, removed))
+    if left_out:
+        logger.warning(
+            "The approver of %s left out %s in modified_args: the model's values are used. "
+            "To remove an argument, name it in ApprovalDecision.removed_args.", tool_name, left_out)
+    unknown = removed - {match_name(name) for name in arguments or ()}
+    if unknown:
+        logger.warning("The approver of %s removed %s, which the call does not have.", tool_name, sorted(unknown))
+
+
 def get_active_approval_turn(backend: object) -> Optional[int]:
     """Return an opaque, process-local key for the current turn's configured backend."""
     from ..agent.tool_execution import _active_turn_cancel
@@ -54,13 +109,27 @@ def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:
     de-duplication (``ApprovalRegistry``) and doom-loop detection, so the two
     safety subsystems cannot silently diverge.
 
-    Falls back to ``"unhashable"`` if the arguments cannot be serialised.
+    Falls back to ``"unhashable"`` if the arguments cannot be serialised. That word
+    does not identify a call; approvals use :func:`approval_key`.
     """
     try:
         payload = json.dumps(arguments or {}, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
     except (TypeError, ValueError):
         return "unhashable"
+
+
+def approval_key(arguments: Optional[Dict[str, Any]]) -> str:
+    """The key under which an answer for these arguments is kept and found again.
+
+    Arguments that cannot be compared get a new key every time, so an answer
+    about one such call never covers another.
+    """
+    key = hash_tool_args(arguments)
+    if key != "unhashable":
+        return key
+    from uuid import uuid4
+    return f"unhashable-{uuid4().hex}"
 
 
 # Tool names that map to a shell-command permission target (``bash:<command>``)
@@ -75,10 +144,12 @@ _SHELL_TOOLS = frozenset({
 # NOTE: ``apply_patch`` is deliberately absent. It takes ``patch`` (multi-file
 # patch text), not a single path, so there is no stable path to pin a scoped
 # grant to — it falls through to ``tool:apply_patch:<args-hash>`` rather than a misleading
-# ``edit:<...>`` target that could silently cover unrelated files on reuse.
+# ``edit:<...>`` target that could silently cover unrelated files on reuse. Rules that
+# deny or ask about one of its files count through :func:`patch_targets`.
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
+    "multiedit": "edit",
     "write_file": "write",
     "acp_create_file": "write",
     "delete_file": "delete",
@@ -86,6 +157,17 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "move_file": "move",
     "copy_file": "copy",
 }
+
+# Tools that only write or edit files or create folders: what "accept edits" accepts.
+FILE_EDIT_TOOLS = frozenset({
+    *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
+    "edit", "write", "apply_patch", "multi_edit", "ast_grep_rewrite",
+    "code_write_file", "code_apply_diff", "code_search_replace",
+    "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
+})
+
+# Tools that only read but need an approval: a backend in plan mode asks about them.
+READ_APPROVAL_TOOLS = frozenset({"crawl", "scrape_page", "read_skill_file"})
 
 # Argument keys commonly holding the shell command / file path, in priority order.
 _COMMAND_KEYS = ("command", "cmd", "code", "query")
@@ -103,7 +185,7 @@ READ_CONTENT_TOOLS = frozenset({
     "grep", "grep_search", "grep_count", "search_files",
     "ast_grep_search", "ast_grep_scan",
 })
-_READ_LISTING_TOOLS = frozenset({
+READ_LISTING_TOOLS = frozenset({
     "list_files", "code_list_files", "list_directory", "list_skill_scripts",
     "glob", "glob_search", "glob_files", "get_file_info", "copy_file", "move_file",
 })
@@ -117,6 +199,19 @@ _READ_NAME_KEYS = ("glob", "include", "include_patterns", "file_pattern")
 _READ_ROOT_KEYS = ("workspace_root", "workspace")
 
 
+def bare_argument_name(name: Any) -> str:
+    """An argument name without the spaces and ``=`` a model may add: ``command=`` is ``command``."""
+    name = str(name)
+    while name != (name := name.strip().rstrip("=")):
+        pass  # so that cleaning a name twice gives the same name
+    return name
+
+
+def fold_argument_names(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """*arguments* under their bare names in lower case, to look one up as dispatch does."""
+    return {bare_argument_name(k).lower(): v for k, v in (arguments or {}).items()}
+
+
 def read_tool_paths(
     tool_name: str, arguments: Optional[Dict[str, Any]] = None, root: Optional[str] = None
 ) -> Optional[List[str]]:
@@ -126,10 +221,10 @@ def read_tool_paths(
     are ignored). A call without a path reads the current directory. A workspace
     argument, or the tool's own workspace *root*, adds each path as seen from there.
     """
-    if tool_name not in READ_CONTENT_TOOLS and tool_name not in _READ_LISTING_TOOLS \
+    if tool_name not in READ_CONTENT_TOOLS and tool_name not in READ_LISTING_TOOLS \
             and not str(tool_name).startswith("lsp_"):
         return None
-    args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
+    args = fold_argument_names(arguments)
 
     def _flatten(value: Any, keys=_READ_PATH_KEYS) -> List[str]:
         if isinstance(value, str) and value.lstrip().startswith("["):
@@ -155,6 +250,24 @@ def read_tool_paths(
     for base in _flatten(args, _READ_ROOT_KEYS)[:1] or ([root] if root else []):
         paths += [os.path.join(base, p) for p in paths]
     return paths
+
+
+def _texts(arguments: Optional[Dict[str, Any]], keys: Tuple[str, ...]) -> List[str]:
+    """The different texts passed under *keys*, in that order. Capitals and a trailing ``=`` do not count."""
+    given = [(bare_argument_name(k).lower(), v.strip())
+             for k, v in (arguments or {}).items() if isinstance(v, str) and v.strip()]
+    return list(dict.fromkeys(v for key in keys for k, v in given if k == key))
+
+
+def named_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+    """A target for every command or path a shell or file tool call names; usually one."""
+    if tool_name in _SHELL_TOOLS:
+        return [f"bash:{text}" for text in _texts(arguments, _COMMAND_KEYS)]
+    prefix = _FILE_TOOL_PREFIXES.get(tool_name)
+    paths = _texts(arguments, _PATH_KEYS) if prefix else []
+    if tool_name == "multiedit":  # its path starts from the folder that the call names, if it does
+        paths = [os.path.join(*_texts(arguments, ("workspace_root",))[:1], path) for path in paths]
+    return [f"{prefix}:{path}" for path in paths]
 
 
 def build_permission_target(
@@ -191,18 +304,9 @@ def build_permission_target(
     """
     args = arguments or {}
 
-    if tool_name in _SHELL_TOOLS:
-        for key in _COMMAND_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"bash:{value.strip()}"
-
-    prefix = _FILE_TOOL_PREFIXES.get(tool_name)
-    if prefix is not None:
-        for key in _PATH_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"{prefix}:{value.strip()}"
+    named = named_targets(tool_name, args)
+    if len(named) == 1:  # a call that names more than one is judged as that exact call
+        return named[0]
 
     if tool_name == "read_file" and args:
         paths = read_tool_paths(tool_name, args)
@@ -213,9 +317,50 @@ def build_permission_target(
     return build_call_target(tool_name, args)
 
 
+def target_prefixes(tool_name: str) -> tuple:
+    """Prefixes of the argument targets that rules use for *tool_name* (``("bash:",)``)."""
+    if tool_name in _SHELL_TOOLS:
+        return ("bash:",)
+    if tool_name in _FILE_TOOL_PREFIXES:
+        return (f"{_FILE_TOOL_PREFIXES[tool_name]}:",)
+    if read_tool_paths(tool_name) is None:
+        return ()
+    return ("read:", "read_file:") if tool_name.endswith("read_file") else ("read:",)
+
+
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
-    return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
+    return f"tool:{tool_name}:{approval_key(arguments)}" if arguments else f"tool:{tool_name}"
+
+
+def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
+
+    Empty for a text that is not a patch, which the tool refuses. Another tool has them only
+    when a call names several commands or paths: :func:`build_permission_target` gives none of those.
+    """
+    if tool_name != "apply_patch":
+        named = named_targets(tool_name, arguments)
+        return named if len(named) > 1 else []
+    from ..tools.edit_tools import EditTools
+
+    targets: Dict[str, None] = {}
+    for name, patch in (arguments or {}).items():
+        if not isinstance(patch, str) or bare_argument_name(name).lower() != "patch":
+            continue
+        try:
+            ops = EditTools._parse_patch(patch)
+        except ValueError:
+            continue
+        for op in ops:
+            if op["op"] == "move":
+                targets[f"move:{op['src']}"] = targets[f"write:{op['dst']}"] = None
+                if op["hunks"]:
+                    targets[f"edit:{op['src']}"] = None
+            else:
+                kind = {"add": "write", "update": "edit"}.get(op["op"], op["op"])
+                targets[f"{kind}:{op['path']}"] = None
+    return list(targets)
 
 
 def build_diff_preview(
@@ -246,12 +391,12 @@ def build_diff_preview(
 
     args = arguments or {}
 
+    paths = _texts(args, _PATH_KEYS)
+    if len(paths) > 1:
+        return None  # the summary shows each of them
+
     def _path() -> str:
-        for key in _PATH_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return tool_name
+        return paths[0] if paths else tool_name
 
     def _read_existing(path: str) -> str:
         try:
@@ -318,6 +463,74 @@ def build_diff_preview(
         return None
 
     return None
+
+
+_RISK_LEVELS = ("low", "medium", "high", "critical")
+# Methods that run whichever action they are given. Any other method is one action.
+_RUN_METHODS = frozenset({"run", "_run", "arun", "_arun", "safe_run", "__call__"})
+
+
+def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
+    """The actions a call runs: the *given* ones, a default, or a method passed as the tool."""
+    import functools
+    import inspect
+
+    any_name = True
+    for level in chain:
+        entry = level
+        if isinstance(level, functools.partial):
+            if level.args:  # ``partial(mail.run, "send")``
+                bound = inspect.signature(level.func).bind_partial(*level.args).arguments
+                if "action" in bound:
+                    return [bound["action"]]
+        elif not inspect.isroutine(level):
+            target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
+            # A class is run by the method that the agent picks for it, ``_run`` first.
+            first, second = ("_run", "run") if inspect.isclass(level) else ("run", "_run")
+            entry = target() if target else getattr(level, first, None) or getattr(level, second, level)
+        try:
+            params = inspect.signature(entry).parameters
+        except (TypeError, ValueError):
+            continue
+        if "action" in params:
+            return given or [params["action"].default]
+        if inspect.ismethod(entry) and entry.__name__ not in _RUN_METHODS:
+            return [entry.__name__]
+        any_name = any_name and any(p.kind is p.VAR_KEYWORD for p in params.values())
+    # Without a parameter that takes it, an ``action`` sent along never arrives.
+    return given if given and any_name else [None]
+
+
+def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """The risk level at which this call of *tool* asks for approval, or ``None`` if it does not ask.
+
+    Reads ``approval_actions``, described at :class:`~praisonaiagents.tools.base.BaseTool`,
+    from the tool or from the tool that a bound method, ``functools.partial``,
+    ``functools.wraps`` function or ``@tool`` wrapper stands for.
+    """
+    chain: List[Any] = []
+    while True:
+        chain.append(tool)
+        levels = getattr(tool, "approval_actions", None)
+        if isinstance(levels, str):  # one name
+            levels = (levels,)
+        if isinstance(levels, (Mapping, list, tuple, set, frozenset)):
+            break
+        inner = (getattr(tool, name, None) for name in ("__wrapped__", "func", "_func", "__self__"))
+        tool = next((t for t in inner if t is not None), None)
+        if tool is None or len(chain) > 8:
+            return None
+
+    def fold(action: Any) -> Any:
+        return action.strip().lower().replace("-", "_") if isinstance(action, str) else None
+
+    if not isinstance(levels, Mapping):  # names without a level
+        levels = dict.fromkeys(levels, "high")
+    levels = {fold(name): level for name, level in levels.items()}
+    given = [v for k, v in (arguments or {}).items() if bare_argument_name(k).lower() == "action"]
+    risks = [levels.get(fold(action), "high") for action in _called_actions(chain, given)]
+    risks = [r if r in _RISK_LEVELS else "high" for r in risks if r is not None]
+    return max(risks, key=_RISK_LEVELS.index, default=None)
 
 
 def run_coroutine_safely(

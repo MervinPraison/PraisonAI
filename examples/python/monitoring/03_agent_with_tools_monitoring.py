@@ -49,7 +49,7 @@ def main():
         instructions="""You are a research assistant that helps find information.
         Use the available tools to search for information and provide comprehensive answers.
         Be thorough in your research and cite your sources.""",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         tools=[duckduckgo, wikipedia]  # Add search tools
     )
     

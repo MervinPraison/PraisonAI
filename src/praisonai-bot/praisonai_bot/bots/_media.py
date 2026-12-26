@@ -156,6 +156,34 @@ def _fetch_url(url: str, max_bytes: int) -> bytes:
     return data
 
 
+async def read_body(content, max_bytes: int) -> bytes:
+    """Read an aiohttp body to its end, or to one byte past ``max_bytes``.
+
+    One ``content.read(n)`` returns only what has arrived so far.
+    """
+    data = bytearray()
+    while len(data) <= max_bytes:
+        chunk = await content.read(max_bytes + 1 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
+
+
+def sticker_label_part(value, limit: int = 64) -> str:
+    """Return ``value`` as a short single-line label, or ``""`` if not text.
+
+    Sticker metadata is sender-controlled, so brackets and control characters
+    are dropped to keep it inside the ``[sticker: ...]`` frame.
+    """
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(
+        ch for ch in value if ch.isprintable() and ch not in "[]"
+    ).strip()
+    return cleaned[:limit]
+
+
 def cache_inbound_media(
     data_or_path_or_url,
     *,

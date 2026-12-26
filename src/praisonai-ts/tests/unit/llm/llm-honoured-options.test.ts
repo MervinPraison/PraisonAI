@@ -6,7 +6,8 @@
  * effect is absent without it.
  */
 
-import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { describe, it, expect, afterAll, beforeEach, afterEach, jest } from '@jest/globals';
+import { fakeFetch } from '../../helpers/fake-fetch';
 import {
   BaseLLM,
   CLAUDE_MEMORY_BETA_HEADER,
@@ -22,17 +23,9 @@ import { tool } from '../../../src/tools/decorator';
 import { resetParityNotices, unhonouredOptions } from '../../../src/utils/parity-notice';
 
 const mockCreate = jest.fn<(...args: any[]) => any>();
-const mockConstructed: any[] = [];
-
-jest.mock('openai', () => ({
-  __esModule: true,
-  default: class MockOpenAI {
-    constructor(config: any) {
-      mockConstructed.push(config);
-    }
-    chat = { completions: { create: (...args: any[]) => mockCreate(...args) } };
-  },
-}));
+const { sent, restore } = fakeFetch((...args) => mockCreate(...args));
+afterAll(restore);
+const sentKeys = () => sent.map(({ headers }) => headers.authorization.replace('Bearer ', ''));
 
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
@@ -41,7 +34,7 @@ const failWith = (status: number, message: string) => Object.assign(new Error(me
 
 beforeEach(() => {
   mockCreate.mockReset();
-  mockConstructed.length = 0;
+  sent.length = 0;
   resetParityNotices();
   resetAuthProviders();
 });
@@ -89,7 +82,7 @@ describe('events', () => {
   });
 
   it('emits error (and litellm log_failure_event) when the request fails', async () => {
-    mockCreate.mockRejectedValueOnce(new Error('boom'));
+    mockCreate.mockRejectedValueOnce(failWith(400, 'boom'));
     const seen: LLMEvent[] = [];
     const litellm = { log_failure_event: jest.fn<(...a: any[]) => void>() };
     const llm = new BaseLLM({ model: 'gpt-4o-mini', events: [e => { seen.push(e); }, litellm] });
@@ -97,7 +90,7 @@ describe('events', () => {
     await expect(llm.generate('hello')).rejects.toThrow('boom');
 
     expect(seen.map(e => e.type)).toEqual(['llm_start', 'error']);
-    expect((seen[1].error as Error).message).toBe('boom');
+    expect((seen[1].error as Error).message).toBe('400 boom');
     expect(litellm.log_failure_event).toHaveBeenCalledTimes(1);
   });
 
@@ -155,23 +148,23 @@ describe('failoverManager', () => {
 
     expect(result.text).toBe('from b');
     expect(mockCreate).toHaveBeenCalledTimes(2);
-    // Clients were built with each profile's credentials, not the config key.
-    expect(mockConstructed.map(c => c.apiKey)).toEqual(['key-a', 'key-b']);
-    expect(mockConstructed[1].baseURL).toBe('https://b.invalid/v1');
+    // The requests carried each profile's credentials, not the config key.
+    expect(sentKeys()).toEqual(['key-a', 'key-b']);
+    expect(sent[1].url).toBe('https://b.invalid/v1/chat/completions');
     // The profile's model override reached the second request.
     expect((mockCreate.mock.calls[1] as [any])[0].model).toBe('model-b');
-    expect(manager.markFailure).toHaveBeenCalledWith(a, 'rate limit exceeded', true);
+    expect(manager.markFailure).toHaveBeenCalledWith(a, expect.stringMatching(/^429 rate limit exceeded/), true);
     expect(manager.markSuccess).toHaveBeenCalledWith(b);
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({ attempt: 1, maxAttempts: 4, profile: 'b', retryInSeconds: 0 });
   });
 
-  it('control: without a manager the same 429 surfaces after a single attempt', async () => {
-    mockCreate.mockRejectedValueOnce(failWith(429, 'rate limit exceeded'));
+  it('control: without a manager the same 429 surfaces after the usual quick retries', async () => {
+    mockCreate.mockRejectedValue(Object.assign(failWith(429, 'rate limit exceeded'), { headers: { 'retry-after-ms': '1' } }));
     const llm = new BaseLLM({ model: 'gpt-4o-mini', apiKey: 'key-config' });
     await expect(llm.generate('hello')).rejects.toThrow('rate limit exceeded');
-    expect(mockCreate).toHaveBeenCalledTimes(1);
-    expect(mockConstructed.map(c => c.apiKey)).toEqual(['key-config']);
+    expect(mockCreate).toHaveBeenCalledTimes(3);
+    expect(sentKeys()).toEqual(['key-config', 'key-config', 'key-config']);
   });
 
   it('rotates on a retryable auth error (401)', async () => {
@@ -180,7 +173,7 @@ describe('failoverManager', () => {
     const llm = new BaseLLM({ model: 'gpt-4o-mini', failoverManager: manager });
     silence(llm);
     expect((await llm.generate('x')).text).toBe('ok');
-    expect(mockConstructed.map(c => c.apiKey)).toEqual(['a', 'b']);
+    expect(sentKeys()).toEqual(['a', 'b']);
   });
 
   it('retries a 5xx and a network error', async () => {
@@ -393,7 +386,7 @@ describe('claudeMemory', () => {
     await llm.generate('hello');
     const [body, options] = mockCreate.mock.calls[0] as [any, any];
     expect(body.tools).toEqual([{ type: 'memory_20250818', name: 'memory' }]);
-    expect(options.headers).toEqual({ 'anthropic-beta': CLAUDE_MEMORY_BETA_HEADER });
+    expect(options.headers['anthropic-beta']).toBe(CLAUDE_MEMORY_BETA_HEADER);
     expect(CLAUDE_MEMORY_BETA_HEADER).toBe('context-management-2025-06-27');
     expect(unhonouredOptions()).toEqual([]);
   });
@@ -415,7 +408,7 @@ describe('claudeMemory', () => {
     const result = await llm.generateWithTools([{ role: 'user', content: 'x' }], []);
 
     expect((mockCreate.mock.calls[0] as [any, any])[0].tools).toEqual([{ type: 'memory_20250818', name: 'memory', custom: true }]);
-    expect((mockCreate.mock.calls[0] as [any, any])[1].headers).toEqual({ 'anthropic-beta': 'custom-beta' });
+    expect((mockCreate.mock.calls[0] as [any, any])[1].headers['anthropic-beta']).toBe('custom-beta');
     expect(backend.execute).toHaveBeenCalledWith({ command: 'view' });
     expect(result.toolCalls[0]).toMatchObject({ name: 'memory', result: { stored: 'view' } });
     expect(result.text).toBe('remembered');
@@ -427,7 +420,7 @@ describe('claudeMemory', () => {
     await llm.generate('hello');
     const [body, options] = mockCreate.mock.calls[0] as [any, any];
     expect(body).not.toHaveProperty('tools');
-    expect(options).not.toHaveProperty('headers');
+    expect(options.headers).not.toHaveProperty('anthropic-beta');
   });
 
   it('throws a clear error on a non-Anthropic model', () => {
@@ -445,10 +438,9 @@ describe('auth', () => {
       auth: { apiKey: 'sk-oauth', baseURL: 'https://auth.invalid/v1', headers: { 'x-app': 'praisonai' } },
     });
     await llm.generate('hello');
-    expect(mockConstructed[0]).toMatchObject({
-      apiKey: 'sk-oauth',
-      baseURL: 'https://auth.invalid/v1',
-      defaultHeaders: { 'x-app': 'praisonai' },
+    expect(sent[0]).toMatchObject({
+      url: 'https://auth.invalid/v1/chat/completions',
+      headers: { authorization: 'Bearer sk-oauth', 'x-app': 'praisonai' },
     });
     expect(unhonouredOptions()).toEqual([]);
   });
@@ -457,8 +449,8 @@ describe('auth', () => {
     mockCreate.mockResolvedValueOnce(reply('hi'));
     const llm = new BaseLLM({ model: 'gpt-4o-mini', apiKey: 'sk-config' });
     await llm.generate('hello');
-    expect(mockConstructed[0].apiKey).toBe('sk-config');
-    expect(mockConstructed[0]).not.toHaveProperty('defaultHeaders');
+    expect(sentKeys()).toEqual(['sk-config']);
+    expect(sent[0].headers).not.toHaveProperty('x-app');
   });
 
   it('accepts a (possibly async) function and resolves it once', async () => {
@@ -468,7 +460,7 @@ describe('auth', () => {
     await llm.generate('a');
     await llm.generate('b');
     expect(resolver).toHaveBeenCalledTimes(1);
-    expect(mockConstructed[0].apiKey).toBe('sk-fn');
+    expect(sentKeys()).toEqual(['sk-fn', 'sk-fn']);
   });
 
   it('resolves a registered named provider (Python register_subscription_provider)', async () => {
@@ -476,14 +468,56 @@ describe('auth', () => {
     registerAuthProvider('claude-code', () => ({ apiKey: 'sk-ant-oat-test', headers: { 'anthropic-beta': 'oauth-2025-04-20' } }));
     const llm = new BaseLLM({ model: 'claude-sonnet-4', auth: 'claude-code' });
     await llm.generate('hello');
-    expect(mockConstructed[0]).toMatchObject({ apiKey: 'sk-ant-oat-test', defaultHeaders: { 'anthropic-beta': 'oauth-2025-04-20' } });
+    expect(sent[0].headers).toMatchObject({ authorization: 'Bearer sk-ant-oat-test', 'anthropic-beta': 'oauth-2025-04-20' });
   });
 
   it('rejects an unregistered name instead of silently billing the plain API key', async () => {
     const llm = new BaseLLM({ model: 'claude-sonnet-4', apiKey: 'sk-config', auth: 'codex' });
     await expect(llm.generate('hello')).rejects.toThrow(/auth "codex" is not a registered credential source.*registerAuthProvider\("codex"/);
     expect(mockCreate).not.toHaveBeenCalled();
-    expect(mockConstructed).toEqual([]);
+  });
+
+  it.each([{}, { apiKey: '' }, { headers: { 'x-app': 'a' } }])('refuses a named provider without an apiKey: %j', async (found) => {
+    registerAuthProvider('claude-code', () => found);
+    const llm = new BaseLLM({ model: 'claude-sonnet-4', apiKey: 'sk-config', auth: 'claude-code' });
+    await expect(llm.generate('hello')).rejects.toThrow(/auth provider "claude-code" returned no apiKey/);
+    expect(sent).toEqual([]);
+  });
+
+  it('never sends OPENAI_API_KEY for a key that auth leaves out', async () => {
+    const before = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'sk-environment';
+    try {
+      mockCreate.mockResolvedValue(reply('hi'));
+      const ask = (auth: any, apiKey?: string) => new BaseLLM({ model: 'gpt-4o-mini', auth, apiKey }).generate('hello');
+      await ask({ baseURL: 'https://auth.invalid/v1', headers: { 'x-gateway-key': 'g' } });
+      await ask(() => ({ headers: { Authorization: 'Custom g' } }));
+      await ask({ baseURL: 'https://auth.invalid/v1' }, 'sk-config');
+      expect(sent.map(({ headers }) => headers.authorization)).toEqual(['Bearer not-needed', 'Custom g', 'Bearer sk-config']);
+      await expect(ask(() => ({ apiKey: undefined }))).rejects.toThrow(/"auth" gave no apiKey, headers or baseURL/);
+      expect(sent).toHaveLength(3);
+      // The options of getClient(), also before auth was asked.
+      expect(new BaseLLM({ model: 'gpt-4o-mini', auth: () => ({}) }).buildClientOptions().apiKey).toBe('not-needed');
+    } finally {
+      if (before === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = before;
+    }
+  });
+
+  it('sends the headers of auth to no other server that has a key of its own', async () => {
+    const auth = { baseURL: 'https://auth.invalid/v1', headers: { Authorization: 'Custom g', 'x-gateway-key': 'g' } };
+    const profiles: LLMFailoverProfile[] = [
+      { name: 'same', apiKey: 'key-same', baseURL: auth.baseURL, headers: { 'x-own': '1' } },
+      { name: 'other', apiKey: 'key-other', baseURL: 'https://other.invalid/v1' },
+    ];
+    mockCreate.mockRejectedValueOnce(failWith(503, 'overloaded')).mockResolvedValueOnce(reply('hi'));
+    const llm = new BaseLLM({ model: 'gpt-4o-mini', auth, failoverManager: { getNextProfile: () => profiles.shift() } });
+    jest.spyOn(llm as any, 'sleep').mockImplementation(async () => undefined);
+    await llm.generate('hello');
+    expect(sent.map(({ url, headers }) => [new URL(url).host, headers.authorization, headers['x-gateway-key']])).toEqual([
+      ['auth.invalid', 'Custom g', 'g'],
+      ['other.invalid', 'Bearer key-other', undefined],
+    ]);
   });
 
   it('validates the resolved shape', async () => {

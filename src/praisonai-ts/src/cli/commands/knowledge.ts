@@ -1,17 +1,14 @@
 /**
- * Knowledge command - Manage knowledge base with optional persistence
+ * Knowledge command - A knowledge base that later commands can read
  */
 
-import { BaseKnowledgeBase, Knowledge } from '../../knowledge';
-import { db } from '../../db';
-import { ENV_VARS } from '../spec/cli-spec';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { SavedList, openStore } from '../runtime/local-store';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from '../../utils/uuid';
 
 export interface KnowledgeOptions {
   verbose?: boolean;
@@ -20,113 +17,62 @@ export interface KnowledgeOptions {
   db?: string;
 }
 
-// Get database URL from option or env var
-function getDbUrl(options: KnowledgeOptions): string | undefined {
-  return options.db || process.env[ENV_VARS.PRAISONAI_DB];
+/** A text to keep, and where it came from. */
+interface Source { name: string; content: string }
+
+/** Longer texts are kept in pieces, so that a search finds the part that answers. */
+const PIECE = 1000;
+
+async function readFile(file: string, name = path.basename(file)): Promise<Source> {
+  const { readFileText } = await import('../../knowledge/source-text');
+  const content = await readFileText(file);
+  if (!content.trim()) throw new Error(`No text found in ${file}`);
+  return { name, content };
 }
 
-// Persistent knowledge base using db adapter
-class PersistentKnowledgeBase {
-  private adapter: any;
-  private sessionId: string = 'knowledge-base';
-
-  constructor(dbUrl: string) {
-    this.adapter = db(dbUrl);
-  }
-
-  async initialize(): Promise<void> {
-    if (this.adapter.initialize) {
-      await this.adapter.initialize();
-    }
-    // Create knowledge session if doesn't exist
-    if (this.adapter.createSession) {
-      try {
-        await this.adapter.createSession(this.sessionId, { type: 'knowledge' });
-      } catch (e) {
-        // Session might already exist
-      }
+/** The documents below a folder. Hidden folders and files, node_modules, pictures, sound and video are left out. */
+async function readFolder(root: string): Promise<Source[]> {
+  const { isMediaFile, listFiles } = await import('../../knowledge/source-text');
+  const sources: Source[] = [];
+  for (const file of await listFiles(root, { skipHiddenDirs: true, skipDependencies: true })) {
+    if (path.basename(file).startsWith('.') || isMediaFile(file)) continue;
+    try {
+      sources.push(await readFile(file, path.relative(root, file)));
+    } catch (error) {
+      console.error(`Left out: ${(error as Error).message}`);
     }
   }
-
-  async addKnowledge(knowledge: Knowledge): Promise<void> {
-    await this.initialize();
-    if (this.adapter.addMessage) {
-      const content = typeof knowledge.content === 'string'
-        ? knowledge.content
-        : JSON.stringify(knowledge.content);
-      await this.adapter.addMessage({
-        id: knowledge.id,
-        sessionId: this.sessionId,
-        role: 'system',
-        content,
-        createdAt: Date.now(),
-        metadata: JSON.stringify({
-          type: knowledge.type,
-          source: knowledge.metadata?.source,
-          ...knowledge.metadata
-        })
-      });
-    }
-  }
-
-  async searchKnowledge(query: string): Promise<Knowledge[]> {
-    await this.initialize();
-    if (this.adapter.getMessages) {
-      const messages = await this.adapter.getMessages(this.sessionId);
-      const queryLower = query.toLowerCase();
-      return messages
-        .filter((m: any) => {
-          if (!query) return true;
-          return m.content.toLowerCase().includes(queryLower);
-        })
-        .map((m: any) => {
-          let metadata = {};
-          try {
-            metadata = m.metadata ? JSON.parse(m.metadata) : {};
-          } catch (e) { }
-          return {
-            id: m.id,
-            type: (metadata as any).type || 'text',
-            content: m.content,
-            metadata
-          };
-        });
-    }
-    return [];
-  }
+  if (sources.length === 0) throw new Error(`No files with text found in ${root}`);
+  return sources;
 }
 
-// Singleton in-memory knowledge base
-let kbInstance: BaseKnowledgeBase | null = null;
-function getKnowledgeBase(): BaseKnowledgeBase {
-  if (!kbInstance) {
-    kbInstance = new BaseKnowledgeBase();
-  }
-  return kbInstance;
+async function readUrl(url: string): Promise<Source> {
+  const { readUrlText } = await import('../../knowledge/source-text');
+  return { name: url, content: await readUrlText(url) };
 }
+
+/** Text that only looks like a file gives an error, rather than an entry that says "./notes.pdf". */
+const looksLikeFile = (text: string) => !/\s/.test(text) && (/^(\.{1,2}|~)?\//.test(text) || /\.(txt|md|csv|json|xml|html?|pdf|docx?|xlsx?|pptx?|zip)$/i.test(text));
 
 export async function execute(args: string[], options: KnowledgeOptions): Promise<void> {
   const action = args[0] || 'help';
   const actionArgs = args.slice(1);
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
-  const dbUrl = getDbUrl(options);
 
   try {
-    const kb = dbUrl
-      ? new PersistentKnowledgeBase(dbUrl)
-      : getKnowledgeBase();
-    const isPersistent = !!dbUrl;
-
     switch (action) {
       case 'add':
-        await addKnowledge(kb, actionArgs, outputFormat, isPersistent);
-        break;
       case 'search':
-        await searchKnowledge(kb, actionArgs, outputFormat);
-        break;
       case 'list':
-        await listKnowledge(kb, outputFormat, isPersistent);
+      case 'clear': {
+        const { store, place } = await openStore(options);
+        const kb = new SavedList(store, 'knowledge');
+        if (action === 'add') await addKnowledge(kb, actionArgs, outputFormat, place);
+        else if (action === 'search') await searchKnowledge(kb, actionArgs, outputFormat);
+        else if (action === 'clear') await clearKnowledge(kb, outputFormat);
+        else await listKnowledge(kb, outputFormat, place);
         break;
+      }
       case 'help':
       default:
         await showHelp(outputFormat);
@@ -137,65 +83,67 @@ export async function execute(args: string[], options: KnowledgeOptions): Promis
   }
 }
 
-async function addKnowledge(kb: BaseKnowledgeBase | PersistentKnowledgeBase, args: string[], outputFormat: string, isPersistent: boolean): Promise<void> {
+async function addKnowledge(kb: SavedList, args: string[], outputFormat: string, place: string): Promise<void> {
   const source = args[0];
   if (!source) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a file path or text content'));
-    } else {
-      await pretty.error('Please provide a file path or text content');
+    await exitMissingArg(outputFormat, 'Please provide a file path or text content');
+  }
+
+  let sources: Source[];
+  if (/^https?:\/\/\S+$/i.test(source)) sources = [await readUrl(source)];
+  else if (!fs.existsSync(source)) {
+    if (args.length === 1 && looksLikeFile(source)) throw new Error(`File not found: ${source}`);
+    sources = [{ name: 'text-input', content: args.join(' ') }];
+  } else sources = fs.statSync(source).isDirectory() ? await readFolder(source) : [await readFile(source)];
+
+  const { Chunking } = await import('../../knowledge/chunking');
+  const chunking = new Chunking({ chunkSize: PIECE, overlap: 100 });
+  const ids: string[] = [];
+  let contentLength = 0;
+  for (const { name, content } of sources) {
+    contentLength += content.length;
+    const pieces = content.length > PIECE ? chunking.chunk(content).map((piece) => piece.content) : [content];
+    for (const [index, piece] of pieces.entries()) {
+      ids.push(await kb.add(piece, {
+        role: 'system',
+        metadata: {
+          type: 'text', source: name, addedAt: new Date().toISOString(),
+          ...(pieces.length > 1 ? { part: index + 1, parts: pieces.length } : {}),
+        },
+      }));
     }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
-
-  let content: string;
-  let sourceName: string;
-
-  // Check if it's a file path
-  if (fs.existsSync(source)) {
-    content = fs.readFileSync(source, 'utf-8');
-    sourceName = path.basename(source);
-  } else {
-    // Treat as direct text content
-    content = args.join(' ');
-    sourceName = 'text-input';
-  }
-
-  const knowledge: Knowledge = {
-    id: randomUUID(),
-    type: 'text',
-    content,
-    metadata: { source: sourceName, addedAt: new Date().toISOString() }
-  };
-
-  await kb.addKnowledge(knowledge);
+  const sourceName = sources.length === 1 ? sources[0].name : source;
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       added: true,
-      id: knowledge.id,
+      id: ids[0],
       source: sourceName,
-      contentLength: content.length,
-      persistent: isPersistent
+      contentLength,
+      documents: sources.length,
+      entries: ids.length,
+      persistent: true
     }));
   } else {
-    await pretty.success(`Knowledge added from: ${sourceName}${isPersistent ? ' (persistent)' : ''}`);
-    await pretty.dim(`Content length: ${content.length} characters`);
+    await pretty.success(`Knowledge added from: ${sourceName}`);
+    await pretty.dim(`${sources.length > 1 ? `${sources.length} documents, ` : ''}${ids.length === 1 ? '' : `${ids.length} entries, `}content length: ${contentLength} characters, saved in ${place}`);
   }
 }
 
-async function searchKnowledge(kb: BaseKnowledgeBase | PersistentKnowledgeBase, args: string[], outputFormat: string): Promise<void> {
+async function clearKnowledge(kb: SavedList, outputFormat: string): Promise<void> {
+  const cleared = await kb.clear();
+  if (outputFormat === 'json') outputJson(formatSuccess({ cleared: true, count: cleared }));
+  else await pretty.success(`Knowledge cleared: ${cleared} entries`);
+}
+
+async function searchKnowledge(kb: SavedList, args: string[], outputFormat: string): Promise<void> {
   const query = args.join(' ');
   if (!query) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a search query'));
-    } else {
-      await pretty.error('Please provide a search query');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a search query');
   }
 
-  const results = await kb.searchKnowledge(query);
+  const results = (await kb.search(query)).map(({ entry }) => entry);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -213,8 +161,7 @@ async function searchKnowledge(kb: BaseKnowledgeBase | PersistentKnowledgeBase, 
       await pretty.info('No matching knowledge found');
     } else {
       for (const result of results) {
-        const contentStr = typeof result.content === 'string' ? result.content : JSON.stringify(result.content);
-        await pretty.plain(`  • ${contentStr.substring(0, 100)}${contentStr.length > 100 ? '...' : ''}`);
+        await pretty.plain(`  • ${result.content.substring(0, 100)}${result.content.length > 100 ? '...' : ''}`);
         if (result.metadata?.source) {
           await pretty.dim(`    Source: ${result.metadata.source}`);
         }
@@ -225,32 +172,28 @@ async function searchKnowledge(kb: BaseKnowledgeBase | PersistentKnowledgeBase, 
   }
 }
 
-async function listKnowledge(kb: BaseKnowledgeBase | PersistentKnowledgeBase, outputFormat: string, isPersistent: boolean): Promise<void> {
-  // Search with empty string to get all
-  const entries = await kb.searchKnowledge('');
+async function listKnowledge(kb: SavedList, outputFormat: string, place: string): Promise<void> {
+  const entries = await kb.all();
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
-      entries: entries.map((e: Knowledge) => ({
+      entries: entries.map((e) => ({
         id: e.id,
-        type: e.type,
-        contentPreview: typeof e.content === 'string' ? e.content.substring(0, 100) : JSON.stringify(e.content).substring(0, 100),
+        type: e.metadata?.type ?? 'text',
+        contentPreview: e.content.substring(0, 100),
         source: e.metadata?.source
       })),
       count: entries.length,
-      persistent: isPersistent
+      persistent: true
     }));
   } else {
     await pretty.heading('Knowledge Base Entries');
-    if (isPersistent) {
-      await pretty.dim('(persistent storage)');
-    }
+    await pretty.dim(`(${place})`);
     if (entries.length === 0) {
       await pretty.info('No knowledge entries found');
     } else {
       for (const entry of entries) {
-        const contentStr = typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content);
-        await pretty.plain(`  • ${contentStr.substring(0, 80)}${contentStr.length > 80 ? '...' : ''}`);
+        await pretty.plain(`  • ${entry.content.substring(0, 80)}${entry.content.length > 80 ? '...' : ''}`);
         if (entry.metadata?.source) {
           await pretty.dim(`    Source: ${entry.metadata.source}`);
         }
@@ -265,33 +208,25 @@ async function showHelp(outputFormat: string): Promise<void> {
   const help = {
     command: 'knowledge',
     subcommands: [
-      { name: 'add <file|text>', description: 'Add knowledge from file or text' },
+      { name: 'add <source>', description: 'Add a text, a file (text, PDF, Word, Excel or PowerPoint), a folder or a web page' },
       { name: 'search <query>', description: 'Search knowledge base' },
       { name: 'list', description: 'List all knowledge entries' },
+      { name: 'clear', description: 'Remove every knowledge entry' },
       { name: 'help', description: 'Show this help' }
     ],
     options: [
-      { name: '--db <url>', description: 'Database URL for persistence (sqlite:./data.db)' }
+      { name: '--db <url>', description: 'Keep entries in this database (sqlite:./data.db) instead of the PraisonAI folder' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Knowledge Command');
-    await pretty.plain('Manage knowledge base for RAG\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts knowledge add "Important fact" --db sqlite:./data.db');
-    await pretty.dim('  praisonai-ts knowledge list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Knowledge Command',
+    description: 'Manage knowledge base for RAG\n',
+    examples: [
+      'praisonai-ts knowledge add "Important fact"',
+      'praisonai-ts knowledge add ./docs',
+      'praisonai-ts chat "What do the docs say?" --knowledge',
+      'praisonai-ts knowledge list --db sqlite:./data.db',
+    ],
+  });
 }

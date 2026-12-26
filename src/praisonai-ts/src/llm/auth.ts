@@ -40,7 +40,7 @@ export type LLMAuthSource = string | LLMAuth | LLMAuthResolver;
 
 const authProviders = new Map<string, LLMAuthResolver>();
 
-/** Python parity: `register_subscription_provider(name, factory)`. */
+/** Python parity: `register_subscription_provider(name, factory)`. `resolver` has to return an `apiKey`. */
 export function registerAuthProvider(name: string, resolver: LLMAuthResolver): void {
   authProviders.set(name, resolver);
 }
@@ -89,7 +89,14 @@ export async function resolveAuth(auth: LLMAuthSource): Promise<LLMAuth> {
           `{ apiKey, baseURL, headers } directly.`
       );
     }
-    return validateAuth(await resolver(), `provider "${auth}"`);
+    const resolved = validateAuth(await resolver(), `provider "${auth}"`);
+    if (!resolved.apiKey) {
+      throw new Error(
+        `LLM auth provider "${auth}" returned no apiKey. The request was not sent: it would have been billed to ` +
+        'OPENAI_API_KEY or another key. Return the token as { apiKey } from the function given to registerAuthProvider.'
+      );
+    }
+    return resolved;
   }
   return validateAuth(auth, 'object');
 }

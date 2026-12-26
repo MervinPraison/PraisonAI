@@ -16,11 +16,14 @@
  * at module load and kills the bundle outright. A dynamic `await import()`
  * inside a function only fails if that function is called -- `readline` is
  * reached only from `createCLIApprovalPrompt`, which is CLI-only by name and
- * contract, so a phone never calls it. Failing on it would force a shim for a
- * code path that cannot be taken, which is how a gate gets worked around
- * instead of fixed.
+ * contract, so a phone never calls it.
+ *
+ * webpack and esbuild still have to find it, or the app does not build at all.
+ * So a dynamic import is fine for the names that `browser` in package.json
+ * makes empty. Any other goes through `src/utils/node-builtin.ts`.
  */
 import * as esbuild from "esbuild";
+import { readFileSync } from "node:fs";
 
 /** Node builtins that must never be reachable at import time from an entry a
  *  webview loads. */
@@ -28,7 +31,7 @@ const FORBIDDEN = new Set([
   "assert", "buffer", "child_process", "cluster", "crypto", "dgram", "dns",
   "events", "fs", "http", "http2", "https", "module", "net", "os", "path",
   "perf_hooks", "process", "querystring", "readline", "repl", "stream",
-  "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm",
+  "sqlite", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm",
   "worker_threads", "zlib",
 ]);
 
@@ -39,7 +42,7 @@ const FORBIDDEN = new Set([
  * server and the tool registry, none of which a phone loads, and gating on it
  * would report failures nobody can act on.
  */
-export const WEBVIEW_ENTRIES = ["src/mobile.ts", "src/agent/simple.ts"];
+export const WEBVIEW_ENTRIES = ["src/core.ts", "src/mobile.ts", "src/agent/simple.ts"];
 
 /**
  * The BUILT entries, which are what a consumer actually resolves.
@@ -60,7 +63,17 @@ export const WEBVIEW_ENTRIES = ["src/mobile.ts", "src/agent/simple.ts"];
  * Checked only when `dist/` exists, so the gate still runs on a fresh clone;
  * CI builds first.
  */
-export const BUILT_ENTRIES = ["dist/esm/mobile.js", "dist/esm/agent/simple.js"];
+export const BUILT_ENTRIES = ["dist/esm/core.js", "dist/esm/mobile.js", "dist/esm/agent/simple.js"];
+
+/**
+ * Builtins that `browser` in package.json replaces with an empty module. That is
+ * allowed for `praisonai/core`: its AgentTeam reads a task's `inputFile` with a
+ * method that is not async, so `fs` has to be there at import on Node. The other
+ * entries must stay free of builtins without that help.
+ */
+const { browser } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const EMPTY_IN_BROWSER = new Set(Object.keys(browser).filter((name) => browser[name] === false));
+const mayBeEmpty = (entry, name) => /\bcore\.[jt]s$/.test(entry) && EMPTY_IN_BROWSER.has(name);
 
 /** The webview baseline. iOS ships WKWebView with the OS, so the floor is the
  *  oldest iOS worth supporting rather than the newest Safari. */
@@ -120,11 +133,16 @@ export async function inspect(entry) {
 
   const fatal = new Set();
   const lazy = new Set();
-  for (const input of Object.values(result.metafile.inputs)) {
+  const unresolved = new Set();
+  for (const [file, input] of Object.entries(result.metafile.inputs)) {
+    // webpack reads import(`${x}.js`) as a pattern, and adds every file that fits.
+    if (/\bimport\(\s*(\/\*.*?\*\/\s*)*`/.test(readFileSync(file, "utf8"))) unresolved.add(`import(\`...\`) in ${file}`);
     for (const imported of input.imports ?? []) {
       if (imported.external !== true || imported.path.startsWith(".")) continue;
       const name = imported.path.replace(/^node:/, "").split("/")[0];
       if (!FORBIDDEN.has(name)) continue;
+      if (!EMPTY_IN_BROWSER.has(name)) unresolved.add(name);
+      if (mayBeEmpty(entry, name)) continue;
       // Static wins: one static import anywhere is import-time fatal, whatever
       // else is true of the same module elsewhere.
       if (imported.kind !== "dynamic-import") {
@@ -135,7 +153,7 @@ export async function inspect(entry) {
       }
     }
   }
-  return { entry, fatal: [...fatal].sort(), lazy: [...lazy].sort() };
+  return { entry, fatal: [...fatal].sort(), lazy: [...lazy].sort(), unresolved: [...unresolved].sort() };
 }
 
 const invokedDirectly =
@@ -151,7 +169,7 @@ if (invokedDirectly) {
 
   let failed = false;
   for (const entry of [...WEBVIEW_ENTRIES, ...built]) {
-    const { fatal, lazy } = await inspect(entry);
+    const { fatal, lazy, unresolved } = await inspect(entry);
     for (const name of lazy) {
       console.log(`  ~ ${entry}: ${name} imported lazily, fine while no webview path calls it`);
     }
@@ -165,13 +183,17 @@ if (invokedDirectly) {
       console.log(`  OK   ${entry}: loadable in a webview`);
     }
 
+    if (unresolved.length > 0) {
+      failed = true;
+      console.error(`  FAIL ${entry}: webpack and esbuild cannot build this for a browser, not even as import(): ${unresolved.join(", ")}`);
+      console.error(`       Load them with nodeBuiltin() from src/utils/node-builtin.ts, or loadNodeOnly().`);
+    }
+
     const floor = await bundlesAtFloor(entry);
     if (!floor.ok) {
       failed = true;
       console.error(`  FAIL ${entry}: does not bundle for ${FLOOR_TARGET} (the Android 8 WebView floor):`);
       for (const err of floor.errors) console.error(`       - ${err}`);
-      console.error(`       A top-level await here usually means a file on the graph still uses`);
-      console.error(`       require()/__dirname and got the esm-shim createRequire banner.`);
     } else {
       console.log(`  OK   ${entry}: bundles for ${FLOOR_TARGET}`);
     }

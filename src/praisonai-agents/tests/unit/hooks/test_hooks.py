@@ -12,6 +12,9 @@ import pytest
 import asyncio
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from unittest.mock import MagicMock, AsyncMock, patch
@@ -902,7 +905,7 @@ class TestCommandHooks:
         registry = HookRegistry()
         registry.register_command(
             event=HookEvent.BEFORE_TOOL,
-            command="sleep 10",
+            command="sleep 1",
             timeout=0.1
         )
         
@@ -944,6 +947,124 @@ class TestCommandHooks:
         assert len(spawned) == 1
         await asyncio.wait_for(spawned[0].wait(), timeout=2)
         assert spawned[0].returncode is not None
+
+    def _hang_until_released(self, tmp_path, *, leave_group):
+        """A command whose grandchild holds all three pipes until ``release`` exists.
+
+        The grandchild writes its pid, so a test can wait for it and look it up.
+        """
+        child = tmp_path / "child.py"
+        child.write_text(
+            "import os, sys, time\n"
+            + ("os.setsid()\n" if leave_group else "")
+            + "open('pid.tmp', 'w').write(str(os.getpid()))\n"
+            "os.rename('pid.tmp', 'pid')\n"
+            "end = time.monotonic() + 60\n"
+            "while not os.path.exists('release') and time.monotonic() < end:\n"
+            "    time.sleep(0.05)\n"
+        )
+        return f"{shlex.quote(sys.executable)} child.py; true"
+
+    async def _run_until_grandchild_runs(self, tmp_path, command, *, how, sync=False):
+        """End the hook by timeout or cancellation once its grandchild is running.
+
+        ``wait_for`` around ``communicate()`` is replaced, so no clock decides when
+        the hook times out. Returns the hook's process, its results and the grandchild pid.
+        """
+        from praisonaiagents.hooks import runner as module
+
+        spawned = []
+        real_spawn, real_wait_for = asyncio.create_subprocess_shell, asyncio.wait_for
+
+        async def spy(*args, **kwargs):
+            spawned.append(await real_spawn(*args, **kwargs))
+            return spawned[-1]
+
+        async def wait_for(awaitable, timeout):
+            if timeout != 1234:
+                return await real_wait_for(awaitable, timeout)
+            task = asyncio.ensure_future(awaitable)
+            while not (tmp_path / "pid").exists():
+                await asyncio.sleep(0.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise asyncio.TimeoutError if how == "timeout" else asyncio.CancelledError
+
+        registry = HookRegistry()
+        registry.register_command(event=HookEvent.BEFORE_TOOL, command=command, timeout=1234)
+        runner = HookRunner(registry, cwd=str(tmp_path))
+        sample = self._create_sample_input()
+        # More than a pipe holds: the grandchild never reads it.
+        sample.tool_input = {"content": "x" * 300_000}
+        results = None
+        with patch.object(module.asyncio, "create_subprocess_shell", spy), \
+             patch.object(module.asyncio, "wait_for", wait_for):
+            try:
+                if sync:
+                    results = await asyncio.to_thread(
+                        runner.execute_sync, HookEvent.BEFORE_TOOL, sample)
+                else:
+                    results = await runner.execute(HookEvent.BEFORE_TOOL, sample)
+            except asyncio.CancelledError:
+                assert how == "cancel"
+        return spawned[0], results, int((tmp_path / "pid").read_text())
+
+    @staticmethod
+    def _running(pid):
+        """Whether ``pid`` still runs. A zombie that init has yet to collect does not."""
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True, text=True).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX process group")
+    @pytest.mark.parametrize("how, sync", [("timeout", False), ("timeout", True), ("cancel", False)])
+    async def test_command_hook_ends_grandchildren(self, tmp_path, how, sync):
+        """The whole process group ends with the hook, not only the shell."""
+        command = self._hang_until_released(tmp_path, leave_group=False)
+        try:
+            process, results, grandchild = await self._run_until_grandchild_runs(
+                tmp_path, command, how=how, sync=sync)
+            assert process.returncode is not None  # collected, so no zombie
+            for _ in range(500):  # the signal is sent; its delivery may take a moment
+                if not self._running(grandchild):
+                    break
+                await asyncio.sleep(0.02)
+            assert not self._running(grandchild)
+        finally:
+            (tmp_path / "release").touch()
+        if how == "timeout":
+            assert "timed out" in results[0].error
+            assert HookRunner.is_blocked(results)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX process group")
+    @pytest.mark.parametrize("sync", [False, True])
+    async def test_command_hook_timeout_ignores_held_pipes(self, tmp_path, sync, caplog):
+        """A grandchild that left the group keeps the pipes, but not the runner."""
+        command = self._hang_until_released(tmp_path, leave_group=True)
+        try:
+            process, results, grandchild = await self._run_until_grandchild_runs(
+                tmp_path, command, how="timeout", sync=sync)
+            assert self._running(grandchild)  # so the runner did not wait for it
+            assert process.returncode is not None
+            assert process.stdin.transport.get_write_buffer_size() == 0  # no pipe waits for a reader
+            assert "did not end" not in caplog.text
+            assert "timed out" in results[0].error
+        finally:
+            (tmp_path / "release").touch()
+
+    @pytest.mark.asyncio
+    async def test_command_hook_starts_nothing_for_input_that_is_not_json(self):
+        """An input that cannot be sent denies the call before a process exists."""
+        registry = HookRegistry()
+        registry.register_command(event=HookEvent.BEFORE_TOOL, command="exit 0")
+        sample = self._create_sample_input()
+        sample.tool_input = {"value": object()}
+        with patch("asyncio.create_subprocess_shell") as spawn:
+            results = await HookRunner(registry, cwd="/tmp").execute(HookEvent.BEFORE_TOOL, sample)
+        spawn.assert_not_called()
+        assert HookRunner.is_blocked(results)
 
 
 if __name__ == "__main__":

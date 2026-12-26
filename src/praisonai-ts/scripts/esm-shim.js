@@ -1,311 +1,232 @@
-// Post-processes the ESM build in dist/esm so it is valid native ESM:
-//   1. Rewrites extensionless relative specifiers (import/export ... from './x')
-//      to './x.js' or './x/index.js' as required by Node's ESM resolver.
-//   2. Prepends a createRequire(import.meta.url) banner (plus __filename/__dirname
-//      shims) to any emitted file that still relies on CommonJS globals, so the
-//      rare require()/__dirname site keeps working under ESM.
-//   3. Writes dist/esm/package.json with { "type": "module" } so Node treats the
-//      directory as ESM regardless of the root package.json "type".
-// Source files are never touched; the CJS build in dist/ is unaffected.
+// Post-processes the build so both copies load everywhere:
+//
+// dist/esm (native ESM)
+//   1. Relative specifiers get the file name Node's ESM resolver requires
+//      ('./x' becomes './x.js' or './x/index.js').
+//   2. What is left of CommonJS is settled now, not at run time:
+//      require('../package.json') becomes its name and version,
+//      `require.main === module` becomes false (an imported copy is never the
+//      command), and `__filename` in utils/node-require.js becomes
+//      import.meta.url. ANY other require, __dirname, __filename or
+//      module.exports fails the build, and so does a top-level await, which
+//      Workers, CommonJS bundles and old webviews refuse. (A require made up at
+//      run time needed one, and loaded a second, CommonJS copy of the SDK.)
+//   3. dist/esm/package.json with { "type": "module" }.
+//
+// dist and dist/esm
+//   4. Imports of packages the user may not have are put in a try block.
+//      webpack, Turbopack and esbuild fail the build on a missing package unless
+//      the import itself sits in a try: then they bundle it when it is installed
+//      and leave an error for run time when it is not.
+//      In dist, a package for ES modules only is loaded with a real import(),
+//      because `require` refuses it.
+//   5. Comments and indentation are taken out of the .js files: they were 40% of the package.
+//      The .d.ts files keep them, and that is where editors read the docs.
+//   6. In dist, the helpers that tsc repeats in every file (`__importStar` and
+//      others, 0.9 MB in all) are taken from one file, dist/utils/cjs-helpers.js.
+//
+// Source files are never touched.
 
 const fs = require('fs');
 const path = require('path');
+const { builtinModules } = require('module');
+const ts = require('typescript');
+const pkg = require('../package.json');
 
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const ESM_DIR = path.join(DIST_DIR, 'esm');
 
 function walk(dir) {
-  const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...walk(full));
-    } else if (entry.isFile() && full.endsWith('.js')) {
-      out.push(full);
-    }
-  }
-  return out;
+    if (entry.isDirectory()) return entry.name === 'joined' ? [] : walk(full); // join-esm.js writes those anew
+    return entry.isFile() && full.endsWith('.js') ? [full] : [];
+  });
 }
 
 function resolveSpecifier(fileDir, spec) {
   // Only rewrite relative specifiers that lack an extension.
-  if (!spec.startsWith('./') && !spec.startsWith('../')) return null;
-  if (/\.[a-zA-Z0-9]+$/.test(spec)) return null; // already has an extension
-
-  const target = path.resolve(fileDir, spec);
-  try {
-    if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
-      return spec.replace(/\/?$/, '') + '/index.js';
-    }
-  } catch {
-    // ignore
-  }
-  return spec + '.js';
+  if (!spec.startsWith('./') && !spec.startsWith('../')) return spec;
+  if (/\.[a-zA-Z0-9]+$/.test(spec)) return spec;
+  const isFolder = fs.statSync(path.resolve(fileDir, spec), { throwIfNoEntry: false })?.isDirectory();
+  return isFolder ? spec.replace(/\/?$/, '') + '/index.js' : spec + '.js';
 }
 
-function rewriteSpecifiers(code, fileDir) {
-  // Matches static import/export ... from '...' and dynamic import('...').
-  const patterns = [
-    /((?:import|export)[\s\S]*?from\s*)(['"])(\.[^'"]+)\2/g,
-    /(\bimport\s*\(\s*)(['"])(\.[^'"]+)\2(\s*\))/g,
-  ];
-  let out = code;
-  // from '...'
-  out = out.replace(patterns[0], (match, pre, quote, spec) => {
-    const resolved = resolveSpecifier(fileDir, spec);
-    return resolved ? `${pre}${quote}${resolved}${quote}` : match;
+/** True for a package that is neither ours, nor built into Node, nor a hard dependency. */
+function isOptionalPackage(spec) {
+  if (/^[./]|^[a-z]+:/.test(spec)) return false;
+  const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
+  return name !== pkg.name && !builtinModules.includes(name) && !(name in pkg.dependencies);
+}
+
+/** Packages that offer no file for `require`, or one that Node 18 cannot load that way. */
+const ESM_ONLY = ['@superagent-ai/ai-sdk', '@valyu/ai-sdk', 'bedrock-agentcore'];
+const isEsmOnly = (spec) => ESM_ONLY.some((name) => spec === name || spec.startsWith(`${name}/`));
+
+/** Bundlers look for a try block in the same function as the import. */
+function isInTry(node) {
+  for (let n = node; n.parent && !ts.isFunctionLike(n); n = n.parent) {
+    if (ts.isTryStatement(n.parent) && n.parent.tryBlock === n) return true;
+  }
+  return false;
+}
+
+const isIdentifier = (node, name) => ts.isIdentifier(node) && node.text === name;
+const literalArgument = (call) =>
+  call.arguments[0] && ts.isStringLiteralLike(call.arguments[0]) ? call.arguments[0] : undefined;
+
+/** Is this identifier the CommonJS global, not a property or a local of the same name? */
+function isCommonJsGlobal(node, localNames) {
+  if (!['require', '__dirname', '__filename', 'module'].includes(node.text)) return false;
+  const { parent } = node;
+  if (ts.isTypeOfExpression(parent)) return false; // `typeof require` is safe anywhere
+  if (parent.name === node || parent.propertyName === node) return false;
+  return !localNames.has(node.text);
+}
+
+/** Parse, let `visit(node, replace, fail)` record edits, and return the edited code. */
+function transform(code, file, visit) {
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const edits = [];
+  const replace = (node, text) => edits.push({ start: node.getStart(source), end: node.getEnd(), text });
+  const fail = (node, message) => {
+    const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+    throw new Error(`esm-shim: ${file}:${line + 1}: ${message}`);
+  };
+  const localNames = new Set();
+  const collect = (node) => {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)
+      || ts.isImportSpecifier(node)) && ts.isIdentifier(node.name)) localNames.add(node.name.text);
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  const walkNode = (node) => {
+    // `true` means the node was dealt with as a whole.
+    if (visit(node, { replace, fail, localNames }) !== true) ts.forEachChild(node, walkNode);
+  };
+  walkNode(source);
+  return edits
+    .sort((a, b) => b.start - a.start)
+    .reduce((out, { start, end, text }) => out.slice(0, start) + text + out.slice(end), code);
+}
+
+function transformEsm(code, file) {
+  const fileDir = path.dirname(file);
+  return transform(code, file, (node, { replace, fail, localNames }) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      const spec = node.moduleSpecifier.text;
+      if (isOptionalPackage(spec)) fail(node, `'${spec}' is optional, so it cannot be a static import. Use optionalImport().`);
+      const resolved = resolveSpecifier(fileDir, spec);
+      if (resolved !== spec) replace(node.moduleSpecifier, `'${resolved}'`);
+      return true;
+    }
+    if (ts.isCallExpression(node)) {
+      const argument = literalArgument(node);
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword && argument) {
+        const resolved = resolveSpecifier(fileDir, argument.text);
+        if (resolved !== argument.text) replace(argument, `'${resolved}'`);
+        if (isOptionalPackage(argument.text) && !isInTry(node)) {
+          replace(node, `(async () => { try { return await ${node.getText()}; } catch (error) { throw error; } })()`);
+        }
+        return true;
+      }
+      if (isIdentifier(node.expression, 'require') && argument && /^\..*\/package\.json$/.test(argument.text)) {
+        replace(node, JSON.stringify({ name: pkg.name, version: pkg.version }));
+        return true;
+      }
+    }
+    if (ts.isBinaryExpression(node) && node.getText() === 'require.main === module') {
+      replace(node, 'false');
+      return true;
+    }
+    if (ts.isAwaitExpression(node) && !ts.findAncestor(node, ts.isFunctionLike)) {
+      fail(node, 'a top-level await cannot run on Workers, in a CommonJS bundle or in an old webview.');
+    }
+    if (ts.isIdentifier(node) && isCommonJsGlobal(node, localNames)) {
+      if (node.text === '__filename' && path.basename(file) === 'node-require.js') return replace(node, 'import.meta.url');
+      fail(node, `'${node.text}' does not exist in ES modules. Use an import, or nodeRequire() for a package that must load synchronously.`);
+    }
   });
-  // import('...')
-  out = out.replace(patterns[1], (match, pre, quote, spec, post) => {
-    const resolved = resolveSpecifier(fileDir, spec);
-    return resolved ? `${pre}${quote}${resolved}${quote}${post}` : match;
+}
+
+/** tsc compiles `import('x')` to `Promise.resolve().then(() => __importStar(require('x')))`. */
+function transformCjs(code, file) {
+  return transform(code, file, (node, { replace }) => {
+    if (!ts.isArrowFunction(node) || ts.isBlock(node.body)) return;
+    let optional = false;
+    let esmOnly;
+    const look = (child) => {
+      if (ts.isCallExpression(child) && isIdentifier(child.expression, 'require')) {
+        const argument = literalArgument(child);
+        if (argument && isOptionalPackage(argument.text)) optional = true;
+        if (argument && isEsmOnly(argument.text)) esmOnly = argument.getText();
+      }
+      if (!ts.isFunctionLike(child)) ts.forEachChild(child, look);
+    };
+    look(node.body);
+    if (!optional) return;
+    if (esmOnly) replace(node, `async () => { try { return await import(${esmOnly}); } catch (error) { throw error; } }`);
+    else replace(node.body, `{ try { return ${node.body.getText()}; } catch (error) { throw error; } }`);
+    return true;
   });
-  return out;
 }
 
-function resolveCjsTarget(fileDir, spec) {
-  // Every ESM file in dist/esm has a CommonJS twin at the mirrored path in dist/.
-  // Resolve the specifier from the TWIN's directory so it lands wherever the CJS
-  // build's require would (internal module, package.json at the root, etc.), and
-  // return that concrete file so createRequire loads real CommonJS/JSON.
-  const relDir = path.relative(ESM_DIR, fileDir);
-  // Files outside dist/esm are not part of the ESM build; leave them alone.
-  if (relDir.startsWith('..') || path.isAbsolute(relDir)) return null;
-  const cjsDir = path.join(DIST_DIR, relDir);
-  const target = path.resolve(cjsDir, spec);
-  if (/\.[a-zA-Z0-9]+$/.test(spec)) {
-    return fs.existsSync(target) ? target : null;
+/** Comments that a bundler or a license reads. */
+const KEPT_COMMENT = /[@#]__[A-Z_]+__|(?:webpack|turbopack|vite)[\w-]*ignore|^\/\*!|@license|@preserve/i;
+
+const HELPERS_FILE = path.join(DIST_DIR, 'utils', 'cjs-helpers.js');
+
+/** Takes tsc's own `var __importStar = ...` out of a file, into `helpers`, and asks for the ones it uses. */
+function shareHelpers(code, file, helpers) {
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const own = new Map();
+  for (const node of source.statements) {
+    const name = ts.isVariableStatement(node) && node.declarationList.declarations[0].name.text;
+    if (name && /^__(createBinding|setModuleDefault|importStar|importDefault|exportStar)$/.test(name)) own.set(name, node);
   }
-  if (fs.existsSync(target + '.js')) return target + '.js';
-  const asIndex = path.join(target, 'index.js');
-  if (fs.existsSync(asIndex)) return asIndex;
-  return null;
+  if (own.size === 0 || file === HELPERS_FILE) return code;
+  const nodes = [...own.values()];
+  const rest = nodes.reduceRight((text, node) => text.slice(0, node.getFullStart()) + text.slice(node.end), code);
+  for (const [name, node] of own) helpers.set(name, node.getText());
+  const used = [...own.keys()].filter((name) => rest.includes(`${name}(`));
+  const from = path.relative(path.dirname(file), HELPERS_FILE).split(path.sep).join('/').replace(/^(?!\.)/, './');
+  // After "use strict", which has to stay the first statement.
+  return used.length === 0 ? rest : rest.replace(/^((?:#!.*\n)?"use strict";)/, `$1\nconst { ${used.join(', ')} } = require('${from}');`);
 }
 
-function rewriteRelativeRequires(code, fileDir) {
-  // `tsc --module esnext` leaves explicit require('./x') calls untouched. Under
-  // native ESM (dist/esm is type:module) those would resolve to ESM siblings and
-  // throw ERR_REQUIRE_ESM on Node <22. Repoint each internal relative require to
-  // the mirrored CommonJS file in dist/ so createRequire loads real CJS.
-  return code.replace(
-    /(\brequire\s*\(\s*)(['"])(\.[^'"]+)\2(\s*\))/g,
-    (match, pre, quote, spec, post) => {
-      const cjsAbs = resolveCjsTarget(fileDir, spec);
-      if (!cjsAbs) return match;
-      let relToCjs = path.relative(fileDir, cjsAbs).split(path.sep).join('/');
-      if (!relToCjs.startsWith('.')) relToCjs = './' + relToCjs;
-      return `${pre}${quote}${relToCjs}${quote}${post}`;
+/** The code without comments, blank lines and indentation. Line breaks stay where they end a statement. */
+function stripComments(code, file, alsoKeep = /(?!)/) {
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const shebang = ts.getShebang(code) ?? '';
+  let out = shebang;
+  let at = shebang.length;
+  const visit = (node) => {
+    if (ts.isJSDoc(node)) return;
+    const children = node.getChildren(source);
+    if (children.length > 0) return children.forEach(visit);
+    const start = node.getStart(source);
+    if (start > at) out += gap(at, start);
+    out += code.slice(start, node.end);
+    at = Math.max(at, node.end);
+  };
+  const gap = (from, to) => {
+    const space = code.slice(from, to);
+    if (!/\/[/*]/.test(space)) return space.includes('\n') ? '\n' : space;
+    const comments = [...(ts.getTrailingCommentRanges(code, from) ?? []), ...(ts.getLeadingCommentRanges(code, from) ?? [])];
+    let text = '';
+    let end = from;
+    for (const comment of comments.sort((a, b) => a.pos - b.pos)) {
+      if (comment.pos < end) continue;
+      const body = code.slice(comment.pos, comment.end);
+      text += code.slice(end, comment.pos) + (KEPT_COMMENT.test(body) || alsoKeep.test(body) ? body : body.includes('\n') ? '\n' : ' ');
+      end = comment.end;
     }
-  );
-}
-
-// STATIC imports of 'module', 'url' and 'path' were the previous form, and they
-// were import-time fatal for a browser: a bundler must resolve a static import
-// before any code runs, so three files whose `require()` calls were all LAZY
-// turned into three unconditional Node dependencies. dist/esm/mobile.js -- what
-// `praisonai/mobile` actually resolves to -- failed with ten unresolved
-// builtins while the TypeScript source it was built from passed cleanly.
-//
-// A guarded top-level await keeps Node byte-identical in behaviour and lets a
-// browser bundle load. The dynamic import is lazy, so a bundler defers it
-// rather than failing on it; when it does fail at runtime (there is no 'module'
-// in a browser) the catch installs a `require` that throws only if a lazy
-// provider path is actually taken -- which on a phone it is not.
-const CJS_BANNER = [
-  'const [__praisonMod, __praisonUrl, __praisonPath] = await Promise.all([',
-  "  import('module').catch(() => null),",
-  "  import('url').catch(() => null),",
-  "  import('path').catch(() => null),",
-  ']);',
-  'const require = __praisonMod',
-  '  ? __praisonMod.createRequire(import.meta.url)',
-  "  : (id) => { throw new Error('require(' + id + ') is unavailable outside Node'); };",
-  "const __filename = __praisonUrl ? __praisonUrl.fileURLToPath(import.meta.url) : '';",
-  "const __dirname = __praisonPath && __filename ? __praisonPath.dirname(__filename) : '';",
-  // In ESM there is no CommonJS module object. Provide a stub so patterns like
-  // `require.main === module` compile and evaluate to false (this file is not a
-  // CLI entry point when imported), and `module.exports = ...` remains harmless.
-  'const module = { exports: {} };',
-].join('\n');
-
-function stripStringsAndComments(code) {
-  // Blank out comments and string/template literals so the CJS-usage detectors
-  // below only ever see real code. `/\brequire\b/` on raw text matched the word
-  // inside error messages like "Zod schemas require zod-to-json-schema", giving
-  // 24/288 ESM files a createRequire banner (and hard imports of module/url/path)
-  // they never needed. Every blanked token is replaced with same-length
-  // whitespace so surviving offsets stay meaningful and newlines are preserved.
-  //
-  // Template literals are special: the raw text between backticks is blanked,
-  // but each `${...}` interpolation is real, executable code and is recursively
-  // stripped and kept — otherwise a genuine `require(...)` (or __dirname) inside
-  // an interpolation would be hidden and the file would emit without its banner,
-  // failing at runtime with a ReferenceError.
-  let out = '';
-  let i = 0;
-  const n = code.length;
-  const blank = (s) => s.replace(/[^\n]/g, ' ');
-  while (i < n) {
-    const ch = code[i];
-    const next = code[i + 1];
-    // Line comment
-    if (ch === '/' && next === '/') {
-      let j = i + 2;
-      while (j < n && code[j] !== '\n') j++;
-      out += blank(code.slice(i, j));
-      i = j;
-      continue;
-    }
-    // Block comment
-    if (ch === '/' && next === '*') {
-      let j = i + 2;
-      while (j < n && !(code[j] === '*' && code[j + 1] === '/')) j++;
-      j = Math.min(j + 2, n);
-      out += blank(code.slice(i, j));
-      i = j;
-      continue;
-    }
-    // Template literal: blank the literal text but preserve and recursively
-    // strip each ${...} interpolation (which is executable code).
-    if (ch === '`') {
-      out += '`';
-      let j = i + 1;
-      while (j < n && code[j] !== '`') {
-        if (code[j] === '\\') {
-          out += '  ';
-          j += 2;
-          continue;
-        }
-        if (code[j] === '$' && code[j + 1] === '{') {
-          // Consume a balanced ${ ... } interpolation, honouring nested braces,
-          // strings and templates so we stop at the matching close brace.
-          out += '${';
-          let k = j + 2;
-          let depth = 1;
-          // Tracks the last significant (non-space) character consumed so we can
-          // tell a regex literal (/.../ in expression position) from a division
-          // operator (a / b). A regex may follow (, {, [, comma, operators or the
-          // interpolation start; it never follows an identifier/number/), ], }.
-          let prevSig = '';
-          while (k < n && depth > 0) {
-            const c = code[k];
-            if (c === '\\') { k += 2; prevSig = ''; continue; }
-            // Skip line/block comments so a `}` inside them can't close the
-            // interpolation early and hide executable CJS that follows.
-            if (c === '/' && code[k + 1] === '/') {
-              k += 2;
-              while (k < n && code[k] !== '\n') k++;
-              continue;
-            }
-            if (c === '/' && code[k + 1] === '*') {
-              k += 2;
-              while (k < n && !(code[k] === '*' && code[k + 1] === '/')) k++;
-              k = Math.min(k + 2, n);
-              continue;
-            }
-            // Regex literal in expression position: its interior (including a `}`
-            // in a character class) must not affect brace depth.
-            if (c === '/' && (prevSig === '' || '([{,;:=!&|?+-*%^~<>'.includes(prevSig))) {
-              k++;
-              let inClass = false;
-              while (k < n) {
-                const rc = code[k];
-                if (rc === '\\') { k += 2; continue; }
-                if (rc === '[') { inClass = true; k++; continue; }
-                if (rc === ']') { inClass = false; k++; continue; }
-                if (rc === '/' && !inClass) { k++; break; }
-                if (rc === '\n') break;
-                k++;
-              }
-              prevSig = '/';
-              continue;
-            }
-            if (c === '{') { depth++; k++; prevSig = '{'; continue; }
-            if (c === '}') { depth--; k++; prevSig = '}'; continue; }
-            if (c === '`' || c === '"' || c === "'") {
-              // Skip nested string/template as-is; the recursive strip below
-              // handles its interior.
-              const q = c;
-              k++;
-              while (k < n) {
-                if (code[k] === '\\') { k += 2; continue; }
-                if (code[k] === q) { k++; break; }
-                k++;
-              }
-              prevSig = q;
-              continue;
-            }
-            if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r') prevSig = c;
-            k++;
-          }
-          // The interpolation body excludes the trailing '}'.
-          const innerStart = j + 2;
-          const innerEnd = k - 1;
-          out += stripStringsAndComments(code.slice(innerStart, innerEnd)) + '}';
-          j = k;
-          continue;
-        }
-        out += code[j] === '\n' ? '\n' : ' ';
-        j++;
-      }
-      if (j < n && code[j] === '`') {
-        out += '`';
-        j++;
-      }
-      i = j;
-      continue;
-    }
-    // Ordinary quoted string literal.
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      let j = i + 1;
-      while (j < n) {
-        if (code[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (code[j] === quote) {
-          j++;
-          break;
-        }
-        j++;
-      }
-      out += quote + blank(code.slice(i + 1, j - 1)) + (code[j - 1] === quote ? quote : '');
-      i = j;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-function needsCjsBanner(code) {
-  // Test against code with strings/comments removed so a literal word like
-  // "require" inside an error message never triggers the banner. Match real CJS
-  // usage: require(...) call expressions and __dirname/__filename/module in
-  // identifier positions (not property accesses like obj.require).
-  const stripped = stripStringsAndComments(code);
-  return (
-    // Real require(...) call expression, not obj.require or a bare word.
-    /(?:^|[^.\w$])require\s*\(/.test(stripped) ||
-    // __dirname / __filename in identifier position (not a property access).
-    /(?:^|[^.\w$])__dirname\b/.test(stripped) ||
-    /(?:^|[^.\w$])__filename\b/.test(stripped) ||
-    /\bmodule\.exports\b/.test(stripped) ||
-    /===\s*module\b/.test(stripped) ||
-    /\bmodule\s*===/.test(stripped)
-  );
-}
-
-function applyBanner(code) {
-  if (!needsCjsBanner(code)) return code;
-  const shebangMatch = code.match(/^#![^\n]*\n/);
-  if (shebangMatch) {
-    const shebang = shebangMatch[0];
-    return shebang + CJS_BANNER + '\n' + code.slice(shebang.length);
-  }
-  return CJS_BANNER + '\n' + code;
+    text += code.slice(end, to);
+    if (/\/[/*]/.test(text)) return text.replace(/\n\s+/g, '\n');
+    return text.includes('\n') ? '\n' : text.trim() ? text : from === shebang.length ? '' : ' ';
+  };
+  visit(source);
+  return out.trim() + '\n';
 }
 
 function main() {
@@ -313,16 +234,28 @@ function main() {
     throw new Error(`ESM output not found at ${ESM_DIR}. Run the ESM tsc build first.`);
   }
 
-  const files = walk(ESM_DIR);
+  const files = walk(DIST_DIR);
+  const problems = [];
+  const helpers = new Map();
   for (const file of files) {
     const original = fs.readFileSync(file, 'utf8');
-    const fileDir = path.dirname(file);
-    let code = rewriteSpecifiers(original, fileDir);
-    code = rewriteRelativeRequires(code, fileDir);
-    code = applyBanner(code);
-    if (code !== original) {
-      fs.writeFileSync(file, code);
+    const inEsm = !path.relative(ESM_DIR, file).startsWith('..');
+    try {
+      const shared = inEsm ? transformEsm(original, file) : shareHelpers(transformCjs(original, file), file, helpers);
+      const code = stripComments(shared, file);
+      if (code !== original) fs.writeFileSync(file, code);
+    } catch (error) {
+      problems.push(error.message);
     }
+  }
+  if (problems.length > 0) {
+    console.error(problems.join('\n'));
+    process.exit(1);
+  }
+
+  if (helpers.size > 0) {
+    const text = [...helpers.values(), `module.exports = { ${[...helpers.keys()].join(', ')} };`].join('\n');
+    fs.writeFileSync(HELPERS_FILE, stripComments(`"use strict";\n${text}`, HELPERS_FILE));
   }
 
   fs.writeFileSync(
@@ -330,19 +263,12 @@ function main() {
     JSON.stringify({ type: 'module' }, null, 2) + '\n'
   );
 
-  console.log(`esm-shim: processed ${files.length} files in dist/esm`);
+  console.log(`esm-shim: processed ${files.length} files in dist`);
 }
 
-// Only run automatically when invoked as a script (node scripts/esm-shim.js).
-// When required from a test the helpers are exercised directly without touching
-// dist/esm or writing package.json.
+// Only run when invoked as a script; tests call the transforms directly.
 if (require.main === module) {
   main();
 }
 
-module.exports = {
-  needsCjsBanner,
-  applyBanner,
-  stripStringsAndComments,
-  CJS_BANNER,
-};
+module.exports = { transformEsm, transformCjs, shareHelpers, stripComments, isOptionalPackage };

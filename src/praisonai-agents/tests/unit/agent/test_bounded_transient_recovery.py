@@ -497,7 +497,9 @@ def test_recovery_records_usage_hook_and_trace_once(monkeypatch):
     assert len(successful_responses) == 1
 
 
-def test_fallback_recovery_prices_usage_with_the_answering_model():
+def test_fallback_recovery_prices_usage_with_the_answering_model(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._sleep_unless_cancelled", lambda *args: None)
+
     class Usage:
         prompt_tokens = 120
         completion_tokens = 80
@@ -607,6 +609,8 @@ def test_litellm_chat_stream_emits_tracked_delta_events(monkeypatch):
 
     fake_litellm = types.SimpleNamespace(set_verbose=False)
     monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    # The fake has no model data, and the empty answer would stay cached for later tests.
+    monkeypatch.setattr("praisonaiagents.context.budgeter._bundled_model_cost", dict)
     monkeypatch.setattr(LLM, "_litellm_module", fake_litellm)
     monkeypatch.setattr(LLM, "_litellm_configured", True)
     monkeypatch.setattr(LLM, "_logging_configured", True)

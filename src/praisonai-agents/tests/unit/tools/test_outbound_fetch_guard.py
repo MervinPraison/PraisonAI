@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 from pathlib import Path
+
+from tests.source_scan import GAP, names_text, parse
 
 _SRC = Path(__file__).resolve().parents[4]
 _PACKAGES = (
@@ -38,6 +41,9 @@ _HELPER = "praisonai-agents/praisonaiagents/tools/url_safety.py"
 _VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream"}
 _CALLS = {("requests", v) for v in _VERBS} | {("httpx", v) for v in _VERBS}
 _CLIENTS = {("httpx", "Client"), ("httpx", "AsyncClient"), ("requests", "Session"), ("aiohttp", "ClientSession")}
+_SITES = _CALLS | _CLIENTS
+# Every shape _kind() recognises, as text.
+_MAY_FETCH = re.compile("urlopen|build_opener|" + "|".join(rf"{mod}{GAP}\.{GAP}{attr}" for mod, attr in sorted(_SITES)))
 
 
 def _dotted(node):
@@ -75,7 +81,7 @@ def _kind(call: ast.Call):
         return None
     if name[-1] in ("urlopen", "build_opener"):
         return name[-1]
-    if len(name) >= 2 and (name[-2], name[-1]) in _CALLS | _CLIENTS:
+    if len(name) >= 2 and (name[-2], name[-1]) in _SITES:
         return f"{name[-2]}.{name[-1]}"
     return None
 
@@ -88,9 +94,9 @@ def _scan(rel: str, root: Path = _SRC) -> set:
             continue
         try:
             text = file.read_text(encoding="utf-8")
-            if not any(word in text for word in ("requests", "httpx", "urlopen", "build_opener", "aiohttp")):
+            if not _MAY_FETCH.search(names_text(text)):
                 continue
-            tree = ast.parse(text)
+            tree = parse(text)
         except (SyntaxError, UnicodeDecodeError):
             continue
         scope = []
@@ -153,18 +159,14 @@ OPERATOR = frozenset({
     "praisonai-train/praisonai_train/data/generate.py::_call::urlopen",
     "praisonai/praisonai/capabilities/passthrough.py::_get_async_client::httpx.AsyncClient",
     "praisonai/praisonai/capabilities/passthrough.py::_get_sync_client::httpx.Client",
-    "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._make_request::urlopen",
-    "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
     "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
     # `praisonai.computer` realtime & vision: operator-configured endpoint/base_url (default vendor/local).
     "praisonai/praisonai/computer/realtime/gemini_live.py::GeminiLiveSession._open_websocket::aiohttp.ClientSession",
     "praisonai/praisonai/computer/realtime/ollama_vision.py::_http_post_json::urlopen",
     "praisonai/praisonai/computer/realtime/openai_realtime.py::OpenAIRealtimeSession._open_websocket::aiohttp.ClientSession",
-    "praisonai/praisonai/endpoints/providers/a2a.py::A2AProvider.invoke_stream::urlopen",
-    "praisonai/praisonai/endpoints/providers/a2u.py::A2UProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/base.py::BaseProvider._make_request::urlopen",
-    "praisonai/praisonai/endpoints/providers/recipe.py::RecipeProvider.invoke_stream::urlopen",
+    "praisonai/praisonai/endpoints/providers/base.py::BaseProvider._stream_events::urlopen",
     "praisonai/praisonai/flow/client.py::LangflowClient.__init__::requests.Session",
     "praisonai/praisonai/n8n/client.py::N8nClient._get_session::httpx.Client",
     "praisonai/praisonai/push/transports.py::PollingTransport.connect::aiohttp.ClientSession",
@@ -211,6 +213,7 @@ VENDOR = frozenset({
 # A loopback service the CLI itself starts or probes (gateway, Chrome CDP, runtime).
 LOCAL = frozenset({
     "praisonai-agents/praisonaiagents/local/discover.py::default_transport::urlopen",
+    "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_channel_control::urlopen",
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_channel_control::requests.post",
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_fetch_gateway::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler._print_version_skew::urlopen",
@@ -224,15 +227,14 @@ LOCAL = frozenset({
     "praisonai-browser/praisonai_browser/cdp_agent.py::run_hybrid::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cdp_utils.py::_connect_to_page::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cdp_utils.py::get_pages::aiohttp.ClientSession",
+    "praisonai-browser/praisonai_browser/cli/commands/browser.py::_pick_tab::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::_require_bridge::urlopen",
-    "praisonai-browser/praisonai_browser/cli/commands/browser.py::capture_screenshot::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::chrome_start.check_port::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::chrome_status.check::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::chrome_stop.stop::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::doctor_chrome::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::doctor_extension::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::doctor_server::requests.get",
-    "praisonai-browser/praisonai_browser/cli/commands/browser.py::execute_script::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::extension_load.check_chrome::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::launch_browser.check_chrome::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::launch_browser.check_server::aiohttp.ClientSession",
@@ -240,7 +242,6 @@ LOCAL = frozenset({
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::launch_browser.verify_extension_loaded::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::manage_tabs::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::manage_tabs::requests.put",
-    "praisonai-browser/praisonai_browser/cli/commands/browser.py::navigate_tab::requests.get",
     "praisonai-browser/praisonai_browser/cli/commands/browser.py::reload_extension.do_reload::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/diagnostics.py::check_bridge_server::aiohttp.ClientSession",
     "praisonai-browser/praisonai_browser/diagnostics.py::check_chrome_cdp::aiohttp.ClientSession",

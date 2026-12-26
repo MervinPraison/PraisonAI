@@ -115,7 +115,7 @@ class PraisonAIModel:
             base_url (str, optional): The base URL for the OpenAI API. Defaults to None.
             api_key (str, optional): The explicit API key to use. Takes precedence over environment variables. Defaults to None.
         """
-        self.model =  model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model =  model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         if self.model.startswith("openai/"):
             self.api_key_var = "OPENAI_API_KEY"
             self.base_url = base_url or "https://api.openai.com/v1"
@@ -144,6 +144,18 @@ class PraisonAIModel:
             self.api_key_var = "OPENROUTER_API_KEY"
             self.base_url = base_url or "https://openrouter.ai/api/v1"
             self.model_name = self.model.replace("openrouter/", "")
+        elif self._is_registered_provider() and not (
+            base_url or os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL")
+        ):
+            # A registered provider with no endpoint configured owns its own
+            # credential chain: do not hand it OpenAI's key and api.openai.com.
+            # Explicit api_key / api_key_var are still passed on.
+            self.api_key_var = api_key_var
+            self.base_url = ""
+            self.model_name = self.model
+            self.api_key = api_key or (os.environ.get(api_key_var) if api_key_var else None)
+            logger.debug("Initialized PraisonAIModel for registered provider model %s", self.model)
+            return
         else:
             custom_base = base_url or os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL")
             # OpenAI model ids never contain "/". An unknown "provider/model"
@@ -174,8 +186,7 @@ class PraisonAIModel:
                 self.api_key = LOCAL_SERVER_API_KEY_PLACEHOLDER
 
         # A user-registered provider (llm.registry) owns its own credential
-        # resolution, so defer the OpenAI-key requirement to it rather than
-        # failing here for e.g. "bedrock/..." that isn't a built-in prefix.
+        # resolution, so defer the OpenAI-key requirement to it.
         if not self.api_key and self._is_registered_provider():
             return
 

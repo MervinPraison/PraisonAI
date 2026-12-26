@@ -23,6 +23,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from ._failure import failure_reply_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -106,7 +108,7 @@ class RelayAdapter:
             from ._session import build_session_manager
 
             config = self._config or BotConfig(token="")
-            self._session = build_session_manager(config, self._platform)
+            self._session = build_session_manager(config, self._platform, relayed=True)
         return self._session
 
     async def start(self) -> None:
@@ -198,11 +200,11 @@ class RelayAdapter:
                 chat_id=channel_id,
                 message_id=message_id,
             )
-        except Exception:
+        except Exception as error:
             logger.exception(
                 "RelayAdapter(%s) agent run failed", self._platform
             )
-            return
+            response = failure_reply_text(error)
 
         if response:
             try:

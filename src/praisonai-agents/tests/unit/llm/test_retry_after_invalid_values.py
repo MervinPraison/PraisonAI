@@ -100,3 +100,12 @@ def test_negative_leading_dot_hint_does_not_create_scheduler_hold():
 
 def test_message_delay_without_space_before_unit_is_preserved():
     assert extract_retry_after(Exception("wait 5seconds")) == 5
+
+
+def test_openai_names_the_wait_in_milliseconds():
+    error = Exception("rate limited")
+    error.headers = {"retry-after-ms": "1500", "retry-after": "2"}
+    assert extract_retry_after(error) == 1.5
+    for useless in ("soon", "nan", "inf", "-1"):
+        error.headers["retry-after-ms"] = useless
+        assert extract_retry_after(error) == 2

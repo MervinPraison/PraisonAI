@@ -61,7 +61,9 @@ def _guard(app, host: str):
     import os
 
     from praisonai._api_auth import guard_browser_app
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
 
+    mark_served_to_others()
     return guard_browser_app(app, host, os.environ.get("PRAISONAI_DASHBOARD_TOKEN"),
                              server="praisonai dashboard", token_env="PRAISONAI_DASHBOARD_TOKEN")
 

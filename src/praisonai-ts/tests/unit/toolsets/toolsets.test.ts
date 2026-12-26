@@ -120,11 +120,15 @@ describe('ToolsetRegistry', () => {
   describe('prebuilt toolsets', () => {
     it('loads the Python prebuilt toolsets on first read', () => {
       expect(registry.listToolsets()).toEqual([
-        'web', 'files', 'code', 'system', 'scraping', 'research', 'safe', 'development', 'coding',
+        'web', 'files', 'code', 'system', 'shell', 'scraping', 'research', 'safe', 'development', 'coding',
       ]);
       expect(registry.resolveToolset('web')).toEqual([
         'internet_search', 'duckduckgo', 'searxng_search', 'tavily_search', 'exa_search',
       ]);
+    });
+
+    it('takes shell as another name for system', () => {
+      expect(registry.resolveToolset('shell')).toEqual(registry.resolveToolset('system'));
     });
 
     it('resolves the composed research toolset like Python', () => {
@@ -137,12 +141,12 @@ describe('ToolsetRegistry', () => {
 
     it('has() and size reflect the prebuilt set; clear() resets and reloads lazily', () => {
       expect(registry.has('coding')).toBe(true);
-      expect(registry.size).toBe(9);
-      expect(String(registry)).toBe('ToolsetRegistry(toolsets=9)');
+      expect(registry.size).toBe(10);
+      expect(String(registry)).toBe('ToolsetRegistry(toolsets=10)');
       registry.registerToolset('custom', ['c']);
       registry.clear();
       expect(registry.has('custom')).toBe(false);
-      expect(registry.size).toBe(9);
+      expect(registry.size).toBe(10);
     });
 
     it('a user toolset registered before first read is not clobbered by the prebuilt load', () => {

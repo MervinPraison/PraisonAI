@@ -54,6 +54,8 @@ class SyncSQLiteConversationStore(_SQLiteConversationStoreBase):
         self.table_prefix = table_prefix
         self._lock = threading.RLock()
         self._initialized = False
+        # An in-memory database lives as long as its connection: keep one.
+        self._memory_conn = None
     
     def init(self):
         """Initialize connection and create tables."""
@@ -66,14 +68,27 @@ class SyncSQLiteConversationStore(_SQLiteConversationStoreBase):
                 self._create_tables(conn)
                 self._initialized = True
             finally:
-                conn.close()
+                self._release(conn)
     
     def _new_connection(self) -> sqlite3.Connection:
-        """Create a fresh sqlite3 connection with shared settings."""
-        conn = sqlite3.connect(self.path)
+        """Create a sqlite3 connection, or return the one of an in-memory database."""
+        if self._memory_conn is not None:
+            return self._memory_conn
+        in_memory = self.path == ":memory:"
+        # The store lock serialises every use of the shared in-memory connection.
+        conn = sqlite3.connect(self.path, check_same_thread=not in_memory)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.row_factory = sqlite3.Row
+        if in_memory:
+            self._memory_conn = conn
         return conn
+    
+    def _release(self, conn: sqlite3.Connection) -> None:
+        """End one use of ``conn``: drop what was not committed, close a file."""
+        if conn is self._memory_conn:
+            conn.rollback()
+        else:
+            conn.close()
     
     def _get_connection(self) -> sqlite3.Connection:
         """Get a thread-safe connection."""
@@ -89,12 +104,16 @@ class SyncSQLiteConversationStore(_SQLiteConversationStoreBase):
             try:
                 yield conn
             finally:
-                conn.close()
+                self._release(conn)
     
     def clear_session(self, session_id: str) -> bool:
         """Clear all messages from a session (keep session metadata)."""
         return self.delete_messages(session_id) > 0
     
     def close(self) -> None:
-        """No persistent connection is held; method exists for protocol compliance."""
-        return None
+        """Close an in-memory database; a file has no connection open between calls."""
+        with self._lock:
+            if self._memory_conn is not None:
+                self._memory_conn.close()
+                self._memory_conn = None
+                self._initialized = False

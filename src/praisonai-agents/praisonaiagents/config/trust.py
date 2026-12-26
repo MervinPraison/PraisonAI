@@ -43,7 +43,8 @@ GRANT_PATTERNS: Dict[str, str] = {
        for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
 }
 _LITERALS = tuple(rule.partition("*")[0] for rule in (*TRUST_KEYS, *GRANT_PATTERNS))  # each rule up to its "*"
-_WILDCARD_SECTIONS = {rule.partition(".")[0] for rule in GRANT_PATTERNS if "*" in rule}
+_WILDCARD_STARTS = sorted({rule.partition("*")[0] for rule in GRANT_PATTERNS if "*" in rule}, key=len, reverse=True)
+_MAX_SHOWN = 200  # characters of a key path that a warning shows
 
 
 def _is_placeholder(value: Any) -> bool:
@@ -72,7 +73,12 @@ _warned: set = set()
 def is_user_source(source: Any) -> bool:
     """True when ``source`` is a file in a user config dir (or one level below it)."""
     from ..paths import get_data_dir
-    roots = [p.resolve() for p in (get_data_dir(), Path.home() / ".praisonai", Path.home() / ".praison")]
+    roots = []
+    for root in (get_data_dir, lambda: Path.home() / ".praisonai", lambda: Path.home() / ".praison"):
+        try:
+            roots.append(root().resolve())
+        except (OSError, RuntimeError):  # a user without a home folder
+            pass
     try:
         path = Path(source).expanduser().resolve()
     except (OSError, RuntimeError, TypeError):
@@ -192,11 +198,25 @@ def _strip_allow(value: Any) -> Tuple[Any, bool]:
 
 
 def _scope(prefix: str) -> str:
-    """The part of ``prefix`` that decides which rules can match below it."""
+    """A short stand-in for ``prefix`` below which the same rules match.
+
+    That is ``prefix`` itself while a rule may still spell it out, then the
+    longest start of a ``*`` rule that it has passed.
+    """
     if any(literal.startswith(prefix) for literal in _LITERALS):
         return prefix
-    section = prefix.partition(".")[0]
-    return f"{section}.*." if section in _WILDCARD_SECTIONS else "*."
+    return next((start for start in _WILDCARD_STARTS if prefix.startswith(start)), "") + "*."
+
+
+def _shown_path(scope: str, parent: Any, name: Any) -> str:
+    """The dotted path of ``name`` for a warning; of a very long one, its scope and its end."""
+    parts, size = [str(name)], len(str(name))
+    while parent and size <= _MAX_SHOWN:
+        parent, name = parent
+        parts.append(name)
+        size += len(name) + 1
+    path = ".".join(reversed(parts))
+    return path if size <= _MAX_SHOWN else f"{scope}...{path[-_MAX_SHOWN:]}"
 
 
 def _strip_grants(value: Any, source: Any) -> Any:
@@ -204,32 +224,34 @@ def _strip_grants(value: Any, source: Any) -> Any:
 
     ``memo`` holds the copy of each node by identity and scope, so a node that
     many YAML aliases share is handled (and warned about) once per scope, and a
-    node that contains itself is copied as such with the rules around it.
+    node that contains itself is copied as such with the rules around it. A node
+    carries its scope and a ``(parent, name)`` link, not its path, which can be long.
     """
     memo: Dict[Any, Any] = {}
     todo: List[Any] = []
 
-    def copy(node: Any, prefix: str) -> Any:
+    def copy(node: Any, scope: str, link: Any) -> Any:
         if not isinstance(node, (dict, list)):
             return node
-        seen = (id(node), _scope(prefix))
+        seen = (id(node), scope)
         if seen not in memo:
             memo[seen] = {} if isinstance(node, dict) else []
-            todo.append((node, prefix, memo[seen]))
+            todo.append((node, scope, link, memo[seen]))
         return memo[seen]
 
-    out = copy(value, "")
-    for node, prefix, kept in todo:  # grows while it is read
+    out = copy(value, "", None)
+    for node, scope, link, kept in todo:  # grows while it is read
         if isinstance(node, list):
-            kept.extend(copy(v, prefix) for v in node)
+            kept.extend(copy(v, scope, link) for v in node)
             continue
         for name, item in node.items():
-            key = f"{prefix}{name}"
+            key = f"{scope}{name}"
             how = _how_to_grant(key)
             if how and not _is_restriction(key, item):
-                _warn(source, key, f"set {key} in {_user_config(key.partition('.')[0], source)} or use {how}")
+                path = _shown_path(scope, link, name)
+                _warn(source, path, f"set {path} in {_user_config(key.partition('.')[0], source)} or use {how}")
             else:
-                kept[name] = copy(item, f"{key}.")
+                kept[name] = copy(item, _scope(f"{key}."), (link, str(name)))
     return out
 
 

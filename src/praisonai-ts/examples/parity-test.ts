@@ -533,7 +533,7 @@ async function testRealAgentExecution() {
     const agent = new Agent({
       name: 'TestAgent',
       instructions: 'You are a helpful assistant. Respond briefly.',
-      llm: 'gpt-4o-mini',
+      llm: 'gpt-6-luna',
       verbose: false,
     });
     

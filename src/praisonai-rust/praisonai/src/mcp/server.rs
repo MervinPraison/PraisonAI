@@ -83,8 +83,14 @@ impl MCPServer {
         self.tools.push(tool);
     }
 
-    /// Register a tool the server can run
+    /// Register a tool the server can run. Do so before [`start`](Self::start): a
+    /// running server keeps the tools that it started with.
     pub fn add_tool(&mut self, tool: impl Tool + 'static) {
+        if self.is_running() {
+            tracing::warn!(
+                "an MCP server that runs does not offer a new tool; add tools before start"
+            );
+        }
         let definition = tool.definition();
         self.tools.push(
             MCPTool::new(&definition.name, definition.description)

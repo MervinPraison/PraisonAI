@@ -16,7 +16,7 @@ async function main() {
   console.log('AI SDK Basic Chat Example\n');
 
   // Create a backend for OpenAI
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
     maxRetries: 2,
   });
@@ -31,7 +31,7 @@ async function main() {
       { role: 'user', content: 'What is the capital of France? Answer in one sentence.' }
     ],
     temperature: 0.7,
-    maxTokens: 100,
+    maxTokens: 1000,
   });
 
   console.log('Response:', result.text);

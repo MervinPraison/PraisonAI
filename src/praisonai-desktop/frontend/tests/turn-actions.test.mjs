@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -28,7 +29,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 const frame = (ev, data) => `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -85,11 +87,7 @@ async function boot({ chats = [], forkOk = true, deleteStatus = 200 } = {}) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 80; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (window.document.getElementById('p') && !window.document.getElementById('p').disabled) break;
-  }
-  await new Promise((r) => setTimeout(r, 120));
+  await pageReady(window, composerReady);
   return { window, doc: window.document, calls, bodies,
            enqueue: (...turns) => { queue = turns; } };
 }
@@ -100,7 +98,7 @@ const click = (el) =>
 async function send(b, text) {
   b.doc.getElementById('p').value = text;
   click(b.doc.getElementById('send'));
-  await new Promise((r) => setTimeout(r, 250));
+  await quiet();
 }
 
 const actionOf = (turnEl, label) =>
@@ -126,7 +124,7 @@ test('after an unpersisted turn, Delete still targets the right message', async 
   await send(b, 'this one works');
   const turn = [...b.doc.querySelectorAll('.turn.a')].pop();
   click(actionOf(turn, 'Delete'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   // A new session generates its own chat id, so assert on the index only --
   // that is the number the bug got wrong.
   const del = b.calls.filter((c) => c.includes('/messages/')).pop();
@@ -140,7 +138,7 @@ test('Fork uses the assistant index, one past the user message', async () => {
   await send(b, 'works');
   const turn = [...b.doc.querySelectorAll('.turn.a')].pop();
   click(actionOf(turn, 'Fork'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const fork = b.calls.filter((c) => c.includes('/fork/')).pop();
   assert.equal(fork.split('/').pop(), '1', `sent ${fork}`);
 });
@@ -151,7 +149,7 @@ test('a refused delete leaves the turn on screen and says so', async () => {
   await send(b, 'works');
   const before = b.doc.querySelectorAll('.turn').length;
   click(actionOf([...b.doc.querySelectorAll('.turn.a')].pop(), 'Delete'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   assert.equal(b.doc.querySelectorAll('.turn').length, before + 1,
     'the turn was removed despite the engine refusing (only an error block should be added)');
   assert.ok(b.doc.querySelector('.err'), 'the failure was silent');
@@ -162,7 +160,7 @@ test('a refused fork is reported rather than swallowed', async () => {
   b.enqueue(OK_AT_0);
   await send(b, 'works');
   click(actionOf([...b.doc.querySelectorAll('.turn.a')].pop(), 'Fork'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   assert.ok(b.doc.querySelector('.err'), 'a failed fork produced no feedback at all');
 });
 
@@ -173,11 +171,11 @@ test('history turns get their index from stored position', async () => {
   ] });
   b.doc.getElementById('newchat') && null;
   b.window.openChat?.('c1');
-  await new Promise((r) => setTimeout(r, 200));
+  await quiet();
   const turns = [...b.doc.querySelectorAll('.turn.a')];
   assert.equal(turns.length, 2, 'history did not render');
   click(actionOf(turns[1], 'Delete'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const del = b.calls.filter((c) => c.includes('/messages/')).pop();
   assert.equal(del.split('/').pop(), '2', `sent ${del}`);
 });
@@ -195,7 +193,7 @@ test('the index comes from the engine, not from counting turns', async () => {
   await send(b, 'third');
   const turn = [...b.doc.querySelectorAll('.turn.a')].pop();
   click(actionOf(turn, 'Delete'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const del = b.calls.filter((c) => c.includes('/messages/')).pop();
   assert.equal(del.split('/').pop(), '2', `sent ${del}; DOM position would have said 4`);
 });
@@ -205,7 +203,7 @@ test('Fork on that same turn asks for the assistant message', async () => {
   b.enqueue(okAt(0), FAILED_TURN, okAt(2));
   await send(b, 'first'); await send(b, 'fails'); await send(b, 'third');
   click(actionOf([...b.doc.querySelectorAll('.turn.a')].pop(), 'Fork'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const fork = b.calls.filter((c) => c.includes('/fork/')).pop();
   assert.equal(fork.split('/').pop(), '3', `sent ${fork}`);
 });
@@ -231,7 +229,7 @@ test('a quote in a model link cannot clobber getElementById("f")', async () => {
   b.doc.getElementById('p').value = 'still works?';
   b.doc.getElementById('p').dispatchEvent(
     new b.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  await new Promise((r) => setTimeout(r, 250));
+  await quiet();
   assert.ok(b.calls.some((c) => c === 'POST /chat'),
     'Enter-to-send threw because requestSubmit was not on a form');
 });
@@ -269,7 +267,7 @@ test('stepping back asks the engine and repaints the answer', async () => {
   b.enqueue(withVersions(2, 1));
   await send(b, 'again');
   click(b.doc.querySelector('.vnav .vb'));
-  await new Promise((r) => setTimeout(r, 80));
+  await quiet();
   const call = b.calls.filter((c) => c.includes('/version/')).pop();
   assert.ok(call, 'the picker changed nothing on the engine');
   assert.equal(call.split('/').slice(-2).join('/'), '0/0',
@@ -285,7 +283,7 @@ test('Regenerate names the turn it is replacing', async () => {
   await send(b, 'first');
   const turn = [...b.doc.querySelectorAll('.turn.a')].pop();
   click(actionOf(turn, 'Regenerate'));
-  await new Promise((r) => setTimeout(r, 250));
+  await quiet();
   const body = b.bodies.filter((x) => x && 'prompt' in x).pop();
   assert.equal(body.regenerate_of, 0, `sent regenerate_of=${body.regenerate_of}`);
 });
@@ -295,7 +293,7 @@ test('an ordinary send does not claim to be a regeneration', async () => {
   b.enqueue(withVersions(1, 0), withVersions(1, 0));
   await send(b, 'first');
   click(actionOf([...b.doc.querySelectorAll('.turn.a')].pop(), 'Regenerate'));
-  await new Promise((r) => setTimeout(r, 250));
+  await quiet();
   await send(b, 'a completely new question');
   const body = b.bodies.filter((x) => x && 'prompt' in x).pop();
   assert.equal(body.regenerate_of, null,

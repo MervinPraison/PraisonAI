@@ -1,4 +1,4 @@
-"""OpenAI Realtime session (gpt-4o-mini-realtime-preview) implementing RealtimeSessionProtocol."""
+"""OpenAI Realtime session (gpt-realtime-2.1-mini) implementing RealtimeSessionProtocol."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 from praisonaiagents.computer.protocols import ComputerDriverProtocol, RealtimeEvent
 
@@ -26,7 +27,7 @@ ROLLOVER_INTERVAL_S: float = 25.0 * 60.0  # 25 minutes (before 30-min hard sessi
 class OpenAIRealtimeConfig:
     """Configuration for :class:`OpenAIRealtimeSession`."""
 
-    model: str = "gpt-4o-mini-realtime-preview"
+    model: str = "gpt-realtime-2.1-mini"
     api_key: Optional[str] = None
     endpoint: str = "wss://api.openai.com/v1/realtime"
     voice: str = "alloy"
@@ -120,14 +121,40 @@ class OpenAIRealtimeSession:
         self.dropped_audio_echo: int = 0
         self.sent_events: List[Dict[str, Any]] = []
 
+    def _uses_beta_protocol(self) -> bool:
+        """Return True for ``*-preview`` models and for custom servers.
+
+        OpenAI turned the beta protocol off on May 12, 2026. A custom server
+        keeps it unless its model is from the GA ``gpt-realtime`` family.
+        """
+        model = self.config.model.lower()
+        if "preview" in model:
+            return True
+        host = urlsplit(self.config.endpoint).hostname or ""
+        is_openai = host == "openai.com" or host.endswith(".openai.com")
+        return not is_openai and "gpt-realtime" not in model
+
     def build_session_update(self) -> Dict[str, Any]:
         """Build the initial ``session.update`` envelope."""
-        session: Dict[str, Any] = {
-            "modalities": ["audio", "text"],
-            "voice": self.config.voice,
-            "input_audio_format": "pcm16",
-            "output_audio_format": "pcm16",
-        }
+        session: Dict[str, Any]
+        if self._uses_beta_protocol():
+            session = {
+                "modalities": ["audio", "text"],
+                "voice": self.config.voice,
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+            }
+        else:
+            # GA has one output modality; audio always includes a transcript.
+            pcm = {"type": "audio/pcm", "rate": 24000}
+            session = {
+                "type": "realtime",
+                "output_modalities": ["audio"],
+                "audio": {
+                    "input": {"format": pcm},
+                    "output": {"format": pcm, "voice": self.config.voice},
+                },
+            }
         if self.config.instructions:
             session["instructions"] = self.config.instructions
         if self.config.tools:
@@ -161,7 +188,9 @@ class OpenAIRealtimeSession:
     async def _open_websocket(self) -> Any:
         api_key = self.config.api_key or os.environ.get("OPENAI_API_KEY") or ""
         url = f"{self.config.endpoint}?model={self.config.model}"
-        headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
+        headers = {"Authorization": f"Bearer {api_key}"}
+        if self._uses_beta_protocol():
+            headers["OpenAI-Beta"] = "realtime=v1"
         try:
             import websockets  # type: ignore
 
@@ -608,7 +637,7 @@ class OpenAIRealtimeSession:
                     raw=dict(event),
                 )
             )
-        elif ev_type == "response.audio.delta" and event.get("delta"):
+        elif ev_type in {"response.output_audio.delta", "response.audio.delta"} and event.get("delta"):
             audio_bytes = base64.b64decode(str(event["delta"]))
             if self._echo_gate is not None:
                 self._echo_gate.record_playback(
@@ -622,7 +651,12 @@ class OpenAIRealtimeSession:
                     raw=dict(event),
                 )
             )
-        elif ev_type in {"response.text.delta", "response.audio_transcript.delta"} and event.get("delta"):
+        elif ev_type in {
+            "response.output_text.delta",
+            "response.output_audio_transcript.delta",
+            "response.text.delta",
+            "response.audio_transcript.delta",
+        } and event.get("delta"):
             emitted.append(
                 RealtimeEvent(
                     kind="text",

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import os
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -228,7 +229,15 @@ def quota_hold_from_failure(
     # Honour the provider's full reset window (unlike in-tick backoff, which caps
     # at 5 minutes) so a long quota window parks the job instead of re-firing —
     # but bound it to 24h so a bogus/huge value can't park a job indefinitely.
-    retry_after = extract_retry_after(exc, cap_seconds=_MAX_HOLD_SECONDS)
+    # The core wraps the provider's error, and only that one has the header.
+    chain = [exc]
+    while chain[-1].__cause__ is not None and chain[-1].__cause__ not in chain:
+        chain.append(chain[-1].__cause__)
+    retry_after = None
+    for link in reversed(chain):
+        headers = getattr(link, "litellm_response_headers", None)  # LiteLLM keeps them here
+        for source in ((SimpleNamespace(headers=headers), link) if headers else (link,)):
+            retry_after = retry_after or extract_retry_after(source, cap_seconds=_MAX_HOLD_SECONDS)
     if not retry_after or retry_after <= 0:
         return None
     return now + float(retry_after) + max(float(slack_seconds), 0.0)

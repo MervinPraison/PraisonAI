@@ -22,7 +22,7 @@ def test_named_subagent_tools_execute_and_collect_their_own_jobs(monkeypatch, tm
     resolver = Mock(return_value=child)
     monkeypatch.setattr(
         "praisonai_code.cli.features.custom_definitions.build_subagent_resolver",
-        lambda _: (resolver, {"reviewer": "Reviews diffs"}),
+        lambda _, plan=False: (resolver, {"reviewer": "Reviews diffs"}),
     )
     manager = job_manager.BackgroundJobManager(max_workers=1)
     monkeypatch.setattr(job_manager, "get_job_manager", lambda: manager)
@@ -69,7 +69,7 @@ def test_legacy_sdk_leaves_existing_cli_tools_available(monkeypatch):
     )
     monkeypatch.setattr(
         "praisonai_code.cli.features.custom_definitions.build_subagent_resolver",
-        lambda _: (Mock(), {"reviewer": "Reviews diffs"}),
+        lambda _, plan=False: (Mock(), {"reviewer": "Reviews diffs"}),
     )
     existing_tools = [Mock()]
     config = {"tools": existing_tools}
@@ -81,7 +81,7 @@ def test_legacy_sdk_leaves_existing_cli_tools_available(monkeypatch):
 def test_delegation_keeps_user_tools_with_the_same_name(monkeypatch, name):
     monkeypatch.setattr(
         "praisonai_code.cli.features.custom_definitions.build_subagent_resolver",
-        lambda _: (Mock(), {"reviewer": "Reviews diffs"}),
+        lambda _, plan=False: (Mock(), {"reviewer": "Reviews diffs"}),
     )
 
     def custom_tool(task: str) -> str:

@@ -50,12 +50,12 @@ workflow = AgentFlow(
 
 if __name__ == "__main__":
     print("=== Testing with invalid data ===")
-    result = workflow.run("", llm="gpt-4o-mini", verbose=True)
+    result = workflow.run("", llm="gpt-6-luna", verbose=True)
     for step in result.get("steps", []):
         print(f"  {step.get('step', 'step')}: {step.get('output', step.get('status'))}")
 
     print("\n=== Testing with valid data ===")
     workflow.variables["data"] = {"value": 42}
-    result = workflow.run("", llm="gpt-4o-mini", verbose=True)
+    result = workflow.run("", llm="gpt-6-luna", verbose=True)
     for step in result.get("steps", []):
         print(f"  {step.get('step', 'step')}: {step.get('status', 'completed')}")

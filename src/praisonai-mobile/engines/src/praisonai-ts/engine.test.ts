@@ -219,12 +219,42 @@ test("the stop reason alone is enough to announce cancellation", async () => {
   assert.equal(events.at(-1)!.type, "cancelled");
 });
 
-test("hitting the step limit is an error, not a normal answer", async () => {
-  // A truncated run that reports `end` looks complete to the user.
-  const engine = build(fakeAgent([{ type: "finish", text: "half an answer" }], "max_steps"));
-  const events = await collect(engine);
+test("the answer given at the step limit is kept", async () => {
+  // Upstream asks once more without tools, so this is a real answer.
+  recorded.length = 0;
+  const events = await collect(build(fakeAgent([{ type: "finish", text: "what I found" }], "max_steps")));
+  assert.equal(events.at(-1)!.type, "end");
+  assert.equal(recorded.length, 1);
+});
+
+test("the step limit without any answer is still an error", async () => {
+  const events = await collect(build(fakeAgent([{ type: "error", error: new Error("no final answer") }], "max_steps")));
   assert.equal(events.at(-1)!.type, "error");
 });
+
+test("a withdrawn answer does not end the turn, and only the new one is saved", async () => {
+  const saved: string[] = [];
+  const events = await collect(build(fakeAgent([
+    { type: "text", delta: "wrong" },
+    { type: "retry", reason: "too short", text: "" },
+    { type: "text", delta: "right" },
+    { type: "finish", text: "right" },
+  ]), { record: async (_req, answer) => { saved.push(answer); return null; } }));
+  assert.equal(events.at(-1)!.type, "end");
+  assert.deepEqual(saved, ["right"]);
+});
+
+for (const [reason, text, says] of [
+  ["length_truncated", "half an answer", /token limit/],
+  ["timeout", "half an answer", /time limit/],
+  ["content_filtered", "", /content filter/],
+] as const) {
+  test(`an answer that ended as ${reason} is an error that says why`, async () => {
+    const last = (await collect(build(fakeAgent([{ type: "finish", text }], reason)))).at(-1)!;
+    assert.equal(last.type, "error");
+    assert.match((last as { message: string }).message, says);
+  });
+}
 
 test("the caller's signal reaches praisonai-ts", async () => {
   // The whole point of the #4426 upstream change. If the signal stops here the

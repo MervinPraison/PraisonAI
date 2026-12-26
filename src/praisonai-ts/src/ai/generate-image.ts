@@ -4,10 +4,11 @@
  * Provides generateImage function for image generation.
  */
 
-import { requireAISDK } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface GenerateImageOptions {
-  /** Model to use (e.g., 'dall-e-3', 'google/imagen-3') */
+  /** Model to use (e.g., 'gpt-image-2.5-flare', 'google/gemini-nano-banana-3', or 'fal/fal-ai/flux/dev' with `@ai-sdk/fal`) */
   model: string;
   /** Text prompt for image generation */
   prompt: string;
@@ -49,6 +50,7 @@ export interface GenerateImageResult {
  * Resolve model string to AI SDK image model instance
  */
 async function resolveImageModel(modelString: string) {
+  checkModelRequest(modelString);
   let provider = 'openai';
   let modelId = modelString;
   
@@ -57,22 +59,24 @@ async function resolveImageModel(modelString: string) {
     provider = parts[0].toLowerCase();
     modelId = parts.slice(1).join('/');
   } else {
-    if (modelString.startsWith('imagen')) provider = 'google';
+    if (/^(imagen|gemini)/.test(modelString)) provider = 'google';
     else if (modelString.startsWith('dall-e')) provider = 'openai';
   }
 
-  let providerModule: any;
   try {
     switch (provider) {
       case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.image(modelId);
+        return (await loadOpenAIProvider()).image(modelId);
+      case 'gemini':
       case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google.image(modelId);
-      default:
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.image(modelId);
+        return (await loadGoogleProvider()).image(modelId);
+      default: {
+        const { createAISDKProvider } = await import('../llm/providers/ai-sdk/provider-map');
+        const vendor = await createAISDKProvider(provider) as { image?: Function; imageModel?: Function };
+        if (vendor.image) return vendor.image(modelId);
+        if (vendor.imageModel) return vendor.imageModel(modelId);
+        throw new Error('it offers no image models');
+      }
     }
   } catch (error: any) {
     throw new Error(`Failed to load image provider '${provider}': ${error.message}`);
@@ -82,10 +86,10 @@ async function resolveImageModel(modelString: string) {
 /**
  * Generate images using an image model.
  * 
- * @example Generate with DALL-E
+ * @example Generate with OpenAI
  * ```typescript
  * const result = await generateImage({
- *   model: 'dall-e-3',
+ *   model: 'gpt-image-2.5-flare',
  *   prompt: 'A futuristic city at sunset',
  *   size: '1024x1024'
  * });
@@ -94,10 +98,10 @@ async function resolveImageModel(modelString: string) {
  * fs.writeFileSync('image.png', result.images[0].uint8Array);
  * ```
  * 
- * @example Generate with Google Imagen
+ * @example Generate with Google (needs `@ai-sdk/google`)
  * ```typescript
  * const result = await generateImage({
- *   model: 'google/imagen-3',
+ *   model: 'google/gemini-nano-banana-3',
  *   prompt: 'A beautiful landscape',
  *   aspectRatio: '16:9'
  * });
@@ -108,7 +112,11 @@ export async function generateImage(options: GenerateImageOptions): Promise<Gene
 
   const model = await resolveImageModel(options.model);
 
-  const result = await sdk.generateImage({
+  // ai 4 and 5 have it under its first name only.
+  const generate = sdk.generateImage ?? sdk.experimental_generateImage;
+  if (!generate) throw new Error("The installed 'ai' package cannot generate images. Update it: npm install ai@latest");
+
+  const result = await generate({
     model,
     prompt: options.prompt,
     n: options.n,

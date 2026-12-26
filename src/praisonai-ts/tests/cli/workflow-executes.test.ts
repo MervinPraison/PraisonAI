@@ -153,4 +153,107 @@ describe('workflow command actually executes', () => {
     expect(cPrompt).toContain('A-out');
     expect(cPrompt).not.toContain('B-out');
   });
+
+  it('reads quotes, blocks, comments and lists as YAML does', async () => {
+    startMock.mockResolvedValueOnce('A-out').mockResolvedValueOnce('B-out').mockResolvedValueOnce('C-out');
+    const code = await run(writeWorkflow(
+      `name: "Demo" # a comment\nagents:\n    writer:\n        instructions: |\n            You write.\n            Two lines.\n    editor: gpt-4o\n` +
+      `steps:\n- name: "a"\n  agent: "writer"\n  task: |\n    Compare: cats\n    and dogs\n- name: b\n  agent: editor\n  task: 'second: one'\n` +
+      `- name: c\n  agent: writer\n  task: third\n  depends_on:\n    - b\n`));
+    expect(code).toBe(0);
+    const agents = (Agent as unknown as jest.Mock).mock.calls.map(([config]) => config);
+    expect(agents[0].instructions.trim()).toBe('You write.\nTwo lines.');
+    expect(agents[1].llm).toBe('gpt-4o');
+    expect(startMock.mock.calls.map(([prompt]) => prompt)).toEqual([
+      'Compare: cats\nand dogs', 'A-out\n\nsecond: one', 'B-out\n\nthird',
+    ]);
+  });
+
+  it('reads quotes, comments, blocks of text and lists as YAML does', async () => {
+    startMock.mockResolvedValue('ok');
+    const code = await run(writeWorkflow(`name: Text
+agents:
+  w:
+    instructions: "Write well"  # style
+  short: gpt-4o
+steps:
+  - name: a
+    agent: w
+    task: "first"
+  - name: b
+    agent: short
+    task: |
+      one
+      two
+    depends_on:
+      - a
+`));
+    expect(code).toBe(0);
+    expect((Agent as unknown as jest.Mock).mock.calls.map(([config]) => config)).toMatchObject([{ instructions: 'Write well' }, { llm: 'gpt-4o' }]);
+    expect(startMock.mock.calls.map(([prompt]) => prompt)).toEqual(['first', 'ok\n\none\ntwo']);
+  });
+
+  it('means the declared dependency with previous_output and result', async () => {
+    startMock.mockResolvedValueOnce('A-out').mockResolvedValueOnce('B-out').mockResolvedValue('ok');
+    const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n  - name: b\n    task: second\n'
+      + '  - name: c\n    task: "about {{previous_output}} and {{result}}"\n    depends_on: [a]\n    condition: "{{previous_output}} == A-out"\n'));
+    expect(code).toBe(0);
+    expect(startMock.mock.calls[2][0]).toContain('about A-out and A-out');
+  });
+
+  describe('--parallel', () => {
+    const answers = () => JSON.parse(String(logSpy.mock.calls.at(-1)[0]));
+    const prompts = () => startMock.mock.calls.map(([prompt]) => prompt);
+
+    it('starts a step when the steps it depends on are done, and gives it their answers', async () => {
+      let running = 0;
+      let most = 0;
+      startMock.mockImplementation(async (prompt: string) => {
+        most = Math.max(most, ++running);
+        await new Promise((done) => setTimeout(done, 10));
+        running--;
+        return prompt === 'Classify' ? 'It is a bug' : `did ${prompt}`;
+      });
+      const code = await run(writeWorkflow(`variables: { result: green }
+steps:
+  - { name: three, task: Escalate, condition: "{{one}} contains bug", depends_on: [one] }
+  - { name: one, task: Classify }
+  - { name: free, task: 'Free {{result}}' }
+  - { name: two, task: "Explain {{one}}" }
+  - { name: bare, task: Bare, condition: "one contains zebra" }
+  - { name: last, task: "Sum up {{previous_output}}" }
+`), { parallel: true });
+      expect(code).toBe(0);
+      expect(prompts().slice(0, 2)).toEqual(['Classify', 'Free green']);
+      expect(prompts()).toEqual(expect.arrayContaining(['It is a bug\n\nEscalate', 'Explain It is a bug']));
+      expect(prompts().at(-1)).toMatch(/^did It is a bug\n\nEscalate\n\nIt is a bug\n\ndid Free green\n\ndid Explain It is a bug\n\nSum up did Explain It is a bug$/);
+      expect(Object.entries<any>(answers().data.results).map(([name, { status }]) => [name, status])).toEqual([
+        ['three', 'completed'], ['one', 'completed'], ['free', 'completed'], ['two', 'completed'], ['bare', 'skipped'], ['last', 'completed'],
+      ]);
+      expect(most).toBeGreaterThan(1);
+    });
+
+    it('does not ask a step whose dependency failed, and carries on with the others', async () => {
+      startMock.mockImplementation(async (prompt: string) => { if (prompt === 'bad') throw new Error('no answer'); return 'ok'; });
+      const code = await run(writeWorkflow(
+        'steps:\n  - { name: a, task: bad }\n  - { name: b, task: next, depends_on: [a] }\n  - { name: c, task: after, depends_on: [b] }\n  - { name: d, task: other }\n'), { parallel: true });
+      expect(code).not.toBe(0);
+      expect(prompts()).toEqual(['bad', 'other']);
+      expect(answers().error.message).toBe('1 of 4 step(s) failed: a: no answer');
+      expect(Object.keys(answers().error.details.results)).toEqual(['a', 'd']);
+    });
+
+    it('refuses steps that wait for each other', async () => {
+      const code = await run(writeWorkflow('steps:\n  - { name: a, task: x, depends_on: [b] }\n  - { name: b, task: y, depends_on: [a] }\n  - { name: c, task: z }\n'), { parallel: true });
+      expect(code).not.toBe(0);
+      expect(answers().error.message).toMatch(/wait for each other.*: a, b$/);
+      expect(Agent).not.toHaveBeenCalled();
+    });
+  });
+
+  it('rejects a dependency on a step that is not there', async () => {
+    const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n    depends_on: [b]\n'));
+    expect(code).not.toBe(0);
+    expect(Agent).not.toHaveBeenCalled();
+  });
 });

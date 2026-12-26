@@ -5,8 +5,9 @@ Provides CLI commands for all LiteLLM endpoint capabilities.
 """
 
 import argparse
+import re
 import sys
-from typing import Optional, List
+from typing import List, Optional, Tuple
 
 
 def _cap(submodule: str, attr: str):
@@ -15,8 +16,29 @@ def _cap(submodule: str, attr: str):
     return get_wrapper_attr(f"praisonai.capabilities.{submodule}", attr)
 
 
+FINE_TUNING_CLOSED_NOTE = (
+    "Note: OpenAI closed its self-serve fine-tuning API on December 15, 2026 (HTTP 410). "
+    "This command still works with an OpenAI-compatible server that offers fine-tuning. "
+    "To train a model yourself, see `praisonai train`."
+)
+
+
+def _print_fine_tuning_error(error: Exception) -> None:
+    """Print a fine-tuning error, and explain it when the API is gone (HTTP 410)."""
+    print(f"Error: {error}")
+    if getattr(error, "status_code", None) == 410 or "Error code: 410" in str(error):
+        print(FINE_TUNING_CLOSED_NOTE)
+
+
 class CapabilitiesHandler:
     """Handler for capabilities CLI commands."""
+
+    # Commands that accept --model.
+    MODEL_COMMANDS = frozenset({
+        "audio", "embed", "embedding", "images", "moderate", "rerank", "ocr",
+        "assistants", "fine-tuning", "completions", "messages", "guardrails",
+        "rag", "videos", "responses", "realtime-api",
+    })
     
     @staticmethod
     def handle_audio(args, unknown_args):
@@ -83,7 +105,7 @@ class CapabilitiesHandler:
         """Handle: praisonai audio speech <text> [options]"""
         parser = argparse.ArgumentParser(prog="praisonai audio speech")
         parser.add_argument("text", help="Text to convert to speech")
-        parser.add_argument("--model", "-m", default="tts-1", help="Model to use")
+        parser.add_argument("--model", "-m", help="Model to use (default: openai/gpt-audio-1.5)")
         parser.add_argument("--voice", "-v", default="alloy", 
                            choices=["alloy", "echo", "fable", "onyx", "nova", "shimmer"],
                            help="Voice to use")
@@ -101,7 +123,7 @@ class CapabilitiesHandler:
         try:
             result = speech(
                 text=parsed.text,
-                model=parsed.model,
+                **({"model": parsed.model} if parsed.model else {}),
                 voice=parsed.voice,
                 response_format=parsed.format,
                 speed=parsed.speed,
@@ -185,6 +207,7 @@ class CapabilitiesHandler:
         parser = argparse.ArgumentParser(prog="praisonai images edit")
         parser.add_argument("image", help="Image file to edit")
         parser.add_argument("prompt", help="Edit description")
+        parser.add_argument("--model", "-m", help="Model to use (default: gpt-image-2.5-flare)")
         parser.add_argument("--mask", help="Mask image file")
         parser.add_argument("--output", "-o", default="output.png", help="Output file path")
         
@@ -198,6 +221,7 @@ class CapabilitiesHandler:
                 image=parsed.image,
                 prompt=parsed.prompt,
                 mask=parsed.mask,
+                **({"model": parsed.model} if parsed.model else {}),
             )
             
             for i, result in enumerate(results):
@@ -524,6 +548,12 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_batches_list(args, remaining_args):
         """Handle: praisonai batches list"""
+        parser = argparse.ArgumentParser(prog="praisonai batches list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         batch_list = _cap("batches", "batch_list")
         try:
             results = batch_list()
@@ -720,6 +750,12 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_assistants_list(args, remaining_args):
         """Handle: praisonai assistants list"""
+        parser = argparse.ArgumentParser(prog="praisonai assistants list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         assistant_list = _cap("assistants", "assistant_list")
         try:
             results = assistant_list()
@@ -743,6 +779,7 @@ class CapabilitiesHandler:
             print("\nSubcommands:")
             print("  create   Create a fine-tuning job")
             print("  list     List fine-tuning jobs")
+            print(f"\n{FINE_TUNING_CLOSED_NOTE}")
             return 1
         
         subcommand = unknown_args[0]
@@ -761,7 +798,7 @@ class CapabilitiesHandler:
         """Handle: praisonai fine-tuning create <file_id>"""
         parser = argparse.ArgumentParser(prog="praisonai fine-tuning create")
         parser.add_argument("file_id", help="Training file ID")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini-2024-07-18", help="Base model")
+        parser.add_argument("--model", "-m", default="gpt-4o-mini-2024-07-18", help="Base model your provider can fine-tune")
         parser.add_argument("--suffix", "-s", help="Model name suffix")
         
         try:
@@ -782,12 +819,18 @@ class CapabilitiesHandler:
             
             return 0
         except Exception as e:
-            print(f"Error: {e}")
+            _print_fine_tuning_error(e)
             return 1
     
     @staticmethod
     def _handle_fine_tuning_list(args, remaining_args):
         """Handle: praisonai fine-tuning list"""
+        parser = argparse.ArgumentParser(prog="praisonai fine-tuning list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         fine_tuning_list = _cap("fine_tuning", "fine_tuning_list")
         try:
             results = fine_tuning_list()
@@ -800,7 +843,7 @@ class CapabilitiesHandler:
             
             return 0
         except Exception as e:
-            print(f"Error: {e}")
+            _print_fine_tuning_error(e)
             return 1
     
     @staticmethod
@@ -1015,25 +1058,61 @@ class CapabilitiesHandler:
         """Handle video generation."""
         parser = argparse.ArgumentParser(prog="praisonai videos")
         parser.add_argument("prompt", help="Video description")
-        parser.add_argument("--model", "-m", default="openai/sora-2", help="Model to use")
-        parser.add_argument("--output", "-o", help="Output file path")
+        default_model = "vertex_ai/veo-3.1-fast-generate-001"
+        parser.add_argument("--model", "-m", help=f"Model to use (default: {default_model}, 4 seconds)")
+        parser.add_argument("--output", "-o", help="Wait for the video and save it to this file")
         
         try:
             parsed = parser.parse_args(unknown_args)
         except SystemExit:
             return 1
+        if parsed.output:
+            # A named model keeps its provider's own length.
+            return CapabilitiesHandler._save_video(
+                parsed.prompt, parsed.model or default_model, None if parsed.model else "4", parsed.output
+            )
         video_generate = _cap("videos", "video_generate")
         try:
             result = video_generate(
                 prompt=parsed.prompt,
-                model=parsed.model,
+                model=parsed.model or default_model,
+                # A named model keeps its provider's own length.
+                duration=None if parsed.model else 4,
             )
             
             print(f"Video ID: {result.id}")
             if result.url:
                 print(f"URL: {result.url}")
+            else:
+                print("No file was saved. Add --output video.mp4 to wait for the video and save it.")
             print(f"Status: {result.status}")
             
+            return 0
+        except Exception as e:
+            print(f"Error: {e}")
+            return 1
+    
+    @staticmethod
+    def _save_video(prompt, model, seconds, output):
+        """Make a video, wait until it is ready and write it to ``output``."""
+        import os
+
+        folder = os.path.dirname(os.path.abspath(output))
+        target = output if os.path.exists(output) else folder
+        if os.path.isdir(output) or not os.access(target, os.W_OK):
+            # Checked first: the provider bills the video before it can be saved.
+            print(f"Error: cannot write to {output}")
+            return 1
+        try:
+            from praisonaiagents import VideoAgent, VideoConfig
+            agent = VideoAgent(llm=model, video=VideoConfig(seconds=seconds), verbose=False)
+            video = agent.generate(prompt)
+            print(f"Video ID: {video.id}")
+            video = agent.wait_for_completion(video.id)
+            if video.status != "completed":
+                print(f"Error: the video ended with status {video.status}: {getattr(video, 'error', None)}")
+                return 1
+            print(f"Video saved to: {agent.download(video.id, output)}")
             return 0
         except Exception as e:
             print(f"Error: {e}")
@@ -1114,7 +1193,7 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_container_files(args, remaining_args):
         """Handle: praisonai containers files <action>"""
-        if not remaining_args:
+        if not remaining_args or remaining_args[0] in ("--help", "-h"):
             print("Usage: praisonai containers files <read|write|list> [options]")
             return 1
         
@@ -1301,3 +1380,78 @@ class CapabilitiesHandler:
         except Exception as e:
             print(f"Error: {e}")
             return 1
+
+
+# Verb -> CapabilitiesHandler method. Each method parses its own options.
+CAPABILITY_HANDLERS = {
+    'audio': 'handle_audio',
+    'embed': 'handle_embed',
+    'embedding': 'handle_embed',  # Alias for embed
+    'images': 'handle_images',
+    'moderate': 'handle_moderate',
+    'files': 'handle_files',
+    'batches': 'handle_batches',
+    'vector-stores': 'handle_vector_stores',
+    'rerank': 'handle_rerank',
+    'ocr': 'handle_ocr',
+    'assistants': 'handle_assistants',
+    'fine-tuning': 'handle_fine_tuning',
+    'completions': 'handle_completions',
+    'messages': 'handle_messages',
+    'guardrails': 'handle_guardrails',
+    'rag': 'handle_rag',
+    'videos': 'handle_videos',
+    'a2a': 'handle_a2a',
+    'containers': 'handle_containers',
+    'passthrough': 'handle_passthrough',
+    'responses': 'handle_responses',
+    'search': 'handle_search',
+    'realtime-api': 'handle_realtime',
+}
+
+# Verbs that take a subcommand and print their usage when called without one.
+_SUBCOMMAND_VERBS = frozenset({
+    'audio', 'images', 'files', 'batches', 'vector-stores', 'assistants',
+    'fine-tuning', 'messages', 'containers',
+})
+
+
+def split_capability(argv: List[str]) -> Optional[Tuple[str, List[str]]]:
+    """Return the capability verb of a command line and what follows it.
+
+    Display switches may stand before the verb (``--quiet videos ...``). With
+    anything else in front, or another command, the answer is ``None``.
+    """
+    for at, token in enumerate(argv):
+        if token in CAPABILITY_HANDLERS:
+            return token, argv[at + 1:]
+        if not re.fullmatch(r"--verbose|--quiet|-[vq]+", token):
+            break
+    return None
+
+
+def run_capability(command: str, argv: List[str]) -> int:
+    """Run a capability verb with everything that followed it on the command line.
+
+    ``argv`` must not have been through the shared legacy parser: that parser
+    owns options with the same names (``--model``, ``--output``, ``--help``) and
+    takes them away from the verb.
+    """
+    # Display switches of the main parser that scripts may pass. Only ``images``
+    # has an option of the same name: ``-q`` is its --quality.
+    switches = {"--verbose", "--quiet"}
+    if command != "images":
+        switches.add("-q")
+    verb = next((token for token in argv if not token.startswith("-")), None)
+    if command != "rag" and (command, verb) != ("audio", "speech"):  # -v is --vector-store, --voice
+        switches.add("-v")
+    # Everything after "--" is text for the verb, also when it looks like an option.
+    end = argv.index("--") if "--" in argv else len(argv)
+    options = [token for token in argv[:end]
+               if token not in switches and not re.fullmatch(r"-[vq]{2,}", token)]
+    argv = options + argv[end:]
+    wants_help = "--help" in options or "-h" in options
+    if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):
+        argv = []
+    code = getattr(CapabilitiesHandler, CAPABILITY_HANDLERS[command])(None, argv)
+    return 0 if wants_help else (code or 0)

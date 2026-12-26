@@ -3,12 +3,13 @@
  */
 
 import { type LLMProvider, type Message } from '../llm/providers';
-import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
-import { Session } from '../session';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { providerFor, type ConnectionOptions } from '../llm/provider-for';
+import { setHidden } from '../utils/hidden';
 import { KnowledgeBase, type SearchResult } from '../knowledge/rag';
 
-export interface ContextAgentConfig {
+export interface ContextAgentConfig extends ConnectionOptions {
   name?: string;
   instructions: string;
   llm?: string;
@@ -35,6 +36,7 @@ export class ContextAgent {
   private provider: LLMProvider | null = null;
   private providerPromise: Promise<LLMProvider> | null = null;
   private llmModel: string;
+  private readonly connection!: ConnectionOptions;
   private knowledgeBase?: KnowledgeBase;
   private contextWindow: number;
   private maxContextTokens: number;
@@ -45,6 +47,7 @@ export class ContextAgent {
     this.name = config.name || `ContextAgent_${Math.random().toString(36).substr(2, 9)}`;
     this.instructions = config.instructions;
     this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
+    setHidden(this, { connection: connectionOf(config) });
     this.knowledgeBase = config.knowledgeBase;
     this.contextWindow = config.contextWindow ?? 10;
     this.maxContextTokens = config.maxContextTokens ?? 4000;
@@ -61,11 +64,8 @@ export class ContextAgent {
 
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
-        const result = await resolveBackend(this.llmModel, {
-          attribution: { agentId: this.name },
-        });
-        this.provider = result.provider;
-        return result.provider;
+        this.provider = await providerFor(this.llmModel, this.connection);
+        return this.provider;
       })();
     }
 

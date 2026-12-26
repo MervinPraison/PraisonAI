@@ -494,38 +494,33 @@ class TestAsyncProcessor:
         assert processor is not None
     
     def test_start_processing(self):
-        """Should start processing in background thread.
-        
-        Note: fast_sleep fixture patches time.sleep, so we use busy loops
-        to ensure real time passes.
-        """
+        """Should start processing in background thread."""
         from praisonai.cli.features.message_queue import AsyncProcessor
-        import time as t
         
+        started, release, finished = (threading.Event() for _ in range(3))
         results = []
         def work_fn():
-            # Use busy loop instead of sleep (fast_sleep patches time.sleep)
-            start = t.perf_counter()
-            while t.perf_counter() - start < 0.05:
-                pass
+            started.set()
+            release.wait(10)
             return "done"
         
         def on_complete(result):
             results.append(result)
+            finished.set()
         
         processor = AsyncProcessor(on_complete=on_complete)
         processor.start(work_fn)
         
-        # Should be processing
+        # start() returned while the work is still going on
+        assert started.wait(10)
         assert processor.is_running
+        assert results == []
         
-        # Wait for completion using busy loop
-        start = t.perf_counter()
-        while t.perf_counter() - start < 0.2:
-            if not processor.is_running:
-                break
+        # is_running turns False just before the callback runs, so wait for the callback
+        release.set()
+        assert finished.wait(10)
         assert not processor.is_running
-        assert "done" in results
+        assert results == ["done"]
     
     @pytest.mark.allow_sleep
     def test_is_running_property(self):

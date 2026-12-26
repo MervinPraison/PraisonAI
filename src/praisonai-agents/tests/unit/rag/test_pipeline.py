@@ -441,6 +441,87 @@ class TestRAGPipeline:
         assert "Word1" in "".join(chunks)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["stream", "astream", "sync_fallback"])
+async def test_stream_filters_reach_knowledge_but_not_the_llm(path):
+    from praisonaiagents.rag.pipeline import RAG
+
+    class SyncLLM:
+        def stream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    class AsyncLLM:
+        async def astream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "selected passage", "metadata": {}}]
+    rag = RAG(knowledge=knowledge, llm=AsyncLLM() if path == "astream" else SyncLLM())
+    options = {"filters": {"category": "manual"}, "temperature": 0.2}
+    if path == "stream":
+        chunks = list(rag.stream("question", **options))
+    else:
+        chunks = [chunk async for chunk in rag.astream("question", **options)]
+
+    assert knowledge.search.call_args.kwargs["filters"] == {"category": "manual"}
+    assert "selected passage" in "".join(chunks)
+
+
+def _named_search_options():
+    """Options named by retrieve(), Knowledge.search() and the store protocol, without the scope ids."""
+    import inspect
+    from praisonaiagents.knowledge.knowledge import Knowledge
+    from praisonaiagents.knowledge.protocols import KnowledgeStoreProtocol
+    from praisonaiagents.rag.pipeline import RAG
+
+    names = {
+        name
+        for method in (RAG.retrieve, Knowledge.search, KnowledgeStoreProtocol.search)
+        for name, parameter in inspect.signature(method).parameters.items()
+        if parameter.kind is not parameter.VAR_KEYWORD
+    }
+    return sorted(names - {"self", "query", "user_id", "agent_id", "run_id"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", _named_search_options())
+async def test_every_call_sends_a_search_option_to_the_store_only(option):
+    from praisonaiagents.rag.pipeline import RAG
+
+    sent = []
+
+    class SyncLLM:
+        def get_response(self, prompt, **kwargs):
+            sent.append(kwargs)
+            return "answer"
+
+        def stream(self, messages, **kwargs):
+            sent.append(kwargs)
+            yield "answer"
+
+    class AsyncLLM:
+        async def astream(self, messages, **kwargs):
+            sent.append(kwargs)
+            yield "answer"
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "passage", "metadata": {}}]
+    rag, async_rag = (RAG(knowledge=knowledge, llm=llm) for llm in (SyncLLM(), AsyncLLM()))
+    options = {option: {"category": "manual"} if option == "filters" else 1}
+
+    rag.query("q", **options)
+    await rag.aquery("q", **options)
+    list(rag.stream("q", **options))
+    [chunk async for chunk in rag.astream("q", **options)]
+    [chunk async for chunk in async_rag.astream("q", **options)]
+
+    assert len(sent) == 5
+    assert not [kwargs for kwargs in sent if option in kwargs]
+    searches = [call.kwargs for call in knowledge.search.call_args_list]
+    assert len(searches) == 5 and all(kwargs == searches[0] for kwargs in searches)
+    assert searches[0]["limit" if option == "top_k" else option] == options[option]
+
+
 class TestRAGAsync:
     """Tests for RAG async methods."""
     

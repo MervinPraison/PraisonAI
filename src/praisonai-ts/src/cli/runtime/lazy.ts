@@ -4,10 +4,9 @@
  */
 
 import { validateCommand } from '../spec/cli-spec';
+import { COMMAND_LOADERS, type CommandModule } from './command-map';
 
-export type CommandModule = {
-  execute: (args: string[], options: Record<string, unknown>) => Promise<void>;
-};
+export type { CommandModule };
 
 const commandCache = new Map<string, CommandModule>();
 
@@ -22,7 +21,7 @@ export async function loadCommand(command: string): Promise<CommandModule> {
   }
 
   // Lazy import the command module
-  const module = await import(`../commands/${command}`);
+  const module = await COMMAND_LOADERS[command]();
   commandCache.set(command, module);
   return module;
 }

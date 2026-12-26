@@ -23,7 +23,9 @@ Design notes:
   network) are retried; a permanent failure (bad token, 4xx) raises immediately
   so the executor records ``delivery_error`` without wasting the tick. Retries
   reuse the same battle-tested ``bots._resilience`` primitives interactive
-  replies use, so behaviour stays consistent across paths.
+  replies use, so behaviour stays consistent across paths. A job's result that
+  still fails for a transient reason is kept for a later run (see
+  :func:`._handoff.keep_for_later`).
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ import logging
 import os
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
 
@@ -59,34 +62,34 @@ def _env(*names: str) -> str:
     return ""
 
 
-def _home_channel_from_registry(platform: str) -> str:
-    """Read a home channel id for ``platform`` from the gateway's state file.
+def _home_from_registry(platform: str) -> tuple:
+    """Read the home ``(chat id, thread id)`` of ``platform`` from the gateway's state file.
 
     The gateway persists home channels to ``~/.praisonai/state/home_channels.json``
     (see :class:`praisonai_bot.gateway.home_channels.HomeChannelRegistry`). Out of
     process there is no live registry, but the file is plain JSON, so a bare
     ``deliver: telegram`` target set through the gateway still resolves without a
     ``{PLATFORM}_HOME_CHANNEL`` env var. Read lazily and defensively — any error
-    (missing file, bad JSON) simply yields no id, never raising into delivery.
+    (missing file, bad JSON) simply yields no ids, never raising into delivery.
     """
     try:
         path = Path.home() / ".praisonai" / "state" / "home_channels.json"
         if not path.exists():
-            return ""
+            return "", ""
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         entry = data.get(platform)
         if isinstance(entry, dict):
-            return str(entry.get("chat_id", "") or "")
+            return str(entry.get("chat_id") or ""), str(entry.get("thread_id") or "")
     except Exception:  # pragma: no cover - defensive: never break delivery
-        return ""
-    return ""
+        return "", ""
+    return "", ""
 
 
-def _resolve_chat_id(
+def _with_home(
     target: "DeliveryTarget", platform: str, *home_env: str,
-) -> str:
-    """Resolve the concrete chat id for ``target``.
+) -> "DeliveryTarget":
+    """``target`` with a concrete chat, which stays empty if none is known.
 
     Resolution order, matching the live gateway as closely as an out-of-process
     sender can:
@@ -94,14 +97,15 @@ def _resolve_chat_id(
     2. a ``{PLATFORM}_HOME_CHANNEL`` env var (env-first so a deployment can
        override without touching the gateway's state file)
     3. the gateway's persisted ``HomeChannelRegistry`` state file, so a home
-       channel registered via the live gateway also works out of process.
+       channel registered via the live gateway also works out of process. It can
+       name a thread of that chat, such as a Telegram topic.
     """
     if target.channel_id:
-        return target.channel_id
-    from_env = _env(*home_env)
-    if from_env:
-        return from_env
-    return _home_channel_from_registry(platform)
+        return target
+    chat, thread = _env(*home_env), ""
+    if not chat:
+        chat, thread = _home_from_registry(platform)
+    return replace(target, channel_id=chat, thread_id=target.thread_id or thread)
 
 
 class _HttpSendError(RuntimeError):
@@ -174,6 +178,7 @@ async def _run_sync(fn: Callable[[], None]) -> None:
     try:
         from ..bots._resilience import (
             BackoffPolicy,
+            _outbox_managed_send,
             compute_backoff,
             is_recoverable_error,
             server_retry_after,
@@ -195,6 +200,8 @@ async def _run_sync(fn: Callable[[], None]) -> None:
             wait = server_retry_after(e)
             if wait is None:
                 wait = compute_backoff(policy, attempt)
+            elif wait * 1000 > policy.max_ms and _outbox_managed_send.get():
+                raise  # the outbox keeps the message and the wait
             logger.warning(
                 "Standalone delivery attempt %d/%d failed (%s); retrying in %.1fs",
                 attempt, _MAX_ATTEMPTS, e, wait,
@@ -235,7 +242,8 @@ async def _telegram_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("TELEGRAM_BOT_TOKEN")
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN not set for standalone delivery")
-    chat_id = _resolve_chat_id(target, "telegram", "TELEGRAM_HOME_CHANNEL")
+    target = _with_home(target, "telegram", "TELEGRAM_HOME_CHANNEL")
+    chat_id = target.channel_id
     if not chat_id:
         raise RuntimeError("no chat id for telegram standalone delivery")
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -250,7 +258,8 @@ async def _slack_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("SLACK_BOT_TOKEN")
     if not token:
         raise RuntimeError("SLACK_BOT_TOKEN not set for standalone delivery")
-    channel = _resolve_chat_id(target, "slack", "SLACK_HOME_CHANNEL")
+    target = _with_home(target, "slack", "SLACK_HOME_CHANNEL")
+    channel = target.channel_id
     if not channel:
         raise RuntimeError("no channel for slack standalone delivery")
     headers = {"Authorization": f"Bearer {token}"}
@@ -285,29 +294,35 @@ async def _discord_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("DISCORD_BOT_TOKEN")
     if not token:
         raise RuntimeError("DISCORD_BOT_TOKEN not set for standalone delivery")
-    channel_id = _resolve_chat_id(target, "discord", "DISCORD_HOME_CHANNEL")
+    target = _with_home(target, "discord", "DISCORD_HOME_CHANNEL")
+    channel_id = target.channel_id
     if not channel_id:
         raise RuntimeError("no channel id for discord standalone delivery")
-    url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
     headers = {"Authorization": f"Bot {token}"}
-    # Preserve threaded context: when the target carries a thread_id, reply to
-    # that message via ``message_reference`` so the scheduled result stays in
-    # the same conversation instead of landing bare in the parent channel —
-    # matching how Telegram/Slack standalone senders preserve ``thread_id``.
-    # ``fail_if_not_exists=false`` degrades gracefully to a normal message if
-    # the referenced message is gone rather than dropping delivery.
-    reference: Optional[dict] = None
-    if target.thread_id:
-        reference = {
-            "message_id": str(target.thread_id),
-            "channel_id": str(channel_id),
-            "fail_if_not_exists": False,
-        }
+
+    async def _send(channel: str, payload: dict) -> None:
+        url = f"https://discord.com/api/v10/channels/{channel}/messages"
+        await _run_sync(lambda: _post_json(url, payload, headers=headers))
+
+    # A Discord thread is a channel of its own. An id that is not one names a
+    # message in the channel, and the result is sent as a reply to it, or as a
+    # normal message if that message is gone.
+    thread, reference = target.thread_id, {}
     for part in _chunk(text, _DISCORD_LIMIT):
-        payload: dict = {"content": part}
-        if reference is not None:
-            payload["message_reference"] = reference
-        await _run_sync(lambda p=payload: _post_json(url, p, headers=headers))
+        if thread:
+            try:
+                await _send(thread, {"content": part})
+                continue
+            except _HttpSendError as error:
+                if error.status != 404:
+                    raise
+            reference = {"message_reference": {
+                "message_id": str(thread),
+                "channel_id": str(channel_id),
+                "fail_if_not_exists": False,
+            }}
+            thread = None
+        await _send(channel_id, {"content": part, **reference})
 
 
 async def _whatsapp_send(target: "DeliveryTarget", text: str) -> None:
@@ -320,10 +335,13 @@ async def _whatsapp_send(target: "DeliveryTarget", text: str) -> None:
     phone_number_id = _env("WHATSAPP_PHONE_NUMBER_ID")
     if not phone_number_id:
         raise RuntimeError("WHATSAPP_PHONE_NUMBER_ID not set for standalone delivery")
-    to = _resolve_chat_id(target, "whatsapp", "WHATSAPP_HOME_CHANNEL")
+    target = _with_home(target, "whatsapp", "WHATSAPP_HOME_CHANNEL")
+    to = target.channel_id
     if not to:
         raise RuntimeError("no recipient for whatsapp standalone delivery")
-    url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
+    from praisonai_bot.bots.whatsapp import graph_api_base
+
+    url = f"{graph_api_base()}/{phone_number_id}/messages"
     headers = {"Authorization": f"Bearer {token}"}
 
     def _send(part: str) -> None:
@@ -354,7 +372,8 @@ async def _signal_send(target: "DeliveryTarget", text: str) -> None:
     if not account:
         raise RuntimeError("SIGNAL_ACCOUNT not set for standalone delivery")
     bridge = _env("SIGNAL_BRIDGE_URL") or "http://localhost:8080"
-    recipient = _resolve_chat_id(target, "signal", "SIGNAL_HOME_CHANNEL")
+    target = _with_home(target, "signal", "SIGNAL_HOME_CHANNEL")
+    recipient = target.channel_id
     if not recipient:
         raise RuntimeError("no recipient for signal standalone delivery")
     url = f"{bridge.rstrip('/')}/v2/send"
@@ -373,12 +392,39 @@ _STANDALONE_SENDERS: dict = {
     "signal": _signal_send,
 }
 
+# What each bundled sender needs before it can send anything.
+_REQUIRED_ENV: dict = {
+    "telegram": ("TELEGRAM_BOT_TOKEN",),
+    "slack": ("SLACK_BOT_TOKEN",),
+    "discord": ("DISCORD_BOT_TOKEN",),
+    "whatsapp": ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"),
+    "signal": ("SIGNAL_ACCOUNT",),
+}
 
-def resolve_standalone_sender(channel: str) -> Optional[StandaloneSender]:
+
+def lacks_credentials(channel: str) -> bool:
+    """Whether a bundled platform cannot send from this process at all."""
+    return not all(_env(name) for name in _REQUIRED_ENV.get(channel.lower(), ()))
+
+
+def can_send_directly(channel: str, *, account: Optional[str] = None) -> bool:
+    """Whether this process has a sender for ``channel`` and its credentials."""
+    try:
+        sender = resolve_standalone_sender(channel, account=account)
+    except RuntimeError:  # a named account
+        return False
+    return sender is not None and not lacks_credentials(channel)
+
+
+def resolve_standalone_sender(
+    channel: str, *, account: Optional[str] = None,
+) -> Optional[StandaloneSender]:
     """Return the standalone sender for ``channel``, or ``None`` if none exists.
 
     Bundled platforms are checked first; otherwise a ``standalone_sender``
-    declared on the channel's registered ``ChannelDescriptor`` is used.
+    declared on the channel's registered ``ChannelDescriptor`` is used. Bundled
+    senders only have platform-level credentials. Named accounts require a
+    live gateway, while plugin senders receive the original target.
 
     ``None`` means the executor has no out-of-process delivery path for that
     platform and falls back to logging a warning (its prior behaviour when no
@@ -388,6 +434,13 @@ def resolve_standalone_sender(channel: str) -> Optional[StandaloneSender]:
         return None
     sender = _STANDALONE_SENDERS.get(channel.lower())
     if sender is not None:
+        # A channel named after its platform is the default account, and that is
+        # the one these credentials belong to.
+        if account and account.lower() != channel.lower():
+            raise RuntimeError(
+                "Standalone delivery cannot resolve named accounts; "
+                "run the gateway to deliver to the configured account"
+            )
         return sender
     # A ``praisonai.channels`` plugin may declare its own stateless sender on
     # its ``ChannelDescriptor`` so gateway-less delivery works for it too.

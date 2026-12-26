@@ -1,6 +1,5 @@
 """A session declared in agents YAML is reused by runs that still do their tasks."""
 
-import importlib
 import logging
 import sys
 import types
@@ -251,7 +250,7 @@ def test_an_older_wrapper_does_not_drop_a_required_session(store, tmp_path, monk
 
 
 @pytest.fixture
-def team(store, monkeypatch, tmp_path):
+def team(store, no_memory_models, monkeypatch, tmp_path):
     """Run agents.yaml for real, with the model replaced by a recorder."""
     pytest.importorskip("praisonai")
     from praisonaiagents.config import loader
@@ -299,12 +298,6 @@ def team(store, monkeypatch, tmp_path):
     async def acompletion(self, messages, **kwargs):
         return completion(self, messages)
 
-    def no_embedding(*args, **kwargs):
-        raise RuntimeError("no embedding model in this test")
-
-    # A session turns shared memory on, which looks for an embedding model.
-    package = importlib.import_module("praisonaiagents.embedding")
-    monkeypatch.setattr(package, "embedding", no_embedding, raising=False)
     monkeypatch.setattr(LLM, "get_response", llm_answer)
     monkeypatch.setattr(LLM, "get_response_async", allm_answer)
     monkeypatch.setattr(OpenAIClient, "create_completion", completion)

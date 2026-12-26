@@ -130,6 +130,18 @@ def _new_ssl_context(cafile, capath):
     return ctx
 
 
+def _clear_tls_errors():
+    """Empty this thread's OpenSSL error queue after a failed exchange.
+
+    With some OpenSSL versions (3.5.7, for example) a TLS read that ends in a socket error
+    leaves it in the queue. The next read that this thread has to wait for, on any other
+    connection, then fails with that old error although its request was sent. ``ssl`` has no
+    call for this; a refused cipher list clears the queue."""
+    import ssl
+    with suppress(ssl.SSLError):
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).set_ciphers("none")
+
+
 def _mtime(path):
     try:
         return os.stat(path).st_mtime_ns if path else None
@@ -428,6 +440,8 @@ class FastTransport:
                 raise LLMTransportError("read", str(e)) from e
         except BaseException:
             conn.close()
+            if isinstance(conn, http.client.HTTPSConnection):
+                _clear_tls_errors()
             raise
         return response, data
 

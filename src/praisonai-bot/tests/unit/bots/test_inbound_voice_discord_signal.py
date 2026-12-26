@@ -127,3 +127,56 @@ def test_stt_disabled_skips_download():
     bot._http_session = SimpleNamespace(get=_get)
     data_msg = {"attachments": [{"id": "abc", "contentType": "audio/aac"}]}
     assert _run(bot._transcribe_audio(data_msg)) == DEFAULT_VOICE_PLACEHOLDER
+
+
+def test_whatsapp_media_that_arrives_in_chunks_is_read_whole():
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    bot = WhatsAppBot(token="t", phone_number_id="1")
+
+    class _Meta(_Resp):
+        async def json(self):
+            return {"url": "https://cdn.example/media"}
+
+    bot._http_session = SimpleNamespace(
+        get=lambda url, **kwargs: _Resp(OGG) if url.endswith("/media") else _Meta(b""))
+    assert _run(bot._download_media("9", max_bytes=1000)) == OGG
+    assert _run(bot._download_media("9", max_bytes=len(OGG))) == OGG
+    # One byte over the cap is refused, however small the chunks are.
+    assert _run(bot._download_media("9", max_bytes=len(OGG) - 1)) is None
+
+
+def test_slack_audio_that_arrives_in_chunks_is_read_whole(monkeypatch):
+    import aiohttp
+
+    from praisonai_bot.bots import _media
+    from praisonai_bot.bots.slack import SlackBot
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url, **kwargs):
+            return _Resp(OGG)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _Client)
+    monkeypatch.setattr(_media, "is_safe_url", lambda url: True)
+    seen = []
+
+    def _transcribe(path, **kwargs):
+        with open(path, "rb") as audio:
+            seen.append(audio.read())
+        return "spoken"
+
+    event = {"files": [{"mimetype": "audio/ogg", "url_private": "https://files.example/a", "name": "a.ogg"}]}
+    with patch.object(_stt, "transcribe_media_path", _transcribe):
+        bot = SlackBot(token="x", app_token="y")
+        bot.enable_stt()
+        assert _run(bot._transcribe_audio(event)) == "spoken"
+    assert seen == [OGG]

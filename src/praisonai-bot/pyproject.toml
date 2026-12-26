@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-bot"
-version = "0.3.12"
+version = "0.3.15"
 description = "Bots, gateway, and channel CLI for PraisonAI — messaging platforms and WebSocket control plane extracted from the praisonai wrapper."
 readme = "README.md"
 license = "MIT"
@@ -11,7 +11,7 @@ authors = [
 dependencies = [
     # 1.9.3 ships the shared plugin registry (praisonaiagents.plugins.registry);
     # it also covers the room planner's lead argument (1.8.13).
-    "praisonaiagents>=1.9.3",
+    "praisonaiagents>=1.12.0",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",

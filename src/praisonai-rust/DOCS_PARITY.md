@@ -18,40 +18,40 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 44 | 6 | 850 |
+| ✅ Agent | 44 | 6 | 882 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
-| ✅ Approval | 4 | 1 | 230 |
-| ✅ Audio | 3 | 1 | 121 |
+| ✅ Approval | 4 | 1 | 241 |
+| ✅ Audio | 3 | 1 | 168 |
 | ✅ Auto Generation | 5 | 1 | 62 |
 | ✅ Autonomy | 4 | 1 | 165 |
 | ✅ Bots | 10 | 1 | 66 |
-| ✅ Budget | 2 | 1 | 76 |
+| ✅ Budget | 2 | 1 | 130 |
 | ✅ Callbacks | 2 | 1 | 178 |
 | ✅ Chunking | 3 | 1 | 103 |
 | ✅ Citations | 2 | 1 | 71 |
-| ✅ Code Execution | 5 | 1 | 121 |
+| ✅ Code Execution | 5 | 1 | 132 |
 | ✅ Conditions | 1 | 1 | 160 |
-| ✅ Configuration | 2 | 1 | 193 |
-| ✅ Context Management | 21 | 1 | 96 |
+| ✅ Configuration | 2 | 1 | 209 |
+| ✅ Context Management | 21 | 1 | 138 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 13 | 1 | 64 |
 | ✅ Documents | 1 | 1 | 71 |
 | ✅ Embeddings | 9 | 2 | 178 |
-| ✅ Evaluation | 5 | 1 | 130 |
+| ✅ Evaluation | 5 | 1 | 178 |
 | ✅ Events | 3 | 1 | 163 |
-| ✅ Execution | 3 | 1 | 105 |
-| ✅ Failover | 4 | 1 | 192 |
+| ✅ Execution | 3 | 1 | 103 |
+| ✅ Failover | 4 | 1 | 219 |
 | ✅ Files | 3 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
-| ✅ Gateway | 8 | 1 | 79 |
+| ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
-| ✅ Handoffs | 14 | 1 | 323 |
-| ✅ Hooks | 14 | 1 | 387 |
+| ✅ Handoffs | 14 | 1 | 376 |
+| ✅ Hooks | 14 | 1 | 388 |
 | ✅ Image | 4 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 232 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 363 |
+| ✅ LLM | 16 | 1 | 453 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 222 |
 | ✅ Memory | 11 | 1 | 273 |
@@ -63,10 +63,10 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Plugins | 11 | 1 | 113 |
 | ✅ Process | 2 | 1 | 285 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 7 | 1 | 183 |
+| ✅ Providers | 7 | 1 | 271 |
 | ✅ Query | 5 | 1 | 57 |
-| ✅ RAG | 6 | 1 | 150 |
-| ✅ Realtime | 3 | 1 | 70 |
+| ✅ RAG | 6 | 1 | 157 |
+| ✅ Realtime | 3 | 1 | 80 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
@@ -74,16 +74,16 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Security | 2 | 1 | 74 |
 | ✅ Sessions | 7 | 1 | 183 |
 | ✅ Skills | 5 | 1 | 66 |
-| ✅ Streaming | 7 | 1 | 144 |
+| ✅ Streaming | 7 | 1 | 165 |
 | ✅ Tasks | 8 | 1 | 99 |
-| ✅ Telemetry | 4 | 1 | 104 |
+| ✅ Telemetry | 4 | 1 | 115 |
 | ✅ Templates | 1 | 1 | 66 |
-| ✅ Token Management | 2 | 1 | 189 |
-| ✅ Tools | 17 | 1 | 387 |
+| ✅ Token Management | 2 | 1 | 200 |
+| ✅ Tools | 17 | 1 | 409 |
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 64 |
-| ✅ Vision | 3 | 1 | 101 |
+| ✅ Vision | 3 | 1 | 137 |
 | ✅ Web | 5 | 2 | 182 |
 | ✅ Workflows | 6 | 1 | 105 |
 
@@ -91,7 +91,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 246 lines)
+- ℹ️ CLI (1 docs, 260 lines)
 
 ---
 

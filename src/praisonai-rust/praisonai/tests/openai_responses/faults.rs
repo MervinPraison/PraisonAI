@@ -7,6 +7,8 @@ use LlmErrorKind::{
     Connection, InvalidRequest, InvalidResponse, Refusal, Server as ServerError, Timeout,
 };
 
+use futures::future::join_all;
+
 use super::server::*;
 use super::support::{soon, End, Reply};
 use super::*;
@@ -170,7 +172,8 @@ fn failed(code: &str) -> Answer {
 
 #[tokio::test]
 async fn a_retry_after_a_tool_ran_does_not_run_it_again() {
-    for streams in MODES {
+    // Both modes at once, as each has to wait for its retries.
+    join_all(MODES.map(|streams| async move {
         let asks = || {
             answer([
                 reasoning(1, &[]),
@@ -206,7 +209,8 @@ async fn a_retry_after_a_tool_ran_does_not_run_it_again() {
         assert_eq!(error.partial_run().unwrap().tool_calls.len(), 2);
         assert_eq!((lookup.runs(), server.request_count()), (4, 2));
         assert_unharmed(&server, &agent, streams).await;
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -260,17 +264,20 @@ async fn a_stream_is_repeated_only_if_nothing_came_of_it() {
         "param": null, "sequence_number": 2,
     });
     let error = [start, &[error]].concat();
-    for broken in [
+    let broken = [
         failed("server_error").render(true),
         stream(&error, true),
         stream(&error, false),
         stream(start, true),
-    ] {
+    ];
+    // All at once, as each has to wait for its retry.
+    join_all(broken.map(|broken| async move {
         let server = Mock::script(steps![broken, says("hello")]);
         let agent = with_llm(llm(&server.base_url).max_retries(1));
         let output = turn(&agent.build().unwrap(), true, "go").await.unwrap();
         assert_eq!(output.content, "hello");
-    }
+    }))
+    .await;
 
     // Once text was handed out, the reader would see the beginning twice.
     let whole = || says("a whole sentence");
@@ -299,7 +306,8 @@ async fn a_stream_is_repeated_only_if_nothing_came_of_it() {
 
 #[tokio::test]
 async fn a_server_that_stops_talking_times_out() {
-    for streams in MODES {
+    // Both modes at once, as each has to wait for its time limit.
+    join_all(MODES.map(|streams| async move {
         let server = Mock::script(vec![says("a whole sentence").cut(End::Hang)]);
         let short = Duration::from_millis(300);
         let config = llm(&server.base_url)
@@ -309,7 +317,8 @@ async fn a_server_that_stops_talking_times_out() {
         let run = soon("the end", turn(&agent, streams, "go")).await;
         assert_eq!(kind(run), Timeout);
         assert!(agent.history().await.unwrap().is_empty());
-    }
+    }))
+    .await;
 }
 
 /// See also `replies_that_are_none_are_failures` in `responses/reply.rs`.

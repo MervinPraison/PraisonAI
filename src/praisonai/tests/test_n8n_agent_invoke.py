@@ -823,6 +823,19 @@ class TestInvokeIdempotency:
         finally:
             unregister_agent("idem-fail")
 
+    def test_a_cut_run_keeps_its_key(self, client):
+        """Its tools may have run, so a retry must not run them again."""
+        from praisonai.api.agent_invoke import unregister_agent
+
+        agent = self._register("idem-cut", side_effect=[InterruptedError("timeout"), "ok"])
+        try:
+            answers = [client.post("/api/v1/agents/idem-cut/invoke", json={"message": "hi"},
+                                   headers={"Idempotency-Key": "k-cut"}).status_code for _ in range(2)]
+            assert answers == [500, 409]
+            assert agent.start.call_count == 1
+        finally:
+            unregister_agent("idem-cut")
+
     def test_key_is_scoped_per_agent(self, client):
         from praisonai.api.agent_invoke import unregister_agent
 
@@ -960,3 +973,40 @@ if __name__ == "__main__":
     # Run smoke test when executed directly
     test_agent_invoke_smoke_test()
     print("✅ Agent invoke API smoke test passed")
+
+
+def _litellm_cut(agent, reason="timeout"):
+    """End a turn of the fake ``agent`` as the LiteLLM route does: reply with a notice and record it."""
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    turn = chat_mixin._enter_turn(agent, SimpleNamespace(timed_out=reason == "timeout"))
+    notice = _active_turn_cancel.get()[2]["notice"] = f"Task interrupted: {reason}"
+    chat_mixin._exit_turn(agent, turn)
+    return notice
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.asyncio
+async def test_a_cut_turn_is_an_error_not_an_answer(monkeypatch, entry):
+    """LiteLLM replies with a notice when a time limit or a cancel ends a turn; the native route raises."""
+    pytest.importorskip("fastapi")
+    from fastapi import HTTPException
+    from praisonai.api import agent_invoke
+
+    agent = Mock(spec=[entry])
+    setattr(agent, entry, (AsyncMock if entry == "astart" else Mock)(
+        side_effect=lambda message: _litellm_cut(agent)))
+    agent_invoke.register_agent("cut-agent", agent)
+    try:
+        result = await agent_invoke.invoke_agent_standalone(agent_id="cut-agent", message="go")
+        assert (result["status"], result["error"]) == ("error", "Task interrupted: timeout")
+        with pytest.raises(HTTPException) as error:
+            await agent_invoke.invoke_agent(
+                "cut-agent", agent_invoke.AgentInvokeRequest(message="go"),
+                registry=agent_invoke._registry_dependency(), idempotency_key=None)
+        assert error.value.status_code == 500
+    finally:
+        agent_invoke.unregister_agent("cut-agent")

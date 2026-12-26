@@ -17,7 +17,9 @@ categorised proactive send. The YAML block *is* the durable per-recipient store:
             timezone: "Europe/London"
             detail: detailed
 
-Recipients are keyed by the resolved ``platform:channel_id``. A recipient with
+Recipients are keyed by the resolved ``platform:channel_id``. With several
+accounts on one platform that entry covers the chat on all of them, unless
+``platform/account:channel_id`` sets its own. A recipient with
 no entry falls back to ``defaults`` (or the core ``DEFAULT_PREFERENCE``).
 """
 

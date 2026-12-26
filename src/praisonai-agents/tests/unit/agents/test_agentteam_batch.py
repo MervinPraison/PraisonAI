@@ -1,4 +1,8 @@
+from types import SimpleNamespace
+
 import pytest
+
+NAMES = ["Ada", "Bob", "Chip"]
 
 
 def _make_team():
@@ -169,3 +173,85 @@ def test_astart_for_each_maps_inputs(monkeypatch):
 
     assert result["outputs"] == ["bio for Ada", "bio for Bob"]
     assert result["succeeded"] == 2
+
+
+@pytest.fixture
+def model_requests(monkeypatch):
+    """A scripted model; the list holds the messages of each request it got."""
+    from openai.resources.chat.completions import AsyncCompletions, Completions
+    from openai.types.chat import ChatCompletion
+
+    requests = []
+
+    def reply(self, **kwargs):
+        requests.append(str([m for m in kwargs["messages"] if m["role"] != "system"]))
+        return ChatCompletion.model_validate({
+            "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": f"reply {len(requests)}"}}],
+        })
+
+    async def areply(self, **kwargs):
+        return reply(self, **kwargs)
+
+    monkeypatch.setattr(Completions, "create", reply)
+    monkeypatch.setattr(AsyncCompletions, "create", areply)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # chat completions, never reached
+    return requests
+
+
+def _run_batch(team, use_async):
+    import asyncio
+
+    items = [{"name": name} for name in NAMES]
+    result = asyncio.run(team.astart_for_each(items)) if use_async else team.start_for_each(items)
+    assert [item["error"] for item in result["items"]] == [None] * len(NAMES)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_items_do_not_see_each_others_messages(model_requests, use_async):
+    team = _make_team()
+    team.agents[0].chat_history = [{"role": "user", "content": "before the batch"}]
+    _run_batch(team, use_async)
+
+    assert len(model_requests) == 3
+    for name, sent in zip(NAMES, model_requests):
+        assert [n for n in NAMES if n in sent] == [name]
+        assert "before the batch" in sent
+    assert [m["content"] for m in team.agents[0].chat_history] == ["before the batch"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_items_are_separate_for_an_agent_the_first_item_creates(model_requests, use_async):
+    from praisonaiagents import Agent, AgentTeam, Task
+
+    task = Task(description="Write a short bio for {{name}}", expected_output="A bio",
+                agent_config={"name": "Writer", "role": "Writer", "goal": "Write", "backstory": "b"})
+    team = AgentTeam(agents=[Agent(name="Editor", instructions="Edit")], tasks=[task])
+    team.memory = None  # read for the new agent, and not set by the team itself
+    _run_batch(team, use_async)
+
+    assert [[n for n in NAMES if n in sent] for sent in model_requests] == [["Ada"], ["Bob"], ["Chip"]]
+    assert task.agent.chat_history == []
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_session_saves_the_turns_of_a_batch(model_requests, tmp_path, monkeypatch, use_async):
+    from praisonaiagents import AgentTeam, Session, Task
+    from praisonaiagents.session import store
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(store, "_default_store", store.DefaultSessionStore(session_dir=str(tmp_path / "s")))
+    # Only the session store is asked for saved history, not a vector store.
+    monkeypatch.setattr(Session, "memory", property(lambda self: SimpleNamespace(search_short_term=lambda **k: [])))
+    session = Session(session_id="batch")
+    writer = session.Agent(name="Writer", instructions="Write", memory=False)
+    task = Task(description="Write a short bio for {{name}}", expected_output="A bio", agent=writer)
+    _run_batch(AgentTeam(agents=[writer], tasks=[task]), use_async)
+    session.save_state({"done": True})
+
+    resumed = Session(session_id="batch").Agent(name="Writer", instructions="Write", memory=False)
+    history = resumed.chat_history
+    assert len(history) == 6
+    assert [n for m in history if m["role"] == "user" for n in NAMES if n in m["content"]] == NAMES
+    assert [m["content"] for m in history if m["role"] == "assistant"] == ["reply 1", "reply 2", "reply 3"]

@@ -1,0 +1,4 @@
+# Load with praisonai gateway start --config examples/yaml/layered-gateway/gateway.yaml
+$include: shared.yaml
+gateway:
+  drain_timeout: 15

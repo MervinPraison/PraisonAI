@@ -25,6 +25,7 @@
  * {@link registerRuntime}.
  */
 
+import { connectionOf } from '../llm/openaiClientOptions';
 import {
   AgentRuntimeProtocol,
   RuntimeCapabilityMatrix,
@@ -271,9 +272,12 @@ function entryFromMetadata(runtimeId: string, metadata: Record<string, unknown>)
 // Built-in runtime (Python `runtime/builtin.py::PraisonAIRuntime`)
 // ---------------------------------------------------------------------------
 
+/** What a turn hands to `chat()` of the agent that the builtin runtime makes. */
+const CALL_OPTIONS = ['temperature', 'toolChoice', 'outputJson', 'seed', 'attachments'] as const;
+
 /** Minimal surface of the agent the builtin runtime drives. */
 export interface RuntimeAgentLike {
-  chat(prompt: string): Promise<string>;
+  chat(prompt: string, previousResult?: string, signal?: AbortSignal, options?: Pick<RunTurnOptions, typeof CALL_OPTIONS[number]>): Promise<string>;
   model?: unknown;
   llm?: unknown;
   id?: unknown;
@@ -333,11 +337,29 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
   }
 
   private buildAgentConfig(options: Record<string, unknown>): Record<string, unknown> {
+    const agent = (options.agentConfig ?? {}) as Record<string, any>;
+    const { model, reasoningEffort, stream } = agent; // not enumerable, so by name
+    const own = connectionOf(options);
+    // The key of the agent, and a `fetch` that may sign in, are for its own address, also when that is the usual one.
+    const elsewhere = own.baseURL && own.baseURL !== agent.baseURL;
+    const { apiKey, baseURL, fetch } = elsewhere ? {} as typeof agent : agent;
     const config: Record<string, unknown> = {};
     const modelRef = options.modelRef ?? options.model_ref;
     const systemPrompt = options.systemPrompt ?? options.system_prompt;
+    const maxTokens = options.max_tokens ?? options.maxTokens;
     if (modelRef) config.llm = modelRef;
+    if (agent.llm || maxTokens !== undefined) {
+      const { apiKey: _key, baseURL: _url, ...settings } = agent.llm ?? {};
+      config.llm = { ...settings, ...(modelRef ? { model: modelRef } : {}), ...(maxTokens !== undefined && { maxTokens }) };
+    }
+    const more = {
+      model, apiKey: own.apiKey ?? apiKey, baseURL: own.baseURL ?? baseURL, fetch: options.fetch ?? fetch, reasoningEffort, stream,
+      // The system prompt of an agent says already whether it wants markdown.
+      markdown: options.agentConfig ? false : undefined,
+    };
+    for (const [name, value] of Object.entries(more)) if (value !== undefined) config[name] = value;
     if (systemPrompt) config.instructions = systemPrompt;
+    else if (options.agentConfig) config.templates = { useSystemPrompt: false };
     if ('tools' in options) config.tools = options.tools;
     return config;
   }
@@ -345,14 +367,18 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
   /** Execute a single turn (Python `run_turn`). Errors become `RuntimeResult.error`. */
   async runTurn(prompt: string, options: RunTurnOptions = {}): Promise<RuntimeResult> {
     try {
-      const agent = await this.agentFactory(this.buildAgentConfig(options));
-      const result = await agent.chat(prompt);
+      const config = this.buildAgentConfig(options);
+      const agent = await this.agentFactory(config);
+      const signal = options.signal as AbortSignal | undefined;
+      const call = Object.fromEntries(CALL_OPTIONS.flatMap((name) => (options[name] === undefined ? [] : [[name, options[name]]])));
+      const result = await (Object.keys(call).length > 0 ? agent.chat(prompt, undefined, signal, call)
+        : signal ? agent.chat(prompt, undefined, signal) : agent.chat(prompt));
       const metadata: Record<string, unknown> = {
         model: agent.model ?? agent.llm ?? null,
         agent_id: agent.agentId ?? agent.id ?? null,
         runtime: this.runtimeId,
       };
-      if (!result && !hasEnv('OPENAI_API_KEY')) {
+      if (!result && !config.apiKey && !config.model && !hasEnv('OPENAI_API_KEY')) {
         return new RuntimeResult({
           content: '',
           metadata,

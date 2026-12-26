@@ -24,6 +24,7 @@ Usage:
     )
 """
 
+import json
 import sys
 import time
 import threading
@@ -432,7 +433,31 @@ def enable_status_output(
     # Register callbacks with the display system
     from ..main import register_display_callback
     
-    def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, **kwargs):
+    def _error_of(tool_output):
+        """The error alone: the rest of a failed result is output, which may be hidden."""
+        from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
+        text = str(tool_output or "")
+        if text.startswith(EXTERNAL_CONTENT_FENCE_OPEN):  # around the whole result of an external tool
+            text = text[len(EXTERNAL_CONTENT_FENCE_OPEN):].removesuffix(EXTERNAL_CONTENT_FENCE_CLOSE).strip()
+        if text.startswith("{"):
+            try:
+                text = json.loads(text).get("error")
+            except ValueError:  # cut off or not JSON: only an error at the start is known to be one
+                head, sep, rest = text.partition('"error":')
+                text = rest.lstrip() if sep and head == "{" else ""
+                for end in ("", '"'):  # as it is, or the error itself is cut off
+                    try:
+                        text = json.JSONDecoder().raw_decode(text.rstrip("\\") + end if end else text)[0]
+                        break
+                    except ValueError:
+                        pass
+                else:
+                    text = ""
+            if isinstance(text, str) and text.startswith(EXTERNAL_CONTENT_FENCE_OPEN):
+                return _error_of(text)
+        return str(text or "failed")[:200]
+
+    def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, success: bool = True, **kwargs):
         """Callback for tool calls."""
         if not _status_output_enabled or _status_output is None:
             return
@@ -442,10 +467,12 @@ def enable_status_output(
             _status_output.tool_start(tool_name, tool_input)
             # Emit tool_end immediately since we have the output
             if tool_output is not None:
+                summary = str(tool_output)[:200] if tool_output else None
                 _status_output.tool_end(
                     tool_name,
-                    status="ok",
-                    result_summary=str(tool_output)[:200] if tool_output else None,
+                    status="ok" if success else "error",
+                    result_summary=summary if success else None,
+                    error_message=None if success else _error_of(tool_output),
                 )
     
     def on_interaction(message: str = None, response: str = None, agent_name: str = None, generation_time: float = None, **kwargs):

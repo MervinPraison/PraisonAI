@@ -438,13 +438,7 @@ class SafeEditPipeline:
 
     def _apply_callback_answer(self, proposal: EditProposal, answer: Any) -> None:
         """Apply the edit on an explicit approval; reject it otherwise."""
-        try:
-            from praisonaiagents.approval.utils import explicit_approval
-        except ImportError:
-            # Core 1.9.12, which the dependency floor admits, lacks this
-            # helper. Accept only a real True there.
-            def explicit_approval(value):
-                return value is True
+        from praisonaiagents.approval.utils import explicit_approval
 
         if isinstance(answer, dict):
             answer = answer.get("approved")

@@ -28,7 +28,7 @@ def example_1_simple_enable():
     # Create agent with context management enabled
     agent = Agent(
         instructions="You are a helpful assistant. Keep responses concise.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         context=True,  # Enable with safe defaults
     )
     
@@ -77,7 +77,7 @@ def example_2_custom_config():
     # Create agent with custom config
     agent = Agent(
         instructions="You are a code assistant.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         context=config,
     )
     
@@ -104,7 +104,7 @@ def example_3_disabled():
     # Create agent without context management (default)
     agent = Agent(
         instructions="You are a simple assistant.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         context=False,  # Explicit disable (same as default)
     )
     
@@ -129,7 +129,7 @@ def example_4_access_stats():
     
     agent = Agent(
         instructions="You are helpful.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         context=True,
     )
     
@@ -167,13 +167,13 @@ def example_5_multi_agent():
     researcher = Agent(
         name="Researcher",
         instructions="You research topics thoroughly.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
     )
     
     writer = Agent(
         name="Writer", 
         instructions="You write clear summaries.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
     )
     
     # Create tasks

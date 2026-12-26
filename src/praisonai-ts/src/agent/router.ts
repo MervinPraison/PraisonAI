@@ -11,10 +11,21 @@
  * });
  * await router.chat('Calculate 2+2');  // Routes to math agent
  * ```
+ *
+ * @example One agent, and for each question the model that suits it
+ * ```typescript
+ * const router = new RouterAgent({ instructions: 'Be helpful', models: ['gpt-6-luna', 'claude-opus-5-5'] });
+ * await router.chat('What is 2+2?');
+ * ```
  */
 
 import type { EnhancedAgent } from './enhanced';
-import { Agent } from './simple';
+import { Agent, type SimpleAgentConfig } from './simple';
+import type { LLMProvider } from '../llm/providers/types';
+import type { ModelRoutingConfig, ModelUsage, RoutedModel, RoutingStrategy } from '../llm/routed-model';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+import { matchesRegex } from '../utils/matches-regex';
 
 // Support both Agent and EnhancedAgent
 type AnyAgent = Agent | EnhancedAgent;
@@ -45,23 +56,92 @@ export interface RouterConfig {
   verbose?: boolean;
 }
 
+/** One agent whose model is chosen anew for each question. Every other option of an Agent works too. */
+export interface ModelRouterAgentConfig extends ModelRoutingConfig, Omit<SimpleAgentConfig, 'llm' | 'model' | 'routes' | keyof ModelRoutingConfig> {
+  /** The same as `baseUrl` */
+  baseURL?: string;
+  routes?: undefined;
+}
+
+export interface ModelUsageReport {
+  agentName: string;
+  routingStrategy: RoutingStrategy;
+  modelUsage: Record<string, ModelUsage>;
+  /** USD */
+  totalCostEstimate: number;
+  totalCalls: number;
+}
+
 /** Simplified router config - just a map of route name to config */
 export type SimpleRouterConfig = Record<string, SimpleRouteConfig>;
 
 /**
- * Router Agent - Routes requests to the most appropriate agent
+ * Router Agent - Routes requests to the most appropriate agent (`routes`), or
+ * to the most appropriate model (`models`)
  */
 export class RouterAgent {
   readonly name: string;
+  /** With `models`: the agent that answers. Use it for `start()`, `stream()` and everything else an Agent does. */
+  readonly agent?: Agent;
+  private readonly usage = new Map<string, ModelUsage>();
+  private readonly routedModel?: () => Promise<RoutedModel>;
+  private readonly routingStrategy: RoutingStrategy = 'auto';
   private routes: RouteConfig[];
   private defaultAgent?: AnyAgent;
   private verbose: boolean;
 
-  constructor(config: RouterConfig) {
+  constructor(config: RouterConfig | ModelRouterAgentConfig = {}) {
     this.name = config.name || 'Router';
-    this.routes = config.routes.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    this.defaultAgent = config.defaultAgent;
     this.verbose = config.verbose ?? false;
+    if (config.routes) {
+      const both = ['models', 'modelRouter', 'routingStrategy', 'primaryModel', 'fallbackModel'].filter((name) => name in config);
+      if (both.length > 0) throw new TypeError(`RouterAgent: ${both.join(', ')} chooses a model and does not work together with routes. Set the model on the agent of each route.`);
+      this.routes = [...config.routes].sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      this.defaultAgent = config.defaultAgent;
+      return;
+    }
+
+    const { models, modelRouter, routingStrategy = 'auto', primaryModel, fallbackModel, apiKey: _key, baseUrl: _url, baseURL: _URL, routes: _, ...options } = config;
+    if (!['auto', 'manual', 'cost-optimized', 'performance-optimized'].includes(routingStrategy)) {
+      throw new TypeError(`Unknown routingStrategy '${routingStrategy}'. Use auto, manual, cost-optimized or performance-optimized.`);
+    }
+    this.routingStrategy = routingStrategy;
+    const { apiKey, baseURL: baseUrl } = connectionOf(config);
+    let loading: Promise<RoutedModel> | undefined;
+    const load = () => loading ??= import('../llm/routed-model').then(({ RoutedModel }) => new RoutedModel(
+      { models, modelRouter, routingStrategy, primaryModel, fallbackModel, apiKey, baseUrl }, this.name, this.usage
+    ));
+    // It may hold keys of the models.
+    setHidden(this, { routedModel: load });
+    const model = (maxRetries?: number): LLMProvider => ({
+      providerId: 'router',
+      modelId: primaryModel ?? (Array.isArray(models) ? models : Object.keys(models ?? {}))[0] ?? 'auto',
+      generateText: async (call) => (await load()).generateText(call, maxRetries),
+      streamText: async (call) => (await load()).streamText(call, maxRetries),
+      generateObject: async (call) => (await load()).generateObject(call, maxRetries),
+      withMaxRetries: model,
+    });
+    this.agent = new Agent({ ...options, name: this.name, llm: model() });
+    this.routes = [];
+    this.defaultAgent = this.agent;
+  }
+
+  /** With `models`: the name of the model that would answer this prompt. */
+  async selectModel(prompt: string, tools?: string[]): Promise<string> {
+    if (!this.routedModel) throw new Error('selectModel() needs a RouterAgent with `models`. This one has routes.');
+    return (await this.routedModel()).select(prompt, tools);
+  }
+
+  /** With `models`: how often each model was called, and what that cost. */
+  getUsageReport(): ModelUsageReport {
+    const all = [...this.usage.values()];
+    return {
+      agentName: this.name,
+      routingStrategy: this.routingStrategy,
+      modelUsage: Object.fromEntries([...this.usage].map(([name, usage]) => [name, { ...usage }])),
+      totalCostEstimate: all.reduce((sum, { cost }) => sum + cost, 0),
+      totalCalls: all.reduce((sum, { calls }) => sum + calls, 0),
+    };
   }
 
   /**
@@ -104,6 +184,11 @@ export class RouterAgent {
     return result.response;
   }
 
+  /** The same as {@link chat}, as on every Agent. */
+  start(input: string, context?: RouteContext): Promise<string> {
+    return this.chat(input, context);
+  }
+
   /**
    * Add a route
    */
@@ -140,7 +225,7 @@ export const routeConditions = {
    * Match by regex
    */
   pattern: (regex: RegExp) => {
-    return (input: string): boolean => regex.test(input);
+    return (input: string): boolean => matchesRegex(regex, input);
   },
 
   /**

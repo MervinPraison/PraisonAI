@@ -219,12 +219,18 @@ def export_session(
         if content is not None and redact:
             # Legacy exports are already-rendered strings, so wrap them in a
             # one-field payload and redact that so --sanitise never leaks a raw
-            # legacy transcript (Issue #3426).
+            # legacy transcript (Issue #3426). JSON is redacted before it is
+            # rendered, so the result is still valid JSON.
             from .redact import redact_transcript
 
+            is_json = format == "json"
             content = redact_transcript(
-                {"content": content}, level=redact_level
+                {"content": json.loads(content) if is_json else content},
+                level=redact_level,
+                as_json=is_json,
             )["content"]
+            if is_json:
+                content = json.dumps(content, indent=2)
         return content
 
     payload = resolved.to_dict()

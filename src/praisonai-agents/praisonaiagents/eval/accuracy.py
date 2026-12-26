@@ -8,7 +8,7 @@ import os
 from praisonaiagents._logging import get_logger
 from typing import Callable, Optional, Union, TYPE_CHECKING
 
-from .base import BaseEvaluator
+from .base import BaseEvaluator, agent_output
 from .results import AccuracyResult, EvaluationScore
 from .grader import _normalize_litellm_params, parse_score_reasoning
 from ..llm.model_providers import DEFAULT_MODEL
@@ -69,15 +69,7 @@ class AccuracyEvaluator(BaseEvaluator):
         if self.func:
             return str(self.func(self.input_text))
         
-        if hasattr(self.agent, 'chat'):
-            return str(self.agent.chat(self.input_text))
-        elif hasattr(self.agent, 'start'):
-            result = self.agent.start(self.input_text)
-            if hasattr(result, 'raw'):
-                return str(result.raw)
-            return str(result)
-        else:
-            raise ValueError("Agent must have 'chat' or 'start' method")
+        return agent_output(self.agent, self.input_text)
     
     def _judge_output(self, output: str) -> EvaluationScore:
         """

@@ -266,6 +266,23 @@ class TestIgnoreMatcher:
         assert priv.should_ignore("/workspace/private/report.txt") is True
         assert priv.should_ignore("/workspace/privatex/report.txt") is False
 
+    def test_leading_slash_anchors_pattern_to_root(self):
+        """gitignore-style "/name" rules match only at the root."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        matcher = IgnoreMatcher(patterns=["/build", "/secrets.txt", "/dist/"])
+        assert matcher.should_ignore("build/out.txt") is True
+        assert matcher.should_ignore("build") is True
+        assert matcher.should_ignore("secrets.txt") is True
+        assert matcher.should_ignore("dist/app.js") is True
+        assert matcher.should_ignore("src/build/out.txt") is False
+        assert matcher.should_ignore("src/secrets.txt") is False
+        assert matcher.should_ignore("buildx/out.txt") is False
+
+        negated = IgnoreMatcher(patterns=["*.txt", "!/keep.txt"])
+        assert negated.should_ignore("keep.txt") is False
+        assert negated.should_ignore("docs/keep.txt") is True
+
     def test_recursive_patterns_keep_relative_paths_anchored(self):
         from praisonaiagents.knowledge.indexing import IgnoreMatcher
 
@@ -308,6 +325,27 @@ class TestIgnoreMatcher:
             matcher = IgnoreMatcher.from_directory(tmpdir)
             
             assert matcher.should_ignore("test.tmp") is True
+            assert matcher.should_ignore("test.txt") is False
+
+    def test_ignore_files_with_utf8_bom(self):
+        """A UTF-8 BOM (e.g. Windows Notepad) must not hide the first rule."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            praison_ignore = os.path.join(tmpdir, ".praisonignore")
+            with open(praison_ignore, "w", encoding="utf-8-sig") as f:
+                f.write("*.tmp\n*.log\n")
+            git_ignore = os.path.join(tmpdir, ".gitignore")
+            with open(git_ignore, "w", encoding="utf-8-sig") as f:
+                f.write("secrets.env\n")
+
+            matcher = IgnoreMatcher.from_file(praison_ignore)
+            assert matcher.should_ignore("test.tmp") is True
+            assert matcher.should_ignore("app.log") is True
+
+            matcher = IgnoreMatcher.from_directory(tmpdir)
+            assert matcher.should_ignore("test.tmp") is True
+            assert matcher.should_ignore("secrets.env") is True
             assert matcher.should_ignore("test.txt") is False
 
 

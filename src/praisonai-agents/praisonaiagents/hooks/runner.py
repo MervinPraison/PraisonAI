@@ -11,9 +11,12 @@ import time
 import asyncio
 import inspect
 from praisonaiagents._logging import get_logger
+from praisonaiagents._process import end_async_process, ends_with_program
 import subprocess
 import threading
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import List, Optional, Dict, Any
 
 from .types import (
@@ -28,6 +31,15 @@ logger = get_logger(__name__)
 EXIT_CODE_SUCCESS = 0
 EXIT_CODE_BLOCKING_ERROR = 2
 EXIT_CODE_NON_BLOCKING_ERROR = 1
+
+# Events whose hooks can each rewrite one shared text. Their callers keep the
+# last rewrite, so every hook has to start from the text the one before it left.
+# The value is the field with that text.
+_TEXT_REWRITE_EVENTS = {
+    HookEvent.BEFORE_AGENT: "prompt",
+    HookEvent.MESSAGE_RECEIVED: "content",
+    HookEvent.MESSAGE_SENDING: "content",
+}
 
 class HookRunner:
     """
@@ -145,6 +157,9 @@ class HookRunner:
         # to the front would have leaked the unredacted input to the tracer.
         # Adjacent parallel hooks are still gathered concurrently; only their
         # position relative to a lower-priority sequential hook is respected.
+        # On a text rewrite event they run in order instead, so that no hook
+        # overwrites the change of another one. A denial among them still lets
+        # the rest of their group run, as it does when they are gathered.
         results: List[HookExecutionResult] = []
         current_input = input_data
         i = 0
@@ -165,6 +180,10 @@ class HookRunner:
                     r.output and r.output.is_denied() for r in run_results
                 ):
                     break
+            elif event in _TEXT_REWRITE_EVENTS:
+                results.extend(await self._execute_sequential(
+                    run, event, current_input, stop_on_denial=False
+                ))
             else:
                 run_results = await self._execute_parallel(
                     run, event, current_input
@@ -217,10 +236,17 @@ class HookRunner:
         # (e.g. a blocking C call on the worker loop) can never pin the caller's
         # thread forever. Each hook already enforces ``default_timeout``
         # internally; we give the whole chain headroom of one timeout per hook
-        # so legitimately slow sequential chains are not cut short, while still
-        # providing a hard backstop instead of ``timeout=None``.
+        # (its own, where that is longer) so legitimately slow sequential chains
+        # are not cut short, while still providing a hard backstop instead of
+        # ``timeout=None``.
         from ..utils.async_bridge import run_coroutine_from_any_context
-        bridge_timeout = max(self._default_timeout, 1.0) * (len(hooks) + 1)
+        step = max(self._default_timeout, 1.0)
+        bridge_timeout = step
+        for hook in hooks:
+            own = hook.timeout
+            # A timeout that is no usable number fails in its own hook, not here.
+            usable = isinstance(own, (int, float)) and step < own
+            bridge_timeout += min(own, 86400.0) if usable else step
         return run_coroutine_from_any_context(
             self.execute(event, input_data, target, _hooks=hooks),
             timeout=bridge_timeout,
@@ -255,29 +281,56 @@ class HookRunner:
         self,
         hooks: List[HookDefinition],
         event: HookEvent,
-        input_data: HookInput
+        input_data: HookInput,
+        stop_on_denial: bool = True
     ) -> List[HookExecutionResult]:
         """Execute hooks sequentially, passing modified input to next hook."""
         results = []
         current_input = input_data
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
         
         for hook in hooks:
             result = await self._execute_single(hook, event, current_input)
             results.append(result)
             
+            if result.output and result.output.modified_input:
+                self._drop_unusable_rewrite(hook, event, result)
+            
             # If hook modified the input, use it for next hook
             if result.success and result.output and result.output.modified_input:
                 # Update input with modifications
                 for key, value in result.output.modified_input.items():
+                    if text_field and not hook.sequential and key != text_field:
+                        continue  # who wrote where is not theirs to change
                     if hasattr(current_input, key):
+                        # Hooks are promised text, also after a list was returned
+                        value = str(value) if key == text_field else value
                         setattr(current_input, key, value)
             
             # Stop if hook blocked
-            if result.output and result.output.is_denied():
+            if stop_on_denial and result.output and result.output.is_denied():
                 break
         
         return results
     
+    @staticmethod
+    def _drop_unusable_rewrite(
+        hook: HookDefinition, event: HookEvent, result: HookExecutionResult
+    ) -> None:
+        """Take a ``modified_input`` that nobody can apply out of ``result``.
+
+        One that is not a mapping would end the chain and lose the verdicts of the
+        other hooks. A ``None`` on a text event would hide an earlier rewrite.
+        """
+        modified = result.output.modified_input
+        usable = modified if isinstance(modified, Mapping) else {}
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
+        if text_field is not None and text_field in usable and usable[text_field] is None:
+            usable = {key: value for key, value in usable.items() if key != text_field}
+        if usable != modified:
+            logger.warning("Hook '%s' returned a modified_input that cannot be used", hook.name)
+            result.output = replace(result.output, modified_input=usable or None)
+
     async def _execute_single(
         self,
         hook: HookDefinition,
@@ -331,32 +384,33 @@ class HookRunner:
         command = self._expand_command(hook.command, input_data)
         
         try:
-            # Create subprocess
+            input_json = json.dumps(input_data.to_dict()).encode()
+
+            # In a process group of its own, so that end_async_process() can end
+            # everything the command has started (no effect on Windows).
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=self._cwd
+                cwd=self._cwd,
+                start_new_session=True,
             )
             
             # Send input as JSON
-            input_json = json.dumps(input_data.to_dict()).encode()
-            
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(input=input_json),
-                    timeout=timeout
-                )
+                with ends_with_program(process):
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(input=input_json),
+                        timeout=timeout
+                    )
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
-                if process.returncode is None:
-                    process.kill()
+                await end_async_process(process)
                 raise
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                await end_async_process(process)
                 duration = (time.time() - start_time) * 1000
                 # Fail closed: a hook that times out is treated as a denial.
                 return HookExecutionResult(

@@ -33,6 +33,25 @@ describe('randomUUID fallback', () => {
     });
   };
 
+  it('makes no id while an agent is made, which Cloudflare Workers refuse at module level', () => {
+    const refuse = () => { throw new Error('Disallowed operation called within global scope'); };
+    const timers = [jest.spyOn(globalThis, 'setTimeout'), jest.spyOn(globalThis, 'setInterval')].map((spy) => spy.mockImplementation(refuse as any));
+    withCrypto({ randomUUID: refuse, getRandomValues: refuse });
+    let agents: Agent[];
+    try {
+      const tool = { name: 't', description: 't', parameters: { type: 'object', properties: {} }, execute: async () => 'ok' };
+      agents = [{}, { name: 'A', tools: [tool], memory: true }, { sessionId: 's', runId: 'r' }, { maxExecutionTime: 5, maxBudget: 1, knowledge: ['x'], hooks: { before_llm: () => undefined } }]
+        .map((options) => new Agent({ instructions: 'x', ...options } as any));
+    } finally {
+      for (const timer of timers) timer.mockRestore();
+      withCrypto(realCrypto);
+    }
+    const [plain, , given] = agents!;
+    expect([plain.getRunId(), plain.getSessionId()]).toEqual([expect.stringMatching(UUID_V4), expect.any(String)]);
+    expect([plain.getRunId(), plain.getSessionId()]).toEqual([plain.getRunId(), plain.getSessionId()]);
+    expect([given.getRunId(), given.getSessionId()]).toEqual(['r', 's']);
+  });
+
   it('uses native randomUUID when it is available', () => {
     // The pair. Without it, a fallback that always ran would pass every other
     // case here while silently discarding the platform's CSPRNG.

@@ -162,12 +162,16 @@ def _resolve_match(match: "re.Match[str]", base_dir: Optional[Path]) -> str:
     return _resolve_directive(match.group(2), match.group(3), base_dir)
 
 
-def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dict[int, Any]] = None) -> Any:
+# Entries that YAML aliases may expand to before a repeated value is shared.
+_MAX_EXPANDED = 100_000
+
+
+def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dict[Any, Any]] = None) -> Any:
     """Interpolate ``${VAR}``, ``{env:VAR}`` and ``{file:./path}`` in a value.
 
     Applied uniformly across config/YAML surfaces so secrets and reused prompt
     text can live outside tracked config files. Recurses into dicts and lists;
-    a node that YAML aliases share, or that contains itself, is copied once.
+    a node that contains itself does so in the result too.
 
     Args:
         value: Value to interpolate (string, dict, list, or any type).
@@ -175,7 +179,9 @@ def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dic
             (typically the directory of the config file being loaded).
 
     Returns:
-        Value with all supported directives resolved.
+        Value with all supported directives resolved. Each YAML alias gets its own
+        copy of a dict or list, so changing one leaves the others as they are. Only
+        aliases that would expand to over ``_MAX_EXPANDED`` entries stay shared.
 
     Examples:
         >>> os.environ['TOKEN'] = 'secret123'
@@ -184,23 +190,33 @@ def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dic
         >>> interpolate('${TOKEN}')
         'secret123'
     """
+    # Results by id of the original dict or list, and by text for strings; None
+    # holds the number of entries made so far.
+    memo = {None: 0} if _memo is None else _memo
     if isinstance(value, str):
+        if value in memo:  # the same text reads a file once
+            return memo[value]
         # Single pass over ${VAR}, {env:}, {file:} — an expanded value is never
         # re-scanned, preventing chained {file:}/{env:} directive injection.
-        return _INTERPOLATION_PATTERN.sub(
+        end = value.rfind("}") + 1  # no directive can end after the last "}"
+        memo[value] = _INTERPOLATION_PATTERN.sub(
             lambda m: _resolve_match(m, base_dir),
-            value,
-        )
+            value[:end],
+        ) + value[end:]
+        return memo[value]
     if not isinstance(value, (dict, list)):
         return value
-    memo = {} if _memo is None else _memo
-    if id(value) not in memo:
-        out = memo[id(value)] = {} if isinstance(value, dict) else []  # stored first: it may contain itself
-        if isinstance(value, dict):
-            out.update((k, interpolate(v, base_dir, memo)) for k, v in value.items())
-        else:
-            out.extend(interpolate(item, base_dir, memo) for item in value)
-    return memo[id(value)]
+    if id(value) in memo:
+        return memo[id(value)]
+    memo[None] += len(value) + 1
+    out = memo[id(value)] = {} if isinstance(value, dict) else []  # stored first: it may contain itself
+    if isinstance(value, dict):
+        out.update((k, interpolate(v, base_dir, memo)) for k, v in value.items())
+    else:
+        out.extend(interpolate(item, base_dir, memo) for item in value)
+    if memo[None] <= _MAX_EXPANDED:
+        del memo[id(value)]  # the next alias gets its own copy
+    return out
 
 
 def load_env_file(env_path: Optional[Path] = None, override: bool = False) -> Dict[str, str]:

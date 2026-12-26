@@ -119,6 +119,15 @@ def _merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, An
     return result
 
 
+def _separate_mcp_servers(user: Any, project: Dict[str, Any], source: Any) -> tuple:
+    """Keep a project's MCP servers apart from the user's of the same name (``praisonaiagents.mcp.trust``)."""
+    try:
+        from praisonaiagents.mcp.trust import separate_mcp_servers
+    except ImportError:  # an older praisonaiagents: merged by key, as it did
+        return user, project
+    return separate_mcp_servers(user, project, source)
+
+
 def _get_env_overrides() -> Dict[str, Any]:
     """Get configuration overrides from environment variables."""
     prefix = get_env_prefix()
@@ -217,6 +226,7 @@ class ConfigLoader:
 
         config_paths = get_config_paths(self._explicit_root)
         user_config = get_user_config_path()
+        project: Dict[str, Any] = {}
         for path in reversed(config_paths):
             try:
                 file_config = _load_toml(path)
@@ -225,9 +235,15 @@ class ConfigLoader:
                     file_config = drop_untrusted_mcp_config(file_config, str(path))
                 # A project file cannot grant itself trust (user files pass unchanged).
                 file_config = drop_project_trust_keys(file_config, path)
-                merged = _merge_dicts(merged, file_config)
+                if path != user_config:
+                    project = _merge_dicts(project, file_config)
+                else:
+                    merged = _merge_dicts(merged, file_config)
             except Exception:
                 pass  # Skip invalid files
+        if project.get("mcp"):
+            merged["mcp"], project = _separate_mcp_servers(merged.get("mcp"), project, config_paths[0])
+        merged = _merge_dicts(merged, project)
         
         # Apply environment overrides
         env_overrides = _get_env_overrides()

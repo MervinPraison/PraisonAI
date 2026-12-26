@@ -169,7 +169,7 @@ def _bind_ok(module: str, attr: str, **kwargs):
     "attr,kwargs",
     [
         ("transcribe", {"audio": "x", "model": "whisper-1", "language": None}),
-        ("speech", {"text": "hi", "model": "tts-1", "voice": "alloy"}),
+        ("speech", {"text": "hi", "voice": "alloy"}),
         ("apply_guardrail", {"content": "x", "guardrail_name": "default"}),
         ("ocr", {"document": "x", "model": "gpt-4o"}),
         ("a2a_send", {"target_agent": "url", "message": "hi"}),
@@ -182,6 +182,100 @@ def _bind_ok(module: str, attr: str, **kwargs):
 def test_wrapper_capability_kwargs_bind_to_real_callable(attr, kwargs):
     pytest.importorskip("praisonai")
     _bind_ok("praisonai.capabilities", attr, **kwargs)
+
+
+def test_default_models_reach_the_capability(isolated_registry, monkeypatch):
+    """OCR needs an OCR model; the research agent and assistants use the SDK default."""
+    import praisonaiagents
+    from praisonai_mcp.mcp_server.adapters import agents, extended_capabilities
+
+    calls = {}
+    monkeypatch.setattr(
+        extended_capabilities, "_cap",
+        lambda name: lambda **kwargs: calls.setdefault(name, kwargs),
+    )
+
+    class _Agent:
+        def __init__(self, **kwargs):
+            calls["agent"] = kwargs
+
+        def start(self, prompt):
+            return "ok"
+
+    monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
+    extended_capabilities.register_extended_capability_tools()
+    agents.register_agent_tools()
+
+    _tool(isolated_registry, "praisonai.ocr")(image_path="https://example.com/a.png")
+    _tool(isolated_registry, "praisonai.assistants.create")(name="n", instructions="i")
+    assert _tool(isolated_registry, "praisonai.research.run")(topic="t") == "ok"
+
+    assert calls["ocr"]["model"] == "mistral/mistral-ocr-latest"
+    assert calls["assistant_create"]["model"] == "gpt-6-luna"
+    assert calls["agent"]["llm"] == "gpt-6-luna"
+
+
+def test_video_tool_shows_the_google_setup_message(isolated_registry, monkeypatch):
+    """A missing provider package is not the same as a missing video capability."""
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+
+    def generate(**kwargs):
+        raise ImportError("pip install google-auth")
+
+    monkeypatch.setattr(extended_capabilities, "_cap", lambda name: generate)
+    extended_capabilities.register_extended_capability_tools()
+
+    answer = _tool(isolated_registry, "praisonai.videos.generate")(prompt="a cat")
+    assert "pip install google-auth" in answer
+
+
+_EXTENDED = {  # tool prefix -> what it calls itself when the wrapper is missing
+    "files": "File operations", "batches": "Batch operations",
+    "vector_stores": "Vector store operations", "ocr": "OCR", "assistants": "Assistants",
+    "fine_tuning": "Fine-tuning", "a2a": "A2A", "containers": "Containers",
+    "skills": "Skills", "realtime": "Realtime", "videos": "Video generation",
+}
+
+
+def test_extended_tools_answer_every_failure_as_text(isolated_registry, monkeypatch):
+    import inspect
+
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+
+    extended_capabilities.register_extended_capability_tools()
+    tools = isolated_registry._tool_registry.list_all()
+    assert len(tools) == 27
+    for tool in tools:
+        parameters = inspect.signature(tool.handler).parameters
+        required = [n for n, p in parameters.items() if p.default is p.empty]
+        assert list(tool.input_schema["properties"]) == list(parameters)
+        assert tool.input_schema.get("required", []) == required
+        arguments = {name: "v" for name in required}
+
+        def missing(name):
+            raise ImportError(name)
+
+        def broken(**kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(extended_capabilities, "_cap", missing)
+        what = _EXTENDED[tool.name.split(".")[1]]
+        assert tool.handler(**arguments) == f"Error: {what} not available"
+        monkeypatch.setattr(extended_capabilities, "_cap", lambda name: broken)
+        assert tool.handler(**arguments) == "Error: boom"
+        with pytest.raises(TypeError, match="unexpected keyword argument 'nope'"):
+            tool.handler(**arguments, nope=1)
+
+
+def test_video_tool_default_model_matches_core(isolated_registry):
+    import inspect
+
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+    from praisonaiagents import VideoAgent
+
+    extended_capabilities.register_extended_capability_tools()
+    tool = _tool(isolated_registry, "praisonai.videos.generate")
+    assert inspect.signature(tool).parameters["model"].default == VideoAgent.DEFAULT_MODEL
 
 
 def test_generators_signatures_accept_adapter_args():

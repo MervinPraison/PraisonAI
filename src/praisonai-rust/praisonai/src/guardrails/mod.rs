@@ -189,13 +189,7 @@ pub enum GuardrailAction {
 
 impl std::fmt::Display for GuardrailAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stop => write!(f, "stop"),
-            Self::Retry => write!(f, "retry"),
-            Self::Warn => write!(f, "warn"),
-            Self::Skip => write!(f, "skip"),
-            Self::Fallback => write!(f, "fallback"),
-        }
+        self.serialize(f)
     }
 }
 

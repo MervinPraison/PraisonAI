@@ -1,12 +1,24 @@
 // Increase timeout for all tests
 jest.setTimeout(10000);
 
-// Unit suites mock the OpenAI SDK; provide a dummy key so client
-// construction inside getOpenAIClient() doesn't reject before the mock
-// is reached. Suites doing real API calls override this themselves.
+// Provide a dummy key, so that a client can be made. Suites doing real API
+// calls override this themselves.
 if (!process.env.OPENAI_API_KEY) {
   process.env.OPENAI_API_KEY = 'test-key-not-real';
 }
+
+// The SDK sends its requests with `fetch`, so the fake `openai` package does not
+// stop them. A test that forgot its local server must not spend money.
+if (!/[\\/]tests[\\/]live[\\/]/.test(expect.getState().testPath ?? '')) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    if (!/^https:\/\/api\.openai\.com\//.test(String((input as Request)?.url ?? input))) return realFetch(input, init);
+    return Promise.reject(new Error('This test tried to send a request to OpenAI. Give it a server of tests/helpers.'));
+  };
+}
+
+// This package has an AGENTS.md of its own, which agents would read here.
+process.env.PRAISONAI_INSTRUCTION_FILES ??= 'false';
 
 // Global test setup can go here
 beforeAll(() => {

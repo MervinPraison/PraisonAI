@@ -4,11 +4,15 @@
  * Provides embed and embedMany functions for text embeddings.
  */
 
-import { requireAISDK } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { embed as embedWithSettings, embedMany as embedManyWithSettings, settingsOf, vendorOf } from '../embeddings';
+import { checkModelRequest } from '../model-harness/guard';
+import { MissingDependencyError } from '../tools/registry/types';
+import { isMissingPackage } from '../utils/optional-import';
 
 export interface EmbedOptions {
-  /** Model to use (e.g., 'text-embedding-3-small', 'openai/text-embedding-3-large') */
-  model: string;
+  /** Model to use (e.g., 'text-embedding-3-small', 'mistral/mistral-embed'). Default: that of `setEmbeddingConfig()` */
+  model?: string;
   /** Text to embed */
   value: string;
   /** Maximum retries */
@@ -29,8 +33,8 @@ export interface EmbedResult {
 }
 
 export interface EmbedManyOptions {
-  /** Model to use */
-  model: string;
+  /** Model to use. Default: that of `setEmbeddingConfig()` */
+  model?: string;
   /** Texts to embed */
   values: string[];
   /** Maximum retries */
@@ -50,37 +54,23 @@ export interface EmbedManyResult {
   };
 }
 
-/**
- * Resolve model string to AI SDK embedding model instance
- */
-async function resolveEmbeddingModel(modelString: string) {
-  let provider = 'openai';
-  let modelId = modelString;
-  
-  if (modelString.includes('/')) {
-    const parts = modelString.split('/');
-    provider = parts[0].toLowerCase();
-    modelId = parts.slice(1).join('/');
-  } else {
-    if (modelString.startsWith('text-embedding')) provider = 'openai';
-    else if (modelString.startsWith('voyage')) provider = 'anthropic';
-    else if (modelString.startsWith('embed-')) provider = 'cohere';
-  }
+const LOADERS: Record<string, () => Promise<any>> = { openai: loadOpenAIProvider, google: loadGoogleProvider };
 
-  let providerModule: any;
+/**
+ * The AI SDK's model, for OpenAI and Google with the keys of the environment. Every other
+ * vendor, and one with a key, an address or a size of its own, is for `embed()` of the package.
+ */
+async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): Promise<any> {
+  const settings = settingsOf({ ...options, headers: undefined });
+  const provider = vendorOf(settings) ?? 'openai';
+  if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch || settings.backend === 'native') return undefined;
+  checkModelRequest(settings.model);
   try {
-    switch (provider) {
-      case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.embedding(modelId);
-      case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google.embedding(modelId);
-      default:
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.embedding(modelId);
-    }
+    await requireAISDK('aiEmbed');
+    return (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
   } catch (error: any) {
+    // The package's own client has OpenAI's models, and says what to install for the others.
+    if (error instanceof MissingDependencyError || isMissingPackage(error, `@ai-sdk/${provider}`)) return undefined;
     throw new Error(`Failed to load embedding provider '${provider}': ${error.message}`);
   }
 }
@@ -98,14 +88,19 @@ async function resolveEmbeddingModel(modelString: string) {
  * ```
  */
 export async function embed(options: EmbedOptions): Promise<EmbedResult> {
-  const sdk = await requireAISDK('aiEmbed');
+  const model = await resolveEmbeddingModel(options);
+  if (!model) {
+    const { value, ...rest } = options;
+    const { embedding, usage } = await embedWithSettings(value, rest);
+    return { embedding, usage: { tokens: usage?.tokens ?? 0 } };
+  }
 
-  const model = await resolveEmbeddingModel(options.model);
+  const sdk = await requireAISDK('aiEmbed');
 
   const result = await sdk.embed({
     model,
     value: options.value,
-    maxRetries: options.maxRetries,
+    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });
@@ -129,14 +124,19 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
  * ```
  */
 export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyResult> {
-  const sdk = await requireAISDK('aiEmbedMany');
+  const model = await resolveEmbeddingModel(options);
+  if (!model) {
+    const { values, ...rest } = options;
+    const { embeddings, usage } = await embedManyWithSettings(values, rest);
+    return { embeddings, usage: usage ?? { tokens: 0 } };
+  }
 
-  const model = await resolveEmbeddingModel(options.model);
+  const sdk = await requireAISDK('aiEmbedMany');
 
   const result = await sdk.embedMany({
     model,
     values: options.values,
-    maxRetries: options.maxRetries,
+    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });

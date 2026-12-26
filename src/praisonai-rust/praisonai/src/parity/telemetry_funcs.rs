@@ -235,7 +235,8 @@ pub fn enable_telemetry() {
     }
 }
 
-/// Disable telemetry globally
+/// Disable telemetry globally, for every [`MinimalTelemetry`]. What you record
+/// with [`crate::telemetry`] directly goes on.
 pub fn disable_telemetry() {
     TELEMETRY_ENABLED.store(false, Ordering::Relaxed);
     tracing::info!("Telemetry disabled");
@@ -246,7 +247,8 @@ pub fn is_telemetry_enabled() -> bool {
     TELEMETRY_ENABLED.load(Ordering::Relaxed) && !is_opted_out()
 }
 
-/// Enable performance mode (disables telemetry overhead)
+/// Enable performance mode: no [`MinimalTelemetry`] tracks events, as after
+/// [`disable_telemetry`].
 pub fn enable_performance_mode() {
     PERFORMANCE_MODE.store(true, Ordering::Relaxed);
     tracing::info!("Performance mode enabled - telemetry overhead disabled");

@@ -29,7 +29,7 @@ handler = CompareHandler(verbose=True)
 # result = handler.compare(
 #     query="What is artificial intelligence?",
 #     modes=["basic", "tools"],
-#     model="gpt-4o-mini"
+#     model="gpt-6-luna"
 # )
 # handler.print_result(result)
 

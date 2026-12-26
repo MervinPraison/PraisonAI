@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 
 from praisonai_sandbox.novita import NovitaSandbox
-from praisonaiagents.sandbox import SandboxStatus
+from praisonaiagents.sandbox import ResourceLimits, SandboxStatus
 
 
 def _novita_sdk_module():
@@ -59,7 +59,7 @@ class TestNovitaSandbox:
 
         assert sandbox._is_running
         assert sandbox._sandbox is mock_sandbox
-        mock_async_sandbox_cls.create.assert_called_once()
+        mock_async_sandbox_cls.create.assert_called_once_with(timeout=300)
 
     @pytest.mark.asyncio
     async def test_start_not_available(self):
@@ -101,3 +101,66 @@ class TestNovitaSandbox:
         assert status["type"] == "novita"
         assert status["api_key_set"] is True
         assert status["running"] is False
+
+
+class _ExitError(Exception):
+    """Same shape as novita_sandbox's CommandExitException."""
+
+    def __init__(self, exit_code, stdout="", stderr=""):
+        super().__init__(f"Command exited with code {exit_code} and error:\n{stderr}")
+        self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
+
+
+@pytest.fixture
+def running():
+    sandbox = NovitaSandbox()
+    sandbox._is_running = True
+    sandbox._sandbox = AsyncMock()
+    return sandbox
+
+
+@pytest.mark.asyncio
+async def test_failing_command_keeps_exit_code_and_output(running):
+    # The word "timeout" in the output must not turn this into a time limit.
+    running._sandbox.commands.run.side_effect = _ExitError(3, "2 failed\n", "connect timeout\n")
+
+    result = await running.run_command("pytest")
+
+    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 3)
+    assert (result.stdout, result.stderr) == ("2 failed\n", "connect timeout\n")
+    assert "code 3" in result.error  # what an agent is shown
+
+
+@pytest.mark.asyncio
+async def test_a_real_time_limit_is_still_a_timeout(running):
+    running._sandbox.commands.run.side_effect = Exception("likely due to exceeding 'timeout'")
+    assert (await running.run_command("sleep 100")).status == SandboxStatus.TIMEOUT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, lifetime", [(60, 300), (900, 960)])
+async def test_every_command_starts_the_lifetime_again(running, limit, lifetime):
+    ok = Mock(stdout="ok", stderr="", exit_code=0, error=None)
+    running._sandbox.commands.run.return_value = ok
+    limits = ResourceLimits(timeout_seconds=limit)
+
+    await running.run_command("true", limits=limits)
+    running._sandbox.set_timeout.assert_awaited_once_with(lifetime)
+
+    running._sandbox.set_timeout.side_effect = Exception("API not reachable")
+    result = await running.run_command("true", limits=limits)
+    assert result.status == SandboxStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_binary_files(running):
+    data = b"\x89PNG\xff\x00"
+    running._sandbox.files.read.return_value = bytearray(data)
+
+    assert await running.write_file("/a.png", data) is True
+    running._sandbox.files.write.assert_awaited_once_with("/a.png", data)
+    assert await running.read_file("/a.png") == data
+
+    running._sandbox.files.read.return_value = bytearray(b"text")
+    assert await running.read_file("/a.txt") == "text"
+    running._sandbox.files.read.assert_awaited_with("/a.txt", format="bytes")

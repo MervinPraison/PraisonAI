@@ -39,7 +39,7 @@ researcher = Agent(
     skilled in identifying trends and analyzing complex data.""",
     allow_delegation=False,
     tools=[internet_search_tool],
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 writer = Agent(
     name="Writer",
@@ -48,7 +48,7 @@ writer = Agent(
     backstory="""You are a content strategist known for 
     making complex tech topics interesting and easy to understand.""",
     allow_delegation=True,
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     tools=[],
 )
 
@@ -98,7 +98,7 @@ agents = AgentTeam(
     tasks=[task1, task2, task3, task4],
     output="minimal",
     process="sequential",  # "sequential" or "hierarchical"
-    manager_llm="gpt-4o-mini"
+    manager_llm="gpt-6-luna"
 )
 
 result = agents.start()

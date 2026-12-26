@@ -9,12 +9,12 @@ agents:
   personal:
     name: "Personal Assistant"
     instructions: "You are a friendly personal assistant. Help users with everyday tasks."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
 
   support:
     name: "Support Agent"
     instructions: "You are a customer support agent. Be professional and helpful."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
 
 channels:
   telegram:
@@ -32,6 +32,7 @@ channels:
     # allow_shell: true
     # auto_approve_shell: false
     # approval_channel: "9876543210"  # Discord channel ID (or use home_channel)
+    # approval_users: "123456789"     # Discord user IDs that may approve
     routing:
       dm: "personal"
       channel: "support"

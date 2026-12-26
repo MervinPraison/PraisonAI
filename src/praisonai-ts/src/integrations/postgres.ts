@@ -5,6 +5,8 @@
  */
 
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 export interface PostgresConfig {
   /** Database connection URL */
@@ -12,12 +14,16 @@ export interface PostgresConfig {
   /** Schema to use (default: public) */
   schema?: string;
   /**
-   * Read-only mode (default: true). Enforced by PostgreSQL: each statement runs
-   * alone in a READ ONLY transaction. For a hard boundary also connect with a
-   * database role that has only the grants it needs.
+   * Read-only mode (default: true). Only statements that read are sent, and
+   * PostgreSQL enforces it: each runs alone in a READ ONLY transaction. For a
+   * hard boundary also connect with a database role that has only the grants it
+   * needs: a superuser can read files of the server with a SELECT.
    */
   readOnly?: boolean;
-  /** Allowed tables (whitelist); checked against the tables a statement locks */
+  /**
+   * Allowed tables (whitelist); checked against the tables a statement locks.
+   * Without it, `getSchema()` and the model leave out the `praisonai_` tables, in which `db()` keeps conversations.
+   */
   allowedTables?: string[];
   /** Blocked tables (blacklist); checked against the tables a statement locks */
   blockedTables?: string[];
@@ -103,6 +109,13 @@ export async function createNLPostgres(config: PostgresConfig): Promise<NLPostgr
 
 let statementCount = 0;
 
+/** Brackets and comments before a statement. A comment inside a comment is not taken: where it ends is unclear. */
+const LEAD = String.raw`^(?:\s|\(|--.*\n|\/\*(?:[^*/]|\*(?!\/)|\/(?!\*))*\*\/)*`;
+/** A statement that returns rows. */
+const RETURNS_ROWS = new RegExp(`${LEAD}(select|with|values|table)\\b`, 'i');
+/** What `readOnly` lets through. A READ ONLY transaction still allows COPY to a file or a program of the server. */
+const ONLY_READS = new RegExp(`${LEAD}(select|with|values|table|explain|show)\\b`, 'i');
+
 /** Tables, views and foreign tables the current transaction holds a lock on. */
 const TABLES_LOCKED_SQL = `
   SELECT DISTINCT n.nspname AS schema, c.relname AS name
@@ -126,8 +139,11 @@ export class NLPostgresClient {
       readOnly: true,
       maxRows: 100,
       timeout: 30000,
-      ...config,
+      // An option that is `undefined` keeps its default; readOnly above all.
+      ...(Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) as unknown as PostgresConfig),
     };
+    // Both hold the password of the connection.
+    setHidden(this, { config: this.config, pool: null });
   }
 
   /**
@@ -138,23 +154,25 @@ export class NLPostgresClient {
 
     try {
       // @ts-ignore - Optional dependency
-      const { Pool } = await import('pg');
+      const { Pool } = await optionalImport<any>('pg', () => import('pg'), { neededBy: 'The Postgres integration' });
       this.pool = new Pool({
         connectionString: this.config.connectionUrl,
         statement_timeout: this.config.timeout,
+        // A program that is done may exit without waiting for idle connections.
+        allowExitOnIdle: true,
       });
 
       // Test connection
       await this.pool.query('SELECT 1');
+      // An idle connection that the server drops is replaced on the next query.
+      this.pool.on('error', () => {});
       this.connected = true;
 
       // Load schema
       await this.loadSchema();
     } catch (error: any) {
-      throw new Error(
-        `Failed to connect to PostgreSQL: ${error.message}. ` +
-        'Install with: npm install pg'
-      );
+      await this.disconnect().catch(() => {});
+      throw new Error(`Failed to connect to PostgreSQL: ${error.message}`);
     }
   }
 
@@ -163,8 +181,10 @@ export class NLPostgresClient {
    */
   async disconnect(): Promise<void> {
     if (this.pool) {
-      await this.pool.end();
+      const pool = this.pool;
+      this.pool = null;
       this.connected = false;
+      await pool.end();
     }
   }
 
@@ -186,6 +206,7 @@ export class NLPostgresClient {
         AND t.table_schema = c.table_schema
       LEFT JOIN pg_catalog.pg_statio_all_tables st
         ON st.relname = t.table_name
+        AND st.schemaname = t.table_schema
       LEFT JOIN pg_catalog.pg_description pgd
         ON pgd.objoid = st.relid
         AND pgd.objsubid = c.ordinal_position
@@ -200,6 +221,7 @@ export class NLPostgresClient {
     
     for (const row of result.rows) {
       if (!this.isTableAllowed(row.table_name)) continue;
+      if (!this.config.allowedTables && row.table_name.startsWith('praisonai_')) continue;
 
       if (!tableMap.has(row.table_name)) {
         tableMap.set(row.table_name, {
@@ -226,6 +248,11 @@ export class NLPostgresClient {
    */
   getSchema(): TableSchema[] {
     return this.schema;
+  }
+
+  /** One table of the schema, or `undefined` when there is none of that name. */
+  getTableSchema(name: string): TableSchema | undefined {
+    return this.schema.find((table) => table.name === name);
   }
 
   /**
@@ -272,14 +299,23 @@ export class NLPostgresClient {
     }
 
     const statement = sql.trim().replace(/;\s*$/, '');
-    // Add LIMIT if not present
-    const hasLimit = /\blimit\s+\d+/i.test(statement);
-    const finalSQL = hasLimit ? statement : `${statement} LIMIT ${this.config.maxRows}`;
+    if (this.config.readOnly && !ONLY_READS.test(statement)) {
+      throw new Error('Only a SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW statement can run with readOnly');
+    }
+    // Add LIMIT if not present, on a line of its own: the last one may be a comment
+    const kind = RETURNS_ROWS.exec(statement)?.[1].toLowerCase();
+    const writes = kind === 'with' && !this.config.readOnly && /\b(insert|update|delete|merge)\b/i.test(statement);
+    const hasLimit = !kind || writes || /\blimit\s+\d+/i.test(statement);
+    const finalSQL = hasLimit ? statement : `${statement}\nLIMIT ${this.config.maxRows}`;
 
     const client = await this.pool.connect();
     let open = true;
     try {
       await client.query(this.config.readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+      if (this.config.schema && this.config.schema !== 'public') {
+        const path = `"${this.config.schema.replace(/"/g, '""')}", public`;
+        await client.query("SELECT set_config('search_path', $1, true)", [path]);
+      }
       const startTime = Date.now();
       const result = await client.query({ name: `praisonai_nlq_${++statementCount}`, text: finalSQL });
       const executionTime = Date.now() - startTime;
@@ -326,7 +362,7 @@ export class NLPostgresClient {
 ${schemaContext}
 
 Rules:
-1. Only generate SELECT queries (read-only)
+1. ${this.config.readOnly ? 'Only generate SELECT queries (read-only)' : 'Generate a single statement; change data only when the query asks for it'}
 2. Use proper PostgreSQL syntax
 3. Include appropriate JOINs when needed
 4. Add reasonable LIMIT if not specified
@@ -339,7 +375,6 @@ SQL:`;
     const result = await generateText({
       model,
       prompt,
-      temperature: 0,
     });
 
     // Extract SQL from response
@@ -396,7 +431,7 @@ Always be helpful and explain your findings clearly.`;
           properties: {
             sql: {
               type: 'string',
-              description: 'The SQL query to execute (SELECT only)',
+              description: this.config.readOnly ? 'The SQL query to execute (SELECT only)' : 'The SQL statement to execute',
             },
           },
           required: ['sql'],

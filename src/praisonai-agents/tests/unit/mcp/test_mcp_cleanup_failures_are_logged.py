@@ -3,18 +3,16 @@
 Blocks reachable from ``__del__``, atexit or a finalizer callback stay silent
 on purpose: logging during interpreter shutdown can fail or print noise.
 """
-import ast
 import asyncio
 import logging
 import queue
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents.mcp.mcp as mcp_mod
 from praisonaiagents.mcp.mcp import MCPToolRunner
+from tests.source_scan import silent_handlers
 
-MCP_DIR = Path(mcp_mod.__file__).parent
 
 # (file, function) pairs allowed to keep a silent broad except: finalizer paths.
 FINALIZER_PATHS = {
@@ -27,20 +25,8 @@ FINALIZER_PATHS = {
 }
 
 
-def _silent_broad(path):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    for n in ast.walk(tree):
-        if not (isinstance(n, ast.ExceptHandler) and len(n.body) == 1 and isinstance(n.body[0], ast.Pass)):
-            continue
-        els = n.type.elts if isinstance(n.type, ast.Tuple) else [n.type]
-        if n.type is None or any(getattr(e, "id", None) in ("Exception", "BaseException") for e in els):
-            owner = [f.name for f in funcs if f.lineno <= n.lineno <= f.end_lineno]
-            yield (path.name, owner[-1] if owner else "<module>")
-
-
 def test_only_finalizer_paths_stay_silent():
-    found = {pair for p in sorted(MCP_DIR.glob("*.py")) for pair in _silent_broad(p)}
+    found = {(file.removeprefix("mcp/"), function) for file, function, _ in silent_handlers("mcp")}
     assert found <= FINALIZER_PATHS, found - FINALIZER_PATHS
 
 

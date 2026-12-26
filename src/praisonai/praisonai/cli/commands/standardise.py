@@ -121,8 +121,8 @@ def standardise_command(args=None):
     ai_parser.add_argument(
         "--model",
         type=str,
-        default="gpt-4o-mini",
-        help="LLM model to use (default: gpt-4o-mini)",
+        default="gpt-6-luna",
+        help="LLM model to use (default: gpt-6-luna)",
     )
     _add_common_args(ai_parser)
     

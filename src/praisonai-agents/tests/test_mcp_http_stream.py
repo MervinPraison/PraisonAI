@@ -115,6 +115,77 @@ class TestHTTPStreamTransportResumability:
         assert transport._retry_delay_ms == 5000
 
 
+class _FakeEventStream:
+    """One server response whose body arrives in the given chunks."""
+
+    status = 200
+    headers = {'Content-Type': 'text/event-stream'}
+
+    def __init__(self, *chunks, then=lambda: None):
+        self._chunks = chunks
+        self._then = then
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    @property
+    async def content(self):
+        for chunk in self._chunks:
+            yield chunk
+        self._then()
+
+
+class TestHTTPStreamTransportServerEvents:
+    """The answer to a request and the listener read events by the same rules."""
+
+    CHUNKS = (
+        b'id: e1\nretry: 50\nevent: message\ndata: {"jsonrpc":\nda',
+        b'ta: "2.0", "id": 7}\n\nretry: soon\ndata: {"id": 8}\n\n: ping\n\n',
+        b'id:\ndata: not json\n\nid: e2\n\ndata: {"id": 9}\n',
+    )
+    FIRST, SECOND = {'jsonrpc': '2.0', 'id': 7}, {'id': 8}
+
+    @staticmethod
+    def _queued(transport):
+        return [transport._message_queue.get_nowait() for _ in range(transport._message_queue.qsize())]
+
+    @pytest.mark.asyncio
+    async def test_request_answers_go_to_the_waiting_request(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        from praisonaiagents.mcp.mcp_http_stream import HTTPStreamTransport
+
+        transport = HTTPStreamTransport('https://api.example.com/mcp')
+        waiting = transport._pending_requests[7] = asyncio.get_running_loop().create_future()
+        transport._session = SimpleNamespace(post=lambda *a, **k: _FakeEventStream(*self.CHUNKS))
+
+        assert await transport.send_request({'id': 7}) is None
+        assert waiting.result() == self.FIRST
+        assert self._queued(transport) == [self.SECOND]
+        assert (transport.last_event_id, transport._retry_delay_ms) == ('e2', 50)
+
+    @pytest.mark.asyncio
+    async def test_listener_queues_every_message(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        from praisonaiagents.mcp.mcp_http_stream import HTTPStreamTransport
+
+        transport = HTTPStreamTransport('https://api.example.com/mcp')
+        waiting = transport._pending_requests[7] = asyncio.get_running_loop().create_future()
+        stream = _FakeEventStream(*self.CHUNKS, then=lambda: setattr(transport, '_closing', True))
+        transport._session = SimpleNamespace(get=lambda *a, **k: stream)
+
+        await transport._sse_listener()
+        assert not waiting.done()
+        assert self._queued(transport) == [self.FIRST, self.SECOND]
+        assert (transport.last_event_id, transport._retry_delay_ms) == ('e2', 50)
+
+
 class TestHTTPStreamTransportSessionTermination:
     """Test HTTPStreamTransport session termination."""
     

@@ -2,6 +2,8 @@
  * Checkpoints - Snapshot session/run state for recovery
  */
 
+import { timerDelay } from '../../utils/timers';
+
 export interface CheckpointData {
   id: string;
   name: string;
@@ -67,39 +69,25 @@ export class FileCheckpointStorage implements CheckpointStorage {
     this.dirPath = dirPath;
   }
 
-  private async ensureDir(): Promise<void> {
-    const fs = await import('fs/promises');
-    await fs.mkdir(this.dirPath, { recursive: true });
-  }
-
-  private getFilePath(id: string): string {
-    return `${this.dirPath}/${id}.json`;
+  private async getFilePath(id: string): Promise<string> {
+    const { resolveInside } = await import('../../utils/safe-path');
+    return resolveInside(this.dirPath, `${id}.json`);
   }
 
   async save(checkpoint: CheckpointData): Promise<void> {
-    await this.ensureDir();
-    const fs = await import('fs/promises');
-    await fs.writeFile(
-      this.getFilePath(checkpoint.id),
-      JSON.stringify(checkpoint, null, 2)
-    );
+    const { writeJson } = await import('../runtime/json-file');
+    writeJson(await this.getFilePath(checkpoint.id), checkpoint);
   }
 
   async load(id: string): Promise<CheckpointData | null> {
-    try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(this.getFilePath(id), 'utf-8');
-      const data = JSON.parse(content);
-      data.timestamp = new Date(data.timestamp);
-      return data;
-    } catch {
-      return null;
-    }
+    const file = await this.getFilePath(id);
+    const { readJson } = await import('../runtime/json-file');
+    const data = readJson<CheckpointData | null>(file, null);
+    return data && { ...data, timestamp: new Date(data.timestamp) };
   }
 
   async list(): Promise<CheckpointData[]> {
     try {
-      await this.ensureDir();
       const fs = await import('fs/promises');
       const files = await fs.readdir(this.dirPath);
       const checkpoints: CheckpointData[] = [];
@@ -107,7 +95,8 @@ export class FileCheckpointStorage implements CheckpointStorage {
       for (const file of files) {
         if (file.endsWith('.json')) {
           const id = file.replace('.json', '');
-          const checkpoint = await this.load(id);
+          // One damaged file must not hide the others.
+          const checkpoint = await this.load(id).catch(() => null);
           if (checkpoint) {
             checkpoints.push(checkpoint);
           }
@@ -121,12 +110,8 @@ export class FileCheckpointStorage implements CheckpointStorage {
   }
 
   async delete(id: string): Promise<void> {
-    try {
-      const fs = await import('fs/promises');
-      await fs.unlink(this.getFilePath(id));
-    } catch {
-      // Ignore if file doesn't exist
-    }
+    const fs = await import('fs/promises');
+    await fs.rm(await this.getFilePath(id), { force: true });
   }
 
   async clear(): Promise<void> {
@@ -245,7 +230,7 @@ export class CheckpointManager {
 
     this.autoSaveTimer = setInterval(async () => {
       await this.create('auto-save', { metadata: { auto: true } });
-    }, this.config.autoSaveInterval);
+    }, timerDelay(this.config.autoSaveInterval!));
   }
 
   /**
@@ -288,7 +273,13 @@ export class CheckpointManager {
    */
   async import(json: string): Promise<CheckpointData> {
     const data = JSON.parse(json);
-    data.timestamp = new Date(data.timestamp);
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+      throw new Error('A checkpoint must be a JSON object, such as {"name": "...", "state": {}}');
+    }
+    data.name ??= 'imported';
+    data.state ??= {};
+    data.timestamp = new Date(data.timestamp ?? Date.now());
+    if (Number.isNaN(data.timestamp.getTime())) throw new Error('The timestamp of the checkpoint is not a date');
     data.id = `cp_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`; // New ID
     await this.storage.save(data);
     return data;

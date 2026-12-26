@@ -11,6 +11,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { inspect } from 'util';
 import { NLPostgresClient } from '../../../src/integrations/postgres';
 
 type Sent = string | { name?: string; text: string };
@@ -40,7 +41,7 @@ const texts = (sent: Sent[]) => sent.map(q => (typeof q === 'string' ? q : q.tex
 
 describe('NLPostgresClient read-only mode is enforced by the database', () => {
   const payloads = [
-    '/*x*/ DROP TABLE users; SELECT 1 LIMIT 1',
+    '/*x*/ (SELECT 1); DROP TABLE users',
     'SELECT 1; DROP TABLE users;',
     'WITH gone AS (DELETE FROM users RETURNING *) SELECT 1 LIMIT 1',
   ];
@@ -55,6 +56,27 @@ describe('NLPostgresClient read-only mode is enforced by the database', () => {
     expect(texts(sent)[sent.length - 1]).toBe('ROLLBACK');
     // The raw SQL never goes through the simple-query protocol.
     expect(sent.filter(q => typeof q === 'string' && q.includes('users'))).toHaveLength(0);
+  });
+
+  it.each([
+    "COPY (SELECT 1) TO '/tmp/x'", "/* a */ -- b\n COPY t TO '/tmp/x'", '/* /* */ SELECT */ COPY t TO STDOUT',
+    'DO $$BEGIN END$$', 'CALL p()', 'SET ROLE other', 'COMMIT', '/*x*/ DROP TABLE users', '',
+  ])('does not send %j, which is no reading statement', async (sql) => {
+    const { client, sent } = fakeClient({});
+    await expect(client.executeSQL(sql)).rejects.toThrow(/Only a SELECT/);
+    expect(sent).toEqual([]);
+  });
+
+  it.each(['EXPLAIN SELECT 1', 'show search_path', '/* a/b * */ TABLE t', '-- c\n(select 1)', 'VALUES (1)'])('sends %j', async (sql) => {
+    const { client, sent } = fakeClient({});
+    await client.executeSQL(sql);
+    expect(texts(sent)[1]).toContain(sql);
+  });
+
+  it('keeps the connection out of what is printed', () => {
+    const { client } = fakeClient({ connectionUrl: 'postgres://u:pass-word@h/d' });
+    (client as any).pool = { options: { connectionString: 'postgres://u:pass-word@h/d' } };
+    expect(inspect(client, { depth: 5 }) + JSON.stringify(client)).not.toContain('pass-word');
   });
 
   it('gives every statement its own prepared-statement name', async () => {
@@ -112,6 +134,37 @@ describe('NLPostgresClient table lists are enforced on execution', () => {
   });
 });
 
+describe('NLPostgresClient statements', () => {
+  const sentFor = async (sql: string, config: any = {}) => {
+    const { client, sent } = fakeClient(config);
+    await client.executeSQL(sql);
+    return (sent.find((q) => typeof q === 'object') as { text: string }).text;
+  };
+
+  it('limits the rows of what returns rows, also after a comment', async () => {
+    expect(await sentFor('SELECT * FROM t -- all')).toMatch(/-- all\nLIMIT 100$/);
+    expect(await sentFor('/* a */ -- b\n (WITH x AS (SELECT 1) SELECT * FROM x)', { maxRows: 5 })).toMatch(/LIMIT 5$/);
+  });
+
+  it('keeps the defaults of options that are undefined', async () => {
+    const { client, sent } = fakeClient({ readOnly: undefined, maxRows: undefined });
+    await client.executeSQL('SELECT 1');
+    expect(texts(sent)[0]).toBe('BEGIN READ ONLY');
+    expect(texts(sent)[1]).toMatch(/LIMIT 100$/);
+  });
+
+  it('adds no LIMIT to a write', async () => {
+    const writes = ["UPDATE t SET a = 1", 'WITH x AS (SELECT 1) DELETE FROM t', 'INSERT INTO t VALUES (1)'];
+    for (const sql of writes) expect(await sentFor(sql, { readOnly: false })).toBe(sql);
+  });
+
+  it('reads a hostile run of comments in no time', async () => {
+    const started = Date.now();
+    await expect(sentFor(`${'/**/'.repeat(5000)}x`)).rejects.toThrow(/Only a SELECT/);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
+
 describe('guard: model and caller SQL reaches PostgreSQL only through executeSQL', () => {
   const source = fs.readFileSync(path.join(__dirname, '../../../src/integrations/postgres.ts'), 'utf8');
 
@@ -157,6 +210,7 @@ const liveUrl = process.env.PRAISONAI_TEST_PG_URL;
     'SELECT 1; COMMIT; DROP TABLE vj_users',
     'WITH gone AS (DELETE FROM vj_users RETURNING *) SELECT 1 LIMIT 1',
     "DO $$BEGIN EXECUTE 'DROP TABLE vj_users'; END$$",
+    "COPY vj_users TO PROGRAM 'cat'",
   ])('refuses %s and leaves the table intact', async (sql) => {
     await expect(client.executeSQL(sql)).rejects.toThrow();
     const r = await admin.query('SELECT count(*)::int AS n FROM vj_users');
@@ -169,6 +223,29 @@ const liveUrl = process.env.PRAISONAI_TEST_PG_URL;
     "SELECT query_to_xml('select * from vj_secret', true, true, '')",
   ])('refuses blocked-table read %s', async (sql) => {
     await expect(client.executeSQL(sql)).rejects.toThrow("Table 'vj_secret' is not allowed");
+  });
+
+  it('uses the tables of the schema it was given', async () => {
+    await admin.query('DROP SCHEMA IF EXISTS "vj sales" CASCADE; CREATE SCHEMA "vj sales"');
+    await admin.query('CREATE TABLE "vj sales".vj_safe(region text); INSERT INTO "vj sales".vj_safe VALUES (\'north\')');
+    const sales = new NLPostgresClient({ connectionUrl: liveUrl!, schema: 'vj sales' });
+    await sales.connect();
+    try {
+      expect((await sales.executeSQL('SELECT region FROM vj_safe')).rows).toEqual([{ region: 'north' }]);
+      expect((await sales.inspect()).sampleData.vj_safe).toEqual([{ region: 'north' }]);
+      expect(client.getTableSchema('vj_safe')?.columns.map((c) => c.name)).toEqual(['id']);
+      expect(sales.getTableSchema('vj_safe')?.columns.map((c) => c.name)).toEqual(['region']);
+    } finally {
+      await sales.disconnect();
+      await admin.query('DROP SCHEMA "vj sales" CASCADE');
+    }
+  });
+
+  it('writes when readOnly is false', async () => {
+    const writer = new NLPostgresClient({ connectionUrl: liveUrl!, readOnly: false });
+    await writer.connect();
+    await writer.executeSQL('UPDATE vj_safe SET id = 1');
+    await writer.disconnect();
   });
 
   it('still answers an ordinary read', async () => {

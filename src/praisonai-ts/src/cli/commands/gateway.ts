@@ -1,0 +1,152 @@
+/**
+ * CLI command: gateway
+ * Run the agents and chat bots of a gateway.yaml, or check that it can run.
+ */
+
+import type { GatewayConfig } from '../../gateway/config';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
+import { exitInvalidArgs } from '../runtime/exit';
+
+export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
+  const isJson = Boolean(options.output === 'json' || options.json);
+  const [subcommand = 'help', ...rest] = args;
+  if (subcommand === 'help') return showHelp(isJson);
+  if (!['start', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway doctor`);
+  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. Name the file with --config ${rest[0]}`);
+  try {
+    if (subcommand === 'start') await start(options, isJson);
+    else await doctor(options, isJson);
+  } catch (error) {
+    fail((error as Error).message, isJson);
+  }
+}
+
+async function read(options: Record<string, unknown>): Promise<GatewayConfig & { file: string }> {
+  const { findGatewayConfig, readGatewayConfig } = await import('../../gateway/config');
+  const file = options.config === undefined ? findGatewayConfig() : String(options.config);
+  if (!file) throw new Error('There is no gateway.yaml here. Name the file with --config');
+  const port = options.port === undefined ? undefined : Number(options.port);
+  if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) throw new Error('--port must be a number from 0 to 65535');
+  const config = await readGatewayConfig(file, {
+    host: options.host === undefined ? undefined : String(options.host),
+    port,
+    findTool: async (name) => {
+      const { loadTools: loadSdkTools } = await import('../../agent/features/toolsets');
+      const known = await loadSdkTools([name]).catch(() => undefined);
+      if (known?.[name]) return known[name];
+      const { loadTools } = await import('../runtime/tools');
+      return (await loadTools(name))[0];
+    },
+  });
+  return { ...config, options: config.options, file };
+}
+
+async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {
+  const { file, notes, ...config } = await read(options);
+  const { makeGateway } = await import('../../gateway/config');
+  const gateway = makeGateway(config);
+  for (const note of notes) console.error(`Note: ${note}`);
+
+  // Log lines are short here (`shortLogLines`). What fails while the gateway runs is said nowhere else, so it keeps its reason.
+  const { Logger } = await import('../../utils/logger');
+  const { redactText } = await import('../../observability/redact');
+  const short = Logger.getFormatter();
+  if (short) {
+    Logger.setFormatter({
+      format: (record) => [short.format(record), record.context instanceof Error && redactText(record.context.message)].filter(Boolean).join(' '),
+    });
+  }
+
+  const stopped = new Promise<void>((resolve) => {
+    process.once('SIGINT', resolve);
+    process.once('SIGTERM', resolve);
+  });
+  await gateway.start();
+  const url = `http://${gateway.host.includes(':') ? `[${gateway.host}]` : gateway.host}:${gateway.port}`;
+  const channels = Object.fromEntries(Object.entries(config.channels).map(([name, bot]) => [name, bot.isRunning]));
+  if (isJson) {
+    console.log(JSON.stringify({ success: true, file, url, agents: gateway.listAgents(), channels, hooks: gateway.listHooks() }));
+  } else {
+    console.log(`Gateway of ${file} is running at ${url}`);
+    console.log(`  Agents: ${gateway.listAgents().join(', ')}`);
+    for (const [name, running] of Object.entries(channels)) console.log(`  ${running ? '✓' : '✗'} ${name}${running ? '' : ' did not start'}`);
+    for (const path of gateway.listHooks()) console.log(`  Hook: POST ${url}/hooks/${path}`);
+    console.log('Press Ctrl+C to stop.');
+  }
+  await stopped;
+  await gateway.stop();
+}
+
+/** Everything `start` would trip over, without running anything: the file, the packages, the address, and each token. */
+async function doctor(options: Record<string, unknown>, isJson: boolean): Promise<void> {
+  const { file, notes: all, problems: unusable, ...config } = await read(options);
+  const notes = all.filter((note) => !unusable.includes(note));
+  const { makeGateway } = await import('../../gateway/config');
+  const { requireBindToken } = await import('../../utils/bind-guard');
+  const { optionalImport } = await import('../../utils/optional-import');
+  const gateway = makeGateway(config);
+  const problems = [...unusable];
+  const check = async (run: () => unknown): Promise<string | undefined> => {
+    try {
+      await run();
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+  for (const problem of [
+    // @ts-ignore - optional dependency
+    await check(() => optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' })),
+    await check(() => config.options.authScopes || requireBindToken(gateway.host, config.options.authToken || process.env.GATEWAY_AUTH_TOKEN, {
+      server: 'The gateway', hint: 'Set gateway.auth_token or gateway.auth_scopes in the file, or GATEWAY_AUTH_TOKEN',
+    })),
+  ]) if (problem) problems.push(problem);
+
+  const channels = await Promise.all(Object.entries(config.channels).map(async ([name, bot]) => {
+    let account = '';
+    const error = await check(async () => {
+      const adapter = await bot.adapter();
+      await adapter['ready']();
+      account = adapter.botName;
+    });
+    return { name, platform: bot.platform, ok: !error, error, account: account || undefined };
+  }));
+  const ok = !problems.length && channels.every((channel) => channel.ok);
+
+  if (isJson) {
+    console.log(JSON.stringify({ success: ok, file, agents: gateway.listAgents(), channels, hooks: gateway.listHooks(), problems, notes }, null, 2));
+  } else {
+    console.log(`Checked ${file}`);
+    console.log(`  ✓ ${gateway.listAgents().length} agents: ${gateway.listAgents().join(', ')}`);
+    for (const { name, platform, error, account } of channels) console.log(`  ${error ? '✗' : '✓'} ${name} (${platform}): ${error ?? `the token works${account ? `, for ${account}` : ''}`}`);
+    for (const path of gateway.listHooks()) console.log(`  ✓ Hook /hooks/${path}`);
+    for (const problem of problems) console.log(`  ✗ ${problem}`);
+    for (const note of notes) console.log(`  Note: ${note}`);
+    console.log(ok ? 'The gateway can start.' : 'Not everything will work.');
+  }
+  if (!ok) process.exitCode = 1;
+}
+
+function showHelp(isJson: boolean): void {
+  const help = {
+    command: 'gateway',
+    description: 'Run the agents and chat bots of a gateway.yaml',
+    subcommands: {
+      start: 'Run the gateway until Ctrl+C',
+      doctor: 'Check the file, the address and the token of each bot, without starting',
+    },
+    flags: {
+      '--config': 'The file. Default: ./bot.yaml, ~/.praisonai/bot.yaml (PRAISONAI_BOT_CONFIG), ./gateway.yaml',
+      '--host': 'Address to listen on, in place of the one in the file (default: 127.0.0.1)',
+      '--port': 'Port, in place of the one in the file (default: GATEWAY_PORT, else 8765)',
+      '--json': 'Output in JSON format',
+    },
+    examples: ['praisonai-ts gateway doctor --config gateway.yaml', 'praisonai-ts gateway start --config gateway.yaml'],
+  };
+  printPlainHelp(isJson, help, 'Gateway - agents and chat bots of one file', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Flags:', entries: help.flags },
+    { label: 'Examples:', items: help.examples },
+  ]);
+}

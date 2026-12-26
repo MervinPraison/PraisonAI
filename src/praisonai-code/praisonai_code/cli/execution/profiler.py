@@ -222,6 +222,8 @@ class CallGraph:
         for callee, callers in self.callers.items():
             for caller in callers:
                 edges.append((caller, callee))
+        if not self.callers:
+            edges = [(caller, callee) for caller, callees in self.callees.items() for callee in callees]
         return edges
     
     def to_dict(self) -> Dict[str, Any]:
@@ -629,6 +631,23 @@ class ProfileReport:
         if self.call_graph:
             lines.append(f"## Call Graph: {len(self.call_graph.edges)} edges")
             lines.append("")
+            for title, arrow, links in (
+                ("Callers", "<-", self.call_graph.callers),
+                ("Callees", "->", self.call_graph.callees),
+            ):
+                shown = [
+                    (func.name, links[key])
+                    for func in (self.functions or [])[:10]
+                    if (key := f"{func.name}:{func.file}:{func.line}") in links
+                ]
+                if not shown:
+                    continue
+                lines.append(f"## {title}")
+                lines.append("-" * 70)
+                for name, linked in shown:
+                    lines.append(f"  {name}")
+                    lines.extend(f"    {arrow} {other}" for other in linked[:5])
+                lines.append("")
         
         # Network timing
         if self.network:
@@ -757,10 +776,18 @@ class Profiler:
         if self.config.layer >= 1 and self._cprofile:
             functions = self._extract_function_stats()
         
-        # Call graph (layer 2)
+        # Call graph (layer 2, or on request)
         call_graph = None
-        if self.config.layer >= 2 and self._cprofile:
+        show_callers = self.config.show_callers
+        show_callees = self.config.show_callees
+        if self._cprofile and (self.config.layer >= 2 or show_callers or show_callees):
             call_graph = self._extract_call_graph()
+            if self.config.layer < 2:
+                # Asked for one direction: report that one only.
+                if not show_callers:
+                    call_graph.callers = {}
+                if not show_callees:
+                    call_graph.callees = {}
         
         # Decision trace (layer 2 - deep profile)
         decision_trace = None
@@ -869,7 +896,9 @@ class Profiler:
         callees: Dict[str, List[str]] = {}
         edge_count = 0
         
-        for (filename, line, name), (cc, nc, tt, ct, caller_dict) in stats.stats.items():
+        # Slowest first, so the edge limit drops the cheapest functions.
+        by_cumulative = sorted(stats.stats.items(), key=lambda item: item[1][3], reverse=True)
+        for (filename, line, name), (cc, nc, tt, ct, caller_dict) in by_cumulative:
             if edge_count >= MAX_CALL_GRAPH_EDGES:
                 break
             

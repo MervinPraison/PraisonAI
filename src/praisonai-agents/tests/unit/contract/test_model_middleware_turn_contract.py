@@ -167,6 +167,22 @@ def test_model_object_that_hooks_cannot_reach_is_reported(mode, caplog):
     assert "model hooks do not run, because Own" in caplog.text
 
 
+@pytest.mark.parametrize("kind", ["before", "wrap"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_time_limit_still_ends_a_turn_with_hooks(stub, route, kind):
+    agent = _agent(route, stub, hooks=[_hook(kind, lambda _: None)])
+    agent.chat("warm up")  # imports are not part of the limit
+    STATE["delay"] = 2.0
+    agent.max_execution_time = 0.3
+    started = time.monotonic()
+    try:
+        agent.chat("go")
+    except (InterruptedError, TimeoutError):
+        pass
+    assert time.monotonic() - started < 1.5
+    assert agent.last_stop_reason == "timeout"
+
+
 # --- a wrapper cannot retry past the end of the turn ---------------------------------------
 
 def _retry(errors, swallow=False):

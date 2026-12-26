@@ -82,7 +82,10 @@ async def _resolve_checkpoint_id(handler, ref: str) -> Optional[str]:
         return prefix_matches[0]
     if len(prefix_matches) > 1:
         handler._print_error(f"Ambiguous checkpoint reference: {ref}")
-    return None
+        return None
+    # The state a restore kept so that it can be undone.
+    kept = await service.get_checkpoint(ref)
+    return kept.id if kept else None
 
 
 @app.command("save")

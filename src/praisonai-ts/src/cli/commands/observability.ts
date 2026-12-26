@@ -10,13 +10,17 @@
 
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
+import { EXIT_CODES } from '../spec/cli-spec';
 import {
   OBSERVABILITY_TOOLS,
   listObservabilityTools,
   hasObservabilityToolEnvVar,
   type ObservabilityToolName
 } from '../../observability/types';
+
+const UNKNOWN_TOOL = { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS };
 
 export interface ObservabilityOptions {
   verbose?: boolean;
@@ -72,22 +76,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Observability');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Providers:');
-    for (const p of info.providers) {
-      await pretty.plain(`  • ${p.name}: ${p.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Capabilities:');
-    for (const cap of info.capabilities) {
-      await pretty.plain(`  • ${cap}`);
-    }
-  }
+  await printInfo(outputFormat, info, 'Observability');
 }
 
 /**
@@ -100,6 +89,8 @@ async function listProvidersCommand(options: ObservabilityOptions, outputFormat:
     name: tool.name,
     description: tool.description,
     package: tool.package,
+    // Traces are sent without the package, unless this is true.
+    needsPackage: tool.needsPackage === true,
     envKey: tool.envKey,
     hasEnvKey: hasObservabilityToolEnvVar(tool.name),
     delivers: tool.delivers,
@@ -156,7 +147,7 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
       envKey: tool.envKey,
       hasKey: hasObservabilityToolEnvVar(tool.name),
       delivers: tool.delivers,
-      package: tool.package
+      ...(tool.needsPackage ? { package: tool.package } : {})
     }));
 
     // "Ready" must mean traces will actually arrive, not merely that a key is set.
@@ -190,13 +181,8 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
   const tool = OBSERVABILITY_TOOLS[toolName.toLowerCase() as ObservabilityToolName];
 
   if (!tool) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown tool: ${toolName}`));
-    } else {
-      await pretty.error(`Unknown tool: ${toolName}`);
-      await pretty.info(`Available: ${Object.keys(OBSERVABILITY_TOOLS).join(', ')}`);
-    }
-    return;
+    if (outputFormat !== 'json') await pretty.info(`Available: ${Object.keys(OBSERVABILITY_TOOLS).join(', ')}`);
+    return exitWithError(outputFormat, `Unknown tool: ${toolName}`, UNKNOWN_TOOL);
   }
 
   const hasKey = hasObservabilityToolEnvVar(tool.name);
@@ -207,9 +193,10 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
     outputJson(formatSuccess({
       tool: tool.name,
       env_key: tool.envKey,
+      ...(tool.requiredEnv ? { required_env: tool.requiredEnv } : {}),
       has_key: hasKey,
-      key_preview: hasKey ? maskedKey : null,
-      package: tool.package,
+      key_preview: keyValue ? maskedKey : null,
+      ...(tool.needsPackage ? { package: tool.package } : {}),
       description: tool.description,
       features: tool.features,
       delivers: tool.delivers,
@@ -226,18 +213,19 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
     } else if (tool.delivers) {
       await pretty.plain(`  Delivery: ✅ Implemented`);
     }
-    if (tool.package) {
+    if (tool.needsPackage) {
       await pretty.plain(`  Package: ${tool.package}`);
     }
     if (tool.envKey) {
-      await pretty.plain(`  Environment Variable: ${tool.envKey}`);
-      await pretty.plain(`  Status: ${!tool.delivers ? '❌ Not Implemented' : (hasKey ? '✅ Ready' : '❌ Missing API Key')}`);
-      if (hasKey) {
-        await pretty.dim(`  Key Preview: ${maskedKey}`);
-      } else {
+      await pretty.plain(`  Environment Variable: ${tool.envKey}${tool.keyOptional ? ' (not needed for a server of your own)' : ''}`);
+      await pretty.plain(`  Status: ${!tool.delivers ? '❌ Not Implemented' : (hasKey ? '✅ Ready' : '❌ Missing settings')}`);
+      if (keyValue) await pretty.dim(`  Key Preview: ${maskedKey}`);
+      if (!hasKey) {
         await pretty.newline();
-        await pretty.info(`Set the API key with:`);
-        await pretty.dim(`  export ${tool.envKey}=your-api-key`);
+        await pretty.info(`Set this first:`);
+        for (const name of [tool.envKey, ...(tool.requiredEnv ?? [])]) {
+          if (!process.env[name]) await pretty.dim(`  export ${name}=...`);
+        }
       }
     } else {
       await pretty.plain(`  Status: ✅ Ready (no API key required)`);
@@ -258,12 +246,7 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
   const tool = toolName?.toLowerCase() || 'memory';
 
   if (!OBSERVABILITY_TOOLS[tool as ObservabilityToolName]) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown tool: ${toolName}`));
-    } else {
-      await pretty.error(`Unknown tool: ${toolName}`);
-    }
-    return;
+    return exitWithError(outputFormat, `Unknown tool: ${toolName}`, UNKNOWN_TOOL);
   }
 
   if (outputFormat !== 'json') {
@@ -271,8 +254,11 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
   }
 
   const startTime = Date.now();
+  const print = console.log;
 
   try {
+    // The console tool prints what it records: with --json, beside the JSON.
+    if (outputFormat === 'json') console.log = console.error;
     const { createObservabilityAdapter } = await import('../../observability/adapters');
     const adapter = await createObservabilityAdapter(tool as ObservabilityToolName);
 
@@ -283,6 +269,7 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
     adapter.endSpan(span.spanId, 'completed');
     adapter.endTrace(trace.traceId, 'completed');
     await adapter.flush();
+    console.log = print;
 
     const latency = Date.now() - startTime;
     const info = OBSERVABILITY_TOOLS[tool as ObservabilityToolName];
@@ -291,7 +278,12 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
     // delivery implementation (registry `delivers`) AND a live transport
     // (`isEnabled`). The in-process memory adapter reports isEnabled === true,
     // but it sends nothing anywhere, so isEnabled alone is not proof of delivery.
-    const delivered = info.delivers === true && adapter.isEnabled;
+    const delivered = info.delivers === true && adapter.isEnabled && !adapter.failedDeliveries;
+    const why = info.delivers !== true
+      ? 'This integration has no delivery implementation.'
+      : adapter.isEnabled
+        ? `${tool} did not accept it. Check the key, the address and the network.`
+        : `Run "observability doctor ${tool}" to see what is missing.`;
 
     // A built-in local recorder (console/memory) has no envKey and never
     // delivers externally, yet it does exactly what it claims: record locally.
@@ -319,11 +311,12 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
         trace_id: trace.traceId
       }));
     } else if (outputFormat === 'json') {
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
       // success:false matters here. A CI script doing `... --json | jq .success`
       // must not be told the tool works when nothing was delivered.
       outputJson(formatError(
         ERROR_CODES.RUNTIME_ERROR,
-        `The "${tool}" adapter recorded the trace in memory but did not send it anywhere. This integration has no delivery implementation.`,
+        `The "${tool}" adapter recorded the trace in memory but did not deliver it. ${why}`,
         { tool, status: 'not_delivered', delivered: false, latency_ms: latency, trace_id: trace.traceId }
       ));
     } else if (delivered) {
@@ -339,16 +332,19 @@ async function testCommand(toolName: string | undefined, options: ObservabilityO
       await pretty.plain(`  Latency: ${latency}ms`);
       await pretty.dim(`  Trace ID: ${trace.traceId}`);
     } else {
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
       await pretty.plain(`\n  ⚠️  Not Delivered`);
       await pretty.plain(`  Tool: ${tool}`);
       await pretty.plain(`  The trace was recorded in memory but NOT sent to ${tool}.`);
-      await pretty.plain(`  This integration has no delivery implementation (isEnabled is false).`);
+      await pretty.plain(`  ${why}`);
       await pretty.plain(`  Latency: ${latency}ms`);
       await pretty.dim(`  Trace ID: ${trace.traceId}`);
     }
   } catch (error: any) {
     const latency = Date.now() - startTime;
     const errorMessage = error.message || String(error);
+    console.log = print;
+    process.exitCode = EXIT_CODES.RUNTIME_ERROR;
 
     if (outputFormat === 'json') {
       outputJson(formatError(ERROR_CODES.UNKNOWN, errorMessage, {
@@ -376,20 +372,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Observability Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts observability list');
-    await pretty.dim('  praisonai-ts observability doctor langfuse');
-    await pretty.dim('  praisonai-ts observability test memory');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Observability Command',
+    width: 20,
+    examples: [
+      'praisonai-ts observability list',
+      'praisonai-ts observability doctor langfuse',
+      'praisonai-ts observability test memory',
+    ],
+  });
 }

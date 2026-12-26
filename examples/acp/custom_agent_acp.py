@@ -21,7 +21,7 @@ agent = Agent(
     - Review code for best practices
     
     Always provide clear explanations with your code suggestions.""",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 
 if __name__ == "__main__":

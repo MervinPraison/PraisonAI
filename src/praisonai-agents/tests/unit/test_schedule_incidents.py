@@ -46,6 +46,14 @@ class TestErrorSignature:
         )
         assert normalise_error("worker7 crashed") == normalise_error("worker3 crashed")
 
+    def test_a_uuid_with_groups_of_letters_is_volatile(self):
+        for text in ("Failed after retries (run: {}): 401", "request req_{} failed"):
+            assert len({error_signature(text.format(run)) for run in (
+                "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e",
+                "0f1e2d3c-bfcb-4968-bdba-695a4b3c2d1e",
+                "ABCDEFAB-BFCB-4ABC-BDBA-ABCDEFABCDEF",
+            )}) == 1
+
     def test_distinct_numeric_codes_keep_distinct_signature(self):
         # A short standalone number is a meaningful *category* (HTTP status,
         # error/exit code): different codes must NOT collapse, else the promised

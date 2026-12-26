@@ -17,77 +17,77 @@ This report compares **Python SDK feature categories** against **Python document
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20786 |
-| ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
-| ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
-| ✅ Approval | 1 | 10 | 4882 |
-| ✅ Audio | 2 | 12 | 1012 |
-| ✅ Auto Generation | 5 | 12 | 4208 |
-| ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 42 | 18252 |
+| ✅ AGUI | 1 | 2 | 716 |
+| ✅ Agent | 22 | 65 | 20525 |
+| ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
+| ✅ Agent-to-User (A2U) | 1 | 3 | 725 |
+| ✅ Approval | 1 | 10 | 5065 |
+| ✅ Audio | 2 | 12 | 1051 |
+| ✅ Auto Generation | 5 | 12 | 4131 |
+| ✅ Autonomy | 3 | 7 | 3158 |
+| ✅ Bots | 7 | 42 | 17530 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 127 | 41266 |
+| ✅ CLI | 5 | 128 | 39530 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 5071 |
+| ✅ Code Execution | 2 | 14 | 4710 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3485 |
-| ✅ Context Management | 16 | 37 | 15219 |
-| ✅ Deep Research | 8 | 2 | 591 |
-| ✅ Display | 6 | 3 | 854 |
-| ✅ Embeddings | 6 | 23 | 2078 |
+| ✅ Configuration | 3 | 8 | 3473 |
+| ✅ Context Management | 16 | 37 | 13839 |
+| ✅ Deep Research | 8 | 2 | 582 |
+| ✅ Display | 6 | 3 | 866 |
+| ✅ Embeddings | 6 | 23 | 2082 |
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1886 |
-| ✅ Failover | 2 | 1 | 576 |
-| ✅ Files | 2 | 7 | 2720 |
-| ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 110 | 43989 |
-| ✅ Guardrails | 5 | 5 | 2973 |
-| ✅ Handoffs | 11 | 6 | 3011 |
-| ✅ Hooks | 2 | 9 | 5572 |
-| ✅ Image | 1 | 12 | 1850 |
-| ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7618 |
-| ✅ Loops | 4 | 5 | 1616 |
-| ✅ MCP | 1 | 70 | 18258 |
-| ✅ Memory | 6 | 17 | 6823 |
-| ✅ OCR | 2 | 1 | 237 |
-| ✅ Observability | 2 | 24 | 2942 |
-| ✅ Optimizer | 1 | 2 | 794 |
-| ✅ Output | 3 | 6 | 1575 |
+| ✅ Execution | 3 | 5 | 1898 |
+| ✅ Failover | 2 | 1 | 621 |
+| ✅ Files | 2 | 7 | 2734 |
+| ✅ Flow | 1 | 3 | 815 |
+| ✅ Gateway | 7 | 113 | 42662 |
+| ✅ Guardrails | 5 | 5 | 3180 |
+| ✅ Handoffs | 11 | 6 | 3216 |
+| ✅ Hooks | 2 | 9 | 5707 |
+| ✅ Image | 1 | 12 | 1880 |
+| ✅ Knowledge | 4 | 17 | 5575 |
+| ✅ LLM | 3 | 19 | 7744 |
+| ✅ Loops | 4 | 5 | 1650 |
+| ✅ MCP | 1 | 71 | 18669 |
+| ✅ Memory | 6 | 17 | 6833 |
+| ✅ OCR | 2 | 1 | 239 |
+| ✅ Observability | 2 | 24 | 2978 |
+| ✅ Optimizer | 1 | 2 | 818 |
+| ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
-| ✅ Planning | 6 | 7 | 2002 |
-| ✅ Plugins | 8 | 8 | 5195 |
-| ✅ Prompts | 2 | 9 | 2139 |
-| ✅ Providers | 1 | 52 | 9037 |
+| ✅ Planning | 6 | 7 | 2046 |
+| ✅ Plugins | 8 | 8 | 5198 |
+| ✅ Prompts | 2 | 9 | 2166 |
+| ✅ Providers | 1 | 52 | 8946 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 3044 |
-| ✅ Realtime | 2 | 5 | 709 |
-| ✅ Reflection | 3 | 3 | 748 |
-| ✅ Retrieval | 2 | 4 | 1001 |
+| ✅ RAG | 5 | 14 | 3131 |
+| ✅ Realtime | 2 | 5 | 707 |
+| ✅ Reflection | 3 | 3 | 753 |
+| ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
-| ✅ Sandbox | 5 | 7 | 3753 |
-| ✅ Security | 1 | 3 | 3794 |
-| ✅ Sessions | 4 | 20 | 8696 |
-| ✅ Skills | 6 | 15 | 5983 |
-| ✅ Tasks | 2 | 10 | 3625 |
+| ✅ Sandbox | 5 | 7 | 3781 |
+| ✅ Security | 1 | 3 | 3429 |
+| ✅ Sessions | 4 | 20 | 8710 |
+| ✅ Skills | 6 | 15 | 5999 |
+| ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
-| ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 135 | 45917 |
+| ✅ Templates | 1 | 8 | 1810 |
+| ✅ Tools | 13 | 137 | 44868 |
 | ✅ Tracing | 3 | 2 | 139 |
-| ✅ Vector Store | 1 | 12 | 1227 |
-| ✅ Video | 2 | 11 | 1474 |
-| ✅ Vision | 2 | 1 | 329 |
-| ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10364 |
+| ✅ Vector Store | 1 | 12 | 1243 |
+| ✅ Video | 2 | 13 | 1967 |
+| ✅ Vision | 2 | 1 | 335 |
+| ✅ Web | 3 | 10 | 2910 |
+| ✅ Workflows | 5 | 22 | 10314 |
 
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7305 lines)
+- ℹ️ Database (35 docs, 7374 lines)
 - ℹ️ Documents (1 docs, 810 lines)
 - ℹ️ Teams (2 docs, 422 lines)
 

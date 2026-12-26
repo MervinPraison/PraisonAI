@@ -262,10 +262,10 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         cls._orig_env_token = os.environ.get("PRAISONAI_ENGINE_TOKEN")
         os.environ["PRAISONAI_ENGINE_TOKEN"] = cls.token
         server.write_engine_token(token=cls.token, path=cls.data_dir / "engine.token")
-        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.httpd.server_address[1]
         server.write_lock(cls.port)
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod

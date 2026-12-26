@@ -1,9 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai';
+import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai-service';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
-import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
+import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import {
     continuesOnDependencyFailure,
     needsRun,
@@ -21,7 +21,7 @@ import {
 import { inputFileTaskConfigs, type FileReader } from './engine/task-input-file';
 import { loopTaskConfigs } from './engine/task-loop';
 import { buildMultimodalContent, type ImageFileSystem, type MessageContentPart } from './engine/task-messages';
-import { buildTaskOutput, resolveOutputConfig } from './engine/task-output';
+import { answersTo, buildTaskOutput, readValue, resolveOutputConfig, resolveUnifiedOutput, type TaskAnswer } from './engine/task-output';
 import { runTaskHandler, type HandlerContext, type HandlerResult } from './engine/task-handler';
 import { resolveTaskAgent, type ResolveAgentOptions } from './engine/task-agent';
 import {
@@ -33,11 +33,14 @@ import {
 } from './engine/task-memory';
 import { buildKnowledgeContext, resolveTaskCache, resolveTaskHooks } from './engine/task-features';
 import type { ResponseCache, TaskHooks } from './engine/types';
+import { runTaskGuardrail, type GuardrailJudge } from './engine/task-guardrail';
+import { isTeamTask, registerTaskClass } from './team-tasks';
+import type { Schema } from '../tools/infer';
 
 /**
  * Result of running a task. Mirrors Python `praisonaiagents.output.models.TaskOutput`.
  */
-export interface TaskOutput {
+export interface TaskOutput<TValue = any> {
     /** The task description the output answers. */
     description: string;
     /** Raw text produced by the agent. */
@@ -50,6 +53,12 @@ export interface TaskOutput {
     outputJson?: Record<string, unknown>;
     /** Parsed structured output when `outputPydantic` was requested. */
     outputPydantic?: unknown;
+    /**
+     * The checked answer of a task with a schema (`output`, `outputJson` or `outputPydantic`),
+     * as the schema gives it: defaults filled in, transforms applied. Not set when the answer
+     * does not fit, which only a `handler` or a guardrail of the agent can cause; see `nonFatalErrors`.
+     */
+    value?: TValue;
     /** Which form the output took. */
     outputFormat?: 'RAW' | 'JSON' | 'Pydantic';
     /** Message of a callback that failed (set by `Task.notifyComplete`). */
@@ -81,14 +90,21 @@ export interface TaskCallbackMetadata {
  * A task completion callback; sync or async. A callback that declares a second
  * parameter also receives {@link TaskCallbackMetadata}, as in Python.
  */
-export type TaskCallback = (output: TaskOutput, metadata?: TaskCallbackMetadata) => unknown | Promise<unknown>;
+export type TaskCallback<TValue = any> = (output: TaskOutput<TValue>, metadata?: TaskCallbackMetadata) => unknown | Promise<unknown>;
+
+/**
+ * What a guardrail function answers: `[passed, replacementOrReason]`, or just
+ * whether it passed. (Any list is allowed by the type because TypeScript reads
+ * `return [false, 'too short']` as `(string | boolean)[]`.)
+ */
+export type TaskGuardrailVerdict = [boolean, unknown] | readonly unknown[] | boolean;
 
 /**
  * A guardrail: either a validator returning `[ok, payload]` (sync or async)
  * or a natural-language description evaluated by an LLM (engine-level).
  */
-export type TaskGuardrail =
-    | ((output: TaskOutput) => [boolean, unknown] | Promise<[boolean, unknown]>)
+export type TaskGuardrail<TValue = any> =
+    | ((output: TaskOutput<TValue>) => TaskGuardrailVerdict | Promise<TaskGuardrailVerdict>)
     | string;
 
 /** Flow control applied when a task fails. */
@@ -112,13 +128,15 @@ const VALID_TRANSITIONS: Record<string, ReadonlySet<string>> = {
     [TASK_STATUS.CANCELLED]: new Set(),
 };
 
-export interface TaskConfig {
+export interface TaskConfig<TValue = any> {
     /** Python parity: name (Optional[str], default None). */
     name?: string;
     /** Python parity: description (Optional[str], default None). Required unless `action` or `handler` is given. */
     description?: string;
     /** Python parity: expected_output (Optional[str], default None → "Complete the task successfully"). */
     expected_output?: string;
+    /** The same as `expected_output`, which wins when both are given. */
+    expectedOutput?: string;
     /** Python parity: agent (Optional[Agent], default None). */
     agent?: any;  // Using any to avoid circular dependency
     /** TS alias for Python `context` / `depends_on`: the tasks whose results feed this one. */
@@ -127,8 +145,8 @@ export interface TaskConfig {
     context?: (string | Task)[];
     /** Python parity: depends_on (Optional[List[Union[str, List, Task]]], default None). Alias for `context`; takes precedence. */
     dependsOn?: Task[];
-    /** Python parity: tools (Optional[List[Any]], default None). */
-    tools?: any[];
+    /** Python parity: tools (Optional[List[Any]], default None). Also a named set, as for an Agent. */
+    tools?: any[] | Record<string, object>;
     /** Python parity: async_execution (Optional[bool], default False). */
     asyncExecution?: boolean;
     /** Python parity: config (Optional[Dict[str, Any]], default None). */
@@ -140,9 +158,9 @@ export interface TaskConfig {
     /** Python parity: output_pydantic (Optional[Type[BaseModel]], default None). A schema for structured output. */
     outputPydantic?: unknown;
     /** Python parity: callback (Optional[Callable[[TaskOutput], Any]], default None). Deprecated in Python; use `onTaskComplete`. */
-    callback?: TaskCallback;
+    callback?: TaskCallback<TValue>;
     /** Python parity: on_task_complete (Optional[Callable[[TaskOutput], Any]], default None). */
-    onTaskComplete?: TaskCallback;
+    onTaskComplete?: TaskCallback<TValue>;
     /** Python parity: status (str, default "not started"). */
     status?: string;
     /** Python parity: result (Optional[TaskOutput], default None). */
@@ -185,9 +203,9 @@ export interface TaskConfig {
     /** Python parity: retain_full_context (bool, default False). */
     retainFullContext?: boolean;
     /** Python parity: guardrail (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]], default None). Deprecated in Python; use `guardrails`. */
-    guardrail?: TaskGuardrail;
+    guardrail?: TaskGuardrail<TValue>;
     /** Python parity: guardrails (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]], default None). */
-    guardrails?: TaskGuardrail;
+    guardrails?: TaskGuardrail<TValue>;
     /** Python parity: max_retries (int, default 3). */
     maxRetries?: number;
     /** Python parity: retry_count (int, default 0). */
@@ -218,7 +236,12 @@ export interface TaskConfig {
     routing?: Record<string, string[]>;
     /** Python parity: output_config (Optional[Any], default None). */
     outputConfig?: unknown;
-    /** Python parity: output (Optional[Any], default None). Unified output: file path, schema, or `{file, json, pydantic, variable}`. */
+    /**
+     * Python parity: output (Optional[Any], default None). A schema (zod, any Standard Schema, or
+     * JSON Schema) that the answer has to fit: `task.value` is then the checked answer, with its
+     * type. A plain JSON Schema has none, so write `const task: TeamTask<Person> = new Task({ ... })`.
+     * Also a file path, or `{ file, json, pydantic, variable }`.
+     */
     output?: unknown;
     /** Python parity: when (Optional[str], default None). */
     when?: string;
@@ -248,19 +271,32 @@ export interface TaskConfig {
     failOnMemoryError?: boolean;
 }
 
+/** The options of a task with a schema that carries its own types. */
+export type TypedTaskConfig<TValue> = TaskConfig<TValue>
+    & ({ output: Schema<TValue> } | { outputJson: Schema<TValue> } | { outputPydantic: Schema<TValue> });
+
 /** Options Task accepts for parity but whose behaviour lives in the execution engine, not in Task. */
 // The ledger in utils/parity-notice.ts is the single list; see it for why.
 const ENGINE_LEVEL_OPTIONS = unhonouredFor('Task.__init__') as ReadonlyArray<keyof TaskConfig>;
 
 function isTask(value: unknown): value is Task {
-    return value instanceof Task;
+    return value instanceof Task || isTeamTask(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export class Task {
+/**
+ * One piece of work for an agent. With a schema as `output`, `value` is the checked answer:
+ *
+ * ```typescript
+ * const review = new Task({ description: 'Review the draft', agent, output: z.object({ score: z.number() }) });
+ * await new AgentTeam({ tasks: [review] }).start();
+ * review.value.score + 1;
+ * ```
+ */
+export class Task<TValue = any> {
     name?: string;
     description: string;
     expected_output: string;
@@ -269,7 +305,7 @@ export class Task {
     /** Python parity: context — every context item (strings and tasks), `dependsOn` winning over `context`. */
     context: (string | Task)[];
     /** Python parity: result (Optional[TaskOutput], default None). */
-    result: TaskOutput | string | null;
+    result: TaskOutput<TValue> | string | null;
     /** Python parity: tools (Optional[List[Any]], default None). */
     tools: any[];
     /** Python parity: async_execution (Optional[bool], default False). */
@@ -324,6 +360,8 @@ export class Task {
     guardrails?: TaskGuardrail;
     /** Python parity: max_retries (int, default 3). */
     maxRetries: number;
+    /** False while `maxRetries` is only the default, so the team's own limit applies. */
+    hasOwnRetryLimit: boolean;
     /** Python parity: retry_count (int, default 0). */
     retryCount: number;
     /** Python parity: agent_config (Optional[Dict[str, Any]], default None). */
@@ -391,7 +429,9 @@ export class Task {
     /** `caching` resolved to a per-task response cache, when it is enabled. */
     cache?: ResponseCache;
 
-    constructor(config: TaskConfig) {
+    constructor(config: TypedTaskConfig<TValue>);
+    constructor(config: TaskConfig<TValue>);
+    constructor(config: TaskConfig<TValue>) {
         // `action` is the user-friendly alias for `description` (Python does the same).
         const description = config.description ?? config.action;
         if (description === undefined && config.handler === undefined) {
@@ -400,7 +440,7 @@ export class Task {
         this.description = description ?? '';
         this.action = config.action ?? description;
         this.name = config.name;
-        this.expected_output = config.expected_output ?? 'Complete the task successfully';
+        this.expected_output = config.expected_output ?? config.expectedOutput ?? 'Complete the task successfully';
         this.agent = config.agent || null;
 
         // context / dependsOn are the Python entry points; dependencies is the TS one.
@@ -410,7 +450,7 @@ export class Task {
         this.dependencies = Array.from(merged);
         this.context = contextItems.length > 0 ? [...contextItems] : [...this.dependencies];
 
-        this.tools = config.tools ?? [];
+        this.tools = Array.isArray(config.tools) ? config.tools : config.tools ? [config.tools] : [];
         this.asyncExecution = config.asyncExecution ?? false;
         this.config = config.config ?? {};
         this.outputFile = config.outputFile;
@@ -439,6 +479,7 @@ export class Task {
         this.guardrail = config.guardrails ?? config.guardrail;
         this.guardrails = this.guardrail;
         this.maxRetries = config.maxRetries ?? 3;
+        this.hasOwnRetryLimit = config.maxRetries !== undefined;
         this.retryCount = config.retryCount ?? 0;
         this.agentConfig = config.agentConfig;
         this.variables = config.variables ?? {};
@@ -483,7 +524,11 @@ export class Task {
             if (fromOutputConfig.pydantic !== undefined && config.outputPydantic === undefined) this.outputPydantic = fromOutputConfig.pydantic;
             if (fromOutputConfig.variable !== undefined && config.outputVariable === undefined) this.outputVariable = fromOutputConfig.variable;
         }
-        this.resolveUnifiedOutput(config);
+        const { file, json, pydantic, variable } = resolveUnifiedOutput(config.output);
+        if (file !== undefined) this.outputFile = file;
+        if (json !== undefined) this.outputJson = json;
+        if (pydantic !== undefined) this.outputPydantic = pydantic;
+        if (variable !== undefined) this.outputVariable = variable;
 
         if (this.outputJson !== undefined && this.outputPydantic !== undefined) {
             throw new Error('Only one output type can be defined');
@@ -493,16 +538,21 @@ export class Task {
         for (const option of ENGINE_LEVEL_OPTIONS) {
             if (config[option] !== undefined) notYetHonoured('Task', option);
         }
-        // 'decision' is honoured: the runner reads it to drive the routing table
-        // (see team-runner.ts). Anything else still has no meaning here.
-        if (config.taskType !== undefined && config.taskType !== 'task' && config.taskType !== 'decision') {
+        // Python's names, which TypeScript refuses but plain JavaScript lets through. Other names may be the caller's own.
+        for (const [key, value] of Object.entries(config)) {
+            const option = key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+            if (option === key || value == null || key === 'expected_output') continue;
+            if (option === 'dependsOn' || Object.prototype.hasOwnProperty.call(this, option)) hasNoEffect('Task', key, `Write ${option}.`);
+        }
+        // The runner reads 'decision' and 'loop' to drive the routing table (see
+        // team-runner.ts), and a loop needs something to go over. Anything else has no meaning here.
+        const { taskType } = config;
+        const loops = taskType === 'loop' && (config.inputFile !== undefined || config.loopOver !== undefined);
+        if (taskType !== undefined && taskType !== 'task' && taskType !== 'decision' && !loops) {
             notYetHonoured('Task', 'taskType');
         }
-        if (typeof this.guardrail === 'string') {
-            notYetHonoured('Task', 'guardrails', 'String guardrails need an LLM judge; callable guardrails run via runGuardrail().');
-        }
 
-        Logger.debug(`Task created: ${this.name ?? this.id}`, { config });
+        Logger.debug(`Task created: ${this.name ?? this.id}`);
     }
 
     /**
@@ -518,37 +568,13 @@ export class Task {
         const qualityCheck = exec.qualityCheck ?? exec.quality_check;
         if (typeof qualityCheck === 'boolean' && config.qualityCheck === undefined) this.qualityCheck = qualityCheck;
         const maxRetries = exec.maxRetries ?? exec.max_retries;
-        if (typeof maxRetries === 'number' && config.maxRetries === undefined) this.maxRetries = maxRetries;
+        if (typeof maxRetries === 'number' && config.maxRetries === undefined) {
+            this.maxRetries = maxRetries;
+            this.hasOwnRetryLimit = true;
+        }
         if (typeof exec.rerun === 'boolean' && config.rerun === undefined) this.rerun = exec.rerun;
         const onError = exec.onError ?? exec.on_error;
         if (typeof onError === 'string') this.onError = onError as TaskOnError;
-    }
-
-    /**
-     * Python parity: the unified `output` param consolidates output_file,
-     * output_json, output_pydantic and output_variable. A string is a file
-     * path; `{file, json, pydantic, variable}` sets the matching fields; any
-     * other value is treated as a JSON output schema.
-     */
-    private resolveUnifiedOutput(config: TaskConfig): void {
-        const output = config.output;
-        if (output === undefined || output === null) return;
-        if (typeof output === 'string') {
-            this.outputFile = output;
-            return;
-        }
-        if (isRecord(output) && ('file' in output || 'variable' in output || 'json' in output
-            || 'jsonModel' in output || 'json_model' in output || 'pydantic' in output
-            || 'pydanticModel' in output || 'pydantic_model' in output)) {
-            if (typeof output.file === 'string') this.outputFile = output.file;
-            const json = output.jsonModel ?? output.json_model ?? output.json;
-            if (json !== undefined) this.outputJson = json;
-            const pydantic = output.pydanticModel ?? output.pydantic_model ?? output.pydantic;
-            if (pydantic !== undefined) this.outputPydantic = pydantic;
-            if (typeof output.variable === 'string') this.outputVariable = output.variable;
-            return;
-        }
-        this.outputJson = output;
     }
 
     // ------------------------------------------------------------ status
@@ -782,6 +808,25 @@ export class Task {
 
     // ------------------------------------------------------------ output
 
+    /**
+     * The checked answer, once the task is done: of a task with a schema what the schema made of
+     * it, otherwise the text. Throws when there is none, so what you read has the type it says.
+     * When runs overlap this is the answer of the first one: see {@link Task.valueIn}.
+     * A team or a flow fills it in; `agent.execute(task)` only asks what `description` says.
+     */
+    get value(): TValue {
+        const { result, status, nonFatalErrors: warnings } = this;
+        const output = typeof result === 'object' ? result : { raw: result };
+        const error = status === TASK_STATUS.NOT_STARTED && !this.loopOver && !this.inputFile
+            ? 'it is not started. Run it with an AgentTeam or an AgentFlow: agent.execute(task) only gives the text back' : undefined;
+        return readValue(this, [{ ...output, status, result: output?.raw, error, warnings }]);
+    }
+
+    /** {@link Task.value} in what one run returned: a team with `returnResult: true`, or an `AgentFlow`. */
+    valueIn(run: { tasks: readonly TaskAnswer[] } | { results: readonly TaskAnswer[] }): TValue {
+        return readValue(this, answersTo(this, 'tasks' in run ? run.tasks : run.results));
+    }
+
     /** The workflow variable this task's output is stored under: `outputVariable`, else `name`. */
     get outputVariableName(): string | undefined {
         return this.outputVariable ?? this.name;
@@ -814,13 +859,16 @@ export class Task {
     }
 
     /**
-     * Run a callable guardrail against `output`. Returns `[ok, payload]`;
-     * a failing result is remembered in `validationFeedback` for the retry
-     * prompt. String guardrails (LLM-judged) and absent guardrails pass.
+     * Run the guardrail against `output`. Returns `[ok, payload]`: a
+     * replacement answer (or nothing) when it passes, the reason when it does
+     * not. The reason is remembered in `validationFeedback` for the retry
+     * prompt. A check that throws rejects the output, as in Python.
+     *
+     * A team calls this for you after every answer. A string guardrail is
+     * judged by a model, so it needs `judge`; without it, it passes.
      */
-    async runGuardrail(output: TaskOutput): Promise<[boolean, unknown]> {
-        if (typeof this.guardrail !== 'function') return [true, output];
-        const [ok, payload] = await this.guardrail(output);
+    async runGuardrail(output: TaskOutput, judge?: GuardrailJudge): Promise<[boolean, unknown]> {
+        const [ok, payload] = await runTaskGuardrail(this, output, judge);
         this.validationFeedback = ok ? undefined : payload;
         return [ok, payload];
     }
@@ -900,6 +948,9 @@ export class Task {
     }
 }
 
+// AgentTeam builds a Task from a plain task object without importing this file.
+registerTaskClass(Task);
+
 export interface TaskAgentConfig {
     name: string;
     role: string;
@@ -929,14 +980,11 @@ export class Agent {
         this.llm = new OpenAIService(config.llm || undefined);
         this.markdown = config.markdown || true;
         this.result = '';
-        Logger.debug(`Agent created: ${this.name}`, { config });
+        Logger.debug(`Agent created: ${this.name}`);
     }
 
     async execute(task: Task, dependencyResults?: any[]): Promise<any> {
-        Logger.debug(`Agent ${this.name} executing task: ${task.name}`, {
-            task,
-            dependencyResults
-        });
+        Logger.debug(`Agent ${this.name} executing task: ${task.name}`, { dependencyResults });
 
         const systemPrompt = `You are ${this.name}, a ${this.role}.
 Your goal is to ${this.goal}.
@@ -1025,7 +1073,7 @@ export class TaskAgentTeam {
         this.verbose = config.verbose || false;
         this.process = config.process || 'sequential';
         this.manager_llm = config.manager_llm || DEFAULT_OPENAI_SERVICE_MODEL;
-        Logger.debug('TaskAgentTeam initialized', { config });
+        Logger.debug('TaskAgentTeam initialized', { agents: this.agents.length, tasks: this.tasks.length, process: this.process });
     }
 
     async start(): Promise<any[]> {

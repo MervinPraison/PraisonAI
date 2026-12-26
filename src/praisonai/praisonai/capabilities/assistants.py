@@ -2,10 +2,16 @@
 Assistants Capabilities Module
 
 Provides OpenAI-style assistants functionality via LiteLLM.
+
+OpenAI shut its Assistants API down on 2026-08-26 and points to the Responses API
+instead (see ``responses_create``), so calls to ``custom_llm_provider="openai"``
+are refused. The functions stay for other endpoints that still serve the API.
 """
 
 from dataclasses import dataclass, field
 from typing import Optional, List, Any, Dict, Literal
+
+from ._request import call_kwargs, list_items
 
 
 @dataclass
@@ -20,6 +26,28 @@ class AssistantResult:
     tools: Optional[List[Dict[str, Any]]] = None
     created_at: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(
+    response: Any,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    model: Optional[str] = None,
+    instructions: Optional[str] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    metadata: Optional[Dict[str, str]] = None,
+) -> AssistantResult:
+    return AssistantResult(
+        id=getattr(response, 'id', ''),
+        object=getattr(response, 'object', 'assistant'),
+        name=getattr(response, 'name', name),
+        description=getattr(response, 'description', description),
+        model=getattr(response, 'model', model),
+        instructions=getattr(response, 'instructions', instructions),
+        tools=getattr(response, 'tools', tools),
+        created_at=getattr(response, 'created_at', None),
+        metadata=metadata or {},
+    )
 
 
 def assistant_create(
@@ -40,7 +68,7 @@ def assistant_create(
     Create an assistant.
     
     Args:
-        model: Model to use for the assistant
+        model: Model (on Azure, deployment name) to use for the assistant
         name: Name of the assistant
         description: Description of the assistant
         instructions: System instructions for the assistant
@@ -63,45 +91,22 @@ def assistant_create(
         >>> print(result.id)
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if name:
-        call_kwargs['name'] = name
-    if description:
-        call_kwargs['description'] = description
-    if instructions:
-        call_kwargs['instructions'] = instructions
-    if tools:
-        call_kwargs['tools'] = tools
-    if file_ids:
-        call_kwargs['file_ids'] = file_ids
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if assistant_metadata:
-        call_kwargs['metadata'] = assistant_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.create_assistants(**call_kwargs)
-    
-    return AssistantResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'assistant'),
-        name=getattr(response, 'name', name),
-        description=getattr(response, 'description', description),
-        model=getattr(response, 'model', model),
-        instructions=getattr(response, 'instructions', instructions),
-        tools=getattr(response, 'tools', tools),
-        created_at=getattr(response, 'created_at', None),
-        metadata=assistant_metadata or {},
-    )
+
+    response = litellm.create_assistants(**call_kwargs(
+        {'model': model, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
+        {
+            'name': name,
+            'description': description,
+            'instructions': instructions,
+            'tools': tools,
+            'file_ids': file_ids,
+            'api_key': api_key,
+            'api_base': api_base,
+            'metadata': assistant_metadata,
+        },
+        kwargs,
+    ))
+    return _to_result(response, name, description, model, instructions, tools, assistant_metadata)
 
 
 async def aassistant_create(
@@ -124,45 +129,22 @@ async def aassistant_create(
     See assistant_create() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if name:
-        call_kwargs['name'] = name
-    if description:
-        call_kwargs['description'] = description
-    if instructions:
-        call_kwargs['instructions'] = instructions
-    if tools:
-        call_kwargs['tools'] = tools
-    if file_ids:
-        call_kwargs['file_ids'] = file_ids
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if assistant_metadata:
-        call_kwargs['metadata'] = assistant_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.acreate_assistants(**call_kwargs)
-    
-    return AssistantResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'assistant'),
-        name=getattr(response, 'name', name),
-        description=getattr(response, 'description', description),
-        model=getattr(response, 'model', model),
-        instructions=getattr(response, 'instructions', instructions),
-        tools=getattr(response, 'tools', tools),
-        created_at=getattr(response, 'created_at', None),
-        metadata=assistant_metadata or {},
-    )
+
+    response = await litellm.acreate_assistants(**call_kwargs(
+        {'model': model, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
+        {
+            'name': name,
+            'description': description,
+            'instructions': instructions,
+            'tools': tools,
+            'file_ids': file_ids,
+            'api_key': api_key,
+            'api_base': api_base,
+            'metadata': assistant_metadata,
+        },
+        kwargs,
+    ))
+    return _to_result(response, name, description, model, instructions, tools, assistant_metadata)
 
 
 def assistant_list(
@@ -191,42 +173,13 @@ def assistant_list(
         List of AssistantResult objects
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-        'order': order,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if before:
-        call_kwargs['before'] = before
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.get_assistants(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(AssistantResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'assistant'),
-                name=getattr(item, 'name', None),
-                description=getattr(item, 'description', None),
-                model=getattr(item, 'model', None),
-                instructions=getattr(item, 'instructions', None),
-                tools=getattr(item, 'tools', None),
-                created_at=getattr(item, 'created_at', None),
-            ))
-    
-    return results
+
+    response = litellm.get_assistants(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider, 'limit': limit, 'order': order},
+        {'after': after, 'before': before, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]
 
 
 async def aassistant_list(
@@ -245,39 +198,10 @@ async def aassistant_list(
     See assistant_list() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-        'order': order,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if before:
-        call_kwargs['before'] = before
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.aget_assistants(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(AssistantResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'assistant'),
-                name=getattr(item, 'name', None),
-                description=getattr(item, 'description', None),
-                model=getattr(item, 'model', None),
-                instructions=getattr(item, 'instructions', None),
-                tools=getattr(item, 'tools', None),
-                created_at=getattr(item, 'created_at', None),
-            ))
-    
-    return results
+
+    response = await litellm.aget_assistants(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider, 'limit': limit, 'order': order},
+        {'after': after, 'before': before, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]

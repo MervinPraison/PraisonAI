@@ -2,7 +2,9 @@
  * Observability Types - Unified tracing interface for all observability integrations
  */
 
-export type SpanKind = 'llm' | 'tool' | 'agent' | 'workflow' | 'embedding' | 'retrieval' | 'custom';
+export type SpanKind =
+  | 'llm' | 'tool' | 'agent' | 'workflow' | 'task' | 'step' | 'handoff'
+  | 'embedding' | 'retrieval' | 'custom';
 export type SpanStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 /**
@@ -123,6 +125,9 @@ export interface ObservabilityAdapter {
    * configuration. Absent is treated as false by callers that check it.
    */
   readonly delivers?: boolean;
+
+  /** How many spans did not arrive at the backend so far, where the adapter knows. */
+  readonly failedDeliveries?: number;
   
   // Lifecycle
   initialize?(): Promise<void>;
@@ -185,7 +190,9 @@ export type ObservabilityToolName =
  */
 export interface ObservabilityToolInfo {
   name: ObservabilityToolName;
+  /** The vendor's own package. Traces are sent without it, unless `needsPackage` is set. */
   package?: string;
+  needsPackage?: boolean;
   envKey: string;
   /**
    * Additional environment variables that also satisfy this tool's credential
@@ -193,6 +200,10 @@ export interface ObservabilityToolInfo {
    * configured for readiness checks.
    */
   altEnvKeys?: string[];
+  /** What else has to be set, all of it, before anything is sent. */
+  requiredEnv?: string[];
+  /** Whether the server at this address, the first of `requiredEnv`, takes traces without a key. */
+  keyOptional?: (address: string) => boolean;
   description: string;
   /**
    * Whether traces actually reach this tool's backend. False means the adapter
@@ -217,7 +228,9 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
   langfuse: {
     name: 'langfuse',
     package: 'langfuse',
+    needsPackage: true,
     envKey: 'LANGFUSE_SECRET_KEY',
+    requiredEnv: ['LANGFUSE_PUBLIC_KEY'],
     description: 'Langfuse observability platform',
     delivers: true,
     features: { traces: true, spans: true, events: true, errors: true, metrics: true, export: true },
@@ -238,26 +251,28 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     package: 'langwatch',
     envKey: 'LANGWATCH_API_KEY',
     description: 'LangWatch monitoring',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.langwatch.ai'
   },
   arize: {
     name: 'arize',
     package: '@arizeai/openinference-core',
     envKey: 'ARIZE_API_KEY',
-    description: 'Arize AX (Phoenix)',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    requiredEnv: ['ARIZE_SPACE_ID'],
+    description: 'Arize AX',
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.arize.com'
   },
   axiom: {
     name: 'axiom',
     package: '@axiomhq/js',
     envKey: 'AXIOM_TOKEN',
+    requiredEnv: ['AXIOM_DATASET'],
     description: 'Axiom logging and analytics',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://axiom.co/docs'
   },
   braintrust: {
@@ -265,17 +280,17 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     package: 'braintrust',
     envKey: 'BRAINTRUST_API_KEY',
     description: 'Braintrust AI evaluation',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://www.braintrust.dev/docs'
   },
   helicone: {
     name: 'helicone',
     package: '@helicone/helicone',
     envKey: 'HELICONE_API_KEY',
-    description: 'Helicone observability proxy',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    description: 'Helicone observability',
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.helicone.ai'
   },
   laminar: {
@@ -283,24 +298,25 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     package: '@lmnr-ai/lmnr',
     envKey: 'LMNR_PROJECT_API_KEY',
     description: 'Laminar AI observability',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.lmnr.ai'
   },
   maxim: {
     name: 'maxim',
     package: '@maximai/maxim-js',
     envKey: 'MAXIM_API_KEY',
+    requiredEnv: ['MAXIM_LOG_REPO_ID'],
     description: 'Maxim AI testing',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.getmaxim.ai'
   },
   patronus: {
     name: 'patronus',
     package: 'patronus',
     envKey: 'PATRONUS_API_KEY',
-    description: 'Patronus AI evaluation',
+    description: 'Patronus AI evaluation (platform retired)',
     delivers: false,
     features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
     docsUrl: 'https://docs.patronus.ai'
@@ -310,17 +326,20 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     package: '@scorecard-ai/sdk',
     envKey: 'SCORECARD_API_KEY',
     description: 'Scorecard AI testing',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://docs.getscorecard.ai'
   },
   signoz: {
     name: 'signoz',
     package: '@opentelemetry/api',
-    envKey: 'SIGNOZ_ACCESS_TOKEN',
+    envKey: 'SIGNOZ_INGESTION_KEY',
+    altEnvKeys: ['SIGNOZ_ACCESS_TOKEN'],
+    requiredEnv: ['SIGNOZ_ENDPOINT'],
+    keyOptional: (address) => !/\.signoz\.cloud\b/.test(address),
     description: 'SigNoz OpenTelemetry',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://signoz.io/docs'
   },
   traceloop: {
@@ -328,17 +347,18 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     package: '@traceloop/node-server-sdk',
     envKey: 'TRACELOOP_API_KEY',
     description: 'Traceloop OpenLLMetry',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://traceloop.com/docs'
   },
   weave: {
     name: 'weave',
     package: 'weave',
     envKey: 'WANDB_API_KEY',
+    requiredEnv: ['WANDB_ENTITY', 'WANDB_PROJECT'],
     description: 'Weights & Biases Weave',
-    delivers: false,
-    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: false },
+    delivers: true,
+    features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
     docsUrl: 'https://wandb.ai/site/weave'
   },
   console: {
@@ -384,7 +404,8 @@ export function listObservabilityTools(): ObservabilityToolInfo[] {
 export function hasObservabilityToolEnvVar(name: ObservabilityToolName): boolean {
   const info = OBSERVABILITY_TOOLS[name];
   if (!info || !info.envKey) return true; // Built-in tools don't need env vars
-  if (process.env[info.envKey]) return true;
+  if (info.requiredEnv?.some(key => !process.env[key])) return false;
+  if (process.env[info.envKey] || info.keyOptional?.(process.env[info.requiredEnv?.[0] ?? ''] ?? '')) return true;
   // A vendor's legacy/alternate key name also counts as configured.
   return (info.altEnvKeys || []).some(key => !!process.env[key]);
 }

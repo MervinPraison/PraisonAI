@@ -141,3 +141,58 @@ def test_tunnel_schema_accepts_providers_and_rejects_others():
     assert GatewayServerSchema().tunnel is None
     with pytest.raises(ValidationError):
         GatewayServerSchema(tunnel="tailscale")
+
+
+def test_reload_weak_token_refused_with_tunnel_on_loopback():
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    config = GatewayConfig(
+        host="127.0.0.1", port=8765, auth_token="a-strong-token-0123456789"
+    )
+    gateway = WebSocketGateway(config=config)
+    gateway._tunnel_provider = "cloudflared"
+    with pytest.raises(ValueError):
+        gateway._check_reloaded_auth_token({"auth_token": "change-me"})
+    # Without a tunnel, loopback reload keeps the permissive rule.
+    gateway._tunnel_provider = None
+    gateway._check_reloaded_auth_token({"auth_token": "change-me"})
+
+
+@pytest.mark.asyncio
+async def test_tunnel_opens_only_after_listener_started(monkeypatch):
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    opened = []
+
+    class _FakeTunnel:
+        def __init__(self, provider, port):
+            opened.append((provider, port))
+
+        async def start(self):
+            return "https://example.trycloudflare.com"
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
+    config = GatewayConfig(
+        host="127.0.0.1", port=8765, auth_token="a-strong-token-0123456789"
+    )
+    gateway = WebSocketGateway(config=config)
+    gateway._tunnel_provider = "cloudflared"
+
+    class _Server:
+        started = False
+
+    gateway._server = _Server()
+    task = asyncio.create_task(gateway._open_tunnel_when_listening())
+    await asyncio.sleep(0.25)
+    assert opened == []  # listener not up yet: no tunnel, no public URL
+    gateway._server.started = True
+    await asyncio.wait_for(task, timeout=5)
+    assert opened == [("cloudflared", gateway._port)]
+    assert "https://example.trycloudflare.com" in gateway.config.allowed_origins

@@ -2,7 +2,8 @@ name: Parity Gate
 
 # Validates Python <-> TypeScript SDK parity on pull requests and FAILS on drift.
 #
-# Two named checks, so each kind of drift is visible in the checks list:
+# Three checks. They run in one job, because each needs only seconds of work after
+# the same setup, and each runs even if another failed, so every drift is reported:
 #   names      - the exported-name tracker (PARITY.md / FEATURE_PARITY_TRACKER.json)
 #                must be regenerated in the PR when the public surface changes.
 #   behaviour  - options accepted for parity but not yet acted on; a ratchet,
@@ -42,25 +43,13 @@ on:
 permissions:
   contents: read
 
-jobs:
-  names:
-    name: names (exported-symbol tracker up to date)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install pyyaml
-      - name: Tracker files match the sources
-        run: |
-          if ! python3 src/praisonai/scripts/generate_parity_tracker.py --check; then
-            echo "::error::Parity tracker is out of date. Run: python3 src/praisonai/scripts/generate_parity_tracker.py  and commit src/praisonai-ts/PARITY.md, FEATURE_PARITY_TRACKER.json and the Rust pair."
-            exit 1
-          fi
+concurrency:
+  group: parity-gate-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-  signatures:
-    name: signatures (constructor and method parameters)
+jobs:
+  parity:
+    name: parity (names, signatures, behaviour)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +60,23 @@ jobs:
         with:
           node-version: '22'
       - run: pip install pyyaml
+      - name: Tracker files match the sources
+        run: |
+          if ! python3 src/praisonai/scripts/generate_parity_tracker.py --check; then
+            echo "::error::Parity tracker is out of date. Run: python3 src/praisonai/scripts/generate_parity_tracker.py  and commit src/praisonai-ts/PARITY.md, FEATURE_PARITY_TRACKER.json and the Rust pair."
+            exit 1
+          fi
+      - name: The count of ignored options has not grown
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: src/praisonai
+        run: |
+          if ! python3 -m praisonai._dev.parity.behaviour --check; then
+            echo "::error::An option accepted for Python parity is not acted on, and the total grew. The name and signature gates cannot see this: they check that a parameter EXISTS. Implement the behaviour and delete its entry from src/praisonai-ts/src/utils/parity-notice.ts, then run: PYTHONPATH=src/praisonai python3 -m praisonai._dev.parity.behaviour --write"
+            exit 1
+          fi
       - name: Install the TypeScript compiler only
+        if: ${{ !cancelled() }}
         # praisonai-ts's full dependency tree is not needed (and does not
         # install cleanly); the extractor needs only the `typescript` package.
         run: |
@@ -79,28 +84,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/parity-ts" --no-audit --no-fund typescript@5.7.3
           echo "PARITY_TS_NODE_MODULES=$RUNNER_TEMP/parity-ts/node_modules" >> "$GITHUB_ENV"
       - name: Signatures match, or are waived with a reason
+        if: ${{ !cancelled() }}
         env:
           PYTHONPATH: src/praisonai
         run: |
           if ! python3 -m praisonai._dev.parity.signatures --check; then
             echo "::error::Signature parity failed. See the output above for the surface and parameter. Fix the TypeScript side, or add a waiver with a reason to src/praisonai/praisonai/_dev/parity/signatures/waivers.yaml, then run: PYTHONPATH=src/praisonai python3 -m praisonai._dev.parity.signatures --write"
-            exit 1
-          fi
-
-  behaviour:
-    name: behaviour (options accepted but not acted on)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install pyyaml
-      - name: The count of ignored options has not grown
-        env:
-          PYTHONPATH: src/praisonai
-        run: |
-          if ! python3 -m praisonai._dev.parity.behaviour --check; then
-            echo "::error::An option accepted for Python parity is not acted on, and the total grew. The name and signature gates cannot see this: they check that a parameter EXISTS. Implement the behaviour and delete its entry from src/praisonai-ts/src/utils/parity-notice.ts, then run: PYTHONPATH=src/praisonai python3 -m praisonai._dev.parity.behaviour --write"
             exit 1
           fi

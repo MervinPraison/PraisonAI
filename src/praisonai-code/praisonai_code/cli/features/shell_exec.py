@@ -207,30 +207,6 @@ def _delegate(command: str, **kwargs) -> Dict:
     return _base(command, **kwargs)
 
 
-def _kill_process_tree(proc: "subprocess.Popen") -> None:
-    """Terminate a timed-out shell and every descendant it spawned.
-
-    The child was started with ``start_new_session=True`` (POSIX), so it leads
-    its own process group; killing the group reaches backgrounded descendants
-    (``& wait``) that a plain ``proc.kill()`` would orphan and leave running.
-    Falls back to killing just the process where a process group is unavailable
-    (Windows, or a session that could not be created).
-    """
-    import signal
-
-    if os.name == "posix":
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
-            return
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-    try:
-        proc.kill()
-    except (ProcessLookupError, OSError):  # pragma: no cover - already gone
-        pass
-
-
 class _Cancelled(Exception):
     """The agent's cooperative cancellation signal fired mid-command."""
 
@@ -308,6 +284,7 @@ def _run_real_shell(
     # The model chose this command: it gets the allowlisted environment (plus
     # PRAISONAI_SHELL_ENV_ALLOWLIST names and the caller's env), never the
     # operator's keys -- contained or not.
+    from praisonaiagents.utils.process import end_process, ends_with_program
     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
     proc_env = build_subprocess_env(env)
@@ -337,13 +314,14 @@ def _run_real_shell(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",  # bytes that are not text must not hide a timeout
             **popen_kwargs,
         )
         try:
-            out, err = _communicate(proc, timeout)
+            with ends_with_program(proc):
+                out, err = _communicate(proc, timeout)
         except _Cancelled:
-            _kill_process_tree(proc)
-            out, err = proc.communicate()
+            out, err = end_process(proc)
             return {
                 "command": command,
                 "stdout": _cap(out or ""),
@@ -354,8 +332,7 @@ def _run_real_shell(
                 "sandbox": backend,
             }
         except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
-            out, err = proc.communicate()
+            out, err = end_process(proc)
             return {
                 "command": command,
                 "stdout": _cap(out or ""),
@@ -365,6 +342,9 @@ def _run_real_shell(
                 "error": f"Command timed out after {timeout}s",
                 "sandbox": backend,
             }
+        except (KeyboardInterrupt, SystemExit):  # Ctrl-C reaches only this program
+            end_process(proc)
+            raise
     except OSError as exc:
         return _refusal(command, "", f"Failed to start shell: {exc}")
     finally:
@@ -417,18 +397,26 @@ def _real_shell(
 _real_shell.__name__ = "execute_command"
 
 
-def _approved_real_shell(*args, **kwargs):
+def _approved_real_shell(command, cwd, timeout, env, max_output_size, **settings):
     """Lazily wrap :func:`_real_shell` in ``require_approval`` on first use.
 
     Fails closed: if the approval machinery cannot be imported, the real shell
-    does not run.
+    does not run. *settings* come from the operator, not from the call, so a
+    user who approved the call is not asked a second time because of them.
     """
     global _APPROVED_REAL_SHELL
     if _APPROVED_REAL_SHELL is None:
         from praisonaiagents.approval import require_approval
 
         _APPROVED_REAL_SHELL = require_approval(risk_level="critical")(_real_shell)
-    return _APPROVED_REAL_SHELL(*args, **kwargs)
+
+    from praisonaiagents.approval import get_approval_registry
+
+    registry = get_approval_registry()
+    call = {"command": command, "cwd": cwd, "timeout": timeout, "env": env, "max_output_size": max_output_size}
+    if registry.is_already_approved("execute_command", call):
+        registry.mark_approved("execute_command", {**call, **settings}, scope_id=registry._active_scope.get(None))
+    return _APPROVED_REAL_SHELL(**call, **settings)
 
 
 _APPROVED_REAL_SHELL = None

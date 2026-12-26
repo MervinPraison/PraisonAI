@@ -5,6 +5,8 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 /**
  * Transport message
@@ -49,10 +51,12 @@ export class WebSocketTransport implements MCPTransport {
     private messageHandler?: (message: TransportMessage) => void;
     private errorHandler?: (error: Error) => void;
     private pendingRequests: Map<string, { resolve: Function; reject: Function }>;
+    private declare readonly apiKey?: string;
 
-    constructor(url: string) {
+    constructor(url: string, apiKey?: string) {
         this.url = url;
         this.pendingRequests = new Map();
+        setHidden(this, { apiKey, ws: null });
     }
 
     isConnected(): boolean {
@@ -62,15 +66,11 @@ export class WebSocketTransport implements MCPTransport {
     async connect(): Promise<void> {
         if (this.connected) return;
 
-        // Lazy load ws (optional dependency)
         // @ts-ignore - optional dependency may not have types
-        const wsModule = await import('ws').catch(() => null);
-        if (!wsModule) {
-            throw new Error('WebSocket transport requires ws package. Run: npm install ws');
-        }
+        const wsModule: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The MCP WebSocket transport' });
         const WebSocket = wsModule.default;
 
-        const socket = new WebSocket(this.url);
+        const socket = new WebSocket(this.url, this.apiKey ? { headers: { Authorization: `Bearer ${this.apiKey}` } } : undefined);
         this.ws = socket;
 
         await new Promise<void>((resolve, reject) => {
@@ -133,6 +133,11 @@ export class WebSocketTransport implements MCPTransport {
         if (!this.connected || !this.ws) {
             throw new Error('Not connected');
         }
+        // Neither a notification nor an answer to the server gets an answer.
+        if (!message.method || (message.id === undefined && message.method.startsWith('notifications/'))) {
+            this.ws.send(JSON.stringify(message));
+            return undefined as unknown as TransportMessage;
+        }
 
         const id = message.id ?? randomUUID();
         const msg = { ...message, id };
@@ -181,19 +186,20 @@ export class SSETransport implements MCPTransport {
         const EventSourceClass = typeof EventSource !== 'undefined'
             ? EventSource
             // @ts-ignore - optional dependency
-            : (await import('eventsource').catch(() => null))?.default;
-
-        if (!EventSourceClass) {
-            throw new Error('SSE transport requires eventsource package in Node.js. Run: npm install eventsource');
-        }
+            : await optionalImport<any>('eventsource', () => import('eventsource'), { neededBy: 'The MCP SSE transport' })
+                .then((mod) => mod.EventSource ?? mod.default);
 
         const headers: Record<string, string> = {};
         if (this.apiKey) {
             headers['Authorization'] = `Bearer ${this.apiKey}`;
         }
 
+        // eventsource 2 reads `headers`; version 3 and later take them through `fetch`.
         // @ts-ignore - compatible API
-        this.eventSource = new EventSourceClass(this.url, { headers } as any);
+        this.eventSource = new EventSourceClass(this.url, {
+            headers,
+            fetch: (url: any, init: any) => fetch(url, { ...init, headers: { ...init?.headers, ...headers } }),
+        } as any);
 
         await new Promise<void>((resolve, reject) => {
             this.eventSource.onopen = () => {
@@ -330,7 +336,7 @@ export function createTransport(
 ): MCPTransport {
     switch (type) {
         case 'websocket':
-            return new WebSocketTransport(url);
+            return new WebSocketTransport(url, options?.apiKey);
         case 'sse':
             return new SSETransport(url, options?.apiKey);
         case 'http-stream':

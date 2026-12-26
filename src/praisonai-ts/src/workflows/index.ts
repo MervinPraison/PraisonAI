@@ -3,14 +3,31 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { Loop } from './loop';
-import { Repeat } from './repeat';
+import { timerDelay } from '../utils/timers';
+import { ranOutOfTime } from '../agent/features/turn-end';
+import { Loop, type LoopConfig } from './loop';
+import {
+  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite,
+  runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
+} from './loop-scope';
+import { throwIfCancelled, untilAborted } from '../agent/cancelled';
+import { answerOf } from '../agent/engine/task-output';
+import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
+import { linkAbortSignal } from '../utils/abort-link';
+import { streamRun } from '../utils/event-stream';
+import { expectAbort } from '../utils/log-once';
+import type { FlowEvent, FlowHistoryEntry, FlowHooks, FlowResult } from './flow-run';
+import type { WorkflowGraph } from './flow-graph';
+import { agentStepPrompt, flowCondition, inputPrompt, textOf, withChoice, withItem } from './step-prompt';
+import { Repeat, type RepeatConfig } from './repeat';
+import { tracedStep } from './step-trace';
+import { traced } from '../trace/active';
 import {
   If, Parallel, Route, Include,
-  MAX_NESTING_DEPTH, DEFAULT_MAX_PARALLEL_WORKERS,
-  WorkflowStepError, NestingDepthError, evaluateWorkflowCondition, substituteWorkflowVariables,
+  MAX_NESTING_DEPTH,
+  WorkflowStepError, NestingDepthError, substituteWorkflowVariables,
   getRecipeResolver, isControlFlowPattern,
-  type FlowStep, type AgentLikeStep, type IncludableWorkflow, type ParallelBranchError,
+  type FlowStep, type AgentLikeStep, type IncludableWorkflow, type ParallelBranchError, type ParallelOnFailure,
 } from './patterns';
 
 // Re-export Loop and Repeat classes (Python-parity workflow patterns)
@@ -30,6 +47,9 @@ export {
   type ParallelOnFailure, type ParallelBranchError,
 } from './patterns';
 
+export type { FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult } from './flow-run';
+export type { WorkflowGraph, WorkflowGraphEdge, WorkflowGraphNode } from './flow-graph';
+
 export type StepStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface StepResult<T = any> {
@@ -37,6 +57,8 @@ export interface StepResult<T = any> {
   stepName: string;
   status: StepStatus;
   output?: T;
+  /** The checked answer of a `Task({ description, agent, output: schema })`, whose `output` is the text. */
+  value?: any;
   error?: Error;
   duration: number;
   startedAt: number;
@@ -49,7 +71,10 @@ export interface WorkflowContext {
   metadata: Record<string, any>;
   /** The original input handed to `AgentFlow.run()` (Python: WorkflowContext.input). */
   input?: any;
-  get<T = any>(stepName: string): T | undefined;
+  /** Aborts when the run is cancelled. Pass it to what a step waits for, such as `fetch`. */
+  signal?: AbortSignal;
+  /** The output of the step with that name, else the variable with that name. In a YAML file, the name of an agent gives its last answer. */
+  get<T = any>(name: string): T | undefined;
   set(key: string, value: any): void;
 }
 
@@ -76,8 +101,10 @@ export interface StepContextConfig {
 export interface StepOutputConfig {
   /** Store output in this context variable */
   outputVariable?: string;
-  /** Write output to file */
+  /** Write the output to this file, inside the project folder. `{{name}}` in the path is filled in. */
   outputFile?: string;
+  /** Make the folder of `outputFile` when it does not exist. */
+  createDirectory?: boolean;
   /** Parse output as JSON */
   outputJson?: boolean;
   /** Transform output before storing */
@@ -104,11 +131,11 @@ export interface StepExecutionConfig {
  * Routing configuration - controls workflow branching
  */
 export interface StepRoutingConfig {
-  /** Next step(s) to execute (overrides default sequential flow) */
+  /** Name of the step to go to instead of the one after this; the flow carries on from there. Of several names, the first is taken (as in Python). */
   nextSteps?: string | string[];
   /** Condition for branching */
   branchCondition?: (output: any, context: WorkflowContext) => string | string[] | null;
-  /** Skip to step if condition met */
+  /** The step to go to when nothing above chose one */
   skipTo?: string;
   /** Early exit condition */
   exitIf?: (output: any, context: WorkflowContext) => boolean;
@@ -117,7 +144,9 @@ export interface StepRoutingConfig {
 export interface TaskConfig<TInput = any, TOutput = any> {
   name: string;
   execute: StepFunction<TInput, TOutput>;
-  condition?: (context: WorkflowContext) => boolean;
+  /** `false` skips the step. `input` is what the step would be given. */
+  condition?: (context: WorkflowContext, input?: any) => boolean;
+  /** What a failure does once `maxRetries` is used up: `skip` goes on with the next step. `fail` does not retry. */
   onError?: 'fail' | 'skip' | 'retry';
   maxRetries?: number;
   timeout?: number;
@@ -135,7 +164,7 @@ export class Task<TInput = any, TOutput = any> {
   readonly id: string;
   readonly name: string;
   readonly execute: StepFunction<TInput, TOutput>;
-  readonly condition?: (context: WorkflowContext) => boolean;
+  readonly condition?: (context: WorkflowContext, input?: any) => boolean;
   readonly onError: 'fail' | 'skip' | 'retry';
   readonly maxRetries: number;
   readonly timeout?: number;
@@ -166,6 +195,9 @@ export class Task<TInput = any, TOutput = any> {
   private getInputFromContext(defaultInput: TInput, context: WorkflowContext): TInput {
     if (!this.contextConfig) return defaultInput;
 
+    // Inject additional context
+    for (const [key, value] of Object.entries(this.contextConfig.inject ?? {})) context.set(key, value);
+
     // Handle contextFrom
     if (this.contextConfig.contextFrom) {
       const sources = Array.isArray(this.contextConfig.contextFrom)
@@ -187,20 +219,13 @@ export class Task<TInput = any, TOutput = any> {
       return Object.keys(combined).length > 0 ? combined : defaultInput;
     }
 
-    // Inject additional context
-    if (this.contextConfig.inject) {
-      for (const [key, value] of Object.entries(this.contextConfig.inject)) {
-        context.set(key, value);
-      }
-    }
-
     return defaultInput;
   }
 
   /**
    * Store output based on output configuration
    */
-  private storeOutput(output: TOutput, context: WorkflowContext): TOutput {
+  private async storeOutput(output: TOutput, context: WorkflowContext): Promise<TOutput> {
     if (!this.outputConfig) return output;
 
     let finalOutput = output;
@@ -222,6 +247,11 @@ export class Task<TInput = any, TOutput = any> {
     // Store in context variable
     if (this.outputConfig.outputVariable) {
       context.set(this.outputConfig.outputVariable, finalOutput);
+    }
+
+    if (this.outputConfig.outputFile) {
+      const { saveStepOutput } = await import('./step-file');
+      await saveStepOutput(this.name, this.outputConfig, finalOutput, context);
     }
 
     return finalOutput;
@@ -253,14 +283,14 @@ export class Task<TInput = any, TOutput = any> {
         : [this.routingConfig.nextSteps];
     }
 
-    return null;
+    return this.routingConfig.skipTo ? [this.routingConfig.skipTo] : null;
   }
 
   async run(input: TInput, context: WorkflowContext): Promise<StepResult<TOutput>> {
     const startedAt = Date.now();
 
     // Check condition
-    if (this.condition && !this.condition(context)) {
+    if (this.condition && !this.condition(context, input)) {
       return {
         stepId: this.id,
         stepName: this.name,
@@ -293,13 +323,14 @@ export class Task<TInput = any, TOutput = any> {
             : true;
 
           if (!isQualityOk && this.executionConfig.rerun && attempts <= maxAttempts) {
-            if (retryDelay > 0) await this.delay(retryDelay);
+            noteRetry(context, attempts, 'the quality check did not pass');
+            if (retryDelay > 0) await pause(retryDelay, context.signal);
             continue; // Rerun
           }
         }
 
         // Store output according to configuration
-        const finalOutput = this.storeOutput(output, context);
+        const finalOutput = await this.storeOutput(output, context);
         const completedAt = Date.now();
 
         return {
@@ -314,7 +345,7 @@ export class Task<TInput = any, TOutput = any> {
       } catch (error: any) {
         lastError = error;
 
-        if (this.onError === 'skip') {
+        if (this.onError === 'skip' && (attempts > maxAttempts || ranOutOfTime(error)) && !context.signal?.aborted) {
           return {
             stepId: this.id,
             stepName: this.name,
@@ -326,11 +357,13 @@ export class Task<TInput = any, TOutput = any> {
           };
         }
 
-        if (this.onError !== 'retry' || attempts > maxAttempts) {
+        // An agent that ran out of its own time is not run a second time.
+        if (this.onError === 'fail' || attempts > maxAttempts || ranOutOfTime(error) || context.signal?.aborted) {
           break;
         }
 
-        if (retryDelay > 0) await this.delay(retryDelay);
+        noteRetry(context, attempts, error instanceof Error ? error.message : String(error));
+        if (retryDelay > 0) await pause(retryDelay, context.signal);
       }
     }
 
@@ -345,25 +378,23 @@ export class Task<TInput = any, TOutput = any> {
     };
   }
 
-  private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
   private async executeWithTimeout(input: TInput, context: WorkflowContext): Promise<TOutput> {
     if (!this.timeout) {
       return this.execute(input, context);
     }
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const link = linkAbortSignal(context.signal);
+    const late = () => {
+      const error = new Error(`Step ${this.name} timed out after ${this.timeout}ms`);
+      expectAbort(error);
+      // Once the step has failed with this error, what is still at work in it stops.
+      queueMicrotask(() => link.abort(error));
+      return error;
+    };
     try {
-      return await Promise.race([
-        this.execute(input, context),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), this.timeout);
-        }),
-      ]);
+      return await withinTime(Promise.resolve(this.execute(input, withStepSignal(context, link.signal))), this.timeout, late);
     } finally {
-      clearTimeout(timer);
+      link.unlink();
     }
   }
 }
@@ -375,18 +406,19 @@ function createContext(workflowId: string): WorkflowContext {
   const stepResults = new Map<string, StepResult>();
   const metadata: Record<string, any> = {};
 
-  return {
+  const context: WorkflowContext = {
     workflowId,
     stepResults,
     metadata,
-    get<T = any>(stepName: string): T | undefined {
-      const result = stepResults.get(stepName);
-      return result?.output as T | undefined;
+    get<T = any>(name: string): T | undefined {
+      return valueOf<T>(context, name);
     },
     set(key: string, value: any): void {
       metadata[key] = value;
+      noteWrite(context, key);
     },
   };
+  return context;
 }
 
 /**
@@ -395,6 +427,10 @@ function createContext(workflowId: string): WorkflowContext {
 export interface AgentFlowRunOptions {
   /** Seed values for `context.metadata` (Python: Workflow.variables). */
   variables?: Record<string, any>;
+  /** The same as `variables`, which wins when both name a value. */
+  metadata?: Record<string, any>;
+  /** Cancels the run when it aborts: `run()` rejects and the agents at work stop. */
+  signal?: AbortSignal;
   /**
    * Recipes/workflows already on the include stack. Set automatically when a
    * workflow is run through an `Include` step so circular includes are caught
@@ -411,6 +447,19 @@ export interface AgentFlowConfig {
   description?: string;
   steps?: FlowStep[];
   variables?: Record<string, any>;
+  /** What the flow works on when `run()` is called without an input (Python: `Workflow.default_input`). */
+  defaultInput?: any;
+  /** Called as the flow and each of its steps start, end or fail (Python: `hooks`). */
+  hooks?: WorkflowHooksConfig;
+  /** Keep a record of every step of the last run for `getHistory()` (Python: `history`). */
+  history?: boolean;
+}
+
+/** What {@link AgentFlow} keeps of a run while it works. */
+interface RunRecord {
+  results: StepResult[];
+  /** What stopped the flow before its last step. */
+  failure?: unknown;
 }
 
 /** Outcome of executing one step (leaf or pattern) inside a run. */
@@ -421,6 +470,8 @@ interface NestedStepResult {
   results: StepResult[];
   /** The workflow must halt after this step (Python: on_error="stop"). */
   stop: boolean;
+  /** It halts only because an agent gave no answer, which a `partial_ok` block may contain (Python: `no_output_stop`). */
+  agentFailed?: boolean;
   /** A leaf was skipped: keep feeding the previous value forward. */
   passthrough: boolean;
   /** First error raised by a step in this subtree, if any. */
@@ -432,6 +483,8 @@ interface RunState {
   originalInput: any;
   /** Recipe names / workflow objects currently being included (cycle detection). */
   visitedIncludes: Set<unknown>;
+  /** Position of the step at work among the flow's own steps. */
+  position: number;
 }
 
 /**
@@ -472,6 +525,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
   readonly description: string;
   /** Default variables seeded into `context.metadata` on every run. */
   readonly variables: Record<string, any>;
+  /** What the flow works on when `run()` is called without an input. */
+  readonly defaultInput?: any;
+  private readonly hooks?: WorkflowHooksConfig;
+  private readonly keepsHistory: boolean = false;
+  private lastHistory: FlowHistoryEntry[] = [];
   private steps: FlowStep[] = [];
 
   constructor(nameOrConfig: string | AgentFlowConfig = 'AgentFlow') {
@@ -484,6 +542,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
       this.name = nameOrConfig.name ?? 'AgentFlow';
       this.description = nameOrConfig.description ?? '';
       this.variables = { ...(nameOrConfig.variables ?? {}) };
+      this.defaultInput = nameOrConfig.defaultInput;
+      this.hooks = nameOrConfig.hooks;
+      this.keepsHistory = nameOrConfig.history ?? false;
       for (const step of nameOrConfig.steps ?? []) {
         this.addStep(step);
       }
@@ -494,7 +555,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
    * Add a step to the workflow.
    *
    * Accepts a `TaskConfig` (wrapped in a `Task`), a ready `Task`, a function,
-   * an agent, or any control-flow pattern (`If`, `Parallel`, `Route`,
+   * an agent, a `Task({ description, agent })`, or any control-flow pattern (`If`, `Parallel`, `Route`,
    * `Include`, `Loop`, `Repeat`).
    */
   addStep<TStepInput = any, TStepOutput = any>(config: TaskConfig<TStepInput, TStepOutput>): this;
@@ -534,6 +595,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (candidate === null || typeof candidate !== 'object') return false;
     return (
       candidate instanceof Task ||
+      isTeamTask(candidate) ||
       candidate instanceof Loop ||
       candidate instanceof Repeat ||
       isControlFlowPattern(candidate) ||
@@ -567,57 +629,198 @@ export class AgentFlow<TInput = any, TOutput = any> {
    *
    * await workflow.run("AI in 2025");
    * ```
+   *
+   * `{{name}}` in the task is replaced by the flow's variable (or the output of the
+   * step) with that name, `{{input}}` by what the flow was started with, and
+   * `{{previous_output}}` by the output of the step before. Without the last one,
+   * that output is added at the end.
    */
   agent(agentInstance: { chat: (prompt: string) => Promise<string>; name?: string }, task?: string): this {
     const agentName = (agentInstance as any).name || 'Agent';
     const stepName = task ? `${agentName}: ${task.slice(0, 30)}...` : agentName;
 
-    return this.addStep({
+    const step = new Task({
       name: stepName,
       execute: async (input: any, context: WorkflowContext) => {
         // Build prompt from task and previous step output
-        const prompt = task
-          ? `${task}\n\nInput: ${typeof input === 'string' ? input : JSON.stringify(input)}`
-          : typeof input === 'string' ? input : JSON.stringify(input);
+        const prompt = task ? agentStepPrompt(task, input, context) : textOf(input);
 
-        return agentInstance.chat(prompt);
+        return chatInScope(agentInstance, prompt, context);
       }
     });
+    noteStepAgent(step, agentInstance);
+    return this.addStep(step);
   }
 
   /**
    * Run the workflow
    */
   async run(
-    input: TInput,
+    input?: TInput,
     options: AgentFlowRunOptions = {}
   ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
-    const context = createContext(this.id);
-    context.input = input;
-    Object.assign(context.metadata, this.variables, options.variables ?? {});
+    return this.runOnce(input, options, { results: [] });
+  }
 
-    const results: StepResult[] = [];
-    const state: RunState = { originalInput: input, visitedIncludes: options.includeChain ?? new Set() };
+  /** The same as {@link run} (Python: `start`). */
+  async start(
+    input?: TInput,
+    options: AgentFlowRunOptions = {}
+  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+    return this.run(input, options);
+  }
+
+  /**
+   * Run the workflow and watch it work: each {@link FlowEvent} says which step it
+   * belongs to, also what the agents say and the tools they call. The last event is
+   * `finish` or `error` and carries the {@link FlowResult}. Breaking out of the loop,
+   * or `options.signal`, stops the run.
+   *
+   * @example
+   * ```typescript
+   * for await (const event of flow.streamEvents('AI in 2025')) {
+   *   if (event.type === 'step_start') console.log(`\n${event.step}`);
+   *   else if (event.type === 'text') process.stdout.write(event.delta);
+   *   else if (event.type === 'error') console.error(event.error.message);
+   * }
+   * ```
+   */
+  streamEvents(input?: TInput, options: AgentFlowRunOptions = {}): AsyncIterable<FlowEvent> {
+    return streamRun<FlowEvent>(options.signal, async (emit, signal) => {
+      const record: RunRecord = { results: [] };
+      let output: any;
+      try {
+        ({ output } = await this.runOnce(input, { ...options, signal }, record, emit));
+      } catch (error) {
+        record.failure = error ?? new Error('The workflow failed');
+      }
+      const { results, failure } = record;
+      if (failure === undefined) {
+        return emit({ type: 'finish', text: textOf(output), result: { status: 'completed', output, results } });
+      }
+      const error = toError(failure);
+      const result: FlowResult = { status: signal.aborted ? 'cancelled' : 'failed', output: undefined, results, error: error.message };
+      emit({ type: 'error', error, result });
+    });
+  }
+
+  /**
+   * The steps of the last run, in the order they ended, when the flow was made with
+   * `history: true`; otherwise empty (Python: `get_history`).
+   */
+  getHistory(): FlowHistoryEntry[] {
+    return this.lastHistory.map((entry) => ({ ...entry }));
+  }
+
+  /** The steps of the flow as a Mermaid flowchart, without running it (Python: `to_mermaid`). */
+  async toMermaid(): Promise<string> {
+    const { flowToMermaid } = await import('./flow-graph');
+    return flowToMermaid(this.name, this.steps);
+  }
+
+  /** The steps of the flow as nodes and edges, as plain data, without running it (Python: `to_graph`). */
+  async toGraph(): Promise<WorkflowGraph> {
+    const { flowToGraph } = await import('./flow-graph');
+    return flowToGraph(this.name, this.steps);
+  }
+
+  private async runOnce(
+    given: TInput | undefined,
+    options: AgentFlowRunOptions,
+    record: RunRecord,
+    emit?: (event: FlowEvent) => void
+  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+    const input = (given === undefined || (given as unknown) === '' ? this.defaultInput ?? given : given) as TInput;
+    const link = options.signal && linkAbortSignal(options.signal);
+    try {
+      return await traced('workflow', this.name, () => ({
+        input,
+        outcome: ({ output, results }) => ({ output, failed: results[results.length - 1]?.status === 'failed' }),
+      }), () => untilAborted(this.runSteps(input, options, link?.signal, record, emit), link?.signal));
+    } finally {
+      link?.unlink();
+    }
+  }
+
+  private async runSteps(
+    input: TInput,
+    options: AgentFlowRunOptions,
+    signal: AbortSignal | undefined,
+    record: RunRecord,
+    emit?: (event: FlowEvent) => void
+  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+    throwIfCancelled(signal);
+    const context = createContext(this.id);
+    if (signal) context.signal = signal;
+    shareFork(options, context);
+    context.input = input;
+    Object.assign(context.metadata, this.variables, options.metadata, options.variables);
+
+    const hooks = emit || this.hooks || this.keepsHistory ? await this.watch(context, emit) : undefined;
+    await hooks?.started(input);
+    try {
+      const output = await this.runEach(input, context, options, record);
+      await (record.failure === undefined ? hooks?.completed({ output, results: record.results }) : hooks?.failed(toError(record.failure)));
+      return { output, results: record.results, context };
+    } catch (error) {
+      await hooks?.failed(toError(error));
+      throw error;
+    }
+  }
+
+  /** Report the steps of a run to its reader, the `hooks` and the history, besides what already watches it. */
+  private async watch(context: WorkflowContext, emit?: (event: FlowEvent) => void): Promise<FlowHooks | undefined> {
+    const { FlowHooks, historyObserver, streamObserver } = await import('./flow-run');
+    const outer = watchOf(context);
+    const hooks = this.hooks && new FlowHooks(this.hooks, {
+      id: this.id, name: this.name, steps: this.steps.map((step, i) => (step as { name?: string }).name || `step_${i + 1}`),
+    });
+    const observers = [...(outer?.observers ?? [])];
+    if (hooks) observers.push(hooks);
+    if (this.keepsHistory) observers.push(historyObserver(this.lastHistory = []));
+    if (emit) observers.push(streamObserver(emit));
+    setWatch(context, { observers, emit: emit ?? outer?.emit, steps: outer?.steps ?? { count: 0 } });
+    return hooks;
+  }
+
+  private async runEach(
+    input: TInput, context: WorkflowContext, options: AgentFlowRunOptions, record: RunRecord
+  ): Promise<TOutput | undefined> {
+    const state: RunState = { originalInput: input, visitedIncludes: options.includeChain ?? new Set(), position: 0 };
     let currentInput: any = input;
     let lastOutput: any = undefined;
+    let jumps = 0;
 
     for (let i = 0; i < this.steps.length; i++) {
+      state.position = i;
       const outcome = await this.executeStep(this.steps[i], currentInput, context, 0, i, state);
-      results.push(...outcome.results);
+      record.results.push(...outcome.results);
 
       if (outcome.stop) {
-        return { output: undefined, results, context };
+        record.failure = outcome.error ?? new Error('A step stopped the workflow');
+        return undefined;
       }
 
-      if (outcome.passthrough) {
-        lastOutput = undefined;
-      } else {
+      if (!outcome.passthrough) {
         currentInput = outcome.output;
         lastOutput = outcome.output;
+        const step = this.steps[i];
+        const next = step instanceof Task ? step.getNextSteps(outcome.output, context) : null;
+        if (next?.length === 0) break;
+        if (next) {
+          i = this.positionOf(next[0], (step as Task).name) - 1;
+          if (++jumps > MAX_JUMPS) throw new Error(`The steps of the workflow lead back to '${next[0]}' without an end`);
+        }
       }
     }
 
-    return { output: lastOutput as TOutput | undefined, results, context };
+    return lastOutput;
+  }
+
+  private positionOf(name: string, from: string): number {
+    const position = this.steps.findIndex((step) => (step as { name?: string }).name === name);
+    if (position === -1) throw new Error(`Step '${from}' leads to '${name}', which is not a step of this workflow`);
+    return position;
   }
 
   /**
@@ -635,7 +838,18 @@ export class AgentFlow<TInput = any, TOutput = any> {
    * Execute one step at a given nesting depth. Patterns recurse with depth + 1;
    * anything deeper than MAX_NESTING_DEPTH throws (Python parity).
    */
-  private async executeStep(
+  private executeStep(
+    step: FlowStep,
+    input: any,
+    context: WorkflowContext,
+    depth: number,
+    index: number,
+    state: RunState
+  ): Promise<NestedStepResult> {
+    return tracedStep(step, index, () => this.executeStepUntraced(step, input, context, depth, index, state));
+  }
+
+  private async executeStepUntraced(
     step: FlowStep,
     input: any,
     context: WorkflowContext,
@@ -646,6 +860,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (depth > MAX_NESTING_DEPTH) {
       throw new NestingDepthError();
     }
+    throwIfCancelled(context.signal);
 
     if (step instanceof Route) return this.executeRoute(step, input, context, depth, state);
     if (step instanceof Parallel) return this.executeParallel(step, input, context, depth, state);
@@ -654,7 +869,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (step instanceof Loop) return this.executeLoop(step, input, context, depth, state);
     if (step instanceof Repeat) return this.executeRepeat(step, input, context, depth, state);
 
-    return this.executeLeaf(step, input, context, index);
+    return this.executeLeaf(step, input, context, index, state);
   }
 
   /** Run `steps` one after another, chaining outputs. Stops at the first `stop`. */
@@ -675,7 +890,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       if (error === undefined && outcome.error !== undefined) error = outcome.error;
       if (!outcome.passthrough) current = outcome.output;
       if (outcome.stop) {
-        return { output: current, results, stop: true, passthrough: false, error };
+        return { output: current, results, stop: true, agentFailed: outcome.agentFailed, passthrough: false, error };
       }
     }
 
@@ -687,17 +902,27 @@ export class AgentFlow<TInput = any, TOutput = any> {
     step: FlowStep,
     input: any,
     context: WorkflowContext,
-    index: number
+    index: number,
+    state: RunState
   ): Promise<NestedStepResult> {
-    const task = this.normalizeLeaf(step, index);
-    const result = await task.run(input, context);
-    context.stepResults.set(task.name, result);
+    let checked: { value: unknown } | undefined;
+    const task = this.normalizeLeaf(step, index, (value) => { checked = { value }; });
+    const place = { index: state.position, total: this.steps.length, input };
+    const result = await watchedStep(context, place, task.name, agentOfStep(step), async () => {
+      const ended = await task.run(input, context);
+      if (ended.status === 'completed') Object.assign(ended, checked);
+      return isTeamTask(step) ? answerOf(step, ended) : ended;
+    });
+    // What a cancelled agent said so far is not the output of the step.
+    throwIfCancelled(context.signal);
+    keepResult(context, task, result);
 
     if (result.status === 'failed') {
       return {
         output: undefined,
         results: [result],
         stop: true,
+        agentFailed: agentOfStep(step) !== undefined,
         passthrough: false,
         error: result.error ?? new Error(`Step ${task.name} failed`),
       };
@@ -711,8 +936,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return { output: result.output, results: [result], stop: false, passthrough: false };
   }
 
-  private normalizeLeaf(step: FlowStep, index: number): Task {
+  private normalizeLeaf(step: FlowStep, index: number, onValue: (value: unknown) => void): Task {
     if (step instanceof Task) return step;
+
+    if (isTeamTask(step)) {
+      return new Task({
+        name: step.name || `task_${index + 1}`,
+        execute: async (input: any, context) => (await import('./team-task-step')).runTeamTask(step, input, context, onValue),
+        onError: step.onError === 'continue' || step.skipOnFailure ? 'skip' : 'fail',
+      });
+    }
 
     if (typeof step === 'function') {
       const fn = step as StepFunction;
@@ -723,25 +956,12 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const agent = step as AgentLikeStep;
       return new Task({
         name: agent.name || `agent_${index + 1}`,
-        execute: async (input: any) =>
-          agent.chat(typeof input === 'string' ? input : JSON.stringify(input)),
+        execute: async (input: any, context) => chatInScope(agent, inputPrompt(input, context), context),
       });
     }
 
     // Nested pattern branches are not validated by addStep(), so guard here too.
     throw new Error(`Unsupported workflow step at index ${index}: ${describeStep(step)}`);
-  }
-
-  /** Variables visible to `If` conditions: step outputs by name, then metadata, then the specials. */
-  private conditionVariables(context: WorkflowContext, previousOutput: any, state: RunState): Record<string, any> {
-    const variables: Record<string, any> = {};
-    for (const [name, result] of context.stepResults) {
-      if (result.output !== undefined) variables[name] = result.output;
-    }
-    Object.assign(variables, context.metadata);
-    variables['previous_output'] = previousOutput;
-    variables['input'] = state.originalInput;
-    return variables;
   }
 
   /** Python: _execute_route */
@@ -752,19 +972,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
     depth: number,
     state: RunState
   ): Promise<NestedStepResult> {
-    const prevLower = previousOutput ? String(previousOutput).toLowerCase() : '';
-    let matched: FlowStep[] | null = null;
+    const key = routeKey(Object.keys(route.routes), previousOutput ? textOf(previousOutput).toLowerCase() : '');
+    const matched = key === undefined ? route.default : route.routes[key];
 
-    for (const key of Object.keys(route.routes)) {
-      if (key === 'default') continue;
-      const pattern = new RegExp(`\\b${escapeRegExp(key.toLowerCase())}\\b`);
-      if (pattern.test(prevLower)) {
-        matched = route.routes[key];
-        break;
-      }
-    }
-
-    return this.executeSequence(matched ?? route.default ?? [], previousOutput, context, depth + 1, state);
+    return withChoice(previousOutput, context, () => this.executeSequence(matched ?? [], previousOutput, context, depth + 1, state));
   }
 
   /** Python: _execute_if */
@@ -775,10 +986,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
     depth: number,
     state: RunState
   ): Promise<NestedStepResult> {
-    const variables = this.conditionVariables(context, previousOutput, state);
-    const conditionResult = evaluateWorkflowCondition(ifStep.condition, variables, previousOutput);
-    const branch = conditionResult ? ifStep.thenSteps : ifStep.elseSteps;
-    return this.executeSequence(branch, previousOutput, context, depth + 1, state);
+    const branch = flowCondition(ifStep.condition, context, previousOutput) ? ifStep.thenSteps : ifStep.elseSteps;
+    const run = () => this.executeSequence(branch, previousOutput, context, depth + 1, state);
+    return /previous_output/.test(ifStep.condition) ? withChoice(previousOutput, context, run) : run();
   }
 
   /** Python: _execute_parallel */
@@ -794,6 +1004,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const workers = effectiveWorkers(parallelStep.maxWorkers, total);
 
     const branchOutcomes: Array<NestedStepResult | undefined> = new Array(total);
+    const shared = sharedAgents(branches);
+    const scopes = branches.map(() => forkContext(context, shared));
+    // The branches at work stop when the block gives up on them.
+    const link = parallelStep.onFailure === 'fail_fast' || parallelStep.timeout !== null ? linkAbortSignal(context.signal) : undefined;
+    if (link) for (const scope of scopes) scope.signal = link.signal;
     const errors: ParallelBranchError[] = [];
     let stop = false;
     let aborted = false;
@@ -803,9 +1018,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
       let outcome: NestedStepResult | undefined;
       let branchError: unknown = undefined;
       try {
-        outcome = await this.executeStep(branches[idx], previousOutput, context, depth + 1, idx, state);
+        outcome = await this.executeStep(branches[idx], previousOutput, scopes[idx], depth + 1, idx, state);
         branchError = outcome.error;
-        if (outcome.stop) stop = true;
+        if (outcome.stop && !outcome.agentFailed) stop = true;
       } catch (e) {
         // The nesting guard is structural, not a branch failure: always abort.
         if (e instanceof NestingDepthError) throw e;
@@ -840,7 +1055,29 @@ export class AgentFlow<TInput = any, TOutput = any> {
       }
     };
 
-    await Promise.all(Array.from({ length: workers }, () => worker()));
+    const work = Promise.all(Array.from({ length: workers }, () => worker()));
+    try {
+      await (parallelStep.timeout === null ? work : withinTime(work, parallelStep.timeout, () => {
+        const running = Array.from({ length: next }, (_, idx) => idx)
+          .filter((idx) => !branchOutcomes[idx] && !errors.some(({ step }) => step === idx));
+        const timedOut = new Error('timeout');
+        return new WorkflowStepError(
+          `${total - next + running.length} parallel branch(es) timed out after ${parallelStep.timeout}ms`, timedOut,
+          [...running, ...Array.from({ length: total - next }, (_, n) => next + n)].map((step) => ({ step, error: timedOut })));
+      }));
+    } catch (error) {
+      aborted = true;
+      if (link) {
+        const reason = new Error('Another branch of the parallel block failed');
+        expectAbort(reason);
+        link.abort(reason);
+      }
+      throw error;
+    } finally {
+      link?.unlink();
+    }
+    throwIfCancelled(context.signal);
+    mergeForks(context, scopes);
 
     if (errors.length > 0 && parallelStep.onFailure === 'fail_all') {
       throw new WorkflowStepError(`${errors.length} parallel branches failed`, errors[0].error, errors);
@@ -854,13 +1091,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
       results.push(...outcome.results);
       outputs.push(outcome.output);
     }
+    // Agents without an answer do not stop the others, unless none of the branches has one.
+    const agentFailed = !stop && outputs.length > 0 && branchOutcomes.every((outcome) => outcome?.output === null || outcome?.output === undefined)
+      && branchOutcomes.some((outcome) => outcome?.stop);
 
     context.metadata['parallel_outputs'] = outputs;
-    const combined = outputs.map(o => String(o)).join('\n---\n');
     return {
-      output: combined,
+      output: combine(outputs),
       results,
-      stop,
+      stop: stop || agentFailed,
+      agentFailed,
       passthrough: false,
       error: errors.length > 0 ? errors[0].error : undefined,
     };
@@ -874,6 +1114,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     depth: number,
     state: RunState
   ): Promise<NestedStepResult> {
+    const { resolveLoopItems } = await import('./loop-items');
     const items = await resolveLoopItems(loopStep, context);
     const total = Math.min(items.length, loopStep.config.maxIterations);
     const steps: FlowStep[] = Array.isArray(loopStep.step) ? loopStep.step : [loopStep.step];
@@ -883,32 +1124,46 @@ export class AgentFlow<TInput = any, TOutput = any> {
     let stop = false;
     let firstError: unknown = undefined;
 
-    const runIteration = async (i: number): Promise<void> => {
+    const runIteration = async (i: number, scope: WorkflowContext): Promise<void> => {
       const item = items[i];
       loopStep.config.onIteration(item, i, total);
-      context.metadata[varName] = item;
-      context.metadata['loopIndex'] = i;
-      context.metadata['loop_index'] = i;
-      const outcome = await this.executeSequence(steps, item, context, depth + 1, state);
+      scope.metadata[varName] = item;
+      scope.metadata['loopIndex'] = i;
+      scope.metadata['loop_index'] = i;
+      const outcome = await withItem(item, scope, () => this.executeSequence(steps, item, scope, depth + 1, state));
       outcomes[i] = outcome;
-      if (outcome.error !== undefined && firstError === undefined) firstError = outcome.error;
+      if (outcome.error !== undefined) {
+        if (firstError === undefined) firstError = outcome.error;
+        loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item);
+      }
       if (outcome.stop) stop = true;
     };
 
     if (loopStep.config.parallel && total > 1) {
       const workers = effectiveWorkers(loopStep.config.maxWorkers ?? null, total);
-      let next = 0;
-      const worker = async (): Promise<void> => {
-        while (next < total && !(stop && !loopStep.config.continueOnError)) {
-          const i = next++;
-          await runIteration(i);
-        }
-      };
-      await Promise.all(Array.from({ length: workers }, () => worker()));
+      const scopes: WorkflowContext[] = [];
+      await runPool(
+        total,
+        workers,
+        (i) => runIteration(i, (scopes[i] = forkContext(context))),
+        () => stop && !loopStep.config.continueOnError,
+      );
+      throwIfCancelled(context.signal);
+      mergeForks(context, scopes, [varName, 'loopIndex', 'loop_index']);
     } else {
-      for (let i = 0; i < total; i++) {
-        await runIteration(i);
-        if (stop && !loopStep.config.continueOnError) break;
+      // The names of this loop end with it, so that a loop around it reads its own item again.
+      const own = [varName, 'loopIndex', 'loop_index'];
+      const before = own.map((name) => [name, name in context.metadata, context.metadata[name]] as const);
+      try {
+        for (let i = 0; i < total; i++) {
+          await runIteration(i, context);
+          if (stop && !loopStep.config.continueOnError) break;
+        }
+      } finally {
+        for (const [name, had, value] of before) {
+          if (had) context.metadata[name] = value;
+          else delete context.metadata[name];
+        }
       }
     }
 
@@ -921,9 +1176,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
     }
 
     context.metadata[loopStep.config.outputVariable || 'loop_outputs'] = outputs;
-    const combined = outputs.map(o => String(o)).join('\n---\n');
     return {
-      output: outputs.length > 0 ? combined : previousOutput,
+      output: outputs.length > 0 ? combine(outputs) : previousOutput,
       results,
       stop: stop && !loopStep.config.continueOnError,
       passthrough: false,
@@ -943,20 +1197,26 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const allResults: string[] = [];
     let current = previousOutput;
     let error: unknown = undefined;
+    const { maxIterations, delayMs } = repeatStep.config;
+    // Python: a list runs in order, once per round.
+    const steps: FlowStep[] = Array.isArray(repeatStep.step) ? repeatStep.step : [repeatStep.step];
 
-    for (let i = 0; i < repeatStep.config.maxIterations; i++) {
-      const outcome = await this.executeSequence([repeatStep.step], current, context, depth + 1, state);
+    for (let i = 0; i < maxIterations; i++) {
+      if (i > 0 && delayMs > 0) await pause(delayMs, context.signal);
+      const outcome = await this.executeSequence(steps, current, context, depth + 1, state);
       results.push(...outcome.results);
       if (outcome.error !== undefined && error === undefined) error = outcome.error;
       if (outcome.stop) {
         return { output: outcome.output, results, stop: true, passthrough: false, error };
       }
       current = outcome.output;
-      allResults.push(String(current));
-      repeatStep.config.onIteration(String(current), i);
+      const text = textOf(current);
+      allResults.push(text);
+      context.metadata['repeat_iterations'] = i + 1;
+      repeatStep.config.onIteration(text, i);
 
       const shouldStop = await repeatStep.config.until({
-        lastResult: String(current),
+        lastResult: text,
         iteration: i,
         allResults: [...allResults],
         metadata: context.metadata,
@@ -984,7 +1244,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       if (!resolver) {
         throw new Error(
           `Include: cannot resolve recipe '${recipe}': no recipe resolver is registered. ` +
-          'Call setRecipeResolver(recipe => AgentFlow | null) or pass an Include({ workflow }) instance.'
+          'Call setRecipeResolver(recipe => AgentFlow | null) or pass the flow itself: include(null, flow).'
         );
       }
       workflow = (await resolver(recipe)) ?? null;
@@ -1007,13 +1267,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
       recipeInput = substituteWorkflowVariables(recipeInput, context.metadata, previousOutput, state.originalInput);
     }
 
-    const nested = await workflow.run(recipeInput ?? '', {
+    const nestedOptions = {
       variables: { ...context.metadata, previous_output: previousOutput },
       includeChain,
-    });
+      signal: context.signal,
+    };
+    shareFork(context, nestedOptions);
+    const nested = await workflow.run(recipeInput ?? '', nestedOptions);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
-    Object.assign(context.metadata, nested.context?.metadata ?? {});
+    mergeIncluded(context, nested.context);
 
     const failed = nested.results.find(r => r.status === 'failed');
     return {
@@ -1030,23 +1293,78 @@ export class AgentFlow<TInput = any, TOutput = any> {
 // Execution helpers
 // ---------------------------------------------------------------------------
 
+/** How often steps may lead to another by `routing` in one run, so that a circle ends. */
+const MAX_JUMPS = 1000;
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Python: _effective_workers — clamp by item count and the default cap. */
-function effectiveWorkers(userMax: number | null | undefined, count: number): number {
-  if (count <= 0) return 1;
-  if (userMax !== null && userMax !== undefined && userMax > 0) {
-    return Math.max(1, Math.min(userMax, count));
+const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
+
+/** What the next step is given of several outputs. A branch or item that failed has none. */
+const combine = (outputs: any[]): string =>
+  outputs.filter((output) => output !== null && output !== undefined).map(textOf).join('\n---\n');
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timerDelay(ms));
+    if (signal?.aborted) done();
+    else signal?.addEventListener('abort', done);
+  });
+}
+
+async function withinTime<T>(work: Promise<T>, ms: number, late: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(late()), timerDelay(ms)); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
-  return Math.max(1, Math.min(DEFAULT_MAX_PARALLEL_WORKERS, count));
+}
+
+/** `text` without the Markdown or quotes around it, with and without a last `.` or `!`. */
+function labelForms(text: string): string[] {
+  const end = /[.!]+$/;
+  const wrapped = /^(\*\*|__|[`*_'"])([\s\S]+)\1$/.exec(text.replace(end, '').trim());
+  const label = wrapped ? wrapped[2].trim() : text;
+  return [label, label.replace(end, '').trim()];
+}
+
+/**
+ * The route an answer chooses (Python: `_execute_route`): the one it names as a label,
+ * alone, on its first line or before a colon, else the first one it mentions as a word.
+ *
+ * @param answer - in lower case.
+ */
+function routeKey(keys: string[], answer: string): string | undefined {
+  const routes = keys.filter((key) => key !== 'default');
+  const whole = answer.trim();
+  const firstLine = whole.split(/\r?\n/, 1)[0].trim();
+  const prefix = firstLine.split(':', 1)[0].trim();
+  for (const label of [whole, firstLine, ...labelForms(whole), ...labelForms(firstLine), prefix, ...labelForms(prefix)]) {
+    const key = label && routes.find((name) => name.toLowerCase() === label);
+    if (key) return key;
+  }
+  return routes.find((key) => new RegExp(`\\b${escapeRegExp(key.toLowerCase())}\\b`).test(answer));
 }
 
 function describeStep(step: unknown): string {
   if (step === null) return 'null';
   if (step === undefined) return 'undefined';
   if (typeof step === 'object') {
+    if (typeof (step as any).description === 'string' && 'expected_output' in step) {
+      return 'a Task without `execute` or `agent` (give it an agent, run it with an AgentTeam, or use flow.agent(agent, description))';
+    }
+    if (step instanceof Promise) return 'a Promise (parallel() and route() call plain functions at once: use new Parallel([...]) or new Route({...}) for steps)';
     const ctor = (step as any).constructor?.name;
     return ctor && ctor !== 'Object' ? ctor : 'plain object without execute()/chat()';
   }
@@ -1066,36 +1384,6 @@ function failedBranchResult(idx: number, error: unknown): StepResult {
   };
 }
 
-/** Python: _parse_list_from_string — accept a JSON array or newline/comma separated text. */
-function parseListFromString(raw: string): any[] {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) return parsed;
-    } catch {
-      // fall through
-    }
-  }
-  const lines = trimmed.split('\n').map(l => l.trim()).filter(Boolean);
-  if (lines.length > 1) return lines;
-  return trimmed.split(',').map(l => l.trim()).filter(Boolean);
-}
-
-async function resolveLoopItems(loopStep: Loop, context: WorkflowContext): Promise<any[]> {
-  const over = loopStep.config.over;
-  if (over) {
-    let raw = context.metadata[over];
-    if (typeof raw === 'string') raw = parseListFromString(raw);
-    if (raw === undefined || raw === null) return [];
-    if (!Array.isArray(raw)) {
-      throw new Error(`Variable '${over}' is not an array or not found in context`);
-    }
-    return raw;
-  }
-  return loopStep.getItems(context);
-}
-
 /**
  * Workflow - Silent alias for AgentFlow (backward compatibility)
  * @deprecated Use AgentFlow instead
@@ -1111,16 +1399,37 @@ export const Pipeline = AgentFlow;
 /**
  * Parallel execution helper
  */
-export async function parallel<T>(
-  tasks: Array<() => Promise<T>>
-): Promise<T[]> {
-  return Promise.all(tasks.map(task => task()));
+export function parallel<T>(tasks: Array<() => Promise<T>>): Promise<T[]>;
+/**
+ * A step of an AgentFlow that runs agents and other steps at the same time:
+ * `parallel([researcher, analyst])`. When all of them are functions, use
+ * `new Parallel([...])`: the helper above calls those at once.
+ */
+export function parallel(steps: FlowStep[], maxWorkers?: number | null, onFailure?: ParallelOnFailure, timeout?: number | null): Parallel;
+export function parallel(steps: any[], maxWorkers?: number | null, onFailure?: ParallelOnFailure, timeout?: number | null): any {
+  if (maxWorkers !== undefined || onFailure !== undefined || !steps.every((step) => typeof step === 'function')) {
+    return new Parallel(steps, maxWorkers, onFailure, timeout);
+  }
+  return Promise.all(steps.map(async (task) => task()));
 }
 
 /**
  * Route helper - Execute based on condition
  */
-export async function route<T>(
+export function route<T>(
+  conditions: Array<{ condition: () => boolean; execute: () => Promise<T> }>,
+  defaultExecute?: () => Promise<T>
+): Promise<T | undefined>;
+/**
+ * A step of an AgentFlow that chooses the next steps by the answer before it:
+ * `route({ billing: [billingAgent], technical: [techAgent] }, [generalAgent])`.
+ */
+export function route(routes: Record<string, FlowStep[]>, defaultSteps?: FlowStep[] | null): Route;
+export function route(choices: any, otherwise?: any): any {
+  return Array.isArray(choices) ? firstTrue(choices, otherwise) : new Route(choices, otherwise);
+}
+
+async function firstTrue<T>(
   conditions: Array<{ condition: () => boolean; execute: () => Promise<T> }>,
   defaultExecute?: () => Promise<T>
 ): Promise<T | undefined> {
@@ -1133,9 +1442,23 @@ export async function route<T>(
 }
 
 /**
+ * Run an agent, function or step once per item: `loop(agent, { over: 'items' }).run({ items })`.
+ */
+export function loop<TStep = any, TItem = any>(step: TStep, config?: LoopConfig<TItem>): Loop<TStep, TItem>;
+/**
  * Loop helper - Repeat until condition
  */
-export async function loop<T>(
+export function loop<T>(
+  execute: (iteration: number) => Promise<T>,
+  shouldContinue: (result: T, iteration: number) => boolean,
+  maxIterations?: number | { maxIterations?: number }
+): Promise<T[]>;
+export function loop(step: any, second?: any, third?: number | { maxIterations?: number }): any {
+  const maxIterations = typeof third === 'object' && third !== null ? third.maxIterations : third;
+  return typeof second === 'function' ? repeatWhile(step, second, maxIterations) : new Loop(step, second);
+}
+
+async function repeatWhile<T>(
   execute: (iteration: number) => Promise<T>,
   shouldContinue: (result: T, iteration: number) => boolean,
   maxIterations: number = 100
@@ -1159,10 +1482,17 @@ export async function loop<T>(
 /**
  * Repeat helper - Execute N times
  */
-export async function repeat<T>(
-  execute: (iteration: number) => Promise<T>,
-  times: number
-): Promise<T[]> {
+export function repeat<T>(execute: (iteration: number) => Promise<T>, times: number): Promise<T[]>;
+/**
+ * Run an agent, function or step again and again until it is done:
+ * `repeat(agent, { until: (ctx) => ctx.iteration >= 2 }).run('Improve this')`.
+ */
+export function repeat<TStep = any>(step: TStep, config?: RepeatConfig): Repeat<TStep>;
+export function repeat(step: any, second?: any): any {
+  return typeof second === 'number' ? repeatTimes(step, second) : new Repeat(step, second);
+}
+
+async function repeatTimes<T>(execute: (iteration: number) => Promise<T>, times: number): Promise<T[]> {
   const results: T[] = [];
   for (let i = 0; i < times; i++) {
     results.push(await execute(i));
@@ -1182,7 +1512,7 @@ export async function repeat<T>(
  *
  * @example
  * ```typescript
- * import { ifThen } from 'praisonai';
+ * import { ifThen } from 'praisonai/workflows';
  *
  * const result = await ifThen(
  *   () => userType === 'premium',
@@ -1228,7 +1558,7 @@ export interface IfConfig<T = any> {
  *
  * @example
  * ```typescript
- * import { whenValue } from 'praisonai';
+ * import { whenValue } from 'praisonai/workflows';
  *
  * const result = await whenValue(userIntent, {
  *   'search': async () => searchAgent.chat(query),
@@ -1269,7 +1599,7 @@ export interface WhenConfig<TValue = any, TResult = any> {
  * 
  * @example
  * ```typescript
- * import { Switch } from 'praisonai';
+ * import { Switch } from 'praisonai/workflows';
  * 
  * const result = await Switch([
  *   { when: () => score > 90, then: () => 'A' },
@@ -1306,7 +1636,7 @@ export async function Switch<T>(
  * 
  * @example
  * ```typescript
- * import { Guard } from 'praisonai';
+ * import { Guard } from 'praisonai/workflows';
  * 
  * const result = await Guard(
  *   [

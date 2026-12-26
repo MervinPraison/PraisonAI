@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional
 
 from .registry import (
@@ -41,6 +42,39 @@ INSUFFICIENT_SCOPE = -32001
 # "authenticated but granted nothing".
 SCOPE_ENFORCEMENT_DISABLED = None
 
+# A new task is refused while this many are still running.
+MAX_RUNNING_TASKS = 100
+
+# MCP session of the message being handled; tasks belong to one session.
+_session_id: ContextVar[Optional[str]] = ContextVar("mcp_session_id", default=None)
+
+# True inside the background call of a task, False for every other call.
+_in_task: ContextVar[bool] = ContextVar("mcp_in_task", default=False)
+
+
+async def call_sync(func: Callable, /, **kwargs: Any) -> Any:
+    """Call a synchronous ``func``: directly, or for a task in a worker thread.
+
+    A task must leave the event loop free. The thread runs a loop of its own,
+    so the tool finds what it finds inline: some checks, such as the approval
+    of a tool, refuse a call only where a loop is running.
+    """
+    if not _in_task.get():
+        return func(**kwargs)
+
+    async def run() -> Any:
+        return func(**kwargs)
+
+    return await asyncio.to_thread(lambda: asyncio.run(run()))
+
+
+class _RequestError(Exception):
+    """A request that is answered with this JSON-RPC error code."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
 
 def _as_mcp_content_block(item: Any) -> Optional[Dict[str, Any]]:
     """Return a JSON-serializable MCP content block dict, or None if not one."""
@@ -65,6 +99,15 @@ def _as_mcp_content_block(item: Any) -> Optional[Dict[str, Any]]:
             if isinstance(dumped, dict):
                 return _as_mcp_content_block(dumped)
     return None
+
+
+def _mark_served_to_others() -> None:
+    """Keep the default approval for the agents behind the tools: others call them."""
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
 
 
 class MCPServer:
@@ -126,7 +169,10 @@ class MCPServer:
         # Scope enforcement (least-privilege). Lazily created on first use so
         # servers that never enforce scopes pay no import cost.
         self._scope_manager = None
-        
+
+        # Created by the first task, so other servers never import tasks.py.
+        self._task_manager = None
+
         # Method handlers
         self._handlers: Dict[str, Callable] = {
             "initialize": self._handle_initialize,
@@ -134,6 +180,9 @@ class MCPServer:
             "tools/list": self._handle_tools_list,
             "tools/call": self._handle_tools_call,
             "tools/search": self._handle_tools_search,  # Extension method
+            "tasks/get": self._handle_tasks_get,
+            "tasks/result": self._handle_tasks_result,
+            "tasks/cancel": self._handle_tasks_cancel,
             "resources/list": self._handle_resources_list,
             "resources/read": self._handle_resources_read,
             "prompts/list": self._handle_prompts_list,
@@ -155,6 +204,10 @@ class MCPServer:
                 "listChanged": True,
             },
             "logging": {},
+            "tasks": {
+                "cancel": {},
+                "requests": {"tools": {"call": {}}},
+            },
         }
     
     def set_progress_callback(self, callback: Callable) -> None:
@@ -230,6 +283,7 @@ class MCPServer:
         self,
         message: Dict[str, Any],
         granted_scopes: Optional[list] = SCOPE_ENFORCEMENT_DISABLED,
+        session_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Handle an incoming JSON-RPC message.
@@ -240,7 +294,9 @@ class MCPServer:
                 disables scope enforcement for backward compatibility; a list
                 (possibly empty) enables per-method enforcement via
                 ``OPERATION_SCOPES``.
-            
+            session_id: MCP session of the caller, if the transport has one. A
+                task can only be used from the session that created it.
+
         Returns:
             Response message or None for notifications
         """
@@ -300,6 +356,7 @@ class MCPServer:
         # Execute handler. Id-bearing requests run as a registered task so an
         # incoming ``notifications/cancelled`` can actually cancel the in-flight
         # work (a plain ``await handler(...)`` leaves nothing to cancel).
+        session_token = _session_id.set(session_id)
         try:
             if not is_notification:
                 rid = str(msg_id)
@@ -328,12 +385,18 @@ class MCPServer:
             if is_notification:
                 return None
             return self._error_response(msg_id, INTERNAL_ERROR, "Request cancelled")
+        except _RequestError as e:
+            if is_notification:
+                return None
+            return self._error_response(msg_id, e.code, str(e))
         except Exception as e:
             logger.exception(f"Error handling {method}")
             if is_notification:
                 return None
             return self._error_response(msg_id, INTERNAL_ERROR, str(e))
-    
+        finally:
+            _session_id.reset(session_token)
+
     async def _handle_initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Handle initialize request."""
         self._client_info = params.get("clientInfo")
@@ -421,7 +484,7 @@ class MCPServer:
             raise ValueError(f"Search error: {e}")
     
     async def _handle_tools_call(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Handle tools/call request."""
+        """Handle tools/call request; with a ``task`` field, run it in the background."""
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         
@@ -431,13 +494,16 @@ class MCPServer:
         tool = self._tool_registry.get(tool_name)
         if tool is None:
             raise ValueError(f"Tool not found: {tool_name}")
-        
+
+        if params.get("task") is not None:
+            return await self._start_tool_task(params)
+
         # Execute tool
         try:
             if asyncio.iscoroutinefunction(tool.handler):
                 result = await tool.handler(**arguments)
             else:
-                result = tool.handler(**arguments)
+                result = await call_sync(tool.handler, **arguments)
             
             # Format result as MCP content
             if isinstance(result, str):
@@ -468,6 +534,74 @@ class MCPServer:
                 "isError": True,
             }
     
+    async def _start_tool_task(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a tools/call in the background and return its CreateTaskResult."""
+        request = params["task"]
+        if not isinstance(request, dict):
+            raise _RequestError(INVALID_PARAMS, "`task` must be an object")
+        ttl = request.get("ttl")
+        if ttl is not None and (type(ttl) is not int or ttl <= 0):
+            raise _RequestError(INVALID_PARAMS, "`task.ttl` must be a positive integer (milliseconds)")
+
+        from .tasks import TaskManager, TaskStatus
+
+        if self._task_manager is None:
+            self._task_manager = TaskManager(executor=self._run_tool_task)
+        if self._task_manager.running_count >= MAX_RUNNING_TASKS:
+            raise _RequestError(INTERNAL_ERROR, f"Too many running tasks (limit {MAX_RUNNING_TASKS})")
+
+        call = {key: value for key, value in params.items() if key != "task"}
+        task = await self._task_manager.create_task("tools/call", call, session_id=_session_id.get())
+        task.ttl = ttl
+        task.status = TaskStatus.WORKING  # the spec has no "pending"
+        return task.to_create_result()
+
+    async def _run_tool_task(self, method: str, call: Dict[str, Any]) -> Dict[str, Any]:
+        """Executor of the task manager. Each task has a context of its own."""
+        _in_task.set(True)
+        return await self._handle_tools_call(call)
+
+    def _find_task(self, params: Any) -> Any:
+        """Return the caller's task; one of another session is as unknown as any other."""
+        task_id = params.get("taskId") if isinstance(params, dict) else None
+        task = None
+        if self._task_manager is not None and isinstance(task_id, str):
+            task = self._task_manager.get_task(task_id)
+        if task is None or task.session_id != _session_id.get():
+            raise _RequestError(INVALID_PARAMS, "Task not found")
+        return task
+
+    async def _handle_tasks_get(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Handle tasks/get request."""
+        return self._find_task(params).to_get_result()
+
+    async def _handle_tasks_result(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Handle tasks/result request: wait for the task, then answer as the call would.
+
+        The stdio transport handles one message after another, so there this
+        holds every later message, ``tasks/cancel`` included, until the task
+        ends. Poll with ``tasks/get`` to avoid that.
+        """
+        task = self._find_task(params)
+        if not task.ended:
+            await self._task_manager.wait_for_task(task.id)
+        if task.result is None:  # cancelled, or the call itself failed
+            error = task.error or {"code": INTERNAL_ERROR, "message": task.status_message}
+            raise _RequestError(error["code"], error["message"])
+        return {
+            **task.result,
+            "_meta": {"io.modelcontextprotocol/related-task": {"taskId": task.id}},
+        }
+
+    async def _handle_tasks_cancel(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Handle tasks/cancel request. A synchronous tool's thread cannot be stopped."""
+        task = self._find_task(params)
+        if task.ended:
+            raise _RequestError(INVALID_PARAMS, f"Task has already ended: {task.status.value}")
+        await self._task_manager.cancel_task(task.id)
+        return task.to_get_result()
+
     async def _handle_resources_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Handle resources/list request with pagination per MCP 2025-11-25 spec."""
         cursor = params.get("cursor")
@@ -624,6 +758,7 @@ class MCPServer:
         """Run server with STDIO transport."""
         from .transports.stdio import StdioTransport
         
+        _mark_served_to_others()
         transport = StdioTransport(self)
         asyncio.run(transport.run())
     
@@ -646,6 +781,7 @@ class MCPServer:
 
         self._transport_name = "http"
         
+        _mark_served_to_others()
         transport = HTTPStreamTransport(
             server=self,
             host=host,

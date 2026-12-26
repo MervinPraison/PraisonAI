@@ -7,7 +7,7 @@ It automatically handles agent creation, task setup, and execution flow.
 
 from .agents import AgentManager
 from ..agent.agent import Agent
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..task.task import Task
 from typing import List, Any, Optional, Dict, Tuple, Union
 from praisonaiagents._logging import get_logger
@@ -28,7 +28,7 @@ def __getattr__(name):
     still allowing these names to be resolved and patched as module-level
     attributes (e.g. ``patch('...autoagents.LLM')``).
     """
-    if name in ("get_openai_client", "LLM"):
+    if name in ("get_openai_client", "LLM", "OpenAIClient"):
         from .. import llm as _llm
         value = getattr(_llm, name)
         setattr(sys.modules[__name__], name, value)
@@ -139,6 +139,7 @@ class AutoAgents(AgentManager):
         self.reflect_llm = reflect_llm
         self.base_url = base_url
         self.api_key = api_key
+        self.llm = self._with_provider(self.llm)
         self.autonomy = autonomy  # Store autonomy config for agents
         
         # Store consolidated params (new SDK contract - take precedence over legacy)
@@ -289,6 +290,37 @@ Tools: {', '.join(agent_tools)}"""
         
         return True, ""
 
+    def _with_provider(self, model: str) -> str:
+        """Name the provider of a bare Claude or Gemini model.
+
+        An agent sends a bare name to its OpenAI client, and LiteLLM sends a bare Gemini name to
+        Vertex AI, which takes no key. With a ``base_url`` or a compatible server the name stays.
+        """
+        if self.base_url or not isinstance(model, str) or not model.lower().startswith(("claude-", "gemini-", "gemma-")):
+            return model
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        if not _is_openai_url(_env_base_url()):
+            return model
+        if model.lower().startswith("claude-"):
+            return f"anthropic/{model}"
+        has_key = self.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        return f"gemini/{model}" if has_key else model
+
+    def _plans_on_openai_client(self) -> bool:
+        """Whether the built-in OpenAI client sends the planning request; ``LLM`` sends the rest."""
+        from ..llm import supports_structured_outputs
+        if not self.llm or not supports_structured_outputs(self.llm):
+            return False
+        routed = "/" in self.llm
+        if resolve_provider(self.llm) in (None, "openai"):
+            return not routed  # LiteLLM takes the prefix of ``openai/<name>`` off, the client does not
+        # Another provider's model, with the key or URL of that provider.
+        if self.base_url or (routed and self.api_key):
+            return False
+        # Else only an OpenAI-compatible server set in the environment takes such a name.
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        return not _is_openai_url(_env_base_url())
+
     def _generate_config(self) -> AutoAgentsConfig:
         """Generate the configuration for agents and tasks with retry logic"""
         base_prompt = f"""
@@ -348,17 +380,16 @@ IMPORTANT: Each task MUST be an object with name, description, expected_output, 
             client = None
             
             # Prepare prompt for this attempt
-            if attempt > 0 and last_response and last_error:
-                # On retry, include the previous response and error
+            if attempt > 0 and last_error:
+                # On retry, include the previous response (when one was received) and error
+                previous = (
+                    f"Your previous response was:\n```json\n{last_response}\n```\n\n"
+                    if last_response else ""
+                )
                 prompt = f"""{base_prompt}
 
 PREVIOUS ATTEMPT FAILED!
-Your previous response was:
-```json
-{last_response}
-```
-
-Error: {last_error}
+{previous}Error: {last_error}
 
 REMEMBER: Tasks MUST be objects with the following structure:
 {{
@@ -371,15 +402,20 @@ REMEMBER: Tasks MUST be objects with the following structure:
 DO NOT use strings for tasks. Each task MUST be a complete object with all four fields."""
             else:
                 prompt = base_prompt
-            
-            # Resolve get_openai_client / LLM via module attributes so they stay
-            # lazily loaded yet remain patchable in tests (see module __getattr__).
+            # A reply that fails to parse must not be paired with an older one.
+            last_response = None
+
+            # Resolve get_openai_client / OpenAIClient / LLM via module attributes so
+            # they stay lazily loaded yet remain patchable in tests (see module __getattr__).
             _module = sys.modules[__name__]
             try:
-                # Check if we have OpenAI API and the model supports structured output
-                from ..llm import supports_structured_outputs
-                if self.llm and supports_structured_outputs(self.llm):
-                    client = _module.get_openai_client()
+                if self._plans_on_openai_client():
+                    if self.base_url or self.api_key:
+                        # Private client: honour the configured endpoint without
+                        # replacing the process-wide client.
+                        client = _module.OpenAIClient(api_key=self.api_key, base_url=self.base_url)
+                    else:
+                        client = _module.get_openai_client()
                     use_openai_structured = True
             except Exception as e:
                 # If OpenAI client is not available, we'll use the LLM class
@@ -400,12 +436,8 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                     last_response = json.dumps(config.model_dump(), indent=2)
                 else:
                     # Use LLM class for all other providers (Gemini, Anthropic, etc.)
-                    llm_instance = _module.LLM(
-                        model=self.llm,
-                        base_url=self.base_url,
-                        api_key=self.api_key
-                    )
-                    
+                    llm_instance = _module.LLM(model=self.llm, base_url=self.base_url, api_key=self.api_key)
+
                     response_text = llm_instance.get_response(
                         prompt=prompt,
                         system_prompt="You are a helpful assistant designed to generate AI agent configurations.",
@@ -456,10 +488,9 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 
                 return config
                 
-            except ValueError as e:
-                # Re-raise validation errors
-                raise
             except Exception as e:
+                # JSONDecodeError and pydantic ValidationError are ValueErrors too;
+                # retry them, and re-raise the original exception after the last attempt.
                 last_error = str(e)
                 if attempt < max_retries - 1:
                     logger.warning(f"Error generating configuration (attempt {attempt + 1}/{max_retries}): {e}")

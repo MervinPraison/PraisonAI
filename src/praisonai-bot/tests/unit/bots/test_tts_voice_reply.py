@@ -300,3 +300,21 @@ class TestSchema:
         assert ch.voice is not None
         assert ch.voice.enabled is True
         assert ch.voice.mode == "match_inbound"
+
+
+def test_ogg_voice_note_asks_the_provider_for_opus(tmp_path, monkeypatch):
+    """OpenAI's speech endpoint has no "ogg" format: Ogg Opus is called "opus"."""
+    from praisonai_bot.tools import audio
+
+    class FakeAgent:
+        def speech(self, text, output, **kwargs):
+            self.kwargs = kwargs
+            with open(output, "wb") as f:
+                f.write(b"OggS")
+
+    agent = FakeAgent()
+    monkeypatch.setattr(audio, "_audio_agent", agent)
+    result = audio.tts_tool("Hello", output_dir=str(tmp_path), output_format="ogg")
+
+    assert agent.kwargs["response_format"] == "opus"
+    assert result["success"] and result["audio_path"].endswith(".ogg")

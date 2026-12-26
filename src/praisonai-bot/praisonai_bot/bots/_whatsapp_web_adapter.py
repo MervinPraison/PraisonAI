@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -24,6 +25,24 @@ logger = logging.getLogger(__name__)
 
 # Default credential storage path
 DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
+
+
+def jid_text(jid: Any) -> str:
+    """A JID as ``user@server``, the same for all devices of a person.
+
+    neonize hands out protobuf objects, whose ``str()`` is a field dump. An
+    unset one is ``""``; text is returned as it is.
+    """
+    user, server = getattr(jid, "User", None), getattr(jid, "Server", None)
+    if not (isinstance(user, str) and isinstance(server, str)):
+        return str(jid or "")
+    return f"{user}@{server}" if user else server
+
+
+def undump_jid(text: str) -> str:
+    """The ``user@server`` of a JID field dump, which older versions stored; else ``text``."""
+    dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', text, re.DOTALL)
+    return "@".join(dump.groups()) if dump else text
 
 
 class WhatsAppWebAdapter:
@@ -167,7 +186,8 @@ class WhatsAppWebAdapter:
             # Extract self JID from client.me (set by neonize on Device event)
             try:
                 if client.me is not None:
-                    self._self_jid = str(client.me)
+                    # a Device, which holds the JID
+                    self._self_jid = jid_text(getattr(client.me, "JID", client.me))
             except Exception:
                 self._self_jid = None
             logger.info("WhatsApp Web: connected")
@@ -288,11 +308,14 @@ class WhatsAppWebAdapter:
     @staticmethod
     def _normalize_jid(phone_or_jid: str) -> str:
         """Normalize a phone number to WhatsApp JID format."""
-        jid = phone_or_jid.strip()
+        jid = undump_jid(phone_or_jid.strip())
         if "@" in jid:
             return jid
         # Remove + prefix and non-digits
         digits = "".join(c for c in jid if c.isdigit())
+        if not digits or any(c.isalpha() for c in jid):
+            # The digits of a name would be the number of somebody else.
+            raise ValueError("a WhatsApp recipient is a phone number or a JID")
         return f"{digits}@s.whatsapp.net"
 
     @staticmethod

@@ -7,10 +7,10 @@
  * ChonkieJS is a TypeScript port of the Python chonkie library, offering:
  * - Token-based chunking
  * - Sentence-based chunking
- * - Semantic chunking
- * - Code chunking
+ * - Semantic chunking (set `model` to an embedding model)
+ * - Code chunking (needs @kreuzberg/tree-sitter-language-pack)
  * 
- * Install (optional): npm install @chonkiejs/core @chonkiejs/token
+ * Install (optional): npm install @chonkiejs/core, and @chonkiejs/token to count with a `tokenizer`
  * 
  * @example Using ChonkieJS chunkers
  * ```typescript
@@ -47,11 +47,11 @@ export interface ChonkieConfig {
     chunkSize?: number;
     /** Overlap; default 50, or floor(10% of chunkSize) for sizes <= 50. */
     overlap?: number;
-    /** Tokenizer to use (for token strategy) */
+    /** Tokenizer to count with, such as 'gpt2' (needs @chonkiejs/token; default: characters) */
     tokenizer?: string;
     /** Language for code chunking */
     language?: string;
-    /** Model for semantic/neural chunking */
+    /** Embedding model for semantic chunking, such as 'text-embedding-3-small' */
     model?: string;
     /** Minimum chunk size */
     minChunkSize?: number;
@@ -68,6 +68,15 @@ export interface ChonkieChunk extends Chunk {
     /** Semantic score (if available) */
     score?: number;
 }
+
+/** The class of @chonkiejs/core for each strategy that it has. */
+const CHONKIE_CLASSES: Partial<Record<ChonkieStrategy, string>> = {
+    token: 'TokenChunker',
+    sentence: 'SentenceChunker',
+    recursive: 'RecursiveChunker',
+    semantic: 'SemanticChunker',
+    code: 'CodeChunker',
+};
 
 // Cached ChonkieJS availability check
 let _chonkieAvailable: boolean | null = null;
@@ -97,11 +106,13 @@ async function isChonkieAvailable(): Promise<boolean> {
  */
 export class ChonkieAdapter {
     private config: Required<ChonkieConfig>;
+    private readonly tokenizer?: string;
     private nativeChunker: Chunking;
     private chonkieChunker: any = null;
 
     constructor(config: ChonkieConfig = {}) {
         const chunkSize = config.chunkSize ?? 512;
+        this.tokenizer = config.tokenizer;
         this.config = {
             strategy: config.strategy ?? 'token',
             chunkSize,
@@ -127,8 +138,9 @@ export class ChonkieAdapter {
      */
     private mapToNativeStrategy(strategy: ChonkieStrategy): ChunkStrategy {
         switch (strategy) {
-            case 'token':
             case 'recursive':
+                return 'recursive';
+            case 'token':
                 return 'size';
             case 'sentence':
                 return 'sentence';
@@ -149,83 +161,29 @@ export class ChonkieAdapter {
     private async initChonkieChunker(): Promise<boolean> {
         if (this.chonkieChunker) return true;
 
+        const className = CHONKIE_CLASSES[this.config.strategy];
+        // Without a model there is nothing to compare meanings with
+        if (!className || (this.config.strategy === 'semantic' && !this.config.model)) return false;
         const available = await isChonkieAvailable();
-        if (!available || !_chonkieCore) return false;
+        const Chunker = available ? _chonkieCore?.[className] : undefined;
+        if (!Chunker) return false;
 
         try {
-            // Create appropriate chunker based on strategy
-            switch (this.config.strategy) {
-                case 'token': {
-                    // Try to import token chunker
-                    // @ts-ignore - optional dependency
-                    const tokenModule = await import('@chonkiejs/token').catch(() => null);
-                    if (tokenModule?.TokenChunker) {
-                        this.chonkieChunker = new tokenModule.TokenChunker({
-                            chunkSize: this.config.chunkSize,
-                            chunkOverlap: this.config.overlap,
-                            tokenizer: this.config.tokenizer,
-                        });
-                    } else if (_chonkieCore?.TokenChunker) {
-                        this.chonkieChunker = new _chonkieCore.TokenChunker({
-                            chunkSize: this.config.chunkSize,
-                            chunkOverlap: this.config.overlap,
-                        });
-                    }
-                    break;
-                }
-
-                case 'sentence': {
-                    if (_chonkieCore.SentenceChunker) {
-                        this.chonkieChunker = new _chonkieCore.SentenceChunker({
-                            chunkSize: this.config.chunkSize,
-                            chunkOverlap: this.config.overlap,
-                        });
-                    }
-                    break;
-                }
-
-                case 'semantic': {
-                    if (_chonkieCore.SemanticChunker) {
-                        this.chonkieChunker = new _chonkieCore.SemanticChunker({
-                            chunkSize: this.config.chunkSize,
-                            model: this.config.model,
-                        });
-                    }
-                    break;
-                }
-
-                case 'recursive': {
-                    if (_chonkieCore.RecursiveChunker) {
-                        this.chonkieChunker = new _chonkieCore.RecursiveChunker({
-                            chunkSize: this.config.chunkSize,
-                            chunkOverlap: this.config.overlap,
-                        });
-                    }
-                    break;
-                }
-
-                case 'code': {
-                    if (_chonkieCore.CodeChunker) {
-                        this.chonkieChunker = new _chonkieCore.CodeChunker({
-                            chunkSize: this.config.chunkSize,
-                            language: this.config.language,
-                        });
-                    }
-                    break;
-                }
-
-                case 'neural': {
-                    if (_chonkieCore.NeuralChunker) {
-                        this.chonkieChunker = new _chonkieCore.NeuralChunker({
-                            model: this.config.model,
-                        });
-                    }
-                    break;
-                }
+            const options: Record<string, unknown> = {
+                chunkSize: this.config.chunkSize,
+                chunkOverlap: this.config.overlap,
+                language: this.config.language,
+            };
+            if (this.tokenizer) options.tokenizer = this.tokenizer;
+            if (this.config.strategy === 'semantic') {
+                const { createEmbeddingProvider } = await import('../llm/embeddings');
+                const provider = createEmbeddingProvider({ model: this.config.model });
+                options.embeddings = (texts: string[]) => provider.embedBatch(texts);
             }
-
-            return this.chonkieChunker !== null;
-        } catch {
+            this.chonkieChunker = Chunker.create ? await Chunker.create(options) : new Chunker(options);
+            return true;
+        } catch (error) {
+            console.warn(`[ChonkieAdapter] ${className} could not start, using native fallback:`, error);
             return false;
         }
     }
@@ -253,6 +211,7 @@ export class ChonkieAdapter {
                 }));
             } catch (error) {
                 // Fall back to native on error
+                this.chonkieChunker = null;
                 console.warn('[ChonkieAdapter] ChonkieJS error, using native fallback:', error);
             }
         }

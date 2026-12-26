@@ -23,13 +23,6 @@ import threading
 _typer_commands_cache = None
 _typer_commands_lock = threading.Lock()
 
-# Verbs excluded from the "route implemented verbs to legacy" guard. ``containers``
-# and ``vector-stores`` reach a capability that fabricates a success with zero
-# network (#4322); restoring their routing would promote that fabrication from
-# unreachable to user-visible, so they are held back until #4322 lands. They keep
-# their current behaviour rather than being rerouted here.
-_LEGACY_VERB_ROUTING_EXCLUSIONS = frozenset({"containers", "vector-stores"})
-
 # Cache for the run command's supported option names. ``None`` means "not yet
 # computed"; a tuple ``(all_opts, value_opts)`` once derived; ``False`` marks a
 # discovery failure so the conservative legacy fallback is used without retrying
@@ -285,14 +278,28 @@ def _is_implemented_legacy_verb(first_cmd):
 
     Such a token is an *implemented command*, not free text — it must reach its
     handler on the legacy path, never be joined/quoted and billed to an LLM by
-    the modern ``run`` forwarder (#4327). A small exclusion set
-    (:data:`_LEGACY_VERB_ROUTING_EXCLUSIONS`) is withheld pending #4322.
+    the modern ``run`` forwarder (#4327).
     """
     if not first_cmd:
         return False
-    if first_cmd in _LEGACY_VERB_ROUTING_EXCLUSIONS:
-        return False
     return first_cmd in _get_legacy_verbs()
+
+
+def _is_capability_command(argv):
+    """True when ``argv`` calls a legacy verb that prints its own help.
+
+    A verb that is also a Typer command keeps its Typer help.
+    """
+    if not any(_is_implemented_legacy_verb(token) for token in argv):
+        return False
+    try:
+        from praisonai_code.cli.features.capabilities import split_capability
+    except ImportError:
+        # A praisonai-code older than this wrapper: its verbs have no own help.
+        return False
+
+    found = split_capability(argv)
+    return found is not None and found[0] not in _get_typer_commands()
 
 
 def _iter_argv_tokens(argv, value_opts=None):
@@ -629,8 +636,13 @@ def main():
         return
 
     # 2. Help flags → always Typer (global help or command help)
+    #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
+    #    print their own help.
     if "--help" in argv or "-h" in argv:
-        _run_typer(argv)
+        if _is_capability_command(argv):
+            _run_legacy(argv)
+        else:
+            _run_typer(argv)
         return
 
     # 3. No arguments → Typer (interactive TUI)

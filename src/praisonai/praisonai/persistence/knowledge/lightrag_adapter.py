@@ -28,7 +28,7 @@ class LightRAGKnowledgeStore(KnowledgeStore):
     def __init__(
         self,
         working_dir: str = "./lightrag_data",
-        llm_model: str = "gpt-4o-mini",
+        llm_model: str = "gpt-6-luna",
         embedding_model: str = "text-embedding-3-small",
         **kwargs
     ):
@@ -56,7 +56,7 @@ class LightRAGKnowledgeStore(KnowledgeStore):
         
         try:
             from lightrag import LightRAG, QueryParam
-            from lightrag.llm import gpt_4o_mini_complete, openai_embedding
+            from lightrag.llm import openai_complete_if_cache, openai_embedding
         except ImportError:
             raise ImportError(
                 "lightrag is required for LightRAG support. "
@@ -66,11 +66,42 @@ class LightRAGKnowledgeStore(KnowledgeStore):
         self._QueryParam = QueryParam
         self._rag = LightRAG(
             working_dir=self.working_dir,
-            llm_model_func=gpt_4o_mini_complete,
+            llm_model_func=self._completion_func(openai_complete_if_cache),
             embedding_func=openai_embedding,
             **self.kwargs
         )
         self._initialized = True
+    
+    def _completion_func(self, complete):
+        """Return a LightRAG completion function that calls ``self.llm_model``."""
+        from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
+        
+        from praisonai.capabilities._openai_params import _is_openai_endpoint
+        
+        model = self.llm_model
+        if _is_openai_endpoint({}):
+            # LightRAG calls the OpenAI SDK, which does not know LiteLLM's prefix.
+            model = model.removeprefix("openai/")
+        is_luna = is_gpt6_luna_model(model)
+        
+        async def llm_model_func(prompt, system_prompt=None, history_messages=(), **kwargs):
+            # A LightRAG flag, not an OpenAI parameter.
+            kwargs.pop("keyword_extraction", None)
+            if is_luna:
+                # LightRAG sends a small max_tokens for summaries. Luna refuses
+                # that name, and hidden reasoning would use up the limit.
+                kwargs.setdefault("reasoning_effort", "none")
+                if "max_tokens" in kwargs:
+                    kwargs.setdefault("max_completion_tokens", kwargs.pop("max_tokens"))
+            return await complete(
+                model,
+                prompt,
+                system_prompt=system_prompt,
+                history_messages=list(history_messages),
+                **kwargs,
+            )
+        
+        return llm_model_func
     
     def create_collection(
         self,

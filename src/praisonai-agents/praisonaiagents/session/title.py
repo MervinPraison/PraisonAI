@@ -21,8 +21,7 @@ def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str])
 
     An explicit ``llm_model`` always wins. Otherwise the configured
     ``defaults.small_model`` is used, falling back to the primary model and
-    finally to the historical ``gpt-4o-mini`` default so existing behaviour is
-    preserved when nothing is configured. The default is resolved at call time
+    finally to the SDK default (``gpt-6-luna``). The default is resolved at call time
     so ``PRAISONAI_AUXILIARY_MODEL`` / ``OPENAI_MODEL_NAME`` set after import
     still take effect.
     """

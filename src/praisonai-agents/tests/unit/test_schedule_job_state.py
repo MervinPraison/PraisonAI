@@ -11,8 +11,11 @@ Covers:
 - the store satisfies the core JobStateStoreProtocol
 """
 
+import json
 import os
 import tempfile
+
+import yaml
 
 from praisonaiagents.scheduler.models import Schedule, ScheduleJob
 from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
@@ -124,7 +127,6 @@ class TestJobState:
             path = _cfg(d)
             store = ConfigYamlScheduleStore(config_path=path)
             store.add(_make_job())
-            import yaml
             with open(path) as f:
                 data = yaml.safe_load(f) or {}
             assert "job_state" not in data
@@ -133,3 +135,43 @@ class TestJobState:
         with tempfile.TemporaryDirectory() as d:
             store = ConfigYamlScheduleStore(config_path=_cfg(d))
             assert isinstance(store, JobStateStoreProtocol)
+
+
+class TestInvalidConfigValues:
+    """A value the store cannot use costs neither other jobs nor their state."""
+
+    def test_bad_values_cost_no_state_or_other_job(self, tmp_path):
+        path = tmp_path / "config.yaml"
+        bad = {"id": [1], "name": "list id"}
+        path.write_text(yaml.safe_dump({
+            "schedules": {"a": bad, "b": _make_job("good").to_dict()},
+            "migrated_schedules": 5,
+            "job_state": {"b": {"cursor": 7}},
+        }, sort_keys=False))
+        store = ConfigYamlScheduleStore(config_path=str(path))
+        store.add(_make_job("new"))
+        assert [j.name for j in store.list()] == ["good", "new"]
+        saved = yaml.safe_load(path.read_text())
+        assert saved["schedules"]["a"] == bad
+        assert saved["job_state"] == {"b": {"cursor": 7}}
+
+    def test_bad_entry_the_user_deleted_does_not_return(self, tmp_path):
+        path = tmp_path / "config.yaml"
+        for emptied in ("schedules:\n", None):
+            path.write_text(yaml.safe_dump({"schedules": {"a": "oops"}}))
+            store = ConfigYamlScheduleStore(config_path=str(path))
+            if emptied is None:
+                path.unlink()
+            else:
+                path.write_text(emptied)
+            job = _make_job()
+            store.add(job)
+            assert list(yaml.safe_load(path.read_text())["schedules"]) == [job.id]
+
+    def test_migration_does_not_replace_a_bad_entry(self, tmp_path):
+        path, legacy, job = tmp_path / "config.yaml", tmp_path / "jobs.json", _make_job()
+        path.write_text(yaml.safe_dump({"schedules": {job.id: "oops"}}))
+        legacy.write_text(json.dumps([job.to_dict()]))
+        store = ConfigYamlScheduleStore(config_path=str(path))
+        assert store.migrate_from_json(str(legacy)) == 0
+        assert yaml.safe_load(path.read_text())["schedules"] == {job.id: "oops"}

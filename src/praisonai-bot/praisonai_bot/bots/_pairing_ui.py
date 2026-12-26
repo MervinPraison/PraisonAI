@@ -16,6 +16,9 @@ from praisonaiagents.bots.pairing_types import PairingApprovalResult
 
 logger = logging.getLogger(__name__)
 
+# Label of a pairing approved with the button: says who approved it, not who it is.
+APPROVED_BY_PREFIX = "Approved by "
+
 
 @lru_cache(maxsize=1)
 def _persisted_callback_secret() -> str:
@@ -249,7 +252,7 @@ class PairingCallbackHandler:
                 code=code,
                 channel_id=requester_user_id,  # Use original requester's ID
                 channel_type=channel,
-                label=f"Approved by {owner_user_id}"
+                label=f"{APPROVED_BY_PREFIX}{owner_user_id}"
             )
             
             if success:

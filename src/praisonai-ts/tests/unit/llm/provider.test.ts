@@ -1,176 +1,90 @@
 /**
- * LLM Provider Tests - TDD for multi-provider support
- * These tests define the expected behavior for the provider abstraction layer
+ * createProvider(): the same calls and the same answers on every built-in
+ * provider, over real HTTP. How a model name picks its provider is covered by
+ * tests/unit/providers/provider-factory.test.ts.
  */
+import { startModelServer, type ModelServer, type ScriptedReply } from '../../helpers/http-model-server';
+import { createProvider, type LLMProvider, type ProviderConfig } from '../../../src/llm/providers';
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+const MODELS = ['openai/gpt-4o-mini', 'anthropic/claude-3-5-sonnet', 'google/gemini-2.0-flash'];
+const ask = { messages: [{ role: 'user' as const, content: 'Hello' }] };
+const USAGE = { promptTokens: 7, completionTokens: 3, totalTokens: 10 };
 
-// These imports will fail initially - TDD approach
-// import { LLMProvider, OpenAIProvider, AnthropicProvider, GoogleProvider } from '../../../src/llm/providers';
-// import { createProvider, getDefaultProvider } from '../../../src/llm';
+let server: ModelServer;
+afterEach(() => server.close());
 
-describe('LLM Provider Abstraction', () => {
-  describe('Provider Factory', () => {
-    it.skip('should create OpenAI provider from model string', () => {
-      // const provider = createProvider('openai/gpt-4o');
-      // expect(provider).toBeInstanceOf(OpenAIProvider);
-      // expect(provider.modelId).toBe('gpt-4o');
-    });
+const provider = async (model: string, script: ScriptedReply[], config: ProviderConfig = {}): Promise<LLMProvider> => {
+  server = await startModelServer(script);
+  const baseUrl = model.startsWith('openai') ? server.url : model.startsWith('google') ? server.geminiUrl : server.origin;
+  return createProvider(model, { apiKey: 'test', baseUrl, ...config });
+};
 
-    it.skip('should create Anthropic provider from model string', () => {
-      // const provider = createProvider('anthropic/claude-3-5-sonnet');
-      // expect(provider).toBeInstanceOf(AnthropicProvider);
-      // expect(provider.modelId).toBe('claude-3-5-sonnet');
-    });
-
-    it.skip('should create Google provider from model string', () => {
-      // const provider = createProvider('google/gemini-2.0-flash');
-      // expect(provider).toBeInstanceOf(GoogleProvider);
-      // expect(provider.modelId).toBe('gemini-2.0-flash');
-    });
-
-    it.skip('should default to OpenAI when no provider prefix', () => {
-      // const provider = createProvider('gpt-4o-mini');
-      // expect(provider).toBeInstanceOf(OpenAIProvider);
-    });
-
-    it.skip('should throw for unknown provider', () => {
-      // expect(() => createProvider('unknown/model')).toThrow('Unknown provider: unknown');
-    });
+describe.each(MODELS)('%s', (model) => {
+  it('answers with text and the tokens it used', async () => {
+    const llm = await provider(model, [{ text: 'Hi there', usage: { prompt: 7, completion: 3 } }]);
+    expect(await llm.generateText({ ...ask, temperature: 0.7 })).toMatchObject({ text: 'Hi there', finishReason: 'stop', usage: USAGE });
   });
 
-  describe('Provider Interface', () => {
-    it.skip('should implement generateText method', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const result = await provider.generateText({
-      //   messages: [{ role: 'user', content: 'Hello' }],
-      //   temperature: 0.7,
-      // });
-      // expect(result).toHaveProperty('text');
-      // expect(typeof result.text).toBe('string');
-    });
-
-    it.skip('should implement streamText method', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const stream = await provider.streamText({
-      //   messages: [{ role: 'user', content: 'Hello' }],
-      // });
-      // expect(stream).toHaveProperty(Symbol.asyncIterator);
-    });
-
-    it.skip('should implement generateObject method for structured output', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const schema = { type: 'object', properties: { name: { type: 'string' } } };
-      // const result = await provider.generateObject({
-      //   messages: [{ role: 'user', content: 'Generate a name' }],
-      //   schema,
-      // });
-      // expect(result).toHaveProperty('object');
-      // expect(result.object).toHaveProperty('name');
-    });
+  it('streams pieces, to the reader and to onToken', async () => {
+    const llm = await provider(model, [{ chunks: ['one ', 'two ', 'three'] }]);
+    const tokens: string[] = [];
+    const pieces: string[] = [];
+    for await (const chunk of await llm.streamText({ ...ask, onToken: (token) => tokens.push(token) })) {
+      if (chunk.text) pieces.push(chunk.text);
+    }
+    expect(pieces).toEqual(['one ', 'two ', 'three']);
+    expect(tokens).toEqual(pieces);
   });
 
-  describe('Tool Calling', () => {
-    it.skip('should support tool definitions', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const tools = [{
-      //   name: 'get_weather',
-      //   description: 'Get weather for a location',
-      //   parameters: {
-      //     type: 'object',
-      //     properties: { location: { type: 'string' } },
-      //     required: ['location'],
-      //   },
-      // }];
-      // const result = await provider.generateText({
-      //   messages: [{ role: 'user', content: 'What is the weather in London?' }],
-      //   tools,
-      // });
-      // expect(result).toHaveProperty('toolCalls');
-    });
-
-    it.skip('should validate tool call arguments', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const tools = [{
-      //   name: 'calculate',
-      //   parameters: {
-      //     type: 'object',
-      //     properties: { a: { type: 'number' }, b: { type: 'number' } },
-      //     required: ['a', 'b'],
-      //   },
-      // }];
-      // // Tool call validation should happen
-    });
+  it('offers tools and returns the call the model made', async () => {
+    const llm = await provider(model, [{ tools: [{ name: 'get_weather', args: { location: 'London' } }] }]);
+    const parameters = { type: 'object', properties: { location: { type: 'string' } }, required: ['location'] };
+    const result = await llm.generateText({ ...ask, tools: [{ name: 'get_weather', description: 'Get weather', parameters }] });
+    expect(server.requests[0].toolNames).toEqual(['get_weather']);
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.toolCalls![0].function.name).toBe('get_weather');
+    expect(JSON.parse(result.toolCalls![0].function.arguments)).toEqual({ location: 'London' });
   });
 
-  describe('Streaming', () => {
-    it.skip('should yield text chunks', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // const stream = await provider.streamText({
-      //   messages: [{ role: 'user', content: 'Count to 5' }],
-      // });
-      // const chunks: string[] = [];
-      // for await (const chunk of stream) {
-      //   chunks.push(chunk.text);
-      // }
-      // expect(chunks.length).toBeGreaterThan(0);
-    });
-
-    it.skip('should support onToken callback', async () => {
-      // const tokens: string[] = [];
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // await provider.streamText({
-      //   messages: [{ role: 'user', content: 'Hello' }],
-      //   onToken: (token) => tokens.push(token),
-      // });
-      // expect(tokens.length).toBeGreaterThan(0);
-    });
+  it('returns an object for a schema', async () => {
+    // Claude is asked through a tool, the others for JSON text.
+    const reply = { name: 'Ada' };
+    const llm = await provider(model, [{ text: JSON.stringify(reply) }]);
+    server.setScript((request) => request.toolNames.length
+      ? { tools: [{ name: request.toolNames[0], args: reply }] }
+      : { text: JSON.stringify(reply) });
+    const { object } = await llm.generateObject({ ...ask, schema: { type: 'object', properties: { name: { type: 'string' } } } });
+    expect(object).toEqual(reply);
   });
 
-  describe('Error Handling', () => {
-    it.skip('should handle rate limiting with retry', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini', { maxRetries: 3 });
-      // // Should retry on 429 errors
-    });
+  it('tries again after a rate limit', async () => {
+    // The wait between tries is about a second; only that one is shortened.
+    const real = setTimeout;
+    const wait = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms = 0) =>
+      real(fn, ms >= 300 && ms <= 2000 ? 1 : ms)) as typeof setTimeout);
+    try {
+      const llm = await provider(model, [{ status: 429 }, { text: 'ok' }], { maxRetries: 1 });
+      expect((await llm.generateText(ask)).text).toBe('ok');
+    } finally {
+      wait.mockRestore();
+    }
+    expect(server.requests).toHaveLength(2);
+  });
 
-    it.skip('should throw on invalid API key', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini');
-      // // With invalid key, should throw AuthenticationError
-    });
+  it('rejects a wrong key at once', async () => {
+    const llm = await provider(model, [{ status: 401, error: { message: 'Bad key' } }, { text: 'never' }]);
+    await expect(llm.generateText(ask)).rejects.toMatchObject({ status: 401 });
+    expect(server.requests).toHaveLength(1);
+  });
 
-    it.skip('should handle timeout', async () => {
-      // const provider = createProvider('openai/gpt-4o-mini', { timeout: 1000 });
-      // // Should throw TimeoutError on slow responses
-    });
+  it('leaves the key out of an error that quotes it', async () => {
+    const llm = await provider(model, [{ status: 401, error: { message: 'Wrong key: k-0123456789.' } }], { apiKey: 'k-0123456789' });
+    await expect(llm.generateText(ask)).rejects.toThrow('Wrong key: [REDACTED].');
   });
 });
 
-describe('Token Usage Tracking', () => {
-  it.skip('should track input tokens', async () => {
-    // const provider = createProvider('openai/gpt-4o-mini');
-    // const result = await provider.generateText({
-    //   messages: [{ role: 'user', content: 'Hello' }],
-    // });
-    // expect(result.usage).toHaveProperty('promptTokens');
-    // expect(result.usage.promptTokens).toBeGreaterThan(0);
-  });
-
-  it.skip('should track output tokens', async () => {
-    // const provider = createProvider('openai/gpt-4o-mini');
-    // const result = await provider.generateText({
-    //   messages: [{ role: 'user', content: 'Hello' }],
-    // });
-    // expect(result.usage).toHaveProperty('completionTokens');
-    // expect(result.usage.completionTokens).toBeGreaterThan(0);
-  });
-
-  it.skip('should calculate total tokens', async () => {
-    // const provider = createProvider('openai/gpt-4o-mini');
-    // const result = await provider.generateText({
-    //   messages: [{ role: 'user', content: 'Hello' }],
-    // });
-    // expect(result.usage.totalTokens).toBe(
-    //   result.usage.promptTokens + result.usage.completionTokens
-    // );
-  });
+it('gives up on a slow answer after `timeout` (OpenAI)', async () => {
+  const llm = await provider('openai/gpt-4o-mini', [{ hang: true }], { timeout: 50, maxRetries: 0 });
+  // In Jest the client cannot tell the abort of its own timer from a lost connection.
+  await expect(llm.generateText(ask)).rejects.toThrow(/timed out|connection error/i);
 });

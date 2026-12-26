@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Dict, Hashable, List, Optional
+from typing import Any, Dict, Hashable, List, Optional, Tuple
 from .._lockmap import LockMap
 
 logger = logging.getLogger(__name__)
@@ -52,10 +52,12 @@ class DebouncedBatch:
     """One dispatchable turn coalesced from a debounce burst.
 
     ``final`` is the separator-joined burst text to hand the agent (the same
-    input the debouncer always produced).
+    input the debouncer always produced). ``items`` is what each caller of the
+    burst passed as ``item``, in the same order.
     """
 
     final: str
+    items: Tuple[Any, ...] = ()
 
 
 class InboundDebouncer:
@@ -84,6 +86,7 @@ class InboundDebouncer:
         self._first_enqueued: Dict[Hashable, float] = {}
         self._separator = separator
         self._buffers: Dict[Hashable, List[str]] = {}
+        self._items: Dict[Hashable, List[Any]] = {}
         self._timers: Dict[Hashable, asyncio.TimerHandle] = {}
         self._futures: Dict[Hashable, List[asyncio.Future]] = {}
         self._locks = LockMap()
@@ -91,7 +94,9 @@ class InboundDebouncer:
     def _get_lock(self, user_id: Hashable) -> asyncio.Lock:
         return self._locks.get(user_id)
 
-    async def debounce(self, user_id: Hashable, text: str) -> Optional[DebouncedBatch]:
+    async def debounce(
+        self, user_id: Hashable, text: str, item: Any = None
+    ) -> Optional[DebouncedBatch]:
         """Buffer *text* for *user_id* and return the burst's single batch.
 
         Use a key that includes the sender and conversation route.
@@ -106,7 +111,7 @@ class InboundDebouncer:
         the agent with the same coalesced string.
         """
         if self._debounce_s <= 0:
-            return DebouncedBatch(final=text)
+            return DebouncedBatch(final=text, items=(item,))
 
         lock = self._get_lock(user_id)
         async with lock:
@@ -116,9 +121,11 @@ class InboundDebouncer:
             # Add to buffer
             if user_id not in self._buffers:
                 self._buffers[user_id] = []
+                self._items[user_id] = []
                 self._futures[user_id] = []
 
             self._buffers[user_id].append(text)
+            self._items[user_id].append(item)
             self._futures[user_id].append(future)
 
             # Cancel existing timer and reschedule, bounded by max-wait
@@ -150,6 +157,7 @@ class InboundDebouncer:
         with ``None`` (see :meth:`debounce`).
         """
         messages = self._buffers.pop(user_id, [])
+        items = self._items.pop(user_id, [])
         futures = self._futures.pop(user_id, [])
         self._timers.pop(user_id, None)
         self._first_enqueued.pop(user_id, None)
@@ -157,7 +165,9 @@ class InboundDebouncer:
         if not messages:
             return
 
-        batch = DebouncedBatch(final=self._separator.join(messages))
+        batch = DebouncedBatch(
+            final=self._separator.join(messages), items=tuple(items)
+        )
         # The last *unfinished* caller owns the batch: a cancelled caller's
         # future is already done, and resolving by position would then hand
         # ``None`` to every survivor and drop the burst on the floor.
@@ -183,3 +193,84 @@ class InboundDebouncer:
             # Resolve futures with whatever is buffered
             self._flush(user_id)
         return count
+
+
+async def join_burst(
+    debouncer: InboundDebouncer,
+    session: Any,
+    key: Hashable,
+    text: str,
+    item: Any = None,
+    *,
+    user_id: str,
+    message_id: str,
+    chat_id: str = "",
+    account: str = "default",
+) -> Optional[DebouncedBatch]:
+    """``debouncer.debounce()`` for a message that the platform may deliver again.
+
+    A burst runs under the id of its last message. If that one was answered
+    before, the session's journal would reject the turn and lose the new texts
+    beside it, so such a message is dropped here (``None``). The ids of the
+    others are noted, and the journal records them when the turn completes.
+    """
+    from ._ingress import InboundJournal
+
+    journal = getattr(session, "_ingress_journal", None)
+    if not isinstance(journal, InboundJournal) or not message_id or debouncer._debounce_s <= 0:
+        return await debouncer.debounce(key, text, *(() if item is None else (item,)))
+
+    entry = session._journal_entry(user_id, chat_id, account, message_id)
+    try:
+        if journal.is_handled(**entry):
+            return None
+    except Exception as e:
+        logger.warning("Could not look up message %s in the journal: %s", message_id, e)
+    batch = await debouncer.debounce(key, text, (item, message_id))
+    if batch is None:
+        return None
+    session._note_burst(entry, [other for _, other in batch.items if other != message_id])
+    return DebouncedBatch(final=batch.final, items=tuple(own for own, _ in batch.items))
+
+
+class ArrivalOrder:
+    """Runs concurrent handlers one at a time, in the order they joined.
+
+    A lock is first come, first served by whoever is ready, so a text would
+    overtake a voice note that is still being transcribed. Join before the
+    first ``await``; slow preparation may then overlap::
+
+        with order.join() as place:
+            text = await transcribe(message)
+            await place.reached()
+            await run_turn(text)
+    """
+
+    def __init__(self) -> None:
+        self._last: Optional[asyncio.Future] = None
+
+    def join(self) -> "_Place":
+        place = _Place(self._last)
+        self._last = place.left
+        return place
+
+
+class _Place:
+    def __init__(self, before: Optional[asyncio.Future]) -> None:
+        self._before = before
+        self.left: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def reached(self) -> None:
+        """Wait until every handler that joined earlier has left."""
+        if self._before is not None:
+            await asyncio.shield(self._before)
+
+    def __enter__(self) -> "_Place":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        # One that leaves early does not let the next one past those before it.
+        if self._before is None or self._before.done():
+            self.left.set_result(None)
+        else:
+            self._before.add_done_callback(lambda _: self.left.set_result(None))

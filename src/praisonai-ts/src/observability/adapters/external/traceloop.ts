@@ -1,14 +1,8 @@
-/**
- * Traceloop Observability Adapter
- *
- * DELIVERY IS NOT IMPLEMENTED. This adapter records traces in memory and sends
- * nothing to Traceloop. It therefore reports `isEnabled === false` and warns on
- * construction; see `./undelivered.ts` for the rationale.
- */
+/** Traceloop Observability Adapter: sends traces by OTLP, see `../otlp.ts`. */
 import type { ObservabilityToolConfig } from '../../types';
-import { UndeliveredObservabilityAdapter } from './undelivered';
+import { OtlpObservabilityAdapter } from '../otlp';
 
-export class TraceloopObservabilityAdapter extends UndeliveredObservabilityAdapter {
+export class TraceloopObservabilityAdapter extends OtlpObservabilityAdapter {
   constructor(config?: ObservabilityToolConfig) {
     super('traceloop', config);
   }

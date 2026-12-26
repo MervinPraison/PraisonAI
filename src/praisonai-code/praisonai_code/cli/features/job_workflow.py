@@ -26,7 +26,6 @@ import operator
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -261,15 +260,7 @@ class JobWorkflowExecutor:
                 return {"ok": False, "error": "Empty command after parsing"}
         except ValueError as e:
             return {"ok": False, "error": f"Invalid command syntax: {str(e)}"}
-        result = subprocess.run(
-            args, shell=False, cwd=cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
-        if result.returncode != 0:
-            error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
-            return {"ok": False, "error": error, "returncode": result.returncode}
-        return {"ok": True, "output": result.stdout.strip()}
+        return self._run_process(args, cwd, env, step)
 
     def _exec_python_script(self, script_path: str, step: Dict) -> Dict:
         """Execute a Python script file."""
@@ -283,11 +274,14 @@ class JobWorkflowExecutor:
         cmd = [sys.executable, str(resolved)] + args_list
 
         env = self._build_env(step)
-        result = subprocess.run(
-            cmd, cwd=self._cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
+        return self._run_process(cmd, self._cwd, env, step)
+
+    @staticmethod
+    def _run_process(args: List[str], cwd: str, env: Dict, step: Dict) -> Dict:
+        """Run a command; past the step's timeout, end it with everything it has started."""
+        from praisonaiagents.utils.process import run_command
+
+        result = run_command(args, cwd=cwd, env=env, timeout=step.get("timeout", 300))
         if result.returncode != 0:
             error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
             return {"ok": False, "error": error, "returncode": result.returncode}
@@ -560,6 +554,8 @@ class JobWorkflowExecutor:
                 tools=tools,
                 llm=model,
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             # Get prompt - use prompt field, or instructions, or goal
             prompt = agent_config.get("prompt", agent_config.get("goal", instructions))

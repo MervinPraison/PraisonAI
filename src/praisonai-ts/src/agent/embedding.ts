@@ -5,6 +5,11 @@
  * Generates embeddings for text using embedding models.
  */
 
+import { cosineSimilarity, getEmbeddingConfig, mergeSettings } from '../embeddings';
+import { connectionOf, getEnv } from '../llm/openaiClientOptions';
+import type { EmbeddingOptions } from '../llm/embeddings';
+import { setHidden } from '../utils/hidden';
+
 // ============================================================================
 // Configuration Types
 // ============================================================================
@@ -13,14 +18,18 @@
  * Configuration for Embedding settings.
  */
 export interface EmbeddingConfig {
-  /** Embedding model to use */
+  /** Embedding model to use, when the agent names none */
   model?: string;
   /** Dimensions for the embedding */
   dimensions?: number;
-  /** Batch size for processing multiple texts */
+  /** Most texts in one request (default: as many as the vendor takes) */
   batchSize?: number;
-  /** Timeout in seconds */
+  /** Seconds after which a call gives up, retries included (default: no limit) */
   timeout?: number;
+  /** The same as `baseUrl` of the agent */
+  apiBase?: string;
+  /** The same as `apiKey` of the agent */
+  apiKey?: string;
 }
 
 /**
@@ -53,35 +62,33 @@ export interface BatchEmbeddingResult {
   };
 }
 
+/** One result of `findMostSimilar()`. */
+export interface SimilarText {
+  text: string;
+  similarity: number;
+  /** Its place in the list of candidates */
+  index: number;
+}
+
 /**
  * Configuration for creating an EmbeddingAgent.
  */
 export interface EmbeddingAgentConfig {
   /** Agent name */
   name?: string;
-  /** Embedding model */
+  /** Embedding model. Default: that of `setEmbeddingConfig()`, PRAISONAI_EMBEDDING_MODEL, OPENAI_EMBEDDING_MODEL, then `text-embedding-3-small` */
   llm?: string;
   /** Alias for llm */
   model?: string;
+  /** Default: the environment variable of the vendor */
+  apiKey?: string;
+  /** Address of the embedding API */
+  baseUrl?: string;
   /** Embedding configuration */
   embedding?: boolean | EmbeddingConfig;
   /** Enable verbose output */
   verbose?: boolean;
 }
-
-// ============================================================================
-// Default Configuration
-// ============================================================================
-
-// `dimensions` is deliberately absent: leaving it undefined means "use the
-// model's native size", and it is only forwarded to the provider when a caller
-// asks for a specific value. Defaulting it to 1536 here would silently request
-// a truncation for every model, including ones whose native size differs.
-const DEFAULT_EMBEDDING_CONFIG: Omit<Required<EmbeddingConfig>, 'dimensions'> = {
-  model: 'text-embedding-3-small',
-  batchSize: 100,
-  timeout: 60,
-};
 
 // ============================================================================
 // EmbeddingAgent Class
@@ -108,32 +115,53 @@ export class EmbeddingAgent {
   static readonly DEFAULT_MODEL = 'text-embedding-3-small';
 
   readonly name: string;
-  private readonly model: string;
+  private readonly model?: string;
   private readonly verbose: boolean;
-  private readonly embeddingConfig: EmbeddingConfig;
+  private readonly embeddingConfig!: EmbeddingConfig;
 
-  constructor(config: EmbeddingAgentConfig) {
+  constructor(config: EmbeddingAgentConfig = {}) {
+    const embedding = typeof config.embedding === 'object' ? config.embedding : {};
     this.name = config.name || 'EmbeddingAgent';
-    this.model = config.llm || config.model || process.env.OPENAI_EMBEDDING_MODEL || EmbeddingAgent.DEFAULT_MODEL;
+    this.model = config.llm || config.model || embedding.model;
     this.verbose = config.verbose ?? true;
-
-    // Resolve embedding configuration
-    if (config.embedding === undefined || config.embedding === true || config.embedding === false) {
-      this.embeddingConfig = { ...DEFAULT_EMBEDDING_CONFIG };
-    } else {
-      this.embeddingConfig = { ...DEFAULT_EMBEDDING_CONFIG, ...config.embedding };
+    const { batchSize } = embedding;
+    if (batchSize !== undefined && !(Number.isInteger(batchSize) && batchSize > 0)) {
+      throw new TypeError(`EmbeddingAgent: batchSize must be a whole number above 0, not ${batchSize}.`);
     }
+    const own = connectionOf(config);
+    const more = connectionOf(embedding);
+    // It may hold a key.
+    setHidden(this, {
+      embeddingConfig: { ...embedding, apiKey: own.apiKey ?? more.apiKey, apiBase: own.baseURL ?? more.baseURL },
+    });
   }
 
   /**
-   * Options forwarded to the embedding provider. `dimensions` is included only
-   * when a caller configured one, so a default model keeps its native size and
-   * the provider call is not padded with a value it may reject.
+   * What is sent on to the embedding provider: only what was asked for, so a
+   * default model keeps its native size and the provider is not given a value
+   * it may reject.
    */
-  private embedOptions(): { model: string; dimensions?: number } {
-    return this.embeddingConfig.dimensions === undefined
-      ? { model: this.model }
-      : { model: this.model, dimensions: this.embeddingConfig.dimensions };
+  private embedOptions(own: EmbeddingOptions): EmbeddingOptions {
+    const { dimensions, apiKey, apiBase, timeout } = this.embeddingConfig;
+    const signals = [own.abortSignal, timeout ? AbortSignal.timeout(timeout * 1000) : undefined].filter((each) => each !== undefined);
+    const named = mergeSettings({ model: this.model, dimensions, apiKey: apiKey || undefined, baseUrl: apiBase || undefined }, own);
+    return {
+      ...(named.model ? named : mergeSettings(this.sharedSettings(Boolean(named.apiKey || named.baseUrl)), named)),
+      ...(signals.length > 0 ? { abortSignal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),
+    };
+  }
+
+  /**
+   * The model of `setEmbeddingConfig()`, for an agent that names none, so that its vectors
+   * match those of `embed()`. A key and an address belong together: with one of its own, the
+   * agent does not get the other from there.
+   */
+  private sharedSettings(ownConnection: boolean): EmbeddingOptions {
+    const { apiKey, baseUrl, headers, ...shared } = getEmbeddingConfig();
+    // A provider without a model has a default of its own.
+    const model = shared.model || (shared.provider ? undefined
+      : getEnv('PRAISONAI_EMBEDDING_MODEL') || getEnv('OPENAI_EMBEDDING_MODEL') || EmbeddingAgent.DEFAULT_MODEL);
+    return { ...shared, model, ...(ownConnection ? {} : { apiKey, baseUrl, headers }) };
   }
 
   private log(message: string): void {
@@ -146,22 +174,23 @@ export class EmbeddingAgent {
    * Generate embedding for a single text.
    * 
    * @param text - Text to embed
+   * @param options - Another model, size, key and so on for this call
    * @returns EmbeddingResult with the embedding vector
    */
-  async embed(text: string): Promise<EmbeddingResult> {
+  async embed(text: string, options: EmbeddingOptions = {}): Promise<EmbeddingResult> {
     this.log(`Generating embedding for text (${text.length} chars)...`);
 
-    // Delegates to the real network-backed embedder (AI SDK preferred, native
-    // OpenAI fallback). This previously returned `Math.random()` vectors tagged
+    // Delegates to the real network-backed embedder. This previously returned `Math.random()` vectors tagged
     // with the configured model name, so every similarity score computed from
     // them was noise that looked like a successful result. There is no random
     // fallback: if the provider cannot be reached the error propagates.
     const { embed: embedAsync } = await import('../llm/embeddings');
-    const result = await embedAsync(text, this.embedOptions());
+    const sent = this.embedOptions(options);
+    const result = await embedAsync(text, sent);
 
     return {
       embedding: result.embedding,
-      model: this.model,
+      model: sent.model ?? result.model!,
       usage: result.usage
         ? { promptTokens: result.usage.tokens, totalTokens: result.usage.tokens }
         : undefined,
@@ -172,23 +201,58 @@ export class EmbeddingAgent {
    * Generate embeddings for multiple texts.
    * 
    * @param texts - Array of texts to embed
+   * @param options - Another model, size, key and so on for this call
    * @returns BatchEmbeddingResult with all embeddings
    */
-  async embedMany(texts: string[]): Promise<BatchEmbeddingResult> {
+  async embedMany(texts: string[], options: EmbeddingOptions = {}): Promise<BatchEmbeddingResult> {
     this.log(`Generating embeddings for ${texts.length} texts...`);
 
     // One batched provider call rather than N sequential ones. Same honesty
     // rule as embed(): a provider failure throws, it never degrades to noise.
     const { embedMany: embedManyAsync } = await import('../llm/embeddings');
-    const result = await embedManyAsync(texts, this.embedOptions());
+    const sent = this.embedOptions(options);
+    const size = this.embeddingConfig.batchSize ?? Math.max(texts.length, 1);
+    const embeddings: number[][] = [];
+    let tokens: number | undefined;
+    let { model } = sent;
+    for (let from = 0; from < texts.length; from += size) {
+      const result = await embedManyAsync(texts.slice(from, from + size), sent);
+      embeddings.push(...result.embeddings);
+      model ??= result.model;
+      if (result.usage) tokens = (tokens ?? 0) + result.usage.tokens;
+    }
 
     return {
-      embeddings: result.embeddings,
-      model: this.model,
-      usage: result.usage
-        ? { promptTokens: result.usage.tokens, totalTokens: result.usage.tokens }
-        : undefined,
+      embeddings,
+      model: model!,
+      usage: tokens === undefined ? undefined : { promptTokens: tokens, totalTokens: tokens },
     };
+  }
+
+  /** The same as `embedMany()`, but only the vectors. */
+  async embedBatch(texts: string[], options?: EmbeddingOptions): Promise<number[][]> {
+    return (await this.embedMany(texts, options)).embeddings;
+  }
+
+  /** How close two texts are in meaning: 1 for the same, around 0 for nothing in common. */
+  async similarity(text1: string, text2: string, options?: EmbeddingOptions): Promise<number> {
+    const [a, b] = await this.embedBatch([text1, text2], options);
+    return this.cosineSimilarity(a, b);
+  }
+
+  /** The same as `embed()`, under Python's name. */
+  aembed(text: string, options?: EmbeddingOptions): Promise<EmbeddingResult> {
+    return this.embed(text, options);
+  }
+
+  /** The same as `embedBatch()`, under Python's name. */
+  aembedBatch(texts: string[], options?: EmbeddingOptions): Promise<number[][]> {
+    return this.embedBatch(texts, options);
+  }
+
+  /** The same as `similarity()`, under Python's name. */
+  asimilarity(text1: string, text2: string, options?: EmbeddingOptions): Promise<number> {
+    return this.similarity(text1, text2, options);
   }
 
   /**
@@ -198,43 +262,24 @@ export class EmbeddingAgent {
     if (a.length !== b.length) {
       throw new Error('Embeddings must have the same dimensions');
     }
-
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-
-    return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+    return cosineSimilarity(a, b);
   }
 
   /**
-   * Find the most similar text from a list.
+   * Find the most similar text from a list, or with `topK` the closest ones, best first.
    */
-  async findMostSimilar(query: string, candidates: string[]): Promise<{ text: string; similarity: number; index: number }> {
-    const queryResult = await this.embed(query);
-    const candidateResults = await this.embedMany(candidates);
-
-    let bestIndex = 0;
-    let bestSimilarity = -1;
-
-    for (let i = 0; i < candidateResults.embeddings.length; i++) {
-      const similarity = this.cosineSimilarity(queryResult.embedding, candidateResults.embeddings[i]);
-      if (similarity > bestSimilarity) {
-        bestSimilarity = similarity;
-        bestIndex = i;
-      }
+  findMostSimilar(query: string, candidates: string[]): Promise<SimilarText>;
+  findMostSimilar(query: string, candidates: string[], topK: number, options?: EmbeddingOptions): Promise<SimilarText[]>;
+  async findMostSimilar(query: string, candidates: string[], topK?: number, options?: EmbeddingOptions): Promise<SimilarText | SimilarText[]> {
+    if (candidates.length === 0) {
+      if (topK !== undefined) return [];
+      throw new Error('findMostSimilar: there are no candidates to compare with.');
     }
-
-    return {
-      text: candidates[bestIndex],
-      similarity: bestSimilarity,
-      index: bestIndex,
-    };
+    const [wanted, ...vectors] = await this.embedBatch([query, ...candidates], options);
+    const ranked = vectors
+      .map((vector, index) => ({ text: candidates[index], similarity: this.cosineSimilarity(wanted, vector), index }))
+      .sort((a, b) => b.similarity - a.similarity);
+    return topK === undefined ? ranked[0] : ranked.slice(0, topK);
   }
 }
 
@@ -245,6 +290,6 @@ export class EmbeddingAgent {
 /**
  * Create an EmbeddingAgent instance.
  */
-export function createEmbeddingAgent(config: EmbeddingAgentConfig): EmbeddingAgent {
+export function createEmbeddingAgent(config: EmbeddingAgentConfig = {}): EmbeddingAgent {
   return new EmbeddingAgent(config);
 }

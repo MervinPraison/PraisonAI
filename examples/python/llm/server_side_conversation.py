@@ -3,14 +3,14 @@
 This opts into provider-side response storage. Historical tokens still count
 toward the context window and input-token billing.
 
-CLI: praisonai "Remember ORANGE-PANDA" --llm gpt-4o-mini --server-side-conversation
+CLI: praisonai "Remember ORANGE-PANDA" --llm gpt-6-luna --server-side-conversation
 """
 
 from praisonaiagents import Agent
 
 agent = Agent(
     instructions="Answer briefly.",
-    llm={"model": "gpt-4o-mini", "server_side_conversation": True},
+    llm={"model": "gpt-6-luna", "server_side_conversation": True},
 )
 print(agent.start("My project is called ORANGE-PANDA. Remember that name."))
 # Expected: a brief acknowledgement of ORANGE-PANDA.

@@ -13,6 +13,11 @@ No ingress enabled. Port-forward to test locally:
   curl http://127.0.0.1:{{ .Values.service.port }}/health
 {{- end }}
 
+{{- if not .Values.config }}
+WARNING: `config` is empty. The gateway stops at start ("No gateway config found")
+unless `command` names a config that is part of the image.
+{{- end }}
+
 {{- if .Values.auth.enabled }}
 Auth: enabled ({{ .Values.auth.secretKey }} from secret "{{ include "praisonai-gateway.authSecretName" . }}").
 {{- else }}

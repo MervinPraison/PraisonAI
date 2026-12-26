@@ -14,10 +14,12 @@ This approach follows the protocol-driven core principle by moving heavy impleme
 out of the core Memory class while preserving backward compatibility.
 """
 
+import inspect
 import logging
 import os
 import threading
 from asyncio import CancelledError
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 from ..protocols import MemoryProtocol
 
@@ -37,6 +39,34 @@ def sanitize_chroma_metadata(metadata: Dict) -> Dict:
     return sanitized
 
 
+@lru_cache(maxsize=16)
+def _mem0_limit_name(method) -> Optional[str]:
+    """What mem0 2.x calls ``limit`` in ``method``; ``None`` for 0.1.x and 1.x."""
+    params = inspect.signature(method).parameters
+    if "top_k" in params:  # Memory
+        return "top_k"
+    if "options" in params:  # MemoryClient, whose get_all() has pages
+        return "page_size" if method.__name__ == "get_all" else "top_k"
+    return None
+
+
+def mem0_call(method, **kwargs):
+    """Call ``search`` or ``get_all`` of a mem0 object of any version.
+
+    ``kwargs`` are those of mem0 1.x. mem0 2.x refuses ``user_id``, ``agent_id``
+    and ``run_id`` as arguments and reads them from ``filters``; its signature
+    says so, and is read once for each method.
+    """
+    limit_name = _mem0_limit_name(getattr(method, "__func__", method))
+    if limit_name:
+        scope = {key: kwargs.pop(key, None) for key in ("user_id", "agent_id", "run_id")}
+        # As in 1.x: an empty id is no scope, and an id wins over one in filters.
+        kwargs["filters"] = {**(kwargs.get("filters") or {}), **{k: v for k, v in scope.items() if v}}
+        if "limit" in kwargs:
+            kwargs[limit_name] = kwargs.pop("limit")
+    return method(**kwargs)
+
+
 def safe_mem0_search(mem0_client, **kwargs) -> List[Dict[str, Any]]:
     """
     Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.
@@ -48,7 +78,7 @@ def safe_mem0_search(mem0_client, **kwargs) -> List[Dict[str, Any]]:
     Any other TypeError is re-raised unchanged.
     """
     try:
-        return mem0_client.search(**kwargs)
+        return mem0_call(mem0_client.search, **kwargs)
     except TypeError as e:
         error_msg = str(e).lower()
         if "unexpected keyword argument" in error_msg and "vectors" in error_msg:
@@ -248,7 +278,7 @@ class Mem0MemoryAdapter:
     
     def get_all_memories(self, **kwargs) -> List[Dict[str, Any]]:
         """Get all memories from mem0."""
-        return self.mem0_client.get_all(**kwargs)
+        return mem0_call(self.mem0_client.get_all, **kwargs)
 
 
 def _create_chroma_client(chromadb, chroma_settings, path):

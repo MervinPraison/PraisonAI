@@ -18,6 +18,7 @@ from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
+from ..utils.text_file import read_text
 
 logger = get_logger(__name__)
 
@@ -94,10 +95,7 @@ class YAMLWorkflowParser:
         if not file_path.exists():
             raise FileNotFoundError(f"Workflow file not found: {file_path}")
         
-        with open(file_path, 'r') as f:
-            yaml_content = f.read()
-        
-        return self.parse_string(yaml_content, extra_vars=extra_vars)
+        return self.parse_string(read_text(file_path), extra_vars=extra_vars)
     
     def parse_string(self, yaml_content: str, extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -295,6 +293,12 @@ class YAMLWorkflowParser:
             # Convert roles format to agents format
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
+        from ..permissions.manager import attach_file_permissions, combine_file_permissions
+        including = getattr(self, "_including_permissions", None)
+        if including:  # rules of the file that includes this one
+            data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
+        for agent_id, agent in self._agents.items():
+            attach_file_permissions(agent, agents_data[agent_id], data)
         
         # Parse callbacks
         callbacks_data = data.get('callbacks', {})
@@ -417,6 +421,12 @@ class YAMLWorkflowParser:
         
         # Store approved tools for auto-approval during workflow execution
         workflow.approve_tools = approve_tools
+        # Rules for the agents that action-only steps build while running
+        workflow._file_permissions = data.get('permissions')
+        # ``approval`` blocks for the host, which resolves the backends they name
+        workflow._file_approvals = [
+            (agent, agents_data[agent_id].get('approval')) for agent_id, agent in self._agents.items()
+        ]
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided
@@ -486,6 +496,12 @@ class YAMLWorkflowParser:
 
             if isinstance(role_config.get('execution'), dict):
                 agent['execution'] = role_config['execution']
+
+            for key in ('approval', 'permissions'):
+                if key in role_config:
+                    agent[key] = role_config[key]
+            if 'tool_timeout' in role_config:
+                agent['tool_timeout'] = role_config['tool_timeout']
 
             agents[role_id] = agent
         
@@ -615,6 +631,14 @@ class YAMLWorkflowParser:
                 _execution['max_execution_time'] = max_execution_time
             if _execution:
                 agent_kwargs['execution'] = _execution
+            # Seconds allowed for one tool call; 0 means no limit.
+            tool_timeout = config.get('tool_timeout')
+            if (
+                isinstance(tool_timeout, (int, float))
+                and not isinstance(tool_timeout, bool)
+                and tool_timeout > 0
+            ):
+                agent_kwargs['tool_config'] = {'timeout': tool_timeout}
             _reflection: Dict[str, Any] = {}
             if reflect_llm is not None:
                 _reflection['llm'] = reflect_llm
@@ -666,7 +690,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/tts-1, openai/gpt-transcribe)
+            llm: LLM model (e.g., openai/gpt-audio-1.5, openai/gpt-transcribe)
             config: Full agent configuration
             
         Returns:
@@ -691,7 +715,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/sora-2)
+            llm: LLM model (e.g., vertex_ai/veo-3.1-fast-generate-001)
             config: Full agent configuration
             
         Returns:
@@ -763,7 +787,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., o3-deep-research)
+            llm: LLM model (e.g., gpt-5.6-sol)
             config: Full agent configuration
             
         Returns:
@@ -776,7 +800,7 @@ class YAMLWorkflowParser:
         
         agent = DeepResearchAgent(
             name=name,
-            model=llm or 'o3-deep-research',
+            model=llm or DeepResearchAgent.DEFAULT_OPENAI_MODEL,
             instructions=instructions,
         )
         return agent

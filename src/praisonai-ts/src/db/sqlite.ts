@@ -3,6 +3,8 @@
  * Persistent storage using SQLite for sessions, messages, and runs
  */
 
+import { openWithAnyDriver } from './sqlite-driver';
+
 export interface SQLiteConfig {
   filename: string;
   verbose?: boolean;
@@ -45,8 +47,9 @@ export interface DbTrace {
 }
 
 /**
- * SQLite Adapter - Uses better-sqlite3 for synchronous operations
- * Falls back to sql.js for browser compatibility
+ * SQLite Adapter - Uses better-sqlite3 when it is installed, else the driver
+ * built into Node 22.5 and later. Without either it keeps the data in memory and
+ * says so.
  */
 export class SQLiteAdapter {
   private db: any;
@@ -63,14 +66,12 @@ export class SQLiteAdapter {
     if (this.initialized) return;
 
     try {
-      // Try better-sqlite3 first (Node.js)
-      // @ts-ignore - optional dependency
-      const Database = (await import('better-sqlite3')).default;
-      this.db = new Database(this.filename, { verbose: this.verbose ? console.log : undefined });
-      this.db.pragma('journal_mode = WAL');
+      const log = this.verbose ? console.log : undefined;
+      this.db = (await openWithAnyDriver(this.filename, undefined, undefined, log)).connection;
+      this.db.exec('PRAGMA journal_mode = WAL');
     } catch (e) {
       // Fallback to in-memory Map-based storage
-      console.warn('SQLite not available, using in-memory storage');
+      console.warn(`SQLite not available, using in-memory storage: nothing is saved to disk.\n${(e as Error).message}`);
       this.db = new InMemoryDb();
     }
 

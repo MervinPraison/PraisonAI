@@ -141,6 +141,7 @@ describe('RAG Models (Python Parity)', () => {
 
   describe('RetrievalPolicy', () => {
     it('should have all policy types', () => {
+      expect(RetrievalPolicy.AUTO).toBe('auto');
       expect(RetrievalPolicy.ALWAYS).toBe('always');
       expect(RetrievalPolicy.ON_DEMAND).toBe('on_demand');
       expect(RetrievalPolicy.SMART).toBe('smart');

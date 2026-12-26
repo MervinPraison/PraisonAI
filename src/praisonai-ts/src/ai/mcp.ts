@@ -4,7 +4,10 @@
  * Provides MCP client utilities for connecting to MCP servers and using their tools.
  */
 
-import { createToolDiscoveryClient } from '../utils/mcp-pagination';
+import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import { connectTimeout, createTransport, defaultConnectTimeout, type OAuthClientProvider } from '../mcp/connect';
+import type { MCPOAuthOptions } from '../mcp/oauth';
+import { connectWithin, createToolDiscoveryClient, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
 
 export interface MCPConfig {
   /** Transport configuration */
@@ -13,27 +16,25 @@ export interface MCPConfig {
   name?: string;
   /** Client version */
   version?: string;
-  /** Callback for uncaught errors */
+  /** Called with errors that belong to no call, such as a stream that broke off */
   onUncaughtError?: (error: unknown) => void;
 }
 
 export type MCPTransportConfig =
-  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
-  | { type: 'sse'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider }
-  | { type: 'http'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider }
+  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
+  | ({ type: 'sse' } & RemoteServer)
+  | ({ type: 'http' } & RemoteServer)
   | { type: 'websocket'; url: string; headers?: Record<string, string> };
 
-/**
- * OAuth client provider for MCP authentication.
- */
-export interface OAuthClientProvider {
-  /** Get the current access token */
-  getAccessToken(): Promise<string | null>;
-  /** Refresh the access token */
-  refreshToken?(): Promise<string | null>;
-  /** Handle OAuth redirect */
-  handleRedirect?(url: string): Promise<void>;
+interface RemoteServer {
+  url: string;
+  headers?: Record<string, string>;
+  authProvider?: OAuthClientProvider | SDKOAuthClientProvider;
+  /** `true` signs in with the browser when the server asks for it, and keeps the login. */
+  oauth?: boolean | MCPOAuthOptions;
 }
+
+export type { OAuthClientProvider } from '../mcp/connect';
 
 export interface MCPClient {
   /** Get tools from the MCP server */
@@ -58,7 +59,7 @@ export interface MCPTool {
   /** Input schema */
   inputSchema: any;
   /** Execute the tool */
-  execute: (args: any) => Promise<any>;
+  execute: (args: any, options?: { abortSignal?: AbortSignal }) => Promise<any>;
 }
 
 export interface MCPResource {
@@ -107,7 +108,7 @@ export interface MCPPromptResult {
 }
 
 // Connection pool for MCP clients
-const clientPool = new Map<string, MCPClient>();
+const clientPool = new Map<string, Promise<MCPClient>>();
 
 /**
  * Create an MCP client.
@@ -157,21 +158,26 @@ export async function createMCP(config: MCPConfig): Promise<MCPClient> {
  */
 async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const transport = await createNativeTransport(config.transport);
+  const transport = await createTransport(config.transport);
 
   const client = createToolDiscoveryClient(Client, {
     name: config.name ?? 'praisonai-ts-mcp',
     version: config.version ?? '1.0.0',
   });
 
-  // No try/catch: a failure to connect is a real failure and must surface.
-  await client.connect(transport);
+  if (config.onUncaughtError) client.onerror = config.onUncaughtError;
 
-  const wrapTool = (tool: any): MCPTool => ({
+  // No try/catch: a failure to connect is a real failure and must surface.
+  const command = config.transport.type === 'stdio' ? config.transport.command : undefined;
+  await connectWithin(client, transport, connectTimeout(transport, defaultConnectTimeout(command)));
+
+  const wrapTool = (tool: any): MCPTool => markMcpTool({
     name: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,
-    execute: async (args: any) => client.callTool({ name: tool.name, arguments: args }),
+    execute: async (args: any, options) => client.callTool(
+      { name: tool.name, arguments: args }, undefined, { signal: options?.abortSignal, ...moreTimeOnProgress },
+    ),
   });
 
   return {
@@ -206,52 +212,6 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
 }
 
 /**
- * Build a `@modelcontextprotocol/sdk` transport for a PraisonAI transport config.
- */
-async function createNativeTransport(config: MCPTransportConfig): Promise<any> {
-  switch (config.type) {
-    case 'stdio': {
-      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
-      return new StdioClientTransport({
-        command: config.command,
-        args: config.args ?? [],
-        env: config.env
-          ? { ...(process.env as Record<string, string>), ...config.env }
-          : undefined,
-      });
-    }
-    case 'sse': {
-      const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
-      // `authProvider` is forwarded to the SDK so OAuth-protected servers can
-      // obtain and refresh credentials; dropping it here made every such
-      // connection fail. Cast: our narrow OAuthClientProvider is a structural
-      // subset of the SDK's, which is all the SDK reads from it.
-      return new SSEClientTransport(new URL(config.url), {
-        requestInit: config.headers ? { headers: config.headers } : undefined,
-        authProvider: config.authProvider as any,
-      });
-    }
-    case 'http': {
-      const { StreamableHTTPClientTransport } = await import(
-        '@modelcontextprotocol/sdk/client/streamableHttp.js'
-      );
-      return new StreamableHTTPClientTransport(new URL(config.url), {
-        requestInit: config.headers ? { headers: config.headers } : undefined,
-        authProvider: config.authProvider as any,
-      });
-    }
-    case 'websocket': {
-      const { WebSocketClientTransport } = await import(
-        '@modelcontextprotocol/sdk/client/websocket.js'
-      );
-      return new WebSocketClientTransport(new URL(config.url));
-    }
-    default:
-      throw new Error(`Unknown transport type: ${(config as any).type}`);
-  }
-}
-
-/**
  * Get or create a pooled MCP client.
  * 
  * @example
@@ -262,12 +222,13 @@ async function createNativeTransport(config: MCPTransportConfig): Promise<any> {
  * ```
  */
 export async function getMCPClient(key: string, config: MCPConfig): Promise<MCPClient> {
-  if (clientPool.has(key)) {
-    return clientPool.get(key)!;
+  let client = clientPool.get(key);
+  if (!client) {
+    const opening = client = createMCP(config);
+    clientPool.set(key, opening);
+    // A connection that failed can be tried again.
+    opening.catch(() => { if (clientPool.get(key) === opening) clientPool.delete(key); });
   }
-
-  const client = await createMCP(config);
-  clientPool.set(key, client);
   return client;
 }
 
@@ -276,20 +237,15 @@ export async function getMCPClient(key: string, config: MCPConfig): Promise<MCPC
  */
 export async function closeMCPClient(key: string): Promise<void> {
   const client = clientPool.get(key);
-  if (client) {
-    await client.close();
-    clientPool.delete(key);
-  }
+  clientPool.delete(key);
+  await (await client?.catch(() => undefined))?.close();
 }
 
 /**
  * Close all pooled MCP clients.
  */
 export async function closeAllMCPClients(): Promise<void> {
-  for (const [key, client] of clientPool) {
-    await client.close();
-    clientPool.delete(key);
-  }
+  await Promise.all([...clientPool.keys()].map(closeMCPClient));
 }
 
 /**
@@ -302,7 +258,7 @@ export async function closeAllMCPClients(): Promise<void> {
  * const aiTools = mcpToolsToAITools(mcpTools);
  * 
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'List files in the current directory',
  *   tools: aiTools
  * });
@@ -312,11 +268,11 @@ export function mcpToolsToAITools(mcpTools: Record<string, MCPTool>): Record<str
   const aiTools: Record<string, any> = {};
   
   for (const [name, tool] of Object.entries(mcpTools)) {
-    aiTools[name] = {
+    aiTools[name] = markMcpTool({
       description: tool.description || `MCP tool: ${name}`,
       parameters: tool.inputSchema,
       execute: tool.execute,
-    };
+    });
   }
   
   return aiTools;

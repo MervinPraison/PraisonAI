@@ -9,6 +9,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -26,7 +27,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 const TEST_TOKEN = 'train-test-bearer-token-0123456789abcdef';
@@ -135,15 +137,12 @@ async function boot({ status = { run: null, metrics: [] }, start, runs = { runs:
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 80; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   return { window, doc: window.document, calls, streams };
 }
 
 const click = (el) => el.dispatchEvent(new el.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const settle = () => new Promise((r) => setTimeout(r, 140));
+const settle = quiet;
 const posted = (calls, path) => calls.filter((c) => c.method === 'POST' && c.path.startsWith(path));
 
 test('the Train tab exists and switches the view', async () => {

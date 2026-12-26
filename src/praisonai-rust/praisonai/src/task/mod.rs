@@ -1,7 +1,7 @@
 //! Task module for PraisonAI Rust SDK.
 //!
 //! A Task is a unit of work that can be executed by an Agent.
-//! Tasks support dependencies, callbacks, guardrails, and various output formats.
+//! Tasks support dependencies, retries, variables and various output formats.
 //!
 //! # Usage
 //!
@@ -211,10 +211,10 @@ pub struct Task {
     /// Dependencies (task IDs or names)
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Next tasks to execute
+    /// Next tasks, for your own use: [`Task::execute`] runs this task only
     #[serde(default)]
     pub next_tasks: Vec<String>,
-    /// Condition for routing (decision tasks)
+    /// Condition for routing (decision tasks), for your own use
     #[serde(default)]
     pub condition: HashMap<String, Vec<String>>,
     /// Task configuration
@@ -222,14 +222,14 @@ pub struct Task {
     pub config: TaskConfig,
     /// Output file path
     pub output_file: Option<String>,
-    /// Output variable name
+    /// Output variable name, for your own use
     pub output_variable: Option<String>,
     /// Variables for substitution
     #[serde(default)]
     pub variables: HashMap<String, serde_json::Value>,
     /// Retry count
     pub retry_count: u32,
-    /// Is this the start task?
+    /// Is this the start task? For your own use
     pub is_start: bool,
 }
 
@@ -392,6 +392,7 @@ impl Task {
         let mut output = TaskOutput::new(&run.content, &self.id)
             .with_agent(agent.name())
             .with_duration(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+        output.tokens_used = run.usage.as_ref().map(|usage| usage.total_tokens);
         output.json = output
             .parse_json()
             .ok()
@@ -530,7 +531,7 @@ impl TaskBuilder {
         self
     }
 
-    /// Add next task
+    /// Add next task. This crate does not run it, see [`Task::next_tasks`].
     pub fn next_task(mut self, task: impl Into<String>) -> Self {
         self.next_tasks.push(task.into());
         self
@@ -560,7 +561,7 @@ impl TaskBuilder {
         self
     }
 
-    /// Set output variable
+    /// Set output variable, for your own use
     pub fn output_variable(mut self, name: impl Into<String>) -> Self {
         self.output_variable = Some(name.into());
         self
@@ -572,7 +573,8 @@ impl TaskBuilder {
         self
     }
 
-    /// Set max retries
+    /// Set max retries. They count only with
+    /// [`on_error(OnError::Retry)`](Self::on_error).
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.config.max_retries = retries;
         self
@@ -584,7 +586,7 @@ impl TaskBuilder {
         self
     }
 
-    /// Set as start task
+    /// Set as start task, for your own use
     pub fn is_start(mut self, is_start: bool) -> Self {
         self.is_start = is_start;
         self
@@ -775,6 +777,7 @@ mod tests {
             assert_eq!(output.agent_name.as_deref(), Some("worker"));
             assert_eq!(output.task_id, task.id);
             assert!(output.duration_ms.is_some());
+            assert!(output.tokens_used.is_some());
             assert!(task.is_completed());
             assert_eq!(task.result_str(), Some(r#"{"ok": true}"#));
         }

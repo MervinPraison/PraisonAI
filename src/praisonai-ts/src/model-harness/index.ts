@@ -34,6 +34,9 @@ export {
   ScriptExhausted,
   type RecordedRequest,
   type ScriptEntry,
+  type ScriptedAnswer,
+  type ScriptedReply,
+  type ScriptedToolCall,
 } from './scripted';
 export {
   allowModelRequests,

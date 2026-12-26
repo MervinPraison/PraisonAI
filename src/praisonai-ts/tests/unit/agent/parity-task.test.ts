@@ -120,7 +120,7 @@ describe('Task parity: every new field round-trips', () => {
     const shouldRun = () => true;
     const outputJson = { type: 'object' };
     const memory = { provider: 'rag' };
-    const cfg: Required<Omit<TaskConfig, 'dependencies' | 'context' | 'dependsOn' | 'output' | 'outputPydantic' | 'action'>> = {
+    const cfg: Required<Omit<TaskConfig, 'dependencies' | 'context' | 'dependsOn' | 'output' | 'outputPydantic' | 'action' | 'expectedOutput'>> = {
       name: 'n',
       description: 'd',
       expected_output: 'e',
@@ -504,17 +504,16 @@ describe('Task parity: engine-level options are not silently ignored', () => {
       hooks: [],
       caching: true,
       failOnMemoryError: true,
-      taskType: 'loop',
+      taskType: 'somethingElse',
       guardrails: 'llm judged',
     });
     // Derived from the ledger rather than hard-coded: the assertion is that the
-    // constructor reports EVERY option still listed as unhonoured (plus the two
-    // locally-detected ones), so closing an option shrinks both together and
+    // constructor reports EVERY option still listed as unhonoured (plus the one
+    // locally-detected one), so closing an option shrinks both together and
     // this test cannot drift from utils/parity-notice.ts.
     const expected = [
       ...unhonouredFor('Task.__init__').map((option) => `Task.${option}`),
       'Task.taskType',
-      'Task.guardrails',
     ].sort();
     expect(unhonouredOptions()).toEqual(expected);
   });

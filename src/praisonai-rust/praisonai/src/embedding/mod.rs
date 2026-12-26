@@ -229,7 +229,7 @@ impl EmbeddingAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
@@ -982,15 +982,20 @@ mod tests {
     async fn silent_and_closed_servers_are_retryable_failures() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let mut agent = agent(&url);
-        agent.config.timeout = 1;
-        let error = agent.embed("a").await.unwrap_err();
-        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Timeout);
+        let mut silent = agent(&url);
+        silent.config.timeout = 1;
 
-        drop(listener);
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut agent = agent(&format!("http://{}", closed.local_addr().unwrap()));
+        drop(closed);
         agent.config.timeout = 30; // Windows takes about 2 s to refuse a connection
-        let error = agent.embed("a").await.unwrap_err();
-        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Connection);
+
+        // Both wait between their retries, so they do it at the same time.
+        let (timeout, refused) = tokio::join!(silent.embed("a"), agent.embed("a"));
+        drop(listener);
+        let kind = |error: Error| error.llm_failure().unwrap().kind;
+        assert_eq!(kind(timeout.unwrap_err()), LlmErrorKind::Timeout);
+        assert_eq!(kind(refused.unwrap_err()), LlmErrorKind::Connection);
 
         agent.config.api_base = Some("not a url".into());
         let error = agent.embed("a").await.unwrap_err();

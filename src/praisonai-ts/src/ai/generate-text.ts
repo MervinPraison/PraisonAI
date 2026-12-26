@@ -3,13 +3,19 @@
  * 
  * Provides generateText and streamText functions that wrap the AI SDK.
  * These are the primary text generation primitives.
+ *
+ * With `maxSteps` the AI SDK runs its own tool loop, not the one of `agent/loop/`:
+ * its steps, callbacks and stream parts are what callers of these functions get.
  */
 
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
+import { resolveModel } from './models';
+import { linkAbortSignal } from '../utils/abort-link';
+import { withDevTools } from './devtools';
 
 export interface GenerateTextOptions {
-  /** Model to use (e.g., 'gpt-4o', 'claude-3-sonnet', 'openai/gpt-4o') */
+  /** Model to use (e.g., 'gpt-6-luna', 'claude-3-sonnet', 'openai/gpt-6-luna') */
   model: string;
   /** Simple text prompt */
   prompt?: string;
@@ -137,60 +143,12 @@ export interface StreamTextResult {
 }
 
 /**
- * Resolve model string to AI SDK model instance
- */
-async function resolveModel(modelString: string) {
-  const sdk = await requireAISDK('aiGenerateText');
-
-  // Parse provider/model format
-  let provider = 'openai';
-  let modelId = modelString;
-  
-  if (modelString.includes('/')) {
-    const parts = modelString.split('/');
-    provider = parts[0].toLowerCase();
-    modelId = parts.slice(1).join('/');
-  } else {
-    // Infer provider from model name
-    if (modelString.startsWith('claude')) {
-      provider = 'anthropic';
-    } else if (modelString.startsWith('gemini')) {
-      provider = 'google';
-    } else if (modelString.startsWith('gpt') || modelString.startsWith('o1') || modelString.startsWith('o3')) {
-      provider = 'openai';
-    }
-  }
-
-  // Load provider
-  let providerModule: any;
-  try {
-    switch (provider) {
-      case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
-      case 'anthropic':
-        providerModule = await import('@ai-sdk/anthropic');
-        return providerModule.anthropic(modelId);
-      case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google(modelId);
-      default:
-        // Try OpenAI-compatible
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
-    }
-  } catch (error: any) {
-    throw new Error(`Failed to load provider '${provider}': ${error.message}. Install with: npm install @ai-sdk/${provider}`);
-  }
-}
-
-/**
  * Generate text using a language model.
  * 
  * @example Simple prompt
  * ```typescript
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'What is the capital of France?'
  * });
  * console.log(result.text);
@@ -209,7 +167,7 @@ async function resolveModel(modelString: string) {
  * @example With tools
  * ```typescript
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'What is the weather in Paris?',
  *   tools: {
  *     getWeather: {
@@ -224,18 +182,15 @@ async function resolveModel(modelString: string) {
  */
 export async function generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
   const sdk = await requireAISDK('aiGenerateText');
+  const { fromSDKResult, fromSDKStep, toSDKPrompt, toSDKStepLimit, toSDKTools } = await import('./sdk-compat');
 
-  // Handle both string model names and pre-resolved model objects
-  const model = typeof options.model === 'string' 
-    ? await resolveModel(options.model)
-    : options.model;
+  const model = await resolveModel(options.model);
 
   const result = await sdk.generateText({
-    model,
+    model: withDevTools(model, sdk),
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
-    tools: options.tools,
+    ...toSDKPrompt(options.system, options.messages, sdk),
+    tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
@@ -249,21 +204,12 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     maxRetries: options.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
-    maxSteps: options.maxSteps,
-    onStepFinish: options.onStepFinish,
-    onFinish: options.onFinish,
+    ...toSDKStepLimit(options.maxSteps, sdk),
+    onStepFinish: options.onStepFinish && ((step: any) => options.onStepFinish!(fromSDKStep(step))),
+    onFinish: options.onFinish && ((event: any) => options.onFinish!(fromSDKResult(event))),
   });
 
-  return {
-    text: result.text,
-    toolCalls: result.toolCalls || [],
-    toolResults: result.toolResults || [],
-    usage: result.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-    finishReason: result.finishReason || 'stop',
-    steps: result.steps || [],
-    responseMessages: result.responseMessages || [],
-    warnings: result.warnings,
-  };
+  return fromSDKResult(result);
 }
 
 /**
@@ -272,7 +218,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * @example Simple streaming
  * ```typescript
  * const result = await streamText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'Write a poem about AI'
  * });
  * 
@@ -284,7 +230,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * @example With tools and multi-step
  * ```typescript
  * const result = await streamText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'Search for AI news and summarize',
  *   tools: { webSearch },
  *   maxSteps: 5,
@@ -296,18 +242,17 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  */
 export async function streamText(options: StreamTextOptions): Promise<StreamTextResult> {
   const sdk = await requireAISDK('aiStreamText');
+  const { fromSDKResult, fromSDKStep, fromSDKStream, fromSDKStreamPart, toSDKPrompt, toSDKStepLimit, toSDKTools } = await import('./sdk-compat');
 
-  // Handle both string model names and pre-resolved model objects
-  const model = typeof options.model === 'string' 
-    ? await resolveModel(options.model)
-    : options.model;
+  const model = await resolveModel(options.model);
 
+  // Leaving the answer early stops the model, as the caller's own signal does.
+  const run = linkAbortSignal(options.abortSignal);
   const result = sdk.streamText({
-    model,
+    model: withDevTools(model, sdk),
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
-    tools: options.tools,
+    ...toSDKPrompt(options.system, options.messages, sdk),
+    tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
@@ -319,15 +264,19 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
     stopSequences: options.stopSequences,
     seed: options.seed,
     maxRetries: options.maxRetries,
-    abortSignal: options.abortSignal,
+    abortSignal: run.signal,
     headers: options.headers,
-    maxSteps: options.maxSteps,
-    onStepFinish: options.onStepFinish,
-    onFinish: options.onFinish,
-    onChunk: options.onChunk ? async (chunk: any) => {
-      await options.onChunk!(chunk as TextStreamPart);
+    ...toSDKStepLimit(options.maxSteps, sdk),
+    onStepFinish: options.onStepFinish && ((step: any) => options.onStepFinish!(fromSDKStep(step))),
+    onFinish: (event: any) => {
+      run.unlink();
+      return options.onFinish?.(fromSDKResult(event));
+    },
+    // ai 5+ passes `{ chunk }`; the wrapper stays readable for code that used it.
+    onChunk: options.onChunk ? async (event: any) => {
+      await options.onChunk!({ ...event, ...fromSDKStreamPart(event.chunk ?? event) } as TextStreamPart);
     } : undefined,
   });
 
-  return result as StreamTextResult;
+  return fromSDKStream(result, run);
 }

@@ -4,6 +4,8 @@
  * Python parity with praisonaiagents/guardrails module
  */
 
+import { matchesRegex } from '../utils/matches-regex';
+
 export type GuardrailStatus = 'passed' | 'failed' | 'warning';
 
 export interface GuardrailResult {
@@ -81,6 +83,8 @@ export interface GuardrailContext {
   agentName?: string;
   sessionId?: string;
   metadata?: Record<string, any>;
+  /** Aborts when the run ends before the check does: pass it to the requests that the check makes. */
+  signal?: AbortSignal;
 }
 
 export interface GuardrailConfig {
@@ -88,6 +92,91 @@ export interface GuardrailConfig {
   description?: string;
   check: GuardrailFunction;
   onFail?: 'block' | 'warn' | 'modify';
+}
+
+/**
+ * Guardrails with their retry settings, as in Python's `GuardrailConfig`:
+ * `{ validator: check, maxRetries: 5 }` or `{ llmValidator: 'Be polite' }`.
+ */
+export interface GuardrailSettings<Check = GuardrailFunction> {
+  /** A check function. */
+  validator?: Check;
+  /** Several check functions; all must accept the answer. */
+  validators?: Check[];
+  /** A rule in words, judged by the agent's model. */
+  llmValidator?: string;
+  /** How often a rejected answer goes back to the model (default 3). */
+  maxRetries?: number;
+  /**
+   * After a rejection: `'retry'` (default) asks again, then throws; `'raise'`
+   * throws at once; `'skip'` and `'warn'` log a warning and keep the answer.
+   */
+  onFail?: 'retry' | 'raise' | 'skip' | 'warn' | (string & {});
+}
+
+/** Retries of a rejected answer when nothing else is set (Python `max_guardrail_retries`). */
+export const DEFAULT_GUARDRAIL_RETRIES = 3;
+
+/** `guardrails: ['strict', { validator }]`: a preset sets the retries only, as in Python. */
+const PRESET_RETRIES = new Map([['strict', 5], ['permissive', 1], ['safety', 3]]);
+
+const isSettings = (entry: unknown): entry is GuardrailSettings<any> =>
+  typeof entry === 'object' && entry !== null && !(entry instanceof Guardrail)
+  && typeof (entry as { check?: unknown }).check !== 'function';
+
+/**
+ * One entry per guardrail out of what `guardrails` accepts, with the retries it
+ * asks for. An object that holds nothing to check is an error: it would
+ * otherwise look like protection and do nothing.
+ */
+export function expandGuardrails<Entry>(
+  input: Entry | Entry[]
+): { entries: Array<{ entry: Entry; onFail: 'block' | 'warn' }>; maxRetries: number } {
+  let list = Array.isArray(input) ? input : [input];
+  let preset: number | undefined;
+  if (typeof list[0] === 'string' && PRESET_RETRIES.has(list[0]) && isSettings(list[1])) {
+    preset = PRESET_RETRIES.get(list[0]);
+    list = list.slice(1);
+  }
+  const retries: number[] = [];
+  const entries = list.flatMap((entry) => {
+    if (!isSettings(entry)) {
+      retries.push(preset ?? DEFAULT_GUARDRAIL_RETRIES);
+      return [{ entry, onFail: 'block' as const }];
+    }
+    const { validator, validators, llmValidator, maxRetries, onFail = 'retry' } = entry as GuardrailSettings<any>;
+    const checks = [validator, ...(validators ?? []), llmValidator].filter((check) => check !== undefined && check !== null);
+    if (checks.length === 0) {
+      throw new TypeError('A guardrail needs something to check: pass `check` (with a `name`), `validator`, `validators` or `llmValidator`.');
+    }
+    if (!['retry', 'raise', 'skip', 'warn', 'block'].includes(onFail)) {
+      throw new TypeError(`Guardrail onFail "${onFail}" is unknown: use 'retry', 'raise', 'skip' or 'warn'.`);
+    }
+    if (maxRetries !== undefined && !(maxRetries >= 0)) {
+      throw new RangeError(`Guardrail maxRetries must be 0 or more, not ${maxRetries}.`);
+    }
+    const keep = onFail === 'skip' || onFail === 'warn';
+    if (!keep) retries.push(onFail === 'raise' ? 0 : maxRetries ?? preset ?? DEFAULT_GUARDRAIL_RETRIES);
+    return checks.map((check) => ({ entry: check as Entry, onFail: keep ? 'warn' as const : 'block' as const }));
+  });
+  return { entries, maxRetries: Math.max(0, ...retries) };
+}
+
+/**
+ * What a check answered, in any form that a guardrail may use: true or false, `[ok, text]`, Python's
+ * `{ success, result, error }`, or a `GuardrailResult`. Anything else has failed: it cannot be told from a refusal.
+ */
+function readResult(answer: unknown, name: string): GuardrailResult {
+  if (typeof answer === 'boolean') return { status: answer ? 'passed' : 'failed' };
+  const result = answer as (GuardrailResult & GuardrailValidationResult) | null | undefined;
+  const python = typeof result?.success === 'boolean' && result.status === undefined;
+  if (Array.isArray(answer) || python) {
+    const [ok, value] = python ? [result.success, result.success ? result.result : result.error] : answer as unknown[];
+    const text = typeof value === 'string' ? value : undefined;
+    return ok ? { status: 'passed', modifiedContent: text } : { status: 'failed', message: text };
+  }
+  if (result && ['passed', 'failed', 'warning'].includes(result.status)) return result;
+  return { status: 'failed', message: `The check of guardrail "${name}" gave no readable result. Return true, false, [ok, text] or { status: 'passed' | 'failed' }.` };
 }
 
 /**
@@ -102,13 +191,14 @@ export class Guardrail {
   constructor(config: GuardrailConfig) {
     this.name = config.name;
     this.description = config.description || `Guardrail: ${config.name}`;
-    this.check = config.check;
+    // Called on its own object: the check of an LLMGuardrail or another class needs `this`.
+    this.check = (content, context) => config.check(content, context);
     this.onFail = config.onFail || 'block';
   }
 
   async run(content: string, context?: GuardrailContext): Promise<GuardrailResult> {
     try {
-      return await this.check(content, context);
+      return readResult(await this.check(content, context), this.name);
     } catch (error: any) {
       return {
         status: 'failed',
@@ -260,7 +350,7 @@ export const builtinGuardrails = {
       name: 'pattern',
       description: `Check content against pattern: ${regex}`,
       check: (content) => {
-        const matches = regex.test(content);
+        const matches = matchesRegex(regex, content);
         if (mustMatch && !matches) {
           return {
             status: 'failed',

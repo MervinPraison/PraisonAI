@@ -191,6 +191,21 @@ class BaseTool(ABC):
         description: Human-readable description (used by LLM)
         version: Tool version string (default: "1.0.0")
         parameters: JSON Schema for parameters (auto-generated if not provided)
+        approval_actions: For a tool with an ``action`` argument, every action with
+            the risk level at which it asks for approval ("low", "medium", "high" or
+            "critical"), or ``None`` for one that never asks, such as a read::
+
+                approval_actions = {"send": "high", "archive": "medium", "list": None}
+
+            * Names are compared without regard to case or outer spaces; ``-`` equals ``_``.
+            * An action that is not listed asks at "high", as does a level that is
+              not one of the four. So list the reads as well.
+            * A call without an action runs the default of ``run()`` and is judged as
+              that action. Without a default it asks at "high".
+            * A method passed as the tool (``tools=[mail.send_email]``) is judged by its
+              own name, unless it takes an ``action``; list such names too.
+            * The usual answers apply: ``Agent(approval=...)``, an allow rule of the
+              user, ``PRAISONAI_AUTO_APPROVE``. ``None`` (the default) declares nothing.
     
     Example:
         class WeatherTool(BaseTool):
@@ -223,6 +238,8 @@ class BaseTool(ABC):
     # the executor's per-call fast path free of any work.
     input_guardrails: Optional[Any] = None
     output_guardrails: Optional[Any] = None
+    # Actions that ask for approval first; ``None`` declares nothing (see the class docstring).
+    approval_actions: Optional[Dict[str, Optional[str]]] = None
     
     def __init__(self, dynamic_schema_overrides: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None):
         """Initialize the tool and validate configuration.

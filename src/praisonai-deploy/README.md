@@ -66,6 +66,6 @@ uv pip install -e .
 
 Regression gates:
 
-- `scripts/check_c14_deploy_imports.sh`
+- `scripts/check_c10_c14_imports.sh deploy`
 - `src/praisonai/tests/unit/test_c14_deploy_backward_compat.py`
 - `src/praisonai-deploy/tests/`

@@ -72,7 +72,8 @@ class TestTursoConversationStoreCRUD(unittest.TestCase):
         self.mock_libsql = MagicMock()
         self.mock_conn = MagicMock()
         self.mock_cursor = MagicMock()
-        self.mock_conn.cursor.return_value = self.mock_cursor
+        self.mock_conn.execute = self.mock_cursor.execute
+        self.mock_cursor.execute.return_value = self.mock_cursor
         self.mock_libsql.connect.return_value = self.mock_conn
 
         with patch.dict('sys.modules', {'libsql': self.mock_libsql}):

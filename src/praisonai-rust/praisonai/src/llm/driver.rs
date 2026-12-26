@@ -65,7 +65,82 @@ pub(super) trait Wire: Send + Sync + 'static {
     /// Read a complete reply. `may_be_empty`: the model is answering tool
     /// results and may have nothing to add.
     fn read(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure>;
+
+    /// Whether the API holds the answer to the schema of `request`.
+    fn supports_output_schema(_config: &LlmConfig, _request: &LlmRequest<'_>) -> bool {
+        true
+    }
 }
+
+/// `LlmProvider` for a struct around a [`Driver`]. The documentation in front of
+/// `supports_output_schema`, if any, says when the API takes a schema.
+macro_rules! impl_provider {
+    ($provider:ident { $(#[$when:meta])* supports_output_schema }) => {
+        #[async_trait::async_trait]
+        impl $crate::llm::LlmProvider for $provider {
+            async fn chat(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<$crate::llm::LlmResponse> {
+                let request = $crate::llm::LlmRequest::new(messages, tools);
+                self.respond(request).await
+            }
+
+            /// The text of [`chat_events`](crate::LlmProvider::chat_events), piece by piece.
+            ///
+            /// Tool calls are not text, so a reply that only calls tools gives an
+            /// empty stream here. Use `chat_events` when tools are offered.
+            async fn chat_stream(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<
+                Box<dyn futures::Stream<Item = $crate::error::Result<String>> + Send + Unpin>,
+            > {
+                let events = self.chat_events(messages, tools).await?;
+                Ok($crate::llm::text_of(events))
+            }
+
+            /// Returns once the first event has arrived. Failures before that point
+            /// are retried and returned here; later ones end the stream with an error.
+            async fn chat_events(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<$crate::llm::LlmEventStream> {
+                let request = $crate::llm::LlmRequest::new(messages, tools);
+                self.respond_events(request).await
+            }
+
+            async fn respond(
+                &self,
+                request: $crate::llm::LlmRequest<'_>,
+            ) -> $crate::error::Result<$crate::llm::LlmResponse> {
+                self.0.respond(request).await
+            }
+
+            /// Returns once the first event has arrived. Failures before that point
+            /// are retried and returned here; later ones end the stream with an error.
+            async fn respond_events(
+                &self,
+                request: $crate::llm::LlmRequest<'_>,
+            ) -> $crate::error::Result<$crate::llm::LlmEventStream> {
+                self.0.respond_events(request).await
+            }
+
+            $(#[$when])*
+            fn supports_output_schema(&self, request: &$crate::llm::LlmRequest<'_>) -> bool {
+                self.0.supports_output_schema(request)
+            }
+
+            fn model(&self) -> &str {
+                &self.0.config.model
+            }
+        }
+    };
+}
+pub(super) use impl_provider;
 
 /// Builds up a reply from stream events.
 pub(super) trait StreamReader: Send + 'static {
@@ -178,6 +253,11 @@ impl<W: Wire> Driver<W> {
         })
         .await;
         events.map_err(|failure| call.endpoint.sanitize(failure).into())
+    }
+
+    /// See [`Wire::supports_output_schema`].
+    pub fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        W::supports_output_schema(&self.config, request)
     }
 
     /// Check the settings. Fails before any network use.
@@ -489,7 +569,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::llm::{LlmProvider, Message, OpenAiProvider};
+    use crate::llm::{
+        AnthropicProvider, GeminiProvider, LlmProvider, Message, OpenAiProvider,
+        OpenAiResponsesProvider, OutputSchema,
+    };
+    use crate::tools::ToolDefinition;
 
     /// Whether this is a request with all of its body.
     fn is_whole(request: &[u8]) -> bool {
@@ -537,6 +621,53 @@ mod tests {
             let events: Vec<_> = events.await.unwrap().collect().await;
             assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[test]
+    fn each_api_says_which_output_schemas_it_enforces() {
+        let known = OutputSchema::new(
+            "known",
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}}),
+        );
+        let circular = OutputSchema::new("circular", serde_json::json!({"$ref": "#"}));
+        let unknown = OutputSchema::new("unknown", serde_json::json!({"not": {}}));
+        let tools = [ToolDefinition {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let offers = |provider: &dyn LlmProvider| {
+            let plain = LlmRequest::new(&[], None);
+            let beside_tools = LlmRequest::new(&[], Some(&tools));
+            let requests = [
+                plain,
+                beside_tools,
+                plain.with_output(&known),
+                beside_tools.with_output(&known),
+                LlmRequest::new(&[], Some(&[])).with_output(&known),
+                plain.with_output(&circular),
+                plain.with_output(&unknown),
+            ];
+            requests.map(|request| provider.supports_output_schema(&request))
+        };
+        let model = LlmConfig::new;
+        assert_eq!(offers(&OpenAiProvider::new(model("m"))), [true; 7]);
+        assert_eq!(offers(&OpenAiResponsesProvider::new(model("m"))), [true; 7]);
+        assert_eq!(
+            offers(&AnthropicProvider::new(model("claude-opus-5-6"))),
+            [true, true, true, true, true, false, false]
+        );
+        assert_eq!(
+            offers(&GeminiProvider::new(model("gemini-3-pro"))),
+            [true, true, true, true, true, true, false]
+        );
+        // Before Gemini 3 not beside tools, also under a name with a prefix.
+        for old in ["gemini-2.5-pro", "gemini/gemini-2.5-pro"] {
+            assert_eq!(
+                offers(&GeminiProvider::new(model(old))),
+                [true, false, true, false, true, true, false]
+            );
         }
     }
 }

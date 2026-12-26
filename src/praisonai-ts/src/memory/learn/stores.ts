@@ -32,31 +32,19 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { keepDamaged } from '../../cli/runtime/json-file';
+import { getDataDir } from '../../utils/data-dir';
 import { Logger } from '../../utils/logger';
+import { nodeRequire } from '../../utils/node-require';
+import { resolveInside } from '../../utils/safe-path';
+import { builtinSqlite } from './builtin-sqlite';
 import { LearnBackendNotAvailableError, type LearnEntryData, type LearnProtocol } from './protocols';
 
 // ============================================================================
 // Paths (Python parity: praisonaiagents/paths.py)
 // ============================================================================
 
-/**
- * PraisonAI data directory.
- * Python parity: praisonaiagents/paths.py:126-136 (`get_data_dir`) - the
- * priority order is `PRAISONAI_HOME`, existing `~/.praisonai`, legacy
- * `~/.praison`, `$XDG_DATA_HOME/praisonai`, then `~/.praisonai`.
- */
-export function getDataDir(): string {
-  const envHome = process.env.PRAISONAI_HOME;
-  if (envHome) return path.resolve(envHome);
-  const home = os.homedir();
-  const modern = path.join(home, '.praisonai');
-  if (fs.existsSync(modern)) return modern;
-  const legacy = path.join(home, '.praison');
-  if (fs.existsSync(legacy)) return legacy;
-  const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return path.join(xdg, 'praisonai');
-  return modern;
-}
+export { getDataDir };
 
 /**
  * Directory holding the learning stores (`<data dir>/learn`).
@@ -151,6 +139,8 @@ export interface LearnStorageBackend {
   delete(key: string): boolean;
   exists(key: string): boolean;
   listKeys?(prefix?: string): string[];
+  /** Run `work`, which reads and then saves, while no other program writes. Without it, two that write at once can lose entries. */
+  transaction?<R>(work: () => R): R;
 }
 
 /**
@@ -159,8 +149,9 @@ export interface LearnStorageBackend {
  *
  * Same schema as Python (`key TEXT PRIMARY KEY, data TEXT, created_at,
  * updated_at`) so a database written by either SDK is readable by the other.
- * Requires the optional `better-sqlite3` package; throws
- * {@link LearnBackendNotAvailableError} at construction when it is missing.
+ * Uses `better-sqlite3` when it is installed, else the driver built into Node
+ * 22.5 and later; without either it throws {@link LearnBackendNotAvailableError}
+ * at construction.
  */
 export class SQLiteLearnBackend implements LearnStorageBackend {
   readonly dbPath: string;
@@ -184,14 +175,14 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     let Database: any;
     try {
       // Optional dependency; resolved synchronously so the store API stays sync like Python.
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      Database = require('better-sqlite3');
+      Database = nodeRequire()('better-sqlite3');
     } catch (err) {
-      throw new LearnBackendNotAvailableError(
+      Database = builtinSqlite();
+      if (!Database) throw new LearnBackendNotAvailableError(
         'sqlite',
         `Learn backend 'sqlite' requires the optional 'better-sqlite3' package, which could not be loaded: ${
           (err as Error)?.message ?? String(err)
-        }`,
+        }. Install it with: npm install better-sqlite3`,
         'npm install better-sqlite3',
       );
     }
@@ -199,7 +190,11 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this._db = new Database(this.dbPath);
     // backends.py:211-213
-    this._db.pragma('journal_mode = WAL');
+    try {
+      this._db.pragma('journal_mode = WAL');
+    } catch {
+      // SQLite does not wait here while another program makes the same change, which stays in the file.
+    }
     this._db.pragma('synchronous = NORMAL');
     if (autoCreate) this._createTable();
   }
@@ -256,6 +251,22 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
       ? this._db.prepare(`SELECT key FROM ${this.tableName} WHERE key LIKE ? ORDER BY key`).all(`${prefix}%`)
       : this._db.prepare(`SELECT key FROM ${this.tableName} ORDER BY key`).all();
     return rows.map((r) => r.key);
+  }
+
+  transaction<R>(work: () => R): R {
+    try {
+      this._db.exec('BEGIN IMMEDIATE');
+    } catch {
+      return work(); // Still busy after the time that SQLite waits: save() reports it.
+    }
+    try {
+      const result = work();
+      this._db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this._db.exec('ROLLBACK'); } catch { /* it is already undone */ }
+      throw error;
+    }
   }
 
   /** Close the underlying connection (no Python counterpart; connections are per-thread there). */
@@ -357,6 +368,9 @@ function expandUser(p: string): string {
 // JSON persistence (Python parity: storage/base.py BaseJSONStore, minimal port)
 // ============================================================================
 
+/** A change takes milliseconds. A lock this old was left behind by a program that was killed. */
+const STALE_LOCK_MS = 5_000;
+
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
  * disk, or a key in a {@link LearnStorageBackend} where the key is the file
@@ -366,6 +380,7 @@ class JSONStore {
   readonly storagePath: string;
   private readonly _backend: LearnStorageBackend | null;
   private readonly _key: string;
+  private _damaged = false;
 
   constructor(storagePath: string, backend: LearnStorageBackend | null = null) {
     this.storagePath = storagePath;
@@ -376,33 +391,73 @@ class JSONStore {
     }
   }
 
-  load(): Record<string, any> {
+  /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
+  load(): Record<string, any> | null {
+    this._damaged = false;
     if (this._backend) {
       return this._backend.load(this._key) ?? {};
     }
-    if (!fs.existsSync(this.storagePath)) return {};
+    let text: string;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.storagePath, 'utf-8'));
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      text = fs.readFileSync(this.storagePath, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw err;
+    }
+    if (!text.trim()) return {};
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
     } catch {
-      return {};
+      /* said below */
+    }
+    this._damaged = true;
+    return null;
+  }
+
+  /** Run `work`, which loads and then saves, while no other program does. It waits without a promise, as the stores do. */
+  exclusive<R>(work: () => R): R {
+    if (this._backend) return this._backend.transaction ? this._backend.transaction(work) : work();
+    const lock = `${this.storagePath}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+        if (age > STALE_LOCK_MS) fs.rmSync(lock, { force: true });
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 5);
+      }
+    }
+    try {
+      return work();
+    } finally {
+      fs.rmSync(lock, { force: true });
     }
   }
 
-  /** Atomic write (storage/base.py:194 "atomic write"): tmp file then rename. */
-  save(data: Record<string, any>): void {
+  /** Atomic write (storage/base.py:194 "atomic write"): tmp file then rename. False when a backend did not take it. */
+  save(data: Record<string, any>): boolean {
     if (this._backend) {
       try {
         this._backend.save(this._key, data);
+        return true;
       } catch (err) {
         void Logger.error(`Failed to save to backend: ${(err as Error)?.message ?? err}`);
+        return false;
       }
-      return;
     }
     fs.mkdirSync(path.dirname(this.storagePath), { recursive: true });
     const tmp = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    if (this._damaged) {
+      void Logger.warnAlways(`The damaged learning file ${this.storagePath} is now ${keepDamaged(this.storagePath)}, and a new one was started.`);
+      this._damaged = false;
+    }
     fs.renameSync(tmp, this.storagePath);
+    return true;
   }
 }
 
@@ -443,6 +498,8 @@ export abstract class BaseStore implements LearnProtocol {
   protected _entries: Map<string, LearnEntry> = new Map();
   protected _wasUpdated: boolean = false;
   private _store: JSONStore;
+  /** Each entry as it was last read or written, to tell what another program changed since. */
+  private _seen: Map<string, string> = new Map();
 
   constructor(options: BaseStoreOptions = {}) {
     this.userId = options.userId || 'default';
@@ -464,7 +521,12 @@ export abstract class BaseStore implements LearnProtocol {
       this._backend = null;
       this._store = new JSONStore(this.storePath, null);
     }
-    this._load();
+    try {
+      this._load();
+    } catch (err) {
+      // As in Python: it starts empty, and a change is refused as long as the file cannot be read.
+      void Logger.warnAlways(`What was learned could not be read from ${this.storePath}: ${(err as Error)?.message ?? err}`);
+    }
   }
 
   /** Name of the store, used for file naming (stores.py:106-110). */
@@ -487,7 +549,7 @@ export abstract class BaseStore implements LearnProtocol {
 
   /** stores.py:121-126 - `<learn dir>/<scope>/<userId>/<storeName>.json`, directory ensured. */
   protected _defaultPath(): string {
-    const base = path.join(getLearnDir(), this.scope, this.userId);
+    const base = resolveInside(getLearnDir(), this.scope, this.userId);
     fs.mkdirSync(base, { recursive: true });
     return path.join(base, `${this.storeName}.json`);
   }
@@ -495,14 +557,38 @@ export abstract class BaseStore implements LearnProtocol {
   /** stores.py:128-133 */
   protected _load(): void {
     const data = this._store.load();
+    if (!data) return; // damaged: what is known here is all there is
     this._entries = new Map(Object.entries(data).map(([k, v]) => [k, LearnEntry.fromDict(v as Record<string, any>)]));
+    this._see(data);
+  }
+
+  private _see(data: Record<string, any>): void {
+    this._seen = new Map(Object.entries(data).map(([k, v]) => [k, JSON.stringify(v)]));
+  }
+
+  /** Take over what other programs changed, then `change` and save, while none of them does. */
+  private _edit<R>(change: () => R): R {
+    return this._store.exclusive(() => {
+      const data = this._store.load();
+      if (!data) return change(); // damaged: what is known here is all there is
+      for (const id of this._seen.keys()) if (!(id in data)) this._entries.delete(id);
+      for (const [id, saved] of Object.entries(data)) {
+        if (JSON.stringify(saved) === this._seen.get(id)) continue;
+        const entry = LearnEntry.fromDict(saved);
+        const known = this._entries.get(id);
+        if (known) Object.assign(known, entry);
+        else this._entries.set(id, entry);
+      }
+      this._see(data);
+      return change();
+    });
   }
 
   /** stores.py:135-137 */
   protected _save(): void {
     const data: Record<string, LearnEntryData> = {};
     for (const [k, v] of this._entries) data[k] = v.toDict();
-    this._store.save(data);
+    if (this._store.save(data)) this._see(data);
   }
 
   /**
@@ -511,6 +597,10 @@ export abstract class BaseStore implements LearnProtocol {
    * instead of creating a duplicate; supplied metadata is merged into it.
    */
   add(content: string, metadata?: Record<string, any> | null): LearnEntry {
+    return this._store.exclusive(() => this._add(content, metadata));
+  }
+
+  private _add(content: string, metadata?: Record<string, any> | null): LearnEntry {
     // Re-read on-disk state first so a concurrent writer is not clobbered (stores.py:145-148).
     this._load();
     const normalized = content.trim().toLowerCase();
@@ -542,12 +632,19 @@ export abstract class BaseStore implements LearnProtocol {
   protected _touch(entries: LearnEntry[]): void {
     if (entries.length === 0) return;
     const now = utcNow();
-    for (const entry of entries) {
-      entry.useCount += 1;
-      entry.lastUsed = now;
+    try {
+      this._edit(() => {
+        for (const entry of entries) {
+          entry.useCount += 1;
+          entry.lastUsed = now;
+        }
+        this._save();
+      });
+      this._wasUpdated = true;
+    } catch (err) {
+      // What is known can still be used (Python: "using read-only cached entries").
+      void Logger.warn(`Learning store ${this.storePath}: the use of entries was not saved. ${(err as Error)?.message ?? err}`);
     }
-    this._save();
-    this._wasUpdated = true;
   }
 
   /** stores.py:192-194 */
@@ -578,32 +675,37 @@ export abstract class BaseStore implements LearnProtocol {
 
   /** stores.py:215-226 */
   update(entryId: string, content: string, metadata?: Record<string, any> | null): LearnEntry | null {
-    const entry = this._entries.get(entryId);
-    if (!entry) return null;
-    entry.content = content;
-    if (metadata && Object.keys(metadata).length > 0) Object.assign(entry.metadata, metadata);
-    entry.updatedAt = utcNow();
-    this._save();
-    this._wasUpdated = true;
-    return entry;
+    return this._edit(() => {
+      const entry = this._entries.get(entryId);
+      if (!entry) return null;
+      entry.content = content;
+      if (metadata && Object.keys(metadata).length > 0) Object.assign(entry.metadata, metadata);
+      entry.updatedAt = utcNow();
+      this._save();
+      this._wasUpdated = true;
+      return entry;
+    });
   }
 
   /** stores.py:228-235 */
   delete(entryId: string): boolean {
-    if (!this._entries.has(entryId)) return false;
-    this._entries.delete(entryId);
-    this._save();
-    this._wasUpdated = true;
-    return true;
+    return this._edit(() => {
+      if (!this._entries.delete(entryId)) return false;
+      this._save();
+      this._wasUpdated = true;
+      return true;
+    });
   }
 
   /** stores.py:237-243 */
   clear(): number {
-    const count = this._entries.size;
-    this._entries = new Map();
-    this._save();
-    this._wasUpdated = true;
-    return count;
+    return this._edit(() => {
+      const count = this._entries.size;
+      this._entries = new Map();
+      this._save();
+      this._wasUpdated = true;
+      return count;
+    });
   }
 
   /** Recoverable archive sidecar, `<store>.archive.json` (stores.py:245-247). */
@@ -654,6 +756,13 @@ export abstract class BaseStore implements LearnProtocol {
    */
   prune(save: boolean = true, protectId: string | null = null): number {
     if (this.maxEntries <= 0 && this.retentionDays <= 0) return 0;
+    if (save) {
+      return this._edit(() => {
+        const count = this.prune(false, protectId);
+        if (count > 0) this._save();
+        return count;
+      });
+    }
 
     const now = new Date();
     const evicted: LearnEntry[] = [];
@@ -693,7 +802,6 @@ export abstract class BaseStore implements LearnProtocol {
         return 0;
       }
       this._wasUpdated = true;
-      if (save) this._save();
     }
     return evicted.length;
   }

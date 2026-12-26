@@ -7,6 +7,8 @@ Tests cover:
 - LSPClient initialization
 """
 
+import sys
+
 import pytest
 from praisonaiagents.lsp.types import (
     Position, Range, Location, Diagnostic, DiagnosticSeverity,
@@ -324,6 +326,60 @@ class TestLSPClient:
         
         assert not client.is_running
         assert not client._initialized
+
+
+class TestLSPClientListQueries:
+    """The queries whose answer is a list of dicts."""
+
+    URI = "file:///w/m.py"
+    AT = {"textDocument": {"uri": URI}, "position": {"line": 1, "character": 2}}
+
+    @pytest.mark.parametrize("query, args, method, params, raises", [
+        ("get_document_symbols", ("/w/m.py",), "textDocument/documentSymbol", {"textDocument": {"uri": URI}}, True),
+        ("get_workspace_symbols", ("q",), "workspace/symbol", {"query": "q"}, True),
+        ("prepare_call_hierarchy", ("/w/m.py", 1, 2), "textDocument/prepareCallHierarchy", AT, False),
+        ("get_incoming_calls", ({"name": "f"},), "callHierarchy/incomingCalls", {"item": {"name": "f"}}, False),
+        ("get_outgoing_calls", ({"name": "f"},), "callHierarchy/outgoingCalls", {"item": {"name": "f"}}, False),
+    ])
+    def test_answers_and_errors(self, query, args, method, params, raises):
+        import asyncio
+
+        client = LSPClient(language="python")
+        answers = [[{"name": "a"}], [], None, {"name": "a"}, RuntimeError("unsupported")]
+        sent = []
+
+        async def send(*request):
+            sent.append(request)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        client._send_request = send
+
+        def ask():
+            return asyncio.run(getattr(client, query)(*args))
+
+        assert ask() == [] and sent == []  # not started
+        client._initialized = True
+        assert [ask() for _ in range(4)] == [[{"name": "a"}], [], [], []]
+        if raises:
+            with pytest.raises(RuntimeError, match="unsupported"):
+                ask()
+        else:
+            assert ask() == []
+        assert sent == [(method, params)] * 5
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows does not remove the current directory")
+    @pytest.mark.parametrize("query, args", [("get_document_symbols", ("m.py",)), ("prepare_call_hierarchy", ("m.py", 1, 2))])
+    def test_a_client_that_is_not_started_does_not_resolve_the_path(self, query, args, tmp_path, monkeypatch):
+        import asyncio
+
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()  # a relative path has no absolute form now
+        assert asyncio.run(getattr(LSPClient(language="python"), query)(*args)) == []
 
 
 # =============================================================================

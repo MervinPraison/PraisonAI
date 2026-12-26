@@ -37,6 +37,21 @@ class TestOriginResolution:
         assert d._target.channel == "telegram"
         assert d._target.deliver == "telegram"
 
+    def test_origin_of_a_named_account_is_not_sent_from_the_default_one(self):
+        origin = DeliveryTarget(channel="telegram", channel_id="1", account="work")
+        d = SchedulerDelivery("origin", origin=origin)
+        check = d.validate()
+        assert not check.ok
+        assert "work" in check.reason and "gateway" in check.hint
+        assert d.deliver("hi") is False
+        assert d._bot is None
+
+    def test_origin_of_the_default_account_is_delivered_as_before(self):
+        origin = DeliveryTarget(channel="telegram", channel_id="1", account="telegram")
+        d = SchedulerDelivery("origin", origin=origin)
+        assert d.validate().ok
+        assert d._ensure_router()
+
     def test_origin_without_persisted_origin_stays_symbolic(self):
         d = SchedulerDelivery("origin")
         assert d._target is not None

@@ -100,9 +100,9 @@ pub struct AuthProfile {
     pub model: Option<String>,
     /// Priority for failover (lower = higher priority)
     pub priority: i32,
-    /// Requests per minute limit
+    /// Requests per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_rpm: Option<u32>,
-    /// Tokens per minute limit
+    /// Tokens per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_tpm: Option<u32>,
     /// Current status
     pub status: ProviderStatus,
@@ -114,7 +114,7 @@ pub struct AuthProfile {
     /// Cooldown until timestamp
     #[serde(skip)]
     pub cooldown_until: Option<Instant>,
-    /// Additional provider-specific configuration
+    /// For your own use. Failover does not read it
     pub metadata: HashMap<String, String>,
 }
 
@@ -207,19 +207,19 @@ impl AuthProfile {
         self
     }
 
-    /// Set rate limit (requests per minute)
+    /// Note a limit of requests per minute. Failover does not enforce it.
     pub fn rate_limit_rpm(mut self, rpm: u32) -> Self {
         self.rate_limit_rpm = Some(rpm);
         self
     }
 
-    /// Set rate limit (tokens per minute)
+    /// Note a limit of tokens per minute. Failover does not enforce it.
     pub fn rate_limit_tpm(mut self, tpm: u32) -> Self {
         self.rate_limit_tpm = Some(tpm);
         self
     }
 
-    /// Add metadata
+    /// Add metadata for your own use. Failover does not read it.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
@@ -423,7 +423,7 @@ pub struct FailoverManager {
     pub config: FailoverConfig,
     /// Registered profiles
     profiles: Vec<AuthProfile>,
-    /// Successes so far, for taking turns
+    /// Turns so far: successes, and requests that no other profile could answer
     current_index: usize,
     /// Failover callbacks. Shared, so that they can be called without a lock.
     callbacks: Vec<SharedCallback>,
@@ -502,9 +502,9 @@ impl FailoverManager {
             .iter()
             .filter(|p| p.status != ProviderStatus::Disabled && !skip(&p.name))
             .collect();
-        // No cooldown sorts first. The sort is stable, so priority decides
-        // between profiles without one.
-        enabled.sort_by_key(|p| p.cooldown_until);
+        // No cooldown sorts first. The priority may have been changed through
+        // `get_profile_mut` since the profile was added.
+        enabled.sort_by_key(|p| (p.cooldown_until, p.priority));
         let first = *enabled.first()?;
         if !self.config.rotate_on_success || first.cooldown_until.is_some() {
             return Some(first);
@@ -555,10 +555,15 @@ impl FailoverManager {
 
     /// Mark a profile as successful.
     pub fn mark_success(&mut self, profile_name: &str) {
-        self.current_index = self.current_index.wrapping_add(1);
+        self.end_turn();
         if let Some(profile) = self.get_profile_mut(profile_name) {
             profile.recover();
         }
+    }
+
+    /// With `rotate_on_success`, the next request goes to the next profile.
+    fn end_turn(&mut self) {
+        self.current_index = self.current_index.wrapping_add(1);
     }
 
     /// Register a callback for failover events.
@@ -945,6 +950,15 @@ mod tests {
         assert_eq!(manager.get_next_profile().unwrap().name, "b");
         manager.mark_failure("b", "e", false);
         assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+    }
+
+    #[test]
+    fn a_priority_can_be_changed_later() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("a", "openai", "k").priority(1));
+        manager.add_profile(AuthProfile::new("b", "openai", "k").priority(2));
+        manager.get_profile_mut("b").unwrap().priority = 0;
+        assert_eq!(manager.get_next_profile().unwrap().name, "b");
     }
 
     #[test]

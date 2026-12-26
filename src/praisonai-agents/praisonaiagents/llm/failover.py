@@ -346,11 +346,14 @@ class FailoverManager:
                 profile.status = ProviderStatus.RATE_LIMITED
             profile.cooldown_until = until
 
-    def get_next_profile(self) -> Optional[AuthProfile]:
+    def get_next_profile(self, usable: Optional[Callable[[AuthProfile], bool]] = None) -> Optional[AuthProfile]:
         """Get the next available profile.
         
         Returns profiles in priority order, skipping those that are
         rate limited or in cooldown.
+        
+        Args:
+            usable: Only profiles for which this returns True are considered
         
         Returns:
             The next available profile, or None if all are unavailable
@@ -367,7 +370,8 @@ class FailoverManager:
                     profile.reset()
             
             # Find available profiles (already priority-sorted by add_profile).
-            available = [p for p in self._profiles if p.is_available]
+            profiles = [p for p in self._profiles if usable is None or usable(p)]
+            available = [p for p in profiles if p.is_available]
             if available:
                 if self.config.rotate_on_success:
                     # Round-robin among the current highest-priority tier only,
@@ -379,7 +383,7 @@ class FailoverManager:
                 return available[0]
             
             # If none available, return the one with shortest remaining cooldown
-            available_profiles = [p for p in self._profiles if p.status != ProviderStatus.DISABLED]
+            available_profiles = [p for p in profiles if p.status != ProviderStatus.DISABLED]
             if available_profiles:
                 return min(
                     available_profiles,

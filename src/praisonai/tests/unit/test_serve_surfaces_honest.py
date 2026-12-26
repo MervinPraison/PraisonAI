@@ -132,3 +132,43 @@ def test_http_register_is_not_a_silent_success(monkeypatch):
         "/api/v1/agents/foo/register", headers={"Authorization": "Bearer t"}
     )
     assert resp.status_code == 501
+
+
+def test_a2a_1_0_client_finds_the_agent_and_gets_an_answer(agents_file, fake_arun):
+    client = TestClient(ServeHandler()._create_a2a_app(
+        {"host": "127.0.0.1", "port": 8082, "file": agents_file}
+    ))
+    card = client.get("/.well-known/agent-card.json").json()
+    assert card == client.get("/.well-known/agent.json").json()
+    assert card["supportedInterfaces"] == [
+        {"url": "http://127.0.0.1:8082/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+    ]
+    assert card["skills"] and card["defaultInputModes"]
+    assert card["capabilities"]["streaming"] is False  # POST /a2a answers in one piece
+
+    assert "securityRequirements" not in card
+
+    def send(version="1.0", **fields):
+        return client.post("/a2a", headers={"A2A-Version": version}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}], **fields}},
+        }).json()
+
+    message = send()["result"]["message"]
+    assert message["role"] == "ROLE_AGENT" and message["messageId"] and message["contextId"]
+    assert message["parts"] == [{"text": "agent says: hi"}]
+    assert send(contextId="c1")["result"]["message"]["contextId"] == "c1"
+    runs = len(fake_arun)
+    assert send(version="2.0")["error"]["code"] == -32009
+    assert len(fake_arun) == runs  # refused before the workflow runs
+
+
+def test_a2a_agent_card_is_public_when_an_api_key_is_set(agents_file):
+    client = TestClient(ServeHandler()._create_a2a_app(
+        {"host": "127.0.0.1", "port": 8082, "file": agents_file, "api_key": "secret"}
+    ))
+    for path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        card = client.get(path).json()
+        assert card["securitySchemes"]["bearer"]["httpAuthSecurityScheme"]["scheme"] == "bearer"
+        assert card["securityRequirements"] == [{"schemes": {"bearer": {"list": []}}}]
+    assert client.post("/a2a", json={}).status_code == 401

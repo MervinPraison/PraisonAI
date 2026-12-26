@@ -9,6 +9,7 @@ and direct integration with PraisonAI's features.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import Any, Dict, List, Optional
@@ -203,7 +204,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         Priority:
         1. Agent-specific llm/model field (string or dict with 'model' key)
         2. Default model from llm_config
-        3. Fallback to gpt-4o-mini
+        3. Fallback to gpt-6-luna
         """
         # Check for agent-specific model (could be 'llm' or 'model' key)
         llm_spec = details.get('llm') or details.get('model')
@@ -213,7 +214,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             return llm_spec['model']
         
         # Use default or fallback
-        return default_model or "gpt-4o-mini"
+        return default_model or "gpt-6-luna"
     
     def _resolve_agent_runtime(self, details: Dict, config: Dict) -> Optional[str]:
         """
@@ -281,29 +282,48 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         # id into the runtime registry, which fails closed on unknown ids.
         return None
     
-    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any]):
+    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any],
+                                chosen_by_user: bool = False):
         """
         Resolve approval configuration for an agent.
         
         Precedence:
         1. Agent-level approval config
-        2. Global permissions config from YAML
+        2. Agent-level permissions, then global permissions config from YAML
         3. None (fallback to environment or defaults)
+
+        The agent's ``approval.permissions`` come before its ``permissions``.
+        With ``chosen_by_user`` the ``approval`` block holds the user's options,
+        which the file's rules do not answer for.
         """
         from praisonaiagents.approval.protocols import ApprovalConfig
         from praisonai.cli.approval_backend import InteractiveCLIApprovalBackend
         
+        from .._approval_spec import permission_rules
+        own = {} if chosen_by_user else permission_rules(details.get('permissions'), 'permissions')
+
         # Check for agent-level approval
         if 'approval' in details:
             approval_config = details['approval']
             if isinstance(approval_config, dict):
                 # Check if permissions are specified inline
-                permissions = approval_config.get('permissions')
+                inline = permission_rules(approval_config.get('permissions'), 'approval.permissions')
+                permissions = {**inline, **own, **inline}
+                mode = approval_config.get('permission_mode')
+                if mode and (permissions or config.get('permissions')):
+                    from praisonaiagents.permissions import PermissionMode
+                    if PermissionMode.resolve(mode) == PermissionMode.BYPASS:
+                        # As ``--approval bypass``: the ``deny`` rules of the file hold.
+                        from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+                        return ApprovalConfig(
+                            backend=resolve_approval_backend('bypass', permissions_config=permissions),
+                            permissions=permissions or None,
+                        )
                 if permissions:
                     from praisonai_code.cli.features._approval_bridge import resolve_approval_config
 
                     # Use the same backend/mode precedence as direct CLI runs.
-                    return resolve_approval_config(
+                    approval = resolve_approval_config(
                         approval_config.get('backend') or 'console',
                         all_tools=approval_config.get('all_tools', approval_config.get('approve_all_tools', False)),
                         timeout=(
@@ -313,6 +333,14 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                         ),
                         permissions_config=permissions,
                     )
+                    if approval is None:  # ``backend: none``; the rules are attached to the agent
+                        return ApprovalConfig(permission_mode=mode) if mode else None
+                    if not approval_config.get('backend'):
+                        approval.backend.ready_answers_only = True
+                        approval.backend.implied_by_rules = chosen_by_user
+                    if mode:
+                        approval = dataclasses.replace(approval, permission_mode=mode)
+                    return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys
                 # (enabled, approve_all_tools, approve_level, guardrails,
@@ -335,18 +363,18 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 return ApprovalConfig(**core_kwargs)
             return approval_config
         
-        # Check for global permissions in config
-        if 'permissions' in config:
-            permissions = config['permissions']
-            if permissions:
-                # Create backend with global permissions
-                backend = InteractiveCLIApprovalBackend(
-                    permissions_config=permissions
-                )
-                return ApprovalConfig(
-                    backend=backend,
-                    permissions=permissions,
-                )
+        # Check for permissions of the agent, then global ones in config
+        permissions = {**own, **permission_rules(config.get('permissions'), 'permissions'), **own}
+        if permissions:
+            backend = InteractiveCLIApprovalBackend(
+                permissions_config=permissions
+            )
+            backend.ready_answers_only = True
+            backend.implied_by_rules = not config.get('permissions')
+            return ApprovalConfig(
+                backend=backend,
+                permissions=permissions,
+            )
         
         return None
 
@@ -397,11 +425,21 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 initial_ms = int(float(get('delay', 1.0) or 0) * 1000)
                 max_delay = get('max_delay', None)
                 max_ms = int(float(60.0 if max_delay is None else max_delay) * 1000)
+                attempts = int(get('max_attempts', None) or 0)
+                execution = agent_kwargs.get('execution')
+                if not attempts and execution is not None:
+                    # A policy that does not name the attempts keeps the agent's
+                    # own limit, which counts retries and not runs.
+                    from praisonaiagents.config.feature_configs import ExecutionConfig
+                    from praisonaiagents.config.param_resolver import resolve_execution
+                    execution = resolve_execution(execution, ExecutionConfig)
+                    attempts = getattr(execution, 'max_retry_limit', 2) + 1
+                attempts = attempts or 3
                 extra = {}
-                if get('retry_on', None):
+                if get('retry_on', None) is not None:  # an empty list is a choice too
                     extra['retry_on'] = set(get('retry_on'))
                 retry = RetryPolicy(
-                    max_attempts=int(get('max_attempts', 3) or 3),
+                    max_attempts=attempts,
                     initial_delay_ms=initial_ms,
                     backoff_factor=float(get('backoff_factor', 2.0) or 2.0),
                     # RetryPolicy requires max >= initial; an omitted or
@@ -585,7 +623,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """Extract model name from llm_config."""
         if llm_config and llm_config[0].get('model'):
             return llm_config[0]['model']
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
     def _build_agents_and_tasks(
         self,
@@ -600,6 +638,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     ):
         """Build agents and tasks from configuration."""
         from praisonaiagents import Agent as PraisonAgent, Task as PraisonTask
+        from .._approval_spec import apply_file_approval, attach_file_permissions, cli_approval
         from ._config_builder import build_agent_specs
 
         agents = {}
@@ -644,7 +683,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             agent_runtime = self._resolve_agent_runtime(details, config)
             
             # Resolve approval configuration
-            agent_approval = self._resolve_agent_approval(details, config)
+            agent_approval = self._resolve_agent_approval(
+                details, config, chosen_by_user=bool(cli_approval(cli_config or {}))
+            )
             
             # Preserve the complete YAML LLM mapping (endpoint, credentials,
             # sampling, retries, and provider-specific options) while adding
@@ -718,10 +759,11 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
 
             # tool_retry_policy / planning_tools / web_fetch are schema-valid
             # and CLI-stamped, but core only accepts them via config objects.
+            # The retry policy reads the agent's execution limits: translate those first.
+            self._translate_execution(details, agent_kwargs)
             self._translate_tool_planning_web(
                 details, agent_kwargs, tools_dict, role_filled
             )
-            self._translate_execution(details, agent_kwargs)
 
             # Add approval config if present
             if agent_approval:
@@ -767,11 +809,19 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                             role_filled, _tc_err,
                         )
 
-            agent = PraisonAgent(**agent_kwargs)
-            
             if agent_callback:
-                agent.step_callback = agent_callback
-                
+                # Core calls ``on_step`` after each model call. It is wired up
+                # while the Agent is built, so setting ``agent.step_callback``
+                # afterwards would never run the callback.
+                from praisonaiagents.config.feature_configs import HooksConfig
+                agent_kwargs['hooks'] = HooksConfig(on_step=agent_callback)
+
+            agent = PraisonAgent(**agent_kwargs)
+            # With options of the user, ``approval`` holds their rules and not the file's.
+            by_file = {**details, 'approval': None} if cli_approval(cli_config or {}) else details
+            attach_file_permissions(agent, by_file, config)
+            if getattr(agent, "_approval_backend", True) is None:  # e.g. ``--approval bypass``
+                apply_file_approval(agent, cli_approval(cli_config or {}), chosen_by_user=True)
             agents[role] = agent
             
             # Create tasks for the agent (already normalized by the builder)

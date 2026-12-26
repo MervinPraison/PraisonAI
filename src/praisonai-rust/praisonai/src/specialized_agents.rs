@@ -20,16 +20,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::agents::text;
+use crate::agents::{short_answer, text};
 use crate::error::{Error, Result};
-use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
+use crate::llm::{provider_for, LlmConfig, LlmProvider};
 
-/// The provider the agents here use unless they are given one: `model` at
-/// `OPENAI_BASE_URL` with `OPENAI_API_KEY`.
-fn default_provider(model: &str, temperature: f32, max_tokens: usize) -> OpenAiProvider {
+/// The settings the agents here use unless they are given a provider.
+/// `is_chosen`: the user set the temperature.
+fn llm_config(model: &str, temperature: f32, is_chosen: bool, max_tokens: usize) -> LlmConfig {
     let max_tokens = u32::try_from(max_tokens).unwrap_or(u32::MAX);
-    let config = LlmConfig::new(model).temperature(temperature);
-    OpenAiProvider::new(config.max_tokens(max_tokens))
+    short_answer(model, is_chosen.then_some(temperature), temperature).max_tokens(max_tokens)
 }
 
 /// `base`, then the user's own instructions.
@@ -38,6 +37,92 @@ fn instructions(base: &str, own: Option<&str>) -> String {
         Some(own) => format!("{base}\n\n{own}"),
         None => base.to_string(),
     }
+}
+
+/// What the agents here and their builders have in common.
+macro_rules! agent_and_builder {
+    ($agent:ident, $builder:ident) => {
+        impl $builder {
+            /// Create a new builder
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            /// Set agent name
+            pub fn name(mut self, name: impl Into<String>) -> Self {
+                self.config.name = name.into();
+                self
+            }
+
+            /// Set LLM model
+            pub fn model(mut self, model: impl Into<String>) -> Self {
+                self.config.model = model.into();
+                self
+            }
+
+            /// Set custom instructions
+            pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+                self.config.instructions = Some(instructions.into());
+                self
+            }
+
+            /// Enable verbose output. Has no effect.
+            pub fn verbose(mut self) -> Self {
+                self.config.verbose = true;
+                self
+            }
+
+            /// Set temperature
+            pub fn temperature(mut self, temp: f32) -> Self {
+                self.config.temperature = temp;
+                self.chose_temperature = true;
+                self
+            }
+
+            /// Set max tokens
+            pub fn max_tokens(mut self, tokens: usize) -> Self {
+                self.config.max_tokens = tokens;
+                self
+            }
+
+            /// Build the agent
+            pub fn build(self) -> $agent {
+                $agent {
+                    config: self.config,
+                    chose_temperature: self.chose_temperature,
+                }
+            }
+        }
+
+        impl $agent {
+            /// Create a new builder
+            pub fn new() -> $builder {
+                $builder::new()
+            }
+
+            fn llm_config(&self) -> LlmConfig {
+                let config = &self.config;
+                let is_chosen = self.chose_temperature;
+                llm_config(&config.model, config.temperature, is_chosen, config.max_tokens)
+            }
+
+            /// Get agent name
+            pub fn name(&self) -> &str {
+                &self.config.name
+            }
+
+            /// Get model
+            pub fn model(&self) -> &str {
+                &self.config.model
+            }
+        }
+
+        impl Default for $agent {
+            fn default() -> Self {
+                Self::new().build()
+            }
+        }
+    };
 }
 
 fn with_context(mut request: String, context: Option<&str>) -> String {
@@ -71,13 +156,7 @@ pub enum ExpandStrategy {
 
 impl std::fmt::Display for ExpandStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExpandStrategy::Basic => write!(f, "basic"),
-            ExpandStrategy::Detailed => write!(f, "detailed"),
-            ExpandStrategy::Structured => write!(f, "structured"),
-            ExpandStrategy::Creative => write!(f, "creative"),
-            ExpandStrategy::Auto => write!(f, "auto"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -228,7 +307,8 @@ pub struct PromptExpanderConfig {
     pub instructions: Option<String>,
     /// Verbose output
     pub verbose: bool,
-    /// Temperature for LLM
+    /// Temperature for LLM. Unless it was set with the builder, it is left out
+    /// for models that take none: Claude and most reasoning models.
     pub temperature: f32,
     /// Max tokens for response
     pub max_tokens: usize,
@@ -251,80 +331,21 @@ impl Default for PromptExpanderConfig {
 #[derive(Debug, Clone, Default)]
 pub struct PromptExpanderAgentBuilder {
     config: PromptExpanderConfig,
-}
-
-impl PromptExpanderAgentBuilder {
-    /// Create a new builder
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.config.name = name.into();
-        self
-    }
-
-    /// Set LLM model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.config.model = model.into();
-        self
-    }
-
-    /// Set custom instructions
-    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.config.instructions = Some(instructions.into());
-        self
-    }
-
-    /// Enable verbose output
-    pub fn verbose(mut self) -> Self {
-        self.config.verbose = true;
-        self
-    }
-
-    /// Set temperature
-    pub fn temperature(mut self, temp: f32) -> Self {
-        self.config.temperature = temp;
-        self
-    }
-
-    /// Set max tokens
-    pub fn max_tokens(mut self, tokens: usize) -> Self {
-        self.config.max_tokens = tokens;
-        self
-    }
-
-    /// Build the agent
-    pub fn build(self) -> PromptExpanderAgent {
-        PromptExpanderAgent {
-            config: self.config,
-        }
-    }
+    /// Whether the temperature in `config` is the user's.
+    chose_temperature: bool,
 }
 
 /// Agent for expanding prompts
 #[derive(Debug, Clone)]
 pub struct PromptExpanderAgent {
     config: PromptExpanderConfig,
+    /// Whether the temperature in `config` is the user's.
+    chose_temperature: bool,
 }
 
+agent_and_builder!(PromptExpanderAgent, PromptExpanderAgentBuilder);
+
 impl PromptExpanderAgent {
-    /// Create a new builder
-    pub fn new() -> PromptExpanderAgentBuilder {
-        PromptExpanderAgentBuilder::new()
-    }
-
-    /// Get agent name
-    pub fn name(&self) -> &str {
-        &self.config.name
-    }
-
-    /// Get model
-    pub fn model(&self) -> &str {
-        &self.config.model
-    }
-
     /// Detect the best expansion strategy for a prompt
     pub fn detect_strategy(&self, prompt: &str) -> ExpandStrategy {
         let prompt_lower = prompt.to_lowercase();
@@ -370,7 +391,8 @@ impl PromptExpanderAgent {
 
     /// Expand a prompt with the configured model.
     ///
-    /// Calls `model` at `OPENAI_BASE_URL` with `OPENAI_API_KEY`. Use
+    /// The name of the model picks the API and the key, as with
+    /// [`provider_for`]. Use
     /// [`expand_with`](Self::expand_with) for any other provider.
     pub async fn expand(
         &self,
@@ -378,9 +400,9 @@ impl PromptExpanderAgent {
         strategy: ExpandStrategy,
         context: Option<&str>,
     ) -> Result<ExpandResult> {
-        let config = &self.config;
-        let provider = default_provider(&config.model, config.temperature, config.max_tokens);
-        self.expand_with(&provider, prompt, strategy, context).await
+        let provider = provider_for(self.llm_config());
+        self.expand_with(&*provider, prompt, strategy, context)
+            .await
     }
 
     /// Expand a prompt with a given provider, which brings its own model,
@@ -409,7 +431,8 @@ impl PromptExpanderAgent {
     ///
     /// **Nothing is expanded**: `expanded_prompt` is the prompt as given, and
     /// the metadata says `"expanded": false`. The metadata `expansion_prompt`
-    /// holds the request for a model of your own. Use [`expand`](Self::expand)
+    /// holds the request for a model of your own, without the custom instructions.
+    /// Use [`expand`](Self::expand)
     /// for the real thing.
     pub fn expand_sync(
         &self,
@@ -436,12 +459,6 @@ impl PromptExpanderAgent {
         };
         let request = text::fill(ExpandPrompts::get(strategy), &[("prompt", prompt)]);
         (strategy, with_context(request, context))
-    }
-}
-
-impl Default for PromptExpanderAgent {
-    fn default() -> Self {
-        Self::new().build()
     }
 }
 
@@ -472,15 +489,7 @@ pub enum RewriteStrategy {
 
 impl std::fmt::Display for RewriteStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RewriteStrategy::Basic => write!(f, "basic"),
-            RewriteStrategy::Hyde => write!(f, "hyde"),
-            RewriteStrategy::StepBack => write!(f, "step_back"),
-            RewriteStrategy::SubQueries => write!(f, "sub_queries"),
-            RewriteStrategy::MultiQuery => write!(f, "multi_query"),
-            RewriteStrategy::Contextual => write!(f, "contextual"),
-            RewriteStrategy::Auto => write!(f, "auto"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -683,7 +692,8 @@ pub struct QueryRewriterConfig {
     pub max_queries: usize,
     /// Abbreviations to expand
     pub abbreviations: HashMap<String, String>,
-    /// Temperature for LLM
+    /// Temperature for LLM. Unless it was set with the builder, it is left out
+    /// for models that take none: Claude and most reasoning models.
     pub temperature: f32,
     /// Max tokens for response
     pub max_tokens: usize,
@@ -708,38 +718,11 @@ impl Default for QueryRewriterConfig {
 #[derive(Debug, Clone, Default)]
 pub struct QueryRewriterAgentBuilder {
     config: QueryRewriterConfig,
+    /// Whether the temperature in `config` is the user's.
+    chose_temperature: bool,
 }
 
 impl QueryRewriterAgentBuilder {
-    /// Create a new builder
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.config.name = name.into();
-        self
-    }
-
-    /// Set LLM model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.config.model = model.into();
-        self
-    }
-
-    /// Set custom instructions
-    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.config.instructions = Some(instructions.into());
-        self
-    }
-
-    /// Enable verbose output
-    pub fn verbose(mut self) -> Self {
-        self.config.verbose = true;
-        self
-    }
-
     /// Set max queries
     pub fn max_queries(mut self, max: usize) -> Self {
         self.config.max_queries = max;
@@ -757,49 +740,19 @@ impl QueryRewriterAgentBuilder {
         self.config.abbreviations = abbrevs;
         self
     }
-
-    /// Set temperature
-    pub fn temperature(mut self, temp: f32) -> Self {
-        self.config.temperature = temp;
-        self
-    }
-
-    /// Set max tokens
-    pub fn max_tokens(mut self, tokens: usize) -> Self {
-        self.config.max_tokens = tokens;
-        self
-    }
-
-    /// Build the agent
-    pub fn build(self) -> QueryRewriterAgent {
-        QueryRewriterAgent {
-            config: self.config,
-        }
-    }
 }
 
 /// Agent for rewriting queries
 #[derive(Debug, Clone)]
 pub struct QueryRewriterAgent {
     config: QueryRewriterConfig,
+    /// Whether the temperature in `config` is the user's.
+    chose_temperature: bool,
 }
 
+agent_and_builder!(QueryRewriterAgent, QueryRewriterAgentBuilder);
+
 impl QueryRewriterAgent {
-    /// Create a new builder
-    pub fn new() -> QueryRewriterAgentBuilder {
-        QueryRewriterAgentBuilder::new()
-    }
-
-    /// Get agent name
-    pub fn name(&self) -> &str {
-        &self.config.name
-    }
-
-    /// Get model
-    pub fn model(&self) -> &str {
-        &self.config.model
-    }
-
     /// Replace the configured abbreviations. Only whole words count ("AI", but
     /// not the one in "MAIN"), with the same case, and longer ones first.
     pub fn expand_abbreviations(&self, query: &str) -> String {
@@ -889,7 +842,8 @@ impl QueryRewriterAgent {
 
     /// Rewrite a query with the configured model.
     ///
-    /// Calls `model` at `OPENAI_BASE_URL` with `OPENAI_API_KEY`. Use
+    /// The name of the model picks the API and the key, as with
+    /// [`provider_for`]. Use
     /// [`rewrite_with`](Self::rewrite_with) for any other provider, and for
     /// what the parameters mean.
     pub async fn rewrite(
@@ -900,9 +854,8 @@ impl QueryRewriterAgent {
         context: Option<&str>,
         num_queries: Option<usize>,
     ) -> Result<RewriteResult> {
-        let config = &self.config;
-        let provider = default_provider(&config.model, config.temperature, config.max_tokens);
-        self.rewrite_with(&provider, query, strategy, chat_history, context, num_queries)
+        let provider = provider_for(self.llm_config());
+        self.rewrite_with(&*provider, query, strategy, chat_history, context, num_queries)
             .await
     }
 
@@ -1000,7 +953,8 @@ impl QueryRewriterAgent {
     ///
     /// **Nothing is rewritten**: `rewritten_queries` holds the query with its
     /// abbreviations expanded, the fields only a model can fill are `None`,
-    /// and the metadata says `"rewritten": false`. Use
+    /// and the metadata says `"rewritten": false`. The number of queries is not
+    /// used. Use
     /// [`rewrite`](Self::rewrite) for the real thing.
     pub fn rewrite_sync(
         &self,
@@ -1041,12 +995,6 @@ fn history_text(messages: &[HashMap<String, String>]) -> String {
         })
         .collect();
     lines.join("\n")
-}
-
-impl Default for QueryRewriterAgent {
-    fn default() -> Self {
-        Self::new().build()
-    }
 }
 
 // =============================================================================
@@ -1104,6 +1052,60 @@ mod tests {
 
         assert_eq!(agent.name(), "TestExpander");
         assert_eq!(agent.model(), "gpt-4");
+    }
+
+    #[test]
+    fn every_setter_reaches_the_config() {
+        assert!(!PromptExpanderAgentBuilder::new().chose_temperature);
+        assert!(!QueryRewriterAgentBuilder::new().chose_temperature);
+        let expander = PromptExpanderAgent::new()
+            .name("n")
+            .model("m")
+            .instructions("i")
+            .verbose()
+            .temperature(0.4)
+            .max_tokens(7)
+            .build();
+        assert!(expander.chose_temperature);
+        assert_eq!((expander.name(), expander.model()), ("n", "m"));
+        assert_eq!(expander.llm_config().max_tokens, Some(7));
+        assert_eq!(
+            serde_json::to_value(&expander.config).unwrap(),
+            serde_json::json!({"name": "n", "model": "m", "instructions": "i", "verbose": true,
+                               "temperature": 0.4_f32, "max_tokens": 7})
+        );
+        let rewriter = QueryRewriterAgent::new()
+            .name("n")
+            .model("m")
+            .instructions("i")
+            .verbose()
+            .max_queries(2)
+            .abbreviation("gone", "replaced by the map")
+            .abbreviations(HashMap::from([("a".to_string(), "b".to_string())]))
+            .abbreviation("c", "d")
+            .temperature(0.4)
+            .max_tokens(7)
+            .build();
+        assert!(rewriter.chose_temperature);
+        assert_eq!((rewriter.name(), rewriter.model()), ("n", "m"));
+        assert_eq!(rewriter.llm_config().max_tokens, Some(7));
+        assert_eq!(
+            serde_json::to_value(&rewriter.config).unwrap(),
+            serde_json::json!({"name": "n", "model": "m", "instructions": "i", "verbose": true,
+                               "max_queries": 2, "abbreviations": {"a": "b", "c": "d"},
+                               "temperature": 0.4_f32, "max_tokens": 7})
+        );
+    }
+
+    #[test]
+    fn strategies_are_displayed_as_in_json() {
+        let shown: Vec<_> = ExpandStrategy::all().iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["basic", "detailed", "structured", "creative", "auto"]);
+        let shown: Vec<_> = RewriteStrategy::all().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            ["basic", "hyde", "step_back", "sub_queries", "multi_query", "contextual", "auto"]
+        );
     }
 
     #[test]
@@ -1379,6 +1381,52 @@ mod tests {
         let request = &provider.requests()[1][1].content;
         assert!(request.contains("Original prompt: Write a post"));
         assert!(request.ends_with("Additional context: for cooks"));
+    }
+
+    #[tokio::test]
+    async fn both_agents_ask_the_api_of_their_model() {
+        let test = "specialized_agents::tests::both_agents_ask_the_api_of_their_model";
+        let bodies = crate::agents::routing::bodies(test, "better", |model| async {
+            let expander = PromptExpanderAgent::new().model(model.as_str()).build();
+            let expanded = expander.expand("p", ExpandStrategy::Basic, None).await.unwrap();
+            assert_eq!(expanded.expanded_prompt, "better");
+            let rewriter = QueryRewriterAgent::new().model(model).build();
+            let rewritten = rewriter.rewrite("q", RewriteStrategy::Basic, None, None, None).await;
+            assert_eq!(rewritten.unwrap().rewritten_queries, ["better"]);
+        });
+        let bodies = bodies.await.unwrap_or_default();
+        crate::agents::routing::fit_a_short_answer(&bodies, &[0.7, 0.3]);
+    }
+
+    #[test]
+    fn a_temperature_that_was_set_is_never_left_out() {
+        const CLAUDE: &str = "anthropic/claude-sonnet-5-6";
+        let expander = |set: Option<f32>| {
+            let builder = PromptExpanderAgent::new().model(CLAUDE);
+            set.map_or(builder.clone(), |t| builder.temperature(t)).build().llm_config()
+        };
+        let rewriter = |set: Option<f32>| {
+            let builder = QueryRewriterAgent::new().model(CLAUDE);
+            set.map_or(builder.clone(), |t| builder.temperature(t)).build().llm_config()
+        };
+        for (config, usual) in [(&expander as &dyn Fn(_) -> LlmConfig, 0.7), (&rewriter, 0.3)] {
+            // A gateway set in the environment does take one.
+            let takes_one = crate::llm::takes_temperature(&LlmConfig::new(CLAUDE));
+            assert_eq!(config(None).has_custom_temperature(), takes_one);
+            for chosen in [usual, 1.1] {
+                let config = config(Some(chosen));
+                assert_eq!((config.temperature, config.temperature_explicit), (chosen, true));
+            }
+        }
+    }
+
+    /// Its own temperature would give a warning about something nobody chose.
+    #[test]
+    fn the_usual_temperature_is_left_out_where_it_has_no_effect() {
+        for (model, is_set) in [("o3", false), ("gpt-6-luna", true), ("gpt-4o", true)] {
+            let config = PromptExpanderAgent::new().model(model).build().llm_config();
+            assert_eq!(config.temperature_explicit, is_set, "{model}");
+        }
     }
 
     #[test]

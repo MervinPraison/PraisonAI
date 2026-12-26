@@ -45,6 +45,7 @@ _DEFAULT_SENSITIVE_KEYS = frozenset({
     "api_key", "apikey", "authorization", "auth", "password", "passwd",
     "secret", "token", "access_token", "refresh_token", "bearer",
     "x-api-key", "openai_api_key", "anthropic_api_key", "cookie",
+    "tokens", "passwords", "secrets", "api_keys", "access_tokens", "refresh_tokens",
 })
 _REDACTED = "***REDACTED***"
 
@@ -83,6 +84,9 @@ def _default_redactor(
                         cleaned_key = candidate
                 redacted[cleaned_key] = (
                     _REDACTED if isinstance(key, str) and key.lower() in sensitive
+                    # A number of tokens is a count, unless the caller's own list names it.
+                    and not (sensitive is _DEFAULT_SENSITIVE_KEYS and key.lower() == "tokens"
+                             and isinstance(value, (int, float)))
                     else _default_redactor(value, sensitive, active, redact_text)
                 )
             return redacted
@@ -124,7 +128,7 @@ class AuditLogHook:
                             Default False to keep log compact.
             max_output_chars: Maximum characters of tool output to log
                               (only used when include_output=True).
-            redactor: Callable applied to tool input and included output.
+            redactor: Callable applied to tool input, tool errors and included output.
                       Defaults to the built-in key-name redactor.
                       Pass None to disable redaction.
             sensitive_keys: Override the denylist of key names to redact.
@@ -237,8 +241,8 @@ class AuditLogHook:
                     pass
                 else:
                     safe = self._redactor(decoded)
-                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str))
-            return redact_outbound(str(self._redactor(deepcopy(raw))))
+                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str), assignments=True)
+            return redact_outbound(str(self._redactor(deepcopy(raw))), assignments=True)
         except Exception:
             logger.warning("Could not redact audit tool output")
             return _REDACTED
@@ -259,6 +263,7 @@ class AuditLogHook:
 
         def _audit_hook(data: Any) -> None:
             raw_input = getattr(data, "tool_input", {})
+            error = getattr(data, "tool_error", None)
             entry = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "session_id": getattr(data, "session_id", "unknown"),
@@ -269,7 +274,7 @@ class AuditLogHook:
                     if hook._redactor else raw_input
                 ),
                 "execution_time_ms": getattr(data, "execution_time_ms", 0.0),
-                "error": getattr(data, "tool_error", None),
+                "error": hook._format_tool_output(error) if error else error,
             }
             if hook._include_output:
                 raw = getattr(data, "tool_output", None)

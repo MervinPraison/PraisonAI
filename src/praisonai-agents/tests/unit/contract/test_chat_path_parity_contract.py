@@ -13,6 +13,7 @@ import threading
 import pytest
 
 from praisonaiagents.config.feature_configs import ExecutionConfig
+from tests.unit.contract import test_chat_path_contract as contract
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, STATE, USAGE_IN, USAGE_OUT, _agent, _cells, _drift, _tool_outputs, _turn, stub,
 )
@@ -48,14 +49,45 @@ def test_tool_calls_stop_at_the_turn_cap(stub, mode, route, rounds, batch, least
     assert least <= len(calls) <= 2
 
 
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize("mode,route", _cells())
-def test_tool_rounds_stop_at_max_steps(stub, mode, route):
-    """``max_steps`` bounds the tool rounds. What the caller gets back then is not settled here."""
+def test_tool_rounds_stop_at_max_steps(stub, mode, route, steps):
+    """``max_steps`` bounds the tool rounds; one more request, without tools, gets the answer."""
     STATE["tool_rounds"] = 5
     calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=steps))
+    assert _turn(agent, mode) == "hello"
+    assert len(calls) == steps and len(REQUESTS) == steps + 1
+    assert not contract._may_call(REQUESTS[-1][1])
+    assert agent.last_stop_reason == "max_steps"
+    assert agent.chat_history[-1] == {"role": "assistant", "content": "hello"}
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+@pytest.mark.parametrize("mode", contract.MODES)
+@pytest.mark.parametrize("reply", ["tool-call", "nothing"])
+def test_max_steps_ends_the_turn_without_an_answer(stub, monkeypatch, mode, route, reply):
+    STATE.update(tool_rounds=9, ignore_tools=reply == "tool-call")
+    answer = contract._chat_reply
+    if reply == "nothing":
+        monkeypatch.setattr(contract, "_chat_reply", lambda req: answer(req) if contract._may_call(req) else (
+            {"role": "assistant", "content": ""}, "stop"))
+    calls = []
     agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=2))
-    _turn(agent, mode)
-    assert len(calls) == 2
+    message = "Reached the step limit before finishing this task."
+    assert _turn(agent, mode) == message
+    assert len(calls) == 2 and agent.last_stop_reason == "max_steps"
+    assert agent.chat_history[-1] == {"role": "assistant", "content": message}
+
+
+@pytest.mark.parametrize("last", [({"refusal": "no"}, "stop"), ({}, "content_filter")], ids=["refusal", "filter"])
+def test_a_stream_that_is_refused_at_max_steps_does_not_blame_the_steps(stub, monkeypatch, last):
+    STATE["tool_rounds"], answer = 9, contract._chat_reply
+    monkeypatch.setattr(contract, "_chat_reply", lambda req: answer(req) if contract._may_call(req) else (
+        {"role": "assistant", "content": "", **last[0]}, last[1]))
+    agent = _agent("openai_client", stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    with pytest.raises(RuntimeError, match="no answer"):
+        _turn(agent, "stream")
 
 
 @pytest.mark.parametrize("mode,route", _cells())
@@ -169,17 +201,84 @@ def test_after_model_sees_the_answer(stub, mode, route):
     assert "hello" in seen
 
 
-@pytest.mark.parametrize("mode,route", _cells())
-def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog):
-    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
-    def shout(output):
-        return True, output.raw.upper()
+class _OutputGuard:
+    def __init__(self, rewrite):
+        self.rewrite = rewrite
 
-    agent = _agent(route, stub, guardrails=shout)
+    def validate_output(self, content, **kwargs):
+        return True, self.rewrite(content)
+
+
+@pytest.mark.parametrize("rewrite,expected", [(str.upper, "HELLO"), (lambda text: "", "")], ids=["text", "empty"])
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, as_object, rewrite, expected, caplog):
+    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
+    guard = _OutputGuard(rewrite) if as_object else lambda output: (True, rewrite(output.raw))
+    agent = _agent(route, stub, guardrails=guard)
     with caplog.at_level(logging.WARNING):
         result = _turn(agent, mode)
     warned = "output guardrail is not applied to streamed responses" in caplog.text
-    assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
+    assert (result, warned) == (("hello", True) if mode == "stream" else (expected, False))
+    if mode != "stream":
+        assert agent.chat_history[-1]["content"] == expected
+
+
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_an_emptied_answer_completes_the_task(stub, route, entry, as_object):
+    """The guardrail approved it: no second model call, and dependent tasks run."""
+    from praisonaiagents import AgentTeam, Task
+    guard = _OutputGuard(lambda text: "") if as_object else lambda output: (True, "")
+    first = Task(description="a", expected_output="b", agent=_agent(route, stub, guardrails=guard))
+    second = Task(description="c", expected_output="d", agent=_agent(route, stub), context=[first])
+    team = AgentTeam(agents=[first.agent, second.agent], tasks=[first, second], output="silent")
+    asyncio.run(team.astart()) if entry == "astart" else team.start()
+    assert (first.status, first.result.raw) == ("completed", "")
+    assert (second.status, second.result.raw) == ("completed", "hello")
+    assert len(REQUESTS) == 2
+
+
+@pytest.mark.parametrize("entry", ["execute_task", "aexecute_task"])
+@pytest.mark.parametrize("rewritten", [False, True], ids=["empty-model", "guardrail-rewrite"])
+def test_direct_task_distinguishes_empty_model_output_and_approved_rewrite(stub, entry, rewritten):
+    from praisonaiagents import AgentTeam, Task
+
+    guard = _OutputGuard(lambda text: "") if rewritten else None
+    agent = _agent("openai_client", stub, guardrails=guard)
+    if not rewritten:
+        async def empty_async(*args, **kwargs):
+            return ""
+
+        agent.chat = lambda *args, **kwargs: ""
+        agent.achat = empty_async
+    task = Task(description="a", expected_output="b", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    task_id = next(iter(team.tasks))
+    result = getattr(team, entry)(task_id)
+    if entry == "aexecute_task":
+        result = asyncio.run(result)
+
+    if rewritten:
+        assert result is task.result
+        assert result.raw == ""
+        assert getattr(task, "_last_error", None) is None
+        assert len(REQUESTS) == 1
+    else:
+        assert result is None
+        assert task.result is None
+        assert task._last_error is not None
+
+
+def test_an_empty_model_answer_still_fails_the_task(stub):
+    from praisonaiagents import AgentTeam, Task
+    agent = _agent("openai_client", stub, guardrails=lambda output: (True, output))
+    agent.chat = lambda *args, **kwargs: ""
+    task = Task(description="a", expected_output="b", agent=agent, max_retries=1)
+    AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert (task.status, task.result) == ("failed", None)
 
 
 # --- live control -----------------------------------------------------------------
@@ -359,6 +458,7 @@ def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
     class Member:
         """A custom agent that takes no other attributes."""
         __slots__ = ("name", "user_id")
+        _user_named = property(lambda self: True)
 
         def __init__(self):
             self.name = "custom"
@@ -368,7 +468,7 @@ def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
         assert agent.user_id == "praison"
 
 
-@pytest.mark.parametrize("team_user", [None, "bob"])
+@pytest.mark.parametrize("team_user", [None, "bob", "praison"])
 @pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)])
 def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, user, searched, team_user):
     from praisonaiagents import AgentTeam, Task
@@ -384,6 +484,10 @@ def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, u
     assert agent.user_id == (team_user or "praison")
     assert _ask(agent, "chat", "where is the office?") == "hello"
     assert bool(knowledge.queries) == (searched and not team_user)
+    # A later team that names no user leaves the choice to the agent again.
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+    assert _ask(agent, "chat", "where is the garage?") == "hello"
+    assert ("where is the garage?" in knowledge.queries) == searched
 
 
 @pytest.mark.parametrize("mode,route", _cells())
@@ -587,3 +691,91 @@ def test_a_turn_after_a_cancelled_first_one_does_not_ingest_again(stub, slow_sou
 
     assert asyncio.run(main()) == "hello"
     assert len(stores) == 1
+
+
+class _CountingLimiter:
+    requests_per_minute = tokens_per_minute = None
+
+    def __init__(self):
+        self.slots = 0
+
+    def acquire(self):
+        self.slots += 1
+
+    async def acquire_async(self):
+        self.slots += 1
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_request_of_a_turn_takes_a_rate_limit_slot(stub, mode, route):  # noqa: F811
+    STATE["tool_rounds"] = 2
+    agent = _agent(route, stub, tools=[contract.lookup])
+    agent._rate_limiter = _CountingLimiter()
+    assert _turn(agent, mode) == "hello"
+    assert (len(REQUESTS), agent._rate_limiter.slots) == (3, 3)
+
+
+@pytest.mark.parametrize("model", ["openai/local-model", "openai/gpt-4o-mini"], ids=["chat", "responses"])
+@pytest.mark.parametrize("mode", contract.MODES)
+def test_a_limiter_shared_with_the_llm_counts_each_request_once(stub, mode, model):  # noqa: F811
+    from praisonaiagents.llm import LLM
+    from praisonaiagents.llm.rate_limiter import RateLimiter
+
+    taken = []
+
+    class Limiter(RateLimiter):
+        def _take_or_wait(self):
+            wait = super()._take_or_wait()
+            if wait <= 0:
+                taken.append(1)
+            return wait
+
+    limiter = Limiter(requests_per_minute=60_000, burst=100)
+    llm = LLM(model=model, base_url=stub, api_key="sk-local-fake", rate_limiter=limiter)
+    agent = _agent("litellm_chat", stub, llm=llm, tools=[contract.lookup],
+                   execution=ExecutionConfig(rate_limiter=limiter))
+    assert _turn(agent, mode) == "hello"
+    assert (len(REQUESTS), len(taken)) == (2, 2)
+
+
+def test_a_follow_up_that_a_stream_repeats_takes_one_more_rate_limit_slot(stub, monkeypatch):  # noqa: F811
+    send, sent = contract._Handler._send, []
+
+    def fail(handler, status, body, ctype="application/json"):
+        sent.append(status)
+        if len(sent) == 2:
+            return send(handler, 503, '{"error": {"message": "overloaded"}}')
+        return send(handler, status, body, ctype)
+
+    monkeypatch.setattr(contract._Handler, "_send", fail)
+    agent = _agent("openai_client", stub, tools=[contract.lookup])
+    monkeypatch.setattr(agent, "_native_endpoint_retries", lambda: 2)
+    monkeypatch.setattr(agent, "_followup_delay", lambda error, attempt: 0)
+    agent._rate_limiter = _CountingLimiter()
+    assert _turn(agent, "stream") == "hello"
+    assert (len(REQUESTS), agent._rate_limiter.slots) == (3, 3)
+
+
+@pytest.mark.parametrize("waits_at", [1, 2], ids=["first", "follow_up"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_a_streams_wait_for_a_slot_ends_with_the_turn(stub, route, waits_at):  # noqa: F811
+    cancel, go_on = threading.Event(), threading.Event()
+
+    class Limiter(_CountingLimiter):
+        def acquire(self):
+            super().acquire()
+            if self.slots == waits_at:
+                cancel.set()
+                assert go_on.wait(30)
+
+    agent = _agent(route, stub, tools=[contract.lookup])
+    agent._rate_limiter = Limiter()
+    try:
+        try:
+            answer = _turn(agent, "stream", cancel_token=cancel)
+        except InterruptedError as error:
+            answer = str(error)
+        assert not go_on.is_set() and "hello" not in answer
+        assert len(REQUESTS) == waits_at - 1 and agent.last_stop_reason == "cancelled"
+    finally:
+        go_on.set()

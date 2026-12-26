@@ -23,6 +23,7 @@ def _fake_litellm():
     mod.atranscription = _call
     mod.acreate_file = _call
     mod.aimage_edit = _call
+    mod.aocr = _call
     return mod
 
 
@@ -136,3 +137,12 @@ def test_cancelled_atranscribe_closes_file_returned_by_worker(monkeypatch):
         assert handle.closed
 
     asyncio.run(run())
+
+
+def test_aocr_reads_path_off_loop(monkeypatch):
+    from praisonai.capabilities import ocr
+
+    calls = _install_open_recorder(monkeypatch, ocr)
+    loop_id = _run(lambda: ocr.aocr("scan.pdf"))
+    assert [p for p, _ in calls] == ["scan.pdf"]
+    assert all(tid != loop_id for _, tid in calls)

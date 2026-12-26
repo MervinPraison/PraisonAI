@@ -1,0 +1,12 @@
+# Reuse this config as the base for multiple gateway environments.
+config_version: 1
+agents:
+  default:
+    model: gpt-6-luna
+    instructions: Respond briefly.
+channels:
+  local:
+    platform: local
+    group_policy: mention_only
+gateway:
+  drain_timeout: 5

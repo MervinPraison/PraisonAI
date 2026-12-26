@@ -8,7 +8,7 @@ async function main() {
     try {
         // Search for papers about quantum computing
         console.log('Searching for quantum computing papers...');
-        const papers = await searchTool.execute('quantum computing', 5);
+        const papers = await searchTool.execute({ query: 'quantum computing', maxResults: 5 });
         
         console.log('\nSearch Results:');
         papers.forEach((paper, index) => {
@@ -21,7 +21,7 @@ async function main() {
         // Download the first paper if any results found
         if (papers.length > 0) {
             console.log('\nDownloading the first paper...');
-            const pdfBuffer = await downloadTool.execute(papers[0].id);
+            const pdfBuffer = await downloadTool.execute({ paperId: papers[0].id });
             console.log(`Downloaded PDF size: ${pdfBuffer.length} bytes`);
         }
     } catch (error: any) {

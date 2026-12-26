@@ -5,7 +5,10 @@
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
+import { randomUUID } from '../../utils/uuid';
+import { redactText } from '../../observability/redact';
 
 export interface DbOptions {
   verbose?: boolean;
@@ -59,7 +62,7 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
   }
 
   if (outputFormat !== 'json') {
-    await pretty.info(`Connecting to: ${dbUrl}`);
+    await pretty.info(`Connecting to: ${redactText(dbUrl)}`);
   }
 
   try {
@@ -77,21 +80,16 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
-        url: dbUrl,
+        url: redactText(dbUrl),
         connected: true,
         latency_ms: latency
       }));
     } else {
       await pretty.success(`Connected successfully (${latency}ms)`);
-      await pretty.dim(`URL: ${dbUrl}`);
+      await pretty.dim(`URL: ${redactText(dbUrl)}`);
     }
   } catch (error: any) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Connection failed: ${error.message}`));
-    } else {
-      await pretty.error(`Connection failed: ${error.message}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await exitWithError(outputFormat, `Connection failed: ${error.message}`);
   }
 }
 
@@ -99,7 +97,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
   const dbUrl = args[0] || 'sqlite::memory:';
 
   if (outputFormat !== 'json') {
-    await pretty.info(`Testing database: ${dbUrl}`);
+    await pretty.info(`Testing database: ${redactText(dbUrl)}`);
   }
 
   try {
@@ -114,65 +112,27 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
       await adapter.connect();
     }
 
-    // Create a test session
-    const sessionId = `test_${Date.now()}`;
+    // Every step must work, and the message must come back as it was saved.
+    const sessionId = `test_${randomUUID()}`;
     const now = Date.now();
-    // Support both API styles for createSession
-    if (typeof (adapter as any).createSession === 'function') {
-      try {
-        await adapter.createSession({
-          id: sessionId,
-          createdAt: now,
-          updatedAt: now,
-          metadata: { test: true }
-        });
-      } catch {
-        // Try old-style API with just id
-      }
-    }
-
-    // Add a test message - support both saveMessage and addMessage
-    let messageAdded = false;
+    await adapter.createSession({ id: sessionId, createdAt: now, updatedAt: now, metadata: { test: true } });
+    let messages;
     try {
-      const testMessage = {
-        id: `msg_${Date.now()}`,
-        sessionId,
-        role: 'user' as const,
-        content: 'Test message',
-        createdAt: Date.now()
-      };
-
-      if (typeof (adapter as any).addMessage === 'function') {
-        await (adapter as any).addMessage(testMessage);
-        messageAdded = true;
-      } else if (typeof adapter.saveMessage === 'function') {
-        await adapter.saveMessage(testMessage);
-        messageAdded = true;
-      }
-    } catch {
-      // Message operations may fail on some adapters
-    }
-
-    // Retrieve messages
-    let messages: any[] = [];
-    try {
+      await adapter.saveMessage({ id: `msg_${randomUUID()}`, sessionId, role: 'user', content: 'Test message', createdAt: now });
       messages = await adapter.getMessages(sessionId);
-    } catch {
-      // getMessages may fail on some adapters
-    }
-
-    // Clean up (delete session if supported)
-    try {
+      if (messages.length !== 1 || messages[0].content !== 'Test message') {
+        throw new Error('the saved message did not come back');
+      }
+    } finally {
       await adapter.deleteSession(sessionId);
-    } catch {
-      // Some adapters may not support delete
     }
+    if (await adapter.getSession(sessionId)) throw new Error('the deleted session is still there');
 
     const latency = Date.now() - startTime;
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
-        url: dbUrl,
+        url: redactText(dbUrl),
         status: 'passed',
         operations: ['initialize', 'createSession', 'addMessage', 'getMessages', 'deleteSession'],
         messageCount: messages.length,
@@ -182,7 +142,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
       await pretty.success(`All tests passed (${latency}ms)`);
       await pretty.plain('  ✓ Initialize');
       await pretty.plain('  ✓ Create session');
-      await pretty.plain(`  ${messageAdded ? '✓' : '○'} Add message`);
+      await pretty.plain('  ✓ Add message');
       await pretty.plain(`  ✓ Get messages (${messages.length} retrieved)`);
       await pretty.plain('  ✓ Delete session');
     }
@@ -202,8 +162,10 @@ async function showInfo(outputFormat: string): Promise<void> {
     description: 'Database adapters for persistence and session storage',
     supported: [
       { protocol: 'sqlite:', description: 'SQLite database', example: 'sqlite:./data.db' },
-      { protocol: 'postgres:', description: 'PostgreSQL', example: 'postgres://user:pass@host:5432/db' },
-      { protocol: 'redis:', description: 'Redis', example: 'redis://localhost:6379' }
+      { protocol: 'postgres:', description: 'PostgreSQL, Neon, Supabase (needs pg)', example: 'postgres://user:pass@host:5432/db' },
+      { protocol: 'mysql:', description: 'MySQL, MariaDB (needs mysql2)', example: 'mysql://user:pass@host:3306/db' },
+      { protocol: 'libsql:', description: 'Turso', example: 'libsql://mydb.turso.io' },
+      { protocol: 'redis:', description: 'Redis, Valkey, Upstash (needs redis)', example: 'redis://localhost:6379' }
     ],
     capabilities: [
       'Store conversation history',
@@ -230,8 +192,10 @@ async function showInfo(outputFormat: string): Promise<void> {
 async function listAdapters(outputFormat: string): Promise<void> {
   const adapters = [
     { name: 'sqlite', description: 'SQLite database', available: true },
-    { name: 'postgres', description: 'PostgreSQL (Neon)', available: true },
-    { name: 'redis', description: 'Redis (Upstash)', available: true }
+    { name: 'postgres', description: 'PostgreSQL, Neon, Supabase: npm install pg', available: true },
+    { name: 'mysql', description: 'MySQL, MariaDB: npm install mysql2', available: true },
+    { name: 'turso', description: 'Turso (libSQL)', available: true },
+    { name: 'redis', description: 'Redis, Valkey, Upstash: npm install redis', available: true }
   ];
 
   if (outputFormat === 'json') {
@@ -239,7 +203,7 @@ async function listAdapters(outputFormat: string): Promise<void> {
   } else {
     await pretty.heading('Database Adapters');
     for (const a of adapters) {
-      await pretty.plain(`  ✓ ${a.name.padEnd(15)} ${a.description}`);
+      await pretty.plain(`  ${a.available ? '✓' : '✗'} ${a.name.padEnd(15)} ${a.description}`);
     }
   }
 }
@@ -257,20 +221,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Database Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts db connect sqlite:./data.db');
-    await pretty.dim('  praisonai-ts db test');
-    await pretty.dim('  praisonai-ts db test postgres://user:pass@host:5432/db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Database Command',
+    width: 20,
+    examples: [
+      'praisonai-ts db connect sqlite:./data.db',
+      'praisonai-ts db test',
+      'praisonai-ts db test postgres://user:pass@host:5432/db',
+    ],
+  });
 }

@@ -4,42 +4,19 @@ Each of these used to be ``except Exception: pass``. Behaviour is unchanged,
 but a debug record with the traceback now says what went wrong.
 """
 
-import ast
 import logging
-from pathlib import Path
 
-import praisonaiagents.plugins as plugins_pkg
 from praisonaiagents.hooks.registry import HookRegistry
 from praisonaiagents.hooks.types import HookEvent
 from praisonaiagents.plugins import manager as manager_mod
 from praisonaiagents.plugins.manager import PluginManager, _write_back
 from praisonaiagents.plugins.plugin import Plugin, PluginHook, PluginInfo
+from tests.source_scan import silent_handlers
 
-PLUGINS_DIR = Path(plugins_pkg.__file__).parent
 LOGGER = manager_mod.logger.name
 
 # (file, function) pairs deliberately left as broad silent handlers. None.
 KEPT_SILENT = set()
-
-
-def _silent_broad_handlers():
-    found = set()
-    for path in sorted(PLUGINS_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for func in ast.walk(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(func):
-                if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                        and isinstance(node.body[0], ast.Pass)):
-                    continue
-                t = node.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                         if isinstance(t, ast.Tuple) else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.relative_to(PLUGINS_DIR).as_posix(), func.name))
-    return found
 
 
 def _debug_records_with_traceback(caplog):
@@ -52,7 +29,7 @@ def test_logger_is_the_module_logger():
 
 
 def test_only_deliberate_silent_handlers_remain():
-    assert _silent_broad_handlers() == KEPT_SILENT
+    assert {(file, function) for file, function, _ in silent_handlers("plugins")} == KEPT_SILENT
 
 
 class _FrozenPayload:

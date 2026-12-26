@@ -14,18 +14,14 @@ import {
   ComputeInstance,
   ComputeProvider,
   ExecResult,
+  prepareInstance,
 } from './types';
+import { nodeBuiltin } from '../utils/node-builtin';
+import { timerDelay } from '../utils/timers';
 
-/**
- * `child_process` is loaded through a COMPUTED specifier so bundlers cannot see
- * it statically. praisonai-ts ships to a webview, and a static node builtin on
- * that graph fails the webview gate -- this exact mistake has been made twice
- * in this package already.
- */
 async function nodeExec(): Promise<any> {
-  const specifier = ['child', '_process'].join('');
   try {
-    return await import(specifier);
+    return await nodeBuiltin('child_process');
   } catch (error) {
     throw new ComputeError(
       `LocalCompute needs Node's child_process, which is unavailable here ` +
@@ -53,6 +49,12 @@ export class LocalCompute implements ComputeProvider {
     if (!(await this.isAvailable())) {
       throw new ComputeError('LocalCompute is unavailable in this runtime.', 'local');
     }
+    if (config.networking?.type === 'none' || config.cpu || config.memoryMb) {
+      throw new ComputeError(
+        'LocalCompute runs commands in this machine, so it cannot limit cpu, memoryMb or networking. Use DockerCompute or a cloud provider.',
+        'local'
+      );
+    }
     const instance: ComputeInstance = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       provider: this.name,
@@ -61,6 +63,7 @@ export class LocalCompute implements ComputeProvider {
       metadata: { workdir: config.workdir },
     };
     this.instances.set(instance.id, instance);
+    await prepareInstance(this, instance.id, config);
     return instance;
   }
 
@@ -135,7 +138,7 @@ export class LocalCompute implements ComputeProvider {
         killTree('SIGTERM');
         // A shell that ignores SIGTERM still has to go: escalate shortly after.
         setTimeout(() => killTree('SIGKILL'), 2000).unref?.();
-      }, timeoutMs);
+      }, timerDelay(timeoutMs));
       timer.unref?.();
 
       child.on('error', (error: Error) => {

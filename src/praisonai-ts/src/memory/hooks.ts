@@ -149,7 +149,7 @@ export class MemoryHooks {
 
         if (this.config.beforeRetrieve) {
             const result = await this.config.beforeRetrieve(key);
-            return result ?? key;
+            return result === undefined ? key : result; // null cancels
         }
 
         return key;
@@ -277,9 +277,9 @@ export function createLoggingHooks(logger?: (msg: string) => void): MemoryHooks 
     const log = logger ?? console.log;
 
     return new MemoryHooks({
-        beforeStore: async (key, value) => {
+        beforeStore: async (key, value, metadata) => {
             log(`[Memory] Storing: ${key}`);
-            return { key, value };
+            return { key, value, metadata };
         },
         afterStore: async (key) => {
             log(`[Memory] Stored: ${key}`);
@@ -298,6 +298,14 @@ export function createLoggingHooks(logger?: (msg: string) => void): MemoryHooks 
         },
         afterDelete: async (key, success) => {
             log(`[Memory] Deleted: ${key} (${success ? 'success' : 'failed'})`);
+        },
+        beforeSearch: async (query, options) => {
+            log(`[Memory] Searching: ${query}`);
+            return { query, options };
+        },
+        afterSearch: async (query, results) => {
+            log(`[Memory] Searched: ${query} (${results.length} results)`);
+            return results;
         },
     });
 }
@@ -325,7 +333,9 @@ export function createValidationHooks(
 }
 
 /**
- * Create encryption hooks (placeholder - real implementation would use crypto)
+ * Create hooks that save `encrypt(value)` and give back `decrypt(saved)`, from
+ * `retrieve()` and `search()`. Both functions may be async. A search compares the
+ * encrypted texts.
  */
 export function createEncryptionHooks(
     encrypt: (data: any) => any,
@@ -333,11 +343,17 @@ export function createEncryptionHooks(
 ): MemoryHooks {
     return new MemoryHooks({
         beforeStore: async (key, value, metadata) => {
-            return { key, value: encrypt(value), metadata };
+            return { key, value: await encrypt(value), metadata };
         },
         afterRetrieve: async (key, value) => {
             return value ? decrypt(value) : value;
         },
+        // Copies: the memory keeps the encrypted entries.
+        afterSearch: (query, results) => Promise.all(results.map(async (result) => (
+            result?.entry?.content
+                ? { ...result, entry: { ...result.entry, content: await decrypt(result.entry.content) } }
+                : result
+        ))),
     });
 }
 

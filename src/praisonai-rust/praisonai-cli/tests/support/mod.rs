@@ -9,6 +9,10 @@ use tokio::time::timeout;
 
 pub const TEST_DEADLINE: Duration = Duration::from_secs(10);
 
+/// A file of root certificates that has none. Reading the system's takes each
+/// HTTP client 0.25 s on macOS, and the servers here speak plain HTTP.
+const NO_CERTIFICATES: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// The binary with nothing inherited that changes what it does.
 pub fn cli(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_praisonai-rust"));
@@ -18,11 +22,13 @@ pub fn cli(args: &[&str]) -> Command {
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE",
         "RUST_LOG",
+        "SSL_CERT_DIR",
     ] {
         command.env_remove(name);
     }
     command
         .env("NO_PROXY", "127.0.0.1")
+        .env("SSL_CERT_FILE", NO_CERTIFICATES)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

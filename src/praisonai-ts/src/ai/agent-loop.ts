@@ -2,9 +2,13 @@
  * Agent Loop - Manual Agent Loop Control
  * 
  * Provides utilities for manual control of agent execution loops.
+ *
+ * Not on the shared loop of `agent/loop/`: the caller decides between two steps
+ * whether and how it goes on, and the AI SDK runs the tools of a step.
  */
 
 import type { Message, ToolCallPart, ToolResultPart } from './types';
+import { throwIfCancelled } from '../agent/cancelled';
 
 export interface AgentLoopConfig {
   /** Model to use */
@@ -21,12 +25,14 @@ export interface AgentLoopConfig {
   onStepFinish?: (step: AgentStep) => void | Promise<void>;
   /** On tool call callback (for approval) */
   onToolCall?: (toolCall: ToolCallInfo) => Promise<boolean>;
+  /** Cancels: no further step begins, and the model and the tools of the current one are told. */
+  abortSignal?: AbortSignal;
 }
 
 export interface AgentTool {
   description: string;
   parameters: any;
-  execute: (args: any) => Promise<any>;
+  execute: (args: any, options?: { toolCallId?: string; abortSignal?: AbortSignal }) => unknown;
 }
 
 export interface AgentStep {
@@ -69,7 +75,7 @@ export interface AgentLoopResult {
  * @example Basic usage
  * ```typescript
  * const loop = createAgentLoop({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   system: 'You are a helpful assistant',
  *   tools: {
  *     search: {
@@ -87,7 +93,7 @@ export interface AgentLoopResult {
  * @example With approval
  * ```typescript
  * const loop = createAgentLoop({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   tools: { ... },
  *   onToolCall: async (toolCall) => {
  *     const approved = await askUserForApproval(toolCall);
@@ -98,7 +104,7 @@ export interface AgentLoopResult {
  * 
  * @example Step-by-step control
  * ```typescript
- * const loop = createAgentLoop({ model: 'gpt-4o', tools: { ... } });
+ * const loop = createAgentLoop({ model: 'gpt-6-luna', tools: { ... } });
  * 
  * // Initialize with a prompt
  * loop.addMessage({ role: 'user', content: 'Hello' });
@@ -173,6 +179,7 @@ export class AgentLoop {
     if (this.complete) {
       throw new Error('Agent loop is already complete');
     }
+    throwIfCancelled(this.config.abortSignal);
 
     this.currentStep++;
 
@@ -190,6 +197,7 @@ export class AgentLoop {
       messages: this.messages as any,
       tools: this.config.tools,
       maxSteps: 1, // Single step
+      abortSignal: this.config.abortSignal,
     });
 
     // Build step result
@@ -205,7 +213,7 @@ export class AgentLoop {
         toolCallId: tr.toolCallId,
         toolName: tr.toolName,
         result: tr.result,
-      })),
+      })).concat(failedToolCalls(result.steps)),
       usage: result.usage,
       finishReason: result.finishReason,
     };
@@ -215,8 +223,8 @@ export class AgentLoop {
     this.totalUsage.completionTokens += result.usage.completionTokens;
     this.totalUsage.totalTokens += result.usage.totalTokens;
 
-    // Add assistant message
-    if (result.text) {
+    // Add assistant message (with tool calls, text and calls form one message)
+    if (result.text && step.toolCalls.length === 0) {
       this.messages.push({ role: 'assistant', content: result.text });
     }
 
@@ -234,7 +242,7 @@ export class AgentLoop {
         toolName: tc.toolName,
         args: tc.args,
       }));
-      this.messages.push({ role: 'assistant', content: '', toolCalls: toolCallParts });
+      this.messages.push({ role: 'assistant', content: result.text, toolCalls: toolCallParts });
 
       // Add tool results
       for (const tr of step.toolResults) {
@@ -243,6 +251,7 @@ export class AgentLoop {
           toolCallId: tr.toolCallId,
           toolName: tr.toolName,
           result: tr.result,
+          ...(tr.isError ? { isError: true } : {}),
         };
         this.messages.push({ 
           role: 'tool', 
@@ -278,7 +287,10 @@ export class AgentLoop {
     // Run steps until complete
     while (!this.isComplete()) {
       try {
-        await this.step();
+        const step = await this.step();
+        // A call without a result (a tool with no execute, or an answer cut
+        // short) cannot be sent back to the model, so the run ends here.
+        if (step.toolCalls.some(call => !step.toolResults.some(r => r.toolCallId === call.toolCallId))) break;
       } catch (error: any) {
         if (error.message.includes('Maximum steps')) {
           break;
@@ -316,16 +328,16 @@ export class AgentLoop {
     for (const [name, tool] of Object.entries(tools)) {
       wrapped[name] = {
         ...tool,
-        execute: async (args: any) => {
+        execute: async (args: any, options) => {
           const approved = await onToolCall({
-            toolCallId: `pending-${name}`,
+            toolCallId: options?.toolCallId ?? `pending-${name}`,
             toolName: name,
             args,
           });
           if (!approved) {
             throw new Error(`Tool call rejected: ${name}`);
           }
-          return tool.execute(args);
+          return tool.execute(args, options);
         },
       };
     }
@@ -349,7 +361,7 @@ export class AgentLoop {
     }
 
     // Default: stop when no tool calls
-    return step.toolCalls.length === 0 && step.finishReason === 'stop';
+    return step.toolCalls.length === 0;
   }
 
   /**
@@ -366,6 +378,21 @@ export class AgentLoop {
       this.messages.push({ role: 'system', content: this.config.system });
     }
   }
+}
+
+/**
+ * Tool calls that threw, were rejected or had invalid arguments. The AI SDK
+ * lists them only in the step's `content`; the model must still hear about
+ * them, because a call without a result makes the next request invalid.
+ */
+function failedToolCalls(steps: any[] | undefined): ToolResultInfo[] {
+  const content: any[] = steps?.[steps.length - 1]?.content ?? [];
+  return content.filter(part => part.type === 'tool-error').map(part => ({
+    toolCallId: part.toolCallId,
+    toolName: part.toolName,
+    result: `Error: ${part.error instanceof Error ? part.error.message : String(part.error)}`,
+    isError: true,
+  }));
 }
 
 /**

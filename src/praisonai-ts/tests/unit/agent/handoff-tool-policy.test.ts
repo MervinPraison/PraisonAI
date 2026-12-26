@@ -14,6 +14,8 @@ import {
   listAgentTools,
   type HandoffContext,
 } from '../../../src/agent/handoff';
+import { Agent } from '../../../src/agent/simple';
+import { ScriptedModel } from '../../../src/model-harness/scripted';
 import { tool, ToolRegistry } from '../../../src/tools/decorator';
 import { resetParityNotices } from '../../../src/utils/parity-notice';
 
@@ -259,6 +261,36 @@ describe('HandoffToolPolicy (Python parity)', () => {
       expect(seen).toEqual(['write']);
       expect(t.toolRegistry).toBe(registry);
       expect(registry.list().map(x => x.name)).toEqual(['search', 'write']);
+    });
+
+    describe('an Agent whose `web` tool is loaded on first use', () => {
+      const webAgent = (name: string) => {
+        const model = new ScriptedModel(['ok', 'ok']);
+        const offered: string[][] = [];
+        const generateText = model.generateText.bind(model);
+        model.generateText = async (options) => {
+          offered.push((options.tools ?? []).map((t) => t.name));
+          return generateText(options);
+        };
+        const agent = new Agent({ name, instructions: 'x', llm: model, web: true, tools: [shell], stream: false, verbose: false });
+        return { agent, offered };
+      };
+      function shell(command: string): string { return command; }
+
+      it.each([
+        HandoffToolPolicyMode.PASSTHROUGH,
+        HandoffToolPolicyMode.INTERSECT,
+      ])('is offered from the first handoff on, also when several start at once (%s)', async (mode) => {
+        const target = webAgent('target');
+        const h = new Handoff({ agent: target.agent, toolPolicy: { mode, blockedTools: ['shell'] } });
+        const sourceAgent = webAgent('source').agent;
+        await Promise.all([h.execute(ctx({ sourceAgent })), h.execute(ctx({ sourceAgent }))]);
+        expect(target.offered).toHaveLength(2);
+        for (const tools of target.offered) {
+          expect(tools).toHaveLength(1);
+          expect(tools[0]).toMatch(/search/i);
+        }
+      });
     });
   });
 });

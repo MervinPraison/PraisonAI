@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -112,6 +113,9 @@ def test_limit_asks_model_for_final_answer_from_results(monkeypatch, mode):
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_failed_final_call_returns_gathered_results(monkeypatch, mode):
+    from praisonaiagents.llm.llm import LLM
+    decide = LLM.resolve_failover_decision  # retried as usual, without the back-off wait
+    monkeypatch.setattr(LLM, "resolve_failover_decision", lambda *args: replace(decide(*args), backoff_ms=0))
     _install(monkeypatch, final_call_fails=True)
     result = _run(mode)
     assert "Tool call limit reached" in result

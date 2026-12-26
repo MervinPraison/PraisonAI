@@ -43,7 +43,8 @@ def run_workflow(
         }
 
     try:
-        from praisonaiagents import Agent, AgentFlow
+        from praisonai._approval_spec import workflow_with_permissions
+        from praisonaiagents import Agent
         from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
         flow_steps = []
@@ -59,7 +60,8 @@ def run_workflow(
             else:
                 flow_steps.append(step)
 
-        flow = AgentFlow(steps=flow_steps, name=config.get("name", "Workflow"))
+        flow = workflow_with_permissions(
+            steps=flow_steps, name=config.get("name", "Workflow"), permissions=config.get("permissions"))
         result = flow.run(input_text)
         return {
             "id": run_id,

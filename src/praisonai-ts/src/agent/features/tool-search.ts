@@ -21,7 +21,9 @@
  * 8. BM25 is inlined -- no new dependency -- with a substring fallback.
  */
 
-import { ToolSearchConfig } from '../../config';
+import type { ToolSearchConfig } from '../../config';
+
+export { resolveToolSearch, resolveUnderlyingCall } from './tool-search-option';
 
 /** An OpenAI function schema, as the Agent stores them. */
 export type ToolDef = Record<string, any>;
@@ -364,44 +366,4 @@ export function dispatchToolDescribe(
     error: `Tool '${toolName}' not found in available tools`,
     found: false,
   };
-}
-
-/**
- * Unwrap a `tool_call` bridge invocation into the real call
- * (Python `resolve_underlying_call`). Anything else is returned unchanged.
- */
-export function resolveUnderlyingCall(
-  toolName: string,
-  toolArgs: Record<string, unknown>
-): { name: string; args: Record<string, unknown> } {
-  if (toolName !== 'tool_call') return { name: toolName, args: toolArgs };
-  if (toolArgs === null || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) {
-    throw new TypeError(
-      'tool_call expects an object for tool_args. Ensure the model output is properly formatted.'
-    );
-  }
-  const realName = toolArgs.tool_name;
-  if (typeof realName !== 'string' || realName.length === 0) {
-    throw new Error("tool_call requires a 'tool_name' parameter");
-  }
-  const realArgs = toolArgs.tool_args;
-  return {
-    name: realName,
-    args: realArgs !== null && typeof realArgs === 'object' && !Array.isArray(realArgs)
-      ? (realArgs as Record<string, unknown>)
-      : {},
-  };
-}
-
-/**
- * Resolve the constructor option into a config, or `undefined` when tool
- * search is off. Mirrors `ToolSearchConfig.fromRaw` plus the `false` fast path.
- */
-export function resolveToolSearch(
-  input: boolean | string | Record<string, unknown> | undefined | null
-): ToolSearchConfig | undefined {
-  if (input === undefined || input === null || input === false) return undefined;
-  const config = ToolSearchConfig.fromRaw(input);
-  if (config.enabled === 'off' || config.enabled === false) return undefined;
-  return config;
 }

@@ -11,6 +11,7 @@ Provides lightweight backends that ship with the core SDK:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import re
 import threading
@@ -34,13 +35,153 @@ _OFF_TERMINAL_WAIT_SECONDS = 300.0
 _stdin_stalled = threading.Event()
 
 
-def _stdin_is_terminal() -> bool:
-    import sys
-    stdin = sys.stdin
+def _is_terminal(stream: Any) -> bool:
     try:
-        return bool(stdin is not None and stdin.isatty())
+        return bool(stream is not None and stream.isatty())
     except (AttributeError, ValueError, OSError):
         return False
+
+
+def _stdin_is_terminal() -> bool:
+    import sys
+    return _is_terminal(sys.stdin)
+
+
+class _TerminalForThisThread:
+    """Stdout that is *terminal* for the thread that asks and *captured* for the rest.
+
+    A prompt can outlive its turn. Other threads keep their own output meanwhile,
+    and whoever still holds this object afterwards writes to *captured*.
+    """
+
+    def __init__(self, terminal: Any, captured: Any):
+        import io
+        self._terminal = terminal
+        self._captured = io.StringIO() if captured is None else captured
+        self._asking: Optional[int] = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._terminal if threading.get_ident() == self._asking else self._captured, name)
+
+
+@contextlib.contextmanager
+def prompt_on_terminal():
+    """Print on the terminal inside this block, even while stdout is captured.
+
+    A person whose answer is read from a terminal has to see the question. Only
+    this thread prints there. Does nothing without a terminal to read from or to
+    print to.
+    """
+    import sys
+    captured = sys.stdout
+    terminal = None
+    if _stdin_is_terminal() and not _is_terminal(captured):
+        terminal = next(filter(_is_terminal, (sys.__stdout__, sys.__stderr__)), None)
+    if terminal is None:
+        yield
+        return
+    sys.stdout = visible = _TerminalForThisThread(terminal, captured)
+    try:
+        yield
+    finally:
+        visible._asking = None
+        if sys.stdout is visible:  # else the capture ended while the prompt was open
+            sys.stdout = captured
+
+
+# How long a prompt that takes only answers already sent waits for one.
+_READY_ANSWER_WAIT_SECONDS = 1.0
+
+
+def _stdin_ready(wait: float) -> bool:
+    """Whether a read from stdin returns something, or its end, within *wait* seconds."""
+    import sys
+    import time
+    if sys.platform != "win32":
+        import select
+        try:
+            return bool(select.select([sys.stdin], [], [], max(0.0, wait))[0])
+        except (OSError, ValueError, TypeError):  # an object without a descriptor
+            return True
+    # ``select`` takes only sockets there; a pipe says how much it holds.
+    import _winapi
+    import msvcrt
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if _winapi.PeekNamedPipe(msvcrt.get_osfhandle(sys.stdin.fileno()), 0)[0]:
+                return True
+        except (OSError, ValueError, TypeError, AttributeError):  # its end, a file, no descriptor
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.02))
+
+
+def stdin_can_answer() -> bool:
+    """Whether a read from stdin will return: a terminal, piped input or its end.
+
+    False for an open pipe that stays silent.
+    """
+    import sys
+    if _stdin_is_terminal():
+        return True
+    if sys.stdin is None or _stdin_stalled.is_set():
+        return False
+    return _stdin_ready(_READY_ANSWER_WAIT_SECONDS)
+
+
+# The stdin of which an expired prompt has taken the start of a line. The rest of
+# that line answers no other prompt.
+_line_cut_on: Any = None
+
+
+def read_ready_line(prompt: str = "") -> str:
+    """``input(prompt)`` that raises ``TimeoutError`` when stdin stays silent.
+
+    The prompt is shown before the wait. A line that has begun has as long again
+    to end. Lines sent together stay on the pipe until each is asked for, because
+    ``stdin_can_answer`` cannot see text that Python has already buffered.
+    """
+    import codecs
+    import io
+    import sys
+    import time
+    global _line_cut_on
+    if _stdin_is_terminal():
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    if not stdin_can_answer():
+        raise TimeoutError("No answer on stdin (no terminal)")
+    stdin = sys.stdin
+    if not isinstance(stdin, io.TextIOWrapper):
+        return input()
+    deadline = time.monotonic() + _READY_ANSWER_WAIT_SECONDS
+    try:
+        stdin.reconfigure(errors=stdin.errors)  # refused where Python may hold text it has read
+        decoder = codecs.getincrementaldecoder(stdin.encoding)(stdin.errors or "strict")
+    except io.UnsupportedOperation:
+        stdin._CHUNK_SIZE = 1  # no read-ahead
+        decoder = None
+    line, begun = "", False
+    while not line.endswith("\n"):
+        left = deadline - time.monotonic()
+        if left <= 0 or not _stdin_ready(left):
+            if begun:
+                _line_cut_on = stdin
+            raise TimeoutError("No complete answer on stdin (no terminal)")
+        # One at a time: a longer read could wait for more than there is.
+        taken = stdin.buffer.read1(1) if decoder else stdin.read(1)
+        if not taken:
+            if _line_cut_on is stdin or not begun:
+                raise EOFError
+            break
+        begun = True
+        line += decoder.decode(taken) if decoder else taken
+        if _line_cut_on is stdin and line.endswith("\n"):
+            _line_cut_on, line, begun = None, "", False
+    return line[:-1].removesuffix("\r") if line.endswith("\n") else line
 
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None
@@ -228,6 +369,37 @@ def _suggest_scope_pattern(request: ApprovalRequest) -> str:
     except Exception:  # noqa: BLE001 — suggestion is advisory only
         return target
 
+
+def _outside_workspace_line(request: ApprovalRequest) -> Optional[str]:
+    """Say which folders outside the workspace a shell command touches, if any.
+
+    A hint for the person who approves, not protection. Never raises, because
+    the prompt must always appear.
+    """
+    try:
+        import os
+
+        from ..permissions.manager import PermissionManager, _run_context
+        from .utils import fold_argument_names
+
+        args = fold_argument_names(request.arguments)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        start, env = _run_context(args)  # the tool starts in the current folder, also if the workspace is another
+        root = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
+        folders = PermissionManager(
+            agent_name=request.agent_name, workspace_root=root).outside_workspace(command, start, env)
+        if folders is None:
+            return "Could not work out which folders this command touches."
+        # A line break or escape code in a name must not look like part of the prompt.
+        shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+        return f"Outside the workspace: {shown}" if shown else None
+    except Exception:  # noqa: BLE001 — the line is advisory only
+        logger.debug("Could not look for folders outside the workspace", exc_info=True)
+        return None
+
+
 class AutoApproveBackend:
     """Always approves.  Use for bots or trusted unattended environments."""
 
@@ -238,7 +410,14 @@ class AutoApproveBackend:
         return ApprovalDecision(approved=True, reason="auto-approved", approver="system")
 
 class ConsoleBackend:
-    """Interactive Rich terminal prompt.  Default for CLI usage."""
+    """Interactive Rich terminal prompt.  Default for CLI usage.
+
+    With ``ready_answers_only``, a prompt without a terminal takes an answer that
+    arrives within a moment of being asked and denies when stdin stays silent.
+    """
+
+    def __init__(self, ready_answers_only: bool = False):
+        self._ready_answers_only = ready_answers_only
 
     @staticmethod
     def _render_diff_markup(diff: str, max_lines: int = 40) -> str:
@@ -277,7 +456,8 @@ class ConsoleBackend:
         ``scope_pattern`` is the reusable target to persist for ``always``
         (``None`` otherwise). ``feedback`` carries optional free-text guidance
         captured by the "deny & redirect" choice (``None`` otherwise).
-        A plain denial returns ``(False, "once", None, None)``.
+        A plain denial returns ``(False, "once", None, None)``. Returns ``None``
+        when only ready answers are taken and none arrived.
         """
         Console = _get_rich_console()
         Panel = _get_rich_panel()
@@ -320,6 +500,9 @@ class ConsoleBackend:
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
                 tool_info.append(f"  {key}: {str_value}\n")
+            outside = _outside_workspace_line(request)
+            if outside:
+                tool_info.append(f"{outside}\n")
 
         tool_info.rstrip()
         console.print(Panel(
@@ -331,6 +514,10 @@ class ConsoleBackend:
 
         suggested = _suggest_scope_pattern(request)
         always_label = f"always ({suggested})" if suggested else "always"
+        source: dict = {}
+        if self._ready_answers_only and not _stdin_is_terminal():
+            from types import SimpleNamespace
+            source["stream"] = SimpleNamespace(readline=read_ready_line)
 
         try:
             console.print(Text.assemble(
@@ -342,7 +529,10 @@ class ConsoleBackend:
                 "Choice",
                 choices=["o", "s", "a", "n", "d"],
                 default="n",
+                **source,
             )
+        except TimeoutError:
+            return None
         except (KeyboardInterrupt, EOFError):
             return (False, "once", None, None)
 
@@ -350,8 +540,8 @@ class ConsoleBackend:
             return (False, "once", None, None)
         if choice == "d":
             try:
-                feedback = Prompt.ask("What should the agent do instead?").strip()
-            except (KeyboardInterrupt, EOFError):
+                feedback = Prompt.ask("What should the agent do instead?", **source).strip()
+            except (KeyboardInterrupt, EOFError, TimeoutError):
                 feedback = ""
             return (False, "once", None, feedback or None)
         if choice == "s":
@@ -411,7 +601,7 @@ class ConsoleBackend:
         """Synchronous approval via Rich console prompt."""
         try:
             if _stdin_is_terminal():
-                with _console_prompt_lock:
+                with _console_prompt_lock, prompt_on_terminal():
                     answer = self._prompt_user(request)
             else:
                 answer = self._prompt_off_terminal(request, timeout)
@@ -616,6 +806,8 @@ class CallbackBackend:
 
     def __init__(self, callback):
         self._callback = callback
+        # A host marks its default prompt so; an ``allow`` rule of the user answers it.
+        self.attached_by_default = getattr(callback, "attached_by_default", False) is True
 
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         result = self._callback(request.tool_name, request.arguments, request.risk_level)

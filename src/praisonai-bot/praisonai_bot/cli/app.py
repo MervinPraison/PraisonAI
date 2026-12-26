@@ -67,3 +67,7 @@ def _root(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
         raise typer.Exit()
+    # As under ``praisonai``: config ``permissions`` hold for every agent this command builds.
+    from praisonai_bot._code_bridge import apply_user_permissions
+
+    apply_user_permissions(ctx)

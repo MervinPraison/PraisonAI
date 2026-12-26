@@ -5,6 +5,7 @@
 import { describe, it, expect } from '@jest/globals';
 import { spawnSync } from 'child_process';
 import { resolve } from 'path';
+import { Chunking } from '../../../src/knowledge/chunking';
 
 describe('Chunking', () => {
   describe('Text Chunking', () => {
@@ -110,5 +111,68 @@ describe('Chunking', () => {
       const chunks = chunker.chunkByParagraph(text);
       expect(chunks.length).toBe(3);
     });
+  });
+
+  describe('chunks that end where the text does', () => {
+    const load = () => import('../../../src/knowledge/chunking');
+    const text = 'Rent is due on the 1st. It costs 3.50 per day.\n\nPets are welcome. Ask first.\nBikes go in the shed. Thanks!';
+
+    it('ends a recursive chunk at a paragraph, line, sentence or word', async () => {
+      const { Chunking } = await load();
+      const chunks = new Chunking({ strategy: 'recursive', chunkSize: 50, overlap: 0 }).chunk(text);
+      expect(chunks.map((c) => c.content)).toEqual([
+        'Rent is due on the 1st. It costs 3.50 per day.', 'Pets are welcome. Ask first.', 'Bikes go in the shed. Thanks!',
+      ]);
+      for (const c of chunks) expect(text.slice(c.startOffset, c.endOffset)).toBe(c.content);
+    });
+
+    it.each([0, 10, 49])('loses no word and starts at words with an overlap of %d', async (overlap) => {
+      const { Chunking } = await load();
+      const words = Array.from({ length: 300 }, (_, i) => `word${i}`);
+      const chunks = new Chunking({ strategy: 'recursive', chunkSize: 50, overlap }).chunk(words.join(' '));
+      expect(new Set(chunks.flatMap((c) => c.content.split(' ')))).toEqual(new Set(words));
+      expect(chunks.every((c) => c.content.length <= 50)).toBe(true);
+    });
+
+    it('cuts text without spaces at the size, never inside a character', async () => {
+      const { Chunking } = await load();
+      const emoji = '😀'.repeat(100);
+      const chunks = new Chunking({ strategy: 'recursive', chunkSize: 25, overlap: 0 }).chunk(emoji);
+      expect(chunks.map((c) => c.content).join('')).toBe(emoji);
+      expect(chunks.every((c) => c.content.length <= 25 && !/^[\udc00-\udfff]/.test(c.content))).toBe(true);
+    });
+
+    it('joins sentences and paragraphs up to a size that was asked for', async () => {
+      const { Chunking } = await load();
+      const sentences = new Chunking({ strategy: 'sentence', chunkSize: 50, overlap: 20 }).chunk(text).map((c) => c.content);
+      expect(sentences[0]).toBe('Rent is due on the 1st. It costs 3.50 per day.');
+      expect(sentences.every((s) => s.length <= 50 && /[.!]$/.test(s))).toBe(true);
+      expect(new Chunking({ strategy: 'paragraph', chunkSize: 30, overlap: 0 }).chunk('One.\n\nTwo.\n\nA paragraph that is too long for it.').map((c) => c.content))
+        .toEqual(['One.\n\nTwo.', 'A paragraph that is too long', 'for it.']);
+      expect(new Chunking({ strategy: 'sentence' }).chunk('One. Two.')).toHaveLength(2);
+    });
+
+    it('starts a semantic chunk where an embedding model sees another subject', async () => {
+      const { Chunking } = await load();
+      const embedBatch = async (texts: string[]) => texts.map((t) => (/cat|kitten/i.test(t) ? [1, 0.1] : [0.1, 1]));
+      const animals = 'Cats sleep for most of the day. A kitten plays in the morning. Older cats prefer a warm place.';
+      const money = 'The bank raised its interest rate. Loans are now more expensive. Savers get a little more.';
+      const chunker = new Chunking({ strategy: 'semantic', embeddingModel: { embed: async () => [], embedBatch } });
+      expect((await chunker.chunkAsync(`${animals} ${money}`)).map((c) => c.content)).toEqual([animals, money]);
+      expect(() => chunker.chunk(animals)).toThrow(/chunkAsync/);
+      expect(await chunker.chunkAsync('')).toEqual([]);
+    });
+  });
+
+  it.each([[100, 10], [7, 3], [5, 4], [2, 1], [1, 0]])('never cuts an emoji in half: size %i, overlap %i', (chunkSize, overlap) => {
+    const text = `a${'🎉b👩‍👧'.repeat(60)}`;
+    const chunks = new Chunking({ strategy: 'size', chunkSize, overlap }).chunk(text);
+    const covered = new Set<number>();
+    for (const { content, startOffset, endOffset } of chunks) {
+      expect(content).toBe(text.slice(startOffset, endOffset));
+      expect(encodeURIComponent(content)).toBeTruthy(); // throws for half a character
+      for (let i = startOffset; i < endOffset; i++) covered.add(i);
+    }
+    expect(covered.size).toBe(text.length);
   });
 });

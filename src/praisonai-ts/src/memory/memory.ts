@@ -2,6 +2,12 @@
  * Memory System - Conversation and context memory management
  */
 
+import type { EntrySearch } from '../search/entries';
+import { Logger } from '../utils/logger';
+import type { MemoryHooks, MemoryHooksConfig } from './hooks';
+
+type Hooks = MemoryHooks | Omit<MemoryHooksConfig, 'logging'>;
+
 export interface MemoryEntry {
   id: string;
   content: string;
@@ -15,6 +21,12 @@ export interface MemoryConfig {
   maxEntries?: number;
   maxTokens?: number;
   embeddingProvider?: EmbeddingProvider;
+  /**
+   * What to do before and after a memory is stored, found, read or deleted. For
+   * `add()`, `search()`, `retrieve()` and `remove()`: the key is the id of the entry, the
+   * value its content. `get()` and `delete()` cannot wait for a hook, so they run none.
+   */
+  hooks?: Hooks;
 }
 
 export interface EmbeddingProvider {
@@ -35,6 +47,10 @@ export class Memory {
   private maxEntries: number;
   private maxTokens: number;
   private embeddingProvider?: EmbeddingProvider;
+  /** Loaded and filled on the first search. */
+  private finder?: EntrySearch<MemoryEntry>;
+  private hooks?: Hooks;
+  private saidNoHooks = false;
 
   constructor(config: MemoryConfig = {}) {
     this.maxEntries = config.maxEntries ?? 1000;
@@ -43,10 +59,19 @@ export class Memory {
     }
     this.maxTokens = config.maxTokens ?? 100000;
     this.embeddingProvider = config.embeddingProvider;
+    this.hooks = config.hooks;
+  }
+
+  private sayNoHooks(called: string, use: string, names: Array<Exclude<keyof MemoryHooksConfig, 'logging'>>): void {
+    if (!this.hooks || this.saidNoHooks) return;
+    const config = 'getConfig' in this.hooks ? this.hooks.getConfig() : this.hooks;
+    if (!names.some((name) => config[name])) return;
+    this.saidNoHooks = true;
+    void Logger.warnAlways(`Memory.${called}() cannot wait for hooks, so it runs none. Use: await memory.${use}(id)`);
   }
 
   /**
-   * Add a memory entry
+   * Add a memory entry. One that a `beforeStore` hook cancels is returned, but not kept.
    */
   async add(content: string, role: 'user' | 'assistant' | 'system', metadata?: Record<string, any>): Promise<MemoryEntry> {
     const id = this.generateId();
@@ -58,12 +83,19 @@ export class Memory {
       metadata
     };
 
-    if (this.embeddingProvider) {
-      entry.embedding = await this.embeddingProvider.embed(content);
+    const { hooks } = this;
+    if (hooks?.beforeStore) {
+      const kept = await hooks.beforeStore(id, content, metadata);
+      if (!kept) return entry;
+      Object.assign(entry, { id: kept.key, content: kept.value, metadata: kept.metadata ?? metadata });
     }
 
-    this.entries.set(id, entry);
+    const provider = this.embeddingProvider;
+    if (provider) entry.embedding = await embedOnce(provider, (text) => provider.embed(text), entry.content);
+
+    this.entries.set(entry.id, entry);
     this.enforceLimit();
+    if (hooks?.afterStore) await hooks.afterStore(entry.id, entry.content, entry.metadata);
 
     return entry;
   }
@@ -72,7 +104,19 @@ export class Memory {
    * Get a memory entry by ID
    */
   get(id: string): MemoryEntry | undefined {
+    this.sayNoHooks('get', 'retrieve', ['beforeRetrieve', 'afterRetrieve']);
     return this.entries.get(id);
+  }
+
+  /** `get()`, with the hooks. */
+  async retrieve(id: string): Promise<MemoryEntry | undefined> {
+    const { hooks } = this;
+    const key = hooks?.beforeRetrieve ? await hooks.beforeRetrieve(id) : id;
+    if (key === null) return undefined;
+    const entry = this.entries.get(key);
+    if (!hooks?.afterRetrieve) return entry;
+    const content = await hooks.afterRetrieve(key, entry?.content);
+    return entry && { ...entry, content };
   }
 
   /**
@@ -92,74 +136,38 @@ export class Memory {
   }
 
   /**
-   * Search memory by text similarity
+   * The entries that answer `query` best, best first: by meaning with an
+   * embedding provider, by the words of the query without one.
    */
   async search(query: string, limit: number = 5): Promise<SearchResult[]> {
-    if (!this.embeddingProvider) {
-      // Fallback to simple text matching
-      return this.textSearch(query, limit);
+    const { hooks } = this;
+    if (hooks?.beforeSearch) {
+      const asked = await hooks.beforeSearch(query, { limit });
+      if (!asked) return [];
+      ({ query } = asked);
+      limit = asked.options?.limit ?? limit;
     }
-
-    const queryEmbedding = await this.embeddingProvider.embed(query);
-    const results: SearchResult[] = [];
-
-    for (const entry of this.entries.values()) {
-      if (entry.embedding) {
-        const score = this.cosineSimilarity(queryEmbedding, entry.embedding);
-        results.push({ entry, score });
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-
-  /**
-   * Simple text search fallback
-   */
-  private textSearch(query: string, limit: number): SearchResult[] {
-    const queryLower = query.toLowerCase();
-    const results: SearchResult[] = [];
-
-    for (const entry of this.entries.values()) {
-      const contentLower = entry.content.toLowerCase();
-      if (contentLower.includes(queryLower)) {
-        const score = queryLower.length / contentLower.length;
-        results.push({ entry, score: Math.min(score * 10, 1) });
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-
-  /**
-   * Calculate cosine similarity
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-    
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
+    this.finder ??= new (await import('../search/entries')).EntrySearch<MemoryEntry>({ embedder: this.embeddingProvider, newestFirst: true });
+    const hits = await this.finder.search(() => this.entries.values(), query, limit);
+    const results = hits.map(({ item, score }) => ({ entry: item, score }));
+    return hooks?.afterSearch ? hooks.afterSearch(query, results) : results;
   }
 
   /**
    * Delete a memory entry
    */
   delete(id: string): boolean {
+    this.sayNoHooks('delete', 'remove', ['beforeDelete', 'afterDelete']);
     return this.entries.delete(id);
+  }
+
+  /** `delete()`, with the hooks. False when a hook cancels it. */
+  async remove(id: string): Promise<boolean> {
+    const { hooks } = this;
+    if (hooks?.beforeDelete && !(await hooks.beforeDelete(id))) return false;
+    const removed = this.entries.delete(id);
+    await hooks?.afterDelete?.(id, removed);
+    return removed;
   }
 
   /**
@@ -222,4 +230,29 @@ export class Memory {
  */
 export function createMemory(config?: MemoryConfig): Memory {
   return new Memory(config);
+}
+
+/**
+ * One turn of an agent looks a prompt up in its knowledge and in its memory, and
+ * then saves it. Each of them needs the vector of the same text, and embedding
+ * services are paid by the call: so the last few vectors are kept.
+ */
+const KEPT = 8;
+const byEmbedder = new WeakMap<object, Map<string, Promise<number[]>>>();
+
+/** `embed(text)`, or its answer from a moment ago. `embedder` is what the vectors belong to. */
+export function embedOnce(embedder: object, embed: (text: string) => Promise<number[]>, text: string, model = ''): Promise<number[]> {
+  let recent = byEmbedder.get(embedder);
+  if (!recent) byEmbedder.set(embedder, (recent = new Map()));
+  const key = `${model}\n${text}`;
+  let vector = recent.get(key);
+  if (!vector) {
+    const known = recent;
+    vector = Promise.resolve().then(() => embed(text)); // also when it answers without a promise
+    known.set(key, vector);
+    if (known.size > KEPT) known.delete(known.keys().next().value!);
+    const forget = () => { if (known.get(key) === vector) known.delete(key); };
+    vector.then((numbers) => { if (!numbers?.length) forget(); }, forget);
+  }
+  return vector;
 }

@@ -9,12 +9,16 @@
  * - `in_memory` — {@link InMemoryAdapter}, ported.
  * - `chroma` — {@link ChromaMemory} over the existing
  *   `integrations/vector/chroma.ts::ChromaVectorStore` (HTTP client).
- * - `sqlite`, `mem0`, `mongodb`, `dakera` — registered so the names resolve,
- *   but their factories throw {@link BackendNotAvailableError} with an
- *   explanatory message. Because the registry treats that error like
- *   Python's `ImportError`, `getMemoryAdapter(name)` returns `null` for them
- *   and preference lists fall through, exactly as Python does when the
- *   optional dependency is missing.
+ * - `sqlite` — short and long term tables in SQLite files, readable by Python
+ *   (`./sqlite-memory`, loaded on first use).
+ * - `mongodb` — short and long term collections, through the optional
+ *   `mongodb` package (`./mongodb-memory`, loaded on first use).
+ * - `mem0`, `dakera` — registered so the names resolve, but their factories
+ *   throw {@link BackendNotAvailableError} with an explanatory message.
+ *
+ * The registry treats that error like Python's `ImportError`, so
+ * `getMemoryAdapter(name)` returns `null` for a backend whose driver is
+ * missing, and preference lists fall through.
  *
  * Python's registrations happen at import time; here they run lazily inside
  * {@link getDefaultMemoryRegistry} so importing the module has no side
@@ -28,8 +32,12 @@ import { AdapterRegistry, BackendNotAvailableError } from '../utils/adapter-regi
 import type { AdapterClass, AdapterFactory, AdapterKwargs } from '../utils/adapter-registry';
 import { ChromaVectorStore } from '../integrations/vector/chroma';
 import type { ChromaConfig } from '../integrations/vector/chroma';
-import { getDimensions } from '../embeddings';
+import { DEFAULT_EMBEDDING_MODELS, embedderOptions, getDimensions, mergeSettings, settingsOf, vendorOf } from '../embeddings';
+import type { EmbeddingOptions } from '../llm/embeddings';
+import { createKeywordSearch } from '../search/keyword';
+import { embedOnce } from './memory';
 import { notYetHonoured } from '../utils/parity-notice';
+import { builtinSqlite } from './learn/builtin-sqlite';
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -55,6 +63,42 @@ export interface MemoryProtocol {
   storeLongTerm(text: string, metadata?: Record<string, unknown> | null, kwargs?: AdapterKwargs): MaybePromise<string>;
   searchLongTerm(query: string, limit?: number, kwargs?: AdapterKwargs): MaybePromise<MemoryRecord[]>;
   getAllMemories(kwargs?: AdapterKwargs): MaybePromise<MemoryRecord[]>;
+  /** True when both tiers are one store, so an agent saves each message once. */
+  readonly sharedTiers?: boolean;
+  /** Reach the file or server, or throw. An agent calls it once, before its first turn. */
+  connect?(): Promise<void>;
+}
+
+/** What the SQLite and MongoDB adapters offer besides {@link MemoryProtocol}. */
+export interface ManagedMemory extends MemoryProtocol {
+  /** Delete by id, in one tier or in both; true if something was removed. */
+  deleteMemory(memoryId: string, tier?: string | null): Promise<boolean>;
+  resetShortTerm(): Promise<void>;
+  resetLongTerm(): Promise<void>;
+  /** Let go of the file or connection. The next call opens it again. */
+  close(): Promise<void>;
+}
+
+/** An adapter whose code and driver are loaded by its first call. */
+class DeferredMemory implements ManagedMemory {
+  private loaded?: Promise<ManagedMemory>;
+
+  constructor(private readonly load: () => Promise<ManagedMemory>) {}
+
+  private adapter(): Promise<ManagedMemory> {
+    return (this.loaded ??= this.load());
+  }
+
+  async storeShortTerm(...args: Parameters<MemoryProtocol['storeShortTerm']>): Promise<string> { return (await this.adapter()).storeShortTerm(...args); }
+  async searchShortTerm(...args: Parameters<MemoryProtocol['searchShortTerm']>): Promise<MemoryRecord[]> { return (await this.adapter()).searchShortTerm(...args); }
+  async storeLongTerm(...args: Parameters<MemoryProtocol['storeLongTerm']>): Promise<string> { return (await this.adapter()).storeLongTerm(...args); }
+  async searchLongTerm(...args: Parameters<MemoryProtocol['searchLongTerm']>): Promise<MemoryRecord[]> { return (await this.adapter()).searchLongTerm(...args); }
+  async getAllMemories(kwargs?: AdapterKwargs): Promise<MemoryRecord[]> { return (await this.adapter()).getAllMemories(kwargs); }
+  async deleteMemory(memoryId: string, tier?: string | null): Promise<boolean> { return (await this.adapter()).deleteMemory(memoryId, tier); }
+  async resetShortTerm(): Promise<void> { return (await this.adapter()).resetShortTerm(); }
+  async resetLongTerm(): Promise<void> { return (await this.adapter()).resetLongTerm(); }
+  async connect(): Promise<void> { await (await this.adapter()).connect?.(); }
+  async close(): Promise<void> { if (this.loaded) await (await this.loaded).close(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +219,10 @@ export class InMemoryAdapter implements MemoryProtocol {
   private _data: MemoryRecord[] = [];
   private readonly _maxSize: number;
   private _nextId = 0;
+  private readonly _words = {
+    short: createKeywordSearch<{ id: string; content: string; record: MemoryRecord }>(true),
+    long: createKeywordSearch<{ id: string; content: string; record: MemoryRecord }>(true),
+  };
 
   constructor(kwargs: AdapterKwargs = {}) {
     const maxSize = kwargs.maxSize ?? kwargs.max_size;
@@ -195,9 +243,14 @@ export class InMemoryAdapter implements MemoryProtocol {
     return entry.id;
   }
 
+  /** The entries with the query in them, in the order they were stored; else those that share its words, best first. */
   private _search(query: string, type: 'short' | 'long', limit: number): MemoryRecord[] {
     const needle = query.toLowerCase();
-    return this._data.filter((e) => e.type === type && e.text.toLowerCase().includes(needle)).slice(0, limit);
+    const tier = this._data.filter((e) => e.type === type);
+    const exact = tier.filter((e) => e.text.toLowerCase().includes(needle));
+    if (exact.length > 0) return exact.slice(0, limit);
+    const entries = tier.map((record) => ({ id: record.id, content: record.text, record }));
+    return this._words[type].search(entries, query, limit).map(({ item, score }) => ({ ...item.record, score }));
   }
 
   storeShortTerm(text: string, metadata: Record<string, unknown> | null = null, kwargs: AdapterKwargs = {}): string {
@@ -276,14 +329,20 @@ export function createMem0MemoryAdapter(kwargs: AdapterKwargs = {}): MemoryProto
   );
 }
 
-/** Python `create_mongodb_memory_adapter`: MongoDB has no TypeScript adapter yet. */
+/**
+ * Python `create_mongodb_memory_adapter`: short and long term collections in MongoDB.
+ * Needs the `mongodb` package, or a connected `client` in the settings.
+ */
 export function createMongodbMemoryAdapter(kwargs: AdapterKwargs = {}): MemoryProtocol {
-  void kwargs;
-  throw new BackendNotAvailableError(
-    'mongodb',
-    'The mongodb memory backend is not available in praisonai-ts: no TypeScript adapter has been ported. ' +
-      'Use "chroma" or "in_memory", or register your own with registerMemoryFactory("mongodb", ...).',
-  );
+  if (!kwargs.client && !kwargs.assumeInstalled && !isInstalled('mongodb')) {
+    throw new BackendNotAvailableError(
+      'mongodb',
+      'The mongodb memory backend needs the "mongodb" package. Install it with: npm install mongodb. ' +
+        'Or register your own with registerMemoryFactory("mongodb", ...).',
+      'npm install mongodb',
+    );
+  }
+  return new DeferredMemory(async () => new (await import('./mongodb-memory')).MongodbMemoryAdapter(kwargs));
 }
 
 /** Python `create_dakera_memory_adapter`: Dakera has no TypeScript adapter yet. */
@@ -296,18 +355,35 @@ export function createDakeraMemoryAdapter(kwargs: AdapterKwargs = {}): MemoryPro
   );
 }
 
-/**
- * Python registers `SqliteMemoryAdapter` as a core class; the SQLite adapter
- * is not ported in this workstream, so the name resolves to `null` and
- * preference lists fall through to `in_memory`.
- */
+/** Python `SqliteMemoryAdapter`: short and long term tables in SQLite files (`shortDb`, `longDb`). */
 export function createSqliteMemoryAdapter(kwargs: AdapterKwargs = {}): MemoryProtocol {
-  void kwargs;
-  throw new BackendNotAvailableError(
-    'sqlite',
-    'The sqlite memory backend is not available in praisonai-ts yet. ' +
-      'Use "in_memory" or "chroma", or register your own with registerMemoryAdapter("sqlite", ...).',
-  );
+  if (!kwargs.assumeInstalled && !builtinSqlite() && !isInstalled('better-sqlite3')) {
+    throw new BackendNotAvailableError(
+      'sqlite',
+      'The sqlite memory backend needs Node 22.13 or later, or the "better-sqlite3" package. ' +
+        'Install it with: npm install better-sqlite3. Or register your own with registerMemoryAdapter("sqlite", ...).',
+      'npm install better-sqlite3',
+    );
+  }
+  return new DeferredMemory(async () => new (await import('./sqlite-memory')).SqliteMemoryAdapter(kwargs));
+}
+
+/**
+ * Whether the app has an optional package, without loading it. Node's modules are
+ * not imported here: an agent loads this file, and a webview must be able to.
+ * Before Node 20.16 there is no telling, and the first call says what is missing.
+ */
+function isInstalled(packageName: string): boolean {
+  const { getBuiltinModule, cwd, argv } = process as typeof process & { getBuiltinModule?: (name: string) => any };
+  const createRequire = getBuiltinModule?.('module')?.createRequire;
+  if (!createRequire) return true;
+  return [`${cwd()}/index.js`, argv[1]].filter(Boolean).some((from) => {
+    try {
+      return Boolean(createRequire(from).resolve(packageName));
+    } catch {
+      return false;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -319,30 +395,70 @@ export type MemoryEmbedder = (text: string, model: string) => MaybePromise<numbe
 
 /** Configuration for {@link ChromaMemory}. Snake_case spellings from Python are accepted too. */
 export interface ChromaMemoryConfig extends ChromaConfig {
-  /** Python `rag_db_path`; accepted for parity — the TypeScript client talks HTTP, not a local directory. */
+  /** Python `rag_db_path`; accepted for parity — the TypeScript client talks HTTP, not a local directory. Run `chroma run --path <dir>` on it. */
   ragDbPath?: string;
   /** Collection (index) name. Default `"memory_store"`. */
   collectionName?: string;
-  /** Embedding model. Default `"text-embedding-3-small"`. */
+  /** Embedding model. Default: that of `setEmbeddingConfig()`, else `"text-embedding-3-small"`. */
   embeddingModel?: string;
   /** Injectable vector store (defaults to a `ChromaVectorStore` built from `host`/`port`/`path`). */
   store?: ChromaVectorStore;
   /** Injectable embedder (defaults to the `embeddings` module). */
   embedder?: MemoryEmbedder;
-  /** Injectable `fetch` for {@link ChromaMemory.getAllMemories}. Default `globalThis.fetch`. */
-  fetchImpl?: typeof fetch;
   [key: string]: unknown;
 }
 
-let _idCounter = 0n;
+/** The user whose memories are asked for (`userId`, or Python's `user_id`). */
+export function userOf(kwargs: AdapterKwargs): string | undefined {
+  const userId = kwargs.userId ?? kwargs.user_id;
+  return userId === undefined || userId === null ? undefined : String(userId);
+}
+
+function userFilter(kwargs: AdapterKwargs): Record<string, string> | undefined {
+  const userId = userOf(kwargs);
+  return userId === undefined ? undefined : { user_id: userId };
+}
+
+// Not from zero: programs that share a store and save in the same millisecond must not overwrite each other.
+let _idCounter = BigInt(Math.floor(Math.random() * 1_000_000));
 
 /** Epoch-nanosecond-style id like Python's `str(time.time_ns())`, unique within a process. */
-function nextMemoryId(): string {
+export function nextMemoryId(): string {
   _idCounter = (_idCounter + 1n) % 1_000_000n;
   return (BigInt(Date.now()) * 1_000_000n + _idCounter).toString();
 }
 
-function pick<T>(config: Record<string, unknown>, camel: string, snake: string): T | undefined {
+/**
+ * How a store with vectors embeds: `embedder` as a function, Python's
+ * `embedder: { provider, config: { model } }`, an `embeddingProvider`, or a model name.
+ * What it does not say comes from `setEmbeddingConfig()`.
+ */
+export function embeddingOf(config: Record<string, unknown>): { model: string; dimensions?: number; embed: MemoryEmbedder } {
+  const { embedder, embeddingProvider } = config;
+  const named = pick<string>(config, 'embeddingModel', 'embedding_model');
+  const own: EmbeddingOptions = mergeSettings(typeof embedder === 'function' ? {} : embedderOptions(embedder), { model: named });
+  const { provider: vendor, dimensions, ...settings } = settingsOf(own);
+  const bare = settings.model ?? DEFAULT_EMBEDDING_MODELS[vendorOf({ provider: vendor }) ?? 'openai'] ?? DEFAULT_EMBEDDING_MODELS.openai;
+  const model = vendor && vendor !== 'openai' && !bare.includes('/') ? `${vendor}/${bare}` : bare;
+  if (typeof embedder === 'function') {
+    const own = embedder as MemoryEmbedder;
+    return { model, embed: (text, name) => embedOnce(own, async (one) => own(one, name), text, name) };
+  }
+  const provider = embeddingProvider as { embed?(text: string): Promise<number[]> } | undefined;
+  if (typeof provider?.embed === 'function') return { model, embed: (text) => embedOnce(provider, (one) => provider.embed!(one), text) };
+  // The real async embedder. The sync placeholder in ../embeddings once returned random vectors here.
+  const kept = {};
+  return {
+    model,
+    dimensions,
+    embed: (text, name) => embedOnce(kept, async (one) => {
+      const { embed } = await import('../llm/embeddings');
+      return (await embed(one, settingsOf(mergeSettings(own, { model: name })))).embedding;
+    }, text, name),
+  };
+}
+
+export function pick<T>(config: Record<string, unknown>, camel: string, snake: string): T | undefined {
   return (config[camel] ?? config[snake]) as T | undefined;
 }
 
@@ -358,9 +474,10 @@ export class ChromaMemory implements MemoryProtocol {
   readonly collectionName: string;
   readonly embeddingModel: string;
   readonly store: ChromaVectorStore;
+  /** Both tiers are one collection. */
+  readonly sharedTiers = true;
   private readonly embedder: MemoryEmbedder;
-  private readonly fetchImpl: typeof fetch | undefined;
-  private readonly baseUrl: string;
+  private readonly dimensions: number;
   private ready: Promise<void> | null = null;
 
   constructor(config: ChromaMemoryConfig = {}) {
@@ -369,20 +486,17 @@ export class ChromaMemory implements MemoryProtocol {
       notYetHonoured('ChromaMemory', 'ragDbPath', 'The TypeScript Chroma client is HTTP-only; configure host/port/path instead.');
     }
     this.collectionName = pick<string>(config, 'collectionName', 'collection_name') ?? 'memory_store';
-    this.embeddingModel = pick<string>(config, 'embeddingModel', 'embedding_model') ?? 'text-embedding-3-small';
-    const host = config.host ?? 'localhost';
-    const port = config.port ?? 8000;
-    this.baseUrl = config.path ?? `http://${host}:${port}`;
-    this.store = config.store ?? new ChromaVectorStore({ host: config.host, port: config.port, path: config.path });
-    // Default to the real async embedder. This previously used the sync
-    // placeholder in ../embeddings, which returned random vectors -- so every
-    // semantic search over memory scored noise, with nothing to indicate it.
-    this.embedder = config.embedder ?? (async (text, model) => {
-      const { embed: embedAsync } = await import('../llm/embeddings');
-      const result = await embedAsync(text, { model });
-      return result.embedding;
-    });
-    this.fetchImpl = config.fetchImpl ?? (globalThis as { fetch?: typeof fetch }).fetch;
+    const { model, dimensions, embed } = embeddingOf(config);
+    this.embeddingModel = model;
+    this.dimensions = dimensions ?? getDimensions(model);
+    const { host, port, path, tenant, database, apiKey, fetchImpl } = config;
+    this.store = config.store ?? new ChromaVectorStore({ host, port, path, tenant, database, apiKey, fetchImpl });
+    this.embedder = embed;
+  }
+
+  /** Reach the server and make the collection when it is not there. */
+  connect(): Promise<void> {
+    return this.ensureCollection();
   }
 
   /** Get-or-create the collection once (Python `get_collection` / `create_collection`). */
@@ -394,7 +508,7 @@ export class ChromaMemory implements MemoryProtocol {
         } catch {
           await this.store.createIndex({
             indexName: this.collectionName,
-            dimension: getDimensions(this.embeddingModel),
+            dimension: this.dimensions,
             metric: 'cosine',
           });
         }
@@ -440,7 +554,8 @@ export class ChromaMemory implements MemoryProtocol {
     const vector = await this.embedText(query, kwargs);
     if (vector.length === 0) return [];
     await this.ensureCollection();
-    const results = await this.store.query({ indexName: this.collectionName, vector, topK: limit });
+    const filter = userFilter(kwargs);
+    const results = await this.store.query({ indexName: this.collectionName, vector, topK: limit, ...(filter && { filter }) });
     return results.map((r) => ({
       id: r.id,
       text: r.content ?? '',
@@ -459,34 +574,11 @@ export class ChromaMemory implements MemoryProtocol {
     return this.searchLongTerm(query, limit, kwargs);
   }
 
-  /**
-   * Every stored memory (Python `get_all_memories`). `ChromaVectorStore` has
-   * no list operation, so this calls Chroma's `collections/<name>/get`
-   * endpoint directly.
-   */
+  /** Every stored memory (Python `get_all_memories`). */
   async getAllMemories(kwargs: AdapterKwargs = {}): Promise<MemoryRecord[]> {
-    void kwargs;
-    if (typeof this.fetchImpl !== 'function') {
-      throw new Error('ChromaMemory.getAllMemories requires fetch; pass fetchImpl in the config');
-    }
     await this.ensureCollection();
-    const response = await this.fetchImpl(`${this.baseUrl}/api/v1/collections/${this.collectionName}/get`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ include: ['documents', 'metadatas'] }),
-    });
-    if (!response.ok) {
-      throw new Error(`Chroma API error: ${response.status} - ${await response.text()}`);
-    }
-    const text = await response.text();
-    const body = text ? (JSON.parse(text) as { ids?: string[]; documents?: string[]; metadatas?: Record<string, unknown>[] }) : {};
-    const ids = body.ids ?? [];
-    return ids.map((id, i) => ({
-      id,
-      text: body.documents?.[i] ?? '',
-      metadata: body.metadatas?.[i] ?? {},
-      type: 'long_term',
-    }));
+    const all = await this.store.list({ indexName: this.collectionName, filter: userFilter(kwargs), limit: Infinity });
+    return all.map(({ id, content, metadata }) => ({ id, text: content ?? '', metadata: metadata ?? {}, type: 'long_term' }));
   }
 
   /** Drop and recreate the collection (Python `_reset_collection`). */

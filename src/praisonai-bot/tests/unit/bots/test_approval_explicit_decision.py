@@ -1,15 +1,11 @@
 """Chat approval classifiers must not treat denial strings as approval."""
 
 import asyncio
-import importlib.util
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from praisonaiagents.approval import utils as core_utils
-from praisonai_bot.bots import _approval_base, _webhook_approval
 from praisonai_bot.bots._approval_base import classify_with_llm
 
 
@@ -43,40 +39,39 @@ def test_classifier_string_false_is_a_denial(monkeypatch):
     assert result["reason"] == "user declined"  # parsed, not the error fallback
 
 
-def _load_copy(module, name):
-    spec = importlib.util.spec_from_file_location(name, module.__file__)
-    copy = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(copy)
-    return copy
+@pytest.mark.parametrize(("model", "expected"), [
+    ("gpt-6-luna", {"temperature": 0, "max_completion_tokens": 300, "reasoning_effort": "none"}),
+    ("gpt-5.4", {"max_completion_tokens": 4000}),
+    ("openai/gpt-6.2-sol", {"max_completion_tokens": 4000}),
+    ("gpt-4o-mini", {"temperature": 0, "max_tokens": 300}),
+    ("my-local-model", {"temperature": 0, "max_tokens": 300}),
+])
+def test_classifier_request_fits_the_model(monkeypatch, model, expected):
+    sent = {}
 
+    def create(**kwargs):
+        sent.update(kwargs)
+        message = SimpleNamespace(content='{"approved": true, "reason": "ok"}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-@pytest.fixture
-def older_core(monkeypatch):
-    """The bot's approval helpers as loaded next to a core without them."""
-    monkeypatch.delattr(core_utils, "explicit_approval")
-    base = _load_copy(_approval_base, "praisonai_bot.bots._approval_base_older_core")
-    monkeypatch.setitem(sys.modules, "praisonai_bot.bots._approval_base", base)
-    return base
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: client)
+    monkeypatch.delenv("APPROVAL_LLM_MODEL", raising=False)
+    monkeypatch.setattr(
+        "praisonai_bot._code_bridge.import_code_module",
+        lambda name: SimpleNamespace(
+            resolve_llm_endpoint=lambda: SimpleNamespace(
+                api_key="test", base_url="http://127.0.0.1", model=model
+            )
+        ),
+    )
 
+    result = asyncio.run(classify_with_llm("yes, but use ~/x", "write_file", {"path": "a"}))
 
-VALUES = [
-    True, False, None, 1, 0, 1.0, 0.0, 2, "", " ", "true", " YES ", "1", "on", "Approve",
-    "approved", "false", "No", "0", "off", "deny", "denied", "reject", "rejected", "n",
-    "maybe", [], [1], {}, {"approved": True}, object(),
-]
-
-
-def test_fallback_matches_core(request):
-    core_approval = core_utils.explicit_approval
-    base = request.getfixturevalue("older_core")
-    assert base.explicit_approval is not core_approval
-    for value in VALUES:
-        assert base.explicit_approval(value) is core_approval(value), value
-
-
-def test_webhook_backend_loads_on_older_core(older_core):
-    webhook = _load_copy(_webhook_approval, "praisonai_bot.bots._webhook_approval_older_core")
-    assert webhook.explicit_approval is older_core.explicit_approval
+    assert result["approved"] is True
+    assert sent.pop("model") == model
+    sent.pop("messages")
+    assert sent == expected
 
 
 def _resolve_over_http(monkeypatch, tmp_path, body):
@@ -121,10 +116,7 @@ def _resolve_over_http(monkeypatch, tmp_path, body):
     return asyncio.run(scenario()).status_code, resolved[0]
 
 
-@pytest.mark.parametrize("core", ["current", "older"])
-def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path, request, core):
-    if core == "older":
-        request.getfixturevalue("older_core")
+def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path):
     status, denied = _resolve_over_http(
         monkeypatch, tmp_path,
         {"approved": "false", "allow_always": True, "scope_to_args": False})

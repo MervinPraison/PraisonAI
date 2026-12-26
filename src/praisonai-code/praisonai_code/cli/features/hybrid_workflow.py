@@ -13,12 +13,11 @@ Usage:
     praisonai workflow run hybrid-workflow.yaml --dry-run
 """
 
-import ast
-import operator
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .job_workflow import JobWorkflowExecutor
 
 
 class HybridWorkflowExecutor:
@@ -57,7 +56,6 @@ class HybridWorkflowExecutor:
     def _get_job_executor(self):
         """Lazy-load JobWorkflowExecutor for deterministic/agent-centric steps."""
         if self._job_executor is None:
-            from .job_workflow import JobWorkflowExecutor
             self._job_executor = JobWorkflowExecutor(self._data, self._file_path)
         return self._job_executor
 
@@ -262,6 +260,8 @@ class HybridWorkflowExecutor:
                 instructions=agent_config.get("instructions", ""),
                 llm=agent_config.get("model", "gpt-6-luna"),
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             action = workflow_config.get("action", agent_config.get("goal", ""))
             result = agent.chat(action)
@@ -305,87 +305,7 @@ class HybridWorkflowExecutor:
             "output": f"Executed {len(parallel_steps)} parallel steps",
         }
 
-    def _parse_flags(self, args: List[str]) -> Dict[str, bool]:
-        """Parse CLI flags based on workflow flag definitions."""
-        flags = {}
-        for flag_name in self._flag_defs:
-            cli_flag = f"--{flag_name}"
-            flags[flag_name.replace("-", "_")] = cli_flag in args
-        return flags
-
-    def _eval_condition(self, condition: str, flags: Dict) -> bool:
-        """Evaluate a simple condition expression safely using AST evaluation."""
-        condition = condition.strip()
-        if condition.startswith("{{") and condition.endswith("}}"):
-            condition = condition[2:-2].strip()
-
-        # Parse and validate AST - only allow safe node types
-        try:
-            tree = ast.parse(condition, mode='eval')
-        except SyntaxError:
-            return False
-
-        # Build evaluation context
-        context = {"flags": type("Flags", (), flags)(), "env": os.environ}
-        
-        try:
-            return bool(self._safe_eval_ast(tree.body, context))
-        except Exception:
-            return False
-    
-    def _safe_eval_ast(self, node, context):
-        """Safely evaluate AST node without using eval()."""
-        # Map of safe binary/unary/comparison operations
-        ops = {
-            ast.Add: operator.add, ast.Sub: operator.sub,
-            ast.Mult: operator.mul, ast.Div: operator.truediv,
-            ast.Mod: operator.mod, ast.Pow: operator.pow,
-            ast.Eq: operator.eq, ast.NotEq: operator.ne,
-            ast.Lt: operator.lt, ast.LtE: operator.le,
-            ast.Gt: operator.gt, ast.GtE: operator.ge,
-            ast.Is: operator.is_, ast.IsNot: operator.is_not,
-            ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
-            ast.Not: operator.not_,
-        }
-        
-        if isinstance(node, ast.Constant):
-            return node.value
-        elif isinstance(node, ast.Name):
-            if node.id in context:
-                return context[node.id]
-            raise NameError(f"name '{node.id}' is not defined")
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith('__'):
-                raise AttributeError(f"access to attribute '{node.attr}' is not allowed")
-            value = self._safe_eval_ast(node.value, context)
-            return getattr(value, node.attr)
-        elif isinstance(node, ast.BinOp):
-            left = self._safe_eval_ast(node.left, context)
-            right = self._safe_eval_ast(node.right, context)
-            return ops[type(node.op)](left, right)
-        elif isinstance(node, ast.UnaryOp):
-            operand = self._safe_eval_ast(node.operand, context)
-            return ops[type(node.op)](operand)
-        elif isinstance(node, ast.Compare):
-            left = self._safe_eval_ast(node.left, context)
-            for op, comparator in zip(node.ops, node.comparators):
-                right = self._safe_eval_ast(comparator, context)
-                if not ops[type(op)](left, right):
-                    return False
-                left = right
-            return True
-        elif isinstance(node, ast.BoolOp):
-            if isinstance(node.op, ast.And):
-                for value in node.values:
-                    if not self._safe_eval_ast(value, context):
-                        return False
-                return True
-            elif isinstance(node.op, ast.Or):
-                for value in node.values:
-                    if self._safe_eval_ast(value, context):
-                        return True
-                return False
-            else:
-                raise TypeError(f"unsupported boolean operator: {type(node.op)}")
-        else:
-            raise TypeError(f"unsupported node type: {type(node)}")
+    # Flags and conditions are read exactly as in a job workflow
+    _parse_flags = JobWorkflowExecutor._parse_flags
+    _eval_condition = JobWorkflowExecutor._eval_condition
+    _safe_eval_ast = JobWorkflowExecutor._safe_eval_ast

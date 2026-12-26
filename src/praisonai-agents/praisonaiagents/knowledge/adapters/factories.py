@@ -39,6 +39,24 @@ def _default_chroma_path() -> str:
         return str(os.path.join(os.getcwd(), ".praisonai", "knowledge", "chroma"))
 
 
+def _default_sqlite_path() -> str:
+    """Absolute default database file for the SQLite knowledge store.
+
+    Earlier versions wrote ``knowledge.db`` to the current folder. Such a file
+    stays in use until the project has one under ``.praisonai/knowledge``.
+    """
+    from ...paths import get_project_knowledge_dir
+
+    path = get_project_knowledge_dir() / "knowledge.db"
+    if path.is_file():
+        return str(path)
+    legacy = os.path.abspath("knowledge.db")
+    if os.path.isfile(legacy):
+        return legacy
+    path.parent.mkdir(parents=True, exist_ok=True)  # sqlite3 does not create folders
+    return str(path)
+
+
 def create_mem0_knowledge_adapter(**kwargs) -> KnowledgeStoreProtocol:
     """
     Factory function to create Mem0 knowledge adapter.
@@ -389,44 +407,61 @@ class ChromaKnowledgeAdapter:
         require_scope(user_id, agent_id, run_id, "get_all", backend="chroma")
         
         try:
-            # ChromaDB doesn't support get_all with filters easily, so we'll use peek
-            response = self.collection.peek(limit=limit)
+            # Filter in the store: reading the first ``limit`` rows of the whole
+            # collection could miss every row of this scope.
+            conditions = [
+                {key: value} for key, value in
+                (("user_id", user_id), ("agent_id", agent_id), ("run_id", run_id)) if value
+            ]
+            response = self.collection.get(
+                where=conditions[0] if len(conditions) == 1 else {"$and": conditions},
+                limit=limit,
+                include=["documents", "metadatas"],
+            )
             
-            items = []
-            if response["ids"]:
-                for i in range(len(response["ids"])):
-                    metadata = response["metadatas"][i] if "metadatas" in response else {}
-                    # Ensure metadata is dict, never None
-                    metadata = metadata or {}
-                    
-                    # Apply filtering if specified
-                    if user_id and metadata.get("user_id") != user_id:
-                        continue
-                    if agent_id and metadata.get("agent_id") != agent_id:
-                        continue
-                    if run_id and metadata.get("run_id") != run_id:
-                        continue
-                    
-                    items.append(SearchResultItem(
-                        id=response["ids"][i],
-                        text=response["documents"][i],
-                        metadata=metadata,
-                        score=1.0
-                    ))
+            items = [
+                SearchResultItem(id=item_id, text=text, metadata=metadata or {}, score=1.0)
+                for item_id, text, metadata in zip(
+                    response["ids"], response["documents"], response["metadatas"])
+            ]
             
             return SearchResult(results=items)
             
-        except Exception:
-            return SearchResult(results=[])
+        except Exception as e:
+            logger.warning(f"ChromaDB get_all failed: {e}")
+            return SearchResult(results=[], metadata={"error": str(e)})
     
     def update(self, item_id: str, content: Any, **kwargs: Any):
-        """Update an existing item in ChromaDB."""
+        """Update an item in place, keeping its id and scope.
+
+        ``metadata`` replaces the stored metadata; without it, that is kept.
+        """
         from ..models import AddResult
         
-        # ChromaDB doesn't support direct updates, so we delete and re-add
         try:
-            self.collection.delete(ids=[item_id])
-            return self.add(content, **kwargs)
+            from praisonaiagents.embedding import embedding
+            stored = self.collection.get(ids=[item_id], include=["metadatas"])
+            if not stored["ids"]:
+                return AddResult(success=False, message=f"No item matched id {item_id}")
+
+            # Embed first: a failure here must leave the stored item as it was.
+            content_str = str(content)
+            model, model_kwargs = self._embedding_call()
+            embeddings = embedding(content_str, model=model, **model_kwargs).embeddings
+            if not embeddings:
+                return AddResult(success=False, message=f"Failed to generate embedding (model={model})")
+            fields = {"documents": [content_str], "embeddings": [embeddings[0]]}
+            metadata = kwargs.get("metadata")
+            if metadata is not None:
+                # Chroma merges metadata and drops keys set to None. The scope
+                # ids are stored there too: leave them out, so they stay.
+                scope = ("user_id", "agent_id", "run_id")
+                removed = {k: None for k in stored["metadatas"][0] or {} if k not in metadata}
+                changes = {k: v for k, v in {**removed, **metadata}.items() if k not in scope}
+                if changes:  # Chroma refuses an empty dict
+                    fields["metadatas"] = [changes]
+            self.collection.update(ids=[item_id], **fields)
+            return AddResult(success=True, id=item_id)
         except Exception as e:
             return AddResult(success=False, message=str(e))
     
@@ -449,11 +484,12 @@ class ChromaKnowledgeAdapter:
         from ..protocols import require_scope
         require_scope(user_id, agent_id, run_id, "delete_all", backend="chroma")
         try:
-            # Get filtered items and delete them
-            all_items = self.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
-            item_ids = [item.id for item in all_items.results]
-            if item_ids:
-                self.collection.delete(ids=item_ids)
+            # Select in the store: get_all() returns a limited number of items.
+            scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+            conditions = [{key: value} for key, value in scope.items() if value]
+            self.collection.delete(
+                where=conditions[0] if len(conditions) == 1 else {"$and": conditions}
+            )
             return True
         except Exception:
             return False
@@ -493,7 +529,9 @@ class SQLiteKnowledgeAdapter:
         configured_path = None
         if vector_store.get("provider") == "sqlite":
             configured_path = (vector_store.get("config") or {}).get("db_path")
-        self.db_path = kwargs.get("db_path", configured_path or "knowledge.db")
+        self.db_path = kwargs.get("db_path")
+        if self.db_path is None:
+            self.db_path = configured_path or _default_sqlite_path()
         self._local = threading.local()
         self._lock = threading.Lock()
         
@@ -536,7 +574,7 @@ class SQLiteKnowledgeAdapter:
         
         conn = self._get_conn()
         
-        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        sql = "SELECT id, content, metadata, agent_id FROM knowledge WHERE 1=1"
         params = []
         
         if user_id:
@@ -584,6 +622,8 @@ class SQLiteKnowledgeAdapter:
         items = []
         for row in rows:
             metadata = json.loads(row[2] or "{}")
+            if row[3]:
+                metadata["agent_id"] = row[3]  # as in the Chroma and mem0 results
             items.append(SearchResultItem(
                 id=row[0],
                 text=row[1],
@@ -654,7 +694,7 @@ class SQLiteKnowledgeAdapter:
         conn = self._get_conn()
         
         # Build query with filters
-        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        sql = "SELECT id, content, metadata, user_id, agent_id, run_id FROM knowledge WHERE 1=1"
         params = []
         
         if user_id:
@@ -676,6 +716,8 @@ class SQLiteKnowledgeAdapter:
         items = []
         for row in rows:
             metadata = json.loads(row[2] or "{}")
+            owner = zip(("user_id", "agent_id", "run_id"), row[3:])
+            metadata.update({key: value for key, value in owner if value})  # as Chroma does
             items.append(SearchResultItem(
                 id=row[0],
                 text=row[1],
@@ -686,21 +728,23 @@ class SQLiteKnowledgeAdapter:
         return SearchResult(results=items)
     
     def update(self, item_id: str, content: Any, **kwargs: Any):
-        """Update an existing item in SQLite."""
+        """Update an existing item in SQLite, keeping its metadata unless given."""
         from ..models import AddResult
         import json
         
         content_str = str(content)
-        metadata = kwargs.get("metadata", {})
-        metadata_json = json.dumps(metadata)
+        metadata = kwargs.get("metadata")
+        metadata_json = None if metadata is None else json.dumps(metadata)
         
         try:
             conn = self._get_conn()
-            conn.execute(
-                "UPDATE knowledge SET content = ?, metadata = ? WHERE id = ?",
+            cursor = conn.execute(
+                "UPDATE knowledge SET content = ?, metadata = COALESCE(?, metadata) WHERE id = ?",
                 (content_str, metadata_json, item_id)
             )
             conn.commit()
+            if cursor.rowcount == 0:
+                return AddResult(success=False, message=f"No item matched id {item_id}")
             
             return AddResult(success=True, id=item_id)
             

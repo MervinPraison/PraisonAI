@@ -6,31 +6,12 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { base64Bytes, toBase64 } from '../utils/base64';
+import type { FilePart, ImagePart, TextPart } from './types';
+
+export type { FilePart, ImagePart, TextPart };
 
 export type InputPart = TextPart | ImagePart | FilePart | PdfPart;
-
-export interface TextPart {
-  type: 'text';
-  text: string;
-}
-
-export interface ImagePart {
-  type: 'image';
-  /** Image data as URL, base64 string, or Uint8Array */
-  image: string | Uint8Array | URL;
-  /** MIME type (auto-detected if not provided) */
-  mimeType?: string;
-}
-
-export interface FilePart {
-  type: 'file';
-  /** File data as URL, base64 string, or Uint8Array */
-  data: string | Uint8Array | URL;
-  /** MIME type (required) */
-  mimeType: string;
-  /** File name (optional) */
-  name?: string;
-}
 
 export interface PdfPart {
   type: 'pdf';
@@ -252,23 +233,14 @@ function detectImageMimeType(filePath: string): string {
 export function base64ToUint8Array(base64: string): Uint8Array {
   // Handle data URLs
   const base64Data = base64.includes(',') ? base64.split(',')[1] : base64;
-  const binaryString = atob(base64Data);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
+  return base64Bytes(base64Data);
 }
 
 /**
  * Convert Uint8Array to base64 string.
  */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+  return toBase64(bytes);
 }
 
 /**
