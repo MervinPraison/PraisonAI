@@ -86,7 +86,18 @@ def _creator_is_blocked(gateway: Any, bot: Any, origin: Dict[str, Any]) -> bool:
     if not origin.get("user_id") or not isinstance(channel, dict):
         return False
     blocked, _ = gateway._channel_gate(name, channel)(origin["user_id"], origin["channel_id"])
-    return blocked
+    if blocked:
+        return True
+    from praisonaiagents.bots import BotConfig
+
+    from ..bots._channel_access import channel_access_kwargs, is_sender_blocked
+
+    # A bot that replaced another one, as after a reload, does not know the names
+    # of the users yet, so an ``@name`` entry is compared with the stored name.
+    return is_sender_blocked(
+        BotConfig(**channel_access_kwargs(channel)), origin["user_id"],
+        str(channel.get("platform") or name).lower(), origin.get("user_name"),
+    )
 
 
 def _outcome_text(outcome: Dict[str, Any], bot: Any) -> str:

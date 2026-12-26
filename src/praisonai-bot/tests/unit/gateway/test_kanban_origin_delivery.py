@@ -84,11 +84,11 @@ def _finish(store, task, status="done", **run):
 
 
 def test_origin_keeps_thread_and_account(store):
-    with _chat(thread_id="7", account="work", user_id="5"):
+    with _chat(thread_id="7", account="work", user_id="5", user_name="ann"):
         store.create_task({"title": "t"})
     assert _origins(store) == [{
         "channel": "telegram", "channel_id": "100", "thread_id": "7", "account": "work",
-        "user_id": "5",
+        "user_id": "5", "user_name": "ann",
     }]
 
 
@@ -277,14 +277,15 @@ def test_account_that_is_not_configured_uses_no_other_account(store):
     assert bot.sent == [] and len(store.pending_outcomes()) == 1
 
 
-def test_blocked_creator_gets_nothing(store):
-    for user in ("5", "6"):
-        with _chat(chat_id=user, user_id=user):
+@pytest.mark.parametrize("entry", ["5", "@Ann"])
+def test_blocked_creator_gets_nothing(store, entry):
+    for user, name in (("5", "ann"), ("6", "bob")):
+        with _chat(chat_id=user, user_id=user, user_name=name):
             task = store.create_task({"title": "t"})
         _finish(store, task, summary="ok")
     bot = _Bot("telegram")
     gw = _gateway(telegram=bot)
-    gw._loaded_config = {"channels": {"telegram": {"platform": "telegram", "blocklist": ["5"]}}}
+    gw._loaded_config = {"channels": {"telegram": {"platform": "telegram", "blocklist": [entry]}}}
     asyncio.run(deliver_outcomes(gw))
     assert [chat for chat, _, _ in bot.sent] == ["6"] and store.pending_outcomes() == []
 
