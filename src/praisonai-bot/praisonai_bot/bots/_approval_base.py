@@ -238,13 +238,14 @@ async def classify_with_llm(
         modified = result.get("modified_args") or {}
         removed = result.get("removed_args") or []
         removed = [removed] if isinstance(removed, str) else list(removed)
-        # "without recursive" means off, also for a tool where on is the default.
-        modified.update({name: False for name in removed if arguments.get(name) is True})
+        unclear = [name for name in removed if name not in arguments or name in modified]
+        if unclear:
+            return {"approved": False, "reason": f"Unclear what to do with {unclear}: {text}", "modified_args": {}}
         return {
             "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
             "modified_args": modified,
-            "removed_args": [name for name in removed if arguments.get(name) is not True],
+            "removed_args": removed,
         }
     except Exception as e:
         logger.warning(f"LLM approval classification failed: {e}")

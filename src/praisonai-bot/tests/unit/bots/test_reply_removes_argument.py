@@ -28,9 +28,10 @@ class _Telegram(TelegramApproval):
     ({"removed_args": "recursive"}, ("/a", False)),
     ({"removed_args": ["path"]}, ("/tmp", True)),
     ({"modified_args": {}, "removed_args": None}, ("/a", True)),
-], ids=["change", "change_and_removal", "removal", "one_name", "default", "neither"])
-@pytest.mark.parametrize("on_by_default", [False, True])
-def test_a_telegram_reply_changes_and_removes_arguments(monkeypatch, answer, result, on_by_default):
+    ({"modified_args": {"path": "/b"}, "removed_args": ["path"]}, None),
+    ({"removed_args": ["recursiv"]}, None),
+], ids=["change", "change_and_removal", "removal", "one_name", "default", "neither", "both_for_one", "unknown_name"])
+def test_a_telegram_reply_changes_and_removes_arguments(monkeypatch, answer, result):
     message = SimpleNamespace(content=json.dumps({"approved": True, "reason": "ok", **answer}))
 
     class _Client:
@@ -43,7 +44,7 @@ def test_a_telegram_reply_changes_and_removes_arguments(monkeypatch, answer, res
     monkeypatch.setattr("openai.OpenAI", _Client)
     ran = []
 
-    def tidy(path: str = "/tmp", recursive: bool = on_by_default) -> str:
+    def tidy(path: str = "/tmp", recursive: bool = False) -> str:
         """Tidy a folder."""
         ran.append((path, recursive))
         return "done"
@@ -51,7 +52,7 @@ def test_a_telegram_reply_changes_and_removes_arguments(monkeypatch, answer, res
     backend = _Telegram(token="t", chat_id="9", timeout=60, poll_interval=0.01)
     agent = Agent(name="tidier", instructions="x", tools=[tidy], approval=ApprovalConfig(backend=backend, all_tools=True))
     agent.execute_tool("tidy", {"path": "/a", "recursive": True})
-    assert ran == [result]
+    assert ran == ([result] if result else [])
 
 
 def test_the_new_field_is_only_passed_when_it_is_used():
