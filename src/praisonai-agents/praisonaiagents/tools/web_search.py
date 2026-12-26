@@ -516,6 +516,11 @@ def search_web(
     logger.error(f"search_web: All providers failed - {error_summary}")
     return [{"error": f"All search providers failed: {error_summary}"}]
 
+
+# Second name of the tool, see TOOL_MAPPINGS.
+web_search = search_web
+
+
 def get_available_providers() -> List[Dict[str, Any]]:
     """Get list of available search providers and their status.
     

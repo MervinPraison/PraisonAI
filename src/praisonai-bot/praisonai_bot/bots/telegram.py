@@ -159,28 +159,11 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._command_handlers: Dict[str, Callable] = {}
         self._started_at: Optional[float] = None
         
-        # Create run control if busy mode is configured
-        run_control = None
-        if hasattr(self.config, 'busy_mode') and self.config.busy_mode != "queue":
-            try:
-                from ._run_control import (
-                    SessionRunControl,
-                    make_approval_supersede_callback,
-                )
-                run_control = SessionRunControl(
-                    busy_mode=self.config.busy_mode,
-                    busy_ack_template=getattr(self.config, 'busy_ack', "⏳ {action} — will be considered next"),
-                    on_supersede=make_approval_supersede_callback(),
-                )
-            except ImportError:
-                logger.warning("Run control not available, falling back to basic session management")
-        
         # Use helper to build session manager
         from ._session import build_session_manager
         self._session: BotSessionManager = build_session_manager(
-            self.config, 
+            self.config,
             platform="telegram",
-            run_control=run_control
         )
         self._debouncer: InboundDebouncer = InboundDebouncer(
             debounce_ms=self.config.debounce_ms,
@@ -817,6 +800,15 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     _record_passive_group_message(self, passive[0])
                 return
 
+            def supersede():
+                # This message waits for earlier turns before it reaches ``chat()``.
+                if self._agent and not message.is_command:
+                    self._session.supersede_run(
+                        message.sender.user_id if message.sender else "unknown",
+                        str(update.message.chat_id or ""),
+                        str(update.message.message_id), message.content,
+                    )
+
             grouped = None
             if self._message_handlers:
                 # Handlers and turn stay one step, as before. A burst is one
@@ -841,6 +833,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     if batch is None:
                         return
                     grouped = list(batch.items)
+                supersede()
                 await place.reached()
             for handled in grouped or ():
                 for handler in self._message_handlers:
@@ -955,6 +948,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     # Control/empty/media-bearing message: never held in the
                     # debounce window, dispatch as its own turn.
 
+                    supersede()
                     await place.reached()
 
                     # Check if streaming is enabled and configured
