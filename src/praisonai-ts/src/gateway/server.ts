@@ -57,6 +57,8 @@ export interface WebSocketGatewayOptions {
    * What other clients may do in a session. `'private'` (default): nothing. `'read_only'`: watch.
    * `'shared'`: watch, or write too when they say `hello` with `role: 'member'` and their token has
    * `read` and `write`. A member may stop an answer; the session stays with who started it.
+   * People are told apart by their tokens, so give each one of its own in `authScopes`: with one
+   * `authToken` for all, everybody counts as who started the session.
    */
   sessionVisibility?: 'private' | 'read_only' | 'shared';
   /** Seconds a tool waits for an operator's approval before it is refused. Default: 120. */
@@ -636,7 +638,7 @@ export class WebSocketGateway {
     // Without this a client that missed much would be dropped, and again each time it comes back.
     client.caughtUp = Infinity;
     for (const event of session.events) {
-      if (event.cursor <= since || (session.members && !wantsFrame(client, event))) continue;
+      if (event.cursor <= since) continue;
       const { type, data = event, source = agentId } = event;
       this.send(client, { type: 'replay', event: { type, data: { ...data, cursor: event.cursor }, source, target: client.id } });
     }
@@ -666,7 +668,7 @@ export class WebSocketGateway {
     if (session.members) {
       const text = JSON.stringify(sent);
       for (const client of [session.client, ...session.members.clients(), ...session.viewers]) {
-        if (client && wantsFrame(client, sent)) this.send(client, sent, text);
+        if (client) this.send(client, sent, text);
       }
       return;
     }
@@ -704,7 +706,8 @@ export class WebSocketGateway {
     }
     if ('request_id' in id) {
       session.requests.set(key, content);
-      if (session.requests.size > KEPT_REQUESTS) session.requests.delete(session.requests.keys().next().value as string);
+      // All that can wait, so that none of it runs twice.
+      if (session.requests.size > (session.members ? 4 : 1) * KEPT_REQUESTS) session.requests.delete(session.requests.keys().next().value as string);
     }
     this.metrics.inc('messages_inbound_total', 1, { channel: 'websocket' });
     const busy = session.turn !== undefined;
@@ -805,9 +808,10 @@ export class WebSocketGateway {
 
   private stream(session: Session, type: GatewayEventType, data: Frame): void {
     const frame = { type, data: { ...data, session_id: session.id, ...(session.asked ? answers(session.asked) : {}) }, source: session.agentId };
-    if (session.members || !session.client || session.client.streaming) return this.deliver(session, frame);
-    // The owner did not ask for these, so they are not counted or kept: only viewers that did get them.
-    for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
+    if (!session.members && (!session.client || session.client.streaming)) return this.deliver(session, frame);
+    // Not all asked for these, so they are not counted or kept: nobody misses a number, and a long
+    // answer to one leaves the questions and answers that somebody else comes back for.
+    for (const client of [session.client, ...session.members?.clients() ?? [], ...session.viewers]) if (client?.streaming) this.send(client, frame);
   }
 
   /** With `all` also the messages that wait: those of `person`, or everybody's. */
@@ -845,11 +849,6 @@ function personIn(session: Session, client: Client): string | undefined {
 /** Who asked, and which request of theirs it was. */
 function answers({ requestId, sender }: Turn): Frame {
   return { ...(requestId === undefined ? {} : { request_id: requestId }), ...(sender ? { sender } : {}) };
-}
-
-/** Questions and answers are for everybody, the steps between them for who asked for them. */
-function wantsFrame(client: Client, { type }: Frame): boolean {
-  return client.streaming || type === 'response' || type === T.MESSAGE;
 }
 
 /** A team answers with one text per task; the last one is its result. */

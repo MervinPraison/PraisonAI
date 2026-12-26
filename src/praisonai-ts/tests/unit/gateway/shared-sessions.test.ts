@@ -260,6 +260,28 @@ it('keeps the requests of two members apart, also with the same id', async () =>
   expect(model.requests).toHaveLength(2);
 });
 
+it('leaves no number out for those who did not ask for the steps, and keeps what a long answer to another would push out', async () => {
+  await serve();
+  const ann = await raw('ann', {});
+  const { session_id } = ann.hello;
+  const bob = await raw('bob', { session_id, role: 'member' });
+  const cat = await connect('cat', { sessionId: session_id });
+  bob.send({ type: 'message', content: 'a', request_id: '1' });
+  for (const { next } of [ann, bob]) await next(final('heard a'));
+  await until(() => cat.frames.find((frame) => frame.type === 'token_stream'));
+  for (const { frames } of [ann, bob, cat]) expect(frames.filter((frame) => frame.cursor && frame.type !== 'hello_ok').map((frame) => frame.cursor)).toEqual([1, 2]);
+
+  bob.socket.close();
+  const session = gateway['sessions'].get(session_id)!;
+  for (let i = 0; i < 1100; i++) gateway['stream'](session, 'token_stream' as any, { content: 'x' });
+  ann.send({ type: 'message', content: 'b' });
+  await ann.next(final('heard a and b'));
+  const back = await raw('bob', { session_id, role: 'member', member_key: bob.hello.member_key, since: 2 });
+  expect(back.hello.resync_required).toBeUndefined();
+  await until(() => back.frames.filter((frame) => frame.type === 'replay').length === 2);
+  expect(back.frames.filter((frame) => frame.type === 'replay').map(({ event }) => event.data.content)).toEqual(['b', 'heard a and b']);
+});
+
 describe('when another window of the same person took the place in between', () => {
   const swap = async () => {
     await serve();
