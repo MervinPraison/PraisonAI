@@ -9,6 +9,8 @@ journal's ``_replay_inbound_journal`` sweep. These tests exercise the gateway's
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 from praisonai_bot.bots._dlq import OutboundDLQ
@@ -113,3 +115,101 @@ async def test_sweep_preserves_telegram_reply_at_utf16_limit(tmp_path):
 
     assert dlq.size() == 0
     assert bot.sent == [("123", text, "17", "42")]
+
+
+_KILLED_DURING_SEND = """
+import asyncio, os, sys
+from praisonai_bot.bots._dlq import OutboundDLQ
+from praisonai_bot.bots._resilience import deliver_with_retry
+
+async def send():
+    os._exit(9)
+
+asyncio.run(deliver_with_retry(
+    send, platform="slack", parked_store=OutboundDLQ(path=sys.argv[1]),
+    reply_data={"channel_id": "C1", "reply_text": "the answer"},
+))
+"""
+
+
+@pytest.mark.asyncio
+async def test_reply_of_a_killed_process_is_sent_once_with_the_note(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from praisonai_bot.bots._dlq import RECOVERED_NOTE
+
+    path = tmp_path / "outbound.sqlite"
+    killed = subprocess.run(
+        [sys.executable, "-c", _KILLED_DURING_SEND, str(path)], capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+             "PRAISONAI_HOME": str(tmp_path)},
+    )
+    assert killed.returncode == 9, killed.stderr
+    bot = _FakeBot(OutboundDLQ(path=path))
+    assert bot._outbound_dlq.size() == 1
+
+    await WebSocketGateway._replay_outbound_dlq(bot)
+    await WebSocketGateway._replay_outbound_dlq(bot)
+
+    assert bot.sent == [("C1", RECOVERED_NOTE + "the answer", None, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [True, False])
+async def test_failed_resend_through_a_real_adapter_leaves_one_row(tmp_path, raises):
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._outbound_resilience import OutboundResilienceMixin
+
+    class _Bot(OutboundResilienceMixin):
+        _outbound_platform = "slack"
+        config = SimpleNamespace(outbound_resilience=SimpleNamespace(
+            max_attempts=1, dlq_path=str(tmp_path / "outbound.sqlite")))
+
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            async def send():
+                raise ValueError  # no text, like a bare TimeoutError
+
+            try:
+                await self.deliver_outbound(
+                    send, channel_id=channel_id, reply_text=content, thread_id=thread_id, reply_to=reply_to)
+            except ValueError as e:
+                if raises:
+                    raise
+                return SimpleNamespace(metadata={"error": str(e)})  # as LinearBot does
+
+    bot = _Bot()
+    with pytest.raises(ValueError) if raises else contextlib.nullcontext():
+        await bot.send_message("C1", "the answer", thread_id="t1")
+    for attempts in (1, 2):
+        await WebSocketGateway._replay_outbound_dlq(bot)
+        (row,) = bot._outbound_dlq.list()
+        assert (row.reply_text, row.attempts) == ("the answer", attempts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hot_reload", [False, True])
+async def test_yaml_outbound_resilience_reaches_the_adapter_config(monkeypatch, tmp_path, hot_reload):
+    from praisonaiagents import Agent
+    from praisonai_bot.bots._config_schema import OutboundResilienceSchema
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    gateway = WebSocketGateway(host="127.0.0.1", port=8899)
+    gateway._agents["default"] = Agent(name="test_agent", instructions="Test")
+    configs = []
+    monkeypatch.setattr(
+        gateway, "_create_bot", lambda kind, token, agent, config, ch_cfg: configs.append(config))
+
+    for block in ({"outbound_resilience": {"enabled": False}}, {}):
+        ch_cfg = {"token": "test-token", **block}
+        if hot_reload:
+            await gateway._start_single_channel("telegram", ch_cfg)
+        else:
+            await gateway.start_channels({"telegram": ch_cfg})
+
+    disabled, default = configs
+    assert isinstance(disabled.outbound_resilience, OutboundResilienceSchema)
+    assert disabled.outbound_resilience.enabled is False
+    assert not hasattr(default, "outbound_resilience")
