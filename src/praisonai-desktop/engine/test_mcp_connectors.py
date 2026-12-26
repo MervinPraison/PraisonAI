@@ -350,6 +350,12 @@ class ConnectorChat(_EngineCase):
         code, _ = self.call("/connectors/add", {"id": connector})
         self.assertEqual(code, 200)
 
+    def wait_until(self, done):
+        deadline = time.monotonic() + 5
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(done())
+
     def tools(self, session="s", tools=True):
         offered = server._get_agent(session, tools=tools).tools or []
         names = [fn.__name__ for fn in offered]
@@ -377,6 +383,7 @@ class ConnectorChat(_EngineCase):
         self.assertTrue(client.tools[0].definition["function"]["parameters"])
         self.assertEqual(self.external, {"deepwiki_search"})
         self.assertIs(tool.idempotent, False, "the core would repeat a timed-out write")
+        self.assertEqual(client.tools[0].timeout, 60, "10 seconds is for opening, not for a call")
 
     def test_a_client_is_opened_once_and_the_agent_is_kept(self):
         self.add()
@@ -469,9 +476,26 @@ class ConnectorChat(_EngineCase):
         # Reachable again: the same chat gets the tools without a visit to Settings.
         _FakeMCP.error = None
         server._CONNECTOR_CLIENTS["deepwiki"]["retry_at"] = 0
+        self.tools()                                    # tries again in the background
+        self.wait_until(lambda: "client" in server._CONNECTOR_CLIENTS["deepwiki"])
         self.assertIn("deepwiki_search", self.tools())
         _, status = self.call("/connectors/status")
         self.assertEqual(status["connectors"][0]["state"], "connected")
+
+    def test_a_connector_that_stays_down_delays_only_one_turn(self):
+        self.add()
+        _FakeMCP.error = OSError()
+        self.tools()
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+        _FakeMCP.on_open = lambda url: answer.wait(10)
+        server._CONNECTOR_CLIENTS["deepwiki"]["retry_at"] = 0
+        started = time.monotonic()
+        self.assertEqual(list(self.tools()), BUILTINS)
+        self.assertEqual(list(self.tools("another chat")), BUILTINS)
+        self.assertLess(time.monotonic() - started, 5, "a turn waited for the retry")
+        self.wait_until(lambda: len(_FakeMCP.opened) == 2)
+        answer.set()
 
     def test_one_failing_connector_does_not_hide_another(self):
         self.add("github")

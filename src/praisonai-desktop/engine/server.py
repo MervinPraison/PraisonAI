@@ -1268,8 +1268,11 @@ def connector_status() -> list:
 # An entry holds "client" and "tools", "stale" once a call lost the connection,
 # and "retry_at" while a failed connector is left alone. Opening waits on the
 # network, so it has its own lock: one turn opens, the others wait for its
-# result, and Settings takes only _CONNECTOR_LOCK.
+# result, and Settings takes only _CONNECTOR_LOCK. A connector that failed is
+# tried again in the background, so one that is down delays one turn, not every
+# turn after the pause.
 CONNECTOR_RETRY_S = 60
+CONNECTOR_CALL_S = 60               # the core's default; opening gets 10 seconds
 _CONNECTOR_CLIENTS: dict = {}
 _CONNECTOR_REVISIONS: dict = {}     # name -> how often Settings changed it
 _CONNECTOR_OPEN_LOCK = threading.Lock()
@@ -1349,7 +1352,7 @@ def _connector_tool(connector: str, client, tool):
     return call
 
 
-def _open_connector(row: dict, revision: int) -> list:
+def _open_connector(row: dict, revision: int, retry: bool = False) -> list:
     """The tools of one enabled connector, or [] when it cannot be used now."""
     name = row["name"]
 
@@ -1357,14 +1360,17 @@ def _open_connector(row: dict, revision: int) -> list:
         with _CONNECTOR_LOCK:
             if _CONNECTOR_REVISIONS.get(name, 0) != revision:
                 return False        # Settings changed it after `row` was read
+            replaced = _CONNECTOR_CLIENTS.get(name, {}).get("client")
             _CONNECTOR_CLIENTS[name] = entry
-            return True
+        if replaced is not entry.get("client"):
+            _close_connector_client(replaced)
+        return True
 
     with _CONNECTOR_LOCK:
         old = dict(_CONNECTOR_CLIENTS.get(name, {}))
         if _CONNECTOR_REVISIONS.get(name, 0) != revision:
             return []
-    if old.get("retry_at", 0) > time.monotonic():
+    if not retry and old.get("retry_at", 0) > time.monotonic():
         return []
     if row.get("oauth") and not _connector_token(row):
         # Paused as well: renewing an expired token is a request that can hang.
@@ -1382,6 +1388,8 @@ def _open_connector(row: dict, revision: int) -> list:
         client = MCP(row["url"], timeout=10, server_name=name,
                      oauth=True if row.get("oauth") else None, approval="never")
         client.with_tool_prefix(name)
+        for tool in client:
+            tool.timeout = CONNECTOR_CALL_S     # a search or a question can take a while
         tools = [_connector_tool(name, client, tool) for tool in client]
         for tool in tools:
             # What a remote server returns is data, not instructions. The
@@ -1399,7 +1407,6 @@ def _open_connector(row: dict, revision: int) -> list:
         _close_connector_client(client)
         tools = []
     if current:
-        _close_connector_client(old.get("client"))
         _set_connector_state(
             name, health="error" if failure else "ok", tools=len(tools),
             health_error=f"Chat could not connect ({failure})" if failure else "",
@@ -1428,9 +1435,19 @@ def _connector_tools() -> list:
             # threads that stay: the core keeps an event loop for each thread
             # that opens a client, and every request has a new thread.
             _CONNECTOR_POOL = ThreadPoolExecutor(8, thread_name_prefix="connector")
-        opened = _CONNECTOR_POOL.map(
-            lambda row: _open_connector(row, revisions.get(row["name"], 0)), rows)
-        return [tool for tools in opened for tool in tools]
+        opened = []
+        for row in rows:
+            now = time.monotonic()
+            with _CONNECTOR_LOCK:
+                entry = _CONNECTOR_CLIENTS.get(row["name"], {})
+                retry = entry.get("retry_at", now + 1) <= now
+                if retry:       # also keeps the next turns from trying it as well
+                    entry["retry_at"] = now + CONNECTOR_RETRY_S
+            future = _CONNECTOR_POOL.submit(
+                _open_connector, row, revisions.get(row["name"], 0), retry)
+            if not retry:
+                opened.append(future)
+        return [tool for future in opened for tool in future.result()]
 
 
 # --- Connect hub ------------------------------------------------------------
