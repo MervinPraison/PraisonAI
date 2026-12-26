@@ -305,9 +305,12 @@ def test_code_declares_no_option_it_ignores():
 # --------------------------------------------------------------------------
 
 @pytest.fixture
-def approval_registry():
+def approval_registry(monkeypatch, tmp_path):
     from praisonaiagents.approval import get_approval_registry
 
+    # Before a backend is made: it loads the saved permissions of the user and the project.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     registry = get_approval_registry()
     before = registry._configured_backend()  # get_backend() makes one where none is set
     registry.set_backend(None)
@@ -319,9 +322,7 @@ def _tui_of(config, monkeypatch, tmp_path, tools=()):
     from praisonaiagents import Agent
 
     monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda *_a: False))
-    monkeypatch.chdir(tmp_path)
     tui = AsyncTUI(config=config)
     monkeypatch.setattr(tui, "_load_tools", lambda: list(tools))
     return tui
