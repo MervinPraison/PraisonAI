@@ -12,7 +12,8 @@ spec:
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   {{- if $persistence.enabled }}
-  # The old pod must release the volume and the bot connections first.
+  # In a rollout the old pod must release the volume and the bot connections first.
+  # This does not cover a deleted or evicted pod: see README.md.
   strategy:
     type: Recreate
   {{- end }}

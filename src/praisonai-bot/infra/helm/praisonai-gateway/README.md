@@ -102,18 +102,21 @@ persistence:
 ```
 
 A replacement pod then continues the conversations, resumes interrupted turns
-where it can and sends replies that were not delivered. A WebSocket client gets its
-session and transcript back, but the agent does not see the earlier messages of
-that session.
+where it can and sends again the replies that a channel could not deliver. Telegram
+is the exception: it does not keep a reply that failed after all its retries. A
+WebSocket client gets its session and transcript back, but the agent does not see
+the earlier messages of that session.
 
 - This gives restart on another node, if the storage can move there. It does not
   give several active replicas: the chart refuses to render with `replicaCount`
   above 1 or `autoscaling.enabled`, and an upgrade stops the old pod before it
   starts the new one, so the gateway is away for that time.
 - After `kubectl delete pod` or an eviction, Kubernetes may start the new pod while
-  the old one still stops. If your storage supports it, set
-  `persistence.accessModes` to `[ReadWriteOncePod]` so that the new pod waits. Choose
-  this before you first enable persistence: a claim's access modes cannot change.
+  the old one still stops. `ReadWriteOnce` keeps out other nodes, not a second pod on
+  the same node. Two gateways on one state folder can send replies twice and mark
+  running work as lost. If your storage supports it, set `persistence.accessModes` to
+  `[ReadWriteOncePod]` so that the new pod waits. Choose this before you first enable
+  persistence: a claim's access modes cannot change.
 - The official image runs as root. For another user, set `persistence.mountPath`
   to the `.praisonai` folder in that user's home, and `podSecurityContext.fsGroup`
   so that the user can write to the volume.
