@@ -1075,13 +1075,18 @@ You are a professional research analyst. When conducting research:
                 raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
             return seconds
 
-        def get_result() -> Any:
-            interaction = self.gemini_client.interactions.get(interaction_id, timeout=remaining())
-            remaining()
-            return interaction
+        interactions = self.gemini_client.interactions
+        # Legacy google-genai retries each GET with the full timeout. Its
+        # resource exposes with_options only on the backing client. The copy
+        # shares the transport but loses Vertex project and location settings.
+        if type(interactions).__module__.startswith("google.genai._interactions."):
+            client = getattr(interactions, "_client", None)
+            if hasattr(client, "with_options") and not getattr(client, "_is_vertex", False):
+                interactions = client.with_options(max_retries=0).interactions
 
         # A resumed stream can end without a completion event or an exception.
         max_retries = 3
+        saw_completion = False
         for retry_count in range(1, max_retries + 1):
             time.sleep(min(2, remaining()))
             get_params = {"id": interaction_id, "stream": True, "timeout": remaining()}
@@ -1090,7 +1095,7 @@ You are a professional research analyst. When conducting research:
 
             resume_stream = None
             try:
-                resume_stream = self.gemini_client.interactions.get(**get_params)
+                resume_stream = interactions.get(**get_params)
                 
                 for chunk in resume_stream:
                     remaining()
@@ -1115,15 +1120,9 @@ You are a professional research analyst. When conducting research:
                                         print(f"💭 {thought}", flush=True)
                     
                     if chunk.event_type == "interaction.complete":
-                        final_interaction = get_result()
-                        if self.verbose:
-                            print("\n\n✅ Research Complete (resumed)")
-                        return self._parse_gemini_response(
-                            final_interaction,
-                            fallback_text=accumulated_text,
-                            fallback_reasoning=reasoning_steps
-                        )
-                
+                        saw_completion = True
+                        break
+
             except Exception as e:
                 remaining()
                 if self.verbose:
@@ -1131,15 +1130,28 @@ You are a professional research analyst. When conducting research:
                     print(f"\n⚠️ Retry {retry_count}/{max_retries} failed: {redact_outbound(str(e))}")
             finally:
                 if hasattr(resume_stream, "close"):
-                    resume_stream.close()
-        
-        # Final fallback: poll for completion
-        if self.verbose:
+                    try:
+                        resume_stream.close()
+                    except Exception as exc:
+                        self.logger.warning("Failed to close Gemini recovery stream: %s", type(exc).__name__)
+            if saw_completion:
+                break
+
+        # A completion event can precede the final status returned by GET.
+        if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
-        
+
         while True:
-            interaction = get_result()
+            timeout = remaining()
+            try:
+                interaction = interactions.get(interaction_id, timeout=timeout)
+            except Exception:
+                remaining()
+                raise
+            remaining()
             if interaction.status == "completed":
+                if self.verbose and saw_completion:
+                    print("\n\n✅ Research Complete (resumed)")
                 return self._parse_gemini_response(
                     interaction,
                     fallback_text=accumulated_text,

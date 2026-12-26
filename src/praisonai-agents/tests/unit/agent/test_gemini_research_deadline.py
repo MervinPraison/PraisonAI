@@ -74,7 +74,8 @@ def test_retries_and_fallback_polling_share_the_deadline(dropped_stream, raises)
     assert [call.kwargs["timeout"] for call in calls] == [6, 4, 2, 2]
 
 
-def test_resumed_stream_cannot_keep_the_request_alive_past_the_deadline(dropped_stream):
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_resumed_stream_cannot_keep_the_request_alive_past_the_deadline(dropped_stream, close_fails):
     agent, interactions, clock = dropped_stream
 
     closed = False
@@ -86,6 +87,8 @@ def test_resumed_stream_cannot_keep_the_request_alive_past_the_deadline(dropped_
             yield SimpleNamespace(event_type="interaction.complete")
         finally:
             closed = True
+            if close_fails:
+                raise OSError("close failed")
 
     interactions.get.return_value = events()
     with pytest.raises(TimeoutError):
@@ -110,3 +113,79 @@ def test_recovery_uses_the_latest_cursor_and_keeps_the_report(dropped_stream):
     assert result.interaction_id == "i1"
     calls = interactions.get.call_args_list
     assert [call.kwargs["last_event_id"] for call in calls[:3]] == ["e1", "e2", "e2"]
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_resumed_completion_propagates_terminal_status(dropped_stream, status):
+    agent, interactions, _ = dropped_stream
+    interactions.get.side_effect = [
+        [SimpleNamespace(event_type="interaction.complete")],
+        SimpleNamespace(id="i1", status=status),
+    ]
+
+    with pytest.raises(RuntimeError, match=status):
+        agent.research("question")
+    assert interactions.get.call_count == 2
+
+
+def test_resumed_completion_polls_stale_status_even_if_close_fails(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    agent.poll_interval = 1
+
+    class Stream:
+        def __iter__(self):
+            yield SimpleNamespace(event_type="interaction.complete")
+
+        def close(self):
+            raise OSError("close failed")
+
+    interactions.get.side_effect = [
+        Stream(),
+        SimpleNamespace(id="i1", status="in_progress"),
+        SimpleNamespace(id="i1", status="completed", outputs=[SimpleNamespace(text="full report")]),
+    ]
+
+    result = agent.research("question")
+
+    assert result.report == "full report"
+    assert clock.now == 3
+
+
+@pytest.mark.parametrize("delay", [0, 2])
+def test_poll_errors_only_become_timeouts_at_the_deadline(dropped_stream, delay):
+    agent, interactions, clock = dropped_stream
+
+    def get(id, *, stream=False, **kwargs):
+        if stream:
+            return []
+        clock.sleep(delay)
+        raise ConnectionError("failed GET")
+
+    interactions.get.side_effect = get
+    expected, message = (TimeoutError, "8s") if delay else (ConnectionError, "failed GET")
+    with pytest.raises(expected, match=message):
+        agent.research("question")
+
+
+def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatch):
+    genai = pytest.importorskip("google.genai")
+    pytest.importorskip("google.genai._interactions")
+    import httpx
+
+    agent, interactions, clock = dropped_stream
+    requests = []
+
+    def stalled(request):
+        requests.append(request)
+        clock.sleep(request.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("no response headers", request=request)
+
+    options = {"client_args": {"transport": httpx.MockTransport(stalled)}}
+    with genai.Client(api_key="test-key", http_options=options) as client:
+        monkeypatch.setattr(client.interactions, "create", interactions.create)
+        agent._gemini_client = client
+        with pytest.raises(TimeoutError, match="8s"):
+            agent.research("question")
+
+    assert len(requests) == 1
+    assert clock.now == 8
