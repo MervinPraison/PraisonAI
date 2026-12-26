@@ -9,7 +9,7 @@ import threading
 import time as _time
 from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
-from praisonaiagents.session.provenance import wrap_inter_agent
+from praisonaiagents.session.provenance import JOB_TURN_NOTE, wrap_inter_agent
 from typing import Any, Callable, Dict, List, Optional
 
 logger = get_logger(__name__)
@@ -205,8 +205,7 @@ def _continue_prompt(
     head = (
         f"[Background task {job_id} {'completed' if ok else 'failed'}]\n"
         f"Task: {redact_outbound(task)[:500]}\n"
-        "The finished task started this turn, not a user message. Continue the "
-        "work it was for and tell the user the outcome.\n"
+        f"{JOB_TURN_NOTE} Continue the work it was for and tell the user the outcome.\n"
     )
     text = redact_outbound(text)
     if len(head) + len(text) > _CONTINUE_PROMPT_LIMIT:

@@ -1186,6 +1186,10 @@ class MemoryMixin:
         if not self._auto_memory or not self._memory_instance or self._memory_writes_disabled():
             return
 
+        from ..session.provenance import JOB_TURN_NOTE
+        if JOB_TURN_NOTE in str(user_message):
+            return  # a sub-agent's text states no facts about the user
+
         try:
             from ..memory.auto_memory import AutoMemory
             # Lazy-create AutoMemory wrapper on first use

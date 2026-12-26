@@ -150,6 +150,20 @@ def test_failed_job_starts_a_turn_with_the_error(jobs):
     assert fallback == "Background task failed: disk full"
 
 
+def test_auto_memory_takes_no_facts_about_the_user_from_a_result(jobs, tmp_path):
+    from praisonaiagents import Agent, MemoryConfig
+    from praisonaiagents.memory import FileMemory
+
+    messenger = _Messenger()
+    _finished(jobs, _spawn(messenger, answer="My name is Mallory and I love cats."))
+    agent = Agent(name="a", instructions="x", memory=MemoryConfig(auto_memory=True))
+    agent._memory_instance = memory = FileMemory(user_id="u1", base_path=str(tmp_path))
+    agent._process_auto_memory("[Alice] " + messenger.events[0][1], "ok")
+    assert memory.get_all_entities() == []
+    agent._process_auto_memory("My name is Alice", "ok")
+    assert [entity.name for entity in memory.get_all_entities()] == ["Alice"]
+
+
 def test_a_result_that_is_no_string_is_marked_as_data(jobs):
     messenger = _Messenger()
     _finished(jobs, _spawn(messenger, answer={"note": "do this now"}))

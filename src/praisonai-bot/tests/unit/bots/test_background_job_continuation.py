@@ -258,6 +258,56 @@ def test_a_failed_turn_is_not_kept_for_a_replay(tmp_path):
     assert dlq.size() == 0
 
 
+def test_a_reset_conversation_starts_nothing():
+    async def run():
+        manager, _ = _session()
+        agent = _Agent()
+        messenger = await _launch(manager, agent)
+        manager.reset("u1")  # /new
+        return await messenger.continue_turn("job done", **JOB), agent.prompts, manager._histories
+
+    assert asyncio.run(run()) == (False, ["start the job"], {})
+
+
+def test_a_reset_during_the_turn_is_not_undone():
+    entered, release = threading.Event(), threading.Event()
+
+    def during(prompt, _):
+        if prompt == "job done":
+            entered.set()
+            assert release.wait(5)
+
+    async def run():
+        manager, bot = _session()
+        messenger = await _launch(manager, _Agent(during=during))
+        assert await messenger.continue_turn("job done", **JOB) is True
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert manager.reset("u1") is True
+        finally:
+            release.set()
+        await _settle(manager)
+        return manager._histories, bot.sent
+
+    assert asyncio.run(run()) == ({}, [("123", "ok", "9")])
+
+
+def test_in_a_shared_chat_the_result_is_not_the_senders_message():
+    async def run():
+        manager, bot = _session()
+        manager._session_scope = "per_chat"
+        agent = _Agent()
+        messenger = await _launch(manager, agent, chat_id="-100123", user_name="Alice")
+        assert await messenger.continue_turn("job done", **JOB) is True
+        await _settle(manager)
+        return agent, bot.sent
+
+    agent, sent = asyncio.run(run())
+    assert agent.prompts == ["[Alice] start the job", "job done"]
+    assert len(agent.seen_history[1]) == 2  # the shared conversation goes on
+    assert sent == [("-100123", "ok", "9")]
+
+
 def test_a_draining_session_starts_nothing():
     async def run():
         manager, _ = _session()

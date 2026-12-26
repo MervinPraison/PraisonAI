@@ -1896,7 +1896,11 @@ class BotSessionManager:
         if (
             self._draining
             or self._delivery_router is None  # the gateway stopped this channel
-            or any(controller.is_set() for controller in controllers)  # /stop
+            or any(  # /stop, or /new: its conversation is gone
+                controller.is_set()
+                or self._last_reset.get(controller.session_key) != controller.last_reset
+                for controller in controllers
+            )
             or context.get(_JOB_TURNS, 0) >= _MAX_JOB_TURNS
             or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
         ):
@@ -2146,8 +2150,10 @@ class BotSessionManager:
                 }
                 # Attribute each turn to its sender so the agent can follow a
                 # multi-party thread ("who said what"). Only applied in the
-                # shared per_chat session; per_user content is untouched.
-                prompt = self._attribute(prompt, user_name or user_id)
+                # shared per_chat session; per_user content is untouched. The
+                # result of a background job is nobody's message.
+                if not job_turn:
+                    prompt = self._attribute(prompt, user_name or user_id)
 
         # Temporal grounding (Issue #2834): stamp each inbound turn with its real
         # arrival time so the always-on agent has a clock. Applied to both DM
@@ -2504,6 +2510,8 @@ class BotSessionManager:
 
                             controller = InterruptController() if InterruptController else None
                             if controller:
+                                controller.session_key = _inflight_key
+                                controller.last_reset = self._last_reset.get(_inflight_key)
                                 run_controllers.append(controller)
                                 self._active_runs[storage_key] = controller
                                 self._run_origins[id(controller)] = (
@@ -2854,14 +2862,20 @@ class BotSessionManager:
                     # current context so the turn-local profile scope (Issue
                     # #4341) reaches ``_storage_key`` on the executor thread —
                     # otherwise the save would land in the unscoped key.
-                    _save_ctx = contextvars.copy_context()
-                    await loop.run_in_executor(
-                        None,
-                        partial(
-                            _save_ctx.run,
-                            partial(self._save_history, user_id, updated_history, **route),
-                        ),
-                    )
+                    # An adapter keeps ``/new`` behind the turns of messages, but not
+                    # behind a job's turn: do not bring back what it cleared.
+                    if not (
+                        job_turn and controller
+                        and self._last_reset.get(_inflight_key) != controller.last_reset
+                    ):
+                        _save_ctx = contextvars.copy_context()
+                        await loop.run_in_executor(
+                            None,
+                            partial(
+                                _save_ctx.run,
+                                partial(self._save_history, user_id, updated_history, **route),
+                            ),
+                        )
 
                     # Normalise an agent-emitted presentation (if any) into
                     # (text, presentation). Agents/hooks may return a plain str
