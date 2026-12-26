@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS task_runs (
     started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     ended_at TIMESTAMP,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+-- The chat a task was made in, and the last outcome sent to it. Python's gateway writes it.
+CREATE TABLE IF NOT EXISTS task_origins (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  origin TEXT NOT NULL,  -- JSON blob
+  notified TEXT  -- outcome key of the last message
 );`;
 
 const INDEXES = `

@@ -184,7 +184,7 @@ with board._get_connection() as conn:
   it('the tables are the same', async () => {
     await board.listTasks();
     const mine = inPython(file, schema);
-    expect(Object.keys(mine)).toHaveLength(15); // with sqlite_sequence
+    expect(Object.keys(mine)).toHaveLength(16); // with sqlite_sequence
     expect(mine).toEqual(inPython(join(dir, 'python.db'), schema));
   });
 
