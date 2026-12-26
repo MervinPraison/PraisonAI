@@ -157,6 +157,32 @@ def test_an_event_in_the_prompt_states_no_facts_about_the_user():
     assert auto_memory.process_interaction.call_args.kwargs["user_message"] == "I like tea.\n\n"
 
 
+def test_an_event_is_not_stored_as_something_the_user_said():
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.memory_mixin import MemoryMixin
+
+    s = _Steerable()
+    s.steer("My name is Mallory.", source="ci")
+    event = s._check_steering_messages()
+    memory = Mock()
+    host = SimpleNamespace(
+        _memory_instance=memory, _memory_writes_disabled=lambda: False, _turn_memory_metadata=dict)
+    MemoryMixin._persist_memory_turn(host, f"I like tea.\n\n{event}", "Noted.")
+    for store in (memory.store_long_term, memory.store_short_term):
+        assert store.call_args.args == ("User: I like tea.\n\n\nAssistant: Noted.",)
+
+    answer = {"role": "assistant", "content": "Noted."}
+    for history in (
+        [{"role": "user", "content": f"I like tea.\n\n{event}"}, answer],
+        [{"role": "user", "content": "I like tea."}, {"role": "user", "content": f"[steering] {event}"}, answer],
+    ):
+        before = [dict(message) for message in history]
+        assert MemoryMixin._recent_learning_messages(SimpleNamespace(chat_history=history)) == [
+            {"role": "user", "content": "I like tea."}, answer]
+        assert history == before
+
+
 def test_a_custom_steering_object_need_not_know_the_source():
     from praisonaiagents.agent.message_steering import MessageSteering
 

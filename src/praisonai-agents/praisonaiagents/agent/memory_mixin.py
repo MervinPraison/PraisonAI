@@ -1242,7 +1242,9 @@ class MemoryMixin:
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)
         if long_store is None and short_store is None:
             return
-        text = f"User: {user_message}\nAssistant: {assistant_response}"
+        from .message_steering import without_external_events
+        # Outside events in the prompt are not what the user said: keep them out of the store.
+        text = f"User: {without_external_events(str(user_message))}\nAssistant: {assistant_response}"
         metadata = self._turn_memory_metadata()
 
         def _do_store():
@@ -1279,11 +1281,19 @@ class MemoryMixin:
             _do_store()
 
     def _recent_learning_messages(self):
-        """The user's message and the final answer, without the tool traffic between."""
+        """The user's message and the final answer, without the tool traffic and outside events between."""
+        from .message_steering import without_external_events
         recent = []
         for message in reversed(self.chat_history):
             if message.get("role") == "tool" or message.get("tool_calls"):
                 continue
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, str):
+                own = without_external_events(content)
+                if own != content:
+                    if own.strip() in ("", "[steering]"):
+                        continue
+                    message = {**message, "content": own.strip()}
             recent.append(message)
             if len(recent) == 2:
                 break
