@@ -8772,9 +8772,10 @@ class WebSocketGateway:
                 channel,
             )
             return VoicePost(rest=text)
-        gate = getattr(bot, "fire_message_sending", None)
+        gate = getattr(bot, "afire_message_sending", None) or getattr(bot, "fire_message_sending", None)
         if callable(gate):
-            result = gate(chat_id, text) or {}
+            result = gate(chat_id, text)
+            result = (await result if inspect.isawaitable(result) else result) or {}
             if result.get("cancel"):
                 return VoicePost()
             text = result.get("content", text)
@@ -13496,7 +13497,7 @@ class WebSocketGateway:
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
-                    send_result = bot.fire_message_sending(
+                    send_result = await bot.afire_message_sending(
                         str(chat_id), str(response), reply_to=str(update.message.message_id)
                     )
                     if send_result["cancel"]:
@@ -13534,9 +13535,9 @@ class WebSocketGateway:
                     if ack_ctx:
                         await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     return
-                if streamer is not None:
-                    bot.fire_message_sent(str(chat_id), response)
                 unanswered.pop(id(update), None)
+                if streamer is not None:
+                    await bot.afire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -13606,13 +13607,15 @@ class WebSocketGateway:
             await update.message.reply_text(bot._format_help())
 
         # Register handlers
-        app.add_handler(CommandHandler("status", handle_status))
+        app.add_handler(CommandHandler("status", handle_status, block=False))
         # Non-blocking so an agent turn awaiting tool approval does not stall
         # PTB's sequential dispatch of the button tap that resolves it (#6032);
         # ``turn_lock`` still runs turns and resets one at a time, in order.
+        # The other commands do not hold up the updates behind them either: those
+        # would be lost if a shutdown began while a command waits for its hook.
         app.add_handler(CommandHandler("new", handle_new, block=False))
-        app.add_handler(CommandHandler("help", handle_help))
-        app.add_handler(CommandHandler("stop", handle_stop))
+        app.add_handler(CommandHandler("help", handle_help, block=False))
+        app.add_handler(CommandHandler("stop", handle_stop, block=False))
         # Stickers share the non-blocking text turn handler.
         app.add_handler(MessageHandler(
             (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,

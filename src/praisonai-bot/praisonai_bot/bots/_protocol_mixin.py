@@ -8,9 +8,15 @@ MessageHookMixin — fire MESSAGE_RECEIVED / MESSAGE_SENDING / MESSAGE_SENT hook
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 import os
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
@@ -21,6 +27,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MAX_SENT_MESSAGES = 1_024
+
+# One thread for each event loop: message hooks run one at a time, as they did on the loop.
+_HOOK_THREADS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Set while a message hook runs. A message that the hook sends must not wait for the hook to end.
+_IN_MESSAGE_HOOK: contextvars.ContextVar[bool] = contextvars.ContextVar("in_message_hook", default=False)
 
 
 class ChatAdapterMixin:
@@ -495,6 +506,73 @@ class MessageHookMixin:
         self._bot_loop_guard = guard
         return guard
 
+    async def _fire_off_loop(self, event: str, *args: Any, **kwargs: Any) -> Any:
+        """Call ``fire_<event>()`` without holding up the event loop."""
+        fire = getattr(self, f"fire_{event}")
+        registry = getattr(self._get_hook_runner(), "registry", None)
+        loop = asyncio.get_running_loop()
+        thread = _HOOK_THREADS.get(loop)
+        if (
+            registry is None or not registry.has_hooks(event)
+            or (thread is None and _IN_MESSAGE_HOOK.get())  # already on a thread for hooks
+            # An adapter's own version may use the loop, and is called as before.
+            or getattr(fire, "__func__", None) is not getattr(MessageHookMixin, f"fire_{event}")
+        ):
+            return fire(*args, **kwargs)
+        if thread is None:
+            thread = _HOOK_THREADS[loop] = ThreadPoolExecutor(1, thread_name_prefix="message-hooks")
+        elif _IN_MESSAGE_HOOK.get():
+            thread = ThreadPoolExecutor(1)  # a hook sends this message, and may wait for it
+        context = contextvars.copy_context()
+        context.run(_IN_MESSAGE_HOOK.set, True)
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        with getattr(session, "sending", nullcontext)():  # a shutdown waits for it
+            # In a loop of its own: there, a time limit also ends the wait for a hook that blocks.
+            return await loop.run_in_executor(
+                thread, lambda: context.run(asyncio.run, self._fire_off_loop(event, *args, **kwargs)))
+
+    async def afire_message_received(self, message: Any) -> Dict[str, Any]:
+        """:meth:`fire_message_received` for async code: slow hooks do not hold up the event loop."""
+        from ._debounce import should_debounce_inbound
+        from ._session import clear_routed_turn
+
+        clear_routed_turn()  # here too: the hooks run in a copy of the context
+        window = (getattr(getattr(self, "_debouncer", None), "_debounce_s", 0)
+                  or getattr(getattr(self, "_album", None), "_window_s", 0))
+        # Messages that the window may join go on together, when none of their hooks waits any more.
+        key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
+               getattr(message, "thread_id", None))
+        bursts = self.__dict__.setdefault("_inbound_hooks", {})
+        if not window or not should_debounce_inbound(message.content or ""):
+            bursts.pop(key, None)  # a command does not wait for later messages, and ends the burst
+            return await self._fire_off_loop("message_received", message)
+        burst = bursts.setdefault(key, SimpleNamespace(hooks=0, joined=False, done=asyncio.Event()))
+        burst.hooks += 1
+        try:
+            result = await self._fire_off_loop("message_received", message)
+        finally:
+            burst.hooks -= 1
+            if not burst.hooks:
+                burst.done.set()
+                if bursts.get(key) is burst:
+                    del bursts[key]
+        if burst.hooks:
+            burst.joined = True
+            await burst.done.wait()
+        elif burst.joined:
+            await asyncio.sleep(0)  # the earlier messages go first
+        return result
+
+    async def afire_message_sending(
+        self, channel_id: str, content: str, reply_to: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """:meth:`fire_message_sending` for async code: slow hooks do not hold up the event loop."""
+        return await self._fire_off_loop("message_sending", channel_id, content, reply_to=reply_to)
+
+    async def afire_message_sent(self, channel_id: str, content: str, message_id: str = "") -> None:
+        """:meth:`fire_message_sent` for async code: slow hooks do not hold up the event loop."""
+        await self._fire_off_loop("message_sent", channel_id, content, message_id)
+
     @staticmethod
     def _run_hooks_blocking(runner: Any, event: Any, event_input: Any) -> List[Any]:
         """Execute hooks and return their results, safe from any context.
@@ -508,8 +586,6 @@ class MessageHookMixin:
         thread (its own loop) so the blocking/redaction decision is always
         available synchronously. Outside a loop we use the fast ``execute_sync``.
         """
-        import asyncio
-
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -527,7 +603,7 @@ class MessageHookMixin:
             return asyncio.run(runner.execute(event, event_input))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(_run).result()
+            return pool.submit(contextvars.copy_context().run, _run).result()
 
     @staticmethod
     def _extract_modified_content(hook_results: List[Any]) -> Optional[str]:

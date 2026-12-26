@@ -780,6 +780,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # turn runs with ``block=False``: /stop, /status and approval taps are
         # answered while it works. Turns, and commands that change the
         # conversation, still run one at a time in the order they arrived.
+        # Every command runs so: a shutdown then knows each message that waits.
         order = ArrivalOrder()
         bursts = 0  # a command or a file ends the burst a text may join
 
@@ -1013,7 +1014,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             presentation = self._session.pop_last_presentation(user_id)
 
                             # Apply message hooks to final response (same as non-streaming path)
-                            send_result = self.fire_message_sending(
+                            send_result = await self.afire_message_sending(
                                 str(update.message.chat_id), str(response),
                                 reply_to=str(update.message.message_id),
                             )
@@ -1083,7 +1084,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                 logger.debug("presentation render skipped: %s", e)
 
                             # Fire sent hooks
-                            self.fire_message_sent(
+                            self._unanswered.pop(id(update), None)
+                            await self.afire_message_sent(
                                 str(update.message.chat_id), send_result["content"],
                             )
                             
@@ -1131,7 +1133,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         presentation = self._session.pop_last_presentation(user_id)
 
                         # Normal send flow for non-streaming
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             str(update.message.chat_id), str(response),
                             reply_to=str(update.message.message_id),
                         )
@@ -1161,10 +1163,10 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                 )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
-                        self.fire_message_sent(
+                        self._unanswered.pop(id(update), None)
+                        await self.afire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
-                    self._unanswered.pop(id(update), None)
                     # Done reaction
                     if ack_ctx:
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -1247,7 +1249,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         # media/long-response handling all apply (not a bare
                         # reply_text). Pop any agent-attached presentation first.
                         presentation = self._session.pop_last_presentation(user_id)
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             str(update.message.chat_id), str(response),
                             reply_to=str(update.message.message_id),
                         )
@@ -1266,7 +1268,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                 )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
-                        self.fire_message_sent(
+                        self._unanswered.pop(id(update), None)
+                        await self.afire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
                     except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -1588,30 +1591,30 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             response = _automations.create_from_blueprint(name, args)
             await update.message.reply_text(response)
 
-        self._application.add_handler(CommandHandler("status", handle_status))
+        self._application.add_handler(CommandHandler("status", handle_status, block=False))
         self._application.add_handler(CommandHandler("new", in_turn_order(handle_new), block=False))
-        self._application.add_handler(CommandHandler("help", handle_help))
-        self._application.add_handler(CommandHandler("stop", handle_stop))
-        self._application.add_handler(CommandHandler("whoami", handle_whoami))
+        self._application.add_handler(CommandHandler("help", handle_help, block=False))
+        self._application.add_handler(CommandHandler("stop", handle_stop, block=False))
+        self._application.add_handler(CommandHandler("whoami", handle_whoami, block=False))
         self._application.add_handler(CommandHandler("model", in_turn_order(handle_model), block=False))
-        self._application.add_handler(CommandHandler("usage", handle_usage))
+        self._application.add_handler(CommandHandler("usage", handle_usage, block=False))
         self._application.add_handler(CommandHandler("compress", in_turn_order(handle_compress), block=False))
-        self._application.add_handler(CommandHandler("recap", handle_recap))
-        self._application.add_handler(CommandHandler("queue", handle_queue))
+        self._application.add_handler(CommandHandler("recap", handle_recap, block=False))
+        self._application.add_handler(CommandHandler("queue", handle_queue, block=False))
         self._application.add_handler(CommandHandler("learn", in_turn_order(handle_learn), block=False))
         self._application.add_handler(CommandHandler("undo", in_turn_order(handle_undo), block=False))
-        self._application.add_handler(CommandHandler("sessions", handle_sessions))
+        self._application.add_handler(CommandHandler("sessions", handle_sessions, block=False))
         self._application.add_handler(CommandHandler("resume", in_turn_order(handle_resume), block=False))
         self._application.add_handler(CommandHandler("retry", in_turn_order(handle_retry), block=False))
         self._application.add_handler(CommandHandler("reasoning", in_turn_order(handle_reasoning), block=False))
-        self._application.add_handler(CommandHandler("tasks", handle_tasks))
+        self._application.add_handler(CommandHandler("tasks", handle_tasks, block=False))
         # ``automations`` / ``blueprint`` are generic names, so let an existing
         # custom @bot.on_command handler of the same name win instead of being
         # shadowed by these built-ins (the custom loop below registers it).
         if "automations" not in self._command_handlers:
-            self._application.add_handler(CommandHandler("automations", handle_automations))
+            self._application.add_handler(CommandHandler("automations", handle_automations, block=False))
         if "blueprint" not in self._command_handlers:
-            self._application.add_handler(CommandHandler("blueprint", handle_blueprint))
+            self._application.add_handler(CommandHandler("blueprint", handle_blueprint, block=False))
         
         for command in self._command_handlers:
             self._application.add_handler(CommandHandler(command, in_turn_order(handle_command), block=False))
@@ -2871,7 +2874,14 @@ async def process_inbound_telegram_message(
     message._channel_type = "telegram"
     
     # Fire message received event (inbound gate: may drop or redact)
-    if bot.fire_message_received(message).get("drop"):
+    user, chat = message.sender, message.channel
+    if user and chat.channel_type == "dm" and is_sender_allowed(bot, user.user_id, chat.channel_id, user.username):
+        bot._unanswered[id(update)] = update.message  # told if a shutdown cuts a slow hook
+    try:
+        decision = await bot.afire_message_received(message)
+    finally:
+        bot._unanswered.pop(id(update), None)
+    if decision.get("drop"):
         logger.debug("Message dropped by MESSAGE_RECEIVED hook")
         return None
     

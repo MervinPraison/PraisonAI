@@ -357,7 +357,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 account=getattr(self.config, "account", "default"),
                 stream_callback=streamer.on_event,
             )
-            send_result = self.fire_message_sending(channel_id, str(response))
+            send_result = await self.afire_message_sending(channel_id, str(response))
             if send_result["cancel"]:
                 await streamer.abort()
                 return ""
@@ -625,7 +625,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             # Add channel type for pairing system
             bot_message._channel_type = "slack"
             
-            decision = self.fire_message_received(bot_message)
+            decision = await self.afire_message_received(bot_message)
             if decision.get("drop"):
                 logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                 return
@@ -902,7 +902,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     )
                     if streamed is not None:
                         if streamed:
-                            self.fire_message_sent(channel_id, streamed)
+                            await self.afire_message_sent(channel_id, streamed)
                             if ack_ctx and self._client:
                                 await self._ack.done(
                                     ack_ctx, react_fn=_slack_react,
@@ -919,7 +919,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     )
                     logger.info(f"Response sent: {response[:100]}...")
                     
-                    send_result = self.fire_message_sending(channel_id, str(response))
+                    send_result = await self.afire_message_sending(channel_id, str(response))
                     if send_result["cancel"]:
                         return
                     response = send_result["content"]
@@ -930,7 +930,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         channel_id, say, response, thread_ts=thread_ts,
                         inbound_was_voice=inbound_was_voice,
                     )
-                    self.fire_message_sent(channel_id, response)
+                    await self.afire_message_sent(channel_id, response)
                     
                     # Done reaction - show completion
                     if ack_ctx and self._client:
@@ -950,7 +950,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             bot_message = self._convert_event_to_message(event)
             bot_message._channel_type = "slack"
 
-            decision = self.fire_message_received(bot_message)
+            decision = await self.afire_message_received(bot_message)
             if decision.get("drop"):
                 logger.debug("@mention dropped by MESSAGE_RECEIVED hook")
                 return
@@ -1025,7 +1025,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     )
                     if streamed is not None:
                         if streamed:
-                            self.fire_message_sent(event.get("channel", ""), streamed)
+                            await self.afire_message_sent(event.get("channel", ""), streamed)
                         return
 
                     response = await self._session.chat(
@@ -1038,7 +1038,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     logger.info(f"Response sent: {response[:100]}...")
                     
                     # Check for silence
-                    send_result = self.fire_message_sending(event.get("channel", ""), str(response))
+                    send_result = await self.afire_message_sending(event.get("channel", ""), str(response))
                     if send_result.get("cancel"):
                         return
                     response = send_result.get("content", response)
