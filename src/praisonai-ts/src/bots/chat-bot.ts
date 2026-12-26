@@ -57,7 +57,7 @@ export interface ChatAction {
   id: string;
   userId: string;
   userName?: string;
-  /** Empty when the platform does not say it. */
+  /** Empty when the platform does not say it. No approval is given with such a button. */
   chatId: string;
   /** The message with the button. Empty when the platform does not say it. */
   messageId: string;

@@ -64,6 +64,6 @@ export class BotApprovals {
         return refused('The person who may approve cannot be asked.', 'The request for approval could not be asked.');
       }
     }
-    return this.desk.ask(request, { ...place, mayDecide, live });
+    return this.desk.ask(request, { ...place, from: message.userName ? `${message.userName} (${message.userId})` : message.userId, mayDecide, live });
   }
 }

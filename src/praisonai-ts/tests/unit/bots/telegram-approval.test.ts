@@ -263,6 +263,8 @@ describe('approvals of a bot', () => {
     say(1, 'go');
     const [question] = await common.questions();
     expect(question.chatId).toBe(APPROVER);
+    // It is not about something the owner wrote.
+    expect(question.text).toContain('Message from: u1 (1)');
     await press(question, question.deny);
     await waitForText('Finished.');
     expect(ran).toEqual([]);

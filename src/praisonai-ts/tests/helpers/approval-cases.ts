@@ -160,6 +160,16 @@ export function approvalCases(harness: () => ApprovalHarness): void {
     expect((await h.edits(2)).map((text) => /Tool (Approved|Denied)/.exec(text)![1]).sort()).toEqual(['Approved', 'Denied']);
   });
 
+  it('takes no press that does not say on which message it was', async () => {
+    const h = harness();
+    const decision = h.backend().requestApproval(request());
+    const [question] = await h.questions();
+    await h.press(question, question.approve, h.approver, { messageId: '' });
+    await h.press({ ...question, chatId: '' }, question.approve);
+    await h.press(question, question.deny);
+    expect(await decision).toMatchObject({ approved: false, reason: expect.stringContaining('Denied') });
+  });
+
   it('ends the question when the run is cancelled', async () => {
     const h = harness();
     setApprovalBackend(h.backend());
@@ -215,13 +225,13 @@ export function approvalCases(harness: () => ApprovalHarness): void {
 
   it('shows line breaks, backticks and hidden characters as they are', async () => {
     const h = harness();
-    const value = 'a\n```\nArguments: none\n*b* <c> &amp; @everyone\u202e\u200b\u{e0041}`';
+    const value = 'a\n```\nArguments: none\n*b* <c> &amp; @everyone\u202e\u200b\u{e0041}\u00a0`';
     void h.backend().requestApproval(request({ value }));
     const [question] = await h.questions();
     const json = question.text.slice(question.text.indexOf('{'), question.text.lastIndexOf('}') + 1);
     expect(JSON.parse(json)).toEqual({ value });
     // eslint-disable-next-line no-control-regex
-    expect(question.text).not.toMatch(/[\u202e\u200b]|\u{e0041}/u);
+    expect(question.text).not.toMatch(/[\u202e\u200b\u00a0]|\u{e0041}/u);
     expect(question.text).toContain('\\u202e');
     await h.press(question, question.deny);
     await h.edits();

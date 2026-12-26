@@ -27,6 +27,8 @@ export interface SentQuestion { chatId: string; messageId: string }
 export interface ApprovalPlace {
   chatId: string;
   threadId?: string;
+  /** Whose message led to the question. */
+  from?: string;
   mayDecide(userId: string): boolean;
   /** False once the turn that asks is over. */
   live?(): boolean;
@@ -89,7 +91,7 @@ export class ApprovalDesk {
       }
     };
     if (!live()) return Promise.resolve(refused('The run was cancelled.'));
-    const { parts, complete } = compose(this.platform, request, this.timeout);
+    const { parts, complete } = compose(this.platform, request, place.from, this.timeout);
     const buttons = [
       ...(complete ? [{ label: '✅ Approve', approve: true, data: `approve:${id}` }] : []),
       { label: '❌ Deny', approve: false, data: `deny:${id}` },
@@ -141,8 +143,7 @@ export class ApprovalDesk {
 
     // A press can overtake the answer that says which message it was.
     const sent = await one.sent.catch(() => undefined);
-    const elsewhere = !sent || (action.chatId && action.chatId !== sent.chatId) || (action.messageId && action.messageId !== sent.messageId);
-    if (elsewhere || this.open.get(id) !== one) return NOT_OPEN;
+    if (action.chatId !== sent?.chatId || action.messageId !== sent.messageId || this.open.get(id) !== one) return NOT_OPEN;
     if (!one.live()) {
       one.end('cancelled');
       return NOT_OPEN;
@@ -187,9 +188,9 @@ export class ApprovalDesk {
 
 // ---- The message ------------------------------------------------------------
 
-/** Characters that a chat hides, or that turn the direction of the text, written out. Python parity: `visible`. */
+/** Characters that a chat hides or shows as a space, or that turn the direction of the text, written out. Python parity: `visible`. */
 function visible(text: string): string {
-  return printable(text).replace(/[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/gu,
+  return printable(text).replace(/(?! )\p{Zs}|[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/gu,
     (hidden) => hidden.split('').map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
 }
 
@@ -222,12 +223,13 @@ function showArguments(args: unknown): { text: string; complete: boolean } {
 }
 
 /** The message, and whether it shows all that would run. Python parity: `format_arguments`. */
-function compose(platform: ApprovalPlatform, request: ApprovalBackendRequest, timeout: number): { parts: Part[]; complete: boolean } {
+function compose(platform: ApprovalPlatform, request: ApprovalBackendRequest, from: string | undefined, timeout: number): { parts: Part[]; complete: boolean } {
   const { text, complete } = showArguments(request.arguments);
   const [tool, agent, risk] = [line(request.toolName), line(request.agentName ?? ''), line(request.riskLevel ?? '')];
   const message = (args: string, note = '', name = tool, asks = agent): Part[] => [
     { bold: '🔒 Tool Approval Required' }, '\n\nTool: ', { code: name },
     `\nRisk: ${RISKS[risk.toLowerCase()] ?? '⚪'} ${short(risk.toUpperCase(), 20)}`, ...(asks ? [`\nAgent: ${asks}`] : []),
+    ...(from ? ['\nMessage from: ', { code: short(line(from), 200) }] : []),
     '\nArguments:\n', { block: args }, ...(note ? [`\n${note}`] : []), `\n\nTimeout: ${Math.ceil(timeout)}s`,
   ];
   const fits = (parts: Part[]) => platform.render(parts).length <= platform.limit;
