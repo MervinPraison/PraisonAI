@@ -5,7 +5,7 @@
  * Each agent has its own ID and the context is propagated to LLM calls.
  * 
  * Usage:
- *   npm install ai @ai-sdk/openai
+ *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
  *   npx tsx examples/ai-sdk/multi-agent.ts
  * 
  * Required environment variables:

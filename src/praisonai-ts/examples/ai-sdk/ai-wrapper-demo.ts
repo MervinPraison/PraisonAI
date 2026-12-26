@@ -5,7 +5,7 @@
  * These wrappers provide a stable interface over the AI SDK primitives.
  * 
  * Usage:
- *   npm install ai @ai-sdk/openai
+ *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
  *   npx tsx examples/ai-sdk/ai-wrapper-demo.ts
  */
 

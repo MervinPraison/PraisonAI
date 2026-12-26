@@ -73,8 +73,11 @@ describe('sessions and streaming', () => {
   });
 
   it('starts a session without the global `crypto`, as on Node 18', async () => {
-    const own = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
-    cleanups.push(async () => Object.defineProperty(globalThis, 'crypto', own));
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    cleanups.push(async () => {
+      if (own) Object.defineProperty(globalThis, 'crypto', own);
+      else delete (globalThis as { crypto?: unknown }).crypto;
+    });
     Object.defineProperty(globalThis, 'crypto', { value: undefined, writable: true, configurable: true });
     const { client } = await connect((await serve()).url!);
     expect((await client.listTools()).tools).toHaveLength(1);

@@ -4,7 +4,7 @@
  * Demonstrates tool calling using the AI SDK backend.
  * 
  * Usage:
- *   npm install ai @ai-sdk/openai
+ *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
  *   npx tsx examples/ai-sdk/tool-calling.ts
  * 
  * Required environment variables:
