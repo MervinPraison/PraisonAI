@@ -4,6 +4,8 @@ Unit tests for bot CLI capabilities wiring.
 Tests that BotCapabilities are correctly passed to Agent constructor.
 """
 
+import sys
+
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 
@@ -449,3 +451,328 @@ class TestUnknownUserPolicyStartupInfo:
             "WhatsApp", BotCapabilities(unknown_user_policy="allow"), False
         )
         assert "unknown_user_policy" not in out
+
+
+class TestAgentFile:
+    """`--agent FILE` builds the same agent as the `agent:` block of a bot file."""
+
+    @staticmethod
+    def _handler():
+        from praisonai_bot.cli.features.bots_cli import BotHandler
+
+        handler = BotHandler()
+        handler._build_tools = lambda capabilities: []
+        handler._resolve_tools = list
+        return handler
+
+    @staticmethod
+    def _write(tmp_path, data):
+        import yaml
+
+        path = tmp_path / "agents.yaml"
+        path.write_text(data if isinstance(data, str) else yaml.safe_dump(data))
+        return str(path)
+
+    def test_settings_that_a_file_cannot_give_are_named(self, tmp_path, caplog):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        block = {"name": "helper", "memory": True}
+        with patch("praisonaiagents.Agent") as agent_class:
+            path = self._write(tmp_path, {"agents": {"helper": block}, "max_budget": 1})
+            self._handler()._load_agent(path, BotCapabilities())
+            self._handler()._load_agent(None, BotCapabilities(), block)
+        from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
+        assert "memory" not in from_file and from_block["memory"] is True
+        assert "does not use: memory, max_budget" in caplog.text
+
+    @pytest.mark.parametrize("shape", ["mapping", "list", "single"])
+    @pytest.mark.parametrize("settings, expected", [
+        ({"model": "m1"}, {"llm": "m1"}),
+        ({"llm": "m2"}, {"llm": "m2"}),
+        ({"model": "m1", "llm": "m2"}, {"llm": "m1"}),
+        ({"model": "Auto", "llm": "m2"}, {"llm": "claude-m4"}),
+        ({"instructions": ""}, {"instructions": ""}),
+        ({"knowledge": "a.pdf"}, {"knowledge": ["a.pdf"]}),
+        ({"knowledge": ["a.pdf"]}, {"knowledge": ["a.pdf"]}),
+        ({"knowledge": True}, {"knowledge": True}),
+        ({"tools": ["search_web"]}, {"tools": ["search_web"]}),
+        ({"tools": None}, {"tools": None}),
+    ])
+    def test_file_and_block_build_the_same_agent(self, tmp_path, monkeypatch, shape, settings, expected):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        monkeypatch.setattr("praisonai_bot.bots._config_schema.resolve_model_by_provider", lambda: "claude-m4")
+        monkeypatch.setattr("praisonai_bot._code_bridge.code_available", lambda: True)
+        block = {"name": "helper", "instructions": "Help the shop.", **settings}
+        data = {
+            "mapping": {"agents": {"helper": block}},
+            "list": {"agents": [block]},
+            "single": block,
+        }[shape]
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(self._write(tmp_path, data), BotCapabilities())
+            self._handler()._load_agent(None, BotCapabilities(), block)
+        from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
+        wanted = {"name": "helper", "instructions": "Help the shop.", "tools": None, **expected}
+        assert from_file == from_block == wanted
+
+    def test_variables_in_the_file_are_filled_in_without_praisonai_code(self, tmp_path, monkeypatch):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        monkeypatch.setenv("BOT_MODEL", "m3")
+        monkeypatch.setitem(sys.modules, "praisonai_code", None)
+        with patch("praisonaiagents.Agent") as agent_class:
+            path = self._write(tmp_path, {"model": "${BOT_MODEL}", "instructions": "Say ${UNSET_WORD}"})
+            self._handler()._load_agent(path, BotCapabilities())
+            self._handler()._load_agent(None, BotCapabilities(), {"model": "auto"})
+        kwargs = agent_class.call_args_list[0].kwargs
+        assert (kwargs["llm"], kwargs["instructions"]) == ("m3", "Say ${UNSET_WORD}")
+        assert "llm" not in agent_class.call_args.kwargs  # the core picks the default
+
+    def test_the_first_agent_gets_its_tools_and_those_of_the_command_line(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        handler = self._handler()
+        handler._build_tools = lambda capabilities: ["web"]
+        handler._resolve_tools = lambda names: [f"tool:{name}" for name in names]
+        path = self._write(tmp_path, {"agents": [{"name": "first", "tools": ["a"]}, {"name": "second"}]})
+        with patch("praisonaiagents.Agent") as agent_class:
+            handler._load_agent(path, BotCapabilities())
+        assert agent_class.call_args.kwargs["name"] == "first"
+        assert agent_class.call_args.kwargs["tools"] == ["tool:a", "web"]
+
+    def test_no_file_and_no_block_give_the_default_assistant(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(None, BotCapabilities())
+        agent_class.assert_called_once_with(
+            name="assistant", instructions="You are a helpful assistant.", tools=None)
+
+    def test_limits_in_the_file_reach_the_agent(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        limits = {"max_budget": 0.5, "max_execution_time": 30, "max_steps": 3}
+        path = self._write(tmp_path, {"agents": {"helper": limits}})
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(path, BotCapabilities())
+        execution = agent_class.call_args.kwargs["execution"]
+        assert (execution.max_budget, execution.max_execution_time) == (0.5, 30)
+        assert self._handler()._load_agent(path, BotCapabilities()).max_iter == 3
+
+    def test_command_line_options_win(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        path = self._write(tmp_path, {"model": "m1", "knowledge": ["a.pdf"]})
+        options = BotCapabilities(model="m9", knowledge=True, knowledge_sources=["b.pdf"])
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(path, options)
+        assert agent_class.call_args.kwargs["llm"] == "m9"
+        assert agent_class.call_args.kwargs["knowledge"] == ["b.pdf"]
+
+    @pytest.mark.parametrize("content, message", [
+        (None, "not found"),
+        ("", "no agent settings"),
+        ("just text", "no agent settings"),
+        ("agents: {helper: }", "no agent settings"),
+        ("agents: [", "Could not read"),
+        ("agents: []", "no agent settings"),
+        ("roles: {writer: {goal: write}}", "no agent settings that a bot uses"),
+        ("tools: search_web", "must be a list"),
+        ("tools: {}", "must be a list"),
+        ("tools: [1]", "must be a list"),
+        ("knowledge: {path: a.pdf}", "`knowledge`"),
+        ("knowledge: [null]", "`knowledge`"),
+        ("max_steps: 0", "`max_steps`"),
+        ("max_budget: '0.5'", "`max_budget`"),
+        ("max_execution_time: 30s", "`max_execution_time`"),
+    ])
+    def test_an_unusable_file_stops_the_bot(self, tmp_path, content, message):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotStartupError
+
+        path = str(tmp_path / "missing.yaml") if content is None else self._write(tmp_path, content)
+        with patch("praisonaiagents.Agent") as agent_class, pytest.raises(BotStartupError) as stopped:
+            self._handler()._load_agent(path, BotCapabilities())
+        assert message in stopped.value.message and "\n" not in stopped.value.message
+        assert stopped.value.code == 1
+        agent_class.assert_not_called()
+
+    @pytest.mark.parametrize("block, name", [
+        ("", "assistant"), ("agent: {}\n", "assistant"), ("agents: {ada: {name: Ada}}\n", "Ada"), ("name: Ada\n", "Ada"),
+    ])
+    def test_dlq_replay_uses_the_agent_of_the_bot_file_if_it_names_one(self, tmp_path, block, name):
+        from typer.testing import CliRunner
+        from praisonai_bot.cli.commands.bot import app
+
+        path = self._write(tmp_path, "platform: telegram\n" + block)
+        with patch("praisonaiagents.Agent") as agent_class:
+            result = CliRunner().invoke(app, ["dlq", "replay", "--config", path, "--path", str(tmp_path / "dlq.sqlite")])
+        assert result.exit_code == 0, result.output
+        assert agent_class.call_args.kwargs["name"] == name
+
+
+def _resolved_voice(**options):
+    """The voice policy an adapter resolves for a bot with these capabilities."""
+    from praisonai_bot.bots._tts import resolve_tts_config
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+    from praisonaiagents.bots import BotConfig
+
+    kwargs = BotHandler._policy_kwargs(BotCapabilities(**options))
+    return resolve_tts_config(BotConfig(token="x", **kwargs))
+
+
+class TestVoiceReplyWiring:
+    """Issue #8513: the voice reply options must reach the bot's config."""
+
+    def test_auto_tts_always_replies_with_chosen_voice_and_model(self):
+        voice = _resolved_voice(auto_tts=True, tts_voice="nova", tts_model="openai/tts-1")
+
+        assert (voice.enabled, voice.mode) == (True, "always")
+        assert (voice.voice, voice.model) == ("nova", "openai/tts-1")
+
+    @pytest.mark.parametrize("mode, auto_tts, enabled", [
+        ("match_inbound", False, True),
+        ("match_inbound", True, True),
+        ("always", False, True),
+        ("off", True, False),
+    ])
+    def test_voice_mode_wins_over_auto_tts(self, mode, auto_tts, enabled):
+        voice = _resolved_voice(voice_mode=mode, auto_tts=auto_tts)
+
+        assert (voice.enabled, voice.mode) == (enabled, mode)
+
+    def test_yaml_block_wins_over_options(self):
+        assert _resolved_voice(voice={"mode": "always"}, voice_mode="off").enabled
+        assert not _resolved_voice(voice=False, auto_tts=True).enabled
+
+    def test_voice_stands_beside_other_metadata(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        metadata = BotHandler._policy_kwargs(BotCapabilities(
+            stt_model="openai/whisper-1", auto_tts=True, access={"admin_users": ["7"]},
+        ))["metadata"]
+
+        assert metadata["stt"] == {"model": "openai/whisper-1"}
+        assert metadata["voice"] == {"mode": "always", "voice": "alloy"}
+        assert metadata["admin_users"] == ["7"]
+
+    @pytest.mark.parametrize("options", [
+        {}, {"tts": True}, {"tts_voice": "nova"}, {"tts_model": "openai/tts-1"},
+    ])
+    def test_no_voice_setting_without_a_mode(self, options):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        assert BotHandler._policy_kwargs(BotCapabilities(**options)) == {}
+
+    def test_to_dict_has_voice_settings(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        settings = BotCapabilities(voice_mode="off", voice={"mode": "always"}).to_dict()
+
+        assert settings["voice_mode"] == "off"
+        assert settings["voice"] == {"mode": "always"}
+
+
+class TestVoiceReplyYaml:
+    """Issue #8513: ``bot start`` must honour the channel's ``voice:`` block."""
+
+    @pytest.fixture
+    def start(self, tmp_path, monkeypatch):
+        """Start a bot from a file, and return the config its adapter was given."""
+        import praisonai_bot.bots as bots
+        import yaml
+        from praisonai_bot.cli.features import bots_cli
+
+        monkeypatch.chdir(tmp_path)
+        for name in ("HOME", "PRAISONAI_HOME"):
+            monkeypatch.setenv(name, str(tmp_path))
+        monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / ".env"))
+        monkeypatch.setattr(bots_cli.BotHandler, "_load_dotenv", lambda *a: None)
+        monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", lambda *a, **k: None)
+        monkeypatch.setattr(bots_cli, "_run_bot", lambda bot: None)
+
+        def _start(platform, **channel):
+            adapter = {"telegram": "TelegramBot", "discord": "DiscordBot",
+                       "slack": "SlackBot", "whatsapp": "WhatsAppBot"}[platform]
+            bot_class = MagicMock()
+            monkeypatch.setattr(bots, adapter, bot_class, raising=False)
+            path = tmp_path / "bot.yaml"
+            path.write_text(yaml.safe_dump({
+                "agent": {"instructions": "x", "model": "gpt-4o-mini"},
+                "channels": {platform: {
+                    "token": "t", "app_token": "xapp-t", "phone_number_id": "1", **channel}},
+            }))
+            bots_cli.BotHandler().start_from_config(str(path))
+            return bot_class.call_args.kwargs["config"]
+
+        return _start
+
+    @pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "whatsapp"])
+    @pytest.mark.parametrize("key", ["voice", "tts"])
+    def test_block_reaches_bot_config(self, start, platform, key):
+        from praisonai_bot.bots._tts import resolve_tts_config
+
+        voice = resolve_tts_config(start(platform, **{key: {"mode": "always", "voice": "nova"}}))
+
+        assert (voice.enabled, voice.mode, voice.voice) == (True, "always", "nova")
+
+    def test_voice_wins_over_tts_and_explicit_disable_is_kept(self, start):
+        from praisonai_bot.bots._tts import resolve_tts_config
+
+        config = start("telegram", voice={"enabled": False, "mode": "always"}, tts=True)
+
+        assert not resolve_tts_config(config).enabled
+
+    def test_no_block_adds_no_metadata(self, start):
+        assert "voice" not in start("telegram").metadata
+
+
+class TestVoiceModeOption:
+    """Issue #8513: both command-line parsers check ``--voice-mode``."""
+
+    @staticmethod
+    def _parse(value):
+        from argparse import ArgumentParser
+
+        from praisonai_bot.cli.features.bots_cli import (
+            _add_capability_args, _build_capabilities_from_args,
+        )
+
+        parser = ArgumentParser()
+        _add_capability_args(parser)
+        return _build_capabilities_from_args(parser.parse_args(["--voice-mode", value]))
+
+    @staticmethod
+    def _invoke(command, value):
+        from praisonai_bot.cli.commands import bot
+        from praisonai_bot.cli.features.bots_cli import BotHandler
+        from typer.testing import CliRunner
+
+        with patch.object(BotHandler, f"start_{command}") as start:
+            result = CliRunner().invoke(bot.app, [command, "--voice-mode", value])
+        return result, start
+
+    @pytest.mark.parametrize("value", ["match_inbound", "match-inbound"])
+    def test_accepts_match_inbound(self, value):
+        result, start = self._invoke("telegram", value)
+
+        assert result.exit_code == 0, result.output
+        assert start.call_args.kwargs["capabilities"].voice_mode == "match_inbound"
+        assert self._parse(value).voice_mode == "match_inbound"
+
+    @pytest.mark.parametrize("command", ["telegram", "discord", "slack", "whatsapp"])
+    @pytest.mark.parametrize("value", ["shout", ""])
+    def test_typer_refuses_unknown_value(self, command, value):
+        result, start = self._invoke(command, value)
+
+        assert result.exit_code == 2
+        assert "match_inbound" in result.output  # names the allowed values
+        start.assert_not_called()
+
+    @pytest.mark.parametrize("value", ["shout", ""])
+    def test_argparse_refuses_unknown_value(self, value, capsys):
+        with pytest.raises(SystemExit) as error:
+            self._parse(value)
+
+        assert error.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err

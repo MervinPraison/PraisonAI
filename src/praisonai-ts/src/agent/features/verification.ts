@@ -39,14 +39,16 @@ export interface FileCheck {
 const MAX_OUTPUT = 10 * 1024 * 1024;
 
 async function runCommand({ command, cwd, env, timeout = 60 }: CommandCheck, signal?: AbortSignal): Promise<VerificationResult> {
-  // `npm` and the like are batch files on Windows, which only a shell starts.
-  const shell = process.platform === 'win32';
-  const [file, ...args] = typeof command !== 'string' ? command : shell ? [command.trim()] : splitCommand(command);
+  // Windows gives a line to its shell as it was written.
+  const isLine = typeof command === 'string' && process.platform === 'win32';
+  const words = isLine ? [command.trim()] : typeof command === 'string' ? splitCommand(command.trim()) : command;
+  const [file] = words;
   if (!file) throw new Error('The command is empty');
-  const { runProcess } = await import('../../tools/local/run-process');
+  const [{ runProcess }, { commandToStart }] = await Promise.all([import('../../tools/local/run-process'), import('../../utils/program-exists')]);
+  const start = isLine ? { command: file, args: [], shell: true } : await commandToStart(words, { ...process.env, ...env });
   try {
     // Without its own group, what a stopped command had started would run on.
-    const { stdout, stderr, exitCode, stopped } = await runProcess(file, args, { cwd, env, shell, signal, timeoutMs: timeout * 1000, maxOutput: MAX_OUTPUT });
+    const { stdout, stderr, exitCode, stopped } = await runProcess(start.command, start.args, { cwd, env, shell: start.shell, signal, timeoutMs: timeout * 1000, maxOutput: MAX_OUTPUT });
     const output = `${stdout}${stderr}`;
     if (stopped === 'timeout') return { success: false, output: `${output}\nCommand timed out after ${timeout}s`.trim(), error: 'timeout' };
     if (stopped) return { success: false, output: output || 'The command was cancelled', error: 'cancelled' };

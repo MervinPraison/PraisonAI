@@ -455,7 +455,16 @@ class InteractiveCLIApprovalBackend:
             with lock or contextlib.nullcontext(), visible():
                 return self._prompt_user(request)
 
-        return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+        toolkit = sys.modules.get("prompt_toolkit.application")
+        app = toolkit.get_app_or_none() if toolkit else None
+        if app is None or not app.is_running:
+            return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+
+        # The full-screen chat reads the same keys, so it has to pause for the answer.
+        async def _paused():
+            return await toolkit.run_in_terminal(_prompt, in_executor=True)
+
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_paused(), app.loop))
 
     def _rules_for(self, request: ApprovalRequest) -> PermissionManager:
         """The manager whose rules answer *request*.
@@ -586,7 +595,9 @@ class InteractiveCLIApprovalBackend:
         """
         # Check permission mode first (takes precedence)
         mode_decision = self._decision_from_mode(request)
-        if mode_decision is not None:
+        # The ``ask`` rule of an agent that was handed to: only a person allows the call.
+        ask_rule = isinstance(request.context, dict) and request.context.get("ask_rule") is True
+        if mode_decision is not None and not (ask_rule and mode_decision.approved):
             return mode_decision
         
         # Build target string for permission check
@@ -599,7 +610,9 @@ class InteractiveCLIApprovalBackend:
         if hasattr(manager, "check_call"):
             result = self._check_call(request, result, manager)
 
-        if result.action == PermissionAction.ALLOW and not self._plan_forbids(request):
+        answered = not ask_rule or result.approved is not None or any(  # what the user answered before
+            r is result.rule for r in manager._rules if r.id not in manager._declared_ids)
+        if result.action == PermissionAction.ALLOW and answered and not self._plan_forbids(request):
             return ApprovalDecision(
                 approved=True,
                 reason="Allowed by rule",
