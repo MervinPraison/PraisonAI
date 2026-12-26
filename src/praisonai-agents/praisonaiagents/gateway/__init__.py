@@ -64,7 +64,7 @@ _LAZY_IMPORTS = {
     "IngressAttribution": ("praisonaiagents.gateway.protocols", "IngressAttribution"),
     "resolve_ingress_attribution": ("praisonaiagents.gateway.protocols", "resolve_ingress_attribution"),
     "parse_forwarded_for": ("praisonaiagents.gateway.protocols", "parse_forwarded_for"),
-    "TrustedProxyPrincipal": ("praisonaiagents.gateway.protocols", "TrustedProxyPrincipal"),
+    "OperatorPrincipal": ("praisonaiagents.gateway.protocols", "OperatorPrincipal"),
     "resolve_trusted_proxy_auth": ("praisonaiagents.gateway.protocols", "resolve_trusted_proxy_auth"),
     "AuthMode": ("praisonaiagents.gateway.protocols", "AuthMode"),
     "is_loopback": ("praisonaiagents.gateway.protocols", "is_loopback"),
@@ -295,7 +295,6 @@ _LAZY_IMPORTS = {
     # config.py (always available)
     "GatewayConfig": ("praisonaiagents.gateway.config", "GatewayConfig"),
     "TrustedProxyAuthConfig": ("praisonaiagents.gateway.config", "TrustedProxyAuthConfig"),
-    "parse_auth_mode": ("praisonaiagents.gateway.config", "parse_auth_mode"),
     "parse_trusted_proxy_auth": ("praisonaiagents.gateway.config", "parse_trusted_proxy_auth"),
     "SessionConfig": ("praisonaiagents.gateway.config", "SessionConfig"),
     "ApiConfig": ("praisonaiagents.gateway.config", "ApiConfig"),
@@ -452,7 +451,7 @@ __all__ = [
     "IngressAttribution",
     "resolve_ingress_attribution",
     "parse_forwarded_for",
-    "TrustedProxyPrincipal",
+    "OperatorPrincipal",
     "resolve_trusted_proxy_auth",
     "AuthMode",
     "is_loopback",
@@ -672,7 +671,6 @@ __all__ = [
     # Config (always available)
     "GatewayConfig",
     "TrustedProxyAuthConfig",
-    "parse_auth_mode",
     "parse_trusted_proxy_auth",
     "SessionConfig",
     "ApiConfig",

@@ -21,7 +21,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import cost
-    from .protocols import AuthMode, TrustedProxyPrincipal, TurnExecutorProtocol
+    from .protocols import OperatorPrincipal, TurnExecutorProtocol
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +157,6 @@ _TRUSTED_PROXY_AUTH_KEYS = frozenset({
     "allow_unlisted",
     "default_scopes",
 })
-_VALID_AUTH_MODES = frozenset({"local", "token", "password", "trusted-proxy"})
 
 
 def _filter_valid_scopes(scopes: Any) -> List[str]:
@@ -214,18 +213,27 @@ class TrustedProxyAuthConfig:
             key = str(user_id).strip()
             if not key:
                 raise ValueError("trusted_proxy.scopes_by_user keys must be non-empty")
+            if isinstance(grant, str) or (
+                isinstance(grant, Mapping) and isinstance(grant.get("scopes"), str)
+            ):
+                raise ValueError(
+                    f"gateway.auth.trusted_proxy.scopes_by_user[{key!r}]: scopes must be a list"
+                )
             normalised[key] = _parse_grant(
                 grant, None, f"gateway.auth.trusted_proxy.scopes_by_user[{key!r}]"
             )
         self.scopes_by_user = normalised
-        self.allow_unlisted = bool(self.allow_unlisted)
-        if not isinstance(self.default_scopes, (list, tuple)):
+        if not isinstance(self.allow_unlisted, bool):
+            raise ValueError("trusted_proxy.allow_unlisted must be a boolean")
+        if not isinstance(self.default_scopes, (list, tuple)) or any(
+            not isinstance(s, str) or not s.strip() for s in self.default_scopes
+        ):
             raise ValueError("trusted_proxy.default_scopes must be a list of scope names")
-        self.default_scopes = [str(s) for s in self.default_scopes]
+        self.default_scopes = [s.strip() for s in self.default_scopes]
 
-    def authenticate(self, identity: Optional[str]) -> "Optional[TrustedProxyPrincipal]":
-        """Resolve ``identity`` to an authorized :class:`TrustedProxyPrincipal` or ``None``."""
-        from .protocols import TrustedProxyPrincipal
+    def authenticate(self, identity: Optional[str]) -> "Optional[OperatorPrincipal]":
+        """Resolve ``identity`` to an authorized :class:`OperatorPrincipal` or ``None``."""
+        from .protocols import OperatorPrincipal
 
         if identity is None or not isinstance(identity, str):
             return None
@@ -244,7 +252,7 @@ class TrustedProxyAuthConfig:
             else:
                 raw_scopes = entry
                 agents = None
-            return TrustedProxyPrincipal(
+            return OperatorPrincipal(
                 identity=clean,
                 scopes=tuple(_filter_valid_scopes(raw_scopes)),
                 agents=agents,
@@ -253,7 +261,7 @@ class TrustedProxyAuthConfig:
         if not self.allow_unlisted:
             return None
 
-        return TrustedProxyPrincipal(
+        return OperatorPrincipal(
             identity=clean,
             scopes=tuple(_filter_valid_scopes(self.default_scopes)),
             agents=None,
@@ -283,46 +291,30 @@ class TrustedProxyAuthConfig:
         _check_unknown_keys(
             data, _TRUSTED_PROXY_AUTH_KEYS, "gateway.auth.trusted_proxy", strict=True
         )
+        raw_scopes_by_user = data.get("scopes_by_user")
+        raw_allow_unlisted = data.get("allow_unlisted", False)
+        raw_default_scopes = data.get("default_scopes")
         return cls(
             identity_header=data.get("identity_header", "X-Operator-Id"),
-            scopes_by_user=data.get("scopes_by_user") or {},
-            allow_unlisted=bool(data.get("allow_unlisted", False)),
-            default_scopes=list(data.get("default_scopes") or []),
+            scopes_by_user={} if raw_scopes_by_user is None else raw_scopes_by_user,
+            allow_unlisted=False if raw_allow_unlisted is None else raw_allow_unlisted,
+            default_scopes=[] if raw_default_scopes is None else raw_default_scopes,
         )
-
-
-def parse_auth_mode(gw_data: Mapping[str, Any]) -> "Optional[AuthMode]":
-    """Parse ``gateway.auth_mode`` or ``gateway.auth.mode``."""
-    raw = gw_data.get("auth_mode")
-    if raw is None:
-        auth_section = gw_data.get("auth")
-        if isinstance(auth_section, Mapping):
-            raw = auth_section.get("mode")
-    if raw is None:
-        return None
-    mode = str(raw).strip()
-    if mode not in _VALID_AUTH_MODES:
-        raise ValueError(
-            f"gateway.auth_mode must be one of {sorted(_VALID_AUTH_MODES)}, got {mode!r}"
-        )
-    return mode  # type: ignore[return-value]
 
 
 def parse_trusted_proxy_auth(
     gw_data: Mapping[str, Any],
 ) -> Optional[TrustedProxyAuthConfig]:
-    """Parse ``gateway.trusted_proxy_auth`` or ``gateway.auth.trusted_proxy``."""
-    raw = gw_data.get("trusted_proxy_auth")
-    if raw is None:
-        auth_section = gw_data.get("auth")
-        if isinstance(auth_section, Mapping) and "trusted_proxy" in auth_section:
-            raw = auth_section.get("trusted_proxy")
+    """Parse ``gateway.auth.trusted_proxy``."""
+    auth_section = gw_data.get("auth")
+    if not isinstance(auth_section, Mapping) or "trusted_proxy" not in auth_section:
+        return None
+    raw = auth_section.get("trusted_proxy")
     if isinstance(raw, TrustedProxyAuthConfig):
         return raw
     return TrustedProxyAuthConfig.from_dict(raw)
 
 
-_parse_auth_mode = parse_auth_mode
 _parse_trusted_proxy_auth = parse_trusted_proxy_auth
 
 
@@ -1448,10 +1440,6 @@ class GatewayConfig:
     # Issue #6428: honour a caller-supplied ``X-Operator-Id`` as the approval
     # identity only when this is on *and* the peer is a trusted proxy.
     trust_operator_header: bool = False
-    # Issue #8279: explicit gateway auth mode (``local`` | ``token`` |
-    # ``password`` | ``trusted-proxy``) and trusted-proxy operator auth policy.
-    auth_mode: "Optional[AuthMode]" = None
-    trusted_proxy_auth: Optional[TrustedProxyAuthConfig] = None
     cors_origins: List[str] = field(default_factory=lambda: [])
     allowed_origins: List[str] = field(default_factory=lambda: [])
     auth_token: Optional[str] = None
@@ -1531,15 +1519,14 @@ class GatewayConfig:
     # contains a wedged/runaway turn to its own worker instead of forcing the
     # whole-process ``os._exit`` remedy.
     executor: "Optional[TurnExecutorProtocol]" = None
+    # Issue #8279: trusted-proxy operator auth policy (kept last to preserve
+    # positional GatewayConfig(...) call compatibility).
+    trusted_proxy_auth: Optional[TrustedProxyAuthConfig] = None
 
     def __post_init__(self) -> None:
         """Post-initialization to set bind_host from host if not specified and validate values."""
         if self.bind_host is None:
             self.bind_host = self.host
-        if self.auth_mode is not None and self.auth_mode not in _VALID_AUTH_MODES:
-            raise ValueError(
-                f"auth_mode must be one of {sorted(_VALID_AUTH_MODES)}, got {self.auth_mode!r}"
-            )
         if isinstance(self.trusted_proxy_auth, Mapping):
             self.trusted_proxy_auth = TrustedProxyAuthConfig.from_dict(
                 self.trusted_proxy_auth
@@ -1599,7 +1586,7 @@ class GatewayConfig:
     @property
     def is_trusted_proxy_auth(self) -> bool:
         """Whether ``trusted-proxy`` authentication mode is active."""
-        return self.auth_mode == "trusted-proxy" or self.trusted_proxy_auth is not None
+        return self.trusted_proxy_auth is not None
 
     @property
     def has_scope_policy(self) -> bool:
@@ -1672,17 +1659,11 @@ class GatewayConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary (hides sensitive data)."""
-        return {
+        data: Dict[str, Any] = {
             "host": self.host,
             "port": self.port,
             "trusted_proxies": list(self.trusted_proxies),
             "trust_operator_header": self.trust_operator_header,
-            "auth_mode": self.auth_mode,
-            "trusted_proxy_auth": (
-                self.trusted_proxy_auth.to_dict()
-                if self.trusted_proxy_auth is not None
-                else None
-            ),
             "cors_origins": self.cors_origins,
             "allowed_origins": self.allowed_origins,
             "auth_token": _MASKED if self.auth_token else None,
@@ -1719,6 +1700,9 @@ class GatewayConfig:
                 else "inprocess"
             ),
         }
+        if self.trusted_proxy_auth is not None:
+            data["auth"] = {"trusted_proxy": self.trusted_proxy_auth.to_dict()}
+        return data
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GatewayConfig":
@@ -1750,8 +1734,6 @@ class GatewayConfig:
             port=data.get("port", 8765),
             trusted_proxies=trusted_proxies,
             trust_operator_header=data.get("trust_operator_header") is True,
-            auth_mode=parse_auth_mode(data),
-            trusted_proxy_auth=parse_trusted_proxy_auth(data),
             cors_origins=_parse_gateway_origins(
                 data.get("cors_origins"), "cors_origins", strict=strict_origins
             ),
@@ -1794,6 +1776,7 @@ class GatewayConfig:
             turn_lock=TurnLockConfig.from_dict(data.get("turn_lock")),
             control=EmergencyStopConfig.from_dict(data.get("control")),
             attachments=AttachmentConfig.from_dict(data.get("attachments")),
+            trusted_proxy_auth=parse_trusted_proxy_auth(data),
         )
 
     @property
@@ -1894,7 +1877,7 @@ class MultiChannelGatewayConfig:
     _KNOWN_TOP_KEYS = frozenset({"gateway", "agents", "channels", "hooks", "config_version"})
     _KNOWN_GATEWAY_KEYS = frozenset({
         "host", "port", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
-        "auth_token", "auth_mode", "trusted_proxy_auth", "auth", "auth_scopes", "max_connections",
+        "auth_token", "auth", "auth_scopes", "max_connections",
         "max_sessions_per_agent", "session_config", "heartbeat_interval",
         "reconnect_timeout", "per_turn_timeout", "ssl_cert", "ssl_key",
         "max_buffered_bytes", "max_queued_frames", "max_concurrent_runs",

@@ -1,6 +1,6 @@
 """Unit tests for trusted-proxy operator authentication contract (Issue #8279).
 
-Covers the pure core protocol helpers (:class:`TrustedProxyPrincipal`,
+Covers the pure core protocol helpers (:class:`OperatorPrincipal`,
 :func:`resolve_trusted_proxy_auth`, :func:`resolve_auth_mode`) and config
 parsing (:class:`TrustedProxyAuthConfig`, :class:`GatewayConfig`,
 :class:`MultiChannelGatewayConfig`).
@@ -10,11 +10,32 @@ import pytest
 from praisonaiagents.gateway import (
     GatewayConfig,
     MultiChannelGatewayConfig,
+    OperatorPrincipal,
     TrustedProxyAuthConfig,
-    TrustedProxyPrincipal,
     resolve_auth_mode,
     resolve_trusted_proxy_auth,
 )
+
+
+class _MultiHeaders:
+    """Minimal Starlette-like header mapping exposing ``getlist``."""
+
+    def __init__(self, pairs):
+        self._pairs = list(pairs)
+
+    def get(self, key, default=None):
+        target = key.lower()
+        for k, v in self._pairs:
+            if k.lower() == target:
+                return v
+        return default
+
+    def getlist(self, key):
+        target = key.lower()
+        return [v for k, v in self._pairs if k.lower() == target]
+
+    def items(self):
+        return list(self._pairs)
 
 
 class TestResolveAuthModeTrustedProxy:
@@ -47,17 +68,17 @@ class TestTrustedProxyAuthConfig:
         )
 
         alice = cfg.authenticate("alice@example.com")
-        assert alice == TrustedProxyPrincipal(
+        assert alice == OperatorPrincipal(
             identity="alice@example.com", scopes=("admin",), agents=None
         )
 
         bob = cfg.authenticate("bob@example.com")
-        assert bob == TrustedProxyPrincipal(
+        assert bob == OperatorPrincipal(
             identity="bob@example.com", scopes=("read", "approvals"), agents=None
         )
 
         carol = cfg.authenticate("carol@example.com")
-        assert carol == TrustedProxyPrincipal(
+        assert carol == OperatorPrincipal(
             identity="carol@example.com",
             scopes=("read", "write"),
             agents=("agent-a",),
@@ -80,7 +101,7 @@ class TestTrustedProxyAuthConfig:
             default_scopes=["read"],
         )
         guest = cfg.authenticate("new-user@example.com")
-        assert guest == TrustedProxyPrincipal(
+        assert guest == OperatorPrincipal(
             identity="new-user@example.com", scopes=("read",), agents=None
         )
 
@@ -105,6 +126,21 @@ class TestTrustedProxyAuthConfig:
                 scopes_by_user={"alice": {"scopes": ["read"], "agnts": ["a"]}}
             )
 
+    def test_rejects_quoted_bool_allow_unlisted_and_string_default_scopes(self):
+        # Quoted "false" must NOT coerce via bool("false") == True.
+        with pytest.raises(ValueError, match="allow_unlisted"):
+            TrustedProxyAuthConfig.from_dict({"allow_unlisted": "false"})
+
+        with pytest.raises(ValueError, match="allow_unlisted"):
+            TrustedProxyAuthConfig(allow_unlisted="false")  # type: ignore[arg-type]
+
+        # String default_scopes must NOT be split into individual characters.
+        with pytest.raises(ValueError, match="default_scopes"):
+            TrustedProxyAuthConfig.from_dict({"default_scopes": "read"})
+
+        with pytest.raises(ValueError, match="default_scopes"):
+            TrustedProxyAuthConfig(default_scopes="read")  # type: ignore[arg-type]
+
 
 class TestResolveTrustedProxyAuth:
     def test_authenticates_only_from_declared_trusted_hop(self):
@@ -121,7 +157,7 @@ class TestResolveTrustedProxyAuth:
             identity_header=cfg.identity_header,
             authenticate=cfg.authenticate,
         )
-        assert principal == TrustedProxyPrincipal(
+        assert principal == OperatorPrincipal(
             identity="alice@example.com", scopes=("admin",), agents=None
         )
 
@@ -149,6 +185,46 @@ class TestResolveTrustedProxyAuth:
             is None
         )
 
+    def test_refuses_repeated_identity_header(self):
+        cfg = TrustedProxyAuthConfig(
+            identity_header="X-Operator-Id",
+            scopes_by_user={"alice@example.com": ["admin"]},
+        )
+
+        # Starlette-style multi-value header mapping
+        dup_multi = _MultiHeaders(
+            [
+                ("X-Operator-Id", "alice@example.com"),
+                ("X-Operator-Id", "mallory@example.com"),
+            ]
+        )
+        assert (
+            resolve_trusted_proxy_auth(
+                peer_ip="10.0.0.5",
+                headers=dup_multi,
+                trusted_proxies=["10.0.0.0/8"],
+                identity_header=cfg.identity_header,
+                authenticate=cfg.authenticate,
+            )
+            is None
+        )
+
+        # Plain dict with two differently cased copies of the header
+        dup_dict = {
+            "X-Operator-Id": "alice@example.com",
+            "x-operator-id": "mallory@example.com",
+        }
+        assert (
+            resolve_trusted_proxy_auth(
+                peer_ip="10.0.0.5",
+                headers=dup_dict,
+                trusted_proxies=["10.0.0.0/8"],
+                identity_header=cfg.identity_header,
+                authenticate=cfg.authenticate,
+            )
+            is None
+        )
+
 
 class TestGatewayConfigTrustedProxyYaml:
     def test_yaml_auth_trusted_proxy_round_trip(self):
@@ -159,7 +235,6 @@ class TestGatewayConfigTrustedProxyYaml:
                 "trusted_proxies": ["10.0.0.0/8"],
                 "allowed_origins": ["https://gw.example.com"],
                 "auth": {
-                    "mode": "trusted-proxy",
                     "trusted_proxy": {
                         "identity_header": "X-Auth-Request-User",
                         "scopes_by_user": {
@@ -176,19 +251,51 @@ class TestGatewayConfigTrustedProxyYaml:
         }
         multi = MultiChannelGatewayConfig.from_dict(data, strict=True)
         gw = multi.gateway
-        assert gw.auth_mode == "trusted-proxy"
+        assert not hasattr(gw, "auth_mode")
         assert gw.is_trusted_proxy_auth is True
         assert gw.trusted_proxies == ["10.0.0.0/8"]
         assert gw.trusted_proxy_auth is not None
         assert gw.trusted_proxy_auth.identity_header == "X-Auth-Request-User"
         assert gw.trusted_proxy_auth.allow_unlisted is False
-        assert gw.trusted_proxy_auth.authenticate("alice@example.com") == TrustedProxyPrincipal(
+        assert gw.trusted_proxy_auth.authenticate("alice@example.com") == OperatorPrincipal(
             identity="alice@example.com", scopes=("admin",), agents=None
         )
-        assert gw.trusted_proxy_auth.authenticate("bob@example.com") == TrustedProxyPrincipal(
+        assert gw.trusted_proxy_auth.authenticate("bob@example.com") == OperatorPrincipal(
             identity="bob@example.com",
             scopes=("read", "approvals"),
             agents=("support",),
         )
         # Round-trip via to_dict / from_dict preserves equality
         assert GatewayConfig.from_dict(gw.to_dict()) == gw
+
+    def test_flat_keys_rejected_under_strict_yaml(self):
+        with pytest.raises(ValueError, match="trusted_proxy_auth"):
+            MultiChannelGatewayConfig.from_dict(
+                {"gateway": {"trusted_proxy_auth": {"scopes_by_user": {}}}},
+                strict=True,
+            )
+
+        with pytest.raises(ValueError, match="auth_mode"):
+            MultiChannelGatewayConfig.from_dict(
+                {"gateway": {"auth_mode": "trusted-proxy"}},
+                strict=True,
+            )
+
+    def test_gateway_config_positional_arguments_unchanged(self):
+        # Adding trusted_proxy_auth last keeps existing positional call sites intact.
+        cfg = GatewayConfig(
+            "0.0.0.0",
+            9000,
+            "0.0.0.0",
+            ["10.0.0.1"],
+            False,
+            ["https://cors.example"],
+            ["https://origin.example"],
+            "strong-secret-token-value",
+        )
+        assert cfg.host == "0.0.0.0"
+        assert cfg.port == 9000
+        assert cfg.cors_origins == ["https://cors.example"]
+        assert cfg.allowed_origins == ["https://origin.example"]
+        assert cfg.auth_token == "strong-secret-token-value"
+        assert cfg.trusted_proxy_auth is None

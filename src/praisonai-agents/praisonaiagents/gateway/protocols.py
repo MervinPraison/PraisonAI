@@ -3036,11 +3036,11 @@ def resolve_ingress_attribution(
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class TrustedProxyPrincipal:
-    """Authenticated operator principal asserted by a declared trusted proxy.
+class OperatorPrincipal:
+    """Authenticated operator principal asserted by a gateway sign-in method.
 
     Attributes:
-        identity: Stable non-secret operator identifier from the proxy header.
+        identity: Stable non-secret operator identifier.
         scopes: Validated :class:`OperatorScope` names granted to this operator.
         agents: Optional tuple of agent IDs the operator is confined to
             (``None`` means unconfined / every agent).
@@ -3051,45 +3051,52 @@ class TrustedProxyPrincipal:
     agents: Optional[Tuple[str, ...]] = None
 
 
-def _extract_header_case_insensitive(
-    headers: Mapping[str, str], header_name: str
+def _extract_single_header_case_insensitive(
+    headers: Mapping[str, Any], header_name: str
 ) -> Optional[str]:
-    """Read ``header_name`` from ``headers`` regardless of key casing."""
+    """Read a single ``header_name`` value regardless of casing, failing closed on duplicates."""
     target = header_name.lower()
-    # Fast path for Starlette/case-insensitive mappings or exact lowercase keys
-    direct = headers.get(target)
-    if direct is not None:
-        return str(direct)
-    exact = headers.get(header_name)
-    if exact is not None:
-        return str(exact)
-    for k, v in headers.items():
-        if str(k).lower() == target:
-            return str(v)
-    return None
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = list(getlist(header_name))
+        if len(values) != 1:
+            return None
+        return str(values[0])
+
+    matches = [v for k, v in headers.items() if str(k).lower() == target]
+    if len(matches) != 1:
+        return None
+    val = matches[0]
+    if isinstance(val, (list, tuple)):
+        if len(val) != 1:
+            return None
+        val = val[0]
+    if val is None:
+        return None
+    return str(val)
 
 
 def resolve_trusted_proxy_auth(
     *,
     peer_ip: str,
-    headers: Mapping[str, str],
+    headers: Mapping[str, Any],
     trusted_proxies: "Sequence[str]",
     identity_header: str = "X-Operator-Id",
-    authenticate: Callable[[str], Optional[TrustedProxyPrincipal]],
-) -> Optional[TrustedProxyPrincipal]:
+    authenticate: Callable[[str], Optional[OperatorPrincipal]],
+) -> Optional[OperatorPrincipal]:
     """Authenticate an operator from a fronting trusted proxy's identity header.
 
     Fail-closed contract:
       * ``peer_ip`` must be a member of ``trusted_proxies`` (empty list or
         untrusted peer always returns ``None``).
-      * ``identity_header`` must be present, non-empty, and free of CR/LF
-        control characters.
+      * ``identity_header`` must appear exactly once (repeated headers are
+        refused), be non-empty, and be free of CR/LF control characters.
       * ``authenticate(identity)`` must resolve an authorized
-        :class:`TrustedProxyPrincipal`; returning ``None`` refuses the request.
+        :class:`OperatorPrincipal`; returning ``None`` refuses the request.
     """
     if not peer_ip or not trusted_proxies or not _is_trusted_hop(peer_ip, trusted_proxies):
         return None
-    raw_identity = _extract_header_case_insensitive(headers, identity_header)
+    raw_identity = _extract_single_header_case_insensitive(headers, identity_header)
     if raw_identity is None:
         return None
     if "\r" in raw_identity or "\n" in raw_identity:

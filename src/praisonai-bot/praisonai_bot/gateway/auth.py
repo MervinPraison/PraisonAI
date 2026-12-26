@@ -38,13 +38,20 @@ def assert_external_bind_safe(config: GatewayConfig) -> None:
     Raises:
         GatewayStartupError: If binding to external interface without auth token
     """
-    configured_mode = getattr(config, "auth_mode", None)
-    trusted_proxy_enabled = bool(getattr(config, "is_trusted_proxy_auth", False))
-    auth_mode = resolve_auth_mode(
-        config.bind_host,
-        configured=configured_mode,
-        trusted_proxy_enabled=trusted_proxy_enabled,
+    trusted_proxy_enabled = bool(
+        getattr(config, "is_trusted_proxy_auth", False)
+        or getattr(config, "trusted_proxy_auth", None) is not None
     )
+    if trusted_proxy_enabled:
+        try:
+            auth_mode = resolve_auth_mode(
+                config.bind_host,
+                trusted_proxy_enabled=True,
+            )
+        except TypeError:  # pragma: no cover - core 1.12.0 predates trusted_proxy_enabled kwarg
+            auth_mode = "trusted-proxy"
+    else:
+        auth_mode = resolve_auth_mode(config.bind_host)
     auth_token = config.auth_token.strip() if config.auth_token else ""
 
     if auth_mode == "trusted-proxy":
