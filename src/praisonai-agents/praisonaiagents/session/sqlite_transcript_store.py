@@ -81,6 +81,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         self._db_lock = threading.RLock()
         self._conn = None
         self._db_ready = False
+        # An in-memory database ends with its store, so no other one may claim its spills.
+        self._memory_owner = f":memory:{os.urandom(8).hex()}"
 
     # ── connection / schema ───────────────────────────────────────────
 
@@ -294,33 +296,23 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
 
-    def _recover_spill(self, session_id: str) -> None:
-        """Fold turns spilled by a failed write back into the row (Issue #8285).
+    def _spill_owner(self) -> str:
+        return self._memory_owner if self.db_path == ":memory:" else self._spill_relative(self.db_path)
 
-        The parent's ``_reingest_spill`` writes a JSON file; here the fold is
-        one transaction, and the spill files go only after it has committed.
+    def _recover_spill(self, session_id: str) -> bool:
+        """Write turns spilled by a failed write back into the row (Issue #8285).
+
+        Returns False while the database still refuses them.
         """
-        if not self._spill_files(session_id):
-            return
-        recovered: List[Any] = []
-
-        def _apply(session: SessionData) -> Optional[bool]:
-            recovered.extend(self._collect_spill(session_id, session))
-            messages = [m for _, spilled in recovered for m in spilled]
-            if not messages:
-                return False  # already in the row: nothing to write
-            session.messages.extend(messages)
-            return None
-
-        ok = self._modify_session_locked(
-            session_id, _apply, error_label="recover spilled messages"
+        return not self._collect_spill(session_id) or self._modify_session_locked(
+            session_id, lambda session: None, error_label="recover spilled messages"
         )
-        if ok or not any(spilled for _, spilled in recovered):
-            self._discard_spill(recovered)
 
     def _read_session_fresh(self, session_id: str) -> SessionData:
-        self._recover_spill(session_id)
+        stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
+        if not stored:
+            self._fold_spill(session_id, session)  # show them, as the JSON stores do
         with self._lock:
             self._cache[session_id] = session
         return session
@@ -431,6 +423,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     if data is not None
                     else SessionData(session_id=session_id)
                 )
+                recovered = self._fold_spill(session_id, session)
                 if mutator(session) is False:
                     conn.execute("ROLLBACK")
                     return False
@@ -454,6 +447,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     )
                 logger.error("Failed to %s %s: %s", error_label, session_id, exc)
                 return False
+            self._settle_spill(session, recovered)
             with self._lock:
                 self._cache[session_id] = session
             return True
@@ -502,7 +496,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1", (session_id,)
             ).fetchone()
-        return row is not None
+        return row is not None or bool(self._collect_spill(session_id, owned=True))
 
     # ── indexed listings / lookups (replace directory scans) ──────────
 

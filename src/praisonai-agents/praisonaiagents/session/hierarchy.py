@@ -366,6 +366,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             except OSError:
                 logger.error("Failed to %s %s: could not read existing session", error_label, session_id)
                 return False
+            recovered = self._fold_spill(session_id, session)
             before = session.messages[:]
             if mutator(session) is False:
                 return False
@@ -377,6 +378,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error("Failed to %s %s", error_label, session_id)
                 return False
+            self._settle_spill(session, recovered)
             self._cache_written_session(session, filepath)
             return True
 
