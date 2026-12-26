@@ -169,6 +169,7 @@ _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", de
 
 from .unicode_utils import safe_log_message
 from .supervisor import ChannelState, ChannelSupervisor
+from .vitals import RuntimeVitals
 
 
 class _UnknownSessionAgent(ValueError):
@@ -1847,6 +1848,17 @@ class WebSocketGateway:
             self._metrics = GatewayMetrics()
         except Exception:  # pragma: no cover — defensive, keep gateway usable
             self._metrics = None
+
+        # Issue #8522: event-loop delay and CPU use, sampled while serving. The
+        # registry leaves out a gauge whose provider has no number yet.
+        self._vitals = RuntimeVitals()
+        if self._metrics is not None:
+            self._metrics.register_gauge_provider(
+                "gateway_event_loop_delay_seconds", self._vitals.loop_delay
+            )
+            self._metrics.register_gauge_provider(
+                "gateway_cpu_ratio", self._vitals.cpu_ratio
+            )
 
         # Inbound trigger hooks (Issue #2281): declarative POST /hooks/<path>
         # surfaces that start an agent run from an external event. Routes are
@@ -3546,6 +3558,7 @@ class WebSocketGateway:
         # all-thread stacks and hard-exits with GATEWAY_RESTART_EXIT_CODE so
         # systemd/launchd/Docker relaunch the process. No-op when unconfigured.
         self._arm_watchdog()
+        self._vitals.start(asyncio.get_running_loop())
 
         # Issue #2798/#3911: launch the connection-liveness heartbeat/reaper so
         # half-open peers are pinged and, on missing too many beats, reaped with
@@ -3571,6 +3584,7 @@ class WebSocketGateway:
             await self._server.serve()
         finally:
             self._disarm_watchdog()
+            self._vitals.stop()
             if self._hook_coalescer is not None:
                 # SIGTERM can unwind serve() without ever calling stop().
                 own_deadline = self._watchdog is not None and not self._watchdog.deadline_armed
@@ -9157,6 +9171,10 @@ class WebSocketGateway:
                 loop_lag_ms = float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0)
             except Exception:  # pragma: no cover — defensive
                 loop_lag_ms = 0.0
+        else:
+            # The latest sample, as with the watchdog: one past stall must not
+            # keep the class at "saturated" for the whole window (#8522).
+            loop_lag_ms = (self._vitals.last_delay() or 0.0) * 1000.0
 
         return evaluate_pressure(
             admission=admission_stats,
@@ -9535,6 +9553,12 @@ class WebSocketGateway:
                 result["pressure"] = merged
         except Exception:
             pass
+
+        # Issue #8522: runtime vitals of the last minute, once measured.
+        loop_delay, cpu_ratio = self._vitals.loop_delay(), self._vitals.cpu_ratio()
+        if loop_delay is not None and cpu_ratio is not None:
+            result["event_loop"] = {"delay_ms": round(loop_delay * 1000.0, 1)}
+            result["cpu"] = {"ratio": round(cpu_ratio, 3)}
 
         # Add push status if enabled (push infra lives in wrapper; guard defensively)
         if getattr(self, "_push_enabled", False):
