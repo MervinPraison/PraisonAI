@@ -40,7 +40,6 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import (
@@ -413,25 +412,11 @@ class ScheduledAgentExecutor:
 
     @staticmethod
     async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
-        """Return the answer of ``chat``, or raise the error of a model call that failed.
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
-        A core agent returns ``None`` then and keeps the error. ``_last_error`` may be
-        that of an overlapping run, so the record of this turn is asked first.
-        """
-        try:
-            from praisonaiagents.agent.chat_mixin import record_turns, turn_error
-        except ImportError:  # older Core has no public record of a turn
-            record_turns = nullcontext
-        with record_turns() as turns:
-            result = await asyncio.to_thread(chat, message, **chat_kwargs)
-        if result is None:
-            if turns:  # of the agent itself, or of the one that a wrapper asked
-                error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
-            else:
-                error = getattr(agent, "_last_error", None)
-            if isinstance(error, Exception):
-                raise error
-        return result
+        with recorded_turn() as turns:
+            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
 
     async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
         """Record, audit and announce a job that failed before it could run."""
@@ -657,13 +642,6 @@ class ScheduledAgentExecutor:
                     )
 
             chat = agent.chat
-            try:
-                # A turn that a limit or a cancel cut raises on every model route.
-                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
-
-                chat = partial(chat_or_raise_if_cut, agent)
-            except ImportError:  # older Core: LiteLLM's notice counts as an answer
-                pass
             if session_target == "main":
                 from praisonaiagents import Agent
 

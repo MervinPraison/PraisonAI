@@ -433,10 +433,12 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     ``code``, ``retryable`` and provider ``retry_after_seconds`` instead of a
     bare ``"Error: <str>"``. Unknown failures map to ``"internal"``.
     """
-    from praisonaiagents.errors import PraisonAIError
+    from praisonaiagents.errors import BudgetExceededError, PraisonAIError
     from praisonaiagents.llm.error_classifier import (
         ErrorCategory, classify_error, extract_retry_after,
     )
+
+    from ..bots._turn_outcome import may_repeat
 
     kind = getattr(exc, "error_category", None) if isinstance(exc, PraisonAIError) else None
     if isinstance(exc, InterruptedError):  # stopped or out of time: its tools may have run
@@ -453,6 +455,11 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
             ErrorCategory.TRANSIENT: "transient",
         }.get(classify_error(exc), "internal")
         retryable = code in _RETRYABLE_TURN_ERRORS
+    message = _TURN_ERROR_MESSAGES.get(code)
+    if isinstance(exc, BudgetExceededError):  # its own limit, not the provider's account
+        message = "The agent has reached its budget."
+    elif retryable and not may_repeat(exc):  # a second try would repeat what its tools did
+        retryable, message = False, None
     # Export the provider's full wait: the default 300s backoff cap would make
     # clients retry before the provider allows it.
     retry_after = extract_retry_after(exc, cap_seconds=math.inf) if retryable else None
@@ -460,7 +467,7 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
         "code": code,
         "retryable": retryable,
         "retry_after_seconds": math.ceil(retry_after) if retry_after else None,
-        "message": _TURN_ERROR_MESSAGES.get(code, "The agent failed to complete this turn."),
+        "message": message or "The agent failed to complete this turn.",
     }
 
 
@@ -5659,11 +5666,11 @@ class WebSocketGateway:
         value is ignored.
 
         A turn that a limit or a cancel cut raises ``InterruptedError`` on every
-        model route; LiteLLM alone would return a notice.
+        model route; LiteLLM alone would return a notice. A failed model call raises
+        its error; the agent alone would return ``None``.
         """
-        from praisonaiagents.agent.chat_mixin import raise_if_cut, record_turns
-
         from ..bots._defaults import mark_served_to_others
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
         mark_served_to_others()
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
@@ -5703,12 +5710,12 @@ class WebSocketGateway:
             return kwargs
 
         async def _call_async(fn: Any) -> Any:
-            with record_turns() as turns:
+            with recorded_turn() as turns:
                 result = await fn(content, **_kwargs_for(fn))
-            # No ``await`` between the turn completing and the snapshot: the
-            # single-threaded loop cannot run another turn in between.
-            _snapshot()
-            return raise_if_cut(turns, agent, result)
+                # No ``await`` between the turn completing and the snapshot: the
+                # single-threaded loop cannot run another turn in between.
+                _snapshot()
+                return answer_or_raise(turns, agent, result)
 
         for _name in ("arun", "achat"):
             _fn = getattr(agent, _name, None)
@@ -5718,13 +5725,13 @@ class WebSocketGateway:
         loop = asyncio.get_running_loop()
 
         def _call_sync() -> Any:
-            with record_turns() as turns:
+            with recorded_turn() as turns:
                 result = agent.chat(content, **_kwargs_for(agent.chat))
-            # Snapshot in *this* worker thread, immediately after the turn
-            # produced its result, before the thread returns to the pool and a
-            # concurrent turn can overwrite the agent's shared metrics.
-            _snapshot()
-            return raise_if_cut(turns, agent, result)
+                # Snapshot in *this* worker thread, immediately after the turn
+                # produced its result, before the thread returns to the pool and a
+                # concurrent turn can overwrite the agent's shared metrics.
+                _snapshot()
+                return answer_or_raise(turns, agent, result)
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
@@ -5926,6 +5933,8 @@ class WebSocketGateway:
                 try:
                     return await asyncio.wait_for(task, timeout=timeout)
                 except asyncio.TimeoutError:
+                    if task.done() and not task.cancelled():
+                        raise  # the error of the turn itself, not this limit
                     await self._settle_cancelled_turn(task, controller, "timeout")
                     return self._finalise_aborted_turn(controller, "timeout")
             return await task
@@ -6193,6 +6202,8 @@ class WebSocketGateway:
                     outcome_status = "error"
                     try:
                         turn_error = _turn_error_payload(e)
+                        if not isinstance(e, InterruptedError):
+                            response = f"Error: {turn_error['message']}"
                     except Exception:  # pragma: no cover - never mask the turn failure
                         turn_error = None
                 else:
@@ -8080,10 +8091,15 @@ class WebSocketGateway:
         except Exception as e:
             if policy is not None:
                 raise  # Don't log a possible payload or infer that no effect occurred.
-            logger.error("Hook '%s' agent run failed: %s", hook.path, e)
-            return {"ok": False, "error": str(e), "session": session_key}
+            from ..bots._turn_outcome import may_repeat
 
-        reply_text = reply if isinstance(reply, str) else str(reply)
+            logger.error("Hook '%s' agent run failed: %s", hook.path, e, exc_info=True)
+            return {
+                "ok": False, "error": _turn_error_payload(e)["message"], "session": session_key,
+                **({} if may_repeat(e) else {"state": "uncertain"}),
+            }
+
+        reply_text = "" if reply is None else str(reply)
 
         delivered = None
         if hook.deliver_to and reply_text:
