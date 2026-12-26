@@ -29,7 +29,7 @@ class FakeTelegram(BaseRequest):
     ids = itertools.count(1)  # unique across tests: redelivered ids are deduplicated
 
     def __init__(self):
-        self.updates, self.sent = [], []
+        self.updates, self.sent, self.reactions = [], [], []
 
     async def initialize(self):
         pass
@@ -49,6 +49,8 @@ class FakeTelegram(BaseRequest):
         elif name == "sendMessage":
             self.sent.append(params["text"])
             result = {"message_id": 999, "date": 1, "chat": {"id": 5, "type": "private"}}
+        elif name == "setMessageReaction":
+            self.reactions += [(params["message_id"], r["emoji"]) for r in params["reaction"]]
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
     def say(self, *texts, user=5, chat=5, **fields):
@@ -192,6 +194,27 @@ async def test_each_message_of_a_burst_keeps_its_quote(start):
         api.say("thanks")
         await api.until(lambda: api.sent)
         assert agent.calls == ['[In reply to: "red or blue"]\nthe second\nthanks']
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_group_messages_that_address_the_bot_are_acknowledged(start):
+    api, agent, stop = await start(group_policy="respond_all", ack_emoji="👀", done_emoji="👍")
+    agent.release.set()
+    group = {"id": -77, "type": "group"}
+    bot_said, human_said = (
+        {"message_id": 900, "date": 1, "text": "red or blue", "chat": group,
+         "from": {"id": sender, "is_bot": sender == 1, "first_name": "X"}} for sender in (1, 6))
+    try:
+        api.say("@b_bot hello", chat=-77)
+        api.say("the second", chat=-77, reply_to_message=bot_said)
+        api.say("I agree", chat=-77, reply_to_message=human_said)
+        api.say("nice weather", chat=-77)
+        mention, reply, *_ = (update["message"]["message_id"] for update in api.updates)
+        await api.until(lambda: len(api.sent) == 4 and len(api.reactions) >= 4)
+        assert sorted(api.reactions) == sorted(
+            (message, emoji) for message in (mention, reply) for emoji in "👀👍")
     finally:
         await stop()
 

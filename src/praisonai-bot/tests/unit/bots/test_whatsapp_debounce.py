@@ -148,6 +148,19 @@ def test_media_with_a_caption_is_not_held_and_its_file_is_deleted(tmp_path):
     assert not cached.exists()
 
 
+def test_files_of_one_payload_keep_their_order():
+    bot = _bot()
+
+    async def download(media_id, *args, **kwargs):
+        await asyncio.sleep(2 if media_id == "first" else 0)
+
+    bot._cache_inbound_media = download
+    asyncio.run(_in_one_payload(bot, _text("hello"), *(
+        {"type": "image", "from": "1555", "id": name, "image": {"id": name, "caption": name}}
+        for name in ("first", "second")), _text("world")))
+    assert bot._session_mgr.prompts == ["first", "second", "hello\nworld"]
+
+
 def test_a_quoted_reply_keeps_its_quote():
     bot = _bot()
     bot._record_sent("1555", "wamid.1", "1) red 2) blue")
@@ -156,12 +169,14 @@ def test_a_quoted_reply_keeps_its_quote():
     assert bot._session_mgr.prompts == ['hello\n[In reply to: "1) red 2) blue"]\nthe second one']
 
 
-def test_the_order_survives_a_slow_ack_and_only_one_message_is_done():
-    bot, reactions = _bot(ack_emoji="⏳"), []
+@pytest.mark.parametrize("window_ms", [WINDOW_MS, 600])  # longer and shorter than the slow ack
+@both_deliveries
+def test_the_order_survives_a_slow_ack_and_only_one_message_is_done(deliver, window_ms):
+    bot, reactions = _bot(debounce_ms=window_ms, ack_emoji="⏳"), []
 
     async def react(to, msg_id, emoji):
         if (msg_id, emoji) == ("id-hello", "⏳"):
-            await asyncio.sleep(1)  # the second message overtakes the first
+            await asyncio.sleep(1)  # the second one is acknowledged first
         reactions.append((msg_id, emoji))
 
     async def chat(agent, user_id, prompt, **kwargs):
@@ -169,7 +184,7 @@ def test_the_order_survives_a_slow_ack_and_only_one_message_is_done():
         return "answer"
 
     bot.send_reaction, bot._session_mgr.chat = react, chat
-    asyncio.run(_in_one_payload(bot, _text("hello"), _text("world")))
+    asyncio.run(deliver(bot, _text("hello"), _text("world")))
     assert bot._session_mgr.prompts == ["hello\nworld"]
     done = [msg_id for msg_id, emoji in reactions if emoji == "✅"]
     # Both processing marks are gone, and one message shows the completion.

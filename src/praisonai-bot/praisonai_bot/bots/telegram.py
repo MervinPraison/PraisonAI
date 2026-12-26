@@ -2871,13 +2871,16 @@ async def process_inbound_telegram_message(
         # every channel. A reply to the bot is an implicit mention (#5029).
         bot_username = bot._bot_user.username.lower() if bot._bot_user and bot._bot_user.username else ""
         mention_handle = f"@{bot_username}" if bot_username else ""
+        mention = MentionFacts(
+            explicit=bool(mention_handle and mention_handle in message.content.lower()),
+            reply_to_bot=_is_reply_to_bot(update, bot),
+        )
+        # For the ack scope, which the standalone and gateway handlers check later.
+        message._addresses_bot = mention.explicit or mention.reply_to_bot
         admission = decide_group_admission(
             bot.config,
             chat_type=message.channel.channel_type,
-            mention=MentionFacts(
-                explicit=bool(mention_handle and mention_handle in message.content.lower()),
-                reply_to_bot=_is_reply_to_bot(update, bot),
-            ),
+            mention=mention,
             is_command=message.message_type == MessageType.COMMAND,
         )
         if not admission.admit:
