@@ -32,3 +32,30 @@ def test_rows_stay_on_separate_lines():
 def test_cell_with_link_and_block_content():
     html = '<table><tr><td><p>a</p></td><td><a href="/q">b</a></td></tr></table>'
     assert md(html) == "a | [b](https://example.com/q)"
+
+
+def test_block_tags_in_later_cells_stay_on_the_row():
+    assert md("<table><tr><td>a</td><td><p>b</p></td></tr></table>") == "a | b"
+    html = "<table><tr><td><div>a</div></td><td><div>b</div></td></tr></table>"
+    assert md(html) == "a | b"
+
+
+def test_code_block_in_cell_keeps_closing_fence_on_its_own_line():
+    out = md("<table><tr><td><pre>x</pre></td><td>y</td></tr></table>")
+    lines = out.split("\n")
+    assert "```" in lines
+    assert lines[-1] == "| y"
+
+
+def test_tables_without_tr_stay_separate():
+    html = "<table><td>a</td><td>b</td></table><table><td>c</td><td>d</td></table>"
+    lines = [line for line in md(html).split("\n") if line]
+    assert lines == ["a | b", "c | d"]
+
+
+def test_nested_table_does_not_reset_outer_row():
+    html = (
+        "<table><tr><td>first<table><tr></tr></table></td>"
+        "<td>second</td></tr></table>"
+    )
+    assert md(html) == "first | second"
