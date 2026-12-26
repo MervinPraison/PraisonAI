@@ -1,10 +1,12 @@
 """Every CLI route that builds an agent applies the user's permission rules."""
 
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import os
 import sys
+import types
 
 import pytest
 from typer.testing import CliRunner
@@ -217,6 +219,69 @@ def test_flag_rules_apply(built, tmp_path, monkeypatch, argv):
     assert _all_deny(built), result.output
     assert all(agent._permission_manager._user_rules for agent in built)
     assert get_user_permissions() == {}  # the command's rules end with it
+
+
+@pytest.fixture
+def acp_calls(built, tmp_path, monkeypatch):
+    """Replace the ACP server with one that runs an agent; collect its keywords."""
+    from praisonaiagents import Agent
+
+    package = types.ModuleType("acp")  # the SDK may be absent
+    package.__spec__ = importlib.machinery.ModuleSpec("acp", None)
+    monkeypatch.setitem(sys.modules, "acp", package)
+    (tmp_path / "work/rules.yaml").write_text('"read:*.txt": deny\n')
+    calls = []
+
+    def serve(**kwargs):
+        calls.append(kwargs)
+        Agent(name="A", instructions="i").start("go")
+
+    monkeypatch.setattr("praisonai.acp.server.serve", serve)
+    return calls
+
+
+ACP_COMMANDS = pytest.mark.parametrize("command", [["acp"], ["serve", "acp"]], ids=" ".join)
+
+
+@ACP_COMMANDS
+@pytest.mark.parametrize("flags", [DENY, ["--permissions", "rules.yaml"]], ids=" ".join)
+def test_flag_rules_reach_the_acp_agent(built, acp_calls, monkeypatch, command, flags):
+    from praisonaiagents.permissions.manager import get_user_permissions
+
+    result = _invoke(monkeypatch, [*command, *flags])
+    assert result.exit_code == 0 and _all_deny(built), result.output
+    assert result.stdout == ""  # it carries the protocol
+    assert get_user_permissions() == {}  # the command's rules end with it
+
+
+@ACP_COMMANDS
+def test_acp_passes_allow_and_the_default_action(built, acp_calls, monkeypatch, command):
+    result = _invoke(monkeypatch, [*command, "--allow", "read:*", "--permission-default", "deny"])
+    assert built, result.output
+    rules = {(rule.pattern, rule.action.value) for rule in built[0]._permission_manager._user_rules}
+    assert rules == {("read:*", "allow"), ("*", "deny")}
+
+
+@ACP_COMMANDS
+def test_acp_reports_an_unreadable_permissions_file_on_stderr(built, acp_calls, monkeypatch, command):
+    result = _invoke(monkeypatch, [*command, "--permissions", "missing.yaml"])
+    assert built and result.stdout == "", result.output
+    assert result.stderr.count(UNREADABLE) == 1
+
+
+@ACP_COMMANDS
+@pytest.mark.parametrize("flags, limit", [([], None), (["--max-tool-calls", "3"], 3)], ids=["default", "3"])
+def test_acp_passes_the_tool_call_limit(built, acp_calls, monkeypatch, command, flags, limit):
+    result = _invoke(monkeypatch, [*command, *flags])
+    assert result.exit_code == 0, result.output
+    assert [call["max_tool_calls"] for call in acp_calls] == [limit]
+    assert all(agent._permission_manager is None for agent in built)
+
+
+@ACP_COMMANDS
+def test_acp_refuses_a_tool_call_limit_below_one(acp_calls, monkeypatch, command):
+    result = _invoke(monkeypatch, [*command, "--max-tool-calls", "0"])
+    assert result.exit_code == 2 and not acp_calls, result.output
 
 
 @pytest.mark.parametrize("name, text, argv", [

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import importlib
 import inspect
 import json
 import logging
 import shlex
+import threading
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -354,7 +356,30 @@ def register_computer_mcp_tools(
             )
     ceiling_rank = _MODE_RANK[ceiling_mode]
 
+    # Calls made as MCP tasks run in worker threads. The backend expects one call
+    # at a time: a second one could change the mode under a running action. Only
+    # computer_stop may overlap. A busy lock is an error, never a wait, because
+    # an inline call runs on the event loop.
+    in_use = threading.Lock()
+    backend_lock = threading.Lock()
+
+    def _one_at_a_time(handler: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(handler)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if not in_use.acquire(blocking=False):
+                return "Error: another computer tool call is still running"
+            try:
+                return handler(*args, **kwargs)
+            finally:
+                in_use.release()
+
+        return guarded
+
     def _resolve_backend() -> Tuple[Optional[Any], Optional[str]]:
+        with backend_lock:  # one backend, also when a stop meets the first call
+            return _load_backend()
+
+    def _load_backend() -> Tuple[Optional[Any], Optional[str]]:
         if state["tools"] is not None:
             return state["tools"], None
         try:
@@ -754,7 +779,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_observe",
-        handler=computer_observe,
+        handler=_one_at_a_time(computer_observe),
         description="Capture the current desktop frame and accessibility tree snapshot.",
         input_schema={
             "type": "object",
@@ -775,7 +800,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_guide",
-        handler=computer_guide,
+        handler=_one_at_a_time(computer_guide),
         description="Guide the user visually on screen without driving mouse or keyboard input.",
         input_schema={
             "type": "object",
@@ -799,7 +824,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_act",
-        handler=computer_act,
+        handler=_one_at_a_time(computer_act),
         description="Execute a gated mouse or keyboard action on the desktop.",
         input_schema={
             "type": "object",
@@ -837,7 +862,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_annotate",
-        handler=computer_annotate,
+        handler=_one_at_a_time(computer_annotate),
         description=(
             "Render a single or batched (up to 16 shapes) visual overlay annotation "
             "(box, arrow, pulse, circle, ellipse, point, ink, cursor, caption) on screen."
@@ -910,7 +935,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_decide",
-        handler=computer_decide,
+        handler=_one_at_a_time(computer_decide),
         description="Read-only evaluation of the next computer action or decision without mutating OS state.",
         input_schema={
             "type": "object",
@@ -936,7 +961,7 @@ def register_computer_mcp_tools(
 
     registry.register(
         name="computer_set_mode",
-        handler=computer_set_mode,
+        handler=_one_at_a_time(computer_set_mode),
         description="Switch the computer execution mode (dry-run, guide, review, background, or drive) within host policy.",
         input_schema={
             "type": "object",

@@ -164,3 +164,11 @@ acp:
         assert merged.agent == "agent2"
         assert merged.model == "model1"  # Not overridden
         assert merged.debug is True
+
+    def test_max_tool_calls_survives_merge_and_to_dict(self):
+        """No limit by default; a later config without one keeps the earlier limit."""
+        assert ACPConfig().to_dict()["max_tool_calls"] is None
+
+        merged = ACPConfig.merge(ACPConfig(max_tool_calls=3), ACPConfig(debug=True))
+
+        assert merged.to_dict()["max_tool_calls"] == 3

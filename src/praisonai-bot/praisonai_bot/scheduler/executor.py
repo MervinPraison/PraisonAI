@@ -188,6 +188,7 @@ class ScheduledAgentExecutor:
         # ``claim_due``. Defaults to host+pid+uuid.
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_seconds = lease_seconds
+        self._kept_not_before = 0.0  # when results kept by earlier runs may be sent again
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -287,7 +288,18 @@ class ScheduledAgentExecutor:
         (not in ``tick()``) so a success through any path closes an open
         incident and emits a single recovery note. Failures are latched inside
         the inner run via ``_maybe_deliver_failure``.
+
+        Without a live handler, results that an earlier run could not send are
+        sent first (see :func:`._handoff.send_kept`). If that is slow, the jobs
+        claimed together with this one do not wait for it again: their lease runs.
         """
+        if self._deliver is None and time.monotonic() >= self._kept_not_before:
+            from ._handoff import _KEPT_START_SECONDS, send_kept
+
+            kept_started = time.monotonic()
+            await send_kept()
+            if time.monotonic() - kept_started > _KEPT_START_SECONDS:
+                self._kept_not_before = time.monotonic() + self._lease_seconds
         result = await self._execute_one_inner(job)
         if getattr(result, "status", None) == "succeeded":
             try:
@@ -1753,7 +1765,8 @@ class ScheduledAgentExecutor:
 
         ``job`` is given for a job's result, not for notices. If this process
         cannot send the result itself, a running gateway that has the channel
-        is asked to send it (see :mod:`._handoff`).
+        is asked to send it (see :mod:`._handoff`). If its own send fails for a
+        temporary reason, the result is kept for a later run and this raises.
 
         ``notice_key`` names a failure or recovery notice. Without a name an
         equal text counts as a repeat, and the second alert for an error that
@@ -1795,9 +1808,22 @@ class ScheduledAgentExecutor:
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        result = sender(delivery, text)
-        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
-            result = await result
+        try:
+            result = sender(delivery, text)
+            if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+                result = await result
+        except Exception as e:
+            from ..bots._resilience import is_recoverable_error
+
+            if job is None or not is_recoverable_error(e, channel.lower()):
+                raise
+            from ._handoff import keep_for_later
+
+            if not await keep_for_later(delivery, text, job, e):
+                raise
+            raise RuntimeError(
+                f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
+            ) from e
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:
