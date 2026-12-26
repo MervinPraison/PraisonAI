@@ -20,6 +20,7 @@ import type { BotOSProtocol } from './protocols';
 import type { SlackBotOptions } from './slack';
 import type { TelegramBotOptions } from './telegram';
 import type { WhatsAppBotOptions } from './whatsapp';
+import { requireToolApproval } from './tool-approval';
 import { setHidden } from '../utils/hidden';
 
 export type { BotAgent, BotStartOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
@@ -70,6 +71,8 @@ export class Bot<P extends string = string> {
     if (!adapters.has(this.platform)) {
       throw new Error(`Unknown bot platform '${platform}'. Available: ${listBotPlatforms().join(', ')}. Add one with registerBotPlatform().`);
     }
+    const { agent, routes } = options as ChatBotOptions;
+    requireToolApproval(options as ChatBotOptions, agent, routes?.dm, routes?.group);
     setHidden(this, { options, loading: undefined, loaded: undefined, setup: [] });
   }
 
@@ -78,6 +81,9 @@ export class Bot<P extends string = string> {
     this.loading ??= Promise.resolve(adapters.get(this.platform)!(this.options)).then((bot) => {
       this.setup.forEach((apply) => apply(bot));
       return (this.loaded = bot);
+    }).catch((error) => {
+      this.loading = undefined; // another agent may do
+      throw error;
     });
     return this.loading;
   }
@@ -118,8 +124,9 @@ export class Bot<P extends string = string> {
 
   /** Give the bot its agent, or another one. */
   setAgent(agent: BotAgent): this {
+    requireToolApproval(this.options, agent);
     this.options = { ...this.options, agent };
-    return this.configure((bot) => bot.setAgent(agent));
+    return this.configure((bot) => bot.setAgent(this.options.agent!));
   }
 
   /** Answer messages yourself, before the agent sees them. */
