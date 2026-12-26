@@ -3,7 +3,17 @@
  * (and the format helpers from praisonaiagents/bots/format.py).
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
+import {
+  Agent, AgentTeam, ApprovalManager, BaseTool, Bot, BotOS, Router, RouterAgent, createDelegator, createSlackBot, createSubagentTool, tool,
+} from '../../../src/index';
+import { Task } from '../../../src/agent/types';
+import { BotConfig } from '../../../src/bots/config';
+import { DiscordBot } from '../../../src/bots/discord';
+import { SlackChatBot } from '../../../src/bots/slack';
+import { TelegramBot } from '../../../src/bots/telegram';
+import { WhatsAppBot } from '../../../src/bots/whatsapp';
+import { pluginTools } from '../../../src/tools/agent-tools';
 import {
   BasePlatformAdapter,
   SendResult,
@@ -184,6 +194,52 @@ describe('BasePlatformAdapter retry (Python _send_with_retry)', () => {
     expect(adapter.sleeps).toEqual([0.5, 1.0]);
   });
 
+  it('sends no more once its stop signal has fired', async () => {
+    const stop = new AbortController();
+    class Stoppable extends ScriptedAdapter {
+      protected get stopSignal() {
+        return stop.signal;
+      }
+      protected async sleep(seconds: number): Promise<void> {
+        await super.sleep(seconds);
+        stop.abort();
+      }
+    }
+    const adapter = new Stoppable([httpError(503), httpError(503)]);
+    const result = await adapter.deliver('chat', 'hello');
+    expect(result.ok).toBe(false);
+    expect(adapter.sends).toHaveLength(1);
+    expect(adapter.sleeps).toEqual([0.5]);
+    // Stopped already: it does not wait either.
+    await adapter.deliver('chat', 'again');
+    expect(adapter.sends).toHaveLength(2);
+    expect(adapter.sleeps).toEqual([0.5]);
+  });
+
+  it('lets an adapter hand its wait on to the built-in one, typed as Promise<void>', async () => {
+    class Longer extends BasePlatformAdapter {
+      tries = 0;
+      async connect(): Promise<boolean> {
+        return true;
+      }
+      async disconnect(): Promise<void> {}
+      async getChatInfo(): Promise<Record<string, unknown>> {
+        return {};
+      }
+      async send(chatId: ChatId): Promise<SendResult> {
+        if (this.tries++ === 0) throw httpError(503);
+        return new SendResult({ ok: true, chatId });
+      }
+      // The type check of the tests fails here when `sleep` resolves with anything else.
+      protected sleep(seconds: number): Promise<void> {
+        return super.sleep(seconds / 100);
+      }
+    }
+    const adapter = new Longer();
+    expect((await adapter.deliver('chat', 'hello')).ok).toBe(true);
+    expect(adapter.tries).toBe(2);
+  });
+
   it('short-circuits a permanent failure after one attempt and reports the kind', async () => {
     const adapter = new ScriptedAdapter([httpError(403, 'Forbidden: bot was kicked')]);
     const result = await adapter.deliver('chat', 'hello');
@@ -317,5 +373,179 @@ describe('format helpers (Python bots/format.py)', () => {
     expect(formatForDialect('**x**', 'discord_markdown')).toEqual(['**x**', null]);
     expect(formatForDialect('**x**', 'markdown')).toEqual(['x', null]);
     expect(formatForDialect(null, 'slack')).toEqual(['', null]);
+  });
+});
+
+describe('autoApproveTools: false', () => {
+  const clock = (approval?: boolean, name = 'clock') => tool({ name, description: 'The time', approval, execute: async () => 'noon' });
+  const agent = (more: object = {}) => new Agent({ name: 'Helper', instructions: 'Help.', llm: 'openai/gpt-6-luna', apiKey: 'dummy', verbose: false, ...more } as any);
+  const needsApproval = /autoApproveTools: false needs an agent that asks .*approval.*remove autoApproveTools/;
+  const off = { token: 'T', apiUrl: 'http://127.0.0.1:1', autoApproveTools: false };
+  const make = (given: any) => () => new TelegramBot({ ...off, agent: given });
+
+  it('is refused by every bot whose agent runs a tool without asking', () => {
+    for (const Adapter of [TelegramBot, DiscordBot, SlackChatBot, WhatsAppBot]) {
+      const build = (options: object) => () => new (Adapter as any)({ ...off, ...options });
+      expect(build({ agent: agent({ tools: [clock()] }) })).toThrow(needsApproval);
+      expect(build({ agent: agent(), routes: { group: agent({ tools: [clock()] }) } })).toThrow(needsApproval);
+      expect(build({ agent: agent(), routes: { dm: agent({ tools: [clock()] }) } })).toThrow(needsApproval);
+      expect(build({ agent: agent() })).not.toThrow();
+      expect(() => (build({})() as any).setAgent(agent({ tools: [clock()] }))).toThrow(needsApproval);
+    }
+    expect(make(agent({ tools: [clock()] }))).toThrow(/agent 'Helper' runs the tool 'clock' without asking/);
+  });
+
+  it('is refused by Bot, BotOS and createSlackBot too, and in a config', async () => {
+    const helper = agent({ tools: [clock()] });
+    expect(() => new Bot('telegram', { ...off, agent: helper })).toThrow(needsApproval);
+    expect(() => new Bot('telegram', { ...off, routes: { dm: helper } })).toThrow(needsApproval);
+    expect(() => new Bot('telegram', { ...off, routes: { group: helper } })).toThrow(needsApproval);
+    for (const config of [{ autoApproveTools: false }, new BotConfig({ autoApproveTools: false })]) {
+      expect(() => new Bot('telegram', { token: 'T', config, agent: helper })).toThrow(needsApproval);
+      expect(() => new TelegramBot({ token: 'T', config, agent: helper })).toThrow(needsApproval);
+      for (const Made of [TelegramBot, Bot.bind(null, 'telegram')] as any[]) expect(() => new Made({ token: 'T', config, autoApproveTools: true, agent: helper })).not.toThrow();
+    }
+    // Text, as from the environment, is shown as text.
+    expect(() => new TelegramBot({ token: 'T', autoApproveTools: 'true' as any, agent: helper })).toThrow(/^autoApproveTools: "true" needs/);
+    const bot = new Bot('telegram', off);
+    expect(() => bot.setAgent(helper)).toThrow(needsApproval);
+    expect(bot.hasAgent).toBe(false);
+    expect(() => new BotOS({ agent: helper, bots: [bot] })).toThrow(needsApproval);
+    await expect(createSlackBot({ botToken: 'T', signingSecret: 'S', apiUrl: off.apiUrl, autoApproveTools: false, agent: helper }).start()).rejects.toThrow(needsApproval);
+  });
+
+  it('is fine with an agent that asks, by itself or in its tools', () => {
+    for (const approval of [true, new ApprovalManager()]) expect(make(agent({ tools: [clock()], approval }))).not.toThrow();
+    expect(make(agent({ tools: [clock(true)] }))).not.toThrow();
+    expect(make(agent({ tools: [clock(true), clock(undefined, 'date')] }))).toThrow(/runs the tool 'date' without asking\. Use/);
+    // The AI SDK's function decides for each call, and nothing asks for a tool that describes itself without a question.
+    expect(make(agent({ tools: [{ name: 'clock', needsApproval: () => false, execute: async () => 'noon' }] }))).toThrow(needsApproval);
+    class Own extends BaseTool { name = 'clock'; description = 'The time'; needsApproval = true; async run() { return 'noon'; } }
+    expect(make(agent({ tools: [new Own()] }))).toThrow(needsApproval);
+  });
+
+  it.each([
+    ['suggest', 'write_file', false], [true, 'write_file', false],
+    ['auto_edit', 'write_file', true], ['auto_edit', 'delete_file', false], ['full_auto', 'delete_file', true],
+    [{ enabled: false, level: 'full_auto' }, 'write_file', false],
+  ])('with autonomy %j and the tool %s: refused %s', (autonomy, name, refused) => {
+    const level = new RegExp(`runs (the tool '${name}'|it) without asking, because its autonomy is '${autonomy}'. Set it to 'suggest'`);
+    const helper = agent({ approval: true, autonomy });
+    for (const given of [
+      agent({ tools: [clock(true, name)], approval: true, autonomy }),
+      new AgentTeam({ agents: [helper], tasks: [new Task({ name: 'time', description: 'Do it', tools: [{ [name]: { execute: async () => 'x' } }] } as any)] }),
+    ]) refused ? expect(make(given)).toThrow(level) : expect(make(given)).not.toThrow();
+  });
+
+  it('counts tools from anywhere', () => {
+    const runtime = {
+      runtimeVersion: '1', capabilities: () => ({}), supports: () => true, runTurn: async () => ({ content: 'x', metadata: {}, error: null }), async *streamTurn() {},
+      executeAgent: async () => ({}), async *streamAgent() {}, validateConfig: async () => [], healthCheck: async () => ({}),
+    };
+    const connection = Object.assign([{ name: 'remote', inputSchema: { type: 'object' }, execute: async () => 'x' }], { isConnected: true });
+    for (const more of [
+      { tools: connection }, { toolFunctions: { clock: () => 'noon' } }, { toolsets: ['web'] }, { web: true }, { skills: ['./skills'] },
+      { toolConfig: { allowGlobalTools: true } }, { tools: [{ type: 'web_search' }] },
+      { tools: [{ type: 'web_search' }], approval: true }, // the provider runs it, so nothing here can ask
+      { backend: { execute: async () => 'x' }, approval: true }, { runtime: { ...runtime, runtimeName: 'elsewhere' }, approval: true },
+    ]) expect(make(agent(more))).toThrow(needsApproval);
+    expect(make(agent({ web: true }))).toThrow(/gets the tools of `web` when it runs/);
+    for (const more of [{ runtime: true, tools: [clock()], approval: true }, { skills: [] }, { web: { search: false } },
+      { tools: [{ type: 'function', function: { name: 'later', parameters: {} } }], toolConfig: { allowGlobalTools: true }, approval: true },
+      { tools: [clock()], autonomy: 'auto_edit' }]) expect(make(agent(more))).not.toThrow();
+    const late = agent();
+    late.registerToolFunction('clock', () => 'noon');
+    expect(make(late)).toThrow(needsApproval);
+    const pair = [agent({ approval: true }), agent({ approval: true })];
+    pair[0].handoffs.push({ targetAgent: pair[1] } as any);
+    pair[1].handoffs.push({ targetAgent: pair[0] } as any);
+    expect(make(pair[0])).not.toThrow();
+  });
+
+  it.each<[string, (one: Agent) => object]>([
+    ['a handoff', (one) => ({ handoffs: [one] })],
+    ['asTool()', (one) => ({ tools: [one.asTool()] })],
+    ['the agent in tools', (one) => ({ tools: [one] })],
+    ['createSubagentTool()', (one) => ({ tools: [createSubagentTool(one)] })],
+    ['toAISDKTool()', (one) => ({ tools: { ask: createSubagentTool(one).toAISDKTool() } })],
+    ['toFunctionTool()', (one) => ({ tools: [createSubagentTool(one).toFunctionTool()] })],
+    ['toolFunctions', (one) => ({ toolFunctions: { ask: createSubagentTool(one).toFunctionTool() } })],
+    ['createDelegator()', (one) => ({ tools: createDelegator({ subagents: [one] }).tools })],
+  ])('looks at the agent behind %s, and not at the passing on', (_, passOn) => {
+    expect(make(agent({ ...passOn(agent({ name: 'Second', tools: [clock()] })), approval: true }))).toThrow(/agent 'Second' runs the tool 'clock'/);
+    expect(make(agent(passOn(agent({ name: 'Second', tools: [clock()], approval: true }))))).not.toThrow();
+    expect(make(agent(passOn(agent({ name: 'Second' }))))).not.toThrow();
+  });
+
+  it('knows the tools of a second copy of the package', () => {
+    // `require('praisonai')` and `import 'praisonai'` each load their own.
+    jest.isolateModules(() => {
+      const other = require('../../../src/index');
+      const given = { name: 'Second', instructions: 'Help.', llm: 'openai/gpt-6-luna', apiKey: 'dummy', verbose: false };
+      expect(make(new other.Agent({ ...given, tools: [other.tool({ name: 'clock', description: 'The time', approval: true, execute: async () => 'noon' })] }))).not.toThrow();
+      expect(make(agent({ tools: [new other.Agent({ ...given, tools: [clock()] }).asTool()], approval: true }))).toThrow(/agent 'Second'/);
+    });
+  });
+
+  it('looks into teams and routers, and refuses what it cannot look into', () => {
+    const plain = agent();
+    const helper = agent({ name: 'Second', tools: [clock()] });
+    const asks = agent({ tools: [clock()], approval: true });
+    const task = (more: object) => new Task({ name: 'time', description: 'Say the time', ...more } as any);
+    expect(make(new AgentTeam([plain, asks]))).not.toThrow();
+    expect(make(new Router({ a: { agent: plain, keywords: ['a'] }, b: { agent: asks } }))).not.toThrow();
+    expect(make(new AgentTeam([plain, helper]))).toThrow(/agent 'Second'/);
+    expect(make(new Router({ a: { agent: plain, keywords: ['a'] }, b: { agent: helper } }))).toThrow(/agent 'Second'/);
+    expect(make(new AgentTeam({ agents: [plain], tasks: [task({ agent: helper })] }))).toThrow(/agent 'Second'/);
+    const changed = task({ agent: asks });
+    const later = new AgentTeam({ agents: [asks], tasks: [changed] });
+    changed.agent = helper; // the team runs the agent that the task has now
+    expect(make(later)).toThrow(/agent 'Second'/);
+    expect(make(new RouterAgent({ routes: [{ agent: plain, condition: () => false }], defaultAgent: helper } as any))).toThrow(/agent 'Second'/);
+    const team = (agents: Agent[], given: object, more = {}) => make(new AgentTeam({ agents, tasks: [task(given)], ...more } as any));
+    expect(team([asks, plain], { tools: [clock()] })).toThrow(/the task 'time' has the tool 'clock', and agent 'Helper' runs it without asking/);
+    expect(team([asks], { tools: [clock()] })).not.toThrow();
+    expect(team([plain], { tools: [clock(true)] })).not.toThrow();
+    expect(team([asks], { tools: [helper.asTool()] })).toThrow(/agent 'Second'/);
+    // The task's own agent runs it, unless a manager gives it to another one.
+    expect(team([plain, asks], { agent: asks, tools: [clock()] })).not.toThrow();
+    expect(team([plain, asks], { agent: asks, tools: [clock()] }, { process: 'hierarchical' })).toThrow(/the task 'time'/);
+    expect(team([plain], { agent: plain, agentConfig: { name: 'Third' } })).not.toThrow();
+    expect(team([asks], {}, { planning: { tools: [clock()] } })).toThrow(/the planner of the team runs the tool 'clock'/);
+    expect(team([asks], {}, { planning: { tools: [helper] } })).toThrow(/agent 'Second'/);
+    for (const planning of [true, { tools: [clock(true)] }]) expect(team([asks], {}, { planning })).not.toThrow();
+    pluginTools.push({ name: 'plugged', execute: async () => 'x' });
+    try {
+      expect(team([asks], {}, { planning: true })).toThrow(/the planner of the team runs the tool 'plugged'/);
+      expect(team([asks], {}, { process: 'hierarchical' })).toThrow(/the manager of the team runs the tool 'plugged'/);
+      expect(team([asks], {})).not.toThrow();
+    } finally { pluginTools.length = 0; }
+    expect(make(new AgentTeam({ agents: [plain], tasks: [task({ agentConfig: { name: 'Third' } })] }))).toThrow(needsApproval);
+    expect(make({ name: 'own', chat: async () => 'hi' })).toThrow(/cannot see which tools agent 'own' runs/);
+    for (const routes of [[], [{ path: '/' }]]) expect(make({ name: 'own', chat: async () => 'hi', routes })).toThrow(/cannot see which tools/);
+  });
+
+  it('Bot takes another agent after one that got tools', async () => {
+    const late = agent();
+    const bot = new Bot('telegram', { ...off, agent: late });
+    late.registerToolFunction('clock', () => 'noon');
+    await expect(bot.adapter()).rejects.toThrow(needsApproval);
+    await expect(bot.setAgent(agent()).adapter()).resolves.toBeInstanceOf(TelegramBot);
+  });
+
+  it('true and the default print nothing; a setting without effect is named, also from a BotConfig', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const helper = agent({ tools: [clock()] });
+    new TelegramBot({ token: 'T', agent: helper });
+    new TelegramBot({ token: 'T', agent: helper, autoApproveTools: true });
+    new TelegramBot({ token: 'T', agent: helper, config: new BotConfig({ allowedUsers: ['1'] }) });
+    new TelegramBot({ ...off, agent: agent() });
+    expect(warn).not.toHaveBeenCalled();
+    new TelegramBot({ token: 'T', config: new BotConfig({ workspaceAccess: 'ro', workspaceDir: '/srv' }) });
+    expect(warn.mock.calls.flat().join(' ')).toContain('no effect in JavaScript yet: workspaceDir, workspaceAccess.');
+    warn.mockClear();
+    new TelegramBot({ token: 'T', streaming: false, debounceMs: 0, workspaceAccess: 'ro' });
+    expect(warn.mock.calls.flat().join(' ')).toContain('no effect in JavaScript yet: workspaceAccess.');
+    warn.mockRestore();
   });
 });

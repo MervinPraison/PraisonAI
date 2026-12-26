@@ -33,9 +33,11 @@ def resolve_approval_backend(
     value: Optional[str],
     non_interactive: bool = False,
     permissions_config: Optional[dict] = None,
+    project_dir: Optional[str] = None,
 ) -> Optional[Any]:
     """Resolve a CLI ``--approval`` value to an approval backend instance.
 
+    ``project_dir`` is where "always allow" answers count (default: the current folder).
     Standalone-capable backends are built locally; channel bot backends are
     delegated to the wrapper package when available.
     """
@@ -53,12 +55,12 @@ def resolve_approval_backend(
     if name in ("true", "console", "yes", "1"):
         from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
         return InteractiveCLIApprovalBackend(
-            non_interactive=non_interactive, permissions_config=permissions_config
+            project_dir, non_interactive=non_interactive, permissions_config=permissions_config
         )
 
     if name == "stream":
         from praisonai_code.cli.approval_backend import StreamApprovalBackend
-        return StreamApprovalBackend(permissions_config=permissions_config)
+        return StreamApprovalBackend(project_dir=project_dir, permissions_config=permissions_config)
 
     if name == "auto":
         from praisonaiagents.approval.backends import AutoApproveBackend
@@ -73,6 +75,7 @@ def resolve_approval_backend(
             "bypass": PermissionMode.BYPASS,
         }[name]
         return InteractiveCLIApprovalBackend(
+            project_dir,
             permission_mode=mode,
             non_interactive=non_interactive,
             permissions_config=permissions_config,
@@ -239,7 +242,7 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
 
         # A file that cannot be loaded does not switch off the rules of the others.
         # The managed one goes before the user's own, which names it.
-        sources = ("env", "project", "managed", "global")
+        sources = ("env", "personal", "project", "managed", "global")
         for skip in chain.from_iterable(combinations(sources, n) for n in range(len(sources))):
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings

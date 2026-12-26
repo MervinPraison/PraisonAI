@@ -4,6 +4,7 @@
  * of the same shape as theirs stand in.
  */
 import { startModelServer } from '../../helpers/http-model-server';
+import { alarm, until } from '../../helpers/wait';
 import { startService, type ServiceRequest } from '../../helpers/reroute-fetch';
 import { registerBuiltinTools, tools } from '../../../src/tools/tools';
 import { validateToolInstall } from '../../../src/tools/registry';
@@ -206,6 +207,7 @@ describe('Bedrock AgentCore', () => {
   it('clicks and fills on the page that navigate opened, one browser for each conversation', async () => {
     const [ann, bob] = [{ agentName: 'a', sessionId: 'ann' }, { agentName: 'a', sessionId: 'bob' }] as any[];
     const config = { timeout: 100 };
+    const time = alarm(config.timeout);
     const click = tools.bedrockBrowserClick(config);
     expect(await click.execute({ selector: '#x' }, ann)).toMatchObject({ success: false, error: expect.stringContaining('bedrockBrowserNavigate') });
     await tools.bedrockBrowserNavigate(config).execute({ url: 'https://a.example' }, ann);
@@ -214,7 +216,9 @@ describe('Bedrock AgentCore', () => {
     expect(await tools.bedrockBrowserFill(config).execute({ selector: '#f', value: 'v' }, bob)).toEqual({ success: true });
     expect(await tools.bedrockBrowserFill(config).execute({ selector: '#f', value: 'bad' }, bob)).toEqual({ success: false, error: 'No such field' });
     expect(calls.map(([name]) => name)).toEqual(['navigate 1', 'navigate 2', 'click 1', 'fill 2']);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await time.ring();
+    time.restore();
+    await until(() => calls.length > 5);
     expect(calls.slice(4).map(([name]) => name).sort()).toEqual(['close 1', 'close 2']);
   });
 

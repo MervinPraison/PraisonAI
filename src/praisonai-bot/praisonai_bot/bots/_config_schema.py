@@ -636,6 +636,10 @@ class ChannelConfigSchema(BaseModel):
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
+    approval_notify_url: Optional[str] = Field(
+        default=None,
+        description='URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.',
+    )
     approval_http_host: Optional[str] = None
     approval_http_port: Optional[int] = None
     
@@ -1028,8 +1032,9 @@ class GatewayServerSchema(BaseModel):
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
     # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    # or ``{store: {backend: redis, url: ...}}``
     admission: Optional[Dict[str, Any]] = Field(
-        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
     )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
@@ -1069,6 +1074,9 @@ class GatewayServerSchema(BaseModel):
     watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
     lifecycle: Optional[Dict[str, Any]] = None
     logging: Optional[Dict[str, Any]] = None
+    # Publish trace events of each WebSocket and channel turn on the default
+    # EventBus (#8577). Read at start: a change needs a restart.
+    tracing: Optional[bool] = None
     hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
     max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
     revoke_on_secret_rotation: Optional[bool] = None
@@ -1077,6 +1085,8 @@ class GatewayServerSchema(BaseModel):
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
     # (event JSON on stdin) — the config-only counterpart to inbound ``hooks``.
     hooks_outbound: Optional[List["OutboundHookSchema"]] = None
+    # Installed program that gives the gateway a public address (#8519)
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
 
     @field_validator("overflow_policy")
     @classmethod
@@ -1283,7 +1293,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``max_steps`` and ``permission_mode``
+    # (``dont_ask`` or ``plan``) limit every member turn and only tighten.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1311,12 +1322,11 @@ class GatewayConfigSchema(BaseModel):
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
-            from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _room_config, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    config = RoomConfig.from_dict(str(name), data or {})
+                    config = _room_config(name, data)
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:

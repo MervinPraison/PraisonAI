@@ -31,7 +31,7 @@ from ..utils.turn_limit import (
 )
 from .tool_execution import (
     MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
-    _permission_rules, _server_name_check,
+    _offered_first, _permission_rules, _server_name_check,
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
@@ -142,6 +142,35 @@ async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
 # Public names for other PraisonAI packages (G-22); the private names stay.
 raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
     _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
+
+
+def _raise_if_failed(turns, agent, reply):
+    """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
+    reply = _raise_if_cut(turns, agent, reply)
+    reason = getattr(reply, "completion_reason", None)  # an autonomous run says so in its result
+    if reason in ("timeout", "interrupted"):
+        raise InterruptedError(reply.output)
+    if reason == "error":
+        raise _turn_error(turns, agent) or RuntimeError(reply.error)
+    if reply is None and (error := _turn_error(turns, agent)) is not None:
+        raise error
+    return reply
+
+
+def _chat_or_raise(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)`` for callers that report success: a failed or cut turn raises.
+
+    ``None`` without an error, such as a turn that a hook blocked, is returned. An
+    autonomous run reports such a turn as an error, so that raises.
+    """
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise`."""
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, await getattr(agent, _method)(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
@@ -2111,8 +2140,8 @@ class ChatMixin:
         """The tool of this Agent that ``name`` stands for, or None."""
         # Only declared tools: never globals() or __main__, which execution
         # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == name:
+        for tool in _offered_first(self.tools, name):
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
                 return tool
         return None
 
@@ -3865,11 +3894,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        """Fold steering notes into the prompt; in a list, into the first text part: the history keeps that one."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+        if not isinstance(prompt, list):
+            return f"{prompt}\n\n{text}"
+        for i, part in enumerate(prompt):
+            if part.get("type") == "text":
+                return [*prompt[:i], {**part, "text": f"{part['text']}\n\n{text}"}, *prompt[i + 1:]]
+        return [*prompt, {"type": "text", "text": text}]
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
@@ -5707,7 +5741,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -6458,7 +6492,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 

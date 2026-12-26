@@ -640,6 +640,19 @@
           "default": null,
           "title": "Approval Webhook Url"
         },
+        "approval_notify_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.",
+          "title": "Approval Notify Url"
+        },
         "approval_http_host": {
           "anyOf": [
             {
@@ -1939,7 +1952,7 @@
             }
           ],
           "default": null,
-          "description": "Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+          "description": "Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
           "title": "Admission"
         },
         "preauth_max_connections_per_ip": {
@@ -2189,6 +2202,18 @@
           "default": null,
           "title": "Logging"
         },
+        "tracing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tracing"
+        },
         "hooks_idempotency": {
           "anyOf": [
             {
@@ -2259,6 +2284,22 @@
           ],
           "default": null,
           "title": "Hooks Outbound"
+        },
+        "tunnel": {
+          "anyOf": [
+            {
+              "enum": [
+                "cloudflared",
+                "ngrok"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tunnel"
         }
       },
       "title": "GatewayServerSchema",

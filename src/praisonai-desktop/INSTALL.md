@@ -111,6 +111,11 @@ for an administrator password.
 If the app needs the WebView2 runtime and it is missing, the installer fetches
 it. Windows 11 and up-to-date Windows 10 already have it.
 
+Maintainers can check a build in CI with `tools/windows-install-smoke.ps1`. It
+runs the installer silently, starts the app with a ready Python environment,
+waits until the engine reports the expected version, and uninstalls the app. It
+does not check **Set up PraisonAI**, the button a clean machine shows first.
+
 ### Code signing & Windows 11 Smart App Control (honest status)
 
 - **Desktop shell & NSIS installer:** Official releases built with Azure

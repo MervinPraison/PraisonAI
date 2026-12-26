@@ -195,6 +195,44 @@ class InboundDebouncer:
         return count
 
 
+async def join_burst(
+    debouncer: InboundDebouncer,
+    session: Any,
+    key: Hashable,
+    text: str,
+    item: Any = None,
+    *,
+    user_id: str,
+    message_id: str,
+    chat_id: str = "",
+    account: str = "default",
+) -> Optional[DebouncedBatch]:
+    """``debouncer.debounce()`` for a message that the platform may deliver again.
+
+    A burst runs under the id of its last message. If that one was answered
+    before, the session's journal would reject the turn and lose the new texts
+    beside it, so such a message is dropped here (``None``). The ids of the
+    others are noted, and the journal records them when the turn completes.
+    """
+    from ._ingress import InboundJournal
+
+    journal = getattr(session, "_ingress_journal", None)
+    if not isinstance(journal, InboundJournal) or not message_id or debouncer._debounce_s <= 0:
+        return await debouncer.debounce(key, text, *(() if item is None else (item,)))
+
+    entry = session._journal_entry(user_id, chat_id, account, message_id)
+    try:
+        if journal.is_handled(**entry):
+            return None
+    except Exception as e:
+        logger.warning("Could not look up message %s in the journal: %s", message_id, e)
+    batch = await debouncer.debounce(key, text, (item, message_id))
+    if batch is None:
+        return None
+    session._note_burst(entry, [other for _, other in batch.items if other != message_id])
+    return DebouncedBatch(final=batch.final, items=tuple(own for own, _ in batch.items))
+
+
 class ArrivalOrder:
     """Runs concurrent handlers one at a time, in the order they joined.
 

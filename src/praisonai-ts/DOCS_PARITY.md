@@ -18,7 +18,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
-| ✅ AI SDK | 39 | 8 | 1139 |
+| ✅ AI SDK | 39 | 8 | 1141 |
 | ✅ Agent | 132 | 7 | 3360 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
@@ -87,7 +87,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
 | ✅ Token Management | 1 | 1 | 115 |
-| ✅ Tools | 60 | 18 | 3070 |
+| ✅ Tools | 60 | 18 | 3074 |
 | ✅ Tracing | 12 | 3 | 428 |
 | ✅ Vector Store | 10 | 2 | 558 |
 | ✅ Video | 4 | 1 | 246 |

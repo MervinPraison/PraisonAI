@@ -7,6 +7,8 @@ Port of OpenClaw's tool-loop-detection.ts patterns to Python.
 
 import hashlib
 import json
+import sys
+
 import pytest
 from unittest.mock import patch
 
@@ -246,6 +248,21 @@ class TestRecordToolOutcome:
 
 class TestLoopDetectionPlugin:
     """Tests for the plugin interface (hooks integration)."""
+
+    @pytest.fixture(autouse=True)
+    def _own_registry(self, monkeypatch):
+        """Importing the plugin adds a global hook, which must not reach the tests that run later."""
+        from praisonaiagents import plugins
+        from praisonaiagents.hooks import registry
+
+        monkeypatch.setattr(registry, "_default_registry", registry.HookRegistry())
+        # Set, then remove: a removal alone would leave the first import behind,
+        # and a later test would find the plugin loaded but without its hook.
+        name = "praisonaiagents.plugins.loop_detection_plugin"
+        monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(plugins, "loop_detection_plugin", None, raising=False)
+        monkeypatch.delattr(plugins, "loop_detection_plugin")
 
     def test_plugin_importable(self):
         from praisonaiagents.plugins import loop_detection_plugin  # noqa

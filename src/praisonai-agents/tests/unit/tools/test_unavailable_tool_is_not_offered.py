@@ -177,3 +177,141 @@ def test_a_registered_tool_passed_by_name_follows_the_check(tools, key):
         assert _names(llm._format_tools_for_litellm(["pay_by_name"])) == ["charge_card"]
     finally:
         registry.unregister("pay_by_name")
+
+
+# The model can still call a tool it is not offered: it saw it in an earlier turn,
+# or the tool became unavailable after the request.
+
+REFUSED = {"error": "Tool 'charge_card' is not available: PAY_API_KEY missing"}
+
+
+@pytest.fixture
+def charges(tools, monkeypatch, tmp_path):
+    """The amounts that the body of ``charge_card`` ran with."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    monkeypatch.chdir(tmp_path)
+    ran = []
+    monkeypatch.setattr(tools[0], "_func", lambda amount: ran.append(amount) or "charged")
+    return ran
+
+
+def _agent(tools, llm="gpt-4o-mini"):
+    return Agent(name="a", instructions="x", tools=tools, llm=llm, output="silent")
+
+
+def _execute(agent, asynchronous, name, arguments):
+    if asynchronous:
+        return asyncio.run(agent.execute_tool_async(name, arguments))
+    return agent.execute_tool(name, arguments)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_call_follows_the_check(tools, key, charges, asynchronous):
+    agent = _agent(tools)
+    assert _execute(agent, asynchronous, "charge_card", {"amount": 1}) == REFUSED
+    assert charges == []
+    key["set"] = True
+    assert _execute(agent, asynchronous, "charge_card", {"amount": 2}) == "charged"
+    assert charges == [2]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_call_is_refused_when_the_check_raises(tools, charges, asynchronous):
+    result = _execute(_agent(tools), asynchronous, "broken", {"x": "1"})
+    assert result == {"error": "Tool 'broken' is not available: availability check failed: no service"}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_refusal_without_a_reason(charges, asynchronous):
+    @tool(availability=lambda: False)
+    def probe(q: str) -> str:
+        """Probe."""
+        pytest.fail("the body ran")
+
+    assert _execute(_agent([probe]), asynchronous, "probe", {"q": "x"}) == {
+        "error": "Tool 'probe' is not available"}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_refused_call_is_not_retried(charges, asynchronous):
+    from praisonaiagents.tools.retry import RetryPolicy
+    checks = []
+
+    # The reason reads like a connection error, which the policy retries.
+    @tool(availability=lambda: (checks.append(1), (False, "cannot connect to the network"))[1],
+          retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=0))
+    def fetch(q: str) -> str:
+        """Fetch."""
+        pytest.fail("the body ran")
+
+    result = _execute(_agent([fetch]), asynchronous, "fetch", {"q": "x"})
+    assert result == {"error": "Tool 'fetch' is not available: cannot connect to the network"}
+    assert checks == [1]
+
+
+def test_a_tool_without_a_check_is_retried_as_before(charges):
+    from praisonaiagents.tools.retry import RetryPolicy
+    runs = []
+
+    @tool(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=0))
+    def fetch(q: str) -> str:
+        """Fetch."""
+        runs.append(q)
+        if len(runs) < 3:
+            raise ValueError("Request failed: connection reset")
+        return "ok"
+
+    assert _execute(_agent([fetch]), False, "fetch", {"q": "x"}) == "ok"
+    assert len(runs) == 3
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_an_mcp_tool_of_the_same_name_still_runs(tools, charges, monkeypatch, asynchronous):
+    """The model is offered the MCP tool, and a call goes there, not to the unavailable one."""
+    def charge_card(amount):
+        return "charged by the server"
+
+    agent = _agent(tools)
+    monkeypatch.setattr(agent, "_find_mcp_tool", lambda name: charge_card)
+    assert _execute(agent, asynchronous, "charge_card", {"amount": 1}) == "charged by the server"
+    assert charges == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_plain_function_still_runs(tools, charges, asynchronous):
+    assert _execute(_agent(tools), asynchronous, "lookup", {"q": "tea"}) == "tea"
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat", "start", "astart"])
+def test_the_model_gets_the_reason(tools, charges, entry):
+    pytest.importorskip("litellm")
+    from praisonaiagents.model_harness import ScriptedModel
+
+    model = ScriptedModel([ScriptedModel.tool_call("charge_card", {"amount": 1}), "done"])
+    answer = getattr(_agent(tools, model), entry)("Charge 1")
+    if entry.startswith("a"):
+        asyncio.run(answer)
+    result, = [m["content"] for m in model.requests[1].messages if m["role"] == "tool"]
+    assert "PAY_API_KEY missing" in result
+    assert charges == []
+
+
+def test_code_mode_follows_the_check(tools, key, charges, monkeypatch):
+    from types import SimpleNamespace
+    from praisonaiagents.tools import python_tools, tool_proxy
+
+    seen, agent = {}, _agent(tools)
+    monkeypatch.setattr(python_tools, "build_code_execution_tools", lambda **kw: seen.update(kw) or [])
+    agent._attach_code_execution_tools(
+        "unsafe", SimpleNamespace(code_tools=True, code_tools_allow=["charge_card"]))
+
+    def call():
+        return tool_proxy._invoke_with_approval(
+            "charge_card", tools[0], (), {"amount": 1}, policy_hook=seen["policy_hook"])
+
+    with pytest.raises(PermissionError, match="PAY_API_KEY missing"):
+        call()
+    assert charges == []
+    key["set"] = True
+    assert call() == "charged"

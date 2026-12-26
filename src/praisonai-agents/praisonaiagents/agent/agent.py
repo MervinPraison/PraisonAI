@@ -2121,11 +2121,12 @@ Your Role: {self.role}
         # ``deny`` rules then both hide tools from the advertised schema and
         # block them at call time (native + MCP, uniformly). Failures here are
         # non-fatal — the frozenset tier and call-time gate remain in effect —
-        # except with rules of the user: no agent is built without those.
-        # Rules the user gave the whole process (``set_user_permissions``) apply
-        # to every agent, so they attach a manager even without a block.
-        from ..permissions.user_rules import get_user_permissions
-        if self._approval_permissions or get_user_permissions():
+        # except with rules of the user or operator: no agent is built without those.
+        # Rules the user gave the whole process (``set_user_permissions``) and an
+        # operator policy apply to every agent, so they attach a manager even without a block.
+        from ..permissions.user_rules import get_operator_rules, get_user_permissions
+        _operator_rules = get_operator_rules()  # an unusable policy stops the build here
+        if self._approval_permissions or _operator_rules or get_user_permissions():
             try:
                 from ..permissions.manager import PermissionManager, PermissionRule, working_folder
                 if isinstance(self._approval_permissions, PermissionManager):
@@ -2144,9 +2145,9 @@ Your Role: {self.role}
                                 _mgr.add_rule(_rule, persist=False)  # for this agent only
                 self._permission_manager = _mgr
             except Exception as _e:
-                if get_user_permissions():
+                if _operator_rules or get_user_permissions():
                     raise ValueError(
-                        f"The permission rules of the user could not be applied to agent {self.name!r}: {_e}"
+                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
                     ) from _e
                 logging.getLogger(__name__).warning(
                     "Could not initialize PermissionManager from permissions config: %s", _e
@@ -2517,11 +2518,11 @@ Your Role: {self.role}
             elif k in ("_db_run_context", "_db_session_init_lock"):
                 # A clone starts outside the source agent's active DB turn.
                 continue
-            elif k == "_tool_executor":
-                # Thread pools can't be copied; the clone lazily builds its own.
+            elif k in ("_tool_executor", "_cli_backend_session_locks"):
+                # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
-                # Per-agent lazy locks. The clone builds its own if needed.
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+                # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
@@ -2628,20 +2629,31 @@ Your Role: {self.role}
             if name in fork.__dict__:
                 setattr(self, name, fork.__dict__[name])
 
-    def clone_for_channel(self) -> "Agent":
+    def clone_for_channel(self, *, max_steps: Optional[int] = None, permission_mode: Optional[str] = None) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
-        
+
         This method safely clones an agent for use in multi-channel scenarios
         by avoiding deepcopy issues with tools/handoffs and creating fresh
         instances of mutable objects like interrupt_controller.
-        
+
+        ``max_steps`` and ``permission_mode`` (a ``PermissionMode`` value) are
+        limits for the copy. They only tighten: where this agent is already as
+        strict, its own setting stays. This agent is not changed.
+
         Returns:
             Agent: A new Agent instance with copied configuration but fresh
                   locks, interrupt controller, and shallow-copied tools.
+
+        Raises:
+            ValueError: A limit is not valid or cannot hold for this agent.
         """
         import copy
         from ..tools.base import BaseTool
-        
+
+        # A cli_backend runs its own tool loop and would ignore the limits.
+        if self._cli_backend is not None and (max_steps is not None or permission_mode is not None):
+            raise ValueError("max_steps and permission_mode do not apply to an agent with a cli_backend")
+
         # Build kwargs for new Agent instance, copying core attributes
         clone_kwargs = {
             # Core identity
@@ -2777,7 +2789,12 @@ Your Role: {self.role}
                     elif old_attr == 'auto_save' and clone_kwargs['memory'] is None:
                         from ..config.feature_configs import MemoryConfig
                         clone_kwargs['memory'] = MemoryConfig(auto_save=value)
-        
+
+        if max_steps is not None and max_steps < clone_kwargs['execution'].resolved_max_steps():
+            # A copy: the clone shares its ExecutionConfig with this agent.
+            from dataclasses import replace
+            clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
+
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;
         # otherwise the constructor's name-collision guard would treat a copied
@@ -2805,6 +2822,14 @@ Your Role: {self.role}
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
         if self._permission_mode is not None:
             clone._permission_mode = self._permission_mode
+        if permission_mode is not None:
+            from ..permissions.rules import PermissionMode
+            from ..tools.subagent_tool import _is_stricter
+            mode = PermissionMode(permission_mode)
+            if _is_stricter(mode, clone._permission_mode):
+                if self._approve_all_tools:  # the mode decides first, so the approver would not be asked
+                    raise ValueError("permission_mode cannot limit an agent with all_tools=True approval")
+                clone._permission_mode = mode
         clone._auto_memory, clone._output_style = self._auto_memory, self._output_style
         if self._reasoning_effort is not None:
             clone.reasoning_effort = self._reasoning_effort
@@ -7011,7 +7036,7 @@ Answer:"""
     
     def _cli_backend_session_state(
         self, session_id: Optional[str],
-    ) -> tuple[str, set[str], dict[str, asyncio.Lock]]:
+    ) -> tuple[str, set[str], dict[str, threading.Lock]]:
         """Get the runtime session state shared by this agent's delegated turns."""
         started_sessions = getattr(self, "_cli_backend_sessions_started", None)
         if started_sessions is None:
@@ -7056,17 +7081,12 @@ Answer:"""
             # Serialise session establishment per session id: without the
             # lock, concurrent turns could both observe "not started" and
             # spawn two fresh CLI conversations for one session.
-            session_lock = session_locks.setdefault(session_id, asyncio.Lock())
-            try:
-                await session_lock.acquire()
-            except RuntimeError:
-                # The stored lock is bound to a previous (closed) event loop —
-                # common when sync callers wrap each turn in its own loop.
-                # Re-key a fresh lock for this loop; cross-loop turns are
-                # serial by construction, so mutual exclusion is preserved.
-                session_lock = asyncio.Lock()
-                session_locks[session_id] = session_lock
-                await session_lock.acquire()
+            # Not an asyncio.Lock: parallel workflow branches share a session on
+            # different event loops, and that lock never wakes a waiter on
+            # another loop.
+            session_lock = session_locks.setdefault(session_id, threading.Lock())
+            while not session_lock.acquire(blocking=False):
+                await asyncio.sleep(0.05)
             lock_held = True
             session_binding = CliSessionBinding(
                 session_id=session_id,
@@ -7183,8 +7203,9 @@ Answer:"""
 
             return self._coerce_structured_output(content, kwargs.get("output_pydantic"))
 
-        except (asyncio.CancelledError, InterruptedError):
-            # Release the session lock on either form of cancellation.
+        except (asyncio.CancelledError, InterruptedError, GeneratorExit):
+            # Release the session lock on any form of cancellation, also when the
+            # loop was closed with this turn still pending.
             # ``lock_held`` guards against releasing a lock a concurrent turn
             # has since acquired; names may be unbound if cancellation preceded
             # their assignment.
