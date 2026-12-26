@@ -266,8 +266,9 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
 
   // These say who may do what. Without them the bot would allow more than the file does.
   if (!isUnset(from.bindings)) throw new Error(`${place}.bindings is not supported in JavaScript. Use routes with dm, group and default.`);
-  if (from.auto_approve_tools != null && !reader.flag(from.auto_approve_tools) && anyTools) {
-    throw new Error(`${place}.auto_approve_tools: false is not supported in JavaScript, where the bots run tools without asking. Take the tools from the agents, or remove the field.`);
+  const askFirst = from.auto_approve_tools != null && !reader.flag(from.auto_approve_tools);
+  if (askFirst && anyTools) {
+    throw new Error(`${place}.auto_approve_tools: false needs agents without tools, because a bot cannot ask in the chat and this file has no setting for approval. Take the tools from the agents, remove the field, or make the agents and the bot in code, with \`approval\`.`);
   }
 
   reader.unknown(from, place, CHANNEL_FIELDS);
@@ -316,6 +317,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     allowedUsers, blocklist: ids('blocklist'), allowedChannels: ids('allowed_channels'),
     ...(policy && { unknownUserPolicy: policy as UnknownUserPolicy }),
     ownerUserId: from.owner_user_id ? String(from.owner_user_id).trim() : undefined,
+    autoApproveTools: askFirst ? false : undefined,
     allowSilence: reader.flag(from.allow_silence) || undefined,
     silenceToken: from.silence_token || undefined,
     sessionScope: scope === 'per_chat' ? 'per_chat' : 'per_user',

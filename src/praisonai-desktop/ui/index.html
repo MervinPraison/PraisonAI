@@ -652,8 +652,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
 @media(max-width:56rem){
   #ws{position:absolute;top:0;right:0;bottom:0;width:min(22rem,88vw);max-width:88vw;z-index:30;box-shadow:var(--shadow-md)}
 }
-.ws-hd{display:flex;gap:.4rem;align-items:center;padding:.5rem .6rem;border-bottom:1px solid var(--rule);flex:none}
-.ws-root{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
+.ws-hd{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:.5rem .6rem;border-bottom:1px solid var(--rule);flex:none}
+.ws-root{flex:1 1 100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
 #wsTree{flex:1 1 40%;min-height:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:.3rem 0;list-style:none}
 #wsTree:empty::before{content:"Open a folder to browse files.";display:block;padding:.65rem .75rem;font-size:.76rem;color:var(--mute)}
 #wsTree li{padding:.22rem .7rem;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:.25rem}
@@ -1176,6 +1176,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
       <span class="ws-root" id="wsRoot">No folder open</span>
       <button class="ghost" id="wsUp" type="button" aria-label="Parent folder">↑</button>
       <button class="ghost" id="wsOpen" type="button">Open folder…</button>
+      <button class="ghost" id="wsTerminal" type="button" disabled>Open terminal here</button>
     </div>
     <ul id="wsTree" role="tree" aria-label="Workspace files"></ul>
     <pre id="wsPreview" tabindex="0" aria-label="File preview"></pre>
@@ -1359,8 +1360,7 @@ const SETTINGS = [
   { key: "approval_timeout", section: "safety", label: "Approval timeout",
     description: "Seconds to wait before declining an unanswered request.",
     control: { kind: "number", min: 10, max: 3600, step: 10, unit: "s" },
-    default: 300, validate: clampNum(10, 3600),
-    visibleWhen: (g) => g("approval_mode") !== "never" },
+    default: 300, validate: clampNum(10, 3600) },
 
   { key: "confirm_delete", section: "safety", label: "Confirm before deleting a chat",
     control: { kind: "toggle" }, default: true },
@@ -1424,7 +1424,7 @@ const SETTINGS = [
 
   // ---- Integrations -------------------------------------------------------
   { key: "mcp_servers", section: "integrations", label: "MCP servers",
-    description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
+    description: "Chat can use the tools of enabled remote connectors. Local servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
 
@@ -3235,7 +3235,12 @@ document.getElementById('logsBtn').addEventListener('click',openEngineLog);
 // textContent, so a previewed file can never run script in the webview.
 const wsPane=document.getElementById('ws'), wsTree=document.getElementById('wsTree');
 const wsPreview=document.getElementById('wsPreview'), wsRootEl=document.getElementById('wsRoot');
+const wsTerminal=document.getElementById('wsTerminal');
 let wsPath='';
+function wsSetRoot(root){
+  wsRootEl.textContent=root||'No folder open'; wsRootEl.title=root||'';
+  wsTerminal.disabled=!root;
+}
 async function wsCall(path, body){
   const opts=body===undefined ? {} : {method:'POST', headers:{'content-type':'application/json'},
                                        body:JSON.stringify(body)};
@@ -3272,7 +3277,7 @@ async function wsShow(on){
   if(!on||!requireEngine('The workspace')) return;
   try{
     const s=await wsCall('/workspace');
-    wsRootEl.textContent=s.root||'No folder open'; wsRootEl.title=s.root||'';
+    wsSetRoot(s.root);
     if(s.root) await wsLoad(wsPath);
   }catch(e){ wsPreview.textContent='The engine is not reachable.'; }
 }
@@ -3286,8 +3291,13 @@ document.getElementById('wsOpen').addEventListener('click',async()=>{
   if(!root) return;
   const r=await wsCall('/workspace',{root});
   if(!r.ok){ toast(r.error||'Cannot open that folder'); return; }
-  wsRootEl.textContent=r.root; wsRootEl.title=r.root; wsPath=''; wsPreview.textContent='';
+  wsSetRoot(r.root); wsPath=''; wsPreview.textContent='';
   await wsLoad('');
+});
+// The shell opens the system's own terminal and reads the folder itself.
+wsTerminal.addEventListener('click',async()=>{
+  try{ await invoke('open_workspace_terminal'); }
+  catch(e){ toast(String(e && e.message ? e.message : e)); }
 });
 document.getElementById('wsInsert').addEventListener('click',()=>{
   const selection=window.getSelection();
@@ -3549,7 +3559,7 @@ async function runActionInner(def){
       +'<button type="button" class="ghost" id="m-close">Close</button></div>'
       +'<div class="panel-scroll">'
       +'<h3>Remote connectors</h3>'
-      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Desktop chat uses its built-in tools.</div>'
+      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Chat can use the tools of enabled connectors. Each call asks you first.</div>'
       +'<div id="connlist"></div>'
       +'<div class="fld"><label for="c-pick">Add connector</label><select id="c-pick"></select></div>'
       +'<div class="row"><button type="button" id="c-add">Add connector</button></div>'
@@ -3619,6 +3629,8 @@ async function runActionInner(def){
         d.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
           +'<div class="srow-ctl"><button class="ghost c-auth">Sign in</button>'
           +'<button class="ghost c-test">Test</button>'
+          +'<button type="button" class="sw'+(c.enabled?' on':'')
+          +'" role="switch" aria-checked="'+String(!!c.enabled)+'"><i aria-hidden="true"></i></button>'
           +'<button class="rst" title="Remove">✕</button></div></div>';
         d.querySelector('b').textContent=c.label;
         let info=LABEL[c.state]||c.state;
@@ -3632,6 +3644,14 @@ async function runActionInner(def){
           if(!r.ok) await showErr(r.error); renderConn(); };
         d.querySelector('.c-test').onclick=async()=>{ const r=await connApi('/connectors/test',{name:c.name});
           if(!r.ok) await showErr(r.error); renderConn(); };
+        const sw=d.querySelector('.sw');
+        sw.setAttribute('aria-label','Use '+c.label+' in chat');
+        sw.onclick=async()=>{
+          sw.disabled=true;                                 // the action flips: a second click would undo it
+          const r=await connApi('/mcp',{action:'toggle',name:c.name})
+            .catch(()=>({ok:false,error:'The engine did not answer.'}));
+          if(!r.ok) await showErr(r.error);
+          sw.disabled=false; renderConn().catch(()=>{}); };
         d.querySelector('.rst').onclick=async()=>{
           if(!await askConfirm('Remove '+c.label+'?',{ok:'Remove'})) return;
           await connApi('/mcp',{action:'remove',name:c.name}); renderConn(); };

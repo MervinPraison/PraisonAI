@@ -280,6 +280,10 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+class _ToolUnavailable(dict):
+    """The error of a call refused by the tool's own availability check: never retried, whatever its text says."""
+
+
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
     error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
@@ -4420,7 +4424,8 @@ class ToolExecutionMixin:
                         result.get("approval_error") or
                         result.get("policy_denied") or
                         result.get("guardrail_denied") or
-                        result.get("circuit_open")):
+                        result.get("circuit_open") or
+                        isinstance(result, _ToolUnavailable)):
                         return result
 
                     # The body already ran and may have completed its side effect
@@ -4804,13 +4809,26 @@ class ToolExecutionMixin:
         return processed
 
     def _check_tool_policy_and_guardrails(self, function_name, arguments, tools=None):
-        """Gate a tool call through the attached PolicyEngine and tool guardrails.
+        """Gate a tool call through the tool's availability check, the attached
+        PolicyEngine and tool guardrails.
 
-        Consults ``self._policy`` (a ``PolicyEngine``) via ``check_tool`` and any
-        tool-call guardrails exposing ``validate_tool_call``. Returns an error
-        dict when the call is denied, or ``(None, arguments)`` (arguments possibly
-        rewritten by a guardrail) when allowed. Zero overhead when neither is set.
+        First asks the declared tool's own ``availability`` check again: the model
+        can name a tool from an earlier turn, or one that became unavailable after
+        the request. Its answer does not count when an MCP tool of that name runs instead.
+        Then consults ``self._policy`` (a ``PolicyEngine``) via
+        ``check_tool`` and any tool-call guardrails exposing ``validate_tool_call``.
+        Returns an error dict when the call is refused, or ``(None, arguments)``
+        (arguments possibly rewritten by a guardrail) when allowed. Only a tool
+        lookup is added when none of them is set.
         """
+        from ..tools.schema import _tool_availability
+        available, reason = _tool_availability(self._find_declared_tool(function_name, tools))
+        # Without a list of its own a call goes to an MCP tool of that name first.
+        if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
+            error = f"Tool '{function_name}' is not available" + (f": {reason}" if reason else "")
+            logger.info(error)
+            return _ToolUnavailable(error=error, _praison_retryable=False)
+
         offered, own, remote = function_name, (), ()
         if getattr(self, "_policy", None) is not None or getattr(self, "_tool_call_guardrails", None):
             with _checking_tools(self, tools):
@@ -4996,9 +5014,9 @@ class ToolExecutionMixin:
             logger.error(error_msg)
             return {"error": error_msg, "approval_error": True}
 
-        # Policy/guardrail gate (protocol-driven). Runs after approval so an
-        # explicit PolicyEngine deny or a tool-call guardrail can block a tool
-        # before dispatch (native + MCP, uniform). Zero overhead when unset.
+        # Availability/policy/guardrail gate (protocol-driven). Runs after approval
+        # so an explicit PolicyEngine deny or a tool-call guardrail can block a
+        # tool before dispatch (native + MCP, uniform).
         policy_result = self._check_tool_policy_and_guardrails(function_name, arguments)
         if isinstance(policy_result, dict):
             return policy_result  # Error dict
