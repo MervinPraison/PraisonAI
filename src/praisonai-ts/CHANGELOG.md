@@ -16,6 +16,8 @@ What changed in each release of the `praisonai` npm package.
   code `REFUSED`, as one that is not streamed.
 - When a provider's filter, or the model, refuses and leaves no text, `lastStopReason` is `content_filtered`
   instead of `error`, as in Python. The call still rejects with the code `REFUSED`.
+  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
+  `maxBudget`, the rest is asked for only when there is room for it.
 
 ### Behaviour changes in 1.15.0
 

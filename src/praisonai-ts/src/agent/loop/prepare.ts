@@ -43,6 +43,8 @@ export interface PreparedTurn {
   ownWords?: boolean;
   /** What the answer is checked against. */
   answerSchema?: Record<string, any> | TypedOutput;
+  /** The token limit cut the answer off, and asking for the rest failed. */
+  restMissing?: boolean;
   /** The provider has checked the answer already. */
   answerFits?: boolean;
   /** The provider has read the answer as JSON and found a string. */
