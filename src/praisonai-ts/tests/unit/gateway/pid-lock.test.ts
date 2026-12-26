@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { elapsedSeconds, findProcess, GatewayPIDLock } from '../../../src/gateway/pid-lock';
+import { elapsedSeconds, GatewayPIDLock, isStillRunning } from '../../../src/gateway/pid-lock';
 import { bundle, startScript, type Child } from '../../helpers/bundle';
 
 const now = () => Date.now() / 1000;
@@ -34,6 +34,8 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(folder, { recursive: true, force: true }));
 
 const lock = () => new GatewayPIDLock({ lockDir: folder });
+/** When a process began, in seconds since 1970. */
+const startOf = (pid: number) => now() - elapsedSeconds(execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8' }));
 /** A file as Python writes it. */
 const write = (pid: number | string, { at = now(), created = '' as number | string, more = '' } = {}) =>
   fs.writeFileSync(file, `${pid}\n127.0.0.1\n8765\n${Math.floor(at)}\n${created}\n${more}`);
@@ -101,10 +103,10 @@ describe('GatewayPIDLock', () => {
   });
 
   it('does not take the time of a Python file more exactly than it can', async () => {
-    const seconds = (await findProcess(alive))!.started!;
-    write(alive, { at: now(), created: seconds + 1.5 });
+    const seconds = startOf(alive);
+    write(alive, { at: now(), created: seconds + 0.5 });
     expect((await lock().getLockInfo())?.isRunning).toBe(true);
-    write(alive, { at: now(), created: seconds - 3 });
+    write(alive, { at: now(), created: seconds - 5 });
     expect((await lock().getLockInfo())?.isRunning).toBe(false);
   });
 
@@ -122,14 +124,14 @@ describe('GatewayPIDLock', () => {
 
   it('knows when a process began, in each way there is', async () => {
     const { platform } = process;
-    const known = await findProcess(alive);
-    expect(Math.abs(known!.started! - now())).toBeLessThan(600);
-    expect(await findProcess(dead)).toBeUndefined();
+    const entry = { host: '127.0.0.1', port: 8765, timestamp: Math.floor(now()) };
     Object.defineProperty(process, 'platform', { value: 'freebsd' }); // `ps`, as on macOS
     try {
-      const asked = await findProcess(alive);
-      expect(Math.abs(asked!.started! - known!.started!)).toBeLessThan(2);
-      expect(Math.abs((await findProcess(process.pid))!.started! - (now() - process.uptime()))).toBeLessThan(2);
+      for (const [pid, createTime] of [[alive, startOf(alive)], [process.pid, now() - process.uptime()]]) {
+        expect(await isStillRunning({ ...entry, pid, createTime })).toBe(true);
+        expect(await isStillRunning({ ...entry, pid, createTime: createTime - 60 })).toBe(false);
+      }
+      expect(await isStillRunning({ ...entry, pid: dead })).toBe(false);
       write(alive, { at: now() - 3600 });
       expect((await lock().getLockInfo())?.isRunning).toBe(false);
       expect(await lock().acquireLock()).toBe(true);
@@ -145,6 +147,24 @@ describe('GatewayPIDLock', () => {
       write(pid);
       expect(await lock().getLockInfo()).toBeUndefined();
     }
+  });
+
+  it('goes on when Python removes the old file at the same moment', async () => {
+    write(dead);
+    const real = jest.requireActual<typeof fs>('fs');
+    const { readFileSync } = real;
+    let reads = 0;
+    const read = jest.spyOn(real, 'readFileSync').mockImplementation(((name: string, ...more: [any]) => {
+      const text = readFileSync(name, ...more);
+      if (name === file && ++reads === 2) fs.unlinkSync(file); // Between the look and the removal.
+      return text;
+    }) as never);
+    try {
+      expect(await lock().acquireLock()).toBe(true);
+    } finally {
+      read.mockRestore();
+    }
+    expect(await lock().getLockInfo()).toMatchObject({ pid: process.pid });
   });
 
   it('replaces a file that cannot be read, but waits for one that is being written', async () => {

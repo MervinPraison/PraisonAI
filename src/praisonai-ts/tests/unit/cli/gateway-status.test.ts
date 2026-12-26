@@ -69,6 +69,14 @@ describe('praisonai-ts gateway status', () => {
     expect((await status(port)).out).toContain('  Agents: support, sales\n');
   });
 
+  it('asks a gateway that listens on every address at the one of this machine', async () => {
+    process.env.GATEWAY_AUTH_TOKEN = 'right-token';
+    const port = await start({ host: '0.0.0.0' });
+    const { out, code } = await status(port, '--host', '0.0.0.0');
+    expect({ out, code }).toEqual({ code: 0, out: expect.stringMatching(new RegExp(`^Gateway http://0\\.0\\.0\\.0:${port} is running \\(healthy, up 0s\\)\n  Agents: support, sales\n`)) });
+    expect((await status(port, '--host', '0.0.0.0', '--json')).json).toMatchObject({ host: '0.0.0.0', agents: 2 });
+  });
+
   it('sends the token to this machine only', () => {
     process.env.GATEWAY_AUTH_TOKEN = 'secret';
     const sent = (host: string) => statusRequest({ host, port: 1 }, '/info').headers;

@@ -112,6 +112,27 @@ describe('praisonai-ts gateway stop', () => {
     expect(fs.existsSync(lockFile)).toBe(false);
   }, 30_000);
 
+  it.each(['0.0.0.0', 'localhost'])('finds the gateway that listens on %s and answers at 127.0.0.1', async (host) => {
+    fs.appendFileSync(path.join(home, 'gateway.yaml'), 'gateway: { auth_token: a-token-of-the-test }\n');
+    const running = startGateway('--port', String(port), '--host', host);
+    await running.printed('Press Ctrl+C');
+    const { pid } = running.process;
+    expect(await startGateway('--port', String(port)).ended).toMatchObject({ code: 1, err: `Error: A gateway is already running on 127.0.0.1:${port} (PID ${pid}). Stop it with: praisonai-ts gateway stop --port ${port}\n` });
+    expect((await gateway('status', '--port', String(port)).ended).out).toContain(`PID ${pid}`);
+    // The file of one that ended is not in the way.
+    fs.writeFileSync(lockFile, `${2 ** 31 - 1}\n127.0.0.1\n${port}\n1\n\n`);
+    expect(await gateway('stop', '--port', String(port)).ended).toMatchObject({ code: 0, out: `Gateway stopped (PID ${pid})\n` });
+    expect((await running.ended).code).toBe(0);
+    expect(fs.readdirSync(path.dirname(lockFile))).toEqual([path.basename(lockFile)]);
+  }, 30_000);
+
+  it('leaves a gateway of another address alone', async () => {
+    const running = startGateway('--port', String(port));
+    await running.printed('Press Ctrl+C');
+    for (const host of ['0.0.0.0', '::1', '192.0.2.1']) expect(await gateway('stop', '--port', String(port), '--host', host).ended).toMatchObject({ code: 1 });
+    expect(running.process.exitCode).toBeNull();
+  }, 30_000);
+
   it('knows the port that the system chose', async () => {
     const running = startGateway('--json', '--port', '0');
     await running.printed('\n');

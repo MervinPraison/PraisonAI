@@ -21,6 +21,8 @@ export interface GatewayLockInfo {
   timestamp: number;
   /** When the process began, in seconds since 1970, if the file says so. */
   createTime?: number;
+  /** The same as `<boot>:<ticks>`, which Linux does not change when the clock is set. */
+  mark?: string;
   /** Whether the process runs, and is still the one that wrote the file as far as the system tells. */
   isRunning: boolean;
 }
@@ -32,14 +34,6 @@ export interface GatewayPIDLockOptions {
   host?: string;
   /** Default: 8765 */
   port?: number;
-}
-
-/** What the system says about a process. */
-export interface ProcessStart {
-  /** Seconds since 1970. */
-  started?: number;
-  /** The same for as long as the process lives, also when the clock is set. */
-  mark?: string;
 }
 
 /** Seconds that two ways to tell when a process began may differ. */
@@ -116,7 +110,7 @@ export class GatewayPIDLock {
 
   /** False when another process was faster. */
   private async claim(): Promise<boolean> {
-    const { started, mark = '' } = (await findProcess(process.pid)) ?? {};
+    const { started, mark = '' } = await startOf(process.pid);
     // Python compares the time to a thousandth of a second, which only Linux tells exactly. An empty line stands for unknown.
     const text = `${[process.pid, this.host, this.port, Math.floor(Date.now() / 1000), mark && started, '', mark].join('\n')}\n`;
     const draft = `${this.lockFile}.${process.pid}-${Math.random().toString(36).slice(2)}.tmp`;
@@ -165,7 +159,8 @@ export class GatewayPIDLock {
       return false;
     }
     try {
-      if (this.read() === text) unlinkSync(this.lockFile);
+      // `rmSync`: Python does not know the guard, and may remove the file at the same moment.
+      if (this.read() === text) rmSync(this.lockFile, { force: true });
       return true;
     } finally {
       rmSync(guard, { force: true });
@@ -191,26 +186,28 @@ export function isProcessRunning(pid: number): boolean {
   }
 }
 
-/** When a process began, as far as the system says. Undefined when none with this id runs. */
-export async function findProcess(pid: number): Promise<ProcessStart | undefined> {
-  if (!isProcessRunning(pid)) return undefined;
+/** When a running process began, in seconds since 1970 and as the mark of the file. Empty when the system does not say. */
+async function startOf(pid: number): Promise<{ started?: number; mark?: string }> {
   try {
     if (process.platform === 'linux') {
       const ticks = linuxStat(pid)[19]; // Since the boot, always 100 a second.
       const boot = Number(/^btime (\d+)/m.exec(readFileSync('/proc/stat', 'utf8'))![1]);
       return { started: Number(ticks) / 100 + boot, mark: `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${ticks}` };
     }
-    const seconds = pid === process.pid ? process.uptime() : await secondsRunning(pid);
-    return { started: Date.now() / 1000 - seconds };
+    return { started: Date.now() / 1000 - (pid === process.pid ? process.uptime() : await secondsRunning(pid)) };
   } catch {
     return {};
   }
 }
 
-/** Whether two answers for one id are about one process. The system gives the id of a process that ended to another program. */
-export function isSameProcess(one: ProcessStart, other: ProcessStart): boolean {
-  if (one.mark && other.mark) return one.mark === other.mark;
-  return one.started === undefined || other.started === undefined || Math.abs(one.started - other.started) <= TOLERANCE;
+/** Whether the process that wrote the file still runs. The system gives the id of a process that ended to another program. */
+export async function isStillRunning({ pid, timestamp, createTime, mark }: Omit<GatewayLockInfo, 'isRunning'>): Promise<boolean> {
+  if (!isProcessRunning(pid)) return false;
+  const now = await startOf(pid);
+  if (mark && now.mark) return mark === now.mark;
+  if (now.started === undefined) return true;
+  // Without its start in the file: the gateway began before it wrote the file, and what got its id began after that.
+  return createTime === undefined ? now.started <= timestamp + TOLERANCE : Math.abs(now.started - createTime) <= TOLERANCE;
 }
 
 /** For macOS and Windows. Throws when the system does not say. */
@@ -232,9 +229,7 @@ export function elapsedSeconds(etime: string): number {
   return ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 + Number(seconds);
 }
 
-interface Lines extends Omit<GatewayLockInfo, 'isRunning'> { mark?: string }
-
-function parse(text: string): Lines | undefined {
+function parse(text: string): Omit<GatewayLockInfo, 'isRunning'> | undefined {
   const [pid, host, port, timestamp, created, , mark] = text.split('\n').map((line) => line.trim());
   // 0 and the numbers below stand for groups of processes: they must never get a signal.
   if (!/^[1-9]\d{0,9}$/.test(pid) || Number(pid) > 0x7fffffff || !host || !/^\d+$/.test(port ?? '') || !/^\d+$/.test(timestamp ?? '')) return undefined;
@@ -243,15 +238,8 @@ function parse(text: string): Lines | undefined {
 }
 
 async function describe(text: string): Promise<GatewayLockInfo | undefined> {
-  const lines = parse(text);
-  if (!lines) return undefined;
-  const { mark, ...info } = lines;
-  const found = await findProcess(info.pid);
-  // Without its start in the file: the gateway began before it wrote the file, and what got its id began after that.
-  const isRunning = found !== undefined && (mark || info.createTime !== undefined
-    ? isSameProcess({ mark, started: info.createTime }, found)
-    : found.started === undefined || found.started <= info.timestamp + TOLERANCE);
-  return { ...info, isRunning };
+  const info = parse(text);
+  return info && { ...info, isRunning: await isStillRunning(info) };
 }
 
 /** Seconds since the file changed; endless when it is gone, or the clock of its disk is far ahead. */

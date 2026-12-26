@@ -1,7 +1,7 @@
 /** `gateway status`: what the gateway of an address says about itself, from `GET /health` and `GET /info`. */
 import { get, type RequestOptions } from 'http';
 import { readRawBody } from '../../bots/http';
-import { addressOf, written, type Address } from './gateway-process';
+import { addressOf, findGateway, written, type Address } from './gateway-process';
 
 const TIMEOUT_MS = 3000;
 /** Python parity: the connection has no encryption, so the token stays on this machine. */
@@ -48,13 +48,14 @@ export function duration(seconds: number): string {
 
 export async function gatewayStatus(options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const address = addressOf(options);
-  const { GatewayPIDLock } = await import('../../gateway/pid-lock');
-  const [health, info, lock] = await Promise.all([
-    ask(address, '/health'),
-    ask(address, '/info'),
-    new GatewayPIDLock(address).getLockInfo().catch(() => undefined),
+  // A gateway that listens on every address of this machine is asked at the one that does not leave it.
+  const asked = { ...address, host: { '0.0.0.0': '127.0.0.1', '::': '::1' }[address.host] ?? address.host };
+  const [health, info, found] = await Promise.all([
+    ask(asked, '/health'),
+    ask(asked, '/info'),
+    findGateway(address).catch(() => undefined),
   ]);
-  const pid = lock?.isRunning ? lock.pid : null;
+  const pid = found?.info.isRunning ? found.info.pid : null;
   const said: Fields = health.status === 200 && typeof health.body?.status === 'string' ? health.body : {};
   const about: Fields = info.status === 200 ? info.body ?? {} : {};
   const reachable = said.status !== undefined;
@@ -86,7 +87,7 @@ export async function gatewayStatus(options: Record<string, unknown>, isJson: bo
   const details = [said.status, typeof said.uptime === 'number' && `up ${duration(said.uptime)}`, pid && `PID ${pid}`].filter(Boolean);
   print(`Gateway ${url} is running (${details.join(', ')})`);
   if (said.uptime === undefined) {
-    print(!THIS_MACHINE.includes(address.host.toLowerCase()) ? 'Run this command on the machine of the gateway to see more.'
+    print(!THIS_MACHINE.includes(asked.host.toLowerCase()) ? 'Run this command on the machine of the gateway to see more.'
       : !process.env.GATEWAY_AUTH_TOKEN ? 'Set GATEWAY_AUTH_TOKEN to see more.'
         : info.status === 200 ? 'GATEWAY_AUTH_TOKEN may not read more.' : 'The gateway does not accept GATEWAY_AUTH_TOKEN.');
     return;
