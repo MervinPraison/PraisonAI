@@ -1301,13 +1301,13 @@ class DefaultSessionStore:
             return path
 
     @staticmethod
-    def _trim_spill_dir(spill_dir: str, incoming: int) -> None:
-        """Drop the oldest salvage files so one of ``incoming`` bytes fits the limits."""
+    def _trim_spill_dir(spill_dir: str, newest: str, incoming: int) -> None:
+        """Drop the oldest salvage files so ``newest``, of ``incoming`` bytes, fits the limits."""
         files = []
         with os.scandir(spill_dir) as entries:
             for entry in entries:
                 try:
-                    if entry.name.endswith((".json", ".tmp")):
+                    if entry.name.endswith((".json", ".tmp")) and entry.path != newest:
                         info = entry.stat()
                         files.append((info.st_mtime, entry.path, info.st_size))
                 except OSError:
@@ -1330,6 +1330,36 @@ class DefaultSessionStore:
                 "Session salvage folder %s is over its limits; dropped the %d oldest file(s)",
                 spill_dir, dropped,
             )
+
+    @staticmethod
+    def _sync_dir(path: str) -> None:
+        """Best-effort directory fsync so a rename in it is durable."""
+        try:
+            dir_fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    def _sync_saved(self, filepath: str) -> bool:
+        """Flush a saved session to the disk; False if that failed.
+
+        A normal save leaves this to the system. It is needed only before the
+        other copy of a message, its spill, is deleted.
+        """
+        try:
+            fd = os.open(filepath, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            logger.warning("Could not flush %s; keeping its salvage files: %s", filepath, e)
+            return False
+        self._sync_dir(os.path.dirname(filepath) or ".")
+        return True
 
     @staticmethod
     def _is_snapshot(messages: List["SessionMessage"]) -> bool:
@@ -1372,7 +1402,6 @@ class DefaultSessionStore:
                 "messages": [m.to_dict() for m in messages],
             }
             content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._trim_spill_dir(spill_dir, len(content))
             fd, temp_path = tempfile.mkstemp(dir=spill_dir, suffix=".tmp")
             try:
                 with os.fdopen(fd, "wb") as f:
@@ -1391,15 +1420,9 @@ class DefaultSessionStore:
                         os.remove(temp_path)
                     except OSError:
                         pass
-            # Best-effort directory fsync so the rename is durable.
-            try:
-                dir_fd = os.open(spill_dir, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
+            self._sync_dir(spill_dir)
+            # Only now: a write that fails must not cost the older files.
+            self._trim_spill_dir(spill_dir, filepath, len(content))
             if self._is_snapshot(messages):
                 # The gateway writes a new snapshot at every retry: keep the last.
                 self._discard_spill([
@@ -1585,8 +1608,17 @@ class DefaultSessionStore:
         for filepath, _ in recovered:
             try:
                 os.remove(filepath)
+            except FileNotFoundError:
+                continue
             except OSError:
-                pass
+                # A read-only folder, or a reader on Windows. An emptied file is
+                # ignored, so its messages do not come back.
+                try:
+                    os.truncate(filepath, 0)
+                except OSError as e:
+                    logger.error(
+                        "Could not remove salvage file %s; its messages may come back: %s",
+                        filepath, e)
 
     def _fold_spill(
         self, session_id: str, session: SessionData
@@ -1602,16 +1634,21 @@ class DefaultSessionStore:
         return recovered
 
     def _settle_spill(
-        self, session: SessionData, recovered: List[Tuple[str, List["SessionMessage"]]]
+        self, session: SessionData, recovered: List[Tuple[str, List["SessionMessage"]]],
+        filepath: Optional[str] = None,
     ) -> None:
-        """After a durable write: mirror the turns it kept and delete their spills."""
+        """After a successful write: mirror the turns it kept and delete their spills.
+
+        ``filepath`` is the session file to flush first. SQLite flushes at COMMIT.
+        """
         if not recovered:
             return
         if self._mirror_writer is not None:
             kept = {id(m) for m in (*session.archived_messages, *session.messages)}
             self._mirror_append(
                 session.session_id, [m for _, spilled in recovered for m in spilled if id(m) in kept])
-        self._discard_spill(recovered)
+        if filepath is None or self._sync_saved(filepath):
+            self._discard_spill(recovered)
 
     def _reingest_spill(self, session_id: str, session: SessionData) -> None:
         """Re-ingest any spilled turns for a session on load (Issue #3597).
@@ -1622,10 +1659,10 @@ class DefaultSessionStore:
         break loading a session.
         """
         recovered = self._fold_spill(session_id, session)
+        # Callers already hold this path's lock; the migrating lookup
+        # would take it again and stall for ``lock_timeout``.
+        filepath = self._session_file_path(session_id)
         if any(messages for _, messages in recovered):
-            # Callers already hold this path's lock; the migrating lookup
-            # would take it again and stall for ``lock_timeout``.
-            filepath = self._session_file_path(session_id)
             session.updated_at = datetime.now(timezone.utc).isoformat()
             # Recovered turns extend the active window like any other append, so
             # they must go through the same retention policy (compact/truncate)
@@ -1639,7 +1676,7 @@ class DefaultSessionStore:
                 return
 
         # Persisted (or nothing new to persist) — delete the consumed spills.
-        self._settle_spill(session, recovered)
+        self._settle_spill(session, recovered, filepath)
 
     def _modify_session_locked(
         self,
@@ -1677,7 +1714,7 @@ class DefaultSessionStore:
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to {error_label} {session_id}")
                 return False
-            self._settle_spill(session, recovered)
+            self._settle_spill(session, recovered, filepath)
 
             with self._lock:
                 self._cache[session_id] = session
@@ -1773,7 +1810,7 @@ class DefaultSessionStore:
                 # recoverable on next load.
                 self._on_write_failure(session_id, [message], "atomic write failed")
                 return False
-            self._settle_spill(session, recovered)
+            self._settle_spill(session, recovered, filepath)
 
             # Update cache
             with self._lock:

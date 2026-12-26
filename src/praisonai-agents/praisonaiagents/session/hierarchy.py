@@ -378,7 +378,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error("Failed to %s %s", error_label, session_id)
                 return False
-            self._settle_spill(session, recovered)
+            self._settle_spill(session, recovered, filepath)
             self._cache_written_session(session, filepath)
             return True
 
@@ -798,6 +798,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             captured = DefaultSessionStore._load_session_from_disk(
                 self, session_id, self._get_session_path(session_id)
             )
+            self._fold_spill(session_id, captured)  # as ``session`` already has them
             snapshot.message_index = (
                 len(captured.messages) - 1 if captured.messages else -1
             )

@@ -313,6 +313,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
         session = self._load_session_from_disk(session_id, "")
         if not stored:
             self._fold_spill(session_id, session)  # show them, as the JSON stores do
+            self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
         return session

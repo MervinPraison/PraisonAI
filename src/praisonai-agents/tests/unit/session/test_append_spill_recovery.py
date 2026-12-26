@@ -5,6 +5,7 @@ append through ``_append_rows`` dropped the message, and the SQLite transcript
 store, the gateway's default, never read a spill back.
 """
 
+import errno
 import json
 import os
 import sqlite3
@@ -322,6 +323,97 @@ def test_two_in_memory_stores_do_not_share_spills(tmp_path, monkeypatch):
     assert _contents(two) == [] and _contents(one) == ["first"]
     one._conn.close()
     two._conn.close()
+
+
+def test_failed_spill_keeps_the_older_files(make_store, monkeypatch, home):
+    store = make_store()
+    _refuse(monkeypatch, store, ("user", "one"))
+    monkeypatch.setattr(store_module, "_SPILL_MAX_FILES", 1)
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    for step in ("fsync", "replace"):
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module.os, step, full)
+            _refuse(monkeypatch, store, ("user", "two"))
+        assert len(_spills(home)) == 1
+    assert _contents(store) == ["one"]
+
+
+def test_snapshot_contains_a_salvaged_turn(tmp_path, monkeypatch, home):
+    store = HierarchicalSessionStore(session_dir=str(tmp_path / "sessions"))
+    assert store.add_message("s", "user", "question")
+    _refuse(monkeypatch, store, ("assistant", "reply"))
+    snapshot = store.create_snapshot("s")
+    assert store.get_snapshots("s")[0].message_index == 1
+    assert store.add_message("s", "user", "next")
+    assert store.revert_to_snapshot("s", snapshot)
+    assert _contents(store) == ["question", "reply"]
+
+
+def test_window_applies_while_replay_is_refused(any_store, monkeypatch):
+    store = any_store(max_messages=2, retention="truncate")
+    assert store.add_message("s", "user", "one") and store.add_message("s", "assistant", "two")
+    _refuse(monkeypatch, store, ("user", "three"))
+    with _failing(monkeypatch, store):
+        assert [m.content for m in store._read_session_fresh("s").messages] == ["two", "three"]
+
+
+@pytest.mark.parametrize("method", ["clear_session", "delete_session"])
+def test_removed_history_stays_removed_if_its_spill_cannot_be_deleted(any_store, monkeypatch, home, method):
+    store = any_store()
+    assert store.add_message("s", "user", "question")
+    _refuse(monkeypatch, store, ("assistant", "reply"))
+    remove = os.remove
+
+    def refuse_spills(path, *args, **kwargs):
+        if "session_spill" in str(path):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module.os, "remove", refuse_spills)
+        assert getattr(store, method)("s")
+    assert len(_spills(home)) == 1
+    assert _contents(any_store()) == []
+
+
+@pytest.mark.parametrize("cls", [DefaultSessionStore, HierarchicalSessionStore])
+def test_session_file_is_flushed_before_its_spill_is_deleted(cls, tmp_path, monkeypatch, home):
+    store = cls(session_dir=str(tmp_path / "sessions"))
+    path = store._get_session_path("s")
+    synced = []  # (is the session file, number of spills at that moment)
+    fsync = os.fsync
+
+    def record(fd):
+        saved = os.path.exists(path) and os.path.samestat(os.fstat(fd), os.stat(path))
+        synced.append((saved, len(_spills(home))))
+        fsync(fd)
+
+    def broken(fd):
+        raise OSError(errno.EIO, "Input/output error")
+
+    assert store.add_message("s", "user", "one")
+    replays = [
+        lambda: store.add_message("s", "user", "next"),
+        lambda: store.update_session_metadata("s", k="v"),
+        lambda: store.get_chat_history("s"),
+    ]
+    for replay in replays:
+        _refuse(monkeypatch, store, ("assistant", "reply"))
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module.os, "fsync", broken)
+            replay()
+        assert len(_spills(home)) == 1  # not surely on the disk yet
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module.os, "fsync", record)
+            replay()
+            assert synced[0] == (True, 1) and _spills(home) == []
+            synced.clear()
+            replay()
+            assert synced == []  # a normal save does not wait for the disk
+    assert _contents(store).count("reply") == 3
 
 
 # Real failures: nothing below replaces a method of the store.
