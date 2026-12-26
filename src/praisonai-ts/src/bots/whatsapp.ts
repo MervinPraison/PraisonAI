@@ -29,6 +29,14 @@ export interface WhatsAppBotOptions extends ChatBotOptions {
 /** Meta's codes for "too many messages", which come with HTTP status 400. */
 const RATE_LIMITS = new Set([4, 80007, 130429, 131048, 131056]);
 
+/**
+ * A user id as `US.13491208655302741918`. It is all that comes with a message when the user has a username and Meta
+ * does not show the phone number.
+ */
+const USER_ID = /^[a-z]{2}\.(ent\.)?\w+$/i;
+/** Notices about a message that was sent before. */
+const NOT_A_MESSAGE = new Set(['reaction', 'system', 'edit', 'revoke']);
+
 export class WhatsAppBot extends ChatBot {
   readonly platform = 'whatsapp';
   capabilities = new PlatformCapabilities({
@@ -116,16 +124,17 @@ export class WhatsAppBot extends ChatBot {
   };
 
   private onWhatsAppMessage(message: any, contacts: any[] | undefined, context: Parameters<WebhookHandler>[1]): void {
-    if (!message.from || message.type === 'reaction' || message.type === 'system') return;
+    const from: string | undefined = message.from ?? message.from_user_id;
+    if (!from || NOT_A_MESSAGE.has(message.type)) return;
     const text = message.text?.body ?? message.button?.text ?? message.interactive?.button_reply?.title
       ?? message.interactive?.list_reply?.title ?? message[message.type]?.caption ?? '';
-    this.lastMessage.set(message.from, message.id);
+    this.lastMessage.set(from, message.id);
     if (this.lastMessage.size > 1000) this.lastMessage.delete(this.lastMessage.keys().next().value as string);
     this.receive({
       id: message.id,
-      chatId: message.from,
-      userId: message.from,
-      userName: contacts?.find((contact) => contact.wa_id === message.from)?.profile?.name,
+      chatId: from,
+      userId: from,
+      userName: contacts?.find((contact) => contact.wa_id === from || contact.user_id === from)?.profile?.name,
       text,
       isGroup: false,
       mentioned: true,
@@ -133,9 +142,10 @@ export class WhatsAppBot extends ChatBot {
     }, context);
   }
 
-  /** `+44 7700 900123`, `whatsapp:447700900123` and `447700900123` are the same person. */
+  /** `+44 7700 900123`, `whatsapp:447700900123` and `447700900123` are the same person. A user id is no number. */
   protected userKey(id: string): string {
-    return super.userKey(id).replace(/@.*$/, '').replace(/\D/g, '');
+    const key = super.userKey(id);
+    return USER_ID.test(key) ? key : key.replace(/@.*$/, '').replace(/\D/g, '');
   }
 
   /** A direct chat has the user's own number, so a listed user needs no second entry for the chat. */
@@ -150,7 +160,8 @@ export class WhatsAppBot extends ChatBot {
 
   async send(chatId: ChatId, content: MessageContent, options: SendOptions = {}): Promise<SendResult> {
     const sent = await this.call(`${this.phoneNumberId}/messages`, {
-      messaging_product: 'whatsapp', recipient_type: 'individual', to: String(chatId),
+      messaging_product: 'whatsapp', recipient_type: 'individual',
+      [USER_ID.test(String(chatId)) ? 'recipient' : 'to']: String(chatId),
       ...(options.replyTo ? { context: { message_id: options.replyTo } } : {}),
       ...(typeof content === 'string' ? { type: 'text', text: { body: content } } : content),
     });

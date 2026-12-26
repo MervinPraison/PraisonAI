@@ -345,6 +345,7 @@ describe('Discord', () => {
 
 describe('WhatsApp', () => {
   const ANN = '15550100123';
+  const BO = 'US.10000000000000000123';
   const OUTSIDE_WINDOW = {
     error: {
       message: '(#131047) Re-engagement message', type: 'OAuthException', code: 131047, fbtrace_id: 'MadeUpTrace',
@@ -383,14 +384,14 @@ describe('WhatsApp', () => {
     });
     return response.status;
   };
-  const texts = () => api.to('/messages').filter((c) => c.body.type === 'text').map((c) => [c.body.to, c.body.text.body]);
+  const texts = () => api.to('/messages').filter((c) => c.body.type === 'text').map((c) => [c.body.to ?? c.body.recipient, c.body.text.body]);
   const idle = async () => (await bot!.adapter()).idle();
 
   const TABLE: Record<string, Expected> = {
     text: answered(ANN, 'Do you deliver?'),
     'text-from-ad': answered(ANN, 'Can I get more info about this?'),
-    // A fault: a user with a username and a hidden phone number has only `from_user_id`, and gets no answer.
-    'text-from-username': SILENT,
+    // A user with a username, whose phone number Meta does not show.
+    'text-from-username': answered(BO, 'Do you deliver?'),
     'image-with-caption': answered(ANN, 'Is this one in stock?'),
     // A choice: the agent sees neither the picture nor the voice message.
     'image-without-caption': cannotRead(ANN),
@@ -400,9 +401,9 @@ describe('WhatsApp', () => {
     'button-reply': answered(ANN, 'Yes, please'),
     'list-reply': answered(ANN, 'Express delivery'),
     reaction: SILENT,
-    // A fault: who corrects or deletes a message is told that the bot reads only text.
-    edit: cannotRead(ANN),
-    revoke: cannotRead(ANN),
+    // A choice: a corrected question is not answered again.
+    edit: SILENT,
+    revoke: SILENT,
     // A choice: `group_id` is not read. Every message in a group is answered, in private.
     'group-text': answered(ANN, 'What does everyone think?'),
     'message-with-errors': cannotRead(ANN),
@@ -470,6 +471,25 @@ describe('WhatsApp', () => {
     expect(await deliver(both)).toBe(200);
     await idle();
     expect(questions().sort()).toEqual(['Do you deliver?', 'First question', 'Second question']);
+  });
+
+  it('writes to a user without a phone number under `recipient`, and compares the user id as a whole', async () => {
+    await start(undefined, { unknownUserPolicy: undefined, allowedUsers: [BO, '+1 555 010 0123'] });
+    await deliver(load('whatsapp', 'text-from-username'));
+    await deliver(load('whatsapp', 'text'));
+    await idle();
+    const [first, second] = api.to('/messages').filter((c) => c.body.type === 'text').map((c) => c.body).sort((a) => (a.recipient ? -1 : 1));
+    expect(first).toMatchObject({ recipient: BO, recipient_type: 'individual' });
+    expect(first).not.toHaveProperty('to');
+    expect(second).toMatchObject({ to: ANN });
+    expect(second).not.toHaveProperty('recipient');
+    await bot!.stop();
+    await api.close();
+    // The digits of a user id are not a phone number.
+    await start(undefined, { unknownUserPolicy: undefined, allowedUsers: ['10000000000000000123'] });
+    await deliver(load('whatsapp', 'text-from-username'));
+    await idle();
+    expect(texts()).toEqual([]);
   });
 
   it('does not try again when the 24 hours are over, and says so in the log', async () => {
