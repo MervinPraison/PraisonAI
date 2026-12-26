@@ -79,7 +79,7 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'durable', type: 'boolean', description: 'Write down each step, so that the run can go on after a crash' },
       { name: 'resume', type: 'string', description: 'Go on with the run that has this id. Give the same --agent, --tools and --session as before' },
       { name: 'interrupted', type: 'boolean', description: 'List the runs that did not end' },
-      { name: 'delete-ended', type: 'boolean', description: 'Remove what --durable has kept about the runs that have ended' }
+      { name: 'delete-ended', type: 'boolean', description: 'Remove all runs that have ended from the journal, also those of other agents and programs. Stands alone' }
     ]
   },
   workflow: {

@@ -8,7 +8,8 @@ import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { exitMissingArg, exitWithNormalizedError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, exitWithNormalizedError } from '../output/errors';
+import { EXIT_CODES } from '../spec/cli-spec';
 import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
 import { Logger } from '../../utils/logger';
 import { openConversation } from '../runtime/conversation';
@@ -97,6 +98,9 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   const { resume } = options;
 
+  if (options.deleteEnded && (task || resume !== undefined || options.interrupted || options.durable || options.agent)) {
+    return exitWithError(outputFormat, '--delete-ended stands alone: it removes the ended runs of all agents, and runs nothing', { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+  }
   if (options.interrupted || options.deleteEnded) {
     return listInterrupted(outputFormat, options.deleteEnded).catch((error) => exitWithNormalizedError(outputFormat, error, options));
   }
