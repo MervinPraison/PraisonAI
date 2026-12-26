@@ -3,10 +3,13 @@ Azure provider for cloud deployment (Container Apps).
 """
 import subprocess
 import json
+import re
 from typing import Dict, Any
 from .base import BaseProvider, private_files
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_azure_cli
+
+_SIZE_RE = re.compile(r"(\d*\.?\d+)(Mi|Gi)?")
 
 
 class AzureProvider(BaseProvider):
@@ -23,6 +26,39 @@ class AzureProvider(BaseProvider):
             return ['--subscription', self.config.subscription_id]
         return []
     
+    def _size(self) -> Dict[str, Any]:
+        """Return cpu and memory in the units of ``az``: cores, and GiB with ``Gi``.
+
+        A plain number of 256 or more counts in 1024ths, like the defaults of
+        ``CloudConfig``: "256" is a quarter of a core and "512" (MB) half a GiB.
+        If only one of the two is set, the other follows at 2 GiB per core, the
+        only ratio that the Consumption plan of Azure accepts.
+        """
+        sizes = {key: getattr(self.config, key) for key in ("cpu", "memory")}
+        chosen = {key for key in sizes if sizes[key] and key in self.config.model_fields_set}
+        if len(chosen) == 1:
+            sizes = {key: value if key in chosen else None for key, value in sizes.items()}
+
+        numbers = {}
+        for key, value in sizes.items():
+            match = _SIZE_RE.fullmatch(str(value or "").strip())
+            if match:
+                number, unit = float(match[1]), match[2]
+                in_1024ths = unit == "Mi" or (not unit and number >= 256)
+                numbers[key] = number / 1024 if in_1024ths else number
+        if not sizes["memory"] and "cpu" in numbers:
+            numbers["memory"] = numbers["cpu"] * 2
+        elif not sizes["cpu"] and "memory" in numbers:
+            numbers["cpu"] = numbers["memory"] / 2
+
+        # A value that cannot be read goes to ``az`` as it is, which names the mistake.
+        return {key: f"{numbers[key]:g}{unit}" if key in numbers else sizes[key]
+                for key, unit in (("cpu", ""), ("memory", "Gi"))}
+
+    def _size_args(self) -> list:
+        """Return ``--cpu`` and ``--memory``; if both are null, Azure picks them."""
+        return [arg for key, value in self._size().items() if value for arg in (f"--{key}", value)]
+
     def _run_with_env(self, cmd: list, flag: str) -> subprocess.CompletedProcess:
         """Run *cmd* with env_vars under *flag*, each value read from a file.
 
@@ -83,8 +119,7 @@ class AzureProvider(BaseProvider):
             "region": self.config.region,
             "resource_group": self.config.resource_group,
             "subscription_id": self.config.subscription_id,
-            "cpu": self.config.cpu,
-            "memory": self.config.memory,
+            **self._size(),
             "min_replicas": self.config.min_instances,
             "max_replicas": self.config.max_instances,
             "image": self.config.image or f"{self.config.service_name}:latest",
@@ -157,13 +192,13 @@ class AzureProvider(BaseProvider):
                 '--image', self.config.image or f"{self.config.service_name}:latest",
                 '--target-port', '8005',
                 '--ingress', 'external',
-                '--cpu', str(self.config.cpu),
-                '--memory', f"{self.config.memory}Gi",
+                *self._size_args(),
                 '--min-replicas', str(self.config.min_instances),
                 '--max-replicas', str(self.config.max_instances)
             ] + sub_args
             
             result = self._run_with_env(cmd, '--env-vars')
+            create_error = result.stderr
             
             if result.returncode != 0:
                 # Container App already exists — build a dedicated update command.
@@ -174,8 +209,7 @@ class AzureProvider(BaseProvider):
                     '--name', self.config.service_name,
                     '--resource-group', self.config.resource_group,
                     '--image', self.config.image or f"{self.config.service_name}:latest",
-                    '--cpu', str(self.config.cpu),
-                    '--memory', f"{self.config.memory}Gi",
+                    *self._size_args(),
                     '--min-replicas', str(self.config.min_instances),
                     '--max-replicas', str(self.config.max_instances),
                 ] + sub_args
@@ -218,7 +252,8 @@ class AzureProvider(BaseProvider):
                 return DeployResult(
                     success=False,
                     message="Failed to deploy Container App",
-                    error=result.stderr
+                    # The update only helps if the app exists; else the create says what is wrong.
+                    error=f"create: {create_error}\nupdate: {result.stderr}"
                 )
         
         except Exception as e:
