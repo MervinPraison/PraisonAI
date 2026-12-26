@@ -6,6 +6,7 @@ license.workspace = true
 readme.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Core library for PraisonAI - Agent, Tools, Workflows"
 keywords = ["ai", "agents", "llm", "tools"]
 categories = ["api-bindings", "asynchronous"]
@@ -60,8 +61,8 @@ lazy_static = "1"
 # TOML parsing for config
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
-# Derive macros
-praisonai-derive = { path = "../praisonai-derive", version = "0.5.0" }
+# Derive macros. Exactly this version: they call `tools::macro_support`.
+praisonai-derive = { path = "../praisonai-derive", version = "=0.5.1" }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

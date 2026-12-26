@@ -20,7 +20,7 @@ token: "${TELEGRAM_BOT_TOKEN}"
 agent:
   name: "My Assistant"
   instructions: "You are a helpful AI assistant. Answer questions clearly and concisely."
-  llm: "gpt-4o-mini"
+  llm: "gpt-6-luna"
 
   # Optional capabilities (uncomment to enable):
   # memory: true

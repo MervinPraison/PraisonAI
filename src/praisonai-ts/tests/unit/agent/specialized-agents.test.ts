@@ -27,7 +27,7 @@ describe('VisionAgent (Python Parity)', () => {
     });
 
     it('should have DEFAULT_MODEL constant', () => {
-      expect(VisionAgent.DEFAULT_MODEL).toBe('gpt-4o');
+      expect(VisionAgent.DEFAULT_MODEL).toBe('gpt-6-luna');
     });
 
     it('should accept full config', () => {
@@ -85,7 +85,7 @@ describe('VideoAgent (Python Parity)', () => {
     });
 
     it('should have DEFAULT_MODEL constant', () => {
-      expect(VideoAgent.DEFAULT_MODEL).toBe('gpt-4o');
+      expect(VideoAgent.DEFAULT_MODEL).toBe('gpt-6-luna');
     });
 
     it('should accept full config', () => {

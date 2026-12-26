@@ -305,8 +305,10 @@ def test_streamed_turn_ends_when_the_server_ignores_the_cap(stub):
 
     agent = _agent(ROUTE, stub, tools=[lookup],
                    execution=ExecutionConfig(max_tool_calls_per_turn=1, max_steps=3))
-    with pytest.raises(RuntimeError, match="no answer"):
-        _turn(agent, "stream")
+    events = []
+    agent.stream_emitter.add_callback(events.append)
+    assert _turn(agent, "stream") == "Reached the step limit before finishing this task."
+    assert "".join(e.content or "" for e in events) == "Reached the step limit before finishing this task."
     assert len(calls) == 1
     assert len(REQUESTS) == 4  # the first request and one per allowed round
 

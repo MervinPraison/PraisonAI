@@ -4,7 +4,7 @@ AWS provider for cloud deployment (ECS Fargate).
 import subprocess
 import json
 from typing import Dict, Any
-from .base import BaseProvider
+from .base import BaseProvider, private_files
 from ..models import CloudConfig, DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_aws_cli
 
@@ -117,14 +117,15 @@ class AWSProvider(BaseProvider):
                 ]
             }
             
-            result = subprocess.run(
-                ['aws', 'ecs', 'register-task-definition',
-                 '--cli-input-json', json.dumps(task_def),
-                 '--region', self.config.region],
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
+            with private_files(json.dumps(task_def)) as (task_file,):
+                result = subprocess.run(
+                    ['aws', 'ecs', 'register-task-definition',
+                     '--cli-input-json', f"file://{task_file}",
+                     '--region', self.config.region],
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
             
             if result.returncode != 0:
                 return DeployResult(

@@ -134,7 +134,7 @@ def test_prepared_turn_context():
         runtime_mode=RuntimeMode.SYNC
     )
     
-    assert context.model_ref.model_id == "gpt-3.5-turbo"
+    assert context.model_ref.model_id == "gpt-6-luna"
     assert context.runtime_mode == RuntimeMode.SYNC
     assert context.has_tools() is False
     assert context.get_message_count() == 0

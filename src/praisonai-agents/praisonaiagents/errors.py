@@ -467,8 +467,12 @@ class HandoffDepthError(HandoffError):
 class HandoffTimeoutError(HandoffError):
     """Handoff operation timed out."""
     
-    def __init__(self, message: str, timeout_seconds: Optional[float] = None, **kwargs):
+    def __init__(self, message: str, timeout_seconds: Optional[float] = None,
+                 target_started: bool = False, **kwargs):
         super().__init__(message, is_retryable=True, **kwargs)  # Timeouts may be retryable
+        # The target's turn had begun, so its tools may have run: the engine does not
+        # repeat such a call by itself. False: it was still waiting for its place.
+        self.target_started = target_started
         if timeout_seconds:
             self.context["timeout_seconds"] = timeout_seconds
         # Backward compatibility alias
@@ -487,6 +491,28 @@ class HandoffValidationError(HandoffError):
             self.context["validation_errors"] = validation_errors
             self.context["remediation"] = "Validate payload against declared schema; ensure required fields and types match"
         self.validation_errors = validation_errors
+
+
+def mark_hook_failure(error: BaseException) -> None:
+    """Record that a user's model hook raised ``error``, not the provider.
+
+    Sending the paid request again cannot help, whatever the error's type or text.
+    """
+    try:
+        error._praisonai_hook_failed = True
+    except (AttributeError, TypeError):  # a type that refuses new attributes
+        pass
+
+
+def is_hook_failure(error: Optional[BaseException]) -> bool:
+    """True if ``error``, or an error it replaced, was raised by a model hook."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "_praisonai_hook_failed", False):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return False
 
 
 # Export all error types for easy importing

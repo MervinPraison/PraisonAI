@@ -3,7 +3,7 @@ from praisonaiagents import Agent, MCP
 
 search_agent = Agent(
     instructions="""You help search the web.""",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     tools=MCP("http://localhost:8931/sse")
 )
 

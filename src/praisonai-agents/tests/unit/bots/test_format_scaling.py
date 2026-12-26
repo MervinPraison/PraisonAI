@@ -33,6 +33,12 @@ def test_long_spans_are_unwrapped():
     assert strip_markdown(f"**{body}** [{body}](https://a.b/c)") == f"{body} {body}"
 
 
+def test_links_of_any_length_are_converted():
+    url = "https://a.b/" + "c" * 100_000
+    assert strip_markdown(f"see [a]({url}) now") == "see a now"
+    assert markdown_to_slack(f"see [a]({url}) now") == f"see <{url}|a> now"
+
+
 @pytest.mark.parametrize("text, expected", [
     ("(no reply needed . )", True), ("*(silent)*", True), ("[no reply]", True), ("(no reply  x", False),
 ])
@@ -45,8 +51,9 @@ def test_silence_narration(text, expected):
     (strip_markdown, "**a\n" * 25_000),
     (strip_markdown, "*a " * 33_000),
     (markdown_to_slack, "[" * 100_000),
+    (strip_markdown, "[a](https://b" * 80_000),
     (is_hallucinated_silence, "_no reply" + " " * 100_000 + "x"),
-], ids=["strip-link", "strip-bold", "strip-italic", "slack-link", "silence"])
+], ids=["strip-link", "strip-bold", "strip-italic", "slack-link", "unclosed-link", "silence"])
 def test_long_reply_is_processed_in_linear_time(call, text):
     start = time.process_time()
     call(text)

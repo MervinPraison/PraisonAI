@@ -5,15 +5,12 @@ Each block used to be ``except Exception: pass``. The fallbacks are unchanged;
 these tests pin that, and that a debug record with a traceback is written.
 """
 
-import ast
 import asyncio
 import logging
-from pathlib import Path
 from unittest import mock
 
 import pytest
 
-import praisonaiagents
 from praisonaiagents.bots import BasePlatformAdapter, PlatformCapabilities, SendResult
 from praisonaiagents.bots import base as bots_base
 from praisonaiagents.bus import event_log
@@ -21,6 +18,7 @@ from praisonaiagents.bus.event_log import SqliteEventLog
 from praisonaiagents.compaction import compactor as compactor_mod
 from praisonaiagents.compaction.compactor import ContextCompactor
 from praisonaiagents.context.tokens import estimate_tokens_heuristic
+from tests.source_scan import silent_handlers
 
 _FILES = [
     "bots/base.py",
@@ -34,31 +32,10 @@ _FILES = [
 _KEPT = {("frameworks/base.py", "__del__")}
 
 
-def _silent_broad_handlers(rel):
-    path = Path(praisonaiagents.__file__).parent / rel
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    found = []
-    for func in ast.walk(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for node in ast.walk(func):
-            if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                    and isinstance(node.body[0], ast.Pass)):
-                continue
-            t = node.type
-            names = ([t.id] if isinstance(t, ast.Name)
-                     else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                     if isinstance(t, ast.Tuple) else [])
-            if t is None or {"Exception", "BaseException"} & set(names):
-                found.append((rel, func.name))
-    return found
-
-
 @pytest.mark.parametrize("rel", _FILES)
 def test_only_deliberate_silent_handlers_remain(rel):
-    assert set(_silent_broad_handlers(rel)) <= _KEPT
-    if rel == "frameworks/base.py":
-        assert _silent_broad_handlers(rel) == [("frameworks/base.py", "__del__")]
+    found = [(file, function) for file, function, _ in silent_handlers(rel)]
+    assert found == [kept for kept in _KEPT if kept[0] == rel]
 
 
 def _debug_records(caplog, logger_name):

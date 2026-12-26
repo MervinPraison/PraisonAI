@@ -2,11 +2,10 @@
  * Knowledge - scoped document store with incremental indexing.
  *
  * Port of `praisonaiagents/knowledge/knowledge.py` (`class Knowledge`,
- * knowledge.py:53). Python delegates storage to mem0/Chroma; this port keeps
- * the same public surface and constructor but stores documents in the
- * in-process {@link KnowledgeBase} from `./rag` (optionally embedding-backed),
- * and returns the typed results from `./protocols` so it satisfies
- * {@link KnowledgeStoreProtocol}.
+ * knowledge.py:53). Without `vector_store` the documents are in the in-process
+ * {@link KnowledgeBase} from `./rag` (optionally embedding-backed) and end with
+ * the program. With it they are kept in a file or a vector database, see
+ * `./adapters`. Both return the typed results from `./protocols`.
  *
  * Parameter names are the camelCase form of the Python names with the same
  * defaults. The `config` dict keeps Python's snake_case keys because it is
@@ -15,12 +14,17 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
 
 import { KnowledgeBase, type Document, type EmbeddingProvider } from './rag';
-import { Chunking, type ChunkStrategy } from './chunking';
-import { readDocument, HTMLReader } from './readers';
+import { Chunking } from './chunking';
+import { chunkingConfigOf } from './chunker-config';
+import { newDocuments } from './new-documents';
 import type { BaseReranker } from './reranker';
+import type { BaseVectorStore } from '../integrations/vector/base';
+import { isVectorStore, lazyEmbedder, type KnowledgeModels } from '../agent/features/knowledge-store';
+import type { KnowledgeAdapter } from './adapters';
+import { setHidden } from '../utils/hidden';
+import { embedderOptions } from '../embeddings';
 import {
   CorpusStats,
   FileTracker,
@@ -66,34 +70,58 @@ const ALL_EXTENSIONS: readonly string[] = Object.values(DOCUMENT_EXTENSIONS).fla
 /** Extensions `store()` treats as a file path rather than raw text. knowledge.py:363 */
 const STORE_FILE_EXTENSIONS = ['.pdf', '.doc', '.docx', '.txt'];
 
+/** Where documents are kept: a name, a store, or a name with its settings. */
+export type VectorStoreSetting =
+  | string | BaseVectorStore | { provider?: string | BaseVectorStore; config?: Record<string, any>; [setting: string]: any };
+
 /**
  * Configuration accepted by {@link Knowledge}. Keys mirror the Python config
  * dict (knowledge.py:94-173) so a config written for Python works unchanged.
  * The camelCase keys are TS-only extensions for the in-process store.
  */
 export interface KnowledgeStoreConfig {
-  /** Vector store provider/config. Recorded in `config`; the TS port stores in-process. */
-  vector_store?: { provider?: string; config?: Record<string, any> };
+  /**
+   * Where the documents are kept: "sqlite" (one file, `config.db_path`), "chroma",
+   * "qdrant", "pinecone", "weaviate", a name given to `registerKnowledgeFactory()`,
+   * or a vector store object. Settings such as `url`, `api_key` and `collection_name`
+   * go in `config` or beside `provider`. Left out, or "memory": in the memory of this program.
+   */
+  vector_store?: VectorStoreSetting;
+  /** The same as `vector_store`. */
+  vectorStore?: VectorStoreSetting;
   /** Config version (default "v1.1"). */
   version?: string;
   /** Prompt string carried through for parity (default: the Python fact prompt). */
   custom_prompt?: string;
-  /** Reranker settings: `enabled` (default false), `default_rerank` (default false). */
-  reranker?: { enabled?: boolean; default_rerank?: boolean; [key: string]: any };
-  /** Embedder config (recorded verbatim). */
+  /**
+   * Reranker settings: `default_rerank` (default false) reranks every search.
+   * `config.model` picks one, such as "cohere/rerank-v3.5" or a chat model, which
+   * is asked about each text; without it results are reranked by the words of the query.
+   */
+  reranker?: { enabled?: boolean; default_rerank?: boolean; provider?: string; config?: Record<string, any>; [key: string]: any };
+  /** Embedding model: `{ provider: "openai", config: { model, api_key, base_url } }`. */
   embedder?: Record<string, any>;
   /** LLM config (recorded verbatim). */
   llm?: Record<string, any>;
   /** Graph store config (recorded verbatim). */
   graph_store?: Record<string, any>;
-  /** Chunker: `type` (default "recursive"), `chunk_size` (512), `chunk_overlap` (50, or floor(10% of sizes <= 50)). */
-  chunker?: { type?: string; chunk_size?: number; chunk_overlap?: number; [key: string]: any };
+  /**
+   * How files and web pages are split: `type` (default "recursive"), `chunk_size` (512 characters),
+   * `chunk_overlap` (50, or floor(10% of sizes <= 50)), and for `semantic` an `embedding_model`
+   * (default: the `embeddingProvider`; without either, text is split at headings and list items).
+   */
+  chunker?: {
+    type?: string; chunk_size?: number; chunk_overlap?: number;
+    embedding_model?: EmbeddingProvider | string; [key: string]: any;
+  };
   /** TS-only: embedding provider enabling semantic search in the in-process store. */
   embeddingProvider?: EmbeddingProvider;
-  /** TS-only: minimum cosine similarity for embedding search (default 0.7 via KnowledgeBase). */
+  /** TS-only: minimum cosine similarity for embedding search (default: none, the best results are returned). */
   similarityThreshold?: number;
-  /** TS-only: reranker used when `search({ rerank: true })` (or `reranker.default_rerank`). */
+  /** TS-only: reranker object used when `search({ rerank: true })` (or `reranker.default_rerank`). */
   rerankerInstance?: BaseReranker;
+  /** @internal What the agent that this knowledge belongs to lends to it. */
+  models?: KnowledgeModels;
   [key: string]: any;
 }
 
@@ -101,12 +129,16 @@ export interface KnowledgeStoreConfig {
 export interface KnowledgeStoreOptions extends KnowledgeScope {
   /** Metadata attached to the stored memory (default None). */
   metadata?: Record<string, any> | null;
+  /** True when `content` is text even if it ends like a file name (Python `is_content`, default False). */
+  isContent?: boolean;
 }
 
 /** Options for `Knowledge.search()`. knowledge.py:401 */
 export interface KnowledgeSearchCallOptions extends KnowledgeSearchOptions {
   /** Whether to rerank. If null/undefined, uses `config.reranker.default_rerank`. */
   rerank?: boolean | null;
+  /** TS-only: the lowest score of the search itself. What is below it is not reranked. */
+  minScore?: number;
 }
 
 /** Options for `Knowledge.index()`. knowledge.py:710-720 */
@@ -137,6 +169,15 @@ export interface KnowledgeAddEntry {
   event: 'ADD';
 }
 
+/** A file of a directory that could not be added, listed under `AddResult.metadata.errors`. */
+interface KnowledgeFileError {
+  file: string;
+  error: string;
+}
+
+/** Texts in one request to the embedding service. */
+const STORED_AT_ONCE = 100;
+
 /** Scope keys stored on each document's metadata. */
 const SCOPE_KEYS: Array<[keyof KnowledgeScope, string]> = [
   ['userId', 'user_id'],
@@ -149,11 +190,14 @@ const SCOPE_KEYS: Array<[keyof KnowledgeScope, string]> = [
  * Port of `Knowledge` (knowledge.py:53-885).
  */
 export class Knowledge implements KnowledgeStoreProtocol {
-  private readonly _config: KnowledgeStoreConfig | null;
+  private readonly _config!: (KnowledgeStoreConfig & { vector_store?: VectorStoreBlock }) | null;
   private readonly _verbose: number;
   private _memory: KnowledgeBase | null = null;
   private _chunker: Chunking | null = null;
-  private _mergedConfig: Record<string, any> | null = null;
+  private _mergedConfig!: Record<string, any> | null;
+  private _saved?: Promise<KnowledgeAdapter>;
+  private _reranker?: Promise<BaseReranker>;
+  private _rerankFailure?: string;
   private _corpusStats: CorpusStats | null = null;
   private readonly _history = new Map<string, KnowledgeHistoryEntry[]>();
 
@@ -164,7 +208,8 @@ export class Knowledge implements KnowledgeStoreProtocol {
    * @param verbose - Verbosity level; falsy means quiet (default None -> 0)
    */
   constructor(config: KnowledgeStoreConfig | null = null, verbose: number | boolean | null = null) {
-    this._config = config;
+    const place = vectorStoreBlock(config?.vector_store ?? config?.vectorStore);
+    setHidden(this, { _config: config && { ...config, vector_store: place }, _mergedConfig: null, _saved: undefined }); // they can hold keys
     this._verbose = typeof verbose === 'boolean' ? Number(verbose) : verbose || 0;
     // Python sets ANONYMIZED_TELEMETRY=False for chromadb (knowledge.py:57).
     process.env.ANONYMIZED_TELEMETRY = 'False';
@@ -236,26 +281,67 @@ export class Knowledge implements KnowledgeStoreProtocol {
     return base;
   }
 
-  /** The underlying store (Python `memory` cached_property, knowledge.py:203). */
+  /** Whether documents are kept outside this program: `vector_store` names a place other than "memory". */
+  get isSaved(): boolean {
+    const store = this._config?.vector_store;
+    if (!store || (store.provider === undefined && !store.config)) return false;
+    return store.provider !== 'memory' && store.provider !== 'in_memory';
+  }
+
+  /** Whether the settings name what ranks: a model, a provider or a reranker object. Without one, the words of the query do. */
+  get hasReranker(): boolean {
+    const { rerankerInstance, reranker } = this._config ?? {};
+    return Boolean(rerankerInstance || reranker?.provider || reranker?.config?.model);
+  }
+
+  /** The place that `vector_store` names, opened on first use; undefined without one. */
+  private saved(): Promise<KnowledgeAdapter> | undefined {
+    if (!this.isSaved) return undefined;
+    this._saved ??= import('./adapters').then(({ openKnowledgeAdapter }) => {
+      const embedder = this.embedder();
+      return openKnowledgeAdapter(this.config.vector_store.provider, {
+        settings: this._config?.vector_store?.config ?? {}, config: this.config, embedder,
+        requireEmbedder: () => embedder ?? this.embedderFrom({}),
+      });
+    });
+    return this._saved;
+  }
+
+  private embedder(): EmbeddingProvider | undefined {
+    return this._config?.embeddingProvider ?? (this._config?.embedder ? this.embedderFrom(this._config.embedder) : undefined);
+  }
+
+  /** The embedding provider that a Python `embedder` block names, over the settings of `setEmbeddingConfig()` and of the agent. */
+  private embedderFrom(embedder: Record<string, any> | string): EmbeddingProvider {
+    return lazyEmbedder(embedderOptions(embedder), this._config?.models);
+  }
+
+  /** The underlying in-process store (Python `memory` cached_property, knowledge.py:203). */
   get memory(): KnowledgeBase {
+    if (this.isSaved) {
+      throw new Error(
+        `These documents are kept in ${this.providerName()}, which answers only asynchronously. ` +
+        'Use aget(), agetAll(), adelete(), adeleteAll() and areset() with await.',
+      );
+    }
     if (!this._memory) {
       this._memory = new KnowledgeBase({
-        embeddingProvider: this._config?.embeddingProvider,
+        embeddingProvider: this.embedder(),
         similarityThreshold: this._config?.similarityThreshold,
       });
     }
     return this._memory;
   }
 
+  private providerName(): string {
+    const { provider } = this.config.vector_store;
+    return typeof provider === 'string' ? provider : provider.name;
+  }
+
   /** Chunker built from `config.chunker` (knowledge.py:314-323). */
   get chunker(): Chunking {
     if (!this._chunker) {
-      const cfg = this.config.chunker ?? {};
-      this._chunker = new Chunking({
-        strategy: toChunkStrategy(cfg.type ?? 'recursive'),
-        chunkSize: cfg.chunk_size ?? 512,
-        overlap: cfg.chunk_overlap,
-      });
+      this._chunker = new Chunking(chunkingConfigOf(this.config.chunker ?? {}, this.embedder()));
     }
     return this._chunker;
   }
@@ -274,19 +360,19 @@ export class Knowledge implements KnowledgeStoreProtocol {
   /**
    * Store a memory. Port of `store` (knowledge.py:359-391).
    * A string ending in .pdf/.doc/.docx/.txt is treated as a file path and
-   * routed through `add()`. Errors are swallowed and reported via
+   * routed through `add()`, unless `isContent` is set. Errors are swallowed and reported via
    * `success: false`, as Python returns `[]`.
    *
    * @param content - Text (or anything stringifiable) to store
-   * @param options - `userId`, `agentId`, `runId`, `metadata` (all default None)
+   * @param options - `userId`, `agentId`, `runId`, `metadata` (all default None), `isContent`
    */
   async store(content: any, options: KnowledgeStoreOptions = {}): Promise<AddResult> {
-    const { userId = null, agentId = null, runId = null, metadata = null } = options;
+    const { userId = null, agentId = null, runId = null, metadata = null, isContent = false } = options;
     try {
       let text: string;
       if (typeof content === 'string') {
         const lower = content.toLowerCase();
-        if (STORE_FILE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+        if (!isContent && STORE_FILE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
           this.log(`Content appears to be a file path, processing file: ${content}`);
           return await this.add(content, { userId, agentId, runId, metadata });
         }
@@ -302,38 +388,82 @@ export class Knowledge implements KnowledgeStoreProtocol {
         text = String(content);
       }
 
-      const id = randomUUID();
-      const docMetadata: Record<string, any> = { ...(metadata ?? {}) };
-      const scope: KnowledgeScope = { userId, agentId, runId };
-      for (const [optKey, metaKey] of SCOPE_KEYS) {
-        docMetadata[metaKey] = scope[optKey] ?? null;
-      }
-      docMetadata.created_at = new Date().toISOString();
-      docMetadata.updated_at = docMetadata.created_at;
-
-      await this.memory.add({ id, content: text, metadata: docMetadata });
-      this.recordHistory(id, 'ADD', null, text);
-      this.log(`Store operation result: ${id}`);
-      const entry: KnowledgeAddEntry = { id, memory: text, event: 'ADD' };
-      return createAddResult({ id, metadata: { results: [entry], relations: [] } });
+      const [entry] = await this.storeTexts([text], { userId, agentId, runId }, metadata);
+      this.log(`Store operation result: ${entry.id}`);
+      return createAddResult({ id: entry.id, metadata: { results: [entry], relations: [] } });
     } catch (e) {
       console.error(`Error storing content: ${(e as Error).message}`);
       return createAddResult({ success: false, message: (e as Error).message });
     }
   }
 
+  /** Store texts as they are, each as its own entry: all of them, or none when one fails, so that a file is never half there. */
+  async storeTexts(
+    texts: string[], scope: KnowledgeScope, metadata: Record<string, any> | null,
+  ): Promise<KnowledgeAddEntry[]> {
+    const saved = await this.saved();
+    const now = new Date().toISOString();
+    const own = Object.fromEntries(SCOPE_KEYS.map(([option, key]) => [key, scope[option] ?? null]));
+    const ids: string[] = [];
+    const made: string[] = []; // in memory
+    try {
+      for (let i = 0; i < texts.length; i += STORED_AT_ONCE) {
+        const part = texts.slice(i, i + STORED_AT_ONCE);
+        if (!saved) {
+          const { ids: found, added } = await newDocuments(
+            part, { ...(metadata ?? {}), ...own }, (wanted) => wanted.flatMap((id) => this.memory.get(id) ?? []),
+          );
+          await this.memory.addBatch(added);
+          ids.push(...found);
+          made.push(...added.map((doc) => doc.id));
+        } else if (saved.addMany) {
+          ids.push(...(await saved.addMany(part, { ...scope, metadata })));
+        } else {
+          for (const text of part) {
+            const added = await saved.add(text, { ...scope, metadata });
+            if (!added.success) throw new Error(added.message || 'Failed to store the text');
+            ids.push(added.id);
+          }
+        }
+      }
+    } catch (error) {
+      // What was there before stays.
+      for (const id of made) this.memory.delete(id);
+      for (const id of saved ? ids : []) {
+        if (((await saved!.get(id))?.createdAt ?? now) >= now) await saved!.delete(id);
+      }
+      throw error;
+    }
+    return ids.map((id, i) => {
+      this.recordHistory(id, 'ADD', null, texts[i]);
+      return { id, memory: texts[i], event: 'ADD' };
+    });
+  }
+
   /**
    * Retrieve all memories, optionally scoped. Port of `get_all` (knowledge.py:393-395)
-   * with the protocol's `limit` (default 100).
+   * with the protocol's `limit` (default 100) and `filters` (metadata equality).
    */
   getAll(options: KnowledgeGetAllOptions = {}): SearchResult {
     const { limit = DEFAULT_GET_ALL_LIMIT } = options;
     const results = this.memory
       .list()
-      .filter((doc) => matchesScope(doc, options))
+      .filter((doc) => matchesScope(doc, options) && matchesFilters(doc, options.filters))
       .slice(0, limit)
       .map((doc) => toItem(doc, 1.0));
     return createSearchResult({ results, totalCount: results.length });
+  }
+
+  /** `getAll()` for every store, also one named by `vector_store`. */
+  async agetAll(options: KnowledgeGetAllOptions = {}): Promise<SearchResult> {
+    const saved = await this.saved();
+    return saved ? saved.getAll(options) : this.getAll(options);
+  }
+
+  /** `get()` for every store, also one named by `vector_store`. */
+  async aget(memoryId: string, options: KnowledgeBackendOptions = {}): Promise<SearchResultItem | null> {
+    const saved = await this.saved();
+    return saved ? saved.get(memoryId, options) : this.get(memoryId, options);
   }
 
   /** Retrieve a specific memory by ID. Port of `get` (knowledge.py:397-399). */
@@ -350,38 +480,52 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *   `reranker.default_rerank`), `limit` (default 10), `filters` (metadata equality)
    */
   async search(query: string, options: KnowledgeSearchCallOptions = {}): Promise<SearchResult> {
-    const { limit = 10, filters = null } = options;
+    const { limit = 10, filters = null, minScore } = options;
     let { rerank = null } = options;
     if (rerank === null || rerank === undefined) {
       rerank = Boolean(this.config.reranker?.default_rerank);
     }
 
-    // Retrieve everything the store will give us, then apply scope/filters
-    // (the store itself knows nothing about tenancy), then cut to `limit`.
-    const raw = await this.memory.search(query, Math.max(this.memory.size, 1));
-    let matched = raw
-      .filter((r) => matchesScope(r.document, options))
-      .filter((r) => matchesFilters(r.document, filters))
-      .map((r) => toItem(r.document, r.score));
-
-    if (rerank && matched.length > 0) {
-      matched = await this.applyRerank(query, matched);
+    const saved = await this.saved();
+    let matched: SearchResultItem[];
+    if (saved) {
+      // The store applies the scope and the filters. Ask for more when they are reranked, as Python does.
+      const lowest = this._config?.similarityThreshold ?? -Infinity;
+      const found = await saved.search(query, { ...options, rerank: undefined, limit: rerank ? limit * 4 : limit });
+      matched = found.results.filter((item) => item.score >= lowest);
+    } else {
+      // Retrieve everything the store will give us, then apply scope/filters
+      // (the store itself knows nothing about tenancy), then cut to `limit`.
+      const raw = await this.memory.search(query, Math.max(this.memory.size, 1));
+      matched = raw
+        .filter((r) => matchesScope(r.document, options))
+        .filter((r) => matchesFilters(r.document, filters))
+        .map((r) => toItem(r.document, r.score));
     }
-    const results = matched.slice(0, limit);
-    return createSearchResult({ results, query, totalCount: matched.length });
+
+    if (minScore !== undefined) matched = matched.filter((item) => item.score >= minScore);
+    const totalCount = matched.length;
+    if (rerank && totalCount > 0) {
+      matched = await this.applyRerank(query, matched.slice(0, limit * 4)); // a model may be asked about each
+    }
+    return createSearchResult({ results: matched.slice(0, limit), query, totalCount });
   }
 
   private async applyRerank(query: string, items: SearchResultItem[]): Promise<SearchResultItem[]> {
-    const reranker = this._config?.rerankerInstance;
-    if (!reranker) {
-      this.log('rerank requested but no rerankerInstance configured; skipping', 1);
+    this._reranker ??= import('./reranker').then(({ createReranker }) =>
+      this._config?.rerankerInstance ?? createReranker(this._config?.reranker, this._config?.models?.ask));
+    const reranker = await this._reranker;
+    const byId = new Map(items.map((i) => [i.id, i]));
+    let reranked: Awaited<ReturnType<BaseReranker['rerank']>>;
+    try {
+      reranked = await reranker.rerank(query, items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })));
+      this._rerankFailure = undefined;
+    } catch (error) {
+      const why = (error as Error)?.message ?? String(error);
+      if (why !== this._rerankFailure) console.warn(`[praisonai] Knowledge: reranking failed, so the order of the search is used: ${why}`);
+      this._rerankFailure = why; // said once, not for each search
       return items;
     }
-    const byId = new Map(items.map((i) => [i.id, i]));
-    const reranked = await reranker.rerank(
-      query,
-      items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })),
-    );
     return reranked
       .map((r) => {
         const item = byId.get(r.id);
@@ -397,6 +541,13 @@ export class Knowledge implements KnowledgeStoreProtocol {
    * @param data - New content
    */
   async update(memoryId: string, data: any, _options: KnowledgeBackendOptions = {}): Promise<AddResult> {
+    const saved = await this.saved();
+    if (saved) {
+      const before = await saved.get(memoryId);
+      const result = await saved.update(memoryId, String(data));
+      if (result.success) this.recordHistory(memoryId, 'UPDATE', before?.text ?? null, String(data));
+      return result;
+    }
     const existing = this.memory.get(memoryId);
     if (!existing) {
       return createAddResult({ id: memoryId, success: false, message: `Memory ${memoryId} not found` });
@@ -437,6 +588,31 @@ export class Knowledge implements KnowledgeStoreProtocol {
     return true;
   }
 
+  /** `delete()` for every store, also one named by `vector_store`. */
+  async adelete(memoryId: string, options: KnowledgeBackendOptions = {}): Promise<boolean> {
+    const saved = await this.saved();
+    if (!saved) return this.delete(memoryId, options);
+    const before = await saved.get(memoryId);
+    const removed = await saved.delete(memoryId, options);
+    if (removed) this.recordHistory(memoryId, 'DELETE', before?.text ?? null, null);
+    return removed;
+  }
+
+  /** `deleteAll()` for every store, also one named by `vector_store`. */
+  async adeleteAll(options: KnowledgeDeleteAllOptions = {}): Promise<boolean> {
+    const saved = await this.saved();
+    return saved ? saved.deleteAll(options) : this.deleteAll(options);
+  }
+
+  /** `reset()` for every store, also one named by `vector_store`. */
+  async areset(): Promise<void> {
+    const saved = await this.saved();
+    if (!saved) return this.reset();
+    await saved.deleteAll();
+    this._history.clear();
+    this._corpusStats = null;
+  }
+
   /** Reset all memories. Port of `reset` (knowledge.py:464-471). */
   reset(): void {
     this.memory.clear();
@@ -444,7 +620,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
     this._corpusStats = null;
   }
 
-  /** Normalize content for consistent storage: strip + lowercase. knowledge.py:473-476 */
+  /** The text without the spaces around it and in lower case, to compare texts. `add()` stores a text as it is given. knowledge.py:473-476 */
   normalizeContent(content: string): string {
     return content.trim().toLowerCase();
   }
@@ -457,26 +633,26 @@ export class Knowledge implements KnowledgeStoreProtocol {
    * Read file content and store it. Port of `add` (knowledge.py:478-494).
    *
    * @param filePath - A local file path, a directory, a URL, or an array of those
-   *   (Python `file_path`). A bare string without a supported extension is stored as text.
+   *   (Python `file_path`). Any other string without a supported extension is stored as text.
+   *   A URL on a private or internal address is refused, as in Python, unless the
+   *   environment variable `ALLOW_LOCAL_CRAWL` is `true`.
    * @param options - `userId`, `agentId`, `runId`, `metadata`
    * @returns AddResult whose `metadata.results` lists `{id, memory, event}` per stored
    *   chunk (Python's `{'results': [...], 'relations': []}`); `id` is the first stored id.
+   *   `metadata.errors` lists `{file, error}` for each file of a directory that was left out.
    */
   async add(filePath: string | string[], options: KnowledgeAddOptions = {}): Promise<AddResult> {
     const { userId = null, agentId = null, runId = null, metadata = null } = options;
     const scope = { userId, agentId, runId };
     const entries: KnowledgeAddEntry[] = [];
-    if (Array.isArray(filePath)) {
-      for (const p of filePath) {
-        entries.push(...(await this.processSingleInput(p, scope, metadata)));
-      }
-    } else {
-      entries.push(...(await this.processSingleInput(filePath, scope, metadata)));
+    const errors: KnowledgeFileError[] = [];
+    for (const input of Array.isArray(filePath) ? filePath : [filePath]) {
+      entries.push(...(await this.processSingleInput(input, scope, metadata, errors)));
     }
     return createAddResult({
       id: entries[0]?.id ?? '',
       success: true,
-      metadata: { results: entries, relations: [] },
+      metadata: { results: entries, relations: [], errors },
     });
   }
 
@@ -485,105 +661,63 @@ export class Knowledge implements KnowledgeStoreProtocol {
     inputPath: string,
     scope: KnowledgeScope,
     metadata: Record<string, any> | null,
+    errors: KnowledgeFileError[],
   ): Promise<KnowledgeAddEntry[]> {
+    const { extensionOf, listFiles, readFileText, readUrlText } = await import('./source-text');
     // URL
-    if (inputPath.startsWith('http://') || inputPath.startsWith('https://')) {
+    if (/^https?:\/\//.test(inputPath)) {
       this.log(`Processing URL: ${inputPath}`);
-      return this.processUrl(inputPath, scope, metadata);
+      const memories = await this.split(await readUrlText(inputPath));
+      return this.storeTexts(memories, scope, { ...(metadata ?? {}), source_type: 'url', source: inputPath });
     }
 
     // Directory: recurse over supported files, warning (not failing) per file
     if (isDirectory(inputPath)) {
       this.log(`Processing directory: ${inputPath}`);
       const all: KnowledgeAddEntry[] = [];
-      for (const file of walkFiles(inputPath)) {
+      const errorsBefore = errors.length;
+      for (const file of await listFiles(inputPath)) {
+        if (path.relative(inputPath, file).split(path.sep).includes(DEFAULT_DIR_NAME)) continue; // what index() keeps there
         if (!hasSupportedExtension(file)) continue;
         try {
-          all.push(...(await this.processSingleInput(file, scope, metadata)));
+          all.push(...(await this.processSingleInput(file, scope, metadata, errors)));
         } catch (e) {
           console.warn(`Failed to process file ${file}: ${(e as Error).message}`);
+          errors.push({ file, error: (e as Error).message });
         }
       }
-      if (all.length === 0) {
+      if (all.length === 0 && errors.length === errorsBefore) {
         console.warn(`No supported files found in directory: ${inputPath}`);
       }
       return all;
     }
 
-    let memories: string[];
-    let fileMetadata: Record<string, any> | null = metadata;
-    if (hasSupportedExtension(inputPath)) {
-      this.log(`Processing as file path: ${inputPath}`);
-      if (!fs.existsSync(inputPath)) {
-        throw new Error(`File not found: ${inputPath}`);
-      }
-      const fileExt = '.' + inputPath.toLowerCase().split('.').pop();
-      if (DOCUMENT_EXTENSIONS.text.includes(fileExt)) {
-        // Python stores a text file as ONE normalised memory (knowledge.py:576-580).
-        const content = fs.readFileSync(inputPath, 'utf-8').trim();
-        if (!content) {
-          throw new Error('Empty text file');
-        }
-        memories = [this.normalizeContent(content)];
-      } else if (fileExt === '.pdf') {
-        const parsed = await readDocument(inputPath);
-        if (!parsed.content) {
-          throw new Error('No content could be extracted from file');
-        }
-        memories = this.chunker.chunk(parsed.content).map((c) => c.content.trim()).filter(Boolean);
-      } else {
-        // Python hands these to MarkItDown; no equivalent extractor is bundled here.
-        throw new Error(`No extractor available for ${fileExt} files in the TypeScript port`);
-      }
-      fileMetadata = { ...(metadata ?? {}) };
-      fileMetadata.file_type = fileExt.replace(/^\./, '');
-      fileMetadata.filename = path.basename(inputPath);
-    } else {
-      // Treat as raw text content only if no supported extension
-      memories = [this.normalizeContent(inputPath)];
+    if (!hasSupportedExtension(inputPath) && !isRegularFile(inputPath)) {
+      // Raw text handed in instead of a path
+      return this.storeTexts([inputPath.trim()], scope, metadata);
     }
 
-    return this.storeMemories(memories, scope, fileMetadata);
+    this.log(`Processing as file path: ${inputPath}`);
+    if (!fs.existsSync(inputPath)) {
+      throw new Error(`File not found: ${inputPath}`);
+    }
+    const extension = extensionOf(inputPath);
+    const content = (await readFileText(inputPath)).trim();
+    if (!content) {
+      const isText = !DOCUMENT_EXTENSIONS.document.includes(`.${extension}`) && extension !== 'zip';
+      throw new Error(isText ? `Empty text file: ${inputPath}` : `No content could be extracted from file: ${inputPath}`);
+    }
+    const pieces = await this.split(content);
+    return this.storeTexts(pieces, scope, {
+      ...(metadata ?? {}),
+      ...(metadata?.index_path === undefined ? {} : { index_chunks: pieces.length }), // tells a file that is only half there
+      file_type: extension,
+      filename: path.basename(inputPath),
+    });
   }
 
-  /** Port of `_process_url` (knowledge.py:652-708): fetch, extract, chunk, store. */
-  private async processUrl(
-    url: string,
-    scope: KnowledgeScope,
-    metadata: Record<string, any> | null,
-  ): Promise<KnowledgeAddEntry[]> {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`No content could be extracted from URL: ${url} (HTTP ${response.status})`);
-    }
-    let content = await response.text();
-    const contentType = response.headers.get('content-type') ?? '';
-    if (contentType.includes('html')) {
-      content = new HTMLReader().parse(content, url).content;
-    }
-    if (!content.trim()) {
-      throw new Error(`No content could be extracted from URL: ${url}`);
-    }
-    const memories = this.chunker.chunk(content).map((c) => c.content.trim()).filter(Boolean);
-    const urlMetadata: Record<string, any> = { ...(metadata ?? {}), source_type: 'url', source: url };
-    return this.storeMemories(memories, scope, urlMetadata);
-  }
-
-  private async storeMemories(
-    memories: string[],
-    scope: KnowledgeScope,
-    metadata: Record<string, any> | null,
-  ): Promise<KnowledgeAddEntry[]> {
-    const entries: KnowledgeAddEntry[] = [];
-    for (const memory of memories) {
-      if (!memory) continue;
-      const result = await this.store(memory, { ...scope, metadata });
-      if (!result.success) {
-        throw new Error(result.message || 'Failed to store chunk');
-      }
-      entries.push(...((result.metadata.results as KnowledgeAddEntry[]) ?? []));
-    }
-    return entries;
+  private async split(content: string): Promise<string[]> {
+    return (await this.chunker.chunkAsync(content)).map((chunk) => chunk.content.trim()).filter(Boolean);
   }
 
   // ---------------------------------------------------------------------
@@ -595,6 +729,9 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *
    * Supports incremental indexing - only changed files are re-indexed. State
    * lives in `<path>/.praisonai/.index_state.json` (or beside a single file).
+   * An unchanged file is indexed again when this store does not hold its text for
+   * this user, agent and run, for example after a restart of a store that is kept
+   * in memory. The text of a file that was deleted is removed.
    *
    * @param targetPath - Directory or file path to index (Python `path`)
    * @param options - `incremental` (default true), `force` (default false),
@@ -622,7 +759,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
     fs.mkdirSync(stateDir, { recursive: true });
     const stateFile = path.join(stateDir, '.index_state.json');
     const tracker = new FileTracker(stateFile);
-    if (incremental && !force) {
+    if (incremental) {
       tracker.load();
     }
 
@@ -634,7 +771,8 @@ export class Knowledge implements KnowledgeStoreProtocol {
     if (isFile) {
       filesToIndex.push(targetPath);
     } else {
-      for (const filepath of walkFiles(targetPath, { skipHiddenDirs: true })) {
+      const { listFiles } = await import('./source-text');
+      for (const filepath of await listFiles(targetPath, { skipHiddenDirs: true })) {
         const filename = path.basename(filepath);
         const relPath = path.relative(targetPath, filepath);
         if (ignoreMatcher.shouldIgnore(relPath)) continue;
@@ -644,22 +782,50 @@ export class Knowledge implements KnowledgeStoreProtocol {
       }
     }
 
+    // What this store holds of these files for this user, agent and run. The state
+    // file cannot tell: other stores and users share it, and a run that was killed did not write it.
+    const scope = { userId, agentId, runId };
+    const root = path.resolve(baseDir);
+    let held = new Map<string, SearchResultItem[]>();
+    if (incremental) {
+      try {
+        held = await this.indexedFiles(isFile ? { index_path: path.resolve(targetPath) } : { index_root: root }, scope);
+      } catch (e) {
+        result.errors.push(`${targetPath}: ${(e as Error).message}`);
+        result.success = false;
+        return result;
+      }
+    }
+
     // Index files
     let totalChunks = 0;
     for (const filepath of filesToIndex) {
       try {
-        if (incremental && !force && !tracker.hasChanged(filepath)) {
+        const file = path.resolve(filepath);
+        const old = held.get(file) ?? [];
+        const fileInfo = tracker.getFileInfo(filepath);
+        const complete = old.length > 0 && old.every(({ metadata }) =>
+          metadata.index_hash === fileInfo.hash && metadata.index_chunks === old.filter((item) => sameScope(item.metadata, metadata)).length);
+        if (incremental && !force && (complete || (!tracker.hasChanged(filepath) && await this.holdsAll(tracker.getMemoryIds(filepath))))) {
+          tracker.markIndexed(filepath, fileInfo, tracker.getMemoryIds(filepath));
           result.filesSkipped += 1;
           continue;
         }
 
-        // Remove the previous version's chunks before re-adding a changed file.
+        // The new text first: when it cannot be stored, the old one is still there.
+        const addResult = await this.add(filepath, {
+          ...scope, metadata: { index_root: old[0]?.metadata.index_root ?? root, index_path: file, index_hash: fileInfo.hash },
+        });
+        const entries = (addResult.metadata.results as KnowledgeAddEntry[]) ?? [];
+        totalChunks += entries.length;
+
+        // Then remove the previous version's chunks.
         // IDs whose deletion fails are carried forward so the next run retries.
         const undeletedIds: string[] = [];
         if (incremental) {
-          for (const oldId of tracker.getMemoryIds(filepath)) {
+          for (const oldId of [...old.map((item) => item.id), ...await this.unmarked(tracker.getMemoryIds(filepath))]) {
             try {
-              this.delete(oldId);
+              await this.adelete(oldId);
             } catch (e) {
               undeletedIds.push(oldId);
               console.warn(`Failed to delete stale chunk ${oldId} for ${filepath}: ${(e as Error).message}`);
@@ -667,16 +833,22 @@ export class Knowledge implements KnowledgeStoreProtocol {
           }
         }
 
-        const addResult = await this.add(filepath, { userId, agentId, runId });
-        const entries = (addResult.metadata.results as KnowledgeAddEntry[]) ?? [];
-        totalChunks += entries.length;
-        const newMemoryIds = entries.map((e) => e.id);
-
-        const fileInfo = tracker.getFileInfo(filepath);
-        tracker.markIndexed(filepath, fileInfo, [...undeletedIds, ...newMemoryIds]);
+        tracker.markIndexed(filepath, fileInfo, [...undeletedIds, ...entries.map((e) => e.id)]);
         result.filesIndexed += 1;
       } catch (e) {
         result.errors.push(`${filepath}: ${(e as Error).message}`);
+      }
+    }
+
+    // Forget files that are no longer there
+    if (incremental && !isFile) {
+      for (const [file, old] of held) {
+        if (!fs.existsSync(file)) for (const { id } of old) await this.adelete(id);
+      }
+      for (const filepath of tracker.trackedPaths()) {
+        if (fs.existsSync(filepath)) continue;
+        for (const id of await this.unmarked(tracker.getMemoryIds(filepath))) await this.adelete(id);
+        tracker.forget(filepath);
       }
     }
 
@@ -695,7 +867,38 @@ export class Knowledge implements KnowledgeStoreProtocol {
       indexedAt: new Date().toISOString(),
     });
     this._corpusStats = result.corpusStats;
+    // One file that is missing from the knowledge is a loss the caller must see
+    result.success = result.errors.length === 0;
     return result;
+  }
+
+  /** The chunks that `index()` stored for this user, agent and run, by the path of their file. Without a scope, for anybody. */
+  private async indexedFiles(filters: Record<string, string>, scope: KnowledgeScope): Promise<Map<string, SearchResultItem[]>> {
+    const files = new Map<string, SearchResultItem[]>();
+    const wanted = Object.fromEntries(SCOPE_KEYS.map(([option, key]) => [key, scope[option]]));
+    const anybody = SCOPE_KEYS.every(([option]) => (scope[option] ?? null) === null);
+    for (const item of (await this.agetAll({ ...scope, filters, limit: Infinity })).results) {
+      const { metadata } = item;
+      // A store of your own may not know filters.
+      if (!Object.entries(filters).every(([key, value]) => metadata[key] === value)) continue;
+      if (!anybody && !sameScope(metadata, wanted)) continue;
+      files.set(metadata.index_path, [...(files.get(metadata.index_path) ?? []), item]);
+    }
+    return files;
+  }
+
+  /** Those of `ids` that are here without a mark of `index()`: a store of your own may not keep metadata. */
+  private async unmarked(ids: string[]): Promise<string[]> {
+    const found: string[] = [];
+    for (const id of ids) {
+      const item = await this.aget(id);
+      if (item && item.metadata.index_path === undefined) found.push(id);
+    }
+    return found;
+  }
+
+  private async holdsAll(ids: string[]): Promise<boolean> {
+    return ids.length > 0 && (await this.unmarked(ids)).length === ids.length;
   }
 
   /**
@@ -722,21 +925,17 @@ export class Knowledge implements KnowledgeStoreProtocol {
 // helpers
 // ---------------------------------------------------------------------------
 
-/** Map Python chunker type names onto the TS Chunking strategies. */
-function toChunkStrategy(type: string): ChunkStrategy {
-  switch (type.toLowerCase()) {
-    case 'sentence':
-      return 'sentence';
-    case 'semantic':
-    case 'sdpm':
-    case 'late':
-      return 'semantic';
-    case 'paragraph':
-      return 'paragraph';
-    default:
-      // recursive / token / word / character -> fixed-size windows
-      return 'size';
-  }
+interface VectorStoreBlock {
+  provider?: string | BaseVectorStore;
+  config?: Record<string, any>;
+}
+
+/** Python's form of `vector_store`: every setting in `config`. */
+function vectorStoreBlock(value: VectorStoreSetting | null | undefined): VectorStoreBlock | undefined {
+  if (!value) return undefined;
+  if (typeof value === 'string' || isVectorStore(value)) return { provider: value };
+  const { provider, config, ...flat } = value;
+  return { provider, config: config || Object.keys(flat).length > 0 ? { ...flat, ...config } : undefined };
 }
 
 function hasSupportedExtension(p: string): boolean {
@@ -760,23 +959,8 @@ function isRegularFile(p: string): boolean {
   }
 }
 
-/** Recursive file walk (`os.walk`); optionally skips dot-directories like `index()` does. */
-function* walkFiles(root: string, opts: { skipHiddenDirs?: boolean } = {}): Generator<string> {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      if (opts.skipHiddenDirs && entry.name.startsWith('.')) continue;
-      yield* walkFiles(full, opts);
-    } else if (entry.isFile()) {
-      yield full;
-    }
-  }
+function sameScope(a: Record<string, any>, b: Record<string, any>): boolean {
+  return SCOPE_KEYS.every(([, key]) => (a[key] ?? null) === (b[key] ?? null));
 }
 
 /** A document matches a scope when every scope id that was supplied equals the stored one. */

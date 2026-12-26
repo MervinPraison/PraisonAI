@@ -10,6 +10,7 @@ Provides fixtures and markers for testing, including:
 import asyncio
 import inspect
 import os
+import socketserver
 import sys
 import pytest
 
@@ -27,6 +28,15 @@ import pytest
 # A test that genuinely needs live data opts back in with monkeypatch.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default. Hundreds of tests stop a local stub server each, so
+# that wait alone was most of the suite's run time.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
+
+# These servers write headers and body separately. On a reused connection the
+# kernel holds the body back until the client's delayed ACK, about 40 ms per reply.
+socketserver.StreamRequestHandler.disable_nagle_algorithm = True
 
 # Add the local package to the path for development testing
 _package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -189,6 +199,22 @@ def _keep_registered_secrets_per_test():
     before = set(registry())
     yield
     registry().intersection_update(before)
+
+
+@pytest.fixture(autouse=True)
+def _keep_user_rules_approval_per_test():
+    """Undo ``let_user_rules_approve(False)`` after a test that serves an agent.
+
+    ``launch()`` and A2A switch it off for the whole process, as a server
+    should. Left off, the user's allow rules answer nothing in later tests.
+    """
+    def rules():
+        return sys.modules.get("praisonaiagents.permissions.user_rules")
+
+    before = getattr(rules(), "_approve", True)
+    yield
+    if rules() is not None:
+        rules().let_user_rules_approve(before)
 
 
 def clear_warning_registries():

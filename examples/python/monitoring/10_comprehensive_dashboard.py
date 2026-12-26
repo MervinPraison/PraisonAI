@@ -42,19 +42,19 @@ def collect_comprehensive_data():
     agents = {
         'quick_agent': Agent(
             instructions="You are a quick-response agent. Provide concise answers.",
-            model="gpt-4o-mini"
+            model="gpt-6-luna"
         ),
         'analytical_agent': Agent(
             instructions="You are an analytical agent. Provide detailed analysis.",
-            model="gpt-4o-mini"
+            model="gpt-6-luna"
         ),
         'research_agent': Agent(
             instructions="You are a research agent. Provide comprehensive information.",
-            model="gpt-4o-mini"
+            model="gpt-6-luna"
         ),
         'creative_agent': Agent(
             instructions="You are a creative agent. Provide imaginative responses.",
-            model="gpt-4o-mini"
+            model="gpt-6-luna"
         )
     }
     
@@ -98,19 +98,19 @@ def simulate_complex_workflow():
     planner = Agent(
         name="planner",
         instructions="You are a project planner. Break down tasks and plan execution.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     executor = Agent(
         name="executor", 
         instructions="You are a task executor. Complete assigned tasks efficiently.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     reviewer = Agent(
         name="reviewer",
         instructions="You are a quality reviewer. Review and improve work.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Create workflow tasks

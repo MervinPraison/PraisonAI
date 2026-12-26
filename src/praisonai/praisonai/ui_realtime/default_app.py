@@ -29,7 +29,7 @@ app = build_ui_app(UIPreset(
     agent_kwargs={
         "name": "RealtimeAssistant",
         "instructions": "You are a voice-optimized assistant. Keep responses conversational and concise for voice interaction.",
-        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
     },
     starters=[
         {"label": "Voice Test", "message": "Test my microphone", "icon": "🎙️"},

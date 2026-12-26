@@ -9,7 +9,7 @@ roles:
     role: "Literature Reviewer"
     goal: "Survey recent academic work on {topic} and produce an APA review."
     backstory: "Expert in academic literature surveying and citation hygiene."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
     tasks:
       review_literature:
         description: "Produce a concise literature review with 5-8 APA citations."
@@ -19,7 +19,7 @@ roles:
     role: "Methodology Designer"
     goal: "Design a reproducible research methodology for {topic}."
     backstory: "Specialises in rigorous experimental design."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
     tasks:
       design_methodology:
         description: "Write a reproducible methods section in LaTeX."

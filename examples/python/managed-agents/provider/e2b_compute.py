@@ -12,7 +12,7 @@ managed = ManagedAgent(
     provider="local",
     compute="e2b",
     config=LocalManagedConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a helpful coding assistant. Be concise.",
         name="E2BAgent",
     ),

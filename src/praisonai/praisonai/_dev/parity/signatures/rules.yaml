@@ -40,12 +40,8 @@ aliases:
 # field has no Python counterpart, so only its required-ness is checked.
 flattened:
   Agent.__init__:
-    output:
-      python_config: config/feature_configs.py:OutputConfig
-      fields:
-        verbose: verbose
-        markdown: markdown
-        stream: stream
+    # `output` is matched by name. What it holds still differs by default:
+    # TypeScript streams and asks for markdown, Python does neither.
     execution:
       python_config: config/feature_configs.py:ExecutionConfig
       fields:

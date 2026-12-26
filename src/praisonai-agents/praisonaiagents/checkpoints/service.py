@@ -567,6 +567,11 @@ class CheckpointService:
     ) -> CheckpointResult:
         """
         Restore workspace to a checkpoint.
+
+        The initial checkpoint only marks the start of the store and records no
+        files, so restoring it fails instead of emptying the workspace. The
+        state before a restore is kept: pass ``undo_id`` of the result back to
+        ``restore()`` to undo it.
         
         Args:
             checkpoint_id: Checkpoint ID (commit hash) to restore
@@ -594,24 +599,37 @@ class CheckpointService:
             return CheckpointResult.fail("No checkpoint id or step provided")
         
         async with self._get_op_lock():
-            # The pre-restore snapshot cannot capture oversized files, and
-            # `reset --hard` would overwrite or delete any whose path is in
-            # HEAD or the target. Reject before touching the worktree rather
-            # than silently discarding content no checkpoint holds.
-            async def oversized_conflict() -> Optional[CheckpointResult]:
+            try:
+                checkpoint_id = await self._run_git(
+                    "rev-parse", "--verify", f"{checkpoint_id}^{{commit}}"
+                )
+                if await self._is_initial(checkpoint_id):
+                    return CheckpointResult.fail(
+                        "Nothing to go back to: the initial checkpoint recorded "
+                        "no files. No files were changed."
+                    )
+            except (OSError, RuntimeError) as e:
+                return CheckpointResult.fail(str(e))
+
+            # The pre-restore snapshot cannot capture oversized or ignored
+            # files, and `reset --hard` would overwrite or delete any whose
+            # path is in HEAD or the target. Reject before touching the
+            # worktree rather than silently discarding content no checkpoint
+            # holds.
+            async def uncaptured_conflict() -> Optional[CheckpointResult]:
                 try:
-                    conflicts = await self._oversized_restore_conflicts(checkpoint_id)
+                    conflicts = await self._uncaptured_restore_conflicts(checkpoint_id)
                 except (OSError, RuntimeError) as e:
                     return CheckpointResult.fail(str(e))
                 if conflicts:
                     return CheckpointResult.fail(
-                        "Restore would discard oversized file(s) that no "
-                        f"checkpoint captured: {', '.join(conflicts)}. "
+                        "Restore would discard oversized or ignored file(s) that "
+                        f"no checkpoint captured: {', '.join(conflicts)}. "
                         "Move, shrink, or delete them first."
                     )
                 return None
 
-            rejected = await oversized_conflict()
+            rejected = await uncaptured_conflict()
             if rejected is not None:
                 return rejected
             # Snapshot uncommitted work first so the restore itself can be
@@ -621,36 +639,53 @@ class CheckpointService:
             if not pre.success and pre.error != "No changes to checkpoint":
                 return CheckpointResult.fail(f"Pre-restore snapshot failed: {pre.error}")
             if pre.success:
-                # The reset below moves HEAD off the snapshot; pin it with a ref
-                # so gc never prunes it while it is off the HEAD timeline.
-                try:
-                    await self._run_git(
-                        "update-ref", f"refs/pre-restore/{pre.checkpoint.id}", pre.checkpoint.id
-                    )
-                except Exception as e:
-                    logger.debug(f"Could not pin pre-restore checkpoint: {e}")
                 logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
             # Re-check after the snapshot: it moves HEAD (and time passes),
             # so skipped oversized content that appeared or became tracked
             # since the first check must still stop the reset.
-            rejected = await oversized_conflict()
+            rejected = await uncaptured_conflict()
             if rejected is not None:
                 return rejected
-            return await self._restore_unlocked(checkpoint_id)
+            undo_id = await self._pin_head(checkpoint_id)
+            result = await self._restore_unlocked(checkpoint_id)
+            if result.success:
+                result.undo_id = undo_id
+            return result
 
-    async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
-        """Oversized live files `reset --hard checkpoint_id` would destroy.
+    async def _is_initial(self, checkpoint_id: str) -> bool:
+        """Whether this is the empty root commit made by ``_init_shadow_git``."""
+        return not (
+            await self._run_git("log", "-1", "--format=%P", checkpoint_id)
+            or await self._run_git("ls-tree", checkpoint_id)
+        )
 
-        A path is at risk when HEAD or the target tracks it (untracked
-        oversized files survive the reset) and its live content matches
-        neither blob, so no checkpoint holds a recoverable copy. File/dir
-        type changes obstruct too: an oversized file where the target needs
-        a directory, or oversized files inside a directory where the target
-        needs a file, are deleted by the reset just the same.
+    async def _pin_head(self, target_id: str) -> Optional[str]:
+        """Keep HEAD with a ref, so gc never prunes it once a reset moves off it.
+
+        Returns the pinned id, or None when there is no state to come back to.
+        """
+        try:
+            head = await self._run_git("rev-parse", "HEAD")
+            if head == target_id or await self._is_initial(head):
+                return None
+            await self._run_git("update-ref", f"refs/pre-restore/{head}", head)
+            return head
+        except Exception as e:
+            logger.debug(f"Could not pin pre-restore checkpoint: {e}")
+            return None
+
+    async def _uncaptured_restore_conflicts(self, checkpoint_id: str) -> List[str]:
+        """Oversized or ignored live files `reset --hard checkpoint_id` would destroy.
+
+        A path is at risk when HEAD or the target tracks it (other untracked
+        files survive the reset) and its live content matches neither blob, so
+        no checkpoint holds a recoverable copy. File/dir type changes obstruct
+        too: such a file where the target needs a directory, or inside a
+        directory where the target needs a file, is deleted just the same.
         """
         max_size = self.config.max_file_size
         if not max_size or max_size <= 0:
-            return []
+            max_size = float("inf")
 
         async def tree_blobs(ref: str) -> Dict[str, tuple[str, str]]:
             blobs = {}
@@ -693,6 +728,7 @@ class CheckpointService:
                         # ls-tree names always use Git's slash-separated form.
                         candidates.add(Path(relative).as_posix())
 
+        ignored: Optional[set] = None
         conflicts = []
         for path in sorted(candidates):
             # Never follow a symlinked ancestor out of the worktree: the
@@ -711,8 +747,22 @@ class CheckpointService:
                 entry = os.lstat(abs_path)
             except (FileNotFoundError, NotADirectoryError):
                 continue
-            if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
+            if not stat.S_ISREG(entry.st_mode):
                 continue
+            if entry.st_size <= max_size:
+                # Small files are captured by the snapshot, unless ignored.
+                if path in head:
+                    continue
+                if ignored is None:
+                    # --directory names a fully ignored directory once ("dir/").
+                    ignored = set((await self._run_git(
+                        "ls-files", "--others", "--ignored", "--exclude-standard",
+                        "--directory", "-z",
+                    )).split("\0"))
+                if path not in ignored and not any(
+                    "/".join(parts[:i]) + "/" in ignored for i in range(1, len(parts))
+                ):
+                    continue
             if not await self._checkpoint_contains_file(path, head, target):
                 conflicts.append(path)
         return conflicts
@@ -1033,6 +1083,15 @@ class CheckpointService:
         for cp in self._checkpoints:
             if cp.id.startswith(checkpoint_id) or cp.short_id == checkpoint_id:
                 return cp
+        # A state kept by restore() is off the listed timeline.
+        if self._initialized and re.fullmatch(r"[0-9a-f]{4,64}", checkpoint_id):
+            records = await self._run_git(
+                "log", "--no-walk", f"--glob=refs/pre-restore/{checkpoint_id}*",
+                "--format=%H|%aI|%s",
+            )
+            if records and "\n" not in records:
+                commit_id, timestamp, message = records.split("|", 2)
+                return Checkpoint.from_git_commit(commit_id, message, timestamp)
         return None
     
     async def get_checkpoint_by_step(self, step: int) -> Optional[Checkpoint]:

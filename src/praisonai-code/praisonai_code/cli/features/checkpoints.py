@@ -98,11 +98,19 @@ class CheckpointsHandler:
         
         if result.success:
             self._print_success(f"Restored to checkpoint: {result.checkpoint.short_id}")
+            self._print_undo(result)
             return True
         else:
             self._print_error(f"Failed to restore: {result.error}")
             return False
     
+    def _print_undo(self, result) -> None:
+        """Say how to bring back the files a restore replaced."""
+        undo_id = getattr(result, "undo_id", None)
+        if undo_id:
+            where = "" if self.workspace_dir == os.getcwd() else f' --workspace "{self.workspace_dir}"'
+            self._print_info(f"To undo: praisonai checkpoint restore {undo_id[:8]}{where}")
+
     async def rewind(self, steps: int = 1) -> bool:
         """
         Rewind the workspace back ``steps`` checkpoints.
@@ -124,6 +132,7 @@ class CheckpointsHandler:
             self._print_success(
                 f"Rewound {steps} checkpoint(s) to: {result.checkpoint.short_id}"
             )
+            self._print_undo(result)
             return True
         else:
             self._print_error(f"Failed to rewind: {result.error}")

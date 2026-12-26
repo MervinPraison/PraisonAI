@@ -2,11 +2,11 @@
  * Vector command - Vector store management with full operations
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { SavedList, openStore } from '../runtime/local-store';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
-import { printCommandHelp } from '../output/help';
+import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
 
 export interface VectorOptions {
   verbose?: boolean;
@@ -16,69 +16,12 @@ export interface VectorOptions {
   db?: string;
 }
 
-// In-memory vector store for CLI usage
-interface VectorEntry {
-  id: string;
-  content: string;
-  embedding?: number[];
-  metadata?: Record<string, any>;
-  createdAt: number;
-}
-
-class MemoryVectorStore {
-  private entries: Map<string, VectorEntry> = new Map();
-
-  async add(content: string, id?: string): Promise<string> {
-    const entryId = id || `vec_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    this.entries.set(entryId, {
-      id: entryId,
-      content,
-      createdAt: Date.now()
-    });
-    return entryId;
+/** Documents are matched by their words: the CLI stores text, not embeddings (see `praisonai-ts embed`). */
+async function getVectorStore(options: VectorOptions): Promise<SavedList> {
+  if (options.store !== undefined && options.store !== 'memory') {
+    throw new Error(`The CLI cannot use the ${options.store} vector store. Use it from code, or leave out --store.`);
   }
-
-  async search(query: string, topK: number = 5): Promise<Array<{ entry: VectorEntry; score: number }>> {
-    const queryLower = query.toLowerCase();
-    const results: Array<{ entry: VectorEntry; score: number }> = [];
-
-    for (const entry of this.entries.values()) {
-      const contentLower = entry.content.toLowerCase();
-      if (contentLower.includes(queryLower)) {
-        // Simple keyword matching score
-        const score = queryLower.split(' ').filter(word => contentLower.includes(word)).length / queryLower.split(' ').length;
-        results.push({ entry, score: Math.max(0.1, score) });
-      }
-    }
-
-    return results.sort((a, b) => b.score - a.score).slice(0, topK);
-  }
-
-  async stats(): Promise<{ count: number; totalChars: number }> {
-    let totalChars = 0;
-    for (const entry of this.entries.values()) {
-      totalChars += entry.content.length;
-    }
-    return { count: this.entries.size, totalChars };
-  }
-
-  async list(): Promise<VectorEntry[]> {
-    return Array.from(this.entries.values());
-  }
-
-  async clear(): Promise<void> {
-    this.entries.clear();
-  }
-}
-
-// Singleton store instance
-let vectorStore: MemoryVectorStore | null = null;
-
-function getVectorStore(): MemoryVectorStore {
-  if (!vectorStore) {
-    vectorStore = new MemoryVectorStore();
-  }
-  return vectorStore;
+  return new SavedList((await openStore(options)).store, 'vector');
 }
 
 export async function execute(args: string[], options: VectorOptions): Promise<void> {
@@ -95,13 +38,13 @@ export async function execute(args: string[], options: VectorOptions): Promise<v
         await searchVector(actionArgs, options, outputFormat);
         break;
       case 'stats':
-        await showStats(outputFormat);
+        await showStats(options, outputFormat);
         break;
       case 'list':
-        await listVectors(outputFormat);
+        await listVectors(options, outputFormat);
         break;
       case 'clear':
-        await clearVectors(outputFormat);
+        await clearVectors(options, outputFormat);
         break;
       case 'providers':
         await listProviders(outputFormat);
@@ -122,15 +65,10 @@ export async function execute(args: string[], options: VectorOptions): Promise<v
 async function addVector(args: string[], options: VectorOptions, outputFormat: string): Promise<void> {
   const content = args.join(' ');
   if (!content) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide content to add'));
-    } else {
-      await pretty.error('Please provide content to add');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide content to add');
   }
 
-  const store = getVectorStore();
+  const store = await getVectorStore(options);
   const id = await store.add(content);
 
   if (outputFormat === 'json') {
@@ -148,16 +86,11 @@ async function addVector(args: string[], options: VectorOptions, outputFormat: s
 async function searchVector(args: string[], options: VectorOptions, outputFormat: string): Promise<void> {
   const query = args.join(' ');
   if (!query) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a search query'));
-    } else {
-      await pretty.error('Please provide a search query');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a search query');
   }
 
-  const store = getVectorStore();
-  const results = await store.search(query);
+  const store = await getVectorStore(options);
+  const results = (await store.search(query)).slice(0, 5);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -184,9 +117,10 @@ async function searchVector(args: string[], options: VectorOptions, outputFormat
   }
 }
 
-async function showStats(outputFormat: string): Promise<void> {
-  const store = getVectorStore();
-  const stats = await store.stats();
+async function showStats(options: VectorOptions, outputFormat: string): Promise<void> {
+  const store = await getVectorStore(options);
+  const entries = await store.all();
+  const stats = { count: entries.length, totalChars: entries.reduce((sum, entry) => sum + entry.content.length, 0) };
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess(stats));
@@ -197,9 +131,9 @@ async function showStats(outputFormat: string): Promise<void> {
   }
 }
 
-async function listVectors(outputFormat: string): Promise<void> {
-  const store = getVectorStore();
-  const entries = await store.list();
+async function listVectors(options: VectorOptions, outputFormat: string): Promise<void> {
+  const store = await getVectorStore(options);
+  const entries = await store.all();
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -225,14 +159,14 @@ async function listVectors(outputFormat: string): Promise<void> {
   }
 }
 
-async function clearVectors(outputFormat: string): Promise<void> {
-  const store = getVectorStore();
-  await store.clear();
+async function clearVectors(options: VectorOptions, outputFormat: string): Promise<void> {
+  const store = await getVectorStore(options);
+  const removed = await store.clear();
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({ cleared: true }));
+    outputJson(formatSuccess({ cleared: true, removed }));
   } else {
-    await pretty.success('Vector store cleared');
+    await pretty.success(`Vector store cleared: ${removed} removed`);
   }
 }
 
@@ -249,17 +183,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Vector Stores');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Available Providers:');
-    for (const p of info.providers) {
-      await pretty.plain(`  • ${p.name}: ${p.description}`);
-    }
-  }
+  await printInfo(outputFormat, info, 'Vector Stores', 'Available Providers:');
 }
 
 async function listProviders(outputFormat: string): Promise<void> {
@@ -296,7 +220,7 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'help', description: 'Show this help' }
     ],
     flags: [
-      { name: '--store', description: 'Vector store provider (memory, pinecone, etc.)' }
+      { name: '--db', description: 'Keep documents in this database (sqlite:./data.db) instead of the PraisonAI folder' }
     ]
   };
 

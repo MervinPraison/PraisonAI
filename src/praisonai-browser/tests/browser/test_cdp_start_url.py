@@ -1,6 +1,7 @@
 """Direct CDP startup must select the right target before the first decision."""
 import asyncio
 import json
+from itertools import count
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -415,6 +416,36 @@ def test_extension_launch_preserves_timeout_and_error_codes(launch, monkeypatch,
         fallback.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("engine", "code", "reason"), [
+    ("extension", 2, "Update the extension or use --engine cdp"),
+    ("auto", 0, "Using CDP mode (extension incompatible"),
+])
+def test_launch_does_not_use_an_incompatible_extension(launch, monkeypatch, engine, code, reason):
+    args, process = launch
+    args[args.index("cdp")] = engine
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    # Each look at the clock is 10 seconds later, so the 30 second wait ends at once.
+    monkeypatch.setattr("asyncio.get_event_loop", lambda clock=count(0, 10): MagicMock(time=lambda: next(clock)))
+    client = MagicMock()
+    session = client.return_value.__aenter__.return_value = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={
+        "connections": 1, "extension_connections": 1, "extensions": [{"compatibility": "incompatible"}],
+    })
+    monkeypatch.setattr("aiohttp.ClientSession", client)
+    extension_run = AsyncMock()
+    monkeypatch.setattr("praisonai_browser.server.run_browser_agent_with_progress", extension_run)
+    fallback = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", fallback)
+    result = CliRunner().invoke(app, [*args, "inspect"])
+    process.terminate.assert_called_once()
+    assert result.exit_code == code, result.output
+    assert reason in " ".join(result.output.split())
+    extension_run.assert_not_awaited()
+    assert fallback.await_count == (1 if engine == "auto" else 0)
+
+
 def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
     from praisonai_browser.cdp_utils import PageInfo
 
@@ -428,3 +459,26 @@ def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
     assert decision.await_args.args[0]["url"] == FINAL
     assert socket.tab["id"] == "b"
     assert all(method != "Page.navigate" for method, _ in socket.calls)
+
+
+@pytest.mark.parametrize(("model", "used"), [
+    ("gpt-6-luna", "gpt-6-luna"),
+    ("gpt-6.2-sol", "gpt-6.2-sol"),
+    ("azure/gpt-4o", "azure/gpt-4o"),
+    ("gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+    ("gpt-3.5-turbo", "gpt-6-luna"),
+    ("gpt-4", "gpt-6-luna"),
+    ("gpt-4-turbo-preview", "gpt-6-luna"),
+    ("gpt-4-turbo", "gpt-4-turbo"),
+])
+def test_vision_swaps_only_models_that_cannot_take_images(chrome, monkeypatch, model, used):
+    created = []
+    init = agent.BrowserAgent.__init__
+
+    def record(self, *args, **kwargs):
+        created.append(kwargs["model"])
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(agent.BrowserAgent, "__init__", record)
+    asyncio.run(CDPBrowserAgent(model=model, record_session=False, enable_vision=True).run("inspect", START))
+    assert created == [used]

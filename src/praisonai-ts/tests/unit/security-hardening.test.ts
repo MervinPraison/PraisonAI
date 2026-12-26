@@ -134,6 +134,13 @@ describe('shell command hardening', () => {
     expect(result.error).toContain('metacharacters');
   });
 
+  test('shell() only searches with find', async () => {
+    for (const options of ['-exec echo {} +', '-delete', '"-execdir" echo {} +', '-fprint out.txt']) {
+      expect(await shell(`find . -maxdepth 0 -name none ${options}`)).toEqual({ success: false, error: 'find may only search here' });
+    }
+    expect((await shell('find . -maxdepth 0')).data).toBe('.\n');
+  });
+
   test('shell() rejects allowlist bypass via chaining', async () => {
     const result = await shell('echo safe && curl evil.com');
     expect(result.success).toBe(false);

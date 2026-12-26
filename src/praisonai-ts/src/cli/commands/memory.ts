@@ -1,14 +1,12 @@
 /**
- * Memory command - Manage agent memory with optional persistence
+ * Memory command - Memories that later commands can read
  */
 
-import { Memory, createMemory, MemoryEntry, SearchResult } from '../../memory/memory';
-import { db } from '../../db';
-import { ENV_VARS } from '../spec/cli-spec';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { SavedList, openStore } from '../runtime/local-store';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface MemoryOptions {
   userId?: string;
@@ -18,105 +16,25 @@ export interface MemoryOptions {
   db?: string;
 }
 
-// Get database URL from option or env var
-function getDbUrl(options: MemoryOptions): string | undefined {
-  return options.db || process.env[ENV_VARS.PRAISONAI_DB];
-}
-
-// Persistent memory storage using db adapter
-class PersistentMemory {
-  private adapter: any;
-  private sessionId: string;
-
-  constructor(dbUrl: string, userId?: string) {
-    this.adapter = db(dbUrl);
-    this.sessionId = userId || 'default-memory';
-  }
-
-  async initialize(): Promise<void> {
-    if (this.adapter.initialize) {
-      await this.adapter.initialize();
-    }
-    // Create session if doesn't exist
-    if (this.adapter.createSession) {
-      try {
-        await this.adapter.createSession(this.sessionId, { type: 'memory' });
-      } catch (e) {
-        // Session might already exist
-      }
-    }
-  }
-
-  async add(content: string, role: string = 'user'): Promise<void> {
-    await this.initialize();
-    const id = `mem_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    if (this.adapter.addMessage) {
-      await this.adapter.addMessage({
-        id,
-        sessionId: this.sessionId,
-        role: role as any,
-        content,
-        createdAt: Date.now()
-      });
-    }
-  }
-
-  async getAll(): Promise<MemoryEntry[]> {
-    await this.initialize();
-    if (this.adapter.getMessages) {
-      const messages = await this.adapter.getMessages(this.sessionId);
-      return messages.map((m: any) => ({
-        id: m.id,
-        content: m.content,
-        role: m.role,
-        timestamp: m.createdAt,
-        metadata: m.metadata ? JSON.parse(m.metadata) : undefined
-      }));
-    }
-    return [];
-  }
-
-  async search(query: string): Promise<SearchResult[]> {
-    const all = await this.getAll();
-    const queryLower = query.toLowerCase();
-    return all
-      .filter(e => e.content.toLowerCase().includes(queryLower))
-      .map(entry => ({ entry, score: 1.0 }));
-  }
-
-  async clear(): Promise<void> {
-    await this.initialize();
-    if (this.adapter.clear) {
-      await this.adapter.clear();
-    }
-  }
-}
-
 export async function execute(args: string[], options: MemoryOptions): Promise<void> {
   const action = args[0] || 'list';
   const actionArgs = args.slice(1);
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
-  const dbUrl = getDbUrl(options);
 
   try {
-    // Use persistent or in-memory based on --db flag
-    const memory = dbUrl
-      ? new PersistentMemory(dbUrl, options.userId)
-      : createMemory();
-
     switch (action) {
       case 'list':
-        await listMemories(memory, outputFormat, !!dbUrl);
-        break;
       case 'add':
-        await addMemory(memory, actionArgs, outputFormat, !!dbUrl);
-        break;
       case 'search':
-        await searchMemory(memory, actionArgs, outputFormat);
+      case 'clear': {
+        const { store, place } = await openStore(options);
+        const memory = new SavedList(store, 'memory', options.userId);
+        if (action === 'list') await listMemories(memory, outputFormat, place);
+        else if (action === 'add') await addMemory(memory, actionArgs, outputFormat, place);
+        else if (action === 'search') await searchMemory(memory, actionArgs, outputFormat);
+        else await clearMemory(memory, outputFormat);
         break;
-      case 'clear':
-        await clearMemory(memory, outputFormat);
-        break;
+      }
       case 'help':
       default:
         await showHelp(outputFormat);
@@ -127,20 +45,19 @@ export async function execute(args: string[], options: MemoryOptions): Promise<v
   }
 }
 
-async function listMemories(memory: Memory | PersistentMemory, outputFormat: string, isPersistent: boolean): Promise<void> {
-  const entries = await memory.getAll();
+async function listMemories(memory: SavedList, outputFormat: string, place: string): Promise<void> {
+  const entries = (await memory.all()).map(({ id, content, role, createdAt, metadata }) =>
+    ({ id, content, role, timestamp: createdAt, metadata }));
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       memories: entries,
       count: entries.length,
-      persistent: isPersistent
+      persistent: true
     }));
   } else {
     await pretty.heading('Memory Entries');
-    if (isPersistent) {
-      await pretty.dim('(persistent storage)');
-    }
+    await pretty.dim(`(${place})`);
     if (entries.length === 0) {
       await pretty.info('No memories stored');
     } else {
@@ -156,38 +73,30 @@ async function listMemories(memory: Memory | PersistentMemory, outputFormat: str
   }
 }
 
-async function addMemory(memory: Memory | PersistentMemory, args: string[], outputFormat: string, isPersistent: boolean): Promise<void> {
+async function addMemory(memory: SavedList, args: string[], outputFormat: string, place: string): Promise<void> {
   const content = args.join(' ');
   if (!content) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide content to add'));
-    } else {
-      await pretty.error('Please provide content to add');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide content to add');
   }
 
-  await memory.add(content, 'user');
+  const id = await memory.add(content);
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({ added: content, persistent: isPersistent }));
+    outputJson(formatSuccess({ added: content, id, persistent: true }));
   } else {
-    await pretty.success(`Memory added${isPersistent ? ' (persistent)' : ''}`);
+    await pretty.success('Memory added');
+    await pretty.dim(`Saved in ${place}`);
   }
 }
 
-async function searchMemory(memory: Memory | PersistentMemory, args: string[], outputFormat: string): Promise<void> {
+async function searchMemory(memory: SavedList, args: string[], outputFormat: string): Promise<void> {
   const query = args.join(' ');
   if (!query) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a search query'));
-    } else {
-      await pretty.error('Please provide a search query');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a search query');
   }
 
-  const results = await memory.search(query);
+  const results = (await memory.search(query)).map(({ entry: { id, content, role, createdAt, metadata }, score }) =>
+    ({ entry: { id, content, role, timestamp: createdAt, metadata }, score }));
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -211,13 +120,13 @@ async function searchMemory(memory: Memory | PersistentMemory, args: string[], o
   }
 }
 
-async function clearMemory(memory: Memory | PersistentMemory, outputFormat: string): Promise<void> {
-  await memory.clear();
+async function clearMemory(memory: SavedList, outputFormat: string): Promise<void> {
+  const removed = await memory.clear();
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({ cleared: true }));
+    outputJson(formatSuccess({ cleared: true, removed }));
   } else {
-    await pretty.success('Memory cleared successfully');
+    await pretty.success(`Memory cleared: ${removed} removed`);
   }
 }
 
@@ -232,28 +141,18 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'help', description: 'Show this help' }
     ],
     options: [
-      { name: '--db <url>', description: 'Database URL for persistence (sqlite:./data.db)' },
+      { name: '--db <url>', description: 'Keep memories in this database (sqlite:./data.db) instead of the PraisonAI folder' },
       { name: '--user-id', description: 'User ID for memory isolation' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Memory Command');
-    await pretty.plain('Manage agent memory storage\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts memory add "Remember this" --db sqlite:./data.db');
-    await pretty.dim('  praisonai-ts memory list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Memory Command',
+    description: 'Manage agent memory storage\n',
+    width: 20,
+    examples: [
+      'praisonai-ts memory add "Remember this"',
+      'praisonai-ts memory list --db sqlite:./data.db',
+    ],
+  });
 }

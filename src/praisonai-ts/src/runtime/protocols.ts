@@ -125,6 +125,24 @@ export interface RunTurnOptions {
   systemPrompt?: string | null;
   /** Optional model reference. Default `null`. */
   modelRef?: string | null;
+  /** Python `temperature`. */
+  temperature?: number;
+  /** Python `max_tokens`. */
+  maxTokens?: number;
+  /** Python `tool_choice` of the call: `auto`, `none`, `required` or a tool name. */
+  toolChoice?: string;
+  /** Python `output_json`: the JSON Schema that the answer must fit, of the call or of the agent. The agent checks the answer. */
+  outputJson?: Record<string, any>;
+  /** The `seed` of the call. */
+  seed?: number;
+  /** Python `attachments` of the call: paths and addresses of pictures and files. */
+  attachments?: string[];
+  /**
+   * How the agent that hands over the turn reaches its model: `apiKey`, `baseURL`, `fetch`,
+   * `reasoningEffort`, `stream`, its `llm` settings and, when it was made with a model object, `model`.
+   * The fields hold keys, so they are not enumerable: read them by name.
+   */
+  agentConfig?: Record<string, unknown>;
   /** Additional runtime-specific options (Python `**kwargs`). */
   [key: string]: unknown;
 }
@@ -185,10 +203,19 @@ const AGENT_RUNTIME_METHODS: ReadonlyArray<keyof AgentRuntimeProtocol> = [
  * `runtimeVersion` must be strings.
  */
 export function isAgentRuntime(value: unknown): value is AgentRuntimeProtocol {
+  return isAlmostRuntime(value) && missingFromRuntime(value).length === 0;
+}
+
+/** Whether `value` is an object with some of what a runtime has. */
+export function isAlmostRuntime(value: unknown): value is Partial<AgentRuntimeProtocol> {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.runtimeName !== 'string' || typeof candidate.runtimeVersion !== 'string') {
-    return false;
-  }
-  return AGENT_RUNTIME_METHODS.every((method) => typeof candidate[method] === 'function');
+  return 'runtimeName' in value || AGENT_RUNTIME_METHODS.some((method) => typeof (value as Partial<AgentRuntimeProtocol>)[method] === 'function');
+}
+
+/** The members of {@link AgentRuntimeProtocol} that `runtime` lacks. */
+export function missingFromRuntime(runtime: Partial<AgentRuntimeProtocol>): string[] {
+  return [
+    ...(['runtimeName', 'runtimeVersion'] as const).filter((name) => typeof runtime[name] !== 'string'),
+    ...AGENT_RUNTIME_METHODS.filter((method) => typeof runtime[method] !== 'function').map((method) => `${method}()`),
+  ];
 }

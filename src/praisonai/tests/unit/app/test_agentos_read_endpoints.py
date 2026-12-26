@@ -273,7 +273,7 @@ class TestWebSocketStreaming:
         with client.websocket_connect("/api/chat/stream") as ws:
             ws.send_json({"message": "hi"})
             assert ws.receive_json() == {"delta": "partial"}
-            assert ws.receive_json() == {"error": "boom"}
+            assert ws.receive_json()["error"].startswith("The chat turn failed (error id ")
 
     def test_client_disconnect_closes_the_stream(self):
         # The worker must stop pulling from the agent once the client is gone,
@@ -394,7 +394,9 @@ class TestHttpSseStreaming:
 
         client = _client(agents=[Broken("assistant")])
         resp = client.post("/api/chat/stream", json={"message": "hi"})
-        assert _sse_frames(resp) == [{"delta": "partial"}, {"error": "boom"}]
+        partial, failure = _sse_frames(resp)
+        assert partial == {"delta": "partial"}
+        assert failure["error"].startswith("The chat turn failed (error id ")
 
     def test_unknown_agent_is_404(self):
         client = _client(agents=[StreamingAgent("assistant")])

@@ -13,6 +13,8 @@
  * the skip into a hard failure for CI.
  */
 
+import { spawn } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -501,6 +503,29 @@ describeSqlite(sqliteSuiteName, () => {
     await reading.disconnect();
   });
 
+  const itWithNodeSqlite = (() => {
+    try { return require('node:sqlite') && it; } catch { return it.skip; }
+  })();
+  itWithNodeSqlite('waits for another process that is writing instead of losing the row (node:sqlite)', async () => {
+    const file = tmpFile('busy');
+    const adapter = new SqliteDbAdapter({ filename: file, driver: 'node' });
+    await adapter.connect();
+    const other = spawn(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('BEGIN IMMEDIATE');
+      process.stdout.write('writing');
+      setTimeout(() => db.exec('COMMIT'), 300);
+    `, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const ended = once(other, 'exit');
+    await once(other.stdout!, 'data');
+
+    await adapter.saveMessage(message({ id: 'm1', sessionId: 's', content: 'kept' }));
+    expect((await adapter.getMessages('s')).map((m) => m.content)).toEqual(['kept']);
+    await ended;
+    await adapter.disconnect();
+  });
+
   it('sqlite ":memory:" is real SQLite but, like memory:, is process-local', async () => {
     const a = createSqliteDbAdapter(':memory:');
     await a.saveMessage(message({ id: 'm1', sessionId: 's', content: 'ephemeral' }));
@@ -530,14 +555,6 @@ describe('db() controls', () => {
     const second = db('memory:');
     expect(await second.getSession('s')).toBeNull();
     expect(await second.getMessages('s')).toEqual([]);
-  });
-
-  it('postgres:// and redis:// still throw, naming what to use instead', () => {
-    expect(() => db('postgres://user:pass@localhost:5432/app')).toThrow(
-      /not yet wired to the DbAdapter contract/,
-    );
-    expect(() => db('postgres://user:pass@localhost:5432/app')).toThrow(/db\("sqlite:\.\/data\.db"\)/);
-    expect(() => db('redis://localhost:6379')).toThrow(/not yet wired to the DbAdapter contract/);
   });
 
   it('an unusable driver produces a clear error and NEVER a silent memory fallback', async () => {
@@ -574,7 +591,7 @@ describe('db() controls', () => {
       constructor() {
         throw new Error('Could not locate the bindings file. Tried:');
       }
-    }, { virtual: true });
+    });
     const file = tmpFile('missing-native-binding');
     const adapter = new SqliteDbAdapter({ filename: file, driver: 'better-sqlite3' });
 

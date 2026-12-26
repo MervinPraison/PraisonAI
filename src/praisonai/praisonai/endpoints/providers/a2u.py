@@ -32,21 +32,8 @@ class A2UProvider(BaseProvider):
     def list_endpoints(self, tags: Optional[List[str]] = None) -> List[EndpointInfo]:
         """List available A2U event streams."""
         # Try unified discovery first
-        result = self._make_request("GET", "/__praisonai__/discovery")
-        
-        if not result.get("error") and result.get("data"):
-            data = result.get("data", {})
-            endpoints = []
-            for ep in data.get("endpoints", []):
-                if ep.get("provider_type") == self.provider_type:
-                    endpoints.append(EndpointInfo(
-                        name=ep.get("name", ""),
-                        description=ep.get("description", ""),
-                        provider_type=self.provider_type,
-                        tags=ep.get("tags", []),
-                        streaming=ep.get("streaming", ["sse"]),
-                        auth_modes=ep.get("auth_modes", ["none"]),
-                    ))
+        endpoints = self._discovered("sse")
+        if endpoints is not None:
             return endpoints
         
         # Fallback: check for events endpoint
@@ -119,11 +106,7 @@ class A2UProvider(BaseProvider):
         result = self._make_request("POST", "/a2u/subscribe", json_data=body)
         
         if result.get("error"):
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=result["error"].get("message", str(result["error"])),
-            )
+            return self._failed(result)
         
         data = result.get("data", {})
         return InvokeResult(
@@ -142,45 +125,7 @@ class A2UProvider(BaseProvider):
         config: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Stream events from an A2U endpoint."""
-        import json
-        import urllib.request
-        
-        stream_path = f"/a2u/events/{name}"
-        full_url = f"{self.base_url}{stream_path}"
-        
-        headers = {"Accept": "text/event-stream"}
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        
-        try:
-            req = urllib.request.Request(full_url, headers=headers, method="GET")
-            
-            with urllib.request.urlopen(req, timeout=300) as response:
-                buffer = ""
-                for line in response:
-                    line = line.decode("utf-8")
-                    buffer += line
-                    
-                    if buffer.endswith("\n\n"):
-                        event_type = "event"
-                        event_data = ""
-                        
-                        for part in buffer.strip().split("\n"):
-                            if part.startswith("event:"):
-                                event_type = part[6:].strip()
-                            elif part.startswith("data:"):
-                                event_data = part[5:].strip()
-                        
-                        if event_data:
-                            try:
-                                yield {"event": event_type, "data": json.loads(event_data)}
-                            except json.JSONDecodeError:
-                                yield {"event": event_type, "data": event_data}
-                        
-                        buffer = ""
-                        
-        except Exception as e:
-            yield {"event": "error", "data": {"error": str(e)}}
+        yield from self._stream_or_error("GET", f"/a2u/events/{name}", default_event="event")
     
     def health(self) -> HealthResult:
         """Check A2U server health."""
@@ -191,12 +136,7 @@ class A2UProvider(BaseProvider):
             result = self._make_request("GET", "/a2u/health")
         
         if result.get("error"):
-            return HealthResult(
-                healthy=False,
-                status="unhealthy",
-                provider_type=self.provider_type,
-                metadata={"error": result["error"].get("message", str(result["error"]))},
-            )
+            return self._unhealthy(result)
         
         data = result.get("data", {})
         return HealthResult(

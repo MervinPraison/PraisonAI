@@ -9,30 +9,27 @@
 
 import { embed, embeddings, getDimensions } from '../../../src/embeddings';
 
-describe('sync embedding placeholders', () => {
-  it('refuses to embed rather than returning random vectors', () => {
-    expect(() => embed('hello')).toThrow(/Cannot embed synchronously/);
-  });
-
-  it('names the async replacement in the error', () => {
-    expect(() => embed('hello')).toThrow(/await embed\(/);
-  });
-
-  it('refuses batches too', () => {
-    expect(() => embeddings(['a', 'b'])).toThrow(/Cannot embed 2 text\(s\) synchronously/);
-  });
-
-  it('still reports dimensions, which needs no network', () => {
-    expect(getDimensions('text-embedding-3-small')).toBe(1536);
-  });
-});
-
 jest.mock('../../../src/llm/embeddings', () => ({
   embed: jest.fn(async (_text: string, opts?: { model?: string }) => ({
     embedding: [0.1, 0.2, 0.3],
     usage: { tokens: 1 },
   })),
+  embedMany: jest.fn(async (texts: string[]) => ({
+    embeddings: texts.map(() => [0.1, 0.2, 0.3]),
+  })),
+  getDefaultEmbeddingModel: jest.fn(() => 'text-embedding-3-small'),
 }));
+
+describe('embedding functions in src/embeddings', () => {
+  it('return the vectors of the real embedder, never random ones', async () => {
+    expect((await embed('hello')).embedding).toEqual([0.1, 0.2, 0.3]);
+    expect((await embeddings(['a', 'b'])).embeddings).toEqual([[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]);
+  });
+
+  it('reports dimensions, which needs no network', () => {
+    expect(getDimensions('text-embedding-3-small')).toBe(1536);
+  });
+});
 
 describe('ChromaMemory default embedder', () => {
   it('routes through the real async embedder, not the sync placeholder', async () => {

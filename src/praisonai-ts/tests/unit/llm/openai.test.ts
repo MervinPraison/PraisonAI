@@ -1,6 +1,17 @@
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { OpenAIService } from '../../../src/llm/openai';
 
-jest.mock('openai');
+let server: ModelServer;
+const savedBase = process.env.OPENAI_BASE_URL;
+beforeAll(async () => {
+  server = await startModelServer((request) => ({ text: request.stream ? 'Mock stream response' : 'Mock response' }));
+  process.env.OPENAI_BASE_URL = server.url;
+});
+afterAll(async () => {
+  if (savedBase === undefined) delete process.env.OPENAI_BASE_URL;
+  else process.env.OPENAI_BASE_URL = savedBase;
+  await server.close();
+});
 
 describe('OpenAIService', () => {
   let openAIService: OpenAIService;
@@ -69,7 +80,7 @@ describe('OpenAIService', () => {
 
       await openAIService.generateChat(
         [{ role: 'user', content: 'Say hello' }],
-        0.7,
+        undefined,
         [{ type: 'function', function: { name: 'say_hello' } }],
       );
 
@@ -107,7 +118,7 @@ describe('OpenAIService', () => {
 
       await prefixed.generateChat(
         [{ role: 'user', content: 'Use tool' }],
-        0.7,
+        undefined,
         [{ type: 'function', function: { name: 'lookup' } }],
       );
       expect(create.mock.calls[1][0]).toMatchObject({

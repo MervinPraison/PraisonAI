@@ -1,6 +1,13 @@
 /**
- * Telemetry - Usage tracking and analytics
+ * Telemetry - usage counts that stay in this process unless you give an endpoint
  */
+
+import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
+import { timerDelay } from '../utils/timers';
+import { chooseUsage, telemetryOptedOut } from './switch';
+
+/** A server that does not answer must not hold up the end of the program. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface TelemetryEvent {
   name: string;
@@ -17,6 +24,19 @@ export interface TelemetryConfig {
   flushInterval?: number;
 }
 
+/** What was counted since the collector was made; sending or dropping events does not reset it. */
+export interface TelemetryMetrics {
+  enabled: boolean;
+  sessionId: string;
+  metrics: {
+    agentExecutions: number;
+    toolCalls: number;
+    llmCalls: number;
+    totalTokens: number;
+    errors: number;
+  };
+}
+
 /**
  * Telemetry collector for tracking usage
  */
@@ -27,11 +47,13 @@ export class TelemetryCollector {
   private batchSize: number;
   private flushInterval: number;
   private flushTimer?: NodeJS.Timeout;
+  private exitFlush?: ExitFlush;
   private userId?: string;
   private sessionId: string;
+  private readonly counts: TelemetryMetrics['metrics'] = { agentExecutions: 0, toolCalls: 0, llmCalls: 0, totalTokens: 0, errors: 0 };
 
   constructor(config: TelemetryConfig = {}) {
-    this.enabled = config.enabled ?? this.checkEnabled();
+    this.enabled = config.enabled ?? !telemetryOptedOut();
     this.endpoint = config.endpoint;
     this.batchSize = config.batchSize ?? 100;
     this.flushInterval = config.flushInterval ?? 60000;
@@ -40,13 +62,6 @@ export class TelemetryCollector {
     if (this.enabled && this.flushInterval > 0) {
       this.startFlushTimer();
     }
-  }
-
-  private checkEnabled(): boolean {
-    const disabled = process.env.PRAISONAI_TELEMETRY_DISABLED === 'true' ||
-      process.env.PRAISONAI_DISABLE_TELEMETRY === 'true' ||
-      process.env.DO_NOT_TRACK === 'true';
-    return !disabled;
   }
 
   /**
@@ -63,7 +78,16 @@ export class TelemetryCollector {
       sessionId: this.sessionId
     };
 
+    if (name === 'agent_execution') this.counts.agentExecutions++;
+    else if (name === 'tool_call') this.counts.toolCalls++;
+    else if (name === 'error') this.counts.errors++;
+    else if (name === 'llm_call') {
+      this.counts.llmCalls++;
+      this.counts.totalTokens += Number(properties?.tokens) || 0;
+    }
+
     this.events.push(event);
+    this.exitFlush?.arm();
 
     if (this.events.length >= this.batchSize) {
       this.flush();
@@ -126,7 +150,8 @@ export class TelemetryCollector {
         await fetch(this.endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ events: eventsToSend })
+          body: JSON.stringify({ events: eventsToSend }),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
         });
       } catch (error) {
         // Silently fail - never break user applications
@@ -166,6 +191,18 @@ export class TelemetryCollector {
   }
 
   /**
+   * What was counted so far
+   */
+  getMetrics(): TelemetryMetrics {
+    return { enabled: this.enabled, sessionId: this.sessionId, metrics: { ...this.counts } };
+  }
+
+  /** Where events are sent from now on. Without an endpoint they are only counted. */
+  setEndpoint(endpoint: string): void {
+    this.endpoint = endpoint;
+  }
+
+  /**
    * Cleanup resources
    */
   cleanup(): void {
@@ -175,13 +212,17 @@ export class TelemetryCollector {
 
   private startFlushTimer(): void {
     if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => this.flush(), this.flushInterval);
+    this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
+    // Telemetry must not keep a finished program running
+    this.flushTimer.unref?.();
+    this.exitFlush = flushBeforeExit(() => this.flush());
   }
 
   private stopFlushTimer(): void {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = undefined;
+      this.exitFlush?.cancel();
     }
   }
 
@@ -204,16 +245,23 @@ export function getTelemetry(): TelemetryCollector {
 }
 
 /**
- * Enable telemetry
+ * Count the runs of every agent, except one with `telemetry: false`. The counts
+ * are in `getTelemetry().getMetrics()`; the events go to `endpoint` if you give
+ * one, and nowhere else. An opt-out in the environment (`DO_NOT_TRACK`,
+ * `PRAISONAI_TELEMETRY_DISABLED`) wins: then this does nothing.
  */
-export function enableTelemetry(): void {
+export function enableTelemetry(config: Pick<TelemetryConfig, 'endpoint'> = {}): void {
+  if (telemetryOptedOut()) return;
+  chooseUsage(true);
+  if (config.endpoint) getTelemetry().setEndpoint(config.endpoint);
   getTelemetry().enable();
 }
 
 /**
- * Disable telemetry
+ * Stop counting, also for agents with `telemetry: true`
  */
 export function disableTelemetry(): void {
+  chooseUsage(false);
   getTelemetry().disable();
 }
 
@@ -231,7 +279,7 @@ export function cleanupTelemetry(): void {
  * 
  * @example Simple usage (3 lines)
  * ```typescript
- * import { Agent } from 'praisonai';
+ * import { Agent, getTelemetry } from 'praisonai';
  * 
  * // Enable telemetry on agent
  * const agent = new Agent({ 
@@ -239,6 +287,7 @@ export function cleanupTelemetry(): void {
  *   telemetry: true  // Opt-in telemetry
  * });
  * await agent.chat('Hello!');  // Automatically tracked
+ * console.log(getTelemetry().getMetrics());
  * ```
  * 
  * @example Manual tracking
@@ -390,14 +439,7 @@ export class MinimalTelemetry {
   private _performanceMode: boolean = false;
 
   constructor(enabled: boolean = true) {
-    this._enabled = enabled && this.checkEnabled();
-  }
-
-  private checkEnabled(): boolean {
-    const disabled = process.env.PRAISONAI_TELEMETRY_DISABLED === 'true' ||
-      process.env.PRAISONAI_DISABLE_TELEMETRY === 'true' ||
-      process.env.DO_NOT_TRACK === 'true';
-    return !disabled;
+    this._enabled = enabled && !telemetryOptedOut();
   }
 
   get enabled(): boolean {

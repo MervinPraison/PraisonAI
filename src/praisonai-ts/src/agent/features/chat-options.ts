@@ -21,6 +21,13 @@
  *   `execute()` (`execution_mixin.py::_delegate_to_backend`). So does this.
  */
 
+import { pictureOf } from '../../llm/providers/image-parts';
+import { nodeBuiltin } from '../../utils/node-builtin';
+import type { AgentChatCallOptions } from '../options';
+import type { TypedOutput } from '../loop/typed-output';
+import type { TemplateConfig } from './templates';
+import { runStepOf } from '../run-scope';
+
 /** A text part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptTextPart {
   type: 'text';
@@ -30,10 +37,102 @@ export interface PromptTextPart {
 /** An image part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptImagePart {
   type: 'image_url';
-  image_url: { url: string };
+  image_url: { url: string; detail?: string };
 }
 
 export type PromptPart = PromptTextPart | PromptImagePart;
+
+/**
+ * A prompt with pictures: content parts such as `{ type: 'text', text }` and
+ * `createImagePart(...)`, or a message that holds them, such as the one from
+ * `createMultimodalMessage(...)`.
+ */
+export type AgentPromptParts = readonly object[] | { content: string | readonly object[] };
+
+/**
+ * Split a prompt given as content parts into its text and, as `attachments`,
+ * its pictures. The conversation then keeps the text only, as it does for
+ * `attachments`. A plain prompt and its options pass through untouched.
+ */
+export function readPromptParts<T extends object>(
+  prompt: string | AgentPromptParts,
+  options: T | undefined
+): [prompt: string, options: T | undefined] {
+  if (typeof prompt !== 'object' || prompt === null) return [prompt, options];
+  // `[{ role: 'user', content: [...] }]` is one message, given as a list.
+  const [only, second] = Array.isArray(prompt) ? prompt : [prompt];
+  const message = second === undefined && typeof only === 'object' && only !== null && 'content' in only ? only : prompt;
+  const content = 'content' in message ? message.content as string | readonly object[] : message;
+  if (typeof content === 'string') return [content, options];
+  if (!Array.isArray(content)) return [prompt as unknown as string, options];
+  const texts: string[] = [];
+  const pictures: PromptImagePart[] = [];
+  for (const part of content) {
+    if (typeof part === 'string' || part?.type === 'text') {
+      texts.push(typeof part === 'string' ? part : part.text);
+      continue;
+    }
+    const picture = pictureOf(part);
+    if (!picture) {
+      throw new TypeError(`An Agent prompt cannot hold a part of type '${String(part?.type)}'. Use text and image parts.`);
+    }
+    pictures.push({ type: 'image_url', image_url: picture });
+  }
+  const attachments = [...((options as { attachments?: unknown[] } | undefined)?.attachments ?? []), ...pictures];
+  return [texts.join('\n'), { ...options, attachments } as unknown as T];
+}
+
+/** What a call reads. A new option of `RunOptions` does not compile until it is here. */
+export const RUN_OPTIONS: ReadonlySet<string> = new Set(Object.keys({
+  temperature: 1, tools: 1, signal: 1, output: 1, stream: 1, attachments: 1, toolChoice: 1, seed: 1, outputJson: 1, outputPydantic: 1,
+  previousResult: 1, skipRetrieval: 1, forceRetrieval: 1, reasoningSteps: 1, taskName: 1, taskDescription: 1, taskId: 1, config: 1,
+  returnOutcome: 1, errorsAsNull: 1,
+} satisfies Record<keyof AgentChatCallOptions, 1>));
+
+/** Options that only some of the methods read. */
+export type OnlySomeRead = ReadonlyArray<'errorsAsNull' | 'returnOutcome'>;
+
+/** Warn once about each option of a call that nothing reads, those in `notHere` included. What it says is only loaded then. */
+export function checkRunOptions(options: unknown, notHere: OnlySomeRead = []): void {
+  let wrong = typeof options === 'function' || notHere.some((name) => (options as Record<string, unknown> | undefined)?.[name]);
+  if (typeof options === 'object') for (const key in options) wrong ||= !RUN_OPTIONS.has(key) && (options as Record<string, unknown>)[key] !== undefined;
+  if (wrong) void import('./unknown-options').then(({ reportUnknownRunOptions }) => reportUnknownRunOptions(options as object, notHere), () => undefined);
+}
+
+/**
+ * Options right after the prompt, `agent.chat('Hi', { seed: 7, signal })`, or in
+ * their own places. `signal` and `previousResult` are taken out of them, so that
+ * the cache does not see them as options.
+ */
+export function readRunOptions<T extends { previousResult?: string; signal?: AbortSignal }>(
+  given: string | T | undefined,
+  signal: AbortSignal | undefined,
+  options: T | undefined,
+  notHere?: OnlySomeRead
+): [previousResult: string | undefined, signal: AbortSignal | undefined, options: T | undefined] {
+  const placed = typeof given !== 'object' || given === null;
+  const all = placed ? options : given;
+  checkRunOptions(typeof given === 'function' ? given : all, notHere);
+  if (all?.signal === undefined && all?.previousResult === undefined) return [placed ? given : undefined, signal, all];
+  const { previousResult, signal: own, ...rest } = all;
+  return [placed ? given ?? previousResult : previousResult, own ?? signal, rest as unknown as T];
+}
+
+/** Whether `output` of a call is a schema, or an object that the caller takes for one. Any other `output` says what is printed. */
+export function givesSchema(options: { output?: unknown } | undefined): boolean {
+  const output = options?.output;
+  return (typeof output === 'object' && output !== null) || typeof output === 'function';
+}
+
+/** `options` with a {@link TypedOutput} in the place of the schema in `output`. */
+export async function readOutputSchema<T extends object>(options: T, templates?: TemplateConfig): Promise<T> {
+  return (await import('../loop/typed-output')).withTypedOutput(options, templates);
+}
+
+/** What {@link readOutputSchema} made of `output`, unless this turn is only a step on the way to the answer. */
+export function typedOutputOf(options: { output?: unknown } | undefined): TypedOutput | undefined {
+  return givesSchema(options) && !runStepOf(options)?.draft ? options!.output as TypedOutput : undefined;
+}
 
 /**
  * Task metadata for one turn (Python's `task_name` / `task_description` /
@@ -99,7 +198,7 @@ export function withTaskContext<T extends Record<string, unknown>>(
  */
 export async function buildMultimodalPrompt(
   prompt: string,
-  attachments: readonly string[] | undefined,
+  attachments: ReadonlyArray<string | PromptImagePart> | undefined,
   options: {
     onWarning?: (message: string) => void;
     readFile?: (file: string) => Buffer | null | Promise<Buffer | null>;
@@ -112,6 +211,10 @@ export async function buildMultimodalPrompt(
   const content: PromptPart[] = [{ type: 'text', text: prompt }];
 
   for (const attachment of attachments) {
+    if (typeof attachment === 'object' && attachment?.type === 'image_url') {
+      content.push(attachment);
+      continue;
+    }
     if (typeof attachment !== 'string' || attachment.length === 0) {
       warn(`Ignoring an attachment that is not a path, URL or data URI: ${String(attachment)}`);
       continue;
@@ -148,11 +251,7 @@ function extensionOf(file: string): string {
 
 async function defaultReadFile(file: string): Promise<Buffer | null> {
   try {
-    // A computed specifier, not require(): the esm-shim gives any file using
-    // require() a createRequire banner, which is a top-level await, and esbuild
-    // refuses that at the chrome58 floor the mobile app ships against. This
-    // keeps `fs` off the graph AND the file bannerless.
-    const fs: typeof import('fs') = await import(/* @vite-ignore */ ['n', 'ode:fs'].join(''));
+    const fs = await nodeBuiltin('fs');
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return null;
     return fs.readFileSync(file);
   } catch {

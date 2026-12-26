@@ -13,6 +13,7 @@ import time
 from typing import List, Optional
 
 from .base import ConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._rows import MESSAGE_COLUMNS, SESSION_COLUMNS, message_from_row, session_from_row
 # Route sync wrappers through run_sync_or_offload so these methods are safe
 # from inside a running loop (FastAPI handler, async test, notebook); a bare
 # run_sync would raise RuntimeError there.
@@ -197,22 +198,13 @@ class AsyncMySQLConversationStore(ConversationStore):
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(f"""
-                    SELECT session_id, user_id, agent_id, name, state, metadata, created_at, updated_at
+                    SELECT {', '.join(SESSION_COLUMNS)}
                     FROM {table} WHERE session_id = %s
                 """, (session_id,))
                 row = await cur.fetchone()
         
         if row:
-            return ConversationSession(
-                session_id=row[0],
-                user_id=row[1],
-                agent_id=row[2],
-                name=row[3],
-                state=json.loads(row[4]) if row[4] else None,
-                metadata=json.loads(row[5]) if row[5] else None,
-                created_at=row[6],
-                updated_at=row[7]
-            )
+            return session_from_row(dict(zip(SESSION_COLUMNS, row)))
         return None
     
     def get_session(self, session_id: str) -> Optional[ConversationSession]:
@@ -290,26 +282,14 @@ class AsyncMySQLConversationStore(ConversationStore):
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(f"""
-                    SELECT session_id, user_id, agent_id, name, state, metadata, created_at, updated_at
+                    SELECT {', '.join(SESSION_COLUMNS)}
                     FROM {table} {where_clause}
                     ORDER BY updated_at DESC
                     LIMIT %s OFFSET %s
                 """, params)
                 rows = await cur.fetchall()
         
-        return [
-            ConversationSession(
-                session_id=row[0],
-                user_id=row[1],
-                agent_id=row[2],
-                name=row[3],
-                state=json.loads(row[4]) if row[4] else None,
-                metadata=json.loads(row[5]) if row[5] else None,
-                created_at=row[6],
-                updated_at=row[7]
-            )
-            for row in rows
-        ]
+        return [session_from_row(dict(zip(SESSION_COLUMNS, row))) for row in rows]
     
     def list_sessions(
         self,
@@ -377,25 +357,13 @@ class AsyncMySQLConversationStore(ConversationStore):
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(f"""
-                    SELECT id, session_id, role, content, tool_calls, tool_call_id, metadata, created_at
+                    SELECT {', '.join(MESSAGE_COLUMNS)}
                     FROM {table} {where_clause}
                     ORDER BY created_at ASC {limit_clause}
                 """, params)
                 rows = await cur.fetchall()
         
-        return [
-            ConversationMessage(
-                id=row[0],
-                session_id=row[1],
-                role=row[2],
-                content=row[3],
-                tool_calls=json.loads(row[4]) if row[4] else None,
-                tool_call_id=row[5],
-                metadata=json.loads(row[6]) if row[6] else None,
-                created_at=row[7]
-            )
-            for row in rows
-        ]
+        return [message_from_row(dict(zip(MESSAGE_COLUMNS, row))) for row in rows]
     
     def get_messages(
         self,

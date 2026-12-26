@@ -26,7 +26,9 @@ from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
+from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
+from .utils import approved_arguments, removed_names
 
 logger = get_logger(__name__)
 
@@ -45,6 +47,11 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "acp_create_file": "high",
     "acp_edit_file": "high",
     "acp_delete_file": "high",
+    "multiedit": "high",
+    "code_execute_command": "critical",
+    "code_write_file": "high",
+    "code_apply_diff": "high",
+    "code_search_replace": "high",
     "execute_query": "high",
     "github_create_branch": "high",
     "github_commit_and_push": "high",
@@ -68,6 +75,10 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "schedule_remove": "low",
     "schedule_pause": "low",
     "schedule_resume": "low",
+    # The dispatcher starts an agent for a kanban task that is ready. A link makes a
+    # waiting task ready once its parents are done.
+    "kanban_create": "medium",
+    "kanban_link": "medium",
     "execute_code_with_tools": "critical",
     # Computer control acts directly on the operator's desktop.
     "computer_click": "critical",
@@ -109,7 +120,7 @@ DOOM_LOOP_TARGET = "__doom_loop__"
 PERMISSION_PRESETS = {
     # "default" — blocks delete + shell/code exec + git push/PR. Allows read/create/edit.
     "default": frozenset({
-        "execute_command", "kill_process", "execute_code", "acp_execute_command",
+        "execute_command", "kill_process", "execute_code", "acp_execute_command", "code_execute_command",
         "execute_code_with_tools", "delete_file", "move_file", "copy_file", "acp_delete_file",
         "github_create_branch", "github_commit_and_push", "github_create_pull_request",
         "computer_click", "computer_move", "computer_type", "computer_key", "computer_scroll",
@@ -164,14 +175,43 @@ def _accepts_timeout(backend) -> bool:
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _hash_each(arguments: Optional[Dict]) -> Dict[str, str]:
+    """The identity hash of every single argument, to compare calls argument by argument."""
+    from .utils import hash_tool_args
+    return {name: hash_tool_args({name: value}) for name, value in (arguments or {}).items()}
+
+
 async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
-    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
-    from .backends import ConsoleBackend
-    if type(backend) is ConsoleBackend and timeout is not None:
-        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read.
+
+    A positive *timeout* is the configured one; the time left in the turn bounds every wait.
+    """
+    from .backends import _OFF_TERMINAL_WAIT_SECONDS, ConsoleBackend
+    limit = tool_limit(timeout)
+    if type(backend) is ConsoleBackend and limit is not None:
+        # Without a configured timeout the console keeps its own, unless the turn ends sooner.
+        wait = limit if timeout is not None else min(limit, _OFF_TERMINAL_WAIT_SECONDS)
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=wait)
     else:
         pending = backend.request_approval(request)
-    return await asyncio.wait_for(pending, timeout=timeout)
+    return await asyncio.wait_for(pending, timeout=limit)
+
+
+# Arguments that change where or how a call runs, beside its command or path.
+_CALL_CONTEXT_ARGS = frozenset({
+    "cwd", "env", "shell", "dst", "dest", "destination", "spill_dir", "workspace", "allow_dangerous",
+})
+
+
+def _session_target(tool_name: str, arguments: Optional[Dict]) -> str:
+    """What a "this session" answer covers: the reusable target, with where and how the call runs."""
+    from .utils import approval_key, build_permission_target, fold_argument_names
+
+    target = build_permission_target(tool_name, arguments)
+    # An edited call comes as the approver wrote it, so its names may still end in ``=``.
+    given = fold_argument_names({k: v for k, v in (arguments or {}).items() if v})
+    rest = {k: v for k, v in given.items() if k in _CALL_CONTEXT_ARGS}
+    return f"{approval_key(rest)} {target}" if rest and not target.startswith("tool:") else target
 
 
 def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
@@ -249,9 +289,10 @@ class ApprovalRegistry:
         self._session_scoped_targets: Set[tuple[Optional[str], str]] = set()
 
         # Context variables (per-coroutine / per-thread)
-        # Per-context approval cache: an insertion-ordered ``{cache_key: scope}``
-        # mapping, replaced (never mutated) on every write. ``None`` = empty.
-        self._approved_context: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
+        # Per-context approval cache: an insertion-ordered ``{cache_key: (scope,
+        # {argument: hash})}`` mapping, replaced (never mutated) on every write.
+        # ``None`` = empty.
+        self._approved_context: contextvars.ContextVar[Optional[Dict[str, tuple]]] = contextvars.ContextVar(
             "approved_context", default=None
         )
         self._active_scope: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -302,6 +343,15 @@ class ApprovalRegistry:
         if agent_name and agent_name in self._agent_backends:
             return self._agent_backends[agent_name]
         return self._global_backend
+
+    def _reuses_answers(self, backend: Optional[object], agent_name: Optional[str]) -> bool:
+        """Whether an earlier answer covers an identical call.
+
+        A backend with ``reuse_answers = False`` is asked about every call.
+        """
+        if backend is None:
+            backend = self._configured_backend(agent_name)
+        return getattr(backend, "reuse_answers", True)
 
     def _unattended_denial(
         self, interactive: bool, agent_name: Optional[str], tool_name: str
@@ -453,9 +503,9 @@ class ApprovalRegistry:
         # session lookup runs. Falls back to ``agent_name`` for backward compat.
         # ``*`` is the sentinel for calls made outside any Agent (e.g. bare
         # module-level tool calls).
-        from .utils import hash_tool_args
+        from .utils import approval_key
         scope = scope_id or agent_name or '*'
-        return f"{scope}:{tool_name}:{hash_tool_args(arguments)}"
+        return f"{scope}:{tool_name}:{approval_key(arguments)}"
 
     def mark_approved(
         self,
@@ -477,18 +527,24 @@ class ApprovalRegistry:
         if key in current and not dead:
             return
         if isinstance(current, dict):
-            fresh = {k: s for k, s in current.items() if s not in dead} if dead else dict(current)
+            fresh = {k: v for k, v in current.items() if v[0] not in dead} if dead else dict(current)
         else:  # tolerate a plain set written by older code or tests
             # Keys are "{scope}:{tool}:{hash}" and scope ids themselves contain
             # a colon ("{name}:{uuid}"), so strip the last two fields.
-            fresh = {k: k.rsplit(":", 2)[0] for k in current}
+            fresh = {k: (k.rsplit(":", 2)[0], None) for k in current}
         fresh.pop(key, None)
-        fresh[key] = scope
+        fresh[key] = (scope, _hash_each(arguments))
         overflow = len(fresh) - self._MAX_CONTEXT_APPROVALS
         if overflow > 0:
             for old in list(fresh)[:overflow]:
                 del fresh[old]
         self._approved_context.set(fresh)
+
+    def adopt_approvals(self, context: contextvars.Context) -> None:
+        """Keep the calls approved so far in *context*, a copy of the current one."""
+        approved = context.get(self._approved_context)
+        if approved:
+            self._approved_context.set(approved)
 
     def _drain_dead_scopes(self) -> Dict[str, None]:
         """Move finalizer-reported dead scopes into the bounded lookup map.
@@ -521,14 +577,33 @@ class ApprovalRegistry:
         arguments: Optional[Dict] = None,
         agent_name: Optional[str] = None,
         scope_id: Optional[str] = None,
+        defaults: Optional[Dict] = None,
     ) -> bool:
+        """Return whether this exact call was approved in this context.
+
+        *defaults* are those of the function about to run. With them, leaving an
+        argument out and passing its default are the same call.
+        """
         if scope_id is None and agent_name is None:
             scope_id = self._active_scope.get(None)
         # Honour an explicit mark_approved() from the agent approval path even
         # for critical tools (e.g. execute_command after AutoApproveBackend).
-        if self._approval_cache_key(tool_name, arguments or {}, agent_name, scope_id) in (self._approved_context.get(None) or ()):
+        key = self._approval_cache_key(tool_name, arguments or {}, agent_name, scope_id)
+        approved = self._approved_context.get(None) or ()
+        if key in approved:
             return True
-        return False
+        if not defaults or not isinstance(approved, dict):
+            return False
+        call = _hash_each(arguments)
+        if "unhashable" in call.values():  # says nothing about the value
+            return False
+        implied = {item for item in _hash_each(defaults).items() if item[1] != "unhashable"}
+        tool = key.rpartition(":")[0]
+        return any(
+            hashes is not None and k.rpartition(":")[0] == tool
+            and hashes.items() - implied == call.items() - implied
+            for k, (_, hashes) in approved.items()
+        )
 
     def _is_session_scoped(
         self,
@@ -552,9 +627,7 @@ class ApprovalRegistry:
         if not self._session_scoped_targets:
             return False
         try:
-            from .utils import build_permission_target
-
-            target = build_permission_target(tool_name, arguments)
+            target = _session_target(tool_name, arguments)
         except Exception:  # noqa: BLE001 — never block on target derivation
             return False
         key = scope_id if scope_id is not None else agent_name
@@ -601,6 +674,10 @@ class ApprovalRegistry:
             return
         if decision.approved is not True:
             return
+        # An answer that changes the call is about the call as changed.
+        if removed_names(decision):
+            return  # a removal counts for this call: the next one asks again
+        arguments = approved_arguments(decision, arguments)
 
         # In-memory "this session" grants are keyed per Agent instance
         # (scope_id) when available, so a session approval granted on one worker
@@ -610,9 +687,7 @@ class ApprovalRegistry:
         # An "always" grant is also kept here: this run's permission managers
         # have loaded their saved approvals already.
         try:
-            from .utils import build_permission_target
-
-            target = build_permission_target(tool_name, arguments)
+            target = _session_target(tool_name, arguments)
             with self._scope_lock:
                 self._session_scoped_targets.add((session_key, target))
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
@@ -636,6 +711,8 @@ class ApprovalRegistry:
             from .utils import build_permission_target
 
             target = build_permission_target(tool_name, arguments)
+            if target.startswith(f"tool:{tool_name}:unhashable-"):
+                return  # no later call can match it
             manager = PermissionManager(agent_name=agent_name)
             manager.approve(
                 target,
@@ -712,7 +789,7 @@ class ApprovalRegistry:
         try:
             approved = self._approved_context.get(None)
             if isinstance(approved, dict) and approved:
-                remaining = {k: s for k, s in approved.items() if s != scope_id}
+                remaining = {k: v for k, v in approved.items() if v[0] != scope_id}
                 if len(remaining) != len(approved):
                     self._approved_context.set(remaining)
             elif approved:  # a plain set written by older code or tests
@@ -816,6 +893,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
+        sticky = sticky and self._reuses_answers(backend, agent_name)
+
         # Already approved in this context
         if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
@@ -861,7 +940,7 @@ class ApprovalRegistry:
         _trace = _approval_begin(request)
         try:
             sync = hasattr(backend, "request_approval_sync")
-            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            wait = tool_limit(self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout)
             # Sync methods keep their own default. The bridge enforces the registry wait.
             deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():
@@ -887,7 +966,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True and sticky:
+            if decision.approved is True and sticky and approved_arguments(decision, arguments) is arguments:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
@@ -924,7 +1003,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        sticky = self._reuses_answers(backend, agent_name)
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -981,7 +1061,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky and approved_arguments(decision, arguments) is arguments:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision

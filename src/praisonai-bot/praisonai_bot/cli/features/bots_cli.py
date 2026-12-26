@@ -22,7 +22,10 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
-from praisonai_bot.bots._channel_access import ACCESS_KEYS, channel_access_kwargs
+from praisonai_bot.bots._channel_access import (
+    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, is_sender_blocked, split_ids,
+    user_ids, web_responds_to_all, whatsapp_filter,
+)
 from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
@@ -140,7 +143,7 @@ class BotCapabilities:
     # Audio (TTS/STT)
     tts: bool = False  # Enable TTS tool
     tts_voice: str = "alloy"  # TTS voice
-    tts_model: Optional[str] = None  # TTS model (default: openai/tts-1)
+    tts_model: Optional[str] = None  # TTS model (default: openai/gpt-audio-1.5)
     auto_tts: bool = False  # Auto-convert responses to speech
     stt: bool = False  # Enable STT tool
     stt_model: Optional[str] = None  # STT model (default: openai/gpt-transcribe)
@@ -221,29 +224,14 @@ class BotHandler:
     
     @staticmethod
     def _load_dotenv() -> None:
-        """Auto-load .env file if python-dotenv is available."""
-        try:
-            from dotenv import find_dotenv, load_dotenv
-            load_dotenv(find_dotenv(usecwd=True))
-            logger.debug(".env file loaded")
-        except ImportError:
-            # Also try manual .env loading as fallback
-            env_path = os.path.join(os.getcwd(), ".env")
-            if os.path.exists(env_path):
-                try:
-                    with open(env_path, "r") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line and not line.startswith("#") and "=" in line:
-                                key, _, value = line.partition("=")
-                                key = key.strip()
-                                value = value.strip()
-                                # Don't override existing env vars
-                                if key and key not in os.environ:
-                                    os.environ[key] = value
-                    logger.debug(f".env file loaded manually from {env_path}")
-                except Exception as e:
-                    logger.debug(f"Could not load .env: {e}")
+        """Load the nearest .env without the settings only the operator may choose."""
+        before = set(os.environ)
+        from dotenv import find_dotenv, load_dotenv
+        env_path = find_dotenv(usecwd=True)
+        load_dotenv(env_path)
+        logger.debug(".env file loaded")
+        from praisonaiagents.config.project_env import drop_project_env
+        drop_project_env(env_path, before)
     
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
@@ -368,6 +356,9 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
             )
         elif platform == "whatsapp":
+            only = whatsapp_filter(dict(channel))
+            only["allowed_numbers"] = [
+                *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
                 token=token or None,
                 phone_number_id=channel.phone_number_id or None,
@@ -382,12 +373,8 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
-                allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
-                allowed_groups=None,  # Could be extracted from allowlist
-                respond_to_all=not (
-                    channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy == "deny"
-                ),
+                graph_api_version=getattr(channel, "graph_api_version", None),
+                **{**only, "respond_to_all": web_responds_to_all(channel)},
             )
         elif platform == "email":
             self.start_email(
@@ -749,6 +736,7 @@ class BotHandler:
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: Optional[str] = None,
     ) -> None:
         """Start a WhatsApp bot.
         
@@ -760,9 +748,10 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            graph_api_version: Meta Graph API version (Cloud mode, or WHATSAPP_GRAPH_API_VERSION env var)
             mode: Connection mode — 'cloud' (default) or 'web' (experimental)
             creds_dir: Credentials directory for Web mode
-            allowed_numbers: Phone numbers the bot may respond to (besides self)
+            allowed_numbers: Phone numbers the bot may respond to (besides self in Web mode)
             allowed_groups: Group JIDs the bot may respond in
             respond_to_all: If True, respond to every message (no filtering)
         """
@@ -783,14 +772,14 @@ class BotHandler:
                 _fail(
                     "Error: WhatsApp access token required (Cloud mode)",
                     "Provide via --token or WHATSAPP_ACCESS_TOKEN environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
             
             if not phone_number_id:
                 _fail(
                     "Error: WhatsApp phone number ID required (Cloud mode)",
                     "Provide via --phone-id or WHATSAPP_PHONE_NUMBER_ID environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
         # Set auto-approve if enabled
@@ -809,6 +798,8 @@ class BotHandler:
             )
         
         agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+        if allowed_numbers == []:
+            allowed_numbers = [""]  # --respond-to is written, but names nobody
         bot = WhatsAppBot(
             token=token or "",
             phone_number_id=phone_number_id or "",
@@ -820,24 +811,44 @@ class BotHandler:
             allowed_numbers=allowed_numbers,
             allowed_groups=allowed_groups,
             respond_to_all=respond_to_all,
+            graph_api_version=graph_api_version or "",
             config=self._policy_config(token, capabilities),
         )
         
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
-            if respond_to_all:
+            chats = bot.config.allowed_channels
+            numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
+            groups = split_ids(allowed_groups)
+            everyone = bot.config.unknown_user_policy == "allow" and not chats
+            answers_owner = bot.config.owner_user_id and not is_sender_blocked(
+                bot.config, bot.config.owner_user_id, "whatsapp")
+            owner = " + the owner" if answers_owner and not everyone else ""
+            if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
-            elif allowed_numbers or allowed_groups:
+            elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
+                listed = f"numbers: {', '.join(numbers)} + " if numbers else ""
+                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}{owner}")
+            elif everyone or numbers or groups:
                 parts = []
-                if allowed_numbers:
-                    parts.append(f"numbers: {', '.join(allowed_numbers)}")
-                if allowed_groups:
-                    parts.append(f"groups: {', '.join(allowed_groups)}")
-                print(f"Filtering: self + {' + '.join(parts)}")
-            elif bot.config.metadata.get("deny_unknown_users"):
+                if everyone:
+                    blocked = split_ids(access_setting(bot.config, "blocklist"))
+                    parts.append("everyone in direct messages"
+                                 + (" (except users on the blocklist)" if blocked else ""))
+                elif numbers:
+                    parts.append(f"numbers: {', '.join(numbers)}")
+                if groups:
+                    parts.append(f"groups: {', '.join(groups)}")
+                print(f"Filtering: self + {' + '.join(parts)}{owner}")
+            elif (denies_unknown(bot.config)
+                  or bot.config.unknown_user_policy == "pair"
+                  or (answers_owner and not chats)):
                 print("Filtering: self + the owner and paired users")
+            elif chats:
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")
             else:
-                print("Filtering: self-only (message yourself to interact)")
+                print("Filtering: self-only (message yourself to interact). To answer others, list them "
+                      "in allowed_users, or set respond_to_all: true, in the bot file.")
         else:
             self._print_startup_info("WhatsApp", capabilities)
             print(f"Webhook server on port {webhook_port}")
@@ -1460,7 +1471,7 @@ def _add_capability_args(parser) -> None:
     # Audio (TTS/STT)
     parser.add_argument("--tts", action="store_true", help="Enable TTS tool for text-to-speech")
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
-    parser.add_argument("--tts-model", help="TTS model (default: openai/tts-1)")
+    parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
@@ -1545,7 +1556,7 @@ Examples:
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN --tools DuckDuckGoTool WikipediaTool
 
   # Full-featured bot
-  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-4o
+  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-6-luna
 """,
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")
@@ -1602,8 +1613,8 @@ Examples:
         # Parse respond-to flags
         respond_to_raw = getattr(args, "respond_to", None)
         respond_to_groups_raw = getattr(args, "respond_to_groups", None)
-        allowed_numbers = [n.strip() for n in respond_to_raw.split(",") if n.strip()] if respond_to_raw else None
-        allowed_groups = [g.strip() for g in respond_to_groups_raw.split(",") if g.strip()] if respond_to_groups_raw else None
+        allowed_numbers = None if respond_to_raw is None else split_ids(respond_to_raw)
+        allowed_groups = None if respond_to_groups_raw is None else split_ids(respond_to_groups_raw)
         handler.start_whatsapp(
             token=getattr(args, "token", None),
             phone_number_id=getattr(args, "phone_id", None),

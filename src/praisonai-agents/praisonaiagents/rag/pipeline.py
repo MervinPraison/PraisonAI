@@ -10,10 +10,19 @@ import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
-from .models import Citation, ContextPack, RAGConfig, RAGResult
-from .context import DefaultContextBuilder, build_context, search_knowledge
+from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
+from .context import DefaultContextBuilder, _extract_value, build_context, deduplicate_chunks, search_knowledge
 
 logger = get_logger(__name__)
+
+# Named options of retrieve() and of a store's search(): never sent to the model
+_SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
+
+
+def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
+    """The options of one call that a non-streamed model request takes."""
+    return {k: options[k] for k in ("temperature",) if options.get(k) is not None}
+
 
 class DefaultCitationFormatter:
     """
@@ -158,6 +167,7 @@ class RAG:
         run_id: Optional[str] = None,
         top_k: Optional[int] = None,
         rerank: Optional[bool] = None,
+        hybrid: Optional[bool] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -177,22 +187,61 @@ class RAG:
         return search_knowledge(
             self.knowledge,
             query,
-            # Fetch a wider pool when it is reranked; _search cuts it to top_k.
-            top_k=want * 4 if self._reranked(rerank) else want,
+            # Fetch a wider pool when it is reordered; _search cuts it to top_k.
+            top_k=want * 4 if hybrid or self._reranked(rerank) else want,
             min_score=self.config.min_score,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             rerank=rerank,
+            hybrid=hybrid,
             **kwargs,
         )
     
-    def _search(self, query: str, top_k: Optional[int] = None, rerank: Optional[bool] = None, **kwargs) -> List[Any]:
-        """Retrieve, then rerank; ``top_k`` and ``rerank`` apply to this call only."""
-        results = self._retrieve(query=query, top_k=top_k, rerank=rerank, **kwargs)
+    def _search(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
+        hybrid: Optional[bool] = None,
+        temperature: Optional[float] = None,  # for the model, so not sent to the store
+        **kwargs,
+    ) -> List[Any]:
+        """Retrieve, then rerank; the options apply to this call only."""
+        if hybrid is None and self._strategy_name(None) == RetrievalStrategy.HYBRID.value:
+            hybrid = True
+        results = self._retrieve(query=query, top_k=top_k, rerank=rerank, hybrid=hybrid, **kwargs)
+        if hybrid:
+            # Copies would take the places of other passages in the cut below.
+            results = self._fuse_keyword_ranks(query, deduplicate_chunks(results))
         results = self._rerank(query, results, rerank=rerank)
         return results[:self.config.top_k if top_k is None else top_k]
     
+    def _strategy_name(self, hybrid: Optional[bool]) -> str:
+        """The strategy of one call, given the caller's ``hybrid`` (``None`` if omitted)."""
+        strategy = self.config.retrieval_strategy
+        strategy = getattr(strategy, "value", strategy)  # a plain string is accepted too
+        if hybrid:
+            return RetrievalStrategy.HYBRID.value
+        if hybrid is not None and strategy == RetrievalStrategy.HYBRID.value:
+            return RetrievalStrategy.BASIC.value
+        return strategy
+
+    @staticmethod
+    def _fuse_keyword_ranks(query: str, results: List[Any]) -> List[Any]:
+        """Order ``results`` by the store's rank and their BM25 rank together."""
+        from ..knowledge.index import KeywordIndex
+        from ..knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
+
+        index = KeywordIndex()
+        texts = [str(_extract_value(r, "text") or _extract_value(r, "memory") or "") for r in results]
+        ids = index.add_documents(texts, ids=[str(i) for i in range(len(texts))])
+        by_keyword = [hit["id"] for hit in index.query(query, top_k=len(ids)) if hit["score"] > 0]
+        fused = reciprocal_rank_fusion([
+            [RetrievalResult(text="", score=0.0, doc_id=i) for i in ranking] for ranking in (ids, by_keyword)
+        ])
+        return [results[int(hit.doc_id)] for hit in fused]
+
     def _reranked(self, rerank: Optional[bool]) -> bool:
         """Whether a reranker runs for the caller's ``rerank`` (``None`` if
         omitted): the local one, or a backend reranker configured on the
@@ -352,7 +401,8 @@ class RAG:
         Args:
             query: Search query
             top_k: Override config top_k
-            hybrid: Override config hybrid retrieval
+            hybrid: Override config hybrid retrieval: a wider pool from the store,
+                ordered by its own rank and a BM25 keyword rank together
             rerank: Override config rerank
             filters: Optional metadata filters
             user_id: Optional user ID for scoping
@@ -378,6 +428,8 @@ class RAG:
             filters=filters,
             top_k=eff_top_k,
             rerank=rerank,
+            # False is the default: the store hears of it only when the config says otherwise.
+            hybrid=None if self._strategy_name(None) == self._strategy_name(hybrid) else hybrid,
             **kwargs,
         )
         
@@ -397,7 +449,7 @@ class RAG:
                 "elapsed_seconds": elapsed,
                 "num_results": len(results),
                 "num_citations": len(citations),
-                "retrieval_strategy": self.config.retrieval_strategy.value,
+                "retrieval_strategy": self._strategy_name(hybrid),
                 "reranked": self._reranked(rerank),
                 "top_k": eff_top_k,
             },
@@ -452,6 +504,7 @@ class RAG:
             user_id: Optional user ID for scoping
             agent_id: Optional agent ID for scoping
             run_id: Optional run ID for scoping
+            **kwargs: ``temperature`` goes to the model, the rest to the search
             
         Returns:
             RAGResult with answer and citations
@@ -475,6 +528,7 @@ class RAG:
         answer = self._generate(
             prompt=prompt,
             system_prompt=self.config.system_prompt,
+            **_model_options(kwargs),
         )
         
         # 5. Format citations
@@ -492,7 +546,7 @@ class RAG:
                 "elapsed_seconds": elapsed,
                 "num_results": len(results),
                 "num_citations": len(citations),
-                "retrieval_strategy": self.config.retrieval_strategy.value,
+                "retrieval_strategy": self._strategy_name(kwargs.get("hybrid")),
                 "reranked": self._reranked(kwargs.get("rerank")),
             },
         )
@@ -552,7 +606,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context
@@ -582,7 +636,7 @@ class RAG:
                     yield chunk
             else:
                 # Fallback to non-streaming
-                answer = self._generate(prompt, self.config.system_prompt)
+                answer = self._generate(prompt, self.config.system_prompt, **_model_options(kwargs))
                 # Simulate streaming while preserving newlines and indentation
                 for token in re.findall(r'\S+\s*|\s+', str(answer)):
                     yield token
@@ -616,7 +670,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context

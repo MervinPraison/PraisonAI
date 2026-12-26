@@ -3,7 +3,8 @@
  * `LLM.get_response` and its `max_iter` budget.
  */
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { describe, it, expect, afterAll, beforeEach, jest } from '@jest/globals';
+import { fakeFetch } from '../../helpers/fake-fetch';
 import {
   BaseLLM,
   DEFAULT_MAX_ITER,
@@ -12,15 +13,12 @@ import {
   type LLMEvent,
 } from '../../../src/llm/index';
 import { tool } from '../../../src/tools/decorator';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 const mockCreate = jest.fn<(...args: any[]) => any>();
 
-jest.mock('openai', () => ({
-  __esModule: true,
-  default: class MockOpenAI {
-    chat = { completions: { create: (...args: any[]) => mockCreate(...args) } };
-  },
-}));
+const { restore } = fakeFetch((...args) => mockCreate(...args));
+afterAll(restore);
 
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
@@ -109,7 +107,7 @@ describe('BaseLLM tool loop', () => {
     const alwaysCallsTool = () => toolReply([{ id: 'c', name: 'add', args: '{"a":1,"b":1}' }]);
 
     it('stops after maxIter tool iterations and finalises with a tools-disabled wrap-up call', async () => {
-      mockCreate.mockImplementation(async (body: any) => (body.tool_choice === 'none' ? textReply('summary') : alwaysCallsTool()));
+      mockCreate.mockImplementation(async (body: any) => (!body.tools ? textReply('summary') : alwaysCallsTool()));
       const llm = new BaseLLM({ model: 'gpt-4o-mini' });
 
       const result = await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 2 });
@@ -117,16 +115,17 @@ describe('BaseLLM tool loop', () => {
       // 2 tool iterations + 1 wrap-up call
       expect(mockCreate).toHaveBeenCalledTimes(3);
       expect(result.stopReason).toBe('max_steps');
+      expect(result.iterations).toBe(2);
       expect(result.text).toBe('summary');
       expect(result.toolCalls).toHaveLength(2);
       const [wrapUp] = mockCreate.mock.calls[2] as [any];
-      expect(wrapUp.tool_choice).toBe('none');
+      expect(wrapUp).not.toHaveProperty('tool_choice');
       expect(wrapUp).not.toHaveProperty('tools');
       expect(wrapUp.messages.at(-1)).toEqual({ role: 'user', content: STEP_LIMIT_WRAP_UP_PROMPT });
     });
 
     it('control: a larger maxIter allows more iterations', async () => {
-      mockCreate.mockImplementation(async (body: any) => (body.tool_choice === 'none' ? textReply('summary') : alwaysCallsTool()));
+      mockCreate.mockImplementation(async (body: any) => (!body.tools ? textReply('summary') : alwaysCallsTool()));
       const llm = new BaseLLM({ model: 'gpt-4o-mini' });
       const result = await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 4 });
       expect(mockCreate).toHaveBeenCalledTimes(5);
@@ -134,7 +133,7 @@ describe('BaseLLM tool loop', () => {
     });
 
     it('uses config.maxIter when the call does not override it', async () => {
-      mockCreate.mockImplementation(async (body: any) => (body.tool_choice === 'none' ? textReply('summary') : alwaysCallsTool()));
+      mockCreate.mockImplementation(async (body: any) => (!body.tools ? textReply('summary') : alwaysCallsTool()));
       const llm = new BaseLLM({ model: 'gpt-4o-mini', maxIter: 3 });
       await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add]);
       expect(mockCreate).toHaveBeenCalledTimes(4);
@@ -142,25 +141,46 @@ describe('BaseLLM tool loop', () => {
 
     it('defaults to 20 like Python (max_iter or 20)', async () => {
       expect(DEFAULT_MAX_ITER).toBe(20);
-      mockCreate.mockImplementation(async (body: any) => (body.tool_choice === 'none' ? textReply('summary') : alwaysCallsTool()));
+      mockCreate.mockImplementation(async (body: any) => (!body.tools ? textReply('summary') : alwaysCallsTool()));
       const llm = new BaseLLM({ model: 'gpt-4o-mini' });
       const result = await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add]);
       expect(result.toolCalls).toHaveLength(20);
       expect(mockCreate).toHaveBeenCalledTimes(21);
     });
 
+    it('falls back in the same way when the wrap-up answer is empty, and counts its tokens', async () => {
+      const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 };
+      let said: string | null = null;
+      mockCreate.mockImplementation(async (body: any) =>
+        (body.tools ? toolReply([{ id: 'c', name: 'add', args: '{"a":1,"b":1}' }], said) : { model: 'gpt-4o-mini', choices: [], usage }));
+      const llm = new BaseLLM({ model: 'gpt-4o-mini' });
+      const run = () => llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 1 });
+
+      expect(await run()).toMatchObject({ stopReason: 'max_steps', text: STEP_LIMIT_FALLBACK_MESSAGE, usage: { totalTokens: 4 } });
+      said = 'Adding now';
+      expect(await run()).toMatchObject({ stopReason: 'max_steps', text: 'Adding now' });
+    });
+
+    it('an empty answer in an ordinary round is still an error', async () => {
+      mockCreate.mockResolvedValue({ model: 'gpt-4o-mini', choices: [] });
+      const llm = new BaseLLM({ model: 'gpt-4o-mini' });
+      await expect(llm.generateWithTools([{ role: 'user', content: 'hi' }], [add])).rejects.toThrow('No response from LLM');
+    });
+
     it('falls back to the last text, then the fixed message, when the wrap-up call fails', async () => {
       mockCreate.mockImplementation(async (body: any) => {
-        if (body.tool_choice === 'none') throw new Error('wrap-up failed');
+        if (!body.tools) throw new Error('wrap-up failed');
         return alwaysCallsTool();
       });
       const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const restoreTimers = quickBackOff();
       try {
         const llm = new BaseLLM({ model: 'gpt-4o-mini' });
         const result = await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 1 });
         expect(result.stopReason).toBe('max_steps');
         expect(result.text).toBe(STEP_LIMIT_FALLBACK_MESSAGE);
       } finally {
+        restoreTimers();
         warn.mockRestore();
       }
     });
@@ -262,5 +282,56 @@ describe('BaseLLM tool loop', () => {
       { name: 'echo', execute: async ({ v }: { v: string }) => v.toUpperCase() },
     ]);
     expect(result.toolCalls[0].result).toBe('HI');
+  });
+
+  it('runs the calls of one round together, and keeps their order', async () => {
+    // Each waits for the other: one after the other they would never end.
+    const waiting: Array<() => void> = [];
+    const meet = (name: string) => tool({
+      name, execute: () => new Promise((resolve) => { waiting.push(() => resolve(name)); if (waiting.length === 2) [...waiting].reverse().forEach((go) => go()); }),
+    });
+    mockCreate
+      .mockResolvedValueOnce(toolReply([{ id: 'l', name: 'left', args: '{}' }, { id: 'r', name: 'right', args: '{}' }]))
+      .mockResolvedValueOnce(textReply('met'));
+    const result = await new BaseLLM({ model: 'gpt-4o-mini' }).generateWithTools([{ role: 'user', content: 'go' }], [meet('left'), meet('right')]);
+    expect(result.text).toBe('met');
+    expect(result.toolCalls.map(({ id, result: value, iteration }) => [id, value, iteration])).toEqual([['l', 'left', 0], ['r', 'right', 0]]);
+    expect(result.messages.filter((m: any) => m.role === 'tool').map((m: any) => [m.tool_call_id, m.content])).toEqual([['l', '"left"'], ['r', '"right"']]);
+  }, 3000);
+
+  it('keeps a tool that must run alone from overlapping another call', async () => {
+    let active = 0;
+    let most = 0;
+    const busy = (name: string) => tool({
+      name, parallel: false,
+      execute: async () => { most = Math.max(most, ++active); await new Promise((resolve) => setTimeout(resolve, 5)); active--; return name; },
+    });
+    mockCreate
+      .mockResolvedValueOnce(toolReply([{ id: '1', name: 'one', args: '{}' }, { id: '2', name: 'two', args: '{}' }]))
+      .mockResolvedValueOnce(textReply('ok'));
+    await new BaseLLM({ model: 'gpt-4o-mini' }).generateWithTools([{ role: 'user', content: 'go' }], [busy('one'), busy('two')]);
+    expect(most).toBe(1);
+  });
+
+  describe('cancelling', () => {
+    it('rejects at once while a tool still runs, and asks nothing more', async () => {
+      const stop = new AbortController();
+      const slow = tool({ name: 'slow', execute: () => { stop.abort(); return new Promise(() => undefined); } });
+      mockCreate.mockResolvedValue(toolReply([{ id: 'c', name: 'slow', args: '{}' }]));
+      const run = new BaseLLM({ model: 'gpt-4o-mini' }).generateWithTools([{ role: 'user', content: 'go' }], [slow], { signal: stop.signal });
+      await expect(run).rejects.toThrow();
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+    }, 3000);
+
+    it('rejects during the wrap-up request instead of returning the fallback text', async () => {
+      const stop = new AbortController();
+      mockCreate.mockImplementation(async (body: any) => {
+        if (body.tools) return toolReply([{ id: 'c', name: 'add', args: '{"a":1,"b":1}' }]);
+        stop.abort();
+        throw new DOMException('This operation was aborted', 'AbortError');
+      });
+      const run = new BaseLLM({ model: 'gpt-4o-mini' }).generateWithTools([{ role: 'user', content: 'go' }], [add], { signal: stop.signal, maxIter: 1 });
+      await expect(run).rejects.toThrow();
+    });
   });
 });

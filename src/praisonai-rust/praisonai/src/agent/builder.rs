@@ -23,7 +23,8 @@ use super::controls::Controls;
 use super::run::{Engine, ToolLimits};
 use super::Agent;
 
-/// Configuration for an agent
+/// Configuration for an agent, as [`AgentBuilder`] keeps it. Set it with the
+/// methods of the builder.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     /// Most model calls one run may make
@@ -67,6 +68,8 @@ pub struct AgentBuilder {
     memory: Option<Memory>,
     tools: Vec<Arc<dyn Tool>>,
     memory_config: MemoryConfig,
+    /// Whether the caller chose something in `memory_config`.
+    memory_chosen: bool,
     config: AgentConfig,
     limits: ToolLimits,
     controls: Controls,
@@ -88,6 +91,7 @@ impl AgentBuilder {
             memory: None,
             tools: Vec::new(),
             memory_config: MemoryConfig::default(),
+            memory_chosen: false,
             config: AgentConfig::default(),
             limits: ToolLimits::default(),
             controls: Controls::default(),
@@ -131,7 +135,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Use this LLM provider instead of the built-in OpenAI-compatible one.
+    /// Use this LLM provider instead of the one that [`provider_for`] picks.
     ///
     /// The provider brings its own model and connection settings, so
     /// `model`, `api_key`, `base_url` and the sampling options are not used.
@@ -140,7 +144,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Use this memory instead of the built-in in-process one.
+    /// Use this memory instead of the built-in in-process one. It brings its own
+    /// settings: `memory` and `memory_config` then have no effect. Agents use its
+    /// short-term part, the history; long-term memory is for your own calls.
     pub fn with_memory(mut self, memory: Memory) -> Self {
         self.memory = Some(memory);
         self
@@ -158,7 +164,10 @@ impl AgentBuilder {
         self
     }
 
-    /// Set the temperature
+    /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
+    /// models take none while they reason, and a warning is logged. GPT-5.1 and
+    /// later take one with the reasoning effort "none", which `gpt-6-luna` gets by
+    /// itself for a temperature, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.llm_config.temperature = temp;
         self.llm_config.temperature_explicit = true;
@@ -197,12 +206,14 @@ impl AgentBuilder {
     /// Enable memory
     pub fn memory(mut self, enabled: bool) -> Self {
         self.memory_config.use_short_term = enabled;
+        self.memory_chosen |= !enabled;
         self
     }
 
-    /// Set memory configuration
+    /// Set memory configuration. It replaces what [`memory`](Self::memory) set.
     pub fn memory_config(mut self, config: MemoryConfig) -> Self {
         self.memory_config = config;
+        self.memory_chosen = true;
         self
     }
 
@@ -276,7 +287,11 @@ impl AgentBuilder {
     /// Check each prompt before the run. Whatever is not accepted never reaches
     /// the model or the history: `Fallback` answers with its text, and `Stop`
     /// and `Retry` fail the run, as a prompt cannot be produced again.
+    ///
+    /// A second call replaces the chain of the first. For several guardrails, add
+    /// them to one chain.
     pub fn input_guardrails(mut self, guardrails: GuardrailChain) -> Self {
+        warn_if_replaced(&self.controls.input_guardrails, "input_guardrails");
         self.controls.input_guardrails = guardrails;
         self
     }
@@ -288,7 +303,11 @@ impl AgentBuilder {
     ///
     /// Text that a model writes beside tool calls is not an answer: it is not
     /// checked, and not reported either.
+    ///
+    /// A second call replaces the chain of the first. For several guardrails, add
+    /// them to one chain.
     pub fn output_guardrails(mut self, guardrails: GuardrailChain) -> Self {
+        warn_if_replaced(&self.controls.output_guardrails, "output_guardrails");
         self.controls.output_guardrails = guardrails;
         self
     }
@@ -320,7 +339,8 @@ impl AgentBuilder {
     /// Without an [`approver`](Self::approver) the callback set with
     /// [`register_approval_callback`](crate::display::register_approval_callback)
     /// decides, and without that the call is denied. The name must match
-    /// exactly; it may belong to a tool that is added later.
+    /// exactly; it may belong to a tool that is added later. `build` refuses an
+    /// empty name and patterns such as `delete_*`.
     pub fn require_approval(mut self, tool: impl Into<String>, risk: RiskLevel) -> Self {
         self.controls.approvals.insert(tool.into(), risk);
         self
@@ -329,6 +349,9 @@ impl AgentBuilder {
     /// Who decides about tools that need approval and about hooks and policies
     /// that ask. May be asked about several calls at once; use
     /// `max_parallel_tools(1)` to avoid that.
+    ///
+    /// Nobody asks it about other tools: name those that need it with
+    /// [`require_approval`](Self::require_approval).
     pub fn approver(mut self, approver: impl Approver + 'static) -> Self {
         self.controls.gate = ApprovalGate::new(approver);
         self
@@ -356,7 +379,8 @@ impl AgentBuilder {
     }
 
     /// Append these skills to the instructions, each with its description and,
-    /// if loaded, its own instructions.
+    /// if loaded, its own instructions. A second call replaces the skills of the
+    /// first. The `allowed_tools` of a skill are not enforced.
     pub fn skills(mut self, skills: &[SkillProperties]) -> Self {
         self.skills = (!skills.is_empty()).then(|| generate_skills_xml(skills));
         self
@@ -446,6 +470,11 @@ impl AgentBuilder {
         }
 
         for tool in self.controls.approvals.keys().filter(|t| !tools.has(t)) {
+            if tool.is_empty() || tool.contains('*') {
+                return Err(Error::config(format!(
+                    "require_approval needs the exact name of a tool, not {tool:?}"
+                )));
+            }
             tracing::warn!(%tool, "a tool that needs approval is not registered (yet)");
         }
         self.controls.add_policies(self.policies)?;
@@ -454,7 +483,15 @@ impl AgentBuilder {
         }
 
         let memory = match self.memory {
-            Some(memory) => memory,
+            Some(memory) => {
+                if self.memory_chosen {
+                    tracing::warn!(
+                        agent = name,
+                        "memory and memory_config have no effect beside with_memory"
+                    );
+                }
+                memory
+            }
             None => Memory::try_in_memory(self.memory_config)?,
         };
 
@@ -474,6 +511,12 @@ impl AgentBuilder {
                 output_schema: self.output_schema.map(Arc::new),
             }),
         })
+    }
+}
+
+fn warn_if_replaced(earlier: &GuardrailChain, method: &str) {
+    if !earlier.is_empty() {
+        tracing::warn!("{method} was called before; only the new chain counts");
     }
 }
 

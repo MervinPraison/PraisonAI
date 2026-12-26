@@ -64,6 +64,7 @@ class GatewayProvider:
     def _resolve_model_and_kwargs(self, prompt: str, **kwargs):
         """Helper to resolve model and kwargs for LiteLLM calls."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
         except ImportError as err:
             raise ImportError(

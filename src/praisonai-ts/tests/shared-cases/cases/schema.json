@@ -1,0 +1,127 @@
+[
+  {
+    "name": "an answer in a schema",
+    "agent": {
+      "outputSchema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"],
+        "additionalProperties": false
+      }
+    },
+    "ask": ["a trip"],
+    "server": [{"text": "{\"city\":\"Rome\",\"days\":3}"}],
+    "expect": {
+      "results": [{"city": "Rome", "days": 3}],
+      "stopReasons": ["completed"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: a trip"], "response_format": "json_schema"}]
+    }
+  },
+  {
+    "name": "an answer in a schema, in a code block",
+    "agent": {
+      "outputSchema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"],
+        "additionalProperties": false
+      }
+    },
+    "ask": ["a trip"],
+    "server": [{"text": "```json\n{\"city\":\"Rome\",\"days\":3}\n```"}],
+    "expect": {
+      "results": [{"city": "Rome", "days": 3}],
+      "stopReasons": ["completed"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: a trip"], "response_format": "json_schema"}]
+    }
+  },
+  {
+    "name": "a tool before an answer in a schema",
+    "agent": {
+      "outputSchema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"],
+        "additionalProperties": false
+      },
+      "tools": ["weather"]
+    },
+    "ask": ["a trip"],
+    "server": [
+      {"tools": [{"name": "weather", "args": {"city": "Rome"}}]},
+      {"text": "{\"city\":\"Rome\",\"days\":3}"},
+      {"text": "{\"city\":\"Rome\",\"days\":3}"}
+    ],
+    "expect": {
+      "results": [{"city": "Rome", "days": 3}],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: a trip"], "tools": ["weather"], "response_format": "json_schema"},
+        {
+          "messages": ["user: a trip", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome"],
+          "tools": ["weather"],
+          "response_format": "json_schema"
+        }
+      ]
+    },
+    "differs": {
+      "javascript": {
+        "why": "JavaScript asks for the schema in a request of its own, after the tools.",
+        "expect": {
+          "order": ["request", "weather Rome", "request", "request"],
+          "requests": [
+            {"messages": ["user: a trip"], "tools": ["weather"]},
+            {"messages": ["user: a trip", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome"], "tools": ["weather"]},
+            {
+              "messages": ["user: a trip", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome", "assistant: {\"city\":\"Rome\",\"days\":3}"],
+              "response_format": "json_schema"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "an answer that is not JSON",
+    "agent": {
+      "outputSchema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"],
+        "additionalProperties": false
+      }
+    },
+    "ask": ["a trip"],
+    "server": [{"text": "Rome, three days"}, {"text": "{\"city\":\"Rome\",\"days\":3}"}],
+    "expect": {
+      "results": [{"failed": "The answer does not fit the output schema…"}],
+      "stopReasons": ["error"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: a trip"], "response_format": "json_schema"}]
+    },
+    "differs": {"python": {"why": "Python gives back the text as it is.", "expect": {"results": ["Rome, three days"], "stopReasons": ["completed"]}}}
+  },
+  {
+    "name": "an answer with a missing field",
+    "agent": {
+      "outputSchema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"],
+        "additionalProperties": false
+      }
+    },
+    "ask": ["a trip"],
+    "server": [{"text": "{\"city\":\"Rome\"}"}, {"text": "{\"city\":\"Rome\",\"days\":3}"}],
+    "expect": {
+      "results": [{"failed": "The answer does not fit the output schema…days…"}],
+      "stopReasons": ["error"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: a trip"], "response_format": "json_schema"}]
+    },
+    "differs": {"python": {"why": "Python gives back the text as it is.", "expect": {"results": ["{\"city\":\"Rome\"}"], "stopReasons": ["completed"]}}}
+  }
+]

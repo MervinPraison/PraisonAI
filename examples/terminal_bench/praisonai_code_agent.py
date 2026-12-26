@@ -8,7 +8,7 @@ by installing it inside the Harbor container and driving it headlessly.
 Usage:
     harbor run -d terminal-bench/terminal-bench-2-1 \
         --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \
-        -m openai/gpt-4o-mini \
+        -m openai/gpt-6-luna \
         --ae OPENAI_API_KEY=$OPENAI_API_KEY \
         -n 4
 
@@ -85,7 +85,7 @@ class PraisonAICodeAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         """Drive `praisonai code` headlessly on the instruction."""
-        model = self.model_name or "openai/gpt-4o-mini"
+        model = self.model_name or "openai/gpt-6-luna"
 
         command = (
             "log_file=$(mktemp /tmp/praisonai_code.XXXXXX); "
@@ -150,4 +150,4 @@ if __name__ == "__main__":
     print("Usage:")
     print("  harbor run -d terminal-bench/terminal-bench-2-1 \\")
     print('    --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \\')
-    print("    -m openai/gpt-4o-mini --ae OPENAI_API_KEY=$OPENAI_API_KEY -n 4")
+    print("    -m openai/gpt-6-luna --ae OPENAI_API_KEY=$OPENAI_API_KEY -n 4")

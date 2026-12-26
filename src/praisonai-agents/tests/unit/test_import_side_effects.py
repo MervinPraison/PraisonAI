@@ -42,6 +42,13 @@ def test_import_leaves_host_logging_warnings_and_env_untouched():
     assert out.stdout.strip().endswith("OK")
 
 
+def test_a_named_logger_does_not_import_inspect():
+    code = ("import sys, praisonaiagents._logging as log; sys.modules['inspect'] = None; "
+            "print(log.get_logger('praisonaiagents.x').name)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert out.stdout.strip() == "praisonaiagents.x", out.stderr
+
+
 def test_launch_does_not_read_caller_source():
     import inspect
 

@@ -22,7 +22,6 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from http.server import ThreadingHTTPServer
 
 # Both isolations must be set BEFORE server.py is imported: KEYCHAIN_SERVICE and
 # SETTINGS_PATH are bound at module scope. PRAISONAI_DESKTOP_HOME alone moves the
@@ -54,8 +53,8 @@ class SettingsRedaction(unittest.TestCase):
             server.SETTINGS_PATH.unlink()
         for key in server.SECRET_KEYS:
             server.keychain_set(key, "")
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
 
     def tearDown(self):

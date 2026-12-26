@@ -1,9 +1,11 @@
 /**
- * Backend Resolver - Unified LLM backend resolution with AI SDK preference
+ * Backend Resolver - which client serves a model
  * 
- * Resolution order:
- * 1. AI SDK backend (if installed and enabled)
- * 2. Native provider registry (OpenAI, Anthropic, Google)
+ * Resolution order, unless 'ai-sdk' or 'native' is asked for:
+ * 0. Built-in client for local servers (ollama/, lm-studio/)
+ * 1. Our own client: OpenAI, Anthropic, Google, or one added with registerProvider().
+ *    Installing the `ai` package does not change these.
+ * 2. AI SDK backend, for every other provider
  * 3. Error with actionable guidance
  * 
  * Environment variables:
@@ -11,7 +13,7 @@
  */
 
 import type { LLMProvider, ProviderConfig } from './providers/types';
-import { getEnv } from './openaiClientOptions';
+import { getEnv, isOpenAIHost } from './openaiClientOptions';
 // Static imports. resolveBackendSync() used to `require()` these inside its
 // body, which in the ESM build made scripts/esm-shim.js prepend a top-level-
 // await createRequire banner -- unbuildable for the Android 8 WebView that
@@ -20,9 +22,17 @@ import { getEnv } from './openaiClientOptions';
 // copy of the provider registry that could not see providers registered on the
 // first. Neither module imports this file back (no cycle), and neither loads
 // the AI SDK itself: backend.ts defers `import('ai')` until the first call.
-import { createAISDKBackend, resolveProviderAlias } from './providers/ai-sdk';
-import { createProvider } from './providers';
+import { createAISDKBackend, getCustomProvider, resolveProviderAlias } from './providers/ai-sdk';
+import { getInstallHint, isProviderSupported, parseModelString as parseAISDKModelString } from './providers/ai-sdk/provider-map';
+import type { AISDKBackendConfig, AttributionContext } from './providers/ai-sdk';
+import { fetchWithAttribution } from './attribution';
+import { createProvider, hasProvider, OpenAIProvider } from './providers';
+import { importAISDK } from './providers/ai-sdk/import-ai';
+import { isLocalServerProvider, resolveLocalServer } from './local-server';
 import { resolveDefaultModel } from './default-model';
+import { parseModelString } from './model-string';
+
+export { parseModelString };
 
 export type BackendSource = 'ai-sdk' | 'native' | 'custom' | 'legacy';
 
@@ -39,12 +49,8 @@ export interface ResolveBackendOptions {
   backend?: 'ai-sdk' | 'native' | 'auto';
   /** Provider configuration (API keys, timeouts, etc.) */
   config?: ProviderConfig;
-  /** Attribution context for multi-agent tracing */
-  attribution?: {
-    agentId?: string;
-    runId?: string;
-    sessionId?: string;
-  };
+  /** Ids to send with each request, as `X-Agent-Id`, `X-Run-Id`, `X-Session-Id` and so on. Without it none are sent. */
+  attribution?: AttributionContext;
 }
 
 // Cached availability check
@@ -66,9 +72,7 @@ export async function isAISDKAvailable(): Promise<boolean> {
   
   _aiSdkCheckPromise = (async () => {
     try {
-      // Dynamic import to avoid loading if not needed
-      const moduleName = 'ai';
-      await import(moduleName);
+      await importAISDK();
       _aiSdkAvailable = true;
       return true;
     } catch {
@@ -99,27 +103,77 @@ export function getPreferredBackend(): 'ai-sdk' | 'native' | 'auto' {
 }
 
 /**
- * Parse model string into provider and model ID
+ * AI SDK backend config from a resolve call. The backend keys credentials by
+ * provider id (config.providers[id]) while ProviderConfig is flat, so map the
+ * flat values onto the provider the backend itself will pick for this model.
+ * `fetch` carries any subscription `auth` headers wrapped onto it, so it must
+ * reach the AI SDK provider too.
  */
-export function parseModelString(model: string): { providerId: string; modelId: string } {
-  if (model.includes('/')) {
-    const [providerId, ...rest] = model.split('/');
-    return { providerId: providerId.toLowerCase(), modelId: rest.join('/') };
-  }
-  
-  // Default to OpenAI for common model prefixes
-  if (model.startsWith('gpt-') || model.startsWith('o1') || model.startsWith('o3')) {
-    return { providerId: 'openai', modelId: model };
-  }
-  if (model.startsWith('claude-')) {
-    return { providerId: 'anthropic', modelId: model };
-  }
-  if (model.startsWith('gemini-')) {
-    return { providerId: 'google', modelId: model };
-  }
-  
-  // Default to OpenAI
-  return { providerId: 'openai', modelId: model };
+function toAISDKConfig(modelString: string, options: ResolveBackendOptions): AISDKBackendConfig {
+  const { apiKey, baseUrl, fetch, maxTokens } = options.config ?? {};
+  return {
+    ...options.config,
+    ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
+    providers: apiKey || baseUrl || fetch
+      ? {
+          [parseAISDKModelString(modelString).providerId]: {
+            ...(apiKey ? { apiKey } : {}),
+            ...(baseUrl ? { baseURL: baseUrl } : {}),
+            ...(fetch ? { fetch } : {}),
+          },
+        }
+      : undefined,
+    attribution: options.attribution,
+  };
+}
+
+/** Provider config for a client of our own; its requests all go through `fetch`. */
+function toOwnConfig({ config, attribution }: ResolveBackendOptions): ProviderConfig | undefined {
+  return attribution ? { ...config, fetch: fetchWithAttribution(config?.fetch, () => attribution) } : config;
+}
+
+/**
+ * Built-in client for `ollama/<model>` and `lm-studio/<model>`: no extra
+ * package and no key. A provider the caller registered under that name wins.
+ */
+function createLocalProvider(
+  providerId: string,
+  modelId: string,
+  config?: ProviderConfig
+): LLMProvider | undefined {
+  const localId = resolveProviderAlias(providerId);
+  if (!isLocalServerProvider(localId)) return undefined;
+  if ([providerId, localId].some(id => hasProvider(id) || getCustomProvider(id))) return undefined;
+  const { baseURL, apiKey } = resolveLocalServer(localId, { apiKey: config?.apiKey, baseURL: config?.baseUrl });
+  return Object.assign(new OpenAIProvider(modelId, { ...config, baseUrl: baseURL, apiKey }), { providerId: localId });
+}
+
+/**
+ * Whether we have a client of our own for this model. A provider that the
+ * caller gave to the AI SDK under that name wins, and a bare name such as
+ * `mistral-large` belongs to the provider that the AI SDK reads in it.
+ */
+function hasOwnClient(modelString: string, providerId: string): boolean {
+  return hasProvider(providerId)
+    && ![providerId, resolveProviderAlias(providerId)].some(getCustomProvider)
+    && (modelString.includes('/') || parseAISDKModelString(modelString).providerId === providerId);
+}
+
+/**
+ * Whether `model`, such as `meta-llama/Llama-3.3-70B`, is a whole name on a server of
+ * the caller's own: what is before the slash is no provider. Qwen's models have such
+ * names too, and the package of the provider `qwen` is not on npm.
+ */
+export function isNameOnOwnServer(model: string, baseUrl = getEnv('OPENAI_BASE_URL')?.trim()): boolean {
+  if (!baseUrl || isOpenAIHost(baseUrl) || !model.includes('/')) return false;
+  const { providerId } = parseModelString(model);
+  return !hasProvider(providerId) && !getCustomProvider(providerId) && (providerId === 'qwen' || !isProviderSupported(providerId));
+}
+
+/** Such a model, asked with the built-in client. */
+function createOnOwnServer(model: string, options: ResolveBackendOptions): BackendResolutionResult | undefined {
+  if (!isNameOnOwnServer(model, options.config?.baseUrl)) return undefined;
+  return { provider: new OpenAIProvider(model, toOwnConfig(options)), source: 'native', providerId: 'openai', modelId: model };
 }
 
 /**
@@ -131,7 +185,7 @@ export function parseModelString(model: string): { providerId: string; modelId: 
  * 
  * @example
  * ```typescript
- * const { provider, source } = await resolveBackend('openai/gpt-4o-mini');
+ * const { provider, source } = await resolveBackend('openai/gpt-6-luna');
  * const result = await provider.generateText({ messages: [...] });
  * ```
  */
@@ -139,45 +193,24 @@ export async function resolveBackend(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): Promise<BackendResolutionResult> {
-  const { providerId, modelId } = parseModelString(modelString);
+  const onOwnServer = createOnOwnServer(modelString, options);
+  if (onOwnServer) return onOwnServer;
+  const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
   const warnings: string[] = [];
+
+  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, toOwnConfig(options));
+  if (local) {
+    return { provider: local, source: 'native', providerId, modelId };
+  }
   
-  // Try AI SDK first if preferred or auto
-  if (preferredBackend === 'ai-sdk' || preferredBackend === 'auto') {
+  const ownClient = hasOwnClient(modelString, providerId);
+  if (preferredBackend === 'ai-sdk' || (preferredBackend === 'auto' && !ownClient)) {
     const aiSdkAvailable = await isAISDKAvailable();
     
     if (aiSdkAvailable) {
       try {
-        // The AI-SDK backend keys credentials by provider id
-        // (config.providers[providerId]), while ProviderConfig is flat
-        // (apiKey/baseUrl/fetch). Map the flat per-agent values onto the
-        // resolved provider so a programmatic apiKey authenticates here too --
-        // not only via a provider env var. `fetch` carries any subscription
-        // `auth` headers wrapped onto it, so it must reach the AI SDK provider
-        // or a subscription route would drop the headers the provider requires.
-        const providers =
-          options.config?.apiKey || options.config?.baseUrl || options.config?.fetch
-            ? {
-                // Keyed by the canonical id (e.g. `nvidia` -> `nvidia-nim`),
-                // which is what the AI SDK backend looks up.
-                [resolveProviderAlias(providerId)]: {
-                  ...(options.config.apiKey ? { apiKey: options.config.apiKey } : {}),
-                  ...(options.config.baseUrl ? { baseURL: options.config.baseUrl } : {}),
-                  ...(options.config.fetch ? { fetch: options.config.fetch } : {}),
-                },
-              }
-            : undefined;
-
-        const backend = createAISDKBackend(modelString, {
-          ...options.config,
-          providers,
-          attribution: options.attribution ? {
-            agentId: options.attribution.agentId,
-            runId: options.attribution.runId,
-            sessionId: options.attribution.sessionId,
-          } : undefined,
-        });
+        const backend = createAISDKBackend(modelString, toAISDKConfig(modelString, options));
         
         return {
           provider: backend,
@@ -207,7 +240,7 @@ export async function resolveBackend(
   
   // Try native provider registry
   try {
-    const provider = createProvider(modelString, options.config);
+    const provider = createProvider(modelString, toOwnConfig(options));
     
     return {
       provider,
@@ -217,11 +250,12 @@ export async function resolveBackend(
       warnings: warnings.length > 0 ? warnings : undefined,
     };
   } catch (error: any) {
+    // Such as a missing key: no other package would help.
+    if (ownClient) throw new Error(`Cannot resolve backend for '${modelString}': ${error.message}`);
     throw new Error(
       `Cannot resolve backend for '${modelString}'. ` +
       `Neither AI SDK nor native provider available. ` +
-      `Install AI SDK: npm install ai @ai-sdk/${providerId} ` +
-      `or check your provider configuration. ` +
+      `${getInstallHint(providerId)} -- ` +
       `Original error: ${error.message}`
     );
   }
@@ -236,16 +270,20 @@ export function resolveBackendSync(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): BackendResolutionResult {
-  const { providerId, modelId } = parseModelString(modelString);
+  const onOwnServer = createOnOwnServer(modelString, options);
+  if (onOwnServer) return onOwnServer;
+  const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
+
+  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, toOwnConfig(options));
+  if (local) {
+    return { provider: local, source: 'native', providerId, modelId };
+  }
   
-  // If AI SDK availability is cached and available, try it first
-  if (_aiSdkAvailable === true && (preferredBackend === 'ai-sdk' || preferredBackend === 'auto')) {
+  if (_aiSdkAvailable === true && (preferredBackend === 'ai-sdk'
+    || (preferredBackend === 'auto' && !hasOwnClient(modelString, providerId)))) {
     try {
-      const backend = createAISDKBackend(modelString, {
-        ...options.config,
-        attribution: options.attribution,
-      });
+      const backend = createAISDKBackend(modelString, toAISDKConfig(modelString, options));
       
       return {
         provider: backend,
@@ -259,7 +297,7 @@ export function resolveBackendSync(
   }
   
   // Use native provider
-  const provider = createProvider(modelString, options.config);
+  const provider = createProvider(modelString, toOwnConfig(options));
   
   return {
     provider,
@@ -275,8 +313,8 @@ export function resolveBackendSync(
 export function getDefaultModel(): string {
   // Delegates to the shared provider walk so this and `new Agent({})` cannot
   // disagree about what "the default model" is (Python parity:
-  // `Agent._resolve_default_model`). The bare `gpt-4o-mini` fallback parses to
-  // the openai provider, exactly as the old `openai/gpt-4o-mini` did.
+  // `Agent._resolve_default_model`). The bare `gpt-6-luna` fallback parses to
+  // the openai provider, exactly as the old `openai/gpt-6-luna` did.
   return resolveDefaultModel();
 }
 

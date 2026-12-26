@@ -16,7 +16,7 @@ async function main() {
   console.log('AI SDK Streaming Example\n');
 
   // Create a backend for OpenAI
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 60000,
   });
 
@@ -31,7 +31,7 @@ async function main() {
       { role: 'user', content: 'Write a short poem about programming.' }
     ],
     temperature: 0.8,
-    maxTokens: 200,
+    maxTokens: 1000,
     onToken: (token) => {
       // This callback is called for each token
       process.stdout.write(token);

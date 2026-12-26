@@ -51,6 +51,14 @@ class TestBackwardsCompatImports:
         from praisonaiagents import MemoryConfig
         assert MemoryConfig is not None
     
+    @pytest.mark.parametrize("name,module", [
+        ("ToolConfig", "praisonaiagents.config"), ("require_approval", "praisonaiagents.approval")])
+    def test_names_the_docs_import_from_root(self, name, module):
+        """The root name is the object of its package."""
+        import importlib
+        import praisonaiagents
+        assert getattr(praisonaiagents, name) is getattr(importlib.import_module(module), name)
+
     def test_knowledge_config_import(self):
         """KnowledgeConfig importable from root (backwards compat)."""
         from praisonaiagents import KnowledgeConfig

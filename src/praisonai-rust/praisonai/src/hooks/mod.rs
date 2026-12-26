@@ -149,20 +149,7 @@ impl HookEvent {
 
 impl std::fmt::Display for HookEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            HookEvent::BeforeTool => write!(f, "before_tool"),
-            HookEvent::AfterTool => write!(f, "after_tool"),
-            HookEvent::BeforeAgent => write!(f, "before_agent"),
-            HookEvent::AfterAgent => write!(f, "after_agent"),
-            HookEvent::BeforeLlm => write!(f, "before_llm"),
-            HookEvent::AfterLlm => write!(f, "after_llm"),
-            HookEvent::SessionStart => write!(f, "session_start"),
-            HookEvent::SessionEnd => write!(f, "session_end"),
-            HookEvent::OnError => write!(f, "on_error"),
-            HookEvent::OnRetry => write!(f, "on_retry"),
-            HookEvent::OnInit => write!(f, "on_init"),
-            HookEvent::OnShutdown => write!(f, "on_shutdown"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -398,7 +385,8 @@ impl HookResult {
         self
     }
 
-    /// Suppress output
+    /// Note that the output should not be shown. The crate itself does not read
+    /// this.
     pub fn suppress(mut self) -> Self {
         self.suppress_output = true;
         self
@@ -436,7 +424,8 @@ struct Matcher(Option<regex::Regex>);
 
 impl Matcher {
     fn new(pattern: Option<&str>) -> Self {
-        let Some(pattern) = pattern else {
+        // An empty pattern matches everything, as in Python.
+        let Some(pattern) = pattern.filter(|pattern| !pattern.is_empty()) else {
             return Self(None);
         };
         const REGEX_SYNTAX: &[char] =
@@ -481,7 +470,8 @@ pub struct HookDefinition {
     /// Event to hook
     pub event: HookEvent,
     /// Optional matcher for the tool name: an exact name, a glob (`write_*`),
-    /// or a regular expression matched from the start (`write_|delete_`).
+    /// or a regular expression matched from the start (`write_|delete_`). A dot
+    /// alone does not make it a regular expression, `.*` does.
     pub matcher: Option<String>,
     /// Hook function
     pub func: HookFn,
@@ -1068,6 +1058,15 @@ mod tests {
             .with_tool("write_file", serde_json::json!({}));
         let result = registry.execute(HookEvent::BeforeTool, &input);
         assert!(result.is_denied());
+    }
+
+    #[test]
+    fn an_empty_matcher_matches_every_tool() {
+        let mut registry = HookRegistry::new();
+        registry.add_hook_with_matcher(HookEvent::BeforeTool, "", |_| HookResult::deny("no"));
+        let input = HookInput::new(HookEvent::BeforeTool, "session-1")
+            .with_tool("read_file", serde_json::json!({}));
+        assert!(registry.execute(HookEvent::BeforeTool, &input).is_denied());
     }
 
     #[test]

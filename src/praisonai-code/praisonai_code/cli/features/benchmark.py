@@ -504,204 +504,73 @@ class BenchmarkHandler(FlagHandler):
             third_party_modules=to_sorted_list(third_party_modules),
         )
     
-    def _run_with_deep_profile(self, func, limit: int = 30) -> Tuple[Any, DeepProfileData]:
-        """Run a function with deep cProfile profiling."""
-        profiler = cProfile.Profile()
-        profiler.enable()
-        
-        try:
-            result = func()
-        finally:
-            profiler.disable()
-        
-        # Extract deep profile data
-        functions = self._extract_function_stats(profiler, limit=limit)
-        call_graph = self._extract_call_graph(profiler)
-        module_breakdown = self._extract_module_breakdown(functions)
-        
-        deep_profile = DeepProfileData(
-            functions=functions,
-            call_graph=call_graph,
-            module_breakdown=module_breakdown,
+    def _failed_run(self, path_name: str, iteration: int, is_cold: bool, error: str) -> BenchmarkRun:
+        """A run that ended without timings."""
+        return BenchmarkRun(
+            path_name=path_name,
+            iteration=iteration,
+            is_cold=is_cold,
+            timings=PhaseTimings(),
+            success=False,
+            error=error
         )
-        
-        return result, deep_profile
     
-    def benchmark_praisonai_agent_deep(self, prompt: str, iteration: int, is_cold: bool, limit: int = 30) -> BenchmarkRun:
-        """Benchmark PraisonAI Agent with deep cProfile profiling (in-process)."""
-        t0 = time.perf_counter()
-        
-        # Import timing
-        try:
-            from praisonaiagents import Agent
-        except ImportError:
-            return BenchmarkRun(
-                path_name="praisonai_agent",
-                iteration=iteration,
-                is_cold=is_cold,
-                timings=PhaseTimings(),
-                success=False,
-                error="praisonaiagents not installed"
-            )
-        t_import = time.perf_counter()
-        import_ms = (t_import - t0) * 1000
-        
-        # Run with deep profiling
-        profiler = cProfile.Profile()
-        profiler.enable()
-        
-        try:
-            agent = Agent(instructions="You are helpful", llm=self.DEFAULT_MODEL, output="minimal")
-            t_init = time.perf_counter()
-            init_ms = (t_init - t_import) * 1000
-            
-            result = agent.start(prompt)
-            t_network = time.perf_counter()
-            network_ms = (t_network - t_init) * 1000
-        except Exception as e:
-            profiler.disable()
-            return BenchmarkRun(
-                path_name="praisonai_agent",
-                iteration=iteration,
-                is_cold=is_cold,
-                timings=PhaseTimings(),
-                success=False,
-                error=str(e)
-            )
-        finally:
-            profiler.disable()
-        
-        total_ms = (t_network - t0) * 1000
-        
-        # Extract deep profile data
+    def _deep_run(self, path_name: str, iteration: int, is_cold: bool, profiler: cProfile.Profile,
+                  limit: int, marks: Tuple[float, float, float, float], result: Any) -> BenchmarkRun:
+        """A profiled run; ``marks`` are the start and the ends of import, init and network."""
+        t0, t_import, t_init, t_network = marks
         functions = self._extract_function_stats(profiler, limit=limit)
-        call_graph = self._extract_call_graph(profiler)
-        module_breakdown = self._extract_module_breakdown(functions)
-        
-        deep_profile = DeepProfileData(
-            functions=functions,
-            call_graph=call_graph,
-            module_breakdown=module_breakdown,
-        )
         
         return BenchmarkRun(
-            path_name="praisonai_agent",
+            path_name=path_name,
             iteration=iteration,
             is_cold=is_cold,
             timings=PhaseTimings(
-                import_ms=import_ms,
-                init_ms=init_ms,
-                network_ms=network_ms,
-                total_ms=total_ms,
+                import_ms=(t_import - t0) * 1000,
+                init_ms=(t_init - t_import) * 1000,
+                network_ms=(t_network - t_init) * 1000,
+                total_ms=(t_network - t0) * 1000,
             ),
             success=True,
             response_preview=str(result)[:50] if result else "",
-            deep_profile=deep_profile,
-        )
-    
-    def benchmark_openai_sdk_deep(self, prompt: str, iteration: int, is_cold: bool, limit: int = 30) -> BenchmarkRun:
-        """Benchmark OpenAI SDK with deep cProfile profiling (in-process)."""
-        completion_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
-        t0 = time.perf_counter()
-        
-        # Import timing
-        try:
-            import openai
-        except ImportError:
-            return BenchmarkRun(
-                path_name="openai_sdk",
-                iteration=iteration,
-                is_cold=is_cold,
-                timings=PhaseTimings(),
-                success=False,
-                error="openai not installed"
-            )
-        t_import = time.perf_counter()
-        import_ms = (t_import - t0) * 1000
-        
-        # Run with deep profiling
-        profiler = cProfile.Profile()
-        profiler.enable()
-        
-        try:
-            client = openai.OpenAI()
-            t_init = time.perf_counter()
-            init_ms = (t_init - t_import) * 1000
-            
-            response = client.chat.completions.create(
-                model=self.DEFAULT_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                **completion_kwargs,
-            )
-            result = response.choices[0].message.content
-            t_network = time.perf_counter()
-            network_ms = (t_network - t_init) * 1000
-        except Exception as e:
-            profiler.disable()
-            return BenchmarkRun(
-                path_name="openai_sdk",
-                iteration=iteration,
-                is_cold=is_cold,
-                timings=PhaseTimings(),
-                success=False,
-                error=str(e)
-            )
-        finally:
-            profiler.disable()
-        
-        total_ms = (t_network - t0) * 1000
-        
-        # Extract deep profile data
-        functions = self._extract_function_stats(profiler, limit=limit)
-        call_graph = self._extract_call_graph(profiler)
-        module_breakdown = self._extract_module_breakdown(functions)
-        
-        deep_profile = DeepProfileData(
-            functions=functions,
-            call_graph=call_graph,
-            module_breakdown=module_breakdown,
-        )
-        
-        return BenchmarkRun(
-            path_name="openai_sdk",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=import_ms,
-                init_ms=init_ms,
-                network_ms=network_ms,
-                total_ms=total_ms,
+            deep_profile=DeepProfileData(
+                functions=functions,
+                call_graph=self._extract_call_graph(profiler),
+                module_breakdown=self._extract_module_breakdown(functions),
             ),
-            success=True,
-            response_preview=str(result)[:50] if result else "",
-            deep_profile=deep_profile,
         )
     
-    def benchmark_openai_sdk(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
-        """Benchmark raw OpenAI SDK."""
-        extra_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
-        extra_kwargs_repr = ", ".join(f"{k}={v!r}" for k, v in extra_kwargs.items())
+    def _run_script(self, path_name: str, iteration: int, is_cold: bool,
+                    imports: str, setup: str, call: str, raw: bool = False) -> BenchmarkRun:
+        """
+        Time import, setup and call in a fresh interpreter.
+        
+        ``raw`` is for a direct completion: reading ``response`` is timed as well,
+        and the checkout is not put on the path.
+        """
+        if raw:
+            prelude = ""
+            finish = "result = response.choices[0].message.content\nt_end = time.perf_counter()"
+        else:
+            source = f"{self._get_project_root()}/src/praisonai"
+            prelude = f"import sys\nsys.path.insert(0, {source!r})"
+            finish = "t_end = t_network"
         code = f'''
 import time
 import json
-import os
+{prelude}
 
 t0 = time.perf_counter()
-import openai
+{imports}
 t_import = time.perf_counter()
 
-client = openai.OpenAI()
+{setup}
 t_init = time.perf_counter()
 
-response = client.chat.completions.create(
-    model={self.DEFAULT_MODEL!r},
-    messages=[{{"role": "user", "content": {prompt!r}}}],
-    {extra_kwargs_repr},
-)
+{call}
 t_network = time.perf_counter()
 
-result = response.choices[0].message.content
-t_end = time.perf_counter()
+{finish}
 
 print(json.dumps({{
     "import_ms": (t_import - t0) * 1000,
@@ -709,13 +578,13 @@ print(json.dumps({{
     "network_ms": (t_network - t_init) * 1000,
     "exec_ms": (t_end - t_network) * 1000,
     "total_ms": (t_end - t0) * 1000,
-    "response": (result or "")[:50]
+    "response": str(result)[:50] if result else ""
 }}))
 '''
         timings, stdout, stderr = self._run_subprocess_benchmark(code)
         
         return BenchmarkRun(
-            path_name="openai_sdk",
+            path_name=path_name,
             iteration=iteration,
             is_cold=is_cold,
             timings=PhaseTimings(
@@ -731,48 +600,93 @@ print(json.dumps({{
             response_preview=timings.get("response", "")[:50]
         )
     
+    def benchmark_praisonai_agent_deep(self, prompt: str, iteration: int, is_cold: bool, limit: int = 30) -> BenchmarkRun:
+        """Benchmark PraisonAI Agent with deep cProfile profiling (in-process)."""
+        t0 = time.perf_counter()
+        
+        # Import timing
+        try:
+            from praisonaiagents import Agent
+        except ImportError:
+            return self._failed_run("praisonai_agent", iteration, is_cold, "praisonaiagents not installed")
+        t_import = time.perf_counter()
+        
+        # Run with deep profiling
+        profiler = cProfile.Profile()
+        profiler.enable()
+        
+        try:
+            agent = Agent(instructions="You are helpful", llm=self.DEFAULT_MODEL, output="minimal")
+            t_init = time.perf_counter()
+            
+            result = agent.start(prompt)
+            t_network = time.perf_counter()
+        except Exception as e:
+            return self._failed_run("praisonai_agent", iteration, is_cold, str(e))
+        finally:
+            profiler.disable()
+        
+        marks = (t0, t_import, t_init, t_network)
+        return self._deep_run("praisonai_agent", iteration, is_cold, profiler, limit, marks, result)
+    
+    def benchmark_openai_sdk_deep(self, prompt: str, iteration: int, is_cold: bool, limit: int = 30) -> BenchmarkRun:
+        """Benchmark OpenAI SDK with deep cProfile profiling (in-process)."""
+        completion_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
+        t0 = time.perf_counter()
+        
+        # Import timing
+        try:
+            import openai
+        except ImportError:
+            return self._failed_run("openai_sdk", iteration, is_cold, "openai not installed")
+        t_import = time.perf_counter()
+        
+        # Run with deep profiling
+        profiler = cProfile.Profile()
+        profiler.enable()
+        
+        try:
+            client = openai.OpenAI()
+            t_init = time.perf_counter()
+            
+            response = client.chat.completions.create(
+                model=self.DEFAULT_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                **completion_kwargs,
+            )
+            result = response.choices[0].message.content
+            t_network = time.perf_counter()
+        except Exception as e:
+            return self._failed_run("openai_sdk", iteration, is_cold, str(e))
+        finally:
+            profiler.disable()
+        
+        marks = (t0, t_import, t_init, t_network)
+        return self._deep_run("openai_sdk", iteration, is_cold, profiler, limit, marks, result)
+    
+    def benchmark_openai_sdk(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
+        """Benchmark raw OpenAI SDK."""
+        extra_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
+        extra_kwargs_repr = ", ".join(f"{k}={v!r}" for k, v in extra_kwargs.items())
+        return self._run_script(
+            "openai_sdk", iteration, is_cold,
+            imports="import openai",
+            setup="client = openai.OpenAI()",
+            call=f'''response = client.chat.completions.create(
+    model={self.DEFAULT_MODEL!r},
+    messages=[{{"role": "user", "content": {prompt!r}}}],
+    {extra_kwargs_repr},
+)''',
+            raw=True,
+        )
+    
     def benchmark_praisonai_agent(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark PraisonAI Agent (Python SDK)."""
-        code = f'''
-import time
-import json
-import sys
-sys.path.insert(0, "{self._get_project_root()}/src/praisonai")
-
-t0 = time.perf_counter()
-from praisonaiagents import Agent
-t_import = time.perf_counter()
-
-agent = Agent(instructions="You are helpful", llm="{self.DEFAULT_MODEL}", output="minimal")
-t_init = time.perf_counter()
-
-result = agent.start("{prompt}")
-t_network = time.perf_counter()
-
-print(json.dumps({{
-    "import_ms": (t_import - t0) * 1000,
-    "init_ms": (t_init - t_import) * 1000,
-    "network_ms": (t_network - t_init) * 1000,
-    "total_ms": (t_network - t0) * 1000,
-    "response": str(result)[:50] if result else ""
-}}))
-'''
-        timings, stdout, stderr = self._run_subprocess_benchmark(code)
-        
-        return BenchmarkRun(
-            path_name="praisonai_agent",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=timings.get("import_ms", 0),
-                init_ms=timings.get("init_ms", 0),
-                network_ms=timings.get("network_ms", 0),
-                total_ms=timings.get("total_ms", 0),
-                subprocess_ms=timings.get("subprocess_ms", 0),
-            ),
-            success="total_ms" in timings,
-            error=stderr if "total_ms" not in timings else "",
-            response_preview=timings.get("response", "")[:50]
+        return self._run_script(
+            "praisonai_agent", iteration, is_cold,
+            imports="from praisonaiagents import Agent",
+            setup=f'agent = Agent(instructions="You are helpful", llm={self.DEFAULT_MODEL!r}, output="minimal")',
+            call=f"result = agent.start({prompt!r})",
         )
     
     def benchmark_praisonai_cli(self, prompt: str, iteration: int, is_cold: bool, with_profile: bool = False) -> BenchmarkRun:
@@ -808,195 +722,55 @@ print(json.dumps({{
     
     def benchmark_praisonai_workflow_single(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark PraisonAI Workflow with single agent."""
-        code = f'''
-import time
-import json
-import sys
-sys.path.insert(0, "{self._get_project_root()}/src/praisonai")
-
-t0 = time.perf_counter()
-from praisonaiagents import Agent, Task, AgentTeam
-t_import = time.perf_counter()
-
-agent = Agent(name="Helper", instructions="You are helpful", llm="{self.DEFAULT_MODEL}", output="minimal")
-task = Task(name="respond", description="{prompt}", expected_output="response", agent=agent)
+        return self._run_script(
+            "praisonai_workflow_single", iteration, is_cold,
+            imports="from praisonaiagents import Agent, Task, AgentTeam",
+            setup=f'''
+agent = Agent(name="Helper", instructions="You are helpful", llm={self.DEFAULT_MODEL!r}, output="minimal")
+task = Task(name="respond", description={prompt!r}, expected_output="response", agent=agent)
 agents = AgentTeam(agents=[agent], tasks=[task], output="silent")
-t_init = time.perf_counter()
-
-result = agents.start()
-t_network = time.perf_counter()
-
-print(json.dumps({{
-    "import_ms": (t_import - t0) * 1000,
-    "init_ms": (t_init - t_import) * 1000,
-    "network_ms": (t_network - t_init) * 1000,
-    "total_ms": (t_network - t0) * 1000,
-    "response": str(result)[:50] if result else ""
-}}))
-'''
-        timings, stdout, stderr = self._run_subprocess_benchmark(code)
-        
-        return BenchmarkRun(
-            path_name="praisonai_workflow_single",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=timings.get("import_ms", 0),
-                init_ms=timings.get("init_ms", 0),
-                network_ms=timings.get("network_ms", 0),
-                total_ms=timings.get("total_ms", 0),
-                subprocess_ms=timings.get("subprocess_ms", 0),
-            ),
-            success="total_ms" in timings,
-            error=stderr[:200] if "total_ms" not in timings else "",
-            response_preview=timings.get("response", "")[:50]
+''',
+            call="result = agents.start()",
         )
     
     def benchmark_praisonai_workflow_multi(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark PraisonAI Workflow with multiple agents."""
-        code = f'''
-import time
-import json
-import sys
-sys.path.insert(0, "{self._get_project_root()}/src/praisonai")
-
-t0 = time.perf_counter()
-from praisonaiagents import Agent, Task, AgentTeam
-t_import = time.perf_counter()
-
-agent1 = Agent(name="Analyzer", instructions="Analyze the request", llm="{self.DEFAULT_MODEL}", output="minimal")
-agent2 = Agent(name="Responder", instructions="Provide a response", llm="{self.DEFAULT_MODEL}", output="minimal")
-task1 = Task(name="analyze", description="Analyze: {prompt}", expected_output="analysis", agent=agent1)
+        return self._run_script(
+            "praisonai_workflow_multi", iteration, is_cold,
+            imports="from praisonaiagents import Agent, Task, AgentTeam",
+            setup=f'''
+agent1 = Agent(name="Analyzer", instructions="Analyze the request", llm={self.DEFAULT_MODEL!r}, output="minimal")
+agent2 = Agent(name="Responder", instructions="Provide a response", llm={self.DEFAULT_MODEL!r}, output="minimal")
+task1 = Task(name="analyze", description={"Analyze: " + prompt!r}, expected_output="analysis", agent=agent1)
 task2 = Task(name="respond", description="Respond based on analysis", expected_output="response", agent=agent2)
 agents = AgentTeam(agents=[agent1, agent2], tasks=[task1, task2], output="silent")
-t_init = time.perf_counter()
-
-result = agents.start()
-t_network = time.perf_counter()
-
-print(json.dumps({{
-    "import_ms": (t_import - t0) * 1000,
-    "init_ms": (t_init - t_import) * 1000,
-    "network_ms": (t_network - t_init) * 1000,
-    "total_ms": (t_network - t0) * 1000,
-    "response": str(result)[:50] if result else ""
-}}))
-'''
-        timings, stdout, stderr = self._run_subprocess_benchmark(code)
-        
-        return BenchmarkRun(
-            path_name="praisonai_workflow_multi",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=timings.get("import_ms", 0),
-                init_ms=timings.get("init_ms", 0),
-                network_ms=timings.get("network_ms", 0),
-                total_ms=timings.get("total_ms", 0),
-                subprocess_ms=timings.get("subprocess_ms", 0),
-            ),
-            success="total_ms" in timings,
-            error=stderr[:200] if "total_ms" not in timings else "",
-            response_preview=timings.get("response", "")[:50]
+''',
+            call="result = agents.start()",
         )
     
     def benchmark_praisonai_litellm(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark PraisonAI Agent using LiteLLM path (openai/ prefix)."""
-        code = f'''
-import time
-import json
-import sys
-sys.path.insert(0, "{self._get_project_root()}/src/praisonai")
-
-t0 = time.perf_counter()
-from praisonaiagents import Agent
-t_import = time.perf_counter()
-
-agent = Agent(instructions="You are helpful", llm="openai/{self.DEFAULT_MODEL}", output="minimal")
-t_init = time.perf_counter()
-
-result = agent.start("{prompt}")
-t_network = time.perf_counter()
-
-print(json.dumps({{
-    "import_ms": (t_import - t0) * 1000,
-    "init_ms": (t_init - t_import) * 1000,
-    "network_ms": (t_network - t_init) * 1000,
-    "total_ms": (t_network - t0) * 1000,
-    "response": str(result)[:50] if result else ""
-}}))
-'''
-        timings, stdout, stderr = self._run_subprocess_benchmark(code)
-        
-        return BenchmarkRun(
-            path_name="praisonai_litellm",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=timings.get("import_ms", 0),
-                init_ms=timings.get("init_ms", 0),
-                network_ms=timings.get("network_ms", 0),
-                total_ms=timings.get("total_ms", 0),
-                subprocess_ms=timings.get("subprocess_ms", 0),
-            ),
-            success="total_ms" in timings,
-            error=stderr[:200] if "total_ms" not in timings else "",
-            response_preview=timings.get("response", "")[:50]
+        return self._run_script(
+            "praisonai_litellm", iteration, is_cold,
+            imports="from praisonaiagents import Agent",
+            setup=f'agent = Agent(instructions="You are helpful", llm={"openai/" + self.DEFAULT_MODEL!r}, output="minimal")',
+            call=f"result = agent.start({prompt!r})",
         )
     
     def benchmark_litellm_standalone(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark LiteLLM standalone (raw)."""
         extra_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL, for_litellm=True)
         extra_kwargs_repr = ", ".join(f"{k}={v!r}" for k, v in extra_kwargs.items())
-        code = f'''
-import time
-import json
-import os
-
-t0 = time.perf_counter()
-import litellm
-t_import = time.perf_counter()
-
-# Configure
-litellm.drop_params = True
-t_init = time.perf_counter()
-
-response = litellm.completion(
+        return self._run_script(
+            "litellm_standalone", iteration, is_cold,
+            imports="import litellm",
+            setup="litellm.drop_params = True",
+            call=f'''response = litellm.completion(
     model={self.DEFAULT_MODEL!r},
     messages=[{{"role": "user", "content": {prompt!r}}}],
     {extra_kwargs_repr},
-)
-t_network = time.perf_counter()
-
-result = response.choices[0].message.content
-t_end = time.perf_counter()
-
-print(json.dumps({{
-    "import_ms": (t_import - t0) * 1000,
-    "init_ms": (t_init - t_import) * 1000,
-    "network_ms": (t_network - t_init) * 1000,
-    "exec_ms": (t_end - t_network) * 1000,
-    "total_ms": (t_end - t0) * 1000,
-    "response": result[:50] if result else ""
-}}))
-'''
-        timings, stdout, stderr = self._run_subprocess_benchmark(code)
-        
-        return BenchmarkRun(
-            path_name="litellm_standalone",
-            iteration=iteration,
-            is_cold=is_cold,
-            timings=PhaseTimings(
-                import_ms=timings.get("import_ms", 0),
-                init_ms=timings.get("init_ms", 0),
-                network_ms=timings.get("network_ms", 0),
-                exec_ms=timings.get("exec_ms", 0),
-                total_ms=timings.get("total_ms", 0),
-                subprocess_ms=timings.get("subprocess_ms", 0),
-            ),
-            success="total_ms" in timings,
-            error=stderr[:200] if "total_ms" not in timings else "",
-            response_preview=timings.get("response", "")[:50]
+)''',
+            raw=True,
         )
     
     def create_timeline_diagram(self, result: BenchmarkResult) -> str:
@@ -1165,6 +939,19 @@ print(json.dumps({{
         
         return "\n".join(lines)
     
+    def _function_table(self, title: str, functions: List[FunctionStat]) -> List[str]:
+        """Lines of one titled table of functions."""
+        lines = [f"\n## {title}", "-" * 80]
+        lines.append(f"{'Function':<45} {'Calls':>8} {'Self (ms)':>12} {'Cumul (ms)':>12}")
+        lines.append("-" * 80)
+        
+        for func in functions:
+            name = func.name[:43] if len(func.name) > 43 else func.name
+            lines.append(f"{name:<45} {func.calls:>8} {func.total_time_ms:>12.2f} {func.cumulative_time_ms:>12.2f}")
+        
+        lines.append("-" * 80)
+        return lines
+    
     def create_deep_profile_output(self, result: BenchmarkResult, limit: int = 30) -> str:
         """Create deep profile text output for a benchmark result."""
         lines = []
@@ -1172,29 +959,11 @@ print(json.dumps({{
         if not result.aggregated_functions:
             return ""
         
-        lines.append("\n## Deep Profile: Top Functions by Cumulative Time")
-        lines.append("-" * 80)
-        lines.append(f"{'Function':<45} {'Calls':>8} {'Self (ms)':>12} {'Cumul (ms)':>12}")
-        lines.append("-" * 80)
+        lines += self._function_table(
+            "Deep Profile: Top Functions by Cumulative Time", result.aggregated_functions[:limit])
         
-        for func in result.aggregated_functions[:limit]:
-            name = func.name[:43] if len(func.name) > 43 else func.name
-            lines.append(f"{name:<45} {func.calls:>8} {func.total_time_ms:>12.2f} {func.cumulative_time_ms:>12.2f}")
-        
-        lines.append("-" * 80)
-        
-        # Top functions by self time
         by_self = sorted(result.aggregated_functions, key=lambda x: x.total_time_ms, reverse=True)[:10]
-        lines.append("\n## Top Functions by Self Time")
-        lines.append("-" * 80)
-        lines.append(f"{'Function':<45} {'Calls':>8} {'Self (ms)':>12} {'Cumul (ms)':>12}")
-        lines.append("-" * 80)
-        
-        for func in by_self:
-            name = func.name[:43] if len(func.name) > 43 else func.name
-            lines.append(f"{name:<45} {func.calls:>8} {func.total_time_ms:>12.2f} {func.cumulative_time_ms:>12.2f}")
-        
-        lines.append("-" * 80)
+        lines += self._function_table("Top Functions by Self Time", by_self)
         
         # Module breakdown
         if result.aggregated_module_breakdown:
@@ -1202,27 +971,15 @@ print(json.dumps({{
             lines.append("\n## Module Breakdown (by cumulative time)")
             lines.append("-" * 60)
             
-            if mb.praisonai_modules:
-                lines.append("\nPraisonAI CLI Modules:")
-                for file, cumul in mb.praisonai_modules[:5]:
-                    short_file = "..." + file[-50:] if len(file) > 50 else file
-                    lines.append(f"  {short_file:<55} {cumul:>10.2f}ms")
-            
-            if mb.agent_modules:
-                lines.append("\nPraisonAI Agent Modules:")
-                for file, cumul in mb.agent_modules[:5]:
-                    short_file = "..." + file[-50:] if len(file) > 50 else file
-                    lines.append(f"  {short_file:<55} {cumul:>10.2f}ms")
-            
-            if mb.network_modules:
-                lines.append("\nNetwork Modules:")
-                for file, cumul in mb.network_modules[:5]:
-                    short_file = "..." + file[-50:] if len(file) > 50 else file
-                    lines.append(f"  {short_file:<55} {cumul:>10.2f}ms")
-            
-            if mb.third_party_modules:
-                lines.append("\nThird-Party Modules:")
-                for file, cumul in mb.third_party_modules[:5]:
+            for title, modules in (
+                ("PraisonAI CLI", mb.praisonai_modules),
+                ("PraisonAI Agent", mb.agent_modules),
+                ("Network", mb.network_modules),
+                ("Third-Party", mb.third_party_modules),
+            ):
+                if modules:
+                    lines.append(f"\n{title} Modules:")
+                for file, cumul in modules[:5]:
                     short_file = "..." + file[-50:] if len(file) > 50 else file
                     lines.append(f"  {short_file:<55} {cumul:>10.2f}ms")
         
@@ -1273,30 +1030,20 @@ print(json.dumps({{
                 print(f"Deep Profiling: ENABLED (limit={limit})")
             print("=" * 70)
         
-        # Benchmark each path - use deep profiling methods when deep=True
+        benchmark_methods = {
+            "openai_sdk": self.benchmark_openai_sdk,
+            "praisonai_agent": self.benchmark_praisonai_agent,
+            "praisonai_cli": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=False),
+            "praisonai_cli_profile": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=True),
+            "praisonai_workflow_single": self.benchmark_praisonai_workflow_single,
+            "praisonai_workflow_multi": self.benchmark_praisonai_workflow_multi,
+            "praisonai_litellm": self.benchmark_praisonai_litellm,
+            "litellm_standalone": self.benchmark_litellm_standalone,
+        }
         if deep:
             # Deep profiling uses in-process methods for supported paths
-            benchmark_methods = {
-                "openai_sdk": lambda p, i, c: self.benchmark_openai_sdk_deep(p, i, c, limit=limit),
-                "praisonai_agent": lambda p, i, c: self.benchmark_praisonai_agent_deep(p, i, c, limit=limit),
-                "praisonai_cli": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=False),
-                "praisonai_cli_profile": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=True),
-                "praisonai_workflow_single": self.benchmark_praisonai_workflow_single,
-                "praisonai_workflow_multi": self.benchmark_praisonai_workflow_multi,
-                "praisonai_litellm": self.benchmark_praisonai_litellm,
-                "litellm_standalone": self.benchmark_litellm_standalone,
-            }
-        else:
-            benchmark_methods = {
-                "openai_sdk": self.benchmark_openai_sdk,
-                "praisonai_agent": self.benchmark_praisonai_agent,
-                "praisonai_cli": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=False),
-                "praisonai_cli_profile": lambda p, i, c: self.benchmark_praisonai_cli(p, i, c, with_profile=True),
-                "praisonai_workflow_single": self.benchmark_praisonai_workflow_single,
-                "praisonai_workflow_multi": self.benchmark_praisonai_workflow_multi,
-                "praisonai_litellm": self.benchmark_praisonai_litellm,
-                "litellm_standalone": self.benchmark_litellm_standalone,
-            }
+            benchmark_methods["openai_sdk"] = lambda p, i, c: self.benchmark_openai_sdk_deep(p, i, c, limit=limit)
+            benchmark_methods["praisonai_agent"] = lambda p, i, c: self.benchmark_praisonai_agent_deep(p, i, c, limit=limit)
         
         for path_name in paths:
             if path_name not in benchmark_methods:
@@ -1328,14 +1075,7 @@ print(json.dumps({{
                 except Exception as e:
                     if verbose:
                         print(f"ERROR: {e}")
-                    result.runs.append(BenchmarkRun(
-                        path_name=path_name,
-                        iteration=i + 1,
-                        is_cold=is_cold,
-                        timings=PhaseTimings(),
-                        success=False,
-                        error=str(e)
-                    ))
+                    result.runs.append(self._failed_run(path_name, i + 1, is_cold, str(e)))
             
             report.results[path_name] = result
         

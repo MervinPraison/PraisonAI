@@ -1,5 +1,6 @@
 import type { QuestionSpec, SystemOneResult } from './system-one';
 import { getChoice, systemOne } from './system-one';
+import { startWithoutHistory } from '../agent/run-scope';
 
 function hasOwnRoute(routes: Record<string, RouteTarget>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(routes, key);
@@ -70,11 +71,12 @@ export async function triagedStart(
     if (!createAgent) {
       throw new Error('createAgent required when route target is a model string');
     }
-    response = await createAgent(target).start(prompt);
+    response = await startWithoutHistory(createAgent(target), prompt);
   } else if (typeof target === 'function') {
     response = await target(decision);
   } else {
-    response = await target.start(prompt);
+    // One route may serve many callers: keep their requests apart.
+    response = await startWithoutHistory(target, prompt);
   }
   return { decision, route, response };
 }

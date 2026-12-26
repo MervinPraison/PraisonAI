@@ -474,12 +474,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             tool_call_id=tool_call_id,
         )
 
-        def _apply(session: SessionData) -> None:
-            session.messages.append(message)
-
-        return self._modify_session_locked(
-            session_id, _apply, error_label="add message to session"
-        )
+        return self._append_rows(session_id, [message], error_label="add message to session")
     
     def _load_extended_session(self, session_id: str, force_reload: bool = False) -> ExtendedSessionData:
         """Reuse parsed extended data only when its source bytes are unchanged."""

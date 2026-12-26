@@ -9,6 +9,7 @@ Follows the Agent() class patterns:
 """
 import logging
 import os
+from ..llm.speech import DEFAULT_SPEECH_MODEL, aspeech, default_speech_model, speech
 from ._media_agent_helpers import _MediaAgentHelpers
 import warnings
 from dataclasses import dataclass, field
@@ -74,7 +75,8 @@ class AudioAgent(_MediaAgentHelpers):
     - Speech-to-Text (STT): Transcribe audio to text
     
     TTS Providers:
-        - OpenAI: `openai/tts-1`, `openai/tts-1-hd`
+        - OpenAI: `openai/gpt-audio-1.5`
+          (`openai/tts-1` and `openai/tts-1-hd` retire January 6, 2027)
         - Azure: `azure/tts-1`
         - Gemini: `gemini/gemini-3.8-flash-tts`
         - Vertex AI: `vertex_ai/gemini-2.5-flash-preview-tts`
@@ -94,7 +96,7 @@ class AudioAgent(_MediaAgentHelpers):
         from praisonaiagents import AudioAgent
         
         # Text-to-Speech
-        agent = AudioAgent(llm="openai/tts-1")
+        agent = AudioAgent(llm="openai/gpt-audio-1.5")
         agent.speech("Hello world!", output="hello.mp3")
         
         # Speech-to-Text
@@ -105,7 +107,7 @@ class AudioAgent(_MediaAgentHelpers):
     """
     
     # Default models
-    DEFAULT_TTS_MODEL = "openai/tts-1"
+    DEFAULT_TTS_MODEL = DEFAULT_SPEECH_MODEL
     DEFAULT_STT_MODEL = "openai/gpt-transcribe"
     
     def __init__(
@@ -129,7 +131,7 @@ class AudioAgent(_MediaAgentHelpers):
         Args:
             name: Agent name for identification
             instructions: Optional instructions
-            llm: Model name (e.g., "openai/tts-1", "openai/gpt-transcribe")
+            llm: Model name (e.g., "openai/gpt-audio-1.5", "openai/gpt-transcribe")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -186,6 +188,12 @@ class AudioAgent(_MediaAgentHelpers):
     # Text-to-Speech (TTS)
     # ─────────────────────────────────────────────────────────────────────────
     
+    def _default_speech_model(self, kwargs: Dict[str, Any]) -> str:
+        api_base = kwargs.get("base_url") or kwargs.get("api_base") or self.base_url
+        return default_speech_model(
+            api_base, self.DEFAULT_TTS_MODEL, kwargs.get("custom_llm_provider")
+        )
+    
     def speech(
         self,
         text: str,
@@ -213,12 +221,12 @@ class AudioAgent(_MediaAgentHelpers):
             
         Example:
             ```python
-            agent = AudioAgent(llm="openai/tts-1")
+            agent = AudioAgent(llm="openai/gpt-audio-1.5")
             agent.speech("Hello world!", output="hello.mp3")
             ```
         """
         # Resolve model
-        model = model or self.llm or self.DEFAULT_TTS_MODEL
+        model = model or self.llm or self._default_speech_model(kwargs)
         
         # Build params
         params = self._get_model_params(model)
@@ -240,7 +248,7 @@ class AudioAgent(_MediaAgentHelpers):
         if self.verbose:
             self.console.print(f"[cyan]Generating speech with {model}...[/cyan]")
         
-        response = self.litellm.speech(**params)
+        response = speech(self.litellm, **params)
         
         if output:
             response.stream_to_file(Path(output))
@@ -260,7 +268,7 @@ class AudioAgent(_MediaAgentHelpers):
         **kwargs
     ) -> Any:
         """Async version of speech()."""
-        model = model or self.llm or self.DEFAULT_TTS_MODEL
+        model = model or self.llm or self._default_speech_model(kwargs)
         
         params = self._get_model_params(model)
         params["input"] = text
@@ -273,10 +281,12 @@ class AudioAgent(_MediaAgentHelpers):
             
         if response_format:
             params["response_format"] = response_format
+        elif self._audio_config.response_format != "mp3":
+            params["response_format"] = self._audio_config.response_format
         
         params.update(kwargs)
         
-        response = await self.litellm.aspeech(**params)
+        response = await aspeech(self.litellm, **params)
         
         if output:
             response.stream_to_file(Path(output))

@@ -16,6 +16,8 @@
  */
 
 import { getLogger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
+import { startWithoutHistory } from './run-scope';
 
 const logger = getLogger('praisonaiagents.agent.heartbeat');
 
@@ -84,9 +86,6 @@ const UNIT_MULTIPLIER: Record<string, number> = {
     m: 60, min: 60, minute: 60, minutes: 60,
     h: 3600, hr: 3600, hour: 3600, hours: 3600,
 };
-
-/** `setTimeout` cannot wait longer than this (2^31 - 1 ms, ~24.8 days). */
-const MAX_TIMEOUT_MS = 2147483647;
 
 /**
  * Convert a heartbeat schedule string to an interval in seconds.
@@ -241,10 +240,16 @@ export class Heartbeat {
             this._settleStopped();
             return;
         }
-        const delayMs = Math.min(this._intervalSeconds * 1000, MAX_TIMEOUT_MS);
+        this._wait(this._intervalSeconds * 1000);
+    }
+
+    /** Sleep until the next tick, in steps when it is further away than one timer can wait. */
+    private _wait(ms: number): void {
+        const delayMs = timerDelay(ms);
         const timer = setTimeout(() => {
             this._timer = null;
-            void this._loop();
+            if (ms > delayMs) this._wait(ms - delayMs);
+            else void this._loop();
         }, delayMs);
         // Never keep the process alive just for the next tick.
         if (typeof (timer as any).unref === 'function') {
@@ -273,7 +278,8 @@ export class Heartbeat {
     /** Execute one heartbeat tick — run the agent and return its result text. */
     private async _tick(): Promise<string> {
         const prompt = this.config.prompt || 'Run your scheduled check.';
-        const result = await this.agent.start(prompt);
+        // Each tick is a job of its own, not the next line of a conversation.
+        const result = await startWithoutHistory(this.agent, prompt);
         return result ? String(result) : '';
     }
 

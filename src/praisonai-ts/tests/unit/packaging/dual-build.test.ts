@@ -14,7 +14,8 @@
  *      construct an Agent — proving the entry works, not merely that it exists.
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
+import * as esbuild from 'esbuild';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -26,9 +27,7 @@ const ESM_ENTRY = path.join(ESM_DIR, 'index.js');
 
 function buildDist(): void {
   // Always rebuild both CJS and ESM so the suite validates the CURRENT sources
-  // and shim — never stale artifacts from an earlier revision. The ESM shim also
-  // repoints internal relative require() calls at the mirrored CJS dist/, so the
-  // CJS build must exist first (npm run build runs build:cjs then build:esm).
+  // and shim — never stale artifacts from an earlier revision.
   execFileSync('npm', ['run', 'build'], {
     cwd: PKG_ROOT,
     stdio: 'inherit',
@@ -61,7 +60,8 @@ describe('praisonai dual ESM+CJS packaging', () => {
   it('preserves dynamic import() in emitted ESM instead of downleveling to require()', () => {
     // Pick a representative module whose source uses `await import(`.
     // simple.ts (the Agent) uses lazy dynamic imports; its ESM output must keep them.
-    const simpleEsm = path.join(ESM_DIR, 'agent', 'simple.js');
+    // scripts/join-esm.js puts it in this file.
+    const simpleEsm = path.join(ESM_DIR, 'joined', 'agent.js');
     expect(fs.existsSync(simpleEsm)).toBe(true);
 
     const code = fs.readFileSync(simpleEsm, 'utf8');
@@ -78,30 +78,48 @@ describe('praisonai dual ESM+CJS packaging', () => {
   });
 
   it('rewrites relative specifiers to explicit .js paths for native ESM resolution', () => {
-    const files = walk(ESM_DIR).filter((f) => !f.endsWith('package.json'));
-    // Scan a bounded sample for speed; assert no bare extensionless relative
-    // import survives (Node's ESM resolver requires explicit extensions).
-    const offenders: string[] = [];
-    for (const file of files) {
-      const code = fs.readFileSync(file, 'utf8');
-      const badFrom = /(?:import|export)[\s\S]*?from\s*['"](\.[^'"]*?)(?<!\.js)(?<!\.json)(?<!\/index)['"]/.test(
-        code
-      );
-      // Only flag if it's a relative path with no extension at all.
-      const m = code.match(/from\s*['"](\.[^'"]+)['"]/g) || [];
-      for (const spec of m) {
-        const inner = spec.replace(/from\s*['"]/, '').replace(/['"]$/, '');
-        if (
-          (inner.startsWith('./') || inner.startsWith('../')) &&
-          !/\.[a-zA-Z0-9]+$/.test(inner)
-        ) {
-          offenders.push(`${path.relative(ESM_DIR, file)}: ${inner}`);
-        }
-      }
-      void badFrom;
-    }
+    // Statements only: a line of a comment starts with ' *' or '//'.
+    const offenders = walk(ESM_DIR).flatMap((file) =>
+      [...fs.readFileSync(file, 'utf8').matchAll(/^(?:import|export|\})(?:[^'"\n]*\bfrom)?\s*['"](\.[^'"]+)['"]/gm)]
+        .filter(([, spec]) => !/\.[a-zA-Z0-9]+$/.test(spec))
+        .map(([, spec]) => `${path.relative(ESM_DIR, file)}: ${spec}`)
+    );
     expect(offenders).toEqual([]);
   });
+
+  it('joins what an import loads, and keeps every module path, name and class name', () => {
+    const script = [
+      `import * as root from ${JSON.stringify(pathToFileURL(ESM_ENTRY).href)};`,
+      ...['agent/simple', 'tools/decorator', 'memory/file-memory', 'knowledge/adapters'].map((name, i) =>
+        `import * as m${i} from ${JSON.stringify(pathToFileURL(path.join(ESM_DIR, `${name}.js`)).href)};`),
+      // esbuild tells two things of one name apart as `loop2` or `_Agent`. No export may show that.
+      `const { createRequire } = await import('node:module');`,
+      `const cjs = createRequire(${JSON.stringify(ESM_ENTRY)})(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
+      `const bad = Object.keys(root).filter((k) => typeof root[k] === 'function' && root[k].name !== cjs[k].name);`,
+      `console.log(JSON.stringify([m0.Agent === root.Agent, m1.FunctionTool === root.FunctionTool, m2.FileMemory === root.FileMemory,`,
+      `  root.Agent.name, new root.HandoffError('x').constructor.name, bad, m3.listKnowledgeAdapters().sort()]));`,
+    ].join('\n');
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    expect(JSON.parse(out)).toEqual([
+      true, true, true, 'Agent', 'HandoffError', [], ['chroma', 'pinecone', 'qdrant', 'sqlite', 'weaviate'],
+    ]);
+    for (const file of ['agent.js', 'team.js', 'rest.js']) expect(fs.existsSync(path.join(ESM_DIR, 'joined', file))).toBe(true);
+  }, 60000);
+
+  it('loads for `require` only what is used, under every name', () => {
+    const script = [
+      `const own = () => Object.keys(require.cache).filter((file) => file.includes('dist')).length;`,
+      `const all = require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
+      `const first = own();`,
+      `const { createTool } = all;`,
+      `const one = own();`,
+      `const missing = Object.keys(all).filter((name) => all[name] === undefined);`,
+      `import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)}).then((esm) => console.log(JSON.stringify([first, one < 20, typeof createTool, missing,`,
+      `  Object.keys(esm).filter((name) => !(name in all)), Object.keys(all).filter((name) => !(name in esm)), all.Team === all.AgentTeam])));`,
+    ].join('\n');
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+    expect(JSON.parse(out)).toEqual([1, true, 'function', [], [], [], true]);
+  }, 60000);
 
   it('loads the ESM entry in native Node ESM and constructs an Agent', () => {
     // Run in a real child Node process so ts-jest cannot rewrite the dynamic
@@ -129,26 +147,163 @@ describe('praisonai dual ESM+CJS packaging', () => {
     expect(out).toContain('ESM_OK');
   }, 120000);
 
-  it('repoints internal relative require() at the CommonJS dist copy (not ESM)', () => {
-    // tsc leaves explicit require('./x') in ESM output. Under native ESM those
-    // would resolve to type:module siblings and throw ERR_REQUIRE_ESM on Node <22.
-    // The shim must repoint every internal relative require at the mirrored CJS
-    // file under dist/, i.e. the resolved target must live OUTSIDE dist/esm.
-    const files = walk(ESM_DIR);
-    const offenders: string[] = [];
-    for (const file of files) {
-      const code = fs.readFileSync(file, 'utf8');
-      const requires = code.match(/require\(\s*['"](\.[^'"]+)['"]\s*\)/g) || [];
-      for (const req of requires) {
-        const spec = req.replace(/^require\(\s*['"]/, '').replace(/['"]\s*\)$/, '');
-        const target = path.resolve(path.dirname(file), spec);
-        const rel = path.relative(ESM_DIR, target);
-        if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
-          offenders.push(`${path.relative(ESM_DIR, file)}: ${spec}`);
-        }
+  it('runs an Agent with `learn` in native Node ESM, where a folder cannot be imported', () => {
+    const script = [
+      `const { Agent } = await import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)});`,
+      `const body = { choices: [{ index: 0, message: { role: 'assistant', content: 'ANSWERED' }, finish_reason: 'stop' }] };`,
+      `const fetch = async () => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });`,
+      `const a = new Agent({ instructions: 'x', learn: true, stream: false, verbose: false, apiKey: 'test', fetch });`,
+      `console.log(await a.chat('hi'));`,
+    ].join('\n');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-learn-'));
+    fs.writeFileSync(path.join(dir, 'learn.mjs'), script);
+    const out = execFileSync(process.execPath, ['learn.mjs'], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dir },
+    });
+    expect(out).toContain('ANSWERED');
+  }, 120000);
+
+  it('runs a team in ESM without loading a second, CommonJS copy of the SDK', () => {
+    const script = [
+      `import { createRequire } from 'module';`,
+      `const { Agent, AgentTeam, VERSION } = await import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)});`,
+      `const { Task } = await import(${JSON.stringify(pathToFileURL(path.join(ESM_DIR, 'agent', 'types.js')).href)});`,
+      `const body = { choices: [{ index: 0, message: { role: 'assistant', content: 'ANSWERED' }, finish_reason: 'stop' }] };`,
+      `const fetch = async () => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });`,
+      `const options = { instructions: 'x', stream: false, verbose: false, apiKey: 'test', fetch };`,
+      `const task = new Task({ name: 't', description: 'd', agentConfig: options, config: { memory_config: {} } });`,
+      `const team = new AgentTeam({ agents: [new Agent(options)], tasks: [task, { description: 'plain' }], verbose: false,`,
+      `  autonomy: 'suggest', toolsRunOn: 'local' });`,
+      `const answers = await team.start();`,
+      `const cjs = Object.keys(createRequire(import.meta.url).cache).filter((f) => f.startsWith(${JSON.stringify(path.join(PKG_ROOT, 'dist'))}));`,
+      `process.stdout.write('\\n' + JSON.stringify({ cjs, answers, sameClass: task.agent instanceof Agent, memory: !!task.memory, VERSION }));`,
+    ].join('\n');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-team-'));
+    fs.writeFileSync(path.join(dir, 'team.mjs'), script);
+    const out = execFileSync(process.execPath, ['team.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir } });
+    const { version } = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+    expect(JSON.parse(out.trim().split('\n').pop()!)).toEqual({
+      cjs: [], answers: ['ANSWERED', 'ANSWERED'], sameClass: true, memory: true, VERSION: version,
+    });
+  }, 120000);
+
+  it('loads in ESM what must load synchronously: Express, a plugin file, a local tool', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-sync-'));
+    fs.mkdirSync(path.join(dir, 'plugins'));
+    fs.writeFileSync(path.join(dir, 'plugins', 'p.cjs'), "exports.plugin = new globalThis.PluginBase({ name: 'p', version: '1' });");
+    fs.writeFileSync(path.join(dir, 'tool.cjs'), "module.exports = { name: 'mine', execute: () => 1 };");
+    fs.writeFileSync(path.join(dir, 'sync.mjs'), [
+      `const { AgentOS, Plugin, PluginManager, registerLocalTool } = await import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)});`,
+      `globalThis.PluginBase = Plugin;`,
+      `const app = typeof new AgentOS({}).getApp().listen;`,
+      `const plugins = new PluginManager().loadFromDirectory('plugins');`,
+      `const tool = (await registerLocalTool('./tool.cjs')).name;`,
+      `console.log(JSON.stringify([app, plugins, tool]));`,
+    ].join('\n'));
+    const out = execFileSync(process.execPath, ['sync.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir } });
+    expect(JSON.parse(out)).toEqual(['function', 1, 'mine']);
+  }, 120000);
+
+  it('finds a package for ES modules only from CommonJS', () => {
+    const script = [
+      `const { validateToolInstall } = require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'registry', 'index.js'))});`,
+      `require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'tools.js'))}).registerBuiltinTools();`,
+      `validateToolInstall('bedrock-code-interpreter').then(({ installed }) => console.log(installed));`,
+    ].join('\n');
+    expect(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }).trim()).toBe('true');
+    const built = fs.readFileSync(path.join(PKG_ROOT, 'dist', 'tools', 'builtins', 'bedrock-agentcore.js'), 'utf8');
+    expect(built).toContain("import('bedrock-agentcore/code-interpreter')");
+  }, 60000);
+
+  describe('bundled by esbuild in an app without any optional package', () => {
+    let app: string;
+
+    beforeAll(() => {
+      app = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-bundle-'));
+      const modules = path.join(app, 'node_modules');
+      fs.mkdirSync(path.join(modules, 'praisonai'), { recursive: true });
+      fs.copyFileSync(path.join(PKG_ROOT, 'package.json'), path.join(modules, 'praisonai', 'package.json'));
+      fs.cpSync(path.join(PKG_ROOT, 'dist'), path.join(modules, 'praisonai', 'dist'), { recursive: true });
+      const { dependencies } = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+      for (const name of Object.keys(dependencies)) {
+        fs.mkdirSync(path.dirname(path.join(modules, name)), { recursive: true });
+        fs.symlinkSync(fs.realpathSync(path.join(PKG_ROOT, 'node_modules', name)), path.join(modules, name));
       }
+      // One extra that is installed: a bundler must still take it in.
+      fs.mkdirSync(path.join(modules, 'pg'));
+      fs.writeFileSync(path.join(modules, 'pg', 'index.js'),
+        "exports.Pool = class { query() { throw new Error('BUNDLED_PG'); } };");
+    });
+
+    afterAll(() => fs.rmSync(app, { recursive: true, force: true }));
+
+    const use = [
+      `const audio = new AudioAgent({ verbose: false, provider: 'deepgram' }).speak('hi').catch((e) => e.message);`,
+      `const pg = createPostgresTool({ connectionUrl: 'x' }).catch((e) => e.message);`,
+      `Promise.all([audio, pg]).then((seen) => console.log(JSON.stringify([VERSION, ...seen])));`,
+    ].join('\n');
+
+    it.each([
+      ['import', `import { AudioAgent, createPostgresTool, VERSION } from 'praisonai';\n${use}`],
+      ['require', `const { AudioAgent, createPostgresTool, VERSION } = require('praisonai');\n${use}`],
+    ])('%s: builds to CommonJS, starts, and names what to install', (name, code) => {
+      const entry = path.join(app, `${name}.js`);
+      const outfile = path.join(app, 'out', `${name}.cjs`);
+      fs.writeFileSync(entry, code);
+      esbuild.buildSync({ entryPoints: [entry], bundle: true, platform: 'node', format: 'cjs', outfile, logLevel: 'silent' });
+      fs.renameSync(path.join(app, 'node_modules'), path.join(app, 'gone'));
+      try {
+        const out = execFileSync(process.execPath, [outfile], { cwd: app, encoding: 'utf8', env: { ...process.env, HOME: app } });
+        const [version, audio, pg] = JSON.parse(out.trim().split('\n').pop()!);
+        expect(version).toMatch(/^\d+\.\d+\.\d+/);
+        expect(audio).toContain('npm install ai @ai-sdk/deepgram');
+        expect(pg).toContain('BUNDLED_PG');
+      } finally {
+        fs.renameSync(path.join(app, 'gone'), path.join(app, 'node_modules'));
+      }
+    }, 120000);
+  });
+
+  it('passes the cases of tests/runtimes in both module formats', () => {
+    // Here too, and not only from scripts/check-package.mjs: what they check, the source does not show.
+    const app = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-cases-'));
+    try {
+      fs.cpSync(path.join(PKG_ROOT, 'tests', 'runtimes'), app, { recursive: true });
+      fs.mkdirSync(path.join(app, 'node_modules'));
+      fs.symlinkSync(PKG_ROOT, path.join(app, 'node_modules', 'praisonai'));
+      const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+      const { status, stdout } = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'esm.mjs', 'commonjs.cjs'],
+        { cwd: app, encoding: 'utf8', env: { ...env, HOME: app } });
+      expect(stdout.match(/^not ok .*/gm) ?? []).toEqual([]);
+      expect(status).toBe(0);
+    } finally {
+      fs.rmSync(app, { recursive: true });
     }
-    expect(offenders).toEqual([]);
+  }, 120000);
+
+  it('an Agent does not take the installed AI SDK into a bundle', async () => {
+    // It could not use it there: the provider packages are looked up at run time.
+    const { metafile } = await esbuild.build({
+      stdin: { contents: `export { Agent } from './core.js';`, resolveDir: ESM_DIR },
+      // A minifier writes constants into `import()`, which takes the package in again.
+      minify: true,
+      bundle: true, platform: 'node', format: 'esm', write: false, metafile: true, logLevel: 'silent',
+    });
+    const files = Object.keys(metafile.inputs);
+    expect(files.some((file) => file.includes('node_modules/openai/'))).toBe(true);
+    expect(files.filter((file) => /node_modules\/(ai|@ai-sdk)\//.test(file))).toEqual([]);
+  });
+
+  it('leaves the AI SDK imports with a computed name to Node in a webpack or Next.js build', () => {
+    // Without the comment webpack puts "Cannot find module" in their place, and
+    // `llm: 'groq/...'` asks to install packages that are installed.
+    const files = fs.readdirSync(path.join(ESM_DIR, 'llm'), { recursive: true }) as string[];
+    const computed = files.filter((file) => file.endsWith('.js')).flatMap((file) =>
+      fs.readFileSync(path.join(ESM_DIR, 'llm', file), 'utf8').match(/(await|return) import\((?!['"]).*/g) ?? []);
+    expect(computed.length).toBeGreaterThan(3);
+    expect(computed.filter((line) => !line.includes('/* webpackIgnore: true */ /* turbopackIgnore: true */'))).toEqual([]);
   });
 
   it('resolves documented deep-import subpaths under native ESM', () => {
@@ -178,14 +333,14 @@ describe('praisonai dual ESM+CJS packaging', () => {
     expect(out).toContain('SUBPATHS_OK');
   }, 120000);
 
-  it('does not load the MCP SDK or the XML parser when the package is required', () => {
+  it('does not load the MCP SDK, the XML parser or axios when the package is required', () => {
     // These only serve MCP connections and arXiv search, and load on first use.
     // One static import on the root import path would quietly undo that.
     const script = [
       `require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
       'const heavy = Object.keys(require.cache).filter((k) =>',
       // Compare with forward slashes so the check also holds on Windows paths.
-      "  /node_modules\\/(@modelcontextprotocol\\/sdk|fast-xml-parser)\\//.test(k.split(String.fromCharCode(92)).join('/')));",
+      "  /node_modules\\/(@modelcontextprotocol\\/sdk|fast-xml-parser|axios)\\//.test(k.split(String.fromCharCode(92)).join('/')));",
       'process.stdout.write(JSON.stringify(heavy));',
     ].join('\n');
     const out = execFileSync(process.execPath, ['-e', script], { cwd: os.tmpdir(), encoding: 'utf8' });
@@ -194,58 +349,17 @@ describe('praisonai dual ESM+CJS packaging', () => {
     // The ESM build keeps them behind dynamic import() too.
     for (const rel of ['tools/mcp.js', 'tools/mcpSse.js', 'tools/mcpHttpStreaming.js', 'tools/arxivTools.js']) {
       const code = fs.readFileSync(path.join(ESM_DIR, rel), 'utf8');
-      expect(code).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+['"](@modelcontextprotocol\/sdk|fast-xml-parser)/m);
+      expect(code).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+['"](@modelcontextprotocol\/sdk|fast-xml-parser|axios)/m);
     }
   });
 });
 
 /**
  * The published `praisonai/mobile` entry must be buildable for the WebView floor
- * the mobile app declares (Android minSdkVersion 26 => Chrome 58).
- *
- * The shim's createRequire banner is a top-level await, which esbuild cannot
- * lower for chrome58 and refuses outright. Three files on the mobile graph used
- * to earn that banner through a bare require() inside otherwise lazy provider
- * loaders; the sources now import statically, so the built files need no
- * banner and the entry bundles at the floor. Both halves are asserted here
- * against the freshly built dist, because `npm test` runs in Node where a
- * top-level await is perfectly fine and nothing else would notice.
+ * the mobile app declares (Android minSdkVersion 26 => Chrome 58). `npm test`
+ * runs in Node, where nothing else would notice.
  */
-describe('praisonai/mobile entry has no top-level await on its graph', () => {
-  // The three built files that carried the banner (git log -S__praisonMod).
-  const MOBILE_GRAPH_FILES = [
-    'llm/backend-resolver.js',
-    'llm/providers/ai-sdk/index.js',
-    'llm/providers/registry.js',
-  ];
-
-  // Mechanical criterion, identical to:
-  //   grep -l "__praisonMod" dist/esm/llm/backend-resolver.js \
-  //     dist/esm/llm/providers/ai-sdk/index.js dist/esm/llm/providers/registry.js
-  // printing nothing. '__praisonMod' is the first binding of the banner; the
-  // second assertion is the banner-independent marker esm-shim-banner.test.ts
-  // uses, so a renamed banner still fails here.
-  it('emits the three former banner files with no createRequire banner', () => {
-    const bannered = MOBILE_GRAPH_FILES.filter((rel) => {
-      const code = fs.readFileSync(path.join(ESM_DIR, rel), 'utf8');
-      return code.includes('__praisonMod') || code.includes('const require =');
-    });
-    expect(bannered).toEqual([]);
-  });
-
-  it('has no bare require()/__dirname left in the sources the shim would banner', () => {
-    // The emit-time decision is needsCjsBanner() over the emitted JS; tsc's ESM
-    // emit neither adds nor removes require() calls, so the same detector over
-    // the TypeScript source is the build-independent form of the check above.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { needsCjsBanner } = require('../../../scripts/esm-shim.js');
-    const SRC = path.join(PKG_ROOT, 'src');
-    const offenders = MOBILE_GRAPH_FILES.map((rel) => rel.replace(/\.js$/, '.ts')).filter((rel) =>
-      needsCjsBanner(fs.readFileSync(path.join(SRC, rel), 'utf8'))
-    );
-    expect(offenders).toEqual([]);
-  });
-
+describe('praisonai/mobile entry', () => {
   it('bundles dist/esm/mobile.js for chrome58 (scripts/webview-gate.mjs floor check)', () => {
     // The gate owns the esbuild configuration (browser platform, bare specifiers
     // external) and the floor target; run it rather than restate it. It exits

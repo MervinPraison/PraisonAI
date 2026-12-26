@@ -42,6 +42,22 @@ _PLACE = (
 )
 _CASE_SENSITIVE = ("name", "location")
 
+
+def _to_period(head: str, word: str = "", optional: str = "") -> str:
+    """Pattern for ``head [word] [optional] <text up to a period or the end>``.
+
+    Text that reaches a line break instead is no fact, nor is any later phrase on
+    that line except one that continues on the next line. The match then runs up to
+    there with an empty group, which is skipped, so a long line is read only once.
+    """
+    follows = word or optional
+    follows = rf"(?:[^\S\n]+(?:{follows}))?" if follows else ""
+    word = rf"(?:{word})\s+(?!\s)" if word else ""
+    if optional:
+        optional = rf"(?:(?:{optional})\s*(?!\s)|(?!(?:{optional})[^\S\n]+(?:\.|$)))"
+    return rf"{head}\s+(?!\s){word}(?:{optional}(.+?)(?:\.|$)|.*?(?=\n|{head}{follows}[^\S\n]*\n))"
+
+
 class AutoMemoryExtractor:
     """
     Automatically extracts memorable content from conversations.
@@ -75,13 +91,16 @@ class AutoMemoryExtractor:
         ],
         # Preference patterns
         "preference": [
-            r"i (?:prefer|like|love|enjoy|use)\s+(.+?)(?:\.|$)",
-            r"(?:my favorite|i always use)\s+(.+?)(?:\.|$)",
+            _to_period("i (?:prefer|like|love|enjoy|use)"),
+            _to_period("(?:my favorite|i always use)"),
         ],
         # Role/job patterns
         "role": [
-            r"i (?:am|work as|'m)\s+(?:a|an)\s+([a-z\s]+?)(?:\.|,|$)",
-            r"(?:my job|my role|i do)\s+(?:is|as)?\s*(.+?)(?:\.|$)",
+            # Words that end in another character are taken with an empty group,
+            # up to a possible "i 'm", so they are read only once.
+            r"i (?:am|work as|'m)\s+(?:a|an)\s+(?!\s)"
+            r"(?:([a-z\s]+?)(?:\.|,|$)|[a-z\s]*?(?=i 'm|[^a-z\s]))",
+            _to_period("(?:my job|my role|i do)", optional="is|as"),
         ],
         # Location patterns. Not "I work in ...": that can be IT as well as Berlin.
         "location": [
@@ -90,13 +109,13 @@ class AutoMemoryExtractor:
         ],
         # Project/task patterns
         "project": [
-            r"(?:working on|building|developing|creating)\s+(?:a|an|the)?\s*(.+?)(?:\.|$)",
-            r"(?:my project|the project)\s+(?:is|called)?\s*(.+?)(?:\.|$)",
+            _to_period("(?:working on|building|developing|creating)", optional="a|an|the"),
+            _to_period("(?:my project|the project)", optional="is|called"),
         ],
         # Technology preferences
         "technology": [
             r"(?:using|use|prefer)\s+(Python|JavaScript|TypeScript|Go|Rust|Java|C\+\+|Ruby|PHP)",
-            r"(?:framework|library|tool)(?:s)?\s+(?:like|such as|including)\s+(.+?)(?:\.|$)",
+            _to_period("(?:framework|library|tool)s?", word="like|such as|including"),
         ],
     }
     
@@ -148,6 +167,7 @@ class AutoMemoryExtractor:
             List of extracted memories with type, content, and importance
         """
         memories = []
+        seen = set()
         
         # Fast pattern-based extraction
         for category, patterns in self._compiled_patterns.items():
@@ -174,7 +194,8 @@ class AutoMemoryExtractor:
                     }
                     
                     # Avoid duplicates
-                    if not any(m["content"].lower() == match.lower() for m in memories):
+                    if match.lower() not in seen:
+                        seen.add(match.lower())
                         memories.append(memory)
         
         # Optional LLM enhancement

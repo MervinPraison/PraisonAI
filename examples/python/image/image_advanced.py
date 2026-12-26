@@ -1,18 +1,15 @@
 # praisonai: skip=true
 from praisonaiagents import ImageAgent
 
-agent = ImageAgent(llm="openai/dall-e-3", style="vivid")
+agent = ImageAgent(llm="openai/gpt-image-2.5-flare")
 
 # Generate with options
-result = agent.generate("A futuristic city", size="1792x1024", quality="hd")
-print(result.data[0].url)
+agent.generate("A futuristic city", size="1536x1024", quality="high").save("city.png")
 
-# Edit image (dall-e-2 only)
-agent2 = ImageAgent(llm="openai/dall-e-2")
-edited = agent2.edit("photo.png", "Add a rainbow")
-print(edited.data[0].url)
+# Edit image
+agent.edit("photo.png", "Add a rainbow").save("edited.png")
 
 # Generate variations
-variations = agent2.variation("photo.png", n=3)
-for img in variations.data:
-    print(img.url)
+variations = agent.variation("photo.png", n=3)
+for i in range(len(variations.images)):
+    variations.save(f"variation-{i}.png", index=i)

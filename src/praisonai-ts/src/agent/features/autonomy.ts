@@ -3,20 +3,24 @@
  * `AutonomyConfig`, `AUTONOMY_PRESETS`, `DoomLoopTracker`, and the
  * autonomy-to-approval bridge in `agent/agent.py`).
  *
- * Two observable behaviours are ported:
+ * Three observable behaviours are ported:
  *
  * 1. The autonomy *level* decides which tool calls need a human. Python
- *    bridges `full_auto` to an auto-approve backend; here the level shapes
- *    the agent's {@link ApprovalManager}: `full_auto` approves everything,
+ *    bridges `full_auto` to an auto-approve backend; here the level goes with
+ *    each question to the `ApprovalManager`: `full_auto` approves everything,
  *    `auto_edit` approves read/edit style tools and prompts for the rest,
  *    `suggest` prompts for every call.
  * 2. A {@link DoomLoopTracker} spots the model calling the same tool with
  *    the same arguments over and over (or failing repeatedly) and, instead
  *    of burning the iteration budget, feeds a recovery instruction back to
  *    the model -- escalating to an abort when it keeps looping.
+ * 3. The *mode* decides whether `start()` is one turn (`caller`) or repeats
+ *    until the task is done (`iterative`, the default of `full_auto`): see
+ *    `agent/autonomous-run.ts`.
  */
 
-import type { ApprovalManager } from '../../ai/tool-approval';
+import { notYetHonoured, unknownFields, warnUnknownFields } from '../../utils/parity-notice';
+import type { CommandCheck, FileCheck } from './verification';
 
 export type AutonomyLevel = 'suggest' | 'auto_edit' | 'full_auto';
 export type AutonomyMode = 'caller' | 'iterative';
@@ -30,20 +34,60 @@ export const AUTONOMY_PRESETS: Readonly<Record<string, { level: AutonomyLevel }>
   full_auto: { level: 'full_auto' },
 });
 
+/** What a {@link VerificationHook} found. `false` alone means that the check failed. */
+export interface VerificationResult {
+  success: boolean;
+  output?: string;
+  error?: string | null;
+  details?: Record<string, unknown>;
+}
+
+/** A check that must pass before an autonomous run may end as done (Python `VerificationHook`). */
+export interface VerificationHook {
+  name: string;
+  /** `false`: a failure is reported, but does not keep the run going (default: true). */
+  blocking?: boolean;
+  /** `signal` aborts with the run. */
+  run(context?: { signal?: AbortSignal }): VerificationResult | boolean | Promise<VerificationResult | boolean>;
+}
+
 /** Resolved settings (Python `AutonomyConfig`; snake_case keys are accepted on input). */
 export interface AutonomyConfig {
   enabled: boolean;
   level: AutonomyLevel;
   /** Python: `None` = smart default (`suggest`/`auto_edit` -> caller, `full_auto` -> iterative). */
   mode: AutonomyMode;
+  /** Most turns of an autonomous run, and most tool rounds of one turn (default 20). */
   maxIterations: number;
   doomLoopThreshold: number;
   autoEscalate: boolean;
+  /** Log every turn of an autonomous run. */
   observe: boolean;
+  /** The run is done only once the answer contains `<promise>TEXT</promise>`. */
   completionPromise?: string;
+  /** Forget the conversation after every turn of an autonomous run. */
   clearContext: boolean;
+  /** Checks that must pass before an autonomous run may end as done. */
+  verificationHooks: VerificationHook[];
+  /** The same, as data: `{ command: 'npm test' }` or `{ file: 'CHANGELOG.md', contains: '1.2' }`. */
+  verification: ReadonlyArray<CommandCheck | FileCheck>;
+  /** Most USD one autonomous run may spend. */
+  maxBudgetUsd?: number;
+  /** Most tokens one autonomous run may use, prompt and answer together. */
+  maxTokens?: number;
+  /** Whether a run stopped by its budget reports itself as `paused` or `stopped`. */
+  budgetAction: 'pause' | 'stop';
   /** Python `effective_track_changes`: defaults to true for `full_auto`. */
   trackChanges: boolean;
+  /** Save the files of the project before and after each run, for `agent.undo()`, `redo()` and `diff()`. Off by default: it reads every file. */
+  snapshot: boolean;
+  /**
+   * Where the saved files are kept until the process ends. Default: the system's folder for temporary files.
+   * What a process leaves behind that was stopped by a signal (Ctrl-C) is removed by the next one that saves files there.
+   */
+  snapshotDir?: string;
+  /** Added to the tools of the agent. */
+  defaultTools: readonly unknown[];
   /** Extra keys from a dict input are preserved (Python keeps them on `autonomy_config`). */
   extra: Record<string, unknown>;
 }
@@ -63,17 +107,30 @@ const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.is
 const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
 const isString = (v: unknown): v is string => typeof v === 'string';
 
-const KNOWN_KEYS = new Set([
-  'enabled', 'level', 'mode', 'maxIterations', 'max_iterations', 'doomLoopThreshold', 'doom_loop_threshold',
-  'autoEscalate', 'auto_escalate', 'observe', 'completionPromise', 'completion_promise', 'clearContext',
-  'clear_context', 'trackChanges', 'track_changes',
-]);
+const FIELDS = [
+  'enabled', 'level', 'mode', 'maxIterations', 'doomLoopThreshold', 'autoEscalate', 'observe', 'completionPromise', 'clearContext',
+  'snapshot', 'snapshotDir', 'trackChanges', 'verificationHooks', 'verification', 'maxBudgetUsd', 'maxTokens', 'budgetAction', 'defaultTools',
+];
+
+/** Options of Python's `AutonomyConfig` that do nothing here, and what to use instead. */
+const NO_EFFECT: Readonly<Record<string, string>> = {
+  trackChanges: 'Use snapshot: true, then agent.diff() and agent.undo().',
+  track_changes: 'Use snapshot: true, then agent.diff() and agent.undo().',
+  sandbox: 'Python does not read it either; use the sandbox option of the agent.',
+};
+
+/** A cap of Python's `AutonomyConfig`: unset, or a number from 0 up. */
+function cap(raw: Record<string, unknown>, camel: string, snake: string): number | undefined {
+  const value = raw[camel] ?? raw[snake];
+  if (value === undefined || value === null) return undefined;
+  if (!isNumber(value) || value < 0) throw new Error(`Invalid autonomy ${camel}: ${String(value)}. It must be a number from 0 up.`);
+  return value;
+}
 
 /**
  * Resolve the constructor option. `true` -> level `suggest`; a preset name
- * selects the level; an unknown preset name disables autonomy (Python does
- * the same, silently -- the caller is told via the returned `undefined` and
- * a warning from the Agent); an object supplies fields.
+ * selects the level, and an unknown one throws, as in Python: the agent would
+ * otherwise run every tool without asking; an object supplies fields.
  */
 export function resolveAutonomy(
   input: boolean | string | Record<string, unknown> | undefined | null
@@ -82,8 +139,8 @@ export function resolveAutonomy(
   let raw: Record<string, unknown>;
   if (input === true) raw = {};
   else if (typeof input === 'string') {
-    const preset = AUTONOMY_PRESETS[input.trim().toLowerCase()];
-    if (!preset) return undefined;
+    const preset = AUTONOMY_PRESETS[input.trim().toLowerCase().replace(/-/g, '_')];
+    if (!preset) throw new Error(`Invalid autonomy "${input}". Use true, a settings object or one of: ${Object.keys(AUTONOMY_PRESETS).join(', ')}`);
     raw = { level: preset.level };
   } else raw = input;
 
@@ -96,8 +153,18 @@ export function resolveAutonomy(
   if (modeRaw !== undefined && modeRaw !== 'caller' && modeRaw !== 'iterative') {
     throw new Error(`Invalid autonomy mode "${modeRaw}". Valid modes: caller, iterative`);
   }
-  const extra: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) if (!KNOWN_KEYS.has(k)) extra[k] = v;
+  const budgetAction = raw.budgetAction ?? raw.budget_action ?? 'pause';
+  if (budgetAction !== 'pause' && budgetAction !== 'stop') {
+    throw new Error(`Invalid autonomy budgetAction "${String(budgetAction)}". Valid actions: pause, stop`);
+  }
+  const extra = unknownFields(raw, FIELDS);
+  const works = (name: string) => !(name in NO_EFFECT);
+  warnUnknownFields('autonomy', Object.fromEntries(Object.entries(raw).filter(([key]) => works(key))), FIELDS.filter(works));
+  for (const [key, hint] of Object.entries(NO_EFFECT)) if (raw[key]) notYetHonoured('Agent', `autonomy.${key}`, hint);
+  const verification = (raw.verification ?? []) as Array<CommandCheck | FileCheck>;
+  if (!Array.isArray(verification) || verification.some((entry) => !entry || !('command' in entry || 'file' in entry))) {
+    throw new Error("Invalid autonomy verification: a list of { command: '...' } or { file: '...' } is needed.");
+  }
   return {
     enabled: pick<boolean>(raw, 'enabled', 'enabled', isBoolean) ?? true,
     level,
@@ -109,6 +176,14 @@ export function resolveAutonomy(
     completionPromise: pick<string>(raw, 'completionPromise', 'completion_promise', isString),
     clearContext: pick<boolean>(raw, 'clearContext', 'clear_context', isBoolean) ?? false,
     trackChanges: pick<boolean>(raw, 'trackChanges', 'track_changes', isBoolean) ?? level === 'full_auto',
+    snapshot: pick<boolean>(raw, 'snapshot', 'snapshot', isBoolean) ?? false,
+    snapshotDir: pick<string>(raw, 'snapshotDir', 'snapshot_dir', isString),
+    verificationHooks: [...((raw.verificationHooks ?? raw.verification_hooks ?? []) as VerificationHook[])],
+    verification,
+    defaultTools: [...((raw.defaultTools ?? raw.default_tools ?? []) as unknown[])],
+    maxBudgetUsd: cap(raw, 'maxBudgetUsd', 'max_budget_usd'),
+    maxTokens: cap(raw, 'maxTokens', 'max_tokens'),
+    budgetAction,
     extra,
   };
 }
@@ -132,17 +207,14 @@ export function isAutoApprovedByLevel(level: AutonomyLevel, toolName: string): b
   return false;
 }
 
-/**
- * Shape an approval manager to the level: `full_auto` auto-approves every
- * call, `auto_edit` auto-approves read/edit tools, `suggest` adds nothing so
- * every call reaches the manager's prompt.
- */
-export function applyAutonomyToApproval(config: AutonomyConfig, manager: ApprovalManager): void {
-  if (config.level === 'full_auto') {
-    manager.addAutoApprove(/.*/);
-  } else if (config.level === 'auto_edit') {
-    manager.addAutoApprove(AUTO_EDIT_TOOL_PATTERN);
-  }
+/** The same for one call: `auto_edit` still asks before a file of keys is read, or moved to another name. */
+export async function levelApproves(level: AutonomyLevel, { name, args }: { name: string; args: Record<string, any> }): Promise<boolean> {
+  if (level === 'full_auto' || !isAutoApprovedByLevel(level, name)) return level === 'full_auto';
+  const files = name === 'read_file' ? [args.filepath] : name === 'grep' ? [args.path]
+    : name === 'apply_patch' ? [...String(args.patch).matchAll(/^\*\*\* Move File:\s*(.*?)\s+->/gm)].map((move) => move[1]) : [];
+  if (!files.some(Boolean)) return true;
+  const { isSecretFile } = await import('../../tools/local/secret-files');
+  return !files.some((file) => typeof file === 'string' && isSecretFile(file));
 }
 
 export type DoomLoopRecovery = 'continue' | 'retry_different' | 'escalate_model' | 'request_help' | 'abort';
@@ -154,7 +226,7 @@ export type DoomLoopRecovery = 'continue' | 'retry_different' | 'escalate_model'
  * nested argument (e.g. `opts.recursive`) would collide. This recurses so the
  * full argument shape contributes to the key.
  */
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
   const entries = Object.keys(value as Record<string, unknown>).sort()
@@ -178,10 +250,17 @@ export class DoomLoopTracker {
   readonly threshold: number;
   private actions: RecordedAction[] = [];
   private responses: string[] = [];
-  private recoveryAttempts = 0;
+  private recovery = { attempts: 0 };
 
   constructor(threshold: number = 3) {
     this.threshold = Math.max(1, Math.floor(threshold));
+  }
+
+  /** A tracker for one turn: with actions of its own, so that turns may overlap, and the same escalation count. */
+  forTurn(): DoomLoopTracker {
+    const tracker = new DoomLoopTracker(this.threshold);
+    tracker.recovery = this.recovery;
+    return tracker;
   }
 
   static actionKey(name: string, args: unknown): string {
@@ -230,10 +309,10 @@ export class DoomLoopTracker {
 
   getRecoveryAction(): DoomLoopRecovery {
     if (!this.isDoomLoop()) return 'continue';
-    this.recoveryAttempts++;
-    if (this.recoveryAttempts <= 1) return 'retry_different';
-    if (this.recoveryAttempts <= 2) return 'escalate_model';
-    if (this.recoveryAttempts <= 3) return 'request_help';
+    this.recovery.attempts++;
+    if (this.recovery.attempts <= 1) return 'retry_different';
+    if (this.recovery.attempts <= 2) return 'escalate_model';
+    if (this.recovery.attempts <= 3) return 'request_help';
     return 'abort';
   }
 
@@ -245,7 +324,7 @@ export class DoomLoopTracker {
 
   reset(): void {
     this.clearActions();
-    this.recoveryAttempts = 0;
+    this.recovery.attempts = 0;
   }
 }
 

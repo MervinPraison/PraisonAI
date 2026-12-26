@@ -196,7 +196,7 @@ def example_env_config():
     import os
     
     # Set environment variables (usually done in shell or .env file)
-    os.environ["FAST_CONTEXT_MODEL"] = "gpt-4o-mini"
+    os.environ["FAST_CONTEXT_MODEL"] = "gpt-6-luna"
     os.environ["FAST_CONTEXT_MAX_TURNS"] = "4"
     os.environ["FAST_CONTEXT_PARALLELISM"] = "8"
     os.environ["FAST_CONTEXT_TIMEOUT"] = "30.0"

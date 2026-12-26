@@ -7,7 +7,7 @@ Usage: praisonai "prompt" --mcp "npx -y @modelcontextprotocol/server-filesystem 
 
 import os
 import shlex
-from typing import Any, Dict, Tuple, List
+from typing import Any, Dict, List, Optional, Tuple
 from .base import FlagHandler
 
 # Executables allowed as MCP server commands from the CLI. This list and the
@@ -28,6 +28,9 @@ ALLOWED_MCP_COMMANDS = {
 
 # Per-executable argument flags that enable arbitrary inline code execution
 # and must be rejected to prevent command-injection via MCP command strings.
+# For python and node only the arguments up to the program (a script or python's
+# "-m") are examined: later ones belong to the server. For deno, bun and
+# "node inspect", which take a subcommand, all arguments are examined.
 _INLINE_EXEC_ARGS = {
     "python":  {"-c", "--command"},
     "python3": {"-c", "--command"},
@@ -35,6 +38,36 @@ _INLINE_EXEC_ARGS = {
     "deno":    {"-e", "--eval", "eval"},
     "bun":     {"-e", "--eval", "eval"},
 }
+
+
+def _inline_code_option(program: str, args: List[str]) -> Optional[str]:
+    """Return the interpreter option in ``args`` that carries code, or ``None``.
+
+    An argument that may be the value of the option before it does not end the
+    interpreter's options, so ``node --enable-source-maps server.js -p 3000``
+    still reports ``-p``.
+    """
+    forbidden = _INLINE_EXEC_ARGS.get(program, ())
+    is_python = program in ("python", "python3")
+    # "node inspect" is a subcommand: options of node can follow it.
+    options_end = is_python or (program == "node" and "inspect" not in args)
+    previous = ""
+    for arg in args:
+        if arg in forbidden:
+            return arg
+        if options_end:
+            if arg == "--":
+                # The program comes next; an option there is still examined.
+                previous = ""
+                continue
+            if is_python and arg == "-m":
+                # Python's -W and -X take the next argument, whatever it is.
+                if not (previous.startswith("-") and previous.endswith(("W", "X"))):
+                    return None
+            elif not arg.startswith("-") and not previous.startswith("-"):
+                return None
+        previous = arg
+    return None
 
 
 class MCPHandler(FlagHandler):
@@ -104,14 +137,12 @@ class MCPHandler(FlagHandler):
         for suffix in (".exe", ".cmd"):
             if base_key.endswith(suffix):
                 base_key = base_key[: -len(suffix)]
-        forbidden = _INLINE_EXEC_ARGS.get(base_key)
-        if forbidden:
-            for arg in args:
-                if arg in forbidden:
-                    raise ValueError(
-                        f"Argument '{arg}' is not allowed for '{basename}' "
-                        "(inline code execution is blocked in MCP commands)."
-                    )
+        option = _inline_code_option(base_key, args)
+        if option is not None:
+            raise ValueError(
+                f"Argument '{option}' is not allowed for '{basename}' "
+                "(inline code execution is blocked in MCP commands)."
+            )
 
     def parse_mcp_command(self, command: str, env_vars: str = None) -> Tuple[str, List[str], Dict[str, str]]:
         """

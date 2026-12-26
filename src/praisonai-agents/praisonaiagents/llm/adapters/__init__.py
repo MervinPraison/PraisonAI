@@ -397,12 +397,10 @@ class DefaultAdapter:
 
         This is the union of five inline copies that had drifted apart in llm.py:
         it uses the fuller error sentence, reports a list-of-errors result as an
-        error rather than dumping it as data, and guards json.dumps so a tool
-        returning a set or a datetime does not crash the turn.
+        error rather than dumping it as data, and leaves the encoding to the
+        serializer shared with the native loops.
         """
-        if tool_result is None:
-            content = "Function returned an empty output"
-        elif isinstance(tool_result, dict) and 'error' in tool_result:
+        if isinstance(tool_result, dict) and 'error' in tool_result:
             content = (f"Error: {tool_result.get('error', 'Unknown error')}. "
                        "Please inform the user that the operation could not be completed.")
         elif (isinstance(tool_result, list) and tool_result
@@ -410,10 +408,8 @@ class DefaultAdapter:
             content = (f"Error: {tool_result[0].get('error', 'Unknown error')}. "
                        "Please inform the user that the operation could not be completed.")
         else:
-            try:
-                content = json.dumps(tool_result)
-            except (TypeError, ValueError):
-                content = str(tool_result)
+            from ...tools.result_encoding import serialize_tool_result
+            content = serialize_tool_result(tool_result)
         return {
             "role": "tool",
             "tool_call_id": tool_call_id if tool_call_id is not None else f"call_{function_name}",
@@ -529,6 +525,11 @@ Be apologetic and suggest alternatives if possible. Do NOT repeat the raw error 
 Give a natural, conversational response."""
             }
 
+        try:
+            json.dumps(tool_result)
+        except (TypeError, ValueError, RecursionError):
+            from ...tools.result_encoding import serialize_tool_result
+            tool_result = serialize_tool_result(tool_result)
         return {
             "role": "user",
             "content": f"""Tool execution complete.

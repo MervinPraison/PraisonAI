@@ -1,19 +1,16 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
-use async_trait::async_trait;
 use serde_json::{Map, Value};
 
-use super::driver::{Driver, Fallback, Wire};
+use super::driver::{impl_provider, Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
 use super::noted::without_ours;
 use super::output::instruction;
-use super::reply::{read_reply, StreamedReply};
+use super::reply::{read_reply, refused, StreamedReply};
 use super::strict::is_strict;
-use super::{
-    text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message, OutputSchema,
-};
-use crate::error::{self, LlmErrorKind, LlmFailure};
+use super::{LlmConfig, LlmRequest, LlmResponse, Message, OutputSchema};
+use crate::error::LlmFailure;
 use crate::tools::ToolDefinition;
 
 /// OpenAI-compatible LLM provider
@@ -34,6 +31,7 @@ const FALLBACKS: &[Fallback] = &[
         signs: &["stream_options", "include_usage"],
         change: |_, body| body.remove("stream_options").is_some(),
     },
+    NO_STREAMING,
     NO_TEMPERATURE,
     // The same limit under its newer name.
     Fallback {
@@ -50,10 +48,28 @@ const FALLBACKS: &[Fallback] = &[
 ];
 
 /// Claude 4.7 and later, and OpenAI's reasoning models. A temperature that the
-/// caller chose is never dropped silently.
+/// caller chose is never dropped silently: see [`warn_if_temperature_is_ignored`].
 pub(super) const NO_TEMPERATURE: Fallback = Fallback {
     signs: &["temperature"],
     change: |config, body| !config.has_custom_temperature() && body.remove("temperature").is_some(),
+};
+
+/// OpenAI streams some models only for organizations that it has verified, and
+/// some gateways cannot stream. The whole reply then comes as one event.
+pub(super) const NO_STREAMING: Fallback = Fallback {
+    signs: &[
+        "to stream this model",
+        "'stream' does not support",
+        "does not support streaming",
+        "doesn't support streaming",
+        "in streaming mode",
+        "streaming is not supported",
+        "Streaming is not supported",
+    ],
+    change: |_, body| {
+        body.remove("stream_options");
+        body.remove("stream").is_some()
+    },
 };
 
 /// Models and servers without structured outputs, or without them beside tools,
@@ -102,13 +118,10 @@ pub(super) fn json_schema(
     at_openai: bool,
 ) -> Result<Option<Value>, LlmFailure> {
     if !output.has_valid_name() {
-        return Err(LlmFailure::new(
-            LlmErrorKind::InvalidRequest,
-            format!(
-                "the output schema name {:?} must be 1 to 64 ASCII letters, digits, `_` or `-`",
-                output.name
-            ),
-        ));
+        return Err(refused(format!(
+            "the output schema name {:?} must be 1 to 64 ASCII letters, digits, `_` or `-`",
+            output.name
+        )));
     }
     let schema = &output.schema;
     let is_object = schema.get("type").is_some_and(|kind| kind == "object");
@@ -156,6 +169,7 @@ fn add_instruction(body: &mut Map<String, Value>, text: &str) {
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 
@@ -168,7 +182,7 @@ impl OpenAiProvider {
     ///
     /// Reasoning models (the `gpt-5`, `gpt-6`, `o1`, `o3` and `o4` families, but not
     /// `gpt-5-chat`) use `max_completion_tokens` instead of `max_tokens` and reject
-    /// `temperature` unless `gpt-6-luna` is run with `reasoning_effort = "none"`.
+    /// `temperature`, except from GPT-5.1 on with `reasoning_effort = "none"`.
     pub fn build_request_body(
         &self,
         messages: &[Message],
@@ -182,6 +196,8 @@ impl OpenAiProvider {
 struct Family {
     is_luna: bool,
     is_reasoning: bool,
+    /// Whether it accepts the effort "none", which turns reasoning off.
+    can_stop_reasoning: bool,
     /// Known not to reason. For an unknown model both are false.
     never_reasons: bool,
 }
@@ -197,6 +213,8 @@ impl Family {
         Self {
             is_luna: in_family(bare, "gpt-6-luna"),
             is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"]) && !never_reasons,
+            // Not `gpt-5` itself, `gpt-5-mini` and so on.
+            can_stop_reasoning: bare.starts_with("gpt-5.") || in_family(bare, "gpt-6"),
             never_reasons,
         }
     }
@@ -207,8 +225,30 @@ pub(super) fn never_reasons(model: &str) -> bool {
     Family::of(model).never_reasons
 }
 
-/// The effort and the temperature to send. Reasoning models take no temperature,
-/// except for `gpt-6-luna` when it does not reason.
+/// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
+/// Reasoning models take one only with the effort "none", which GPT-5.1 and later
+/// know. `gpt-6-luna` gets it by itself for a temperature, unless an effort is set.
+pub(super) fn takes_temperature(config: &LlmConfig) -> bool {
+    let family = Family::of(&config.model);
+    match config.reasoning_effort.as_deref() {
+        Some("none") => !family.is_reasoning || family.can_stop_reasoning,
+        None => !family.is_reasoning || family.is_luna,
+        Some(_) => !family.is_reasoning,
+    }
+}
+
+/// Say once per provider that the temperature of the caller has no effect.
+pub(super) fn warn_if_temperature_is_ignored(config: &LlmConfig) {
+    if config.has_custom_temperature() && !takes_temperature(config) {
+        tracing::warn!(
+            model = config.model,
+            "the temperature {} has no effect, because this model takes none while it reasons",
+            config.temperature
+        );
+    }
+}
+
+/// The effort and the temperature to send, see [`takes_temperature`].
 ///
 /// `must_not_reason`: the API would refuse the rest of this request otherwise.
 pub(super) fn effort_and_temperature(
@@ -219,9 +259,9 @@ pub(super) fn effort_and_temperature(
     let custom = config.has_custom_temperature();
     let effort = config.reasoning_effort.as_deref();
     let effort = effort.or((family.is_luna && (must_not_reason || custom)).then_some("none"));
-    let takes_temperature =
-        !family.is_reasoning || (family.is_luna && custom && effort == Some("none"));
-    (effort, takes_temperature.then_some(config.temperature))
+    // The default temperature is only for models that do not reason.
+    let sends_temperature = takes_temperature(config) && (custom || !family.is_reasoning);
+    (effort, sends_temperature.then_some(config.temperature))
 }
 
 /// The name of the model for whoever gets the request. OpenAI itself wants it
@@ -236,15 +276,12 @@ pub(super) fn wire_model<'a>(
     }
     let model = model.strip_prefix("openai/").unwrap_or(model);
     if let Some((provider, _)) = model.split_once('/') {
-        return Err(LlmFailure::new(
-            LlmErrorKind::InvalidRequest,
-            format!(
-                "model {model:?} names the provider {provider:?}, but requests go to \
-                 OpenAI ({}). Set base_url to a server that offers this model, or use \
-                 an OpenAI model name",
-                endpoint.host()
-            ),
-        ));
+        return Err(refused(format!(
+            "model {model:?} names the provider {provider:?}, but requests go to \
+             OpenAI ({}). Set base_url to a server that offers this model, or use \
+             an OpenAI model name",
+            endpoint.host()
+        )));
     }
     Ok(model)
 }
@@ -317,7 +354,7 @@ pub(super) fn wire_schema(schema: &Value) -> Value {
 
 /// Whether `model` is `family` or a variant of it: `o1` covers `o1-mini` and
 /// `o1:free`, but not `o100`.
-fn in_family(model: &str, family: &str) -> bool {
+pub(super) fn in_family(model: &str, family: &str) -> bool {
     model
         .strip_prefix(family)
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
@@ -381,64 +418,19 @@ impl Wire for ChatCompletions {
     }
 }
 
-#[async_trait]
-impl LlmProvider for OpenAiProvider {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmResponse> {
-        self.respond(LlmRequest::new(messages, tools)).await
-    }
-
-    /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
-    ///
-    /// Tool calls are not text, so a reply that only calls tools gives an
-    /// empty stream here. Use `chat_events` when tools are offered.
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        Ok(text_of(self.chat_events(messages, tools).await?))
-    }
-
-    /// Returns once the first event has arrived. Failures before that point
-    /// are retried and returned here; later ones end the stream with an error.
-    async fn chat_events(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmEventStream> {
-        self.respond_events(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
-        self.0.respond(request).await
-    }
-
-    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
-        self.0.respond_events(request).await
-    }
-
+impl_provider!(OpenAiProvider {
     /// True for every server: where one refuses `response_format`, the schema
     /// is put into the system message instead.
-    fn supports_output_schema(&self, _request: &LlmRequest<'_>) -> bool {
-        true
-    }
-
-    fn model(&self) -> &str {
-        &self.0.config.model
-    }
-}
+    supports_output_schema
+});
 
 #[cfg(test)]
 mod tests {
     use super::super::endpoint::Deadline;
-    use super::super::test_server::{Reply, TestServer};
-    use super::super::LlmEvent;
+    use super::super::test_server::{Reply, Request, TestServer};
+    use super::super::{LlmEvent, LlmProvider};
     use super::*;
-    use crate::error::Error;
+    use crate::error::{self, Error, LlmErrorKind};
     use futures::StreamExt;
     use serde_json::json;
     use std::sync::atomic::Ordering;
@@ -921,6 +913,48 @@ mod tests {
             [true, false, false],
             "remembered for the second call"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_stream_is_asked_for_the_whole_reply() {
+        let refusals = [
+            "Your organization must be verified to stream this model.",
+            "Unsupported value: 'stream' does not support true with this model.",
+            "streaming is not supported",
+        ];
+        for message in refusals {
+            let refuse = failing("400 Bad Request", json!({"error": {"message": message}}));
+            let good = || {
+                let message = json!({"content": "ok"});
+                Reply::json(json!({"choices": [{"message": message, "finish_reason": "stop"}]}))
+            };
+            let server = TestServer::start([refuse, good(), good()]).await;
+            let provider = OpenAiProvider::new(config(&server).max_retries(0));
+            for _ in 0..2 {
+                let (_, reply) = stream(&provider).await;
+                assert_eq!(reply.unwrap().content, "ok", "{message}");
+            }
+            let requests = server.requests();
+            let asked =
+                |r: &Request| [&r.body["stream"], &r.body["stream_options"]].map(|v| !v.is_null());
+            let asked: Vec<_> = requests.iter().map(asked).collect();
+            assert_eq!(asked, [[true; 2], [false; 2], [false; 2]], "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_event_without_details_does_not_complete_the_reply() {
+        let error = json!({"type": "error", "error": {"code": 0, "message": ""}});
+        let events = [
+            delta(json!({"content": "half of"}), json!(null)),
+            format!("data: {error}\n\n"),
+            DONE.to_string(),
+        ];
+        let server = TestServer::start([Reply::sse(events)]).await;
+        let provider = OpenAiProvider::new(config(&server).max_retries(0));
+        let (seen, reply) = stream(&provider).await;
+        assert_eq!(seen, "half of");
+        assert!(reply.is_err(), "{reply:?}");
     }
 
     /// The request is built anew each time, so nothing that a server refused

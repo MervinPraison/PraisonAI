@@ -336,10 +336,11 @@ _WEAK_MODEL_MARKERS = ("mini", "nano", "small", "lite", "luna", "haiku", "flash"
 # Retired or retiring model families de-prioritised below active models so
 # stale litellm caches never rank retiring models above current flagships.
 _DEPRECATED_MODEL_PREFIXES = (
-    "gpt-4o", "gpt-4.1", "gpt-3.5", "gpt-5-mini", "gpt-5-nano",
-    "o1-", "o3-", "claude-3-", "claude-sonnet-4-", "gemini-1.5-", "gemini-2.0-",
+    "gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5", "gpt-5-mini", "gpt-5-nano",
+    "gpt-5-codex", "gpt-5-pro", "gpt-5.1", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4-nano",
+    "o1-", "o3-", "o4-mini", "claude-3-", "claude-sonnet-4-", "gemini-1.5-", "gemini-2.0-",
 )
-_DEPRECATED_MODEL_EXACT = frozenset({"gpt-5", "o1", "o3"})
+_DEPRECATED_MODEL_EXACT = frozenset({"gpt-4", "gpt-5", "o1", "o3"})
 
 # Substrings that mark a model that is *not* a general chat/completion model
 # (embeddings, rerankers, speech, image, moderation, …). These must never be
@@ -434,6 +435,7 @@ class ModelCatalogue:
             List of ModelInfo objects or None if litellm not available
         """
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             
             models = []

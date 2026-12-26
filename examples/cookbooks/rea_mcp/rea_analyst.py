@@ -75,7 +75,7 @@ def build_rea_analyst(
             "memory offsets, private symbol names, or proprietary string literals "
             "in the specification."
         ),
-        llm=llm or os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        llm=llm or os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         tools=mcp_client,
     )
 
@@ -91,7 +91,7 @@ def build_clean_room_implementer(*, llm: Optional[str] = None) -> Agent:
             "Design and implement clean, original, well-tested code strictly from "
             "the human-reviewed functional specification supplied in the prompt."
         ),
-        llm=llm or os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        llm=llm or os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         tools=[],
     )
 

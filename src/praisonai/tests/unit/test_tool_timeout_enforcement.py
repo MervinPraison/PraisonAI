@@ -287,6 +287,47 @@ def test_timeout_proxy_preserves_isinstance_and_schema():
         executor.shutdown()
 
 
+def test_timeout_proxy_keeps_what_a_base_tool_sets_on_itself():
+    # BaseTool.__init__ fills in name, description and parameters on the
+    # instance; the class still holds "" and None. The model must get the former.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from praisonaiagents import BaseTool, tool
+    from praisonai.agents_generator import _wrap_with_timeout
+
+    class LookupTool(BaseTool):
+        """Look something up."""
+
+        def run(self, query: str) -> str:
+            return f"found {query}"
+
+    @tool
+    def search(query: str) -> str:
+        """Search something."""
+        return f"found {query}"
+
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        for inner in (LookupTool(), search):
+            submitted = []
+
+            def factory():
+                submitted.append(1)
+                return executor
+
+            proxy = _wrap_with_timeout(
+                inner, 5.0, factory, owner_key=uuid.uuid4(), native_delegates_to_core=True
+            )
+            assert proxy is not inner
+            assert proxy.name == inner.name
+            assert proxy.get_schema() == inner.get_schema()
+            assert proxy.get_schema()["function"]["parameters"]["required"] == ["query"]
+            assert proxy.run(query="x") == "found x"
+            assert submitted, "run() must still go through the timeout wrapper"
+    finally:
+        executor.shutdown()
+
+
 def test_timeout_proxy_isolated_across_generators():
     # One generator's executor must never leak into another's calls. After the
     # first generator's pool is shut down, a second generator's proxy (built on
@@ -328,37 +369,19 @@ def test_timeout_proxy_isolated_across_generators():
         exec_b.shutdown()
 
 
-def test_explicit_workflow_timeout_ignores_cli_default():
-    # The legacy CLI always injects its --tool-timeout argparse default (60)
-    # into cli_config, so a bare default must NOT be treated as a user request
-    # (otherwise every ordinary workflow YAML run would raise). Regression for
-    # the workflow tool_timeout fail-fast (PR #3963).
+@pytest.mark.parametrize("cli_config, expected", [
+    ({"tool_timeout": 60}, None),  # bare argparse default (PR #3963)
+    ({"tool_timeout": 60, "_tool_timeout_explicit": True}, 60.0),
+    ({"tool_timeout": 30}, 30.0),
+    ({"tool_timeout": 0}, 0.0),
+    ({"tool_timeout": True}, None),
+    ({}, None),
+    (None, None),
+])
+def test_explicit_cli_tool_timeout(cli_config, expected):
     gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 60}
-    assert gen._resolve_explicit_workflow_tool_timeout({}) is None
-    assert gen._resolve_explicit_workflow_tool_timeout(
-        {"roles": {"a": {}}}
-    ) is None
-
-
-def test_explicit_workflow_timeout_flags_changed_cli_value():
-    gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 30}
-    assert gen._resolve_explicit_workflow_tool_timeout({}) == 30.0
-
-
-def test_explicit_workflow_timeout_flags_yaml_declared():
-    gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 60}  # bare CLI default
-    config = {"roles": {"a": {"tool_timeout": 10}}}
-    assert gen._resolve_explicit_workflow_tool_timeout(config) == 10.0
-
-
-def test_explicit_workflow_timeout_ignores_bool_yaml():
-    gen = _make_generator()
-    gen.cli_config = {}
-    config = {"agents": {"a": {"tool_timeout": True}}}
-    assert gen._resolve_explicit_workflow_tool_timeout(config) is None
+    gen.cli_config = cli_config
+    assert gen._explicit_cli_tool_timeout() == expected
 
 
 def test_ag2_not_in_default_priority():
@@ -1154,14 +1177,14 @@ def test_run_sync_or_offload_cancels_submitted_work_when_worker_never_joins(monk
 
 
 @pytest.mark.parametrize("argv, yaml_timeouts, expected", [
-    ([], [None], None),
-    ([], [7], 7),
-    ([], [60], 60),
-    ([], [0, 7], 7),
-    ([], [0, None], None),
-    (["--tool-timeout", "60"], [None], 60),
-    (["--tool-timeout", "30"], [7], 30),
-    (["--tool-timeout", "0"], [7], None),
+    ([], [None], [None]),
+    ([], [7], [7]),
+    ([], [60], [60]),
+    ([], [0, 7], [None, 7]),
+    ([], [0, None], [None, None]),
+    (["--tool-timeout", "60"], [None], [60]),
+    (["--tool-timeout", "30"], [7, None], [30, 30]),
+    (["--tool-timeout", "0"], [7], [None]),
 ])
 def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_timeouts, expected):
     import sys
@@ -1190,9 +1213,5 @@ def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_time
         }),
     )
     config = generator._load_config()
-    if expected is None:
-        workflow, _ = generator._build_yaml_workflow(config)
-        assert len(workflow.steps) == len(agents)
-    else:
-        with pytest.raises(ValueError, match=rf"tool_timeout={expected}\.0 is not supported"):
-            generator._build_yaml_workflow(config)
+    workflow, _ = generator._build_yaml_workflow(config)
+    assert [step.agent._tool_timeout for step in workflow.steps] == expected

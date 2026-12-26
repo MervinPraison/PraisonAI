@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -44,6 +44,7 @@ from ._model_override import (
 )
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
+from ._turn_outcome import answer_or_raise, may_repeat, recorded_turn
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -62,6 +63,12 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
+
+# The reply to a message that arrives while the bot is draining for a restart.
+RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+
+# A reply leaves just after its turn ends, so a drain waits this long after the last turn.
+_REPLY_GRACE_SECONDS = 1.0
 
 
 class _AgentTurnLock(asyncio.Lock):
@@ -188,7 +195,20 @@ _ACTIVE_PROFILE_NS: "contextvars.ContextVar[Optional[str]]" = contextvars.Contex
     "praisonai_bot_active_profile_ns", default=None
 )
 
+# ``(session manager, agent, tool policy, profile)`` that a routing handler
+# resolved for the message the current task handles. Each task sees its own, so
+# waits between routing and ``chat()`` cannot mix two messages.
+_ROUTED_TURN: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
+    "praisonai_bot_routed_turn", default=None
+)
+
 _ACTIVE_STREAM_TURN = contextvars.ContextVar("praisonai_bot_stream_turn", default=None)
+
+
+def clear_routed_turn() -> None:
+    """Forget the route of the previous message handled in this task."""
+    _ROUTED_TURN.set(None)
+
 
 # Matches one or more leading arrival-time prefixes of the form
 # ``[… YYYY-MM-DD HH:MM …]`` (Issue #2834). Kept deliberately narrow — it only
@@ -213,6 +233,13 @@ def strip_leading_timestamps(content: str) -> str:
     if not content:
         return content
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
+
+
+def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
+    """The error of a run over its limit, which remembers whether a tool had started."""
+    error = BotRunTimeout(f"Agent run timed out after {seconds}s")
+    error._turn_used_tools = any(t["tools"] for turns in record for t in turns or ())
+    return error
 
 
 class BotRunTimeout(Exception):
@@ -250,6 +277,52 @@ def _bind_turn_clarify(asked: List[Any]):
         )
 
     return set_clarify_handler(ClarifyHandler(ask_callback=_ask))
+
+
+_CHECKED_MEMORY_OWNERS: set = set()
+
+
+def warn_unlinked_memories(*agents: Any) -> None:
+    """Say once per agent that memories saved under its own user id are out of reach.
+
+    Call at start-up when an identity resolver is on. Only SQLite is checked.
+    Without a ``user_id`` each start has a random one, so no row matches.
+    """
+    for agent in agents:
+        try:
+            import sqlite3
+            from pathlib import Path
+            import praisonaiagents.memory.scope  # noqa: F401 - older cores still recall them
+
+            if isinstance(getattr(agent, "agents", None), (list, tuple)):  # a team
+                warn_unlinked_memories(*agent.agents)
+            memory = getattr(agent, "_memory_instance", None)
+            if getattr(memory, "provider", None) != "sqlite":
+                continue
+            owner = getattr(memory, "owner_id", None) or memory.cfg.get("user_id")
+            path = Path(memory.long_db).absolute()
+            key = (getattr(agent, "name", None), owner, str(path))
+            if not owner or key in _CHECKED_MEMORY_OWNERS or not path.is_file():
+                continue
+            _CHECKED_MEMORY_OWNERS.add(key)
+            # Read-only, and only the oldest rows: those saved before linking.
+            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+            try:
+                found = conn.execute(
+                    "SELECT 1 FROM (SELECT metadata FROM long_term_memory ORDER BY id LIMIT 10000) WHERE "
+                    "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.user_id') END = ? LIMIT 1",
+                    (str(owner),),
+                ).fetchone()
+            finally:
+                conn.close()
+            if found:
+                logger.warning(
+                    "Agent %r: long-term memories saved under user id %r in %s are no longer recalled in "
+                    "chats, because memory now follows each person. They are still in the file. To keep "
+                    "using them, see https://docs.praison.ai/docs/features/gateway-linked-memory", *key,
+                )
+        except Exception as e:
+            logger.debug("Could not check for unlinked memories: %s", e)
 
 
 class BotSessionManager:
@@ -322,7 +395,13 @@ class BotSessionManager:
         self._max_history = max_history
         self._store = store
         self._platform = platform
+        # Receiving channel/account name stamped by the gateway or BotOS so
+        # per-turn ``SessionSource`` preserves account provenance (#7863).
+        self._account: Optional[str] = None
+        # Tells two bots of one platform apart in the shared inbound journal.
+        self._bot_key = ""
         self._last_active: Dict[str, float] = {}
+        self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
@@ -384,6 +463,8 @@ class BotSessionManager:
         # replay) yet lose the user's reply. Default False keeps the legacy
         # settle-on-agent-completion behaviour byte-for-byte unchanged.
         self._defer_journal_completion = defer_journal_completion
+        # The other messages of a debounced burst, by the entry of its last one.
+        self._burst_others: Dict[str, List[Dict[str, str]]] = {}
         # Run control for in-flight message handling
         self._run_control = run_control
         # Issue #3296: opt-in surfacing of *why* a turn ended. When True, a turn
@@ -395,9 +476,15 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
+        self._queued_turns = 0  # accepted turns that wait for a free run slot
+        self._sends = 0  # messages that are on their way to the platform
+        self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
+        # The last ``cancel_runs_where()`` check: a turn that still waits is dropped too.
+        self._drop_turn: Optional[Callable[[str, str], bool]] = None
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -413,6 +500,9 @@ class BotSessionManager:
         # (model + optional provider/base_url), never bare strings, so a switch
         # can rebuild the client instead of only renaming the model.
         self._model_overrides: dict[str, ModelOverride] = {}
+        # Switches for the next turn only (/model --once), same keys. chat()
+        # pops them; they are never persisted.
+        self._model_override_once: dict[str, ModelOverride] = {}
         # Rebuilt clients for active overrides, per (agent, storage_key), so a
         # warm shared agent builds one client per switch instead of one per
         # turn. Restored/never leaked across users by chat()'s finally block.
@@ -833,7 +923,8 @@ class BotSessionManager:
             return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
-            profile_ns = self._staged_profile_namespace
+            routed = self._routed_turn()
+            profile_ns = routed[3] if routed else self._staged_profile_namespace
         return self._profile_storage_key(base, profile_ns)
 
     @staticmethod
@@ -887,8 +978,8 @@ class BotSessionManager:
     # in a rebuilt client when the provider/endpoint changed, and restores the
     # shared agent afterwards. The non-secret parts are written through the
     # session store's existing metadata surface so a gateway restart keeps the
-    # switch; the API key is re-resolved from the agent/environment, never
-    # stored.
+    # switch (except a --once switch, which stays in memory); the API key is
+    # re-resolved from the agent/environment, never stored.
 
     def _remember_agent_config(self, agent: Agent) -> None:
         """Capture the agent's unchanged configured LLM settings."""
@@ -939,8 +1030,12 @@ class BotSessionManager:
         override: Any,
         *,
         agent: Agent | None = None,
+        once: bool = False,
     ) -> tuple[ModelOverride, bool]:
         """Store a runtime model switch and persist its non-secret parts.
+
+        With *once* the switch applies to the next turn only: it stays in
+        memory and leaves a saved switch untouched.
 
         When *agent* is given the switch is validated (and its client built)
         up front, so an unusable provider/base_url fails at the command rather
@@ -960,7 +1055,11 @@ class BotSessionManager:
                     agent, storage_key, resolved, kind, client,
                     settings_key=getattr(view, "_snapshot_key", None),
                 )
+        if once:
+            self._model_override_once[storage_key] = resolved
+            return resolved, False
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             self._model_overrides[storage_key] = resolved
             self._mark_model_override_loaded(storage_key)
             persisted = self._persist_model_override(storage_key, resolved)
@@ -1023,6 +1122,7 @@ class BotSessionManager:
         """
         storage_key = self._storage_key(user_id)
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             override = self._model_overrides.pop(storage_key, None)
             if (
                 override is None
@@ -1580,15 +1680,34 @@ class BotSessionManager:
                 self._flushed.add(storage_key)
                 self._rewrite_bases.pop(storage_key, None)
 
+    def bind_turn(
+        self,
+        agent: Optional["Agent"],
+        tool_policy: Optional[Any] = None,
+        profile: Optional[str] = None,
+    ) -> None:
+        """Bind a resolved route to the message that the current task handles.
+
+        ``chat()`` calls of this session in the same task run with this agent
+        (the caller's when ``None``), tool policy and profile, however long the
+        adapter waits first. An explicit ``tool_policy`` argument still wins.
+        ``clear_routed_turn`` ends the binding when the next message arrives.
+        """
+        cleaned = str(profile).strip() if profile is not None else ""
+        _ROUTED_TURN.set((self, agent, tool_policy, cleaned or None))
+
+    def _routed_turn(self) -> Optional[tuple]:
+        routed = _ROUTED_TURN.get()
+        return routed if routed is not None and routed[0] is self else None
+
     def set_pending_tool_policy(
         self, agent: "Agent", tool_policy: Optional[Any]
     ) -> None:
         """Stage a per-route toolset scope for ``agent``'s next ``chat()`` turn.
 
-        Used by routing handlers (e.g. the gateway's injected Discord/Slack
-        ``on_message``) that resolve a :class:`ToolPolicy` but cannot thread it
-        through the adapter's own ``_session.chat()`` call (Issue #2298). The
-        handler runs synchronously right before that ``chat()`` in the same
+        Kept for handlers that resolve a :class:`ToolPolicy` but cannot thread
+        it through the adapter's own ``_session.chat()`` call (Issue #2298);
+        prefer :meth:`bind_turn`, which also holds across waits. The handler runs synchronously right before that ``chat()`` in the same
         dispatch, so the staged policy is consumed-and-cleared by the very next
         ``chat()`` for the same agent. ``None`` clears any prior staging so a
         trusted route never inherits an earlier untrusted route's scope.
@@ -1655,12 +1774,15 @@ class BotSessionManager:
         original = getattr(agent, "tools", None)
         if not original:
             return None
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
         try:
-            filtered = filter_tools(list(original))
+            filtered = filter_tools(tools)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Tool policy could not scope agent tools: %s", e)
             return None
-        if len(filtered) == len(original):
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1668,11 +1790,11 @@ class BotSessionManager:
             logger.warning("Tool policy could not assign scoped tools: %s", e)
             return None
 
-        removed = len(original) - len(filtered)
+        removed = len(tools) - len(filtered)
         logger.info(
             "Route tool policy scoped agent tools for inbound turn: "
             "%d -> %d (%d removed)",
-            len(original),
+            len(tools),
             len(filtered),
             removed,
         )
@@ -1795,8 +1917,10 @@ class BotSessionManager:
                             them. Ephemeral per-turn (never persisted to history).
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
-        ``agent.chat()`` raises, the failing message is persisted to
-        the dead-letter queue **before** the exception is re-raised.
+        the turn fails, also with a model call that the provider rejects,
+        the message is persisted to the dead-letter queue **before** the
+        exception is raised. Not kept: a turn that was stopped, ran out of
+        time or had run a tool, because a replay would repeat it.
         This makes the error visible to the caller (so the bot adapter
         can log / show the user a friendly message) while preserving
         the message for later replay.
@@ -1805,6 +1929,12 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
+        if self._draining:
+            return RESTART_NOTICE
+
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()
         # Consume any per-route toolset scope staged by a routing handler that
         # could not thread it through this call directly (Issue #2298). The
         # staged policy is always popped (so it applies exactly once and never
@@ -1812,7 +1942,12 @@ class BotSessionManager:
         # explicit ``tool_policy`` argument wins, otherwise the staged one is
         # used. ``None`` here means "no policy resolved" (full toolset), so an
         # absent explicit arg safely inherits a fail-closed staged scope.
+        routed = self._routed_turn()
+        if routed and routed[1] is not None:
+            agent = routed[1]
         staged_policy = self._pending_tool_policies.pop(id(agent), None)
+        if routed:
+            staged_policy = routed[2]
         if tool_policy is None:
             tool_policy = staged_policy
 
@@ -1827,6 +1962,8 @@ class BotSessionManager:
         staged_profile = self._pending_profile_namespaces.pop(id(agent), None)
         if staged_profile is None:
             staged_profile = self._staged_profile_namespace
+        if routed:
+            staged_profile = routed[3]
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
         self._staged_profile_namespace = None
@@ -1867,11 +2004,8 @@ class BotSessionManager:
             if _authority is not None:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
-                platform=self._platform or "unknown",
-                account=account or "default",
-                channel_id=chat_id or user_id,
-                message_id=message_id,
-                payload=payload
+                **self._journal_entry(user_id, chat_id, account, message_id),
+                payload=payload,
             )
             if journal_key is None:
                 # Duplicate message - restore the correlation id before the
@@ -1969,7 +2103,7 @@ class BotSessionManager:
                         for t in targets_data
                     ]
             
-            ctx_token = _set_ctx(
+            _ctx_kwargs = dict(
                 platform=self._platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
@@ -1979,6 +2113,14 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
+            _account = {"account": self._account or ""}
+            _session = {"session_id": self._session_key(user_id, **route)}
+            for _extra in ({**_account, **_session}, _account, {}):
+                try:
+                    ctx_token = _set_ctx(**_ctx_kwargs, **_extra)
+                    break
+                except TypeError:  # an older core SDK without that field
+                    continue
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
@@ -2014,6 +2156,7 @@ class BotSessionManager:
                         user_id=user_id,
                         thread_id=thread_id,
                         message_id=message_id or None,
+                        account=self._account,
                     )
                 # Issue #6160: bind outbound effects to this turn's liveness.
                 # The run-control InterruptController is created fresh per run
@@ -2104,7 +2247,11 @@ class BotSessionManager:
                         _human_wait_prev = HUMAN_WAIT_SCOPE.get()
                     except Exception:  # pragma: no cover - older core
                         _human_wait_scope = None
-                    await _admission_cm.__aenter__()
+                    self._queued_turns += 1
+                    try:
+                        await _admission_cm.__aenter__()
+                    finally:
+                        self._queued_turns -= 1
                     _admission_active = True
                 except AdmissionRejected as _rej:
                     # Over capacity and the wait queue is full: shed this turn
@@ -2171,6 +2318,9 @@ class BotSessionManager:
                                 logger.debug("Failed to release claim on shed: %s", exc)
                         return rejection.message
                     try:
+                        if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
+                            logger.info("Dropped a waiting message: its run was cancelled")
+                            raise InterruptedError("Run cancelled")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2209,14 +2359,21 @@ class BotSessionManager:
                             # installs a rebuilt client; a model-only switch
                             # invalidates the cached dispatcher so the next turn
                             # rebuilds against the new name (Issue #7486).
-                            _override = self.get_model_override(user_id)
-                            if _override is not None and route:
+                            # A one-time switch (/model --once) is taken here, so
+                            # exactly one turn uses it even if that turn fails.
+                            _override = None
+                            for _candidate in (
+                                self._model_override_once.pop(storage_key, None),
+                                self.get_model_override(user_id),
+                            ):
+                                if _candidate is None:
+                                    continue
                                 # A per_chat/group transcript is shared across
                                 # participants: only let an override keep the
                                 # approved connection (model-only) or a trusted
                                 # operator-approved endpoint receive it.
-                                if not override_allowed_in_shared_session(
-                                    self._configured_agent_view(agent), _override
+                                if route and not override_allowed_in_shared_session(
+                                    self._configured_agent_view(agent), _candidate
                                 ):
                                     logger.warning(
                                         "Skipping model override for shared session %s: "
@@ -2224,7 +2381,9 @@ class BotSessionManager:
                                         "this transcript",
                                         storage_key,
                                     )
-                                    _override = None
+                                    continue
+                                _override = _candidate
+                                break
                             if _override is not None:
                                 _restore_model = self._apply_model_override(
                                     agent, storage_key, _override
@@ -2306,19 +2465,29 @@ class BotSessionManager:
                                         astart_kwargs["attachments"] = attachments
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
+
+                                record: list = []
+
+                                async def stream_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
+                                        )
+
                                 try:
                                     response = await asyncio.wait_for(
-                                        agent.astart(turn_prompt, **astart_kwargs),
+                                        stream_call(),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                     if hasattr(response, "output"):
                                         response = response.output
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(
-                                        f"Agent run timed out after {self._run_timeout}s"
-                                    )
+                                    raise _run_timed_out(self._run_timeout, record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2363,8 +2532,16 @@ class BotSessionManager:
                                     )
                                 ):
                                     _chat_kwargs['attachments'] = attachments
-                                chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
-                                
+
+                                record: list = []
+
+                                def chat_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
+                                        )
+
                                 # Run with timeout and interruption support. Keep
                                 # the worker future shielded so a timeout/cancel
                                 # cannot orphan it while it still holds this
@@ -2378,10 +2555,12 @@ class BotSessionManager:
                                         asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                    raise _run_timed_out(self._run_timeout, record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -2396,8 +2575,9 @@ class BotSessionManager:
                             updated_history = agent.chat_history
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
-                            # Skip DLQ for timeout exceptions to prevent infinite retry loops
-                            if self._dlq is not None and not isinstance(exc, BotRunTimeout):
+                            # Skip DLQ for timeout exceptions to prevent infinite retry loops,
+                            # and for a turn whose tools may have run.
+                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2616,6 +2796,12 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
+                if journal_key is not None and not may_repeat(e):
+                    # Its tools may have run: a redelivery must not repeat them.
+                    try:
+                        self._complete_journal(journal_key)
+                    except Exception as error:
+                        logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
                 raise
@@ -2636,7 +2822,7 @@ class BotSessionManager:
                     else:
                         # Legacy behaviour: mark complete on agent completion.
                         try:
-                            self._ingress_journal.complete(journal_key)
+                            self._complete_journal(journal_key)
                             self._last_journal_key = None
                         except Exception as e:
                             logger.warning("Failed to complete journal entry: %s", e)
@@ -2896,6 +3082,36 @@ class BotSessionManager:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
 
+    async def drain(self, timeout: float) -> int:
+        """Turn new messages away and let running turns send their replies.
+
+        For a session manager about to be discarded: it takes no turns afterwards.
+        Returns how many turns still run after ``timeout`` seconds.
+        """
+        self._draining = True
+        deadline = time.monotonic() + timeout
+        while (now := time.monotonic()) < deadline:
+            if self.running_turns():
+                self._last_work = now
+            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
+                break
+            await asyncio.sleep(0.1)
+        return self.running_turns()
+
+    def running_turns(self) -> int:
+        """How many accepted turns have not ended: they wait for a run slot, run or reply."""
+        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+
+    @contextmanager
+    def sending(self):
+        """Marks a send to the platform, so that a drain waits for it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+            self._last_work = time.monotonic()
+
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:
             return
@@ -2904,7 +3120,7 @@ class BotSessionManager:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
-        self._last_active[storage_key] = time.monotonic()
+        self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
@@ -3017,6 +3233,35 @@ class BotSessionManager:
             )
         return evicted
 
+    def _journal_entry(
+        self, user_id: str, chat_id: str, account: str, message_id: str
+    ) -> Dict[str, str]:
+        """What the ingress journal knows a message by."""
+        return {
+            "platform": self._platform or "unknown",
+            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "channel_id": chat_id or user_id,
+            "message_id": message_id,
+        }
+
+    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+        """Remember which messages the turn of *entry* answers besides its own."""
+        key = ":".join(entry.values())
+        self._burst_others.pop(key, None)
+        if others:
+            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            if len(self._burst_others) > 1024:
+                del self._burst_others[next(iter(self._burst_others))]
+
+    def _complete_journal(self, journal_key: str) -> None:
+        """Settle a turn's entry, and those of the messages that its burst joined."""
+        journal = self._ingress_journal
+        journal.complete(journal_key)
+        for other in self._burst_others.pop(journal_key.rpartition(":")[0], ()):
+            other_key = journal.receive(**other)
+            if other_key is not None:
+                journal.complete(other_key)
+
     def complete_last_journal_entry(
         self, journal_key: Optional[str] = None
     ) -> bool:
@@ -3044,7 +3289,7 @@ class BotSessionManager:
         if key is None:
             return False
         try:
-            self._ingress_journal.complete(key)
+            self._complete_journal(key)
         except Exception as e:
             logger.warning("Failed to complete journal entry: %s", e)
             return False
@@ -3209,18 +3454,30 @@ class BotSessionManager:
 
         return existed
 
-    def cancel_run(self, user_id: str, reason: str = "user_cancel") -> bool:
+    def cancel_run(
+        self, user_id: str, reason: str = "user_cancel", chat_id: str = ""
+    ) -> bool:
         """Cancel an active run for a user.
         
         Args:
             user_id: Raw platform user id
             reason: Reason for cancellation
+            chat_id: Prefer the user's run in this chat
             
         Returns:
             bool: True if there was an active run to cancel, False otherwise
         """
-        storage_key = self._storage_key(user_id)
-        controller = self._active_runs.get(storage_key)
+        # Only the turn itself knows its route's profile, which is part of its
+        # key, so the user's runs are also looked up by sender, newest first.
+        runs = [
+            (run, chat) for run, sender, chat in reversed(list(self._run_origins.values()))
+            if sender == str(user_id)
+        ]
+        controller = (
+            next((run for run, chat in runs if chat_id and chat == str(chat_id)), None)
+            or self._active_runs.get(self._storage_key(user_id))
+            or next((run for run, _ in runs), None)
+        )
         if controller:
             controller.request(reason)
             return True
@@ -3231,11 +3488,14 @@ class BotSessionManager:
     ) -> int:
         """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
 
+        The check stays in force until the next call: a turn that waits for a
+        lock, a run slot or the debounce window is asked just before it starts.
         The sender is the raw platform id, also when the run is keyed by a
         linked identity or a profile. ``chat()`` raises ``InterruptedError`` for
         such a run, also when its agent still finishes with an answer. Returns
-        how many were cancelled.
+        how many active runs were cancelled.
         """
+        self._drop_turn = should_cancel
         cancelled = 0
         for key, (controller, sender_id, chat_id) in list(self._run_origins.items()):
             if should_cancel(sender_id, chat_id):
@@ -3280,7 +3540,8 @@ class BotSessionManager:
             entry: Mirror entry dict to append to history
             
         Returns:
-            bool: True on success, False on failure
+            bool: True on success, or when the save has been started on the running
+            event loop; False on failure
         """
         import asyncio
         
@@ -3311,12 +3572,13 @@ class BotSessionManager:
                     self._save_history(user_id, history)
                 return True
                 
-            # There's an event loop - we need to coordinate with asyncio locks
-            # This is more complex but necessary for thread safety
-            future = asyncio.run_coroutine_threadsafe(
-                self._add_mirror_entry_async(user_id, entry), loop
-            )
-            return future.result(timeout=10.0)  # 10 second timeout
+            # Waiting here would stop the loop, and with it the save itself. The task
+            # takes the lock of the user as soon as the loop goes on, so the reply to
+            # the message waits for it.
+            task = loop.create_task(self._add_mirror_entry_async(user_id, entry))
+            self._mirror_tasks.add(task)  # the loop keeps only a weak reference
+            task.add_done_callback(self._mirror_tasks.discard)
+            return True
         
         try:
             return _sync_add_entry()
@@ -3346,6 +3608,9 @@ class BotSessionManager:
                     None, self._save_history, user_id, history
                 )
             return True
+        except asyncio.CancelledError:
+            logger.warning("A stop may have cut the save of a scheduled answer for %s", self._platform)
+            raise
         except Exception as e:
             logger.warning("_add_mirror_entry_async failed: %s", e)
             return False
@@ -3387,6 +3652,7 @@ class BotSessionManager:
                 else:
                     self._model_override_pending_clear.add(storage_key)
                 self._model_overrides.pop(storage_key, None)
+        self._model_override_once.clear()
         self._model_override_clients.clear()
         return count
 
@@ -3582,7 +3848,10 @@ def _build_durable_components(config, platform: str):
         return None, None
 
 
-def build_session_manager(config, platform: str, *, run_control=None) -> BotSessionManager:
+def build_session_manager(
+    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
+    everyone: Optional[bool] = None,
+) -> BotSessionManager:
     """Build a BotSessionManager with standard configuration from a BotConfig.
     
     This helper extracts the common session manager setup logic that's duplicated
@@ -3596,10 +3865,24 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
         config: BotConfig instance with session configuration
         platform: Platform identifier (e.g., "telegram", "slack")
         run_control: Optional run control for Telegram (keyword-only)
+        relayed: The channel's messages come through a relay (keyword-only)
+        opened: The adapter's own arguments name who may write (keyword-only)
+        everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
     
     Returns:
         Configured BotSessionManager instance
     """
+    # Every adapter builds its session here, so each start route reports these once.
+    from ._channel_access import (
+        access_note, pairing_note, warn_if_only_listed_chats, warn_unmatched_ids,
+    )
+
+    if note := (not opened and pairing_note(config, platform, relayed)) or access_note(
+            config, platform, relayed, everyone):
+        logger.warning("%s: %s", platform, note)
+    warn_if_only_listed_chats(config, platform)
+    warn_unmatched_ids(config, platform)
+
     # Try to get the default session store. Sessions are durable by default;
     # a genuine store-init failure is recorded as a durability-degraded fact
     # (Issue #4339) — surfaced by ``gateway doctor`` / ``gateway status`` — not
@@ -3670,7 +3953,7 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
     # redelivery never silently loses or double-processes a message.
     ingress_journal, dlq = _build_durable_components(config, platform)
 
-    return BotSessionManager(
+    manager = BotSessionManager(
         max_history=max_history,
         store=store,
         platform=platform,
@@ -3684,6 +3967,9 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
+    if token := str(getattr(config, "token", "") or ""):
+        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    return manager
 
 
 class _ChainedToolFilter:

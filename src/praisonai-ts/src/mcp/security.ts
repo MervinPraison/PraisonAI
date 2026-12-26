@@ -4,12 +4,31 @@
  * Provides security policies for MCP servers.
  */
 
+import { tokenMatches } from '../utils/bind-guard';
+import { setHidden } from '../utils/hidden';
 import { randomUUID } from '../utils/uuid';
 
 /**
  * Security policy type
  */
-export type SecurityPolicyType = 'allow' | 'deny' | 'authenticate' | 'rate-limit';
+export type SecurityPolicyType =
+    | 'allow' | 'deny' | 'authenticate' | 'rate-limit'
+    /** Your own check: give the policy a `validate` function */
+    | 'authentication' | 'authorization' | 'ip-filter';
+
+/** A policy that can be passed to `removePolicy(policy.id)` */
+type CreatedPolicy = SecurityPolicy & { id: string };
+
+/** What the policies know about a request */
+export interface SecurityRequest {
+    path?: string;
+    method?: string;
+    headers?: Record<string, string | string[] | undefined>;
+    /** Address of the client */
+    ip?: string;
+    /** Who a rate limit counts; default: `ip` */
+    clientId?: string;
+}
 
 /**
  * Authentication method
@@ -25,20 +44,28 @@ export interface RateLimitConfig {
     /** Window duration in ms */
     windowMs: number;
     /** Key function to identify client */
-    keyFn?: (request: any) => string;
+    keyFn?: (request: any) => string | undefined;
 }
 
 /**
  * Security policy
  */
 export interface SecurityPolicy {
-    id: string;
+    /** Filled in when left out */
+    id?: string;
     name: string;
     type: SecurityPolicyType;
     /** Paths/methods this applies to */
     match?: { path?: string; method?: string };
     /** Auth config */
-    auth?: { method: AuthMethod; validate?: (token: string) => Promise<boolean> };
+    auth?: {
+        method: AuthMethod;
+        /** Header that holds the credentials (default: `Authorization`; for `api-key` also `X-API-Key`) */
+        header?: string;
+        validate?: (token: string) => Promise<boolean> | boolean;
+    };
+    /** Your own check. It decides alone, whatever the type of the policy is. */
+    validate?: (request: SecurityRequest) => Promise<SecurityResult> | SecurityResult;
     /** Rate limit config */
     rateLimit?: RateLimitConfig;
     /** Priority (higher = first) */
@@ -62,8 +89,30 @@ export interface SecurityContext {
 export interface SecurityResult {
     allowed: boolean;
     reason?: string;
+    /** HTTP status for a request that is not allowed */
+    code?: number;
     context?: SecurityContext;
 }
+
+export interface MCPSecurityConfig {
+    policies?: SecurityPolicy[];
+    /**
+     * Keys that callers may use. Every request needs one, unless a policy of the
+     * type `authenticate` or `authentication` says who may call: `api-key` and
+     * `bearer` policies without their own `validate` accept these keys.
+     */
+    apiKeys?: string[];
+    logging?: boolean;
+    /** Told about every request that a policy refuses */
+    onViolation?: (policy: SecurityPolicy, request: SecurityRequest, result: SecurityResult) => void;
+}
+
+/** Expired rate limits are removed once there are this many. */
+const MAX_IDLE_RATE_LIMITS = 1000;
+
+const UNAUTHORIZED = 401;
+const FORBIDDEN = 403;
+const TOO_MANY_REQUESTS = 429;
 
 /**
  * Rate limit state
@@ -78,20 +127,23 @@ interface RateLimitState {
  */
 export class MCPSecurity {
     readonly id: string;
-    private policies: SecurityPolicy[];
-    private apiKeys: Set<string>;
+    private policies: SecurityPolicy[] = [];
+    private apiKeys!: Set<string>;
+    /** Stays when the last key is removed: that must not open the server. */
+    private usesKeys: boolean;
+    private readonly keyPolicy = createApiKeyPolicy('api-key');
     private rateLimits: Map<string, RateLimitState>;
     private logging: boolean;
+    private onViolation: MCPSecurityConfig['onViolation'];
 
-    constructor(config?: { policies?: SecurityPolicy[]; apiKeys?: string[]; logging?: boolean }) {
+    constructor(config?: MCPSecurityConfig) {
         this.id = randomUUID();
-        this.policies = config?.policies ?? [];
-        this.apiKeys = new Set(config?.apiKeys ?? []);
+        setHidden(this, { apiKeys: new Set(config?.apiKeys ?? []) });
+        this.usesKeys = this.apiKeys.size > 0;
+        this.onViolation = config?.onViolation;
         this.rateLimits = new Map();
         this.logging = config?.logging ?? false;
-
-        // Sort by priority
-        this.policies.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+        for (const policy of config?.policies ?? []) this.addPolicy(policy);
     }
 
     /**
@@ -99,6 +151,7 @@ export class MCPSecurity {
      */
     addApiKey(key: string): void {
         this.apiKeys.add(key);
+        this.usesKeys = true;
     }
 
     /**
@@ -112,6 +165,7 @@ export class MCPSecurity {
      * Add security policy
      */
     addPolicy(policy: SecurityPolicy): void {
+        policy.id ??= randomUUID();
         this.policies.push(policy);
         this.policies.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
     }
@@ -131,33 +185,54 @@ export class MCPSecurity {
     /**
      * Check request against security policies
      */
-    async check(request: {
-        path?: string;
-        method?: string;
-        headers?: Record<string, string>;
-        clientId?: string;
-    }): Promise<SecurityResult> {
+    async check(request: SecurityRequest): Promise<SecurityResult> {
         // Find matching policies
         const matchingPolicies = this.policies.filter(p => this.matchPolicy(p, request));
+        let authenticated = false;
+        if (this.asksForKey) {
+            // Before a stranger counts towards a rate limit; but after your own checks, which may know the caller.
+            if (this.policies.some(policy => policy.validate)) matchingPolicies.push(this.keyPolicy);
+            else matchingPolicies.unshift(this.keyPolicy);
+        }
 
         for (const policy of matchingPolicies) {
+            if (policy === this.keyPolicy && authenticated) continue;
             const result = await this.evaluatePolicy(policy, request);
+            authenticated ||= result.context?.authenticated ?? false;
             if (!result.allowed) {
+                result.code ??= FORBIDDEN;
+                this.onViolation?.(policy, request, result);
                 if (this.logging) {
-                    console.log(`[MCPSecurity] Denied by policy ${policy.name}: ${result.reason}`);
+                    console.error(`[MCPSecurity] Denied by policy ${policy.name}: ${result.reason}`);
                 }
                 return result;
             }
         }
 
-        return { allowed: true, context: { authenticated: false } };
+        return { allowed: true, context: { authenticated } };
+    }
+
+    /** The same as `check()`. */
+    validate(request: SecurityRequest): Promise<SecurityResult> {
+        return this.check(request);
+    }
+
+    /** Whether there are keys and no policy that checks the caller, so that every request needs one of the keys */
+    private get asksForKey(): boolean {
+        return this.usesKeys && !this.policies.some(({ type }) => type === 'authenticate' || type === 'authentication');
+    }
+
+    /** Whether every request has to show credentials */
+    get requiresAuthentication(): boolean {
+        return this.asksForKey || this.policies.some(policy =>
+            policy.type === 'authenticate' && !policy.match && !policy.validate);
     }
 
     /**
      * Validate API key
      */
     validateApiKey(key: string): boolean {
-        return this.apiKeys.has(key);
+        return [...this.apiKeys].some(accepted => tokenMatches(key, accepted));
     }
 
     /**
@@ -184,6 +259,11 @@ export class MCPSecurity {
         const now = Date.now();
 
         let state = this.rateLimits.get(key);
+        if (!state && this.rateLimits.size >= MAX_IDLE_RATE_LIMITS) {
+            for (const [other, { windowStart }] of this.rateLimits) {
+                if (now - windowStart >= config.windowMs && other.endsWith(`:${config.windowMs}`)) this.rateLimits.delete(other);
+            }
+        }
 
         if (!state || now - state.windowStart >= config.windowMs) {
             state = { count: 0, windowStart: now };
@@ -209,7 +289,7 @@ export class MCPSecurity {
      * Validate credentials for a given auth method (fail closed by default)
      */
     private async validateCredentials(
-        auth: { method: AuthMethod; validate?: (token: string) => Promise<boolean> },
+        auth: NonNullable<SecurityPolicy['auth']>,
         token: string
     ): Promise<boolean> {
         switch (auth.method) {
@@ -260,8 +340,9 @@ export class MCPSecurity {
      */
     private async evaluatePolicy(
         policy: SecurityPolicy,
-        request: { headers?: Record<string, string>; clientId?: string }
+        request: SecurityRequest
     ): Promise<SecurityResult> {
+        if (policy.validate) return { ...(await policy.validate(request)) };
         switch (policy.type) {
             case 'deny':
                 return { allowed: false, reason: 'Denied by policy' };
@@ -274,14 +355,14 @@ export class MCPSecurity {
                     return { allowed: false, reason: 'Authentication policy misconfigured' };
                 }
 
-                const token = request.headers ? this.extractToken(request.headers) : null;
-                if (!token || !token.trim()) {
-                    return { allowed: false, reason: 'Authentication required' };
+                const token = this.readCredentials(policy.auth, request.headers ?? {});
+                if (!token?.trim()) {
+                    return { allowed: false, reason: 'Authentication required', code: UNAUTHORIZED };
                 }
 
                 const valid = await this.validateCredentials(policy.auth, token);
                 if (!valid) {
-                    return { allowed: false, reason: 'Invalid credentials' };
+                    return { allowed: false, reason: 'Invalid credentials', code: UNAUTHORIZED };
                 }
 
                 return { allowed: true, context: { authenticated: true } };
@@ -289,16 +370,27 @@ export class MCPSecurity {
             case 'rate-limit':
                 if (!policy.rateLimit) return { allowed: true };
 
-                const clientId = request.clientId ?? 'anonymous';
+                const clientId = policy.rateLimit.keyFn?.(request) ?? request.clientId ?? request.ip ?? 'anonymous';
                 if (!this.checkRateLimit(clientId, policy.rateLimit)) {
-                    return { allowed: false, reason: 'Rate limit exceeded' };
+                    return { allowed: false, reason: 'Rate limit exceeded', code: TOO_MANY_REQUESTS };
                 }
 
                 return { allowed: true };
 
             default:
-                return { allowed: true };
+                return { allowed: false, reason: `Policy '${policy.name}' (${policy.type}) has no validate function` };
         }
+    }
+
+    private readCredentials(auth: NonNullable<SecurityPolicy['auth']>, headers: NonNullable<SecurityRequest['headers']>): string | null {
+        const read = (name: string): string => {
+            const key = Object.keys(headers).find(header => header.toLowerCase() === name.toLowerCase());
+            const value = key === undefined ? undefined : headers[key];
+            return (Array.isArray(value) ? value[0] : value) ?? '';
+        };
+        const names = auth.header ? [auth.header] : auth.method === 'api-key' ? ['x-api-key', 'authorization'] : ['authorization'];
+        const value = names.map(read).find(Boolean);
+        return value === undefined ? null : this.extractToken({ authorization: value });
     }
 
     /**
@@ -323,32 +415,67 @@ export class MCPSecurity {
 /**
  * Create security instance
  */
-export function createMCPSecurity(config?: { policies?: SecurityPolicy[]; apiKeys?: string[] }): MCPSecurity {
+export function createMCPSecurity(config?: MCPSecurityConfig): MCPSecurity {
     return new MCPSecurity(config);
 }
 
+export interface ApiKeyPolicyOptions {
+    /** Accepted keys. With none, every request is refused. */
+    keys: string[];
+    /** Header that holds the key (default: `X-API-Key`, or `Authorization: Bearer <key>`) */
+    header?: string;
+    name?: string;
+}
+
 /**
- * Create API key authentication policy
+ * Create API key authentication policy, from a list of keys or from a name and
+ * your own check. With a name alone, the `apiKeys` of `MCPSecurity` are accepted.
  */
-export function createApiKeyPolicy(name: string, validate?: (key: string) => Promise<boolean>): SecurityPolicy {
+export function createApiKeyPolicy(options: ApiKeyPolicyOptions): CreatedPolicy;
+export function createApiKeyPolicy(name: string, validate?: (key: string) => Promise<boolean> | boolean): CreatedPolicy;
+export function createApiKeyPolicy(
+    options: string | ApiKeyPolicyOptions,
+    validate?: (key: string) => Promise<boolean> | boolean,
+): CreatedPolicy {
+    const { name = 'api-key', keys, header } = typeof options === 'string' ? { name: options } as Partial<ApiKeyPolicyOptions> : options;
     return {
         id: randomUUID(),
         name,
         type: 'authenticate',
-        auth: { method: 'api-key', validate },
+        auth: {
+            method: 'api-key',
+            header,
+            // In a function, so that the keys do not show up where the policy is printed.
+            validate: typeof options === 'string' ? validate : key => (keys ?? []).some(accepted => tokenMatches(key, accepted)),
+        },
         priority: 100,
     };
+}
+
+export interface RateLimitPolicyOptions {
+    /** Requests per window */
+    requests: number;
+    /** Window duration in ms */
+    window: number;
+    /** Who is counted (default: the client's address) */
+    keyExtractor?: (request: SecurityRequest) => string | undefined;
+    name?: string;
 }
 
 /**
  * Create rate limit policy
  */
-export function createRateLimitPolicy(name: string, requests: number, windowMs: number): SecurityPolicy {
+export function createRateLimitPolicy(options: RateLimitPolicyOptions): CreatedPolicy;
+export function createRateLimitPolicy(name: string, requests: number, windowMs: number): CreatedPolicy;
+export function createRateLimitPolicy(options: string | RateLimitPolicyOptions, requests?: number, windowMs?: number): CreatedPolicy {
+    const limit: RateLimitConfig = typeof options === 'string'
+        ? { requests: requests!, windowMs: windowMs! }
+        : { requests: options.requests, windowMs: options.window, keyFn: options.keyExtractor };
     return {
         id: randomUUID(),
-        name,
+        name: typeof options === 'string' ? options : options.name ?? 'rate-limit',
         type: 'rate-limit',
-        rateLimit: { requests, windowMs },
+        rateLimit: limit,
         priority: 50,
     };
 }

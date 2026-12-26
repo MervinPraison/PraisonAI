@@ -1,6 +1,6 @@
 // Export base tool interfaces and classes
 export {
-  BaseTool, ToolResult, ToolValidationError, createTool, type ToolParameters,
+  BaseTool, type ToolResult, ToolValidationError, createTool, type ToolParameters,
   // `validate_tool(tool)` in Python takes the tool object and raises
   // ToolValidationError — that is this function, not the factory registry's
   // install/env report.

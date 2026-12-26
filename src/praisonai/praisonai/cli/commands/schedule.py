@@ -51,7 +51,7 @@ def schedule_add_cmd(
     failure_deliver: str = typer.Option("", "--failure-deliver", help="Separate target for failure/recovery/hold notices (same grammar as --deliver); 'none' suppresses them. Default: same as --deliver"),
     channel: str = typer.Option("", "--channel", help="[Legacy] Delivery platform: telegram, discord, slack, whatsapp"),
     channel_id: str = typer.Option("", "--channel-id", help="[Legacy] Target chat/channel ID on the platform"),
-    session_id: str = typer.Option("", "--session-id", help="Session ID to preserve conversation context"),
+    session_id: str = typer.Option("", "--session-id", help="Session ID for the delivered result. Needs a delivery target; the job itself runs in an isolated context"),
     continuable: bool = typer.Option(True, "--continuable/--no-continuable", help="Seed a resumable session on delivery so a reply resumes the job with context (default); --no-continuable for fire-and-forget notices"),
     pre_run: str = typer.Option("", "--pre-run", help="Cheap pre-run gate command: exit 0 + output => run (output seeds the prompt); non-zero => skip (no model tokens, no delivery)"),
     condition: str = typer.Option("", "--condition", help="Natural-language / expression alias for the pre-run gate"),
@@ -62,7 +62,7 @@ def schedule_add_cmd(
     backend: str = typer.Option("", "--backend", help="External coding-CLI backend action: run the message as one headless turn via a registered backend (see 'praisonai backends'), e.g. claude-code, codex-cli. No native agent, no in-process model turn"),
     backend_cwd: str = typer.Option("", "--backend-cwd", help="Working directory for the --backend turn (default: the scheduler process cwd)"),
     backend_timeout: float = typer.Option(0.0, "--backend-timeout", help="Max seconds the --backend turn may run (default: the backend's own timeout, 300s)"),
-    model: str = typer.Option("", "--model", help="Pin this job to a specific model (e.g. 'openai/gpt-4o-mini'). Snapshotted so unattended runs stay stable and drift fails closed. Pass an explicit model to capture a snapshot"),
+    model: str = typer.Option("", "--model", help="Pin this job to a specific model (e.g. 'openai/gpt-6-luna'). Snapshotted so unattended runs stay stable and drift fails closed. Pass an explicit model to capture a snapshot"),
     pin: bool = typer.Option(True, "--pin/--no-pin", help="Enforce the model snapshot so drift fails closed (default; only takes effect once a snapshot exists via --model). --no-pin follows whatever the default becomes"),
     once: bool = typer.Option(False, "--once", help="One-shot job: auto-remove after its single fire (maps to delete_after_run). Ideal for 'at:'/'in ...' reminders"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
@@ -249,12 +249,14 @@ def schedule_start(
     timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Max seconds per run (default 300)"),
     max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD (default 1.00)"),
     max_retries: Optional[int] = typer.Option(None, "--max-retries", min=1, help="Attempts per run (default 3)"),
+    deliver: Optional[str] = typer.Option(None, "--deliver", "-d", help="Send each result to a chat: 'telegram' or 'platform:chat_id[:thread_id]'"),
 ):
     """Start scheduled agent execution.
 
     Examples:
         praisonai schedule start news-checker "Check AI news" --interval hourly
         praisonai schedule start news-checker --recipe news-monitor --interval hourly
+        praisonai schedule start news-checker "Check AI news" --interval hourly --deliver telegram:123456
     """
     if (task or recipe) and (name or not daemon or not agents_file or (task and recipe)):
         get_output_controller().print_error(
@@ -274,6 +276,7 @@ def schedule_start(
         schedule_max_retries=max_retries,
         timeout=timeout,
         max_cost=max_cost,
+        schedule_deliver=deliver,
     ))
 
 
@@ -527,6 +530,9 @@ def schedule_pause(
         output.print_success(f"Schedule '{job.name}' paused.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -551,6 +557,9 @@ def schedule_resume(
         output.print_success(f"Schedule '{job.name}' resumed.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -592,6 +601,9 @@ def schedule_update(
         output.print_success(f"Schedule '{job.name}' updated ({', '.join(changed)}).")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -621,6 +633,9 @@ def schedule_remove(
             raise typer.Exit(1)
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -677,7 +692,12 @@ def schedule_delete(
     if store_job is not None:
         # Remove the exact resolved record by id so a duplicate name cannot
         # cause a different job to be deleted.
-        if store.remove(store_job.id):
+        try:
+            removed = store.remove(store_job.id)
+        except OSError as e:
+            output.print_error(f"Could not save the change: {e}")
+            raise typer.Exit(1)
+        if removed:
             output.print_success(f"Schedule '{store_job.name}' removed.")
         else:
             output.print_error(f"Schedule '{store_job.name}' not found.")

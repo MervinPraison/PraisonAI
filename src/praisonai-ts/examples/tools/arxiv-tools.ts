@@ -8,7 +8,7 @@ async function searchPapers() {
     const maxResults = 5;
 
     console.log(`Searching for papers about "${query}"...`);
-    const papers = await searchTool.execute(query, maxResults);
+    const papers = await searchTool.execute({ query, maxResults });
     
     console.log('\nSearch Results:');
     papers.forEach((paper, index) => {
@@ -26,7 +26,7 @@ async function downloadPaper(paperId: string) {
     const downloadTool = new ArxivDownloadTool();
     console.log(`\nDownloading paper ${paperId}...`);
     
-    const pdfBuffer = await downloadTool.execute(paperId);
+    const pdfBuffer = await downloadTool.execute({ paperId });
     
     // Create downloads directory if it doesn't exist
     const downloadDir = path.join(__dirname, '..', 'downloads');

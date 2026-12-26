@@ -145,6 +145,9 @@ class _AgentServerRegistry:
         flag is cleared so a later ``launch()`` can retry the bind instead of
         registering routes on an app whose server never came up.
         """
+        from ..permissions.user_rules import let_user_rules_approve
+
+        let_user_rules_approve(False)  # others call these agents
         with self._lock:
             if self._started.get(port, False):
                 return False  # Already started

@@ -12,9 +12,14 @@ def test_flow_langfuse_context_observability_reuses_single_emitter(monkeypatch):
     sink_instances = []
     set_calls = []
 
+    bridge = object()
+
     class FakeSink:
         def __init__(self):
             sink_instances.append(self)
+
+        def context_sink(self):
+            return bridge
 
     class FakeContextTraceEmitter:
         def __init__(self, sink, enabled):
@@ -38,6 +43,7 @@ def test_flow_langfuse_context_observability_reuses_single_emitter(monkeypatch):
     assert len(set_calls) == 2
     assert set_calls[0] is set_calls[1]
     assert set_calls[0] is flow_helpers.get_langfuse_context_emitter()
+    assert set_calls[0].sink is bridge
 
 
 def test_setup_langfuse_observability_verbose_logs_warning(monkeypatch, capsys):
@@ -65,3 +71,25 @@ def test_setup_langfuse_observability_verbose_logs_warning(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "failed to initialize Langfuse observability" in captured.err
     assert "boom" in captured.err
+
+
+def test_langflow_components_define_observability_setup_once():
+    import ast
+    from pathlib import Path
+
+    import praisonai
+
+    package_dir = Path(praisonai.__file__).resolve().parent
+    for relative_path in (
+        "flow/components/PraisonAI/praisonai_agent.py",
+        "flow/components/PraisonAI/praisonai_agents.py",
+    ):
+        tree = ast.parse((package_dir / relative_path).read_text())
+        component_class = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        setup_defs = [
+            node
+            for node in component_class.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_setup_observability"
+        ]
+        assert len(setup_defs) == 1
+        assert "setup_langfuse_context_observability" in ast.unparse(setup_defs[0])

@@ -3,16 +3,17 @@
  * Token usage and cost tracking
  */
 
-import { CostTracker, createCostTracker, MODEL_PRICING, formatCost } from '../features/cost-tracker';
+import { CostTracker, createCostTracker, MODEL_PRICING, formatCost, type SessionStats } from '../features/cost-tracker';
+import { cliPath, readJson, updateJson } from '../runtime/local-store';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
-let tracker: CostTracker | null = null;
+const file = () => cliPath('cost.json');
 
-function getTracker(): CostTracker {
-  if (!tracker) {
-    tracker = createCostTracker();
-  }
+function trackerFrom(saved: { stats?: SessionStats }): CostTracker {
+  const tracker = createCostTracker();
+  if (saved.stats) tracker.fromJSON(saved.stats);
   return tracker;
 }
 
@@ -40,7 +41,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
 }
 
 async function handleSummary(isJson: boolean): Promise<void> {
-  const t = getTracker();
+  const t = trackerFrom(readJson(file(), {}));
   const stats = t.getStats();
   const breakdown = t.getBreakdownByModel();
 
@@ -64,12 +65,15 @@ async function handleAdd(args: string[], options: Record<string, unknown>, isJso
   const outputTokens = parseInt(args[2] || '0');
 
   if (isNaN(inputTokens) || isNaN(outputTokens)) {
-    console.error('Error: Invalid token counts');
-    process.exit(1);
+    fail('Invalid token counts', isJson);
   }
 
-  const t = getTracker();
-  const request = t.addUsage(model, inputTokens, outputTokens);
+  const request = await updateJson<{ stats?: SessionStats }, ReturnType<CostTracker['addUsage']>>(file(), {}, (saved) => {
+    const t = trackerFrom(saved);
+    const added = t.addUsage(model, inputTokens, outputTokens);
+    saved.stats = t.toJSON();
+    return added;
+  });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, request }, null, 2));
@@ -82,8 +86,7 @@ async function handleAdd(args: string[], options: Record<string, unknown>, isJso
 }
 
 async function handleReset(isJson: boolean): Promise<void> {
-  const t = getTracker();
-  t.reset();
+  await updateJson<{ stats?: SessionStats }>(file(), {}, (saved) => { delete saved.stats; });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, message: 'Cost tracker reset' }));
@@ -96,11 +99,12 @@ async function handlePricing(args: string[], isJson: boolean): Promise<void> {
   const model = args[0];
 
   if (model) {
-    const pricing = MODEL_PRICING[model] || MODEL_PRICING['default'];
+    const known = Object.prototype.hasOwnProperty.call(MODEL_PRICING, model);
+    const pricing = known ? MODEL_PRICING[model] : MODEL_PRICING['default'];
     if (isJson) {
-      console.log(JSON.stringify({ success: true, model, pricing }, null, 2));
+      console.log(JSON.stringify({ success: true, model, known, pricing }, null, 2));
     } else {
-      console.log(`Pricing for ${model}:`);
+      console.log(known ? `Pricing for ${model}:` : `${model} is not in the price list. This price is used instead:`);
       console.log(`  Input: $${pricing.inputCostPer1k}/1K tokens`);
       console.log(`  Output: $${pricing.outputCostPer1k}/1K tokens`);
     }
@@ -132,9 +136,9 @@ function showHelp(isJson: boolean): void {
     },
     examples: [
       'praisonai-ts cost summary',
-      'praisonai-ts cost add gpt-4o 1000 500',
+      'praisonai-ts cost add gpt-6-luna 1000 500',
       'praisonai-ts cost pricing',
-      'praisonai-ts cost pricing gpt-4o',
+      'praisonai-ts cost pricing gpt-6-luna',
       'praisonai-ts cost reset'
     ]
   };

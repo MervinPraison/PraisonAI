@@ -294,7 +294,7 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
             print("\n[bold]Options (uses global flags):[/bold]")
             print("  --workflow-var key=value                 - Set workflow variable (can be repeated)")
             print("  --var key=value                          - Set variable for YAML workflows")
-            print("  --llm <model>                            - LLM model (e.g., openai/gpt-4o-mini)")
+            print("  --llm <model>                            - LLM model (e.g., openai/gpt-6-luna)")
             print("  --tools <tools>                          - Tools (comma-separated, e.g., tavily)")
             print("  --planning                               - Enable planning mode")
             print("  --memory                                 - Enable memory")
@@ -428,6 +428,8 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         
         # Load and execute the YAML workflow with tool registry
         workflow = manager.load_yaml(yaml_file, tool_registry=tool_registry)
+        from praisonai._approval_spec import apply_workflow_approvals
+        apply_workflow_approvals(workflow)
 
         validate_workflow_framework = _fw_workflow_module().validate_workflow_framework
         validate_workflow_framework(
@@ -562,7 +564,8 @@ def _validate_yaml_workflow(self, yaml_file: str):
         print(f"[cyan]Validating: {yaml_file}[/cyan]")
         
         # Load raw YAML to check for non-canonical names
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             raw_data = yaml.safe_load(f)
         
         # Check for non-canonical names and suggest canonical ones

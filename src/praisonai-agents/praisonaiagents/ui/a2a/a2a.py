@@ -8,6 +8,7 @@ import asyncio
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, TYPE_CHECKING
 
+from praisonaiagents.ui.a2a import wire
 from praisonaiagents.ui.a2a.types import AgentCard
 from praisonaiagents.ui.a2a.agent_card import generate_agent_card
 from praisonaiagents.ui.a2a.task_store import TaskStore, TERMINAL_STATES
@@ -36,7 +37,7 @@ class A2A:
         app = FastAPI()
         app.include_router(a2a.get_router())
         
-        # Agent Card at: GET /.well-known/agent.json
+        # Agent Card at: GET /.well-known/agent-card.json
         # A2A endpoint at: POST /a2a
     
     Args:
@@ -50,7 +51,7 @@ class A2A:
         tags: OpenAPI tags for the router
         auth_token: Optional bearer token for authentication on POST /a2a.
                     When set, requests must include Authorization: Bearer <token>.
-                    Discovery (/.well-known/agent.json) remains public per spec.
+                    Discovery (/.well-known/agent-card.json) remains public per spec.
     """
     
     def __init__(
@@ -135,13 +136,17 @@ class A2A:
             host: Host to bind to (default: 127.0.0.1). A non-loopback host
                 without ``auth_token`` uses ``PRAISONAI_LAUNCH_AUTH_TOKEN`` or
                 a generated token that is printed once, like ``Agent.launch()``.
+                On a loopback host without a token the server answers requests
+                that name this machine only (``Host`` and any ``Origin``).
             port: Port to bind to (default: 8000)
         """
         import uvicorn
         from fastapi import FastAPI
 
         from praisonaiagents.agent.launch_security import launch_auth_token, require_bind_token
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
 
+        let_user_rules_approve(False)  # others call this agent
         token = require_bind_token(
             host, self.auth_token or launch_auth_token(), server="A2A.serve()",
             hint="Pass A2A(auth_token=...)", generate_into="PRAISONAI_LAUNCH_AUTH_TOKEN",
@@ -153,6 +158,10 @@ class A2A:
         
         app = FastAPI(title=self.name, version=self.version)
         app.include_router(self.get_router())
+        if not token:
+            from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+            app = guard_loopback_requests(app, host)
         uvicorn.run(app, host=host, port=port)
     
     def get_router(self) -> "APIRouter":
@@ -186,12 +195,13 @@ class A2A:
             if len(parts) != 2 or parts[0].lower() != "bearer" or not token_matches(parts[1], self.auth_token):
                 raise HTTPException(status_code=401, detail="Invalid token")
         
-        # Agent Card endpoint (well-known URI)
+        # Agent Card endpoint (well-known URI; agent.json is the name before 0.3)
+        @router.get("/.well-known/agent-card.json")
         @router.get("/.well-known/agent.json")
         async def get_agent_card():
             """Return the Agent Card for discovery."""
             card = self.get_agent_card()
-            return JSONResponse(content=card.model_dump(by_alias=True, exclude_none=True))
+            return JSONResponse(content=wire.card_to_wire(card))
         
         # Status endpoint
         @router.get("/status")
@@ -212,7 +222,8 @@ class A2A:
             """
             Handle A2A JSON-RPC 2.0 requests.
             
-            Supported methods:
+            The A2A 1.0 names (SendMessage, GetTask, ...) are answered in the
+            1.0 format, the earlier names below as before:
             - message/send: Send a message and get a response
             - message/stream: Send a message and stream the response
             - tasks/get: Get task status and history
@@ -224,6 +235,8 @@ class A2A:
                 return _jsonrpc_error(None, -32700, "Parse error: invalid JSON")
             
             # Validate JSON-RPC format
+            if not isinstance(body, dict):
+                return _jsonrpc_error(None, -32600, "Invalid Request: a single object is expected")
             if body.get("jsonrpc") != "2.0":
                 return _jsonrpc_error(
                     body.get("id"), -32600, "Invalid Request: jsonrpc must be '2.0'"
@@ -231,19 +244,33 @@ class A2A:
             
             request_id = body.get("id")
             method = body.get("method")
-            params = body.get("params", {})
+            params = body.get("params") or {}
+            if not isinstance(method, str):
+                return _jsonrpc_error(request_id, -32600, "Invalid Request: 'method' must be a string")
+            if not isinstance(params, dict):
+                return _jsonrpc_error(request_id, -32602, "Invalid params: an object is expected")
+            version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
+            if not wire.is_supported_version(version):
+                return _jsonrpc_error(
+                    request_id, wire.VERSION_NOT_SUPPORTED, f"A2A version not supported: {version}"
+                )
+            v1 = method in wire.METHODS
+            method = wire.METHODS.get(method, method)
+            problem = wire.params_problem(params) if v1 else None  # before the agent runs
+            if problem:
+                return _jsonrpc_error(request_id, -32602, f"Invalid params: {problem}")
             
             # Route to handler
             if method == "message/send":
-                return await self._handle_message_send(request_id, params)
+                return await self._handle_message_send(request_id, params, v1)
             elif method == "message/stream":
-                return await self._handle_message_stream(request_id, params)
+                return await self._handle_message_stream(request_id, params, v1)
             elif method == "tasks/get":
-                return self._handle_tasks_get(request_id, params)
+                return self._handle_tasks_get(request_id, params, v1)
             elif method == "tasks/cancel":
-                return self._handle_tasks_cancel(request_id, params)
+                return self._handle_tasks_cancel(request_id, params, v1)
             elif method == "tasks/list":
-                return self._handle_tasks_list(request_id, params)
+                return self._handle_tasks_list(request_id, params, v1)
             elif method == "agent/getExtendedCard":
                 return self._handle_get_extended_card(request_id, params)
             elif method in (
@@ -260,7 +287,7 @@ class A2A:
         
         return router
     
-    async def _handle_message_send(self, request_id, params: dict):
+    async def _handle_message_send(self, request_id, params: dict, v1: bool = False):
         """Handle message/send — create task, run agent, return result."""
         from fastapi.responses import JSONResponse
         from praisonaiagents.ui.a2a.types import (
@@ -270,6 +297,7 @@ class A2A:
             extract_user_input,
             praisonai_to_a2a_message,
             create_response_artifact,
+            chat_in_turn,
         )
         
         # Validate params
@@ -281,7 +309,10 @@ class A2A:
         try:
             message = _parse_message(msg_data)
         except Exception as e:
-            return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
+            return _jsonrpc_error(request_id, getattr(e, "code", -32602), f"Invalid params: {e}")
+        refusal = self._refuse_known_task(request_id, message) if v1 else None
+        if refusal is not None:
+            return refusal
         
         # Create task in store
         task = self.task_store.create_task(message)
@@ -296,13 +327,12 @@ class A2A:
                 try:
                     self.task_store.update_status(task_id, TaskState.WORKING)
                     if self.agent:
-                        response = await asyncio.to_thread(self.agent.chat, user_input_text)
+                        response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input_text)
                     elif self.agents:
-                        response = await asyncio.to_thread(self.agents.start, user_input_text)
+                        response, history = await asyncio.to_thread(self.agents.start, user_input_text), None
                     else:
                         raise RuntimeError("No agent or agents configured")
                     response_msg = praisonai_to_a2a_message(str(response), task_id=task_id)
-                    history = getattr(self.agent, "chat_history", None) if self.agent else None
                     artifact = create_response_artifact(str(response), chat_history=history)
                     self.task_store.add_to_history(task_id, response_msg)
                     self.task_store.add_artifact(task_id, artifact)
@@ -322,7 +352,7 @@ class A2A:
             return JSONResponse(content={
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": task.model_dump(by_alias=True, exclude_none=True),
+                "result": _sent_task(task, config, v1),
             })
         
         # Update to working
@@ -337,9 +367,9 @@ class A2A:
             
             # Run agent or agents (offload sync call to thread pool)
             if self.agent:
-                response = await asyncio.to_thread(self.agent.chat, user_input)
+                response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input)
             elif self.agents:
-                response = await asyncio.to_thread(self.agents.start, user_input)
+                response, history = await asyncio.to_thread(self.agents.start, user_input), None
             else:
                 raise RuntimeError("No agent or agents configured")
             
@@ -347,7 +377,6 @@ class A2A:
             response_msg = praisonai_to_a2a_message(
                 str(response), task_id=task.id
             )
-            history = getattr(self.agent, "chat_history", None) if self.agent else None
             artifact = create_response_artifact(str(response), chat_history=history)
             
             # Update task store
@@ -365,10 +394,10 @@ class A2A:
         return JSONResponse(content={
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": updated_task.model_dump(by_alias=True, exclude_none=True),
+            "result": _sent_task(updated_task, config, v1),
         })
     
-    async def _handle_message_stream(self, request_id, params: dict):
+    async def _handle_message_stream(self, request_id, params: dict, v1: bool = False):
         """Handle message/stream — create task, stream agent response as SSE."""
         from fastapi.responses import StreamingResponse
         from praisonaiagents.ui.a2a.types import TaskState
@@ -384,7 +413,10 @@ class A2A:
         try:
             message = _parse_message(msg_data)
         except Exception as e:
-            return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
+            return _jsonrpc_error(request_id, getattr(e, "code", -32602), f"Invalid params: {e}")
+        refusal = self._refuse_known_task(request_id, message) if v1 else None
+        if refusal is not None:
+            return refusal
         
         # Create task in store
         task = self.task_store.create_task(message)
@@ -395,6 +427,7 @@ class A2A:
         # Determine which entity to stream from
         stream_entity = self.agent if self.agent else self.agents
         
+        config = params.get("configuration") or {}
         # Stream the response using existing streaming helper
         return StreamingResponse(
             stream_agent_response(
@@ -404,6 +437,7 @@ class A2A:
                 context_id=task.context_id,
                 task_store=self.task_store,
                 running=self._running,
+                encoder=wire.A2AWireEncoder(request_id, config.get("historyLength")) if v1 else None,
             ),
             media_type="text/event-stream",
             headers={
@@ -413,7 +447,7 @@ class A2A:
             },
         )
     
-    def _handle_tasks_get(self, request_id, params: dict):
+    def _handle_tasks_get(self, request_id, params: dict, v1: bool = False):
         """Handle tasks/get — return existing task."""
         from fastapi.responses import JSONResponse
         
@@ -423,15 +457,16 @@ class A2A:
         
         task = self.task_store.get_task(task_id)
         if not task:
-            return _jsonrpc_error(request_id, -32000, f"Task not found: {task_id}")
+            return _jsonrpc_error(request_id, wire.TASK_NOT_FOUND, f"Task not found: {task_id}")
         
         return JSONResponse(content={
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": task.model_dump(by_alias=True, exclude_none=True),
+            "result": wire.task_to_wire(task, params.get("historyLength")) if v1
+            else task.model_dump(by_alias=True, exclude_none=True),
         })
     
-    def _handle_tasks_cancel(self, request_id, params: dict):
+    def _handle_tasks_cancel(self, request_id, params: dict, v1: bool = False):
         """Handle tasks/cancel — cancel existing task."""
         from fastapi.responses import JSONResponse
         
@@ -441,7 +476,7 @@ class A2A:
         
         existing = self.task_store.get_task(task_id)
         if not existing:
-            return _jsonrpc_error(request_id, -32000, f"Task not found: {task_id}")
+            return _jsonrpc_error(request_id, wire.TASK_NOT_FOUND, f"Task not found: {task_id}")
         if existing.status.state in TERMINAL_STATES:
             return _jsonrpc_error(
                 request_id, -32002,
@@ -456,15 +491,33 @@ class A2A:
         return JSONResponse(content={
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": task.model_dump(by_alias=True, exclude_none=True),
+            "result": wire.task_to_wire(task) if v1
+            else task.model_dump(by_alias=True, exclude_none=True),
         })
     
-    def _handle_tasks_list(self, request_id, params: dict):
+    def _refuse_known_task(self, request_id, message):
+        """A message may name an existing task only; ours take one message each."""
+        if not message.task_id:
+            return None
+        if self.task_store.get_task(message.task_id) is None:
+            return _jsonrpc_error(request_id, wire.TASK_NOT_FOUND, f"Task not found: {message.task_id}")
+        return _jsonrpc_error(
+            request_id, wire.UNSUPPORTED_OPERATION,
+            "A task takes one message. Send the next one with its contextId and without taskId",
+        )
+    
+    def _handle_tasks_list(self, request_id, params: dict, v1: bool = False):
         """Handle tasks/list — list tasks, optionally filtered by context_id."""
         from fastapi.responses import JSONResponse
         
         context_id = params.get("contextId") or params.get("context_id")
         tasks = self.task_store.list_tasks(context_id=context_id)
+        if v1:
+            try:
+                result = wire.list_tasks_to_wire(tasks, params)
+            except (AttributeError, TypeError, ValueError) as e:
+                return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
+            return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": result})
         
         return JSONResponse(content={
             "jsonrpc": "2.0",
@@ -486,20 +539,20 @@ class A2A:
         return JSONResponse(content={
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": self._extended_agent_card.model_dump(by_alias=True, exclude_none=True),
+            "result": wire.card_to_wire(self._extended_agent_card),
         })
     
     def _handle_push_notification(self, request_id, method: str, params: dict):
         """Handle push notification config methods — extensible hook.
         
-        Returns -32601 (method not found) unless push_notifications capability
+        Returns -32003 (push notifications not supported) unless push_notifications capability
         is advertised. External providers can subclass A2A and override this
         to implement full push notification support.
         """
         card = self.get_agent_card()
         if not card.capabilities.push_notifications:
             return _jsonrpc_error(
-                request_id, -32601,
+                request_id, wire.PUSH_NOT_SUPPORTED,
                 f"Push notifications not supported: {method}"
             )
         
@@ -522,6 +575,15 @@ def _jsonrpc_error(request_id, code: int, message: str):
         "id": request_id,
         "error": {"code": code, "message": message},
     })
+
+def _sent_task(task, config: dict, v1: bool) -> dict:
+    """The result of a sent message: a SendMessageResponse in 1.0, the bare task before."""
+    if v1:
+        return {"task": wire.task_to_wire(task, config.get("historyLength"))}
+    return task.model_dump(by_alias=True, exclude_none=True)
+
+class _ContentTypeNotSupported(ValueError):
+    code = wire.CONTENT_TYPE_NOT_SUPPORTED
 
 def _parse_message(msg_data: dict):
     """Parse a raw dict into an A2A Message object.
@@ -555,13 +617,15 @@ def _parse_message(msg_data: dict):
                 data=part_data["data"],
                 metadata=part_data.get("metadata"),
             ))
+        elif "raw" in part_data:
+            raise _ContentTypeNotSupported("inline file content ('raw') is not supported, send a 'url'")
     
     if not parts:
         raise ValueError("Message must contain at least one part")
     
     return Message(
         message_id=msg_data.get("messageId", "msg-auto"),
-        role=msg_data.get("role", "user"),
+        role=wire.role_from_wire(msg_data.get("role", "user")),
         parts=parts,
         context_id=msg_data.get("contextId"),
         task_id=msg_data.get("taskId"),

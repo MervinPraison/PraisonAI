@@ -23,11 +23,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::agent::Agent;
 use crate::error::Result;
+use crate::values::{current_timestamp, to_map};
 
 /// Types of bot messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,31 +56,8 @@ impl Default for MessageType {
 
 impl std::fmt::Display for MessageType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Text => "text",
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-            Self::File => "file",
-            Self::Location => "location",
-            Self::Sticker => "sticker",
-            Self::Command => "command",
-            Self::Callback => "callback",
-            Self::Reaction => "reaction",
-            Self::Reply => "reply",
-            Self::Edit => "edit",
-            Self::Delete => "delete",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
-}
-
-/// Get current timestamp in seconds since UNIX epoch.
-fn current_timestamp() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 /// Represents a user in a messaging platform.
@@ -136,13 +113,7 @@ impl BotUser {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("user_id".to_string(), serde_json::json!(self.user_id));
-        map.insert("username".to_string(), serde_json::json!(self.username));
-        map.insert("display_name".to_string(), serde_json::json!(self.display_name));
-        map.insert("is_bot".to_string(), serde_json::json!(self.is_bot));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map
+        to_map(self)
     }
 }
 
@@ -191,12 +162,7 @@ impl BotChannel {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("channel_id".to_string(), serde_json::json!(self.channel_id));
-        map.insert("name".to_string(), serde_json::json!(self.name));
-        map.insert("channel_type".to_string(), serde_json::json!(self.channel_type));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map
+        to_map(self)
     }
 }
 
@@ -369,18 +335,7 @@ impl BotMessage {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("message_id".to_string(), serde_json::json!(self.message_id));
-        map.insert("content".to_string(), self.content.clone());
-        map.insert("message_type".to_string(), serde_json::json!(self.message_type.to_string()));
-        map.insert("sender".to_string(), serde_json::json!(self.sender.as_ref().map(|s| s.to_dict())));
-        map.insert("channel".to_string(), serde_json::json!(self.channel.as_ref().map(|c| c.to_dict())));
-        map.insert("timestamp".to_string(), serde_json::json!(self.timestamp));
-        map.insert("reply_to".to_string(), serde_json::json!(self.reply_to));
-        map.insert("thread_id".to_string(), serde_json::json!(self.thread_id));
-        map.insert("attachments".to_string(), serde_json::json!(self.attachments));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map
+        to_map(self)
     }
 }
 

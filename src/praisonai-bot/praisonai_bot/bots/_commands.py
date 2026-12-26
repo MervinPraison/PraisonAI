@@ -44,13 +44,16 @@ class CommandAccessPolicy:
         """Initialize command access policy.
         
         Args:
-            admin_users: Set of user IDs who can run any command
+            admin_users: Set of user IDs who can run any command. An empty set
+                means no admins (privileged commands are restricted); None
+                means not configured
             user_allowed_commands: Set of commands regular users can run.
                 None means all commands allowed (backward compatibility)
             platform: Channel platform; phone ids compare by their digits
         """
         self.platform = platform
         self.admin_users = admin_users or set()
+        self._admins_written = admin_users is not None
         self.user_allowed_commands = user_allowed_commands
 
     @property
@@ -60,8 +63,14 @@ class CommandAccessPolicy:
         When False the policy is permissive (legacy behaviour); when True the
         privileged-command guard applies.
         """
-        return bool(self.admin_users) or self.user_allowed_commands is not None
+        return bool(self.admin_users) or self._admins_written or self.user_allowed_commands is not None
     
+    def is_admin(self, user_id: str) -> bool:
+        """Whether *user_id* is one of ``admin_users``, in any form an id is written."""
+        from ._channel_access import is_listed
+
+        return is_listed(user_id, self.admin_users, self.platform)
+
     def can_run(self, user_id: str, command: str) -> bool:
         """Check if user can run a specific command.
         
@@ -72,10 +81,8 @@ class CommandAccessPolicy:
         Returns:
             True if user can run the command
         """
-        from ._channel_access import is_listed
-
         # Admins can run any command
-        if is_listed(user_id, self.admin_users, self.platform):
+        if self.is_admin(user_id):
             return True
         
         # Always-allowed commands are available to everyone
@@ -107,7 +114,7 @@ class CommandAccessPolicy:
         Returns:
             Set of command names the user can run
         """
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return all_commands
         
         if self.user_allowed_commands is None:
@@ -363,7 +370,7 @@ class CommandRegistry:
             lines.append(f"Username: {username}")
         
         if policy:
-            if user_id in policy.admin_users:
+            if policy.is_admin(user_id):
                 lines.append("Role: Admin (all commands available)")
             else:
                 lines.append("Role: User")
@@ -700,10 +707,9 @@ def build_command_access_policy(config: Any, platform: str = "") -> CommandAcces
     Returns:
         A configured CommandAccessPolicy.
     """
-    from ._channel_access import access_setting, split_ids
+    from ._channel_access import access_setting, admin_ids, split_ids, warn_unmatched_ids
 
-    admin_users = set(split_ids(access_setting(config, "admin_users")))
-
+    warn_unmatched_ids(config, platform)
     user_allowed_commands: Optional[Set[str]] = None
     allowed_raw = access_setting(config, "user_allowed_commands")
     if allowed_raw is not None:
@@ -712,7 +718,7 @@ def build_command_access_policy(config: Any, platform: str = "") -> CommandAcces
         user_allowed_commands = set(split_ids(allowed_raw))
 
     return CommandAccessPolicy(
-        admin_users=admin_users,
+        admin_users=admin_ids(config, platform),
         user_allowed_commands=user_allowed_commands,
         platform=platform,
     )
@@ -779,7 +785,7 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str) -> str:
+def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -788,6 +794,7 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     Args:
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
+        chat_id: Chat the command came from; a run there is cancelled first
         
     Returns:
         Response message indicating success or failure
@@ -815,7 +822,9 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     
     # Handle BotSessionManager (legacy approach)
     elif hasattr(session_manager, 'cancel_run'):
-        was_cancelled = session_manager.cancel_run(user_id, "user_stop_command")
+        was_cancelled = session_manager.cancel_run(
+            user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
+        )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
         else:
@@ -1139,6 +1148,14 @@ def check_code_skew(session_manager) -> Optional[str]:
     return None
 
 
+def _storage_key_for(session_manager, user_id: str) -> str:
+    """The key *user_id*'s session is stored under, or the user id itself."""
+    try:
+        return session_manager._storage_key(user_id)
+    except Exception:
+        return user_id
+
+
 def handle_model_command(
     session_manager,
     user_id: str,
@@ -1149,10 +1166,11 @@ def handle_model_command(
 ) -> str:
     """Handle /model command for runtime model switching.
 
-    Accepts ``/model <name> [--provider <p>] [--base-url <url>]``. The switch
-    is stored as a typed override and applied by ``chat()`` to every following
-    turn; when the provider or endpoint changes the session's client is rebuilt
-    from the agent's own credentials (Issue #7486).
+    Accepts ``/model <name> [--provider <p>] [--base-url <url>] [--once]``. The
+    switch is stored as a typed override and applied by ``chat()`` to every
+    following turn, or only to the next one with ``--once``. When the provider
+    or endpoint changes the session's client is rebuilt from the agent's own
+    credentials (Issue #7486).
 
     Args:
         session_manager: BotSessionManager instance
@@ -1166,8 +1184,8 @@ def handle_model_command(
     from ._model_override import (
         ModelOverride,
         ModelSwitchError,
+        _parse_model_args,
         coerce_override,
-        parse_model_override_args,
     )
 
     # Pre-flight code-skew guard: if the gateway's code changed on disk since
@@ -1180,17 +1198,12 @@ def handle_model_command(
 
     # Resolve the storage key so the override is keyed identically to how
     # chat() looks it up (handles cross-platform identity resolution).
-    storage_key = user_id
-    if hasattr(session_manager, '_storage_key'):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     # Adapters forward the raw remainder of the command, so parse the flags
     # here rather than in each channel.
     try:
-        model, provider, base_url = parse_model_override_args(model_name)
+        model, provider, base_url, once = _parse_model_args(model_name)
     except ModelSwitchError as exc:
         return f"⚠️ {exc}"
 
@@ -1205,26 +1218,41 @@ def handle_model_command(
         else:
             current = getattr(session_manager, '_model_overrides', {}).get(storage_key)
         current = coerce_override(current) if current is not None else None
+        source = "this conversation (/model)"
+        shown_provider = current.provider if current is not None else None
         if current is None and agent is not None:
-            configured = getattr(agent, 'llm', None)
+            # Another user's running turn may have swapped ``agent.llm``, so
+            # read the configured settings when the manager keeps them.
+            view = getattr(session_manager, '_configured_agent_view', None)
+            configured = getattr(view(agent) if callable(view) else agent, 'llm', None)
             if isinstance(configured, str) and configured:
                 current = ModelOverride(model=configured)
+                source = "agent configuration"
+                shown_provider = current.provider_id
+        next_only = getattr(session_manager, '_model_override_once', {}).get(storage_key)
+        next_line = [f"Next message only: {next_only.model}"] if next_only else []
         if current is None:
-            return (
+            return "\n".join([
                 "No model configured. Use /model <name> to set one "
-                "(e.g., /model gpt-4o or /model llama3 --base-url "
-                "http://127.0.0.1:11434/v1)."
-            )
+                "(e.g., /model gpt-6-luna or /model llama3 --base-url "
+                "http://127.0.0.1:11434/v1).",
+                *next_line,
+            ])
         lines = [f"Current model: {current.model}"]
-        if current.provider:
-            lines.append(f"Provider: {current.provider}")
+        if shown_provider:
+            lines.append(f"Provider: {shown_provider}")
         if current.base_url:
             lines.append(f"Endpoint: {current.display_base_url}")
+        lines.append(f"Source: {source}")
+        lines.extend(next_line)
         lines.append(
-            "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
-            "(e.g., /model gpt-4o)"
+            "Use /model <name> [--provider <p>] [--base-url <url>] [--once] to "
+            "switch (e.g., /model gpt-6-luna; --once: next message only)"
         )
         return "\n".join(lines)
+
+    if once and not callable(setter):
+        return "⚠️ --once is not available here."
 
     try:
         # Endpoint changes are allowed for local/managed endpoints; only a
@@ -1244,7 +1272,9 @@ def handle_model_command(
     # never mutated for other concurrent users.
     if callable(setter):
         try:
-            _override, persisted = setter(user_id, override, agent=agent)
+            # Pass ``once`` only when asked, so older setters keep working.
+            extra = {"once": True} if once else {}
+            _override, persisted = setter(user_id, override, agent=agent, **extra)
         except ModelSwitchError as exc:
             return f"⚠️ {exc}"
     else:
@@ -1255,11 +1285,19 @@ def handle_model_command(
         session_manager._model_overrides[storage_key] = override
         persisted = False
 
-    lines = [f"✅ Model switched to {model} for this conversation."]
+    if once:
+        lines = [
+            f"✅ Your next message uses {model}. After that, the previous model "
+            "is used again."
+        ]
+    else:
+        lines = [f"✅ Model switched to {model} for this conversation."]
     if override.provider:
         lines.append(f"Provider: {override.provider}")
     if override.base_url:
         lines.append(f"Endpoint: {override.display_base_url}")
+    if once:
+        return "\n".join(lines)
     if persisted:
         lines.append("This switch is saved and will survive a gateway restart.")
     else:
@@ -1353,23 +1391,9 @@ def handle_compress_command(
             return "ℹ️ Conversation too short to compress (need at least 10 messages)."
         
         # Import optimizer
-        try:
-            from praisonaiagents.context.optimizer import SummarizeOptimizer
-            from praisonaiagents.context.tokens import estimate_messages_tokens
-        except ImportError:
-            # Fallback to simple truncation
-            original_len = len(history)
-            # Keep system messages and last 5 exchanges
-            system_msgs = [m for m in history if m.get("role") == "system"]
-            other_msgs = [m for m in history if m.get("role") != "system"]
-            compressed = system_msgs + other_msgs[-10:]  # Keep last 5 exchanges (10 messages)
-            
-            session_manager._histories[storage_key] = compressed
-            removed = original_len - len(compressed)
-            
-            return f"✅ Compressed conversation: removed {removed} older messages."
-        
-        # Use SummarizeOptimizer if available
+        from praisonaiagents.context.optimizer import SummarizeOptimizer
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
         original_tokens = estimate_messages_tokens(history)
         optimizer = SummarizeOptimizer(preserve_recent=10)
         
@@ -1417,12 +1441,7 @@ def handle_recap_command(
     Returns:
         A short recap block, or guidance when there is nothing to recap.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1771,12 +1790,7 @@ def handle_sessions_command(
     # Scope every lookup to the requesting user's storage key so one user can
     # never enumerate another user's sessions (the in-memory `_histories` map
     # is a *shared* dict keyed by per-user storage key).
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     keys: List[str] = []
     list_fn = getattr(session_manager, "list_sessions", None)
@@ -1871,12 +1885,7 @@ def get_last_user_message(
     Returns:
         The previous user message text, or ``None`` if there is nothing to retry.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1942,12 +1951,7 @@ def handle_reasoning_command(
     Returns:
         Response message reflecting the new visibility state.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if store is None:
@@ -1987,12 +1991,7 @@ def is_reasoning_visible(session_manager, user_id: str) -> bool:
     Returns:
         ``True`` if reasoning output should be shown, else ``False``.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if not isinstance(store, dict):

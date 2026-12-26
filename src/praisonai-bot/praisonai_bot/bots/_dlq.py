@@ -41,7 +41,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, List, Optional, Union
+from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 # not to blow up disk on chronic LLM failures.
 _DEFAULT_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_SIZE = 10_000
+
+_EntryT = TypeVar("_EntryT")
 
 
 @dataclass(frozen=True)
@@ -101,31 +103,12 @@ def enqueue_inbound(dlq: Any, *, authority: str = "", **fields: Any) -> Any:
 ReplayHandler = Callable[[DLQEntry], Awaitable[bool]]
 
 
-class InboundDLQ:
-    """SQLite-backed dead-letter queue for failed inbound bot messages.
+class _DeadLetterStore(Generic[_EntryT]):
+    """Housekeeping of a dead-letter table; subclasses own its schema and enqueue."""
 
-    Args:
-        path: SQLite file path. Created if missing; parent dirs created.
-        max_size: Maximum entries kept; oldest evicted when exceeded.
-        ttl_seconds: Entries older than this are evicted on the next
-            ``enqueue()`` or ``evict_expired()`` call.
-
-    Example::
-
-        from praisonai_bot.bots import InboundDLQ, BotSessionManager
-
-        dlq = InboundDLQ(path="~/.praisonai/dlq.sqlite")
-        mgr = BotSessionManager(platform="telegram", dlq=dlq)
-
-        # Later, an admin replays:
-        async def my_handler(entry):
-            try:
-                await mgr.chat(agent, entry.user_id, entry.prompt)
-                return True
-            except Exception:
-                return False
-        await dlq.replay(my_handler)
-    """
+    _table: str
+    _columns: str
+    _entry: Type[_EntryT]
 
     def __init__(
         self,
@@ -141,13 +124,115 @@ class InboundDLQ:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    # ── Schema ──────────────────────────────────────────────────────
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
+    def purge(self) -> int:
+        """Delete all entries. Returns count removed."""
+        with self._lock, self._connect() as conn:
+            n = conn.execute(f"SELECT COUNT(*) FROM {self._table}").fetchone()[0]
+            conn.execute(f"DELETE FROM {self._table}")
+            return int(n)
+
+    def evict_expired(self) -> int:
+        """Drop entries older than ``ttl_seconds``. Returns count removed."""
+        with self._lock, self._connect() as conn:
+            return self._evict_expired_locked(conn)
+
+    def _evict_expired_locked(self, conn: sqlite3.Connection) -> int:
+        cutoff = time.time() - self.ttl_seconds
+        cur = conn.execute(f"DELETE FROM {self._table} WHERE ts <= ?", (cutoff,))
+        return int(cur.rowcount or 0)
+
+    def _evict_overflow_locked(self, conn: sqlite3.Connection) -> int:
+        n = conn.execute(f"SELECT COUNT(*) FROM {self._table}").fetchone()[0]
+        if n <= self.max_size:
+            return 0
+        excess = n - self.max_size
+        cur = conn.execute(
+            f"DELETE FROM {self._table} WHERE id IN "
+            f"(SELECT id FROM {self._table} ORDER BY ts ASC LIMIT ?)",
+            (excess,),
+        )
+        return int(cur.rowcount or 0)
+
+    def size(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {self._table}").fetchone()[0])
+
+    def _select(self, order: str, limit: int) -> List[_EntryT]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._columns} FROM {self._table} ORDER BY ts {order} LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [self._entry(*r) for r in rows]
+
+    def list(self, limit: int = 100) -> List[_EntryT]:
+        """Return up to ``limit`` entries, newest first."""
+        return self._select("DESC", limit)
+
+    def _list_oldest_first(self, limit: int = 100) -> List[_EntryT]:
+        """Return up to ``limit`` entries, oldest first for replay."""
+        return self._select("ASC", limit)
+
+    def _delete(self, entry_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(f"DELETE FROM {self._table} WHERE id = ?", (entry_id,))
+
+    def _increment_attempts(self, entry_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE {self._table} SET attempts = attempts + 1 WHERE id = ?",
+                (entry_id,),
+            )
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(path={str(self.path)!r}, "
+            f"size={self.size()}, "
+            f"max_size={self.max_size}, ttl={self.ttl_seconds}s)"
+        )
+
+
+class InboundDLQ(_DeadLetterStore[DLQEntry]):
+    """SQLite-backed dead-letter queue for failed inbound bot messages.
+
+    Args:
+        path: SQLite file path. Created if missing; parent dirs created.
+        max_size: Maximum entries kept; oldest evicted when exceeded.
+        ttl_seconds: Entries older than this are evicted on the next
+            ``enqueue()`` or ``evict_expired()`` call.
+
+    Example::
+
+        from praisonai_bot.bots import InboundDLQ, BotSessionManager
+        from praisonai_bot.bots._turn_outcome import may_repeat
+
+        dlq = InboundDLQ(path="~/.praisonai/dlq.sqlite")
+        mgr = BotSessionManager(platform="telegram", dlq=dlq)
+
+        # Later, an admin replays:
+        async def my_handler(entry):
+            try:
+                await mgr.chat(agent, entry.user_id, entry.prompt)
+                return True
+            except Exception as exc:
+                return not may_repeat(exc)  # keep it, unless a tool has run
+        await dlq.replay(my_handler)
+    """
+
+    _table = "entries"
+    _columns = (
+        "id, ts, platform, user_id, prompt, chat_id, thread_id, user_name, "
+        "error, attempts, COALESCE(authority, '')"
+    )
+    _entry = DLQEntry
+
+    # ── Schema ──────────────────────────────────────────────────────
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -218,72 +303,6 @@ class InboundDLQ:
                 conn.rollback()
                 raise
 
-    def purge(self) -> int:
-        """Delete all entries. Returns count removed."""
-        with self._lock, self._connect() as conn:
-            n = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-            conn.execute("DELETE FROM entries")
-            return int(n)
-
-    def evict_expired(self) -> int:
-        """Drop entries older than ``ttl_seconds``. Returns count removed."""
-        with self._lock, self._connect() as conn:
-            return self._evict_expired_locked(conn)
-
-    def _evict_expired_locked(self, conn: sqlite3.Connection) -> int:
-        cutoff = time.time() - self.ttl_seconds
-        cur = conn.execute("DELETE FROM entries WHERE ts <= ?", (cutoff,))
-        return int(cur.rowcount or 0)
-
-    def _evict_overflow_locked(self, conn: sqlite3.Connection) -> int:
-        n = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        if n <= self.max_size:
-            return 0
-        excess = n - self.max_size
-        cur = conn.execute(
-            "DELETE FROM entries WHERE id IN "
-            "(SELECT id FROM entries ORDER BY ts ASC LIMIT ?)",
-            (excess,),
-        )
-        return int(cur.rowcount or 0)
-
-    # ── Queries ─────────────────────────────────────────────────────
-    def size(self) -> int:
-        with self._lock, self._connect() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
-
-    def list(self, limit: int = 100) -> List[DLQEntry]:
-        """Return up to ``limit`` entries, newest first."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, ts, platform, user_id, prompt,
-                       chat_id, thread_id, user_name, error, attempts,
-                       COALESCE(authority, '')
-                FROM entries
-                ORDER BY ts DESC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-        return [DLQEntry(*r) for r in rows]
-
-    def _list_oldest_first(self, limit: int = 100) -> List[DLQEntry]:
-        """Return up to ``limit`` entries, oldest first for replay."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, ts, platform, user_id, prompt,
-                       chat_id, thread_id, user_name, error, attempts,
-                       COALESCE(authority, '')
-                FROM entries
-                ORDER BY ts ASC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-        return [DLQEntry(*r) for r in rows]
-
     # ── Replay ──────────────────────────────────────────────────────
     async def replay(
         self,
@@ -317,24 +336,6 @@ class InboundDLQ:
                 failed += 1
         return succeeded, failed
 
-    def _delete(self, entry_id: int) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-
-    def _increment_attempts(self, entry_id: int) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE entries SET attempts = attempts + 1 WHERE id = ?",
-                (entry_id,),
-            )
-
-    def __repr__(self) -> str:
-        return (
-            f"InboundDLQ(path={str(self.path)!r}, "
-            f"size={self.size()}, "
-            f"max_size={self.max_size}, ttl={self.ttl_seconds}s)"
-        )
-
 
 @dataclass(frozen=True)
 class OutboundDLQEntry:
@@ -351,7 +352,7 @@ class OutboundDLQEntry:
     attempts: int
 
 
-class OutboundDLQ:
+class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     """SQLite-backed dead-letter queue for failed outbound bot messages.
 
     When a bot fails to send a response after exhausting retries (due to
@@ -388,28 +389,21 @@ class OutboundDLQ:
         await dlq.replay(replay_handler)
     """
 
-    def __init__(
-        self,
-        path: Union[str, Path],
-        *,
-        max_size: int = _DEFAULT_MAX_SIZE,
-        ttl_seconds: int = _DEFAULT_TTL_SECONDS,
-    ) -> None:
-        self.path = Path(path).expanduser()
-        self.max_size = int(max_size)
-        self.ttl_seconds = int(ttl_seconds)
-        self._lock = threading.Lock()
-        # Nested-park guard (Issue #3862). While a boot-time drainer redelivers
-        # a parked reply through the adapter's normal ``send_message``, a
-        # re-failure re-enters ``enqueue_outbound`` via the resilience wrapper
-        # and would create a *duplicate* row for the very reply ``replay`` is
-        # already keeping + re-attempting. We suppress **only that** nested
-        # re-park by matching the in-flight entry's identity — a *different*
-        # (genuinely new) reply that fails concurrently is still persisted, so
-        # the durable-outbound contract holds even during recovery.
-        self._redelivering: Optional[tuple[str, str, str, str]] = None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+    _table = "outbound_entries"
+    _columns = (
+        "id, ts, platform, channel_id, reply_text, thread_id, reply_to, error, attempts"
+    )
+    _entry = OutboundDLQEntry
+
+    # Nested-park guard (Issue #3862). While a boot-time drainer redelivers
+    # a parked reply through the adapter's normal ``send_message``, a
+    # re-failure re-enters ``enqueue_outbound`` via the resilience wrapper
+    # and would create a *duplicate* row for the very reply ``replay`` is
+    # already keeping + re-attempting. We suppress **only that** nested
+    # re-park by matching the in-flight entry's identity — a *different*
+    # (genuinely new) reply that fails concurrently is still persisted, so
+    # the durable-outbound contract holds even during recovery.
+    _redelivering: Optional[tuple[str, str, str, str]] = None
 
     @staticmethod
     def _park_signature(
@@ -418,12 +412,6 @@ class OutboundDLQ:
         # error/ts are intentionally excluded: the same obligation re-parks with
         # a fresh error string and time on each failed redelivery attempt.
         return (platform, channel_id, reply_text, f"{thread_id}\x00{reply_to}")
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -513,54 +501,6 @@ class OutboundDLQ:
                 conn.rollback()
                 raise
 
-    def purge(self) -> int:
-        """Delete all entries. Returns count removed."""
-        with self._lock, self._connect() as conn:
-            n = conn.execute("SELECT COUNT(*) FROM outbound_entries").fetchone()[0]
-            conn.execute("DELETE FROM outbound_entries")
-            return int(n)
-
-    def evict_expired(self) -> int:
-        """Drop entries older than ``ttl_seconds``. Returns count removed."""
-        with self._lock, self._connect() as conn:
-            return self._evict_expired_locked(conn)
-
-    def _evict_expired_locked(self, conn: sqlite3.Connection) -> int:
-        cutoff = time.time() - self.ttl_seconds
-        cur = conn.execute("DELETE FROM outbound_entries WHERE ts <= ?", (cutoff,))
-        return int(cur.rowcount or 0)
-
-    def _evict_overflow_locked(self, conn: sqlite3.Connection) -> int:
-        n = conn.execute("SELECT COUNT(*) FROM outbound_entries").fetchone()[0]
-        if n <= self.max_size:
-            return 0
-        excess = n - self.max_size
-        cur = conn.execute(
-            "DELETE FROM outbound_entries WHERE id IN "
-            "(SELECT id FROM outbound_entries ORDER BY ts ASC LIMIT ?)",
-            (excess,),
-        )
-        return int(cur.rowcount or 0)
-
-    def size(self) -> int:
-        with self._lock, self._connect() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM outbound_entries").fetchone()[0])
-
-    def list(self, limit: int = 100) -> List[OutboundDLQEntry]:
-        """Return up to ``limit`` entries, newest first."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, ts, platform, channel_id, reply_text,
-                       thread_id, reply_to, error, attempts
-                FROM outbound_entries
-                ORDER BY ts DESC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-        return [OutboundDLQEntry(*r) for r in rows]
-
     async def replay(
         self,
         handler: Callable[[OutboundDLQEntry], Awaitable[bool]],
@@ -648,38 +588,7 @@ class OutboundDLQ:
         finally:
             self._redelivering = None
 
-    def _list_oldest_first(self, limit: int = 100) -> List[OutboundDLQEntry]:
-        """Return up to ``limit`` entries, oldest first for replay."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, ts, platform, channel_id, reply_text,
-                       thread_id, reply_to, error, attempts
-                FROM outbound_entries
-                ORDER BY ts ASC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-        return [OutboundDLQEntry(*r) for r in rows]
-
-    def _delete_entry(self, entry_id: int) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM outbound_entries WHERE id = ?", (entry_id,))
-
-    def _increment_attempts(self, entry_id: int) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE outbound_entries SET attempts = attempts + 1 WHERE id = ?",
-                (entry_id,),
-            )
-
-    def __repr__(self) -> str:
-        return (
-            f"OutboundDLQ(path={str(self.path)!r}, "
-            f"size={self.size()}, "
-            f"max_size={self.max_size}, ttl={self.ttl_seconds}s)"
-        )
+    _delete_entry = _DeadLetterStore._delete
 
 
 __all__ = ["InboundDLQ", "DLQEntry", "ReplayHandler", "OutboundDLQ", "OutboundDLQEntry"]

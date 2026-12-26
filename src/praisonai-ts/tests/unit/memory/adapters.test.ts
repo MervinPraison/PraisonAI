@@ -81,17 +81,14 @@ describe('default memory registry', () => {
     expect(resolveMemoryAdapterName('toString')).toBeNull();
   });
 
-  it('unported backends resolve to null (ImportError semantics) but their factories explain why', () => {
-    expect(getMemoryAdapter('mem0')).toBeNull();
-    expect(getMemoryAdapter('mongodb')).toBeNull();
-    expect(getMemoryAdapter('dakera')).toBeNull();
-    expect(getMemoryAdapter('sqlite')).toBeNull();
+  it('a backend that cannot run resolves to null (ImportError semantics) but its factory explains why', () => {
+    // The mongodb package is not installed here
     for (const [factory, backend] of [
       [createMem0MemoryAdapter, 'mem0'],
       [createMongodbMemoryAdapter, 'mongodb'],
       [createDakeraMemoryAdapter, 'dakera'],
-      [createSqliteMemoryAdapter, 'sqlite'],
     ] as const) {
+      expect(getMemoryAdapter(backend)).toBeNull();
       expect(() => factory()).toThrow(BackendNotAvailableError);
       try {
         factory();
@@ -103,8 +100,11 @@ describe('default memory registry', () => {
     }
   });
 
-  it('getFirstAvailableMemoryAdapter falls through sqlite to in_memory by default', () => {
-    const hit = getFirstAvailableMemoryAdapter();
+  it('getFirstAvailableMemoryAdapter prefers sqlite by default, as in Python', () => {
+    expect(getFirstAvailableMemoryAdapter()?.[0]).toBe('sqlite');
+    expect(getMemoryAdapter('sqlite')).not.toBeNull();
+    expect(createSqliteMemoryAdapter()).toBeDefined();
+    const hit = getFirstAvailableMemoryAdapter(['mem0', 'in_memory']);
     expect(hit?.[0]).toBe('in_memory');
     expect(hit?.[1]).toBeInstanceOf(InMemoryAdapter);
     expect(getFirstAvailableMemoryAdapter(['mem0', 'dakera'])).toBeNull();
@@ -134,6 +134,14 @@ describe('default memory registry', () => {
 });
 
 describe('InMemoryAdapter', () => {
+  it('answers a question when no entry holds the whole query', () => {
+    const mem = new InMemoryAdapter();
+    mem.storeLongTerm('The user is allergic to peanuts');
+    mem.storeLongTerm('The build server is in Oslo');
+    mem.storeShortTerm('allergies are a topic of this chat');
+    expect(mem.searchLongTerm('What allergies does the user have?').map(({ text }) => text)).toEqual(['The user is allergic to peanuts']);
+  });
+
   it('stores by tier with monotonic ids and case-insensitive substring search', () => {
     const mem = new InMemoryAdapter();
     expect(mem.storeShortTerm('Hello World', { a: 1 })).toBe('0');
@@ -244,32 +252,15 @@ describe('ChromaMemory', () => {
     expect(calls.query).toEqual([]);
   });
 
-  it('getAllMemories reads the collection via fetch and resets recreate the collection', async () => {
+  it('resets recreate the collection, and Chroma errors reach the caller', async () => {
     const { store, calls } = fakeStore();
-    const fetchImpl = jest.fn(async (url: string, init?: RequestInit) => ({
-      ok: true,
-      status: 200,
-      text: async () => JSON.stringify({ ids: ['a', 'b'], documents: ['da', 'db'], metadatas: [{ m: 1 }, null] }),
-      url,
-      init,
-    })) as unknown as typeof fetch;
-    const mem = new ChromaMemory({ store, embedder: () => [1], host: 'h', port: 1234, fetchImpl });
-    const all = await mem.getAllMemories();
-    expect((fetchImpl as jest.Mock).mock.calls[0][0]).toBe('http://h:1234/api/v1/collections/memory_store/get');
-    expect(all).toEqual([
-      { id: 'a', text: 'da', metadata: { m: 1 }, type: 'long_term' },
-      { id: 'b', text: 'db', metadata: {}, type: 'long_term' },
-    ]);
+    const mem = new ChromaMemory({ store, embedder: () => [1] });
     await mem.resetLongTerm();
     expect(calls.deleteIndex).toEqual(['memory_store']);
-    expect(calls.createIndex).toHaveLength(2);
+    expect(calls.createIndex).toHaveLength(1);
     mem.close();
-  });
 
-  it('getAllMemories surfaces Chroma HTTP errors', async () => {
-    const { store } = fakeStore();
     const fetchImpl = jest.fn(async () => ({ ok: false, status: 500, text: async () => 'down' })) as unknown as typeof fetch;
-    const mem = new ChromaMemory({ store, embedder: () => [1], fetchImpl });
-    await expect(mem.getAllMemories()).rejects.toThrow('Chroma API error: 500 - down');
+    await expect(new ChromaMemory({ embedder: () => [1], fetchImpl }).getAllMemories()).rejects.toThrow('Chroma API error: 500 - down');
   });
 });

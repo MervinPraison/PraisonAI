@@ -470,7 +470,8 @@ pub struct RerankResult {
     pub query: String,
 }
 
-/// Protocol for reranker implementations.
+/// Protocol for reranker implementations. Call them on your search results;
+/// `Knowledge` does not take one.
 #[async_trait]
 pub trait RerankerProtocol: Send + Sync {
     /// Rerank search results
@@ -767,13 +768,13 @@ impl KnowledgeConfig {
         self
     }
 
-    /// Set default limit
+    /// Set default limit, for your own use: each search takes its limit.
     pub fn default_limit(mut self, limit: usize) -> Self {
         self.default_limit = limit;
         self
     }
 
-    /// Enable reranking
+    /// Enable reranking. Has no effect.
     pub fn enable_reranking(mut self, enable: bool) -> Self {
         self.enable_reranking = enable;
         self
@@ -796,7 +797,7 @@ impl KnowledgeConfig {
 // KNOWLEDGE STORE PROTOCOL
 // =============================================================================
 
-/// Protocol for knowledge store backends.
+/// Protocol for knowledge store backends. `Knowledge` does not take one.
 #[async_trait]
 pub trait KnowledgeStoreProtocol: Send + Sync {
     /// Search for relevant content

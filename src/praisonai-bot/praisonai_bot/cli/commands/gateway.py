@@ -965,13 +965,16 @@ def _fetch_gateway(host: str, port: int, path: str, timeout: float = 5.0):
     import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}{path}"
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}{path}"
     try:
         req = urllib.request.Request(url)
         token = _resolve_gateway_auth_token()
         if token and host in _LOOPBACK_HOSTS:
             req.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as response:
             return response.status, json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, None
@@ -1115,8 +1118,32 @@ def _render_probe_results(results: dict, json_output: bool = False) -> bool:
         else:
             detail = getattr(r, "error", None) or "unknown error"
         print(f"{name:<12} {mark}  {detail}")
+        # Advisory only: a warning never changes the verdict or the exit code.
+        for warning in (getattr(r, "details", None) or {}).get("warnings") or []:
+            print(f"  ⚠ {warning}")
 
     return all_ok
+
+
+def _run_turn(config, channels, channel, turn, probe_ok, payload, json_output) -> bool:
+    """Run ``--turn``, fill ``payload["turn"]`` and print the text form."""
+    import asyncio
+
+    target = channel or next(iter(channels)) or None
+    error = None
+    if not target:
+        error = "--turn requires at least one configured channel"
+    elif not probe_ok:
+        error = f"channel '{target}' probe failed — cannot run --turn"
+    ok, message = (False, error) if error else asyncio.run(
+        _run_gateway_turn_test(config, target, turn)
+    )
+    payload["turn"] = {"channel": target, "ok": ok, "response": message}
+    if not json_output:
+        if not error:
+            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
+        print(message if ok else f"Error: {message}")
+    return ok
 
 
 @app.command("doctor")
@@ -1277,24 +1304,25 @@ def gateway_doctor(
                     f"{finding.message}{hint}"
                 )
 
+    findings: dict = {}
+    if gateway_secret_error:
+        findings["gateway_auth_token"] = "weak"
+    if auth_check_error:
+        findings["gateway_auth_token_check_error"] = auth_check_error
+    if config_migration:
+        findings["config_version"] = "out-of-date"
+    if config_version_error:
+        findings["config_version"] = "unsupported"
+        findings["config_version_error"] = config_version_error
+    if fix_report:
+        findings["fix"] = fix_report
+    if config_fix_report:
+        findings["config_fix"] = config_fix_report
+
     channels = _load_channels(config)
 
     if not channels:
-        payload: dict = {"probes": {}}
-        payload["health"] = _health_payload(health_results)
-        if gateway_secret_error:
-            payload["gateway_auth_token"] = "weak"
-        if auth_check_error:
-            payload["gateway_auth_token_check_error"] = auth_check_error
-        if config_migration:
-            payload["config_version"] = "out-of-date"
-        if config_version_error:
-            payload["config_version"] = "unsupported"
-            payload["config_version_error"] = config_version_error
-        if fix_report:
-            payload["fix"] = fix_report
-        if config_fix_report:
-            payload["config_fix"] = config_fix_report
+        payload: dict = {"probes": {}, "health": _health_payload(health_results), **findings}
         if json_output:
             print(json.dumps(payload, indent=2))
         else:
@@ -1318,19 +1346,7 @@ def gateway_doctor(
     }
     if availability:
         payload["secrets"] = availability
-    if gateway_secret_error:
-        payload["gateway_auth_token"] = "weak"
-    if auth_check_error:
-        payload["gateway_auth_token_check_error"] = auth_check_error
-    if config_migration:
-        payload["config_version"] = "out-of-date"
-    if config_version_error:
-        payload["config_version"] = "unsupported"
-        payload["config_version_error"] = config_version_error
-    if fix_report:
-        payload["fix"] = fix_report
-    if config_fix_report:
-        payload["config_fix"] = config_fix_report
+    payload.update(findings)
 
     if not json_output:
         _print_secret_availability(availability)
@@ -1355,38 +1371,10 @@ def gateway_doctor(
             print(json.dumps(payload, indent=2))
         raise typer.Exit(1)
 
-    if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if json_output:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        if not ok or not all_ok:
-            raise typer.Exit(1)
-        return
-
+    turn_ok = not turn or _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output)
     if json_output:
         print(json.dumps(payload, indent=2))
-    if not all_ok:
+    if not turn_ok or not all_ok:
         raise typer.Exit(1)
 
 
@@ -1554,29 +1542,7 @@ def gateway_test(
         failed = failed or not inbound_result.ok
 
     if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if not json_output:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        failed = failed or not ok
+        failed = not _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output) or failed
 
     if json_output:
         print(json.dumps(payload, indent=2))
@@ -1846,8 +1812,9 @@ def _resolve_gateway_rest_url(
                 resolved_port = 8765
         else:
             resolved_port = port
+        scheme = "http"
         try:
-            from praisonai_bot.gateway.port_utils import GatewayPIDLock
+            from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint
 
             # Key the lock lookup by the requested host+port so a gateway on a
             # non-default endpoint is found instead of silently probing 8765.
@@ -1856,10 +1823,10 @@ def _resolve_gateway_rest_url(
             ).get_lock_info()
             if info and info.get("is_running"):
                 resolved_host, resolved_port = info["host"], info["port"]
+            scheme, _ = local_endpoint(resolved_host, resolved_port)
         except Exception:  # pragma: no cover — advisory only
             pass
         parsed = urlparse(f"http://{resolved_host}:{resolved_port}")
-        scheme = "http"
 
     rest_url = urlunparse(
         (scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
@@ -1877,15 +1844,28 @@ def _channel_control(
     port: Optional[int] = None,
 ) -> None:
     """POST a pause/resume/reconnect action to the running gateway."""
-    import requests
+    import json
     import sys
+    import urllib.request
+    from urllib.parse import quote, urlsplit
+
+    from praisonai_bot.gateway.port_utils import local_endpoint
 
     rest_url = _resolve_gateway_rest_url(url, host=host, port=port)
     try:
-        response = requests.post(f"{rest_url}api/channels/{name}/{action}", timeout=10)
-        response.raise_for_status()
+        endpoint = f"{rest_url}api/channels/{quote(name)}/{action}"
+        if url:
+            import requests
 
-        result = response.json()
+            response = requests.post(endpoint, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+        else:
+            at = urlsplit(rest_url)
+            _, tls = local_endpoint(at.hostname, at.port)
+            request = urllib.request.Request(endpoint, method="POST")
+            with urllib.request.urlopen(request, timeout=10, **tls) as response:
+                result = json.loads(response.read())
         if result.get("success"):
             print(f"✅ Channel '{name}' {action}{'ed' if action != 'pause' else 'd'} successfully")
         else:
@@ -2943,7 +2923,7 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
-    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session ID used for idle checks and shared context"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Session ID for delivery, idle checks and shared context. Needs --channel, or --session-target main to run silently in that session"),
     session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
     idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
     idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),

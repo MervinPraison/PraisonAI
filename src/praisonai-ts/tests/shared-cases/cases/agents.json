@@ -1,0 +1,113 @@
+[
+  {
+    "name": "a question handed to another agent",
+    "agent": {"handoffs": [{"name": "Expert", "instructions": "You are Expert."}]},
+    "ask": ["fix my pipe"],
+    "server": [{"tools": [{"name": "transfer_to_expert", "args": {}}]}, {"text": "Turn the tap."}, {"text": "Expert says: turn the tap."}],
+    "expect": {
+      "results": ["Expert says: turn the tap."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request", "request"],
+      "requests": [
+        {"messages": ["user: …fix my pipe"], "tools": ["transfer_to_expert"]},
+        {"messages": ["user: …fix my pipe"]},
+        {"messages": ["user: …fix my pipe", "calls transfer_to_expert {}", "tool: …Turn the tap."], "tools": ["transfer_to_expert"]}
+      ]
+    },
+    "wording": "Python says who hands over, and that it went well."
+  },
+  {
+    "name": "tasks one after another",
+    "team": {"process": "sequential", "agents": [{"name": "Ann", "instructions": "You are Ann."}, {"name": "Bob", "instructions": "You are Bob."}]},
+    "ask": ["Find a title", "Write a line"],
+    "server": [{"text": "The Sea"}, {"text": "Waves."}],
+    "expect": {
+      "results": ["The Sea", "Waves."],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: …Find a title…"]}, {"messages": ["user: …Write a line…The Sea"]}]
+    },
+    "wording": "Python wraps a task in a longer text, which also names the expected output.",
+    "differs": {
+      "python": {
+        "why": "Python puts the result of the task before in front of the task.",
+        "expect": {"requests": [{"messages": ["user: …Find a title…"]}, {"messages": ["user: …The Sea…Write a line…"]}]}
+      }
+    }
+  },
+  {
+    "name": "tasks at the same time",
+    "team": {"process": "parallel", "agents": [{"name": "Ann", "instructions": "You are Ann."}, {"name": "Bob", "instructions": "You are Bob."}]},
+    "ask": ["Find a title", "Write a line"],
+    "server": [{"when": "Find a title", "text": "The Sea", "together": true}, {"when": "Write a line", "text": "Waves.", "together": true}],
+    "expect": {
+      "results": ["The Sea", "Waves."],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: …Find a title…"]}, {"messages": ["user: …Write a line…"]}]
+    },
+    "wording": "Python wraps a task in a longer text, which also names the expected output."
+  },
+  {
+    "name": "three tasks for one agent",
+    "team": {"process": "sequential", "agents": [{"name": "Ann", "instructions": "You are Ann."}]},
+    "ask": ["Find a title", "Write a line", "End it"],
+    "server": [{"text": "The Sea"}, {"text": "Waves."}, {"text": "End."}],
+    "expect": {
+      "results": ["The Sea", "Waves.", "End."],
+      "order": ["request", "request", "request"],
+      "requests": [{"messages": ["user: …Find a title…"]}, {"messages": ["user: …Write a line…The Sea"]}, {"messages": ["user: …End it…Waves."]}]
+    },
+    "wording": "Python wraps a task in a longer text, which also names the expected output.",
+    "differs": {
+      "python": {
+        "why": "Python puts the result of the task before in front of the task. Its agent also remembers the tasks it did before; that of JavaScript starts each task afresh.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: …Find a title…"]},
+            {"messages": ["user: …Find a title…", "assistant: The Sea", "user: …The Sea…Write a line…"]},
+            {"messages": ["user: …Find a title…", "assistant: The Sea", "user: …The Sea…Write a line…", "assistant: Waves.", "user: …Waves.…End it…"]}
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "a team in which the first task fails",
+    "team": {"process": "sequential", "agents": [{"name": "Ann", "instructions": "You are Ann."}, {"name": "Bob", "instructions": "You are Bob."}]},
+    "ask": ["Find a title", "Write a line"],
+    "server": [{"status": 400, "error": {"message": "not now"}}, {"text": "Waves."}],
+    "expect": {"results": [{"failed": "…not now…"}], "order": ["request"], "requests": [{"messages": ["user: …Find a title…"]}]},
+    "wording": "Python wraps a task in a longer text, which also names the expected output.",
+    "differs": {"python": {"why": "Python ends the team without an exception; the result of the task is empty.", "expect": {"results": [null, null]}}}
+  },
+  {
+    "name": "tasks with a tool",
+    "team": {
+      "process": "sequential",
+      "agents": [{"name": "Ann", "instructions": "You are Ann.", "tools": ["weather"]}, {"name": "Bob", "instructions": "You are Bob."}]
+    },
+    "ask": ["Look outside", "Write a line"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Rome"}}]}, {"text": "Sunny."}, {"text": "Waves."}],
+    "expect": {
+      "results": ["Sunny.", "Waves."],
+      "order": ["request", "weather Rome", "request", "request"],
+      "requests": [
+        {"messages": ["user: …Look outside…"], "tools": ["weather"]},
+        {"messages": ["user: …Look outside…", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome"], "tools": ["weather"]},
+        {"messages": ["user: …Write a line…Sunny."]}
+      ]
+    },
+    "wording": "Python wraps a task in a longer text, which also names the expected output.",
+    "differs": {
+      "python": {
+        "why": "Python puts the result of the task before in front of the task.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: …Look outside…"], "tools": ["weather"]},
+            {"messages": ["user: …Look outside…", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome"], "tools": ["weather"]},
+            {"messages": ["user: …Sunny.…Write a line…"]}
+          ]
+        }
+      }
+    }
+  }
+]

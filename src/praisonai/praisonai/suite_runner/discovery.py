@@ -8,8 +8,21 @@ Used by both examples and docs runners.
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import Path
 from typing import List, Optional, Set
+
+from .models import RunItem
+
+
+# Directive parsing regex
+DIRECTIVE_PATTERN = re.compile(r'^#\s*praisonai:\s*(\w+)=(.+)$', re.MULTILINE)
+INPUT_PATTERN = re.compile(r'\binput\s*\(')
+
+# Agent-centric detection patterns
+AGENT_PATTERN = re.compile(r'\bAgent\s*\(')
+AGENTS_PATTERN = re.compile(r'\b(?:Agents|PraisonAIAgents)\s*\(')
+WORKFLOW_PATTERN = re.compile(r'\bWorkflow\s*\(')
 
 
 class FileDiscovery:
@@ -228,6 +241,87 @@ class FileDiscovery:
             return "root"
         except ValueError:
             return "unknown"
+
+
+def create_script_item(path: Path, root: Path, content: str, suite: str, noun: str) -> RunItem:
+    """
+    Create a RunItem for a Python file that is run directly.
+    
+    Args:
+        path: Script file.
+        root: Root directory of the suite.
+        content: Text of the script.
+        suite: Suite name.
+        noun: What the skip reason of an interactive file calls it.
+        
+    Returns:
+        RunItem with the directives and agent usage found in the file.
+    """
+    rel_path = path.relative_to(root).as_posix()
+    
+    # Parse directives from first 30 lines
+    lines = content.split('\n')[:30]
+    header = '\n'.join(lines)
+    
+    skip = False
+    skip_reason = None
+    timeout = None
+    require_env = []
+    xfail = None
+    
+    for match in DIRECTIVE_PATTERN.finditer(header):
+        key, value = match.group(1), match.group(2).strip()
+    
+        if key == 'skip':
+            skip = value.lower() in ('true', '1', 'yes')
+            if skip:
+                skip_reason = "skip=true directive"
+        elif key == 'timeout':
+            try:
+                timeout = int(value)
+            except ValueError:
+                pass
+        elif key == 'require_env':
+            require_env = [k.strip() for k in value.split(',') if k.strip()]
+        elif key == 'xfail':
+            xfail = value
+    
+    # Detect interactive input() calls
+    is_interactive = bool(INPUT_PATTERN.search(content))
+    if is_interactive and not skip:
+        skip = True
+        skip_reason = f"Interactive {noun} (contains input())"
+    
+    # Detect agent-centric usage
+    uses_agent = bool(AGENT_PATTERN.search(content))
+    uses_agents = bool(AGENTS_PATTERN.search(content))
+    uses_workflow = bool(WORKFLOW_PATTERN.search(content))
+    
+    # Determine runnable status
+    runnable = not skip
+    runnable_decision = "runnable" if runnable else (skip_reason or "skipped")
+    
+    return RunItem(
+        item_id=rel_path.replace('/', '__').replace('.py', ''),
+        suite=suite,
+        group=FileDiscovery.get_group_for_path(path, root),
+        source_path=path,
+        block_index=0,
+        language="python",
+        code=content,
+        script_path=path,
+        runnable=runnable,
+        runnable_decision=runnable_decision,
+        skip=skip,
+        skip_reason=skip_reason,
+        timeout=timeout,
+        require_env=require_env,
+        xfail=xfail,
+        is_interactive=is_interactive,
+        uses_agent=uses_agent,
+        uses_agents=uses_agents,
+        uses_workflow=uses_workflow,
+    )
 
 
 def get_pythonpath_for_dev(start_path: Path) -> List[str]:

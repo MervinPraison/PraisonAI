@@ -30,7 +30,7 @@ async def main():
     sandboxed = SandboxedAgent(
         compute="daytona",  # tool execution runs in a Daytona workspace
         config=SandboxedAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a concise coding assistant.",
             name="DaytonaRuntimeAgent",
         ),

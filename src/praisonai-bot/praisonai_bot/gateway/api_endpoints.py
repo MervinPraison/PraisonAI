@@ -19,9 +19,12 @@ import contextvars
 import hashlib
 import hmac
 import json
+import logging
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> int:
@@ -254,6 +257,7 @@ class GatewayApiEndpoints:
         response_id: str,
         payload: dict,
         status_code: int = 200,
+        headers: Optional[Dict[str, str]] = None,
     ) -> None:
         """Commit the run produced for a reserved ``Idempotency-Key``.
 
@@ -277,6 +281,7 @@ class GatewayApiEndpoints:
         entry["response_id"] = response_id
         entry["payload"] = payload
         entry["status_code"] = status_code
+        entry["headers"] = headers
         entry["pending"] = None
         if pending is not None and not pending.done():
             pending.set_result(True)
@@ -314,7 +319,9 @@ class GatewayApiEndpoints:
         if run is not None:
             return self._stored_response_json(run)
         return JSONResponse(
-            entry.get("payload") or {}, status_code=entry.get("status_code") or 200
+            entry.get("payload") or {},
+            status_code=entry.get("status_code") or 200,
+            headers=entry.get("headers"),
         )
 
     def _idem_conflict(self):
@@ -325,17 +332,32 @@ class GatewayApiEndpoints:
         )
 
     # ── shared dispatch ────────────────────────────────────────────────
+    # Agent ids the request's operator token is limited to (``agents:`` in its
+    # grant); ``None`` is every agent. Set by the auth-guarded route wrapper.
+    _agent_limit_var: "contextvars.ContextVar[Optional[List[str]]]" = (
+        contextvars.ContextVar("praisonai_gw_agent_limit", default=None)
+    )
+
+    def _reachable_agents(self) -> List[str]:
+        """Registered agent ids that this request's token may use."""
+        limit = self._agent_limit_var.get()
+        return [a for a in self._gw.list_agents() if limit is None or a in limit]
+
     def _resolve_agent(self, requested: Optional[str]):
         """Resolve the target agent id/instance for a request.
 
         Prefers an explicit model/agent id; falls back to the first
         registered agent so ``model="assistant"`` style calls just work.
+        A token limited to some agents gets ``(requested, None)`` for any
+        other name, registered or not.
         """
-        agents = self._gw.list_agents()
-        if not agents:
-            return None, None
+        agents = self._reachable_agents()
         if requested and requested in agents:
             return requested, self._gw.get_agent(requested)
+        if requested and self._agent_limit_var.get() is not None:
+            return requested, None
+        if not agents:
+            return None, None
         aid = agents[0]
         return aid, self._gw.get_agent(aid)
 
@@ -623,8 +645,10 @@ class GatewayApiEndpoints:
         """Derive a stable per-caller session key from the request.
 
         Uses an ``OpenAI-Session``/``X-Session-Id`` header when supplied so a
-        client can pin a conversation; otherwise falls back to the bearer
-        token (shared operator) so repeated calls reuse one agent session.
+        client can pin a conversation; otherwise falls back to a hash of the
+        bearer token (shared operator) so repeated calls reuse one agent
+        session. The key is part of the stored session id, so it never holds
+        any of the token itself.
 
         With no session header and no bearer token (e.g. auth disabled), we mint
         a fresh unique key per request rather than a shared literal so unrelated
@@ -638,7 +662,7 @@ class GatewayApiEndpoints:
                 return val
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer "):
-            return "token:" + auth[7:][:16]
+            return "token:" + hashlib.sha256(auth[7:].encode("utf-8")).hexdigest()[:16]
         return "anon:" + uuid.uuid4().hex
 
     @staticmethod
@@ -663,12 +687,61 @@ class GatewayApiEndpoints:
             status_code=status_code,
         )
 
+    @staticmethod
+    def _turn_error(exc: BaseException) -> dict:
+        """The OpenAI-spec error body of a turn that failed."""
+        from .server import _turn_error_payload
+
+        failure = _turn_error_payload(exc)
+        return {
+            "error": {
+                "message": failure["message"],
+                "type": "server_error",
+                "code": failure["code"],
+                "param": None,
+            }
+        }
+
+    def _failed_turn(self, exc: Exception, agent_id: str, idem_key, body, response_id: str):
+        """Answer a turn that a limit or a cancel cut, or whose model call failed.
+
+        The key keeps this answer if tools may have run. OpenAI clients send the
+        request again by themselves only if that can help.
+        """
+        from starlette.responses import JSONResponse
+
+        from ..bots._turn_outcome import may_repeat
+        from .server import _turn_error_payload
+
+        logger.exception("Turn of agent %s failed", agent_id)
+        obj = self._turn_error(exc)
+        failure = _turn_error_payload(exc)
+        wait, headers = failure["retry_after_seconds"], {}
+        if wait:
+            headers["Retry-After"] = str(wait)
+        if not failure["retryable"] or (wait or 0) > 60:  # many ignore a longer Retry-After and ask at once
+            headers["x-should-retry"] = "false"
+        self._idem_record(idem_key, body, response_id, obj, 500, headers)  # also for a request that waits
+        if may_repeat(exc):
+            self._idem_release(idem_key)
+        return JSONResponse(obj, status_code=500, headers=headers)
+
+    def _no_agent_error(self, requested: Optional[str]):
+        """The answer when :meth:`_resolve_agent` found no agent."""
+        if requested:
+            return self._openai_error(
+                f"This token cannot use the agent '{requested}'", 403, "invalid_request_error"
+            )
+        return self._openai_error(
+            "No agents registered on this gateway", 503, "server_error"
+        )
+
     # ── OpenAI: models ─────────────────────────────────────────────────
     async def openai_models(self, request):
         from starlette.responses import JSONResponse
         data = [
             {"id": aid, "object": "model", "created": _now(), "owned_by": "praisonai"}
-            for aid in self._gw.list_agents()
+            for aid in self._reachable_agents()
         ]
         return JSONResponse({"object": "list", "data": data})
 
@@ -689,9 +762,7 @@ class GatewayApiEndpoints:
 
         agent_id, agent = self._resolve_agent(body.get("model"))
         if agent is None:
-            return self._openai_error(
-                "No agents registered on this gateway", 503, "server_error"
-            )
+            return self._no_agent_error(agent_id)
 
         content = _extract_text(body.get("messages"))
         session = self._session_for(agent_id, self._caller_key(request))
@@ -726,6 +797,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
+        except Exception as exc:
+            return self._failed_turn(exc, agent_id, idem_key, body, completion_id)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -839,7 +912,16 @@ class GatewayApiEndpoints:
 
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        async def reported():
+            # The client has its 200 already, so a failure has to be a frame of the stream.
+            try:
+                async for frame in gen():
+                    yield frame
+            except Exception as exc:
+                logger.exception("Streamed turn of agent %s failed", agent_id)
+                yield f"data: {json.dumps(self._turn_error(exc))}\n\n"
+
+        return StreamingResponse(reported(), media_type="text/event-stream")
 
     # ── OpenAI: responses ──────────────────────────────────────────────
     async def openai_responses(self, request):
@@ -858,9 +940,7 @@ class GatewayApiEndpoints:
 
         agent_id, agent = self._resolve_agent(body.get("model"))
         if agent is None:
-            return self._openai_error(
-                "No agents registered on this gateway", 503, "server_error"
-            )
+            return self._no_agent_error(agent_id)
 
         # Client idempotency (Issue #5726): a retried/LB-duplicated POST with
         # the same ``Idempotency-Key`` returns the first run instead of starting
@@ -899,6 +979,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
+        except Exception as exc:
+            return self._failed_turn(exc, agent_id, idem_key, body, "resp-" + uuid.uuid4().hex)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -1075,8 +1157,12 @@ class GatewayApiEndpoints:
                 entry["status"] = "cancelled"
                 raise
             except Exception as exc:  # noqa: BLE001 - surface as failed status
+                if isinstance(exc, InterruptedError) and controller is not None and controller.is_set():
+                    entry["status"] = "cancelled"
+                    return
                 entry["status"] = "failed"
-                entry["error"] = str(exc)
+                logger.exception("Background turn of agent %s failed", agent_id)
+                entry["error"] = self._turn_error(exc)["error"]["message"]
             finally:
                 _refresh_idem()
 
@@ -1123,7 +1209,8 @@ class GatewayApiEndpoints:
         """
         response_id = request.path_params.get("id")
         entry = self._responses.get(response_id)
-        if entry is None:
+        limit = self._agent_limit_var.get()
+        if entry is None or (limit is not None and entry["agent_id"] not in limit):
             return response_id, None
         owner = entry.get("owner")
         if owner and not str(owner).startswith("anon:"):
@@ -1252,7 +1339,7 @@ class GatewayApiEndpoints:
                         "required": ["message"],
                     },
                 }
-                for aid in self._gw.list_agents()
+                for aid in self._reachable_agents()
             ]
             return ok({"tools": tools})
 
@@ -1264,11 +1351,16 @@ class GatewayApiEndpoints:
                 return err(-32602, f"Unknown agent/tool: {name}")
             content = str(arguments.get("message", ""))
             session = self._session_for(agent_id, self._caller_key(request))
-            reply, _usage = await self._dispatch(session, agent, content)
+            failed = False
+            try:
+                reply, _usage = await self._dispatch(session, agent, content)
+            except Exception as exc:
+                logger.exception("Turn of agent %s failed", agent_id)
+                failed, reply = True, self._turn_error(exc)["error"]["message"]
             return ok(
                 {
                     "content": [{"type": "text", "text": reply}],
-                    "isError": False,
+                    "isError": failed,
                 }
             )
 

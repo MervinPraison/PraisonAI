@@ -6,28 +6,6 @@ dropped and the model resumed onto a conversation that never happened. History
 must be restored by position: two identical turns are two turns.
 """
 
-import pytest
-
-
-@pytest.fixture
-def project(tmp_path, monkeypatch):
-    """Isolated project dir + sessions home under the test sandbox."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison_home"))
-    import praisonaiagents.paths as _paths
-
-    sessions_dir = tmp_path / "sessions"
-
-    def _fake_get_sessions_dir():
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        return sessions_dir
-
-    monkeypatch.setattr(_paths, "get_sessions_dir", _fake_get_sessions_dir)
-    monkeypatch.setattr(
-        "praisonaiagents.session.store.get_sessions_dir", _fake_get_sessions_dir
-    )
-    return tmp_path
-
 
 class _FakeAgent:
     def __init__(self):

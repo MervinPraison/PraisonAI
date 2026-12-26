@@ -123,7 +123,7 @@ def generate_data(
     """Generate a synthetic instruction dataset from a teacher LLM.
 
     Example: praisonai-train generate --config gen.yaml
-             praisonai-train generate -r tamil -d gpt-4o -n 1000 -o out.jsonl
+             praisonai-train generate -r tamil -d gpt-6-luna -n 1000 -o out.jsonl
     """
     from praisonai_train.data import generate_dataset
 

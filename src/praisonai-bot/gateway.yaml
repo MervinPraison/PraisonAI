@@ -5,11 +5,11 @@ gateway:
 agents:
   personal:
     instructions: You are a helpful personal assistant
-    model: gpt-4o-mini
+    model: gpt-6-luna
     memory: false
   support:
     instructions: You are a customer support agent
-    model: gpt-4o-mini
+    model: gpt-6-luna
 channels:
   telegram:
     token: ${TELEGRAM_BOT_TOKEN}

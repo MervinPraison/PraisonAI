@@ -18,7 +18,8 @@
  * runs — so naming both is a contradiction, and is rejected as one.
  */
 
-import { isAgentRuntime, resolveRuntime, type AgentRuntimeProtocol } from '../../runtime';
+import { resolveRuntime, type AgentRuntimeProtocol } from '../../runtime';
+import { isAgentRuntime, isAlmostRuntime, missingFromRuntime, type RuntimeConfig } from '../../runtime/protocols';
 
 /** Python `AgentRuntimeConfig`, plus the capability fields `RuntimeConfig` carries. */
 export interface AgentRuntimeConfig {
@@ -84,7 +85,7 @@ export function validateRuntimeCapabilities(
  * satisfies {@link AgentRuntimeProtocol} is used as-is.
  */
 export function resolveAgentRuntime(
-  input: boolean | string | Record<string, unknown> | undefined | null
+  input: boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig | undefined | null
 ): ResolvedAgentRuntime | undefined {
   if (input === undefined || input === null || input === false) return undefined;
 
@@ -98,19 +99,22 @@ export function resolveAgentRuntime(
   } else if (isAgentRuntime(input)) {
     instance = input;
     config = { runtime: input.runtimeName, requiredCapabilities: [], configOverrides: {}, metadata: {} };
+  } else if (isAlmostRuntime(input)) {
+    throw new TypeError(`The runtime object lacks: ${missingFromRuntime(input).join(', ')}. See AgentRuntimeProtocol for what a runtime has.`);
   } else if (typeof input === 'object') {
-    const id = input.runtime ?? input.preferredRuntime ?? input.preferred_runtime;
+    const given = input as Record<string, unknown>;
+    const id = given.runtime ?? given.preferredRuntime ?? given.preferred_runtime ?? given.runtimeId;
     if (id !== undefined && typeof id !== 'string') {
       throw new TypeError('runtime.runtime must be a runtime id string');
     }
     config = {
       runtime: (id as string) ?? DEFAULT_RUNTIME_ID,
       requiredCapabilities: stringList(
-        input.requiredCapabilities ?? input.required_capabilities,
+        given.requiredCapabilities ?? given.required_capabilities,
         'requiredCapabilities'
       ),
-      configOverrides: record(input.configOverrides ?? input.config_overrides, 'configOverrides'),
-      metadata: record(input.metadata, 'metadata'),
+      configOverrides: record(given.configOverrides ?? given.config_overrides, 'configOverrides'),
+      metadata: record(given.metadata, 'metadata'),
     };
   } else {
     throw new TypeError(

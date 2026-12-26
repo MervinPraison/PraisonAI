@@ -7,6 +7,7 @@
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 import { MissingDependencyError } from '../registry/types';
+import { isMissingPackage, MissingPackageError, optionalImport } from '../../utils/optional-import';
 
 export const BEDROCK_AGENTCORE_METADATA: ToolMetadata = {
   id: 'bedrock-agentcore',
@@ -32,7 +33,9 @@ export const BEDROCK_AGENTCORE_METADATA: ToolMetadata = {
 
 // Code Interpreter types
 export interface CodeInterpreterConfig {
+  /** Default: python */
   language?: 'python' | 'javascript' | 'typescript';
+  /** AWS ends the session after this many milliseconds. Default: 15 minutes */
   timeout?: number;
 }
 
@@ -48,7 +51,9 @@ export interface CodeInterpreterResult {
 
 // Browser types
 export interface BrowserConfig {
+  /** Not used: the browser runs on AWS and has no window. */
   headless?: boolean;
+  /** The browser is closed when no tool used it for this many milliseconds. Default: 2 minutes */
   timeout?: number;
 }
 
@@ -71,18 +76,85 @@ export interface BrowserResult {
   error?: string;
 }
 
-async function loadBedrockPackage() {
+/** The parts of the package's clients that are used here. They sign in as the AWS SDK does. */
+interface CodeInterpreterClient {
+  startSession(options: { timeout?: number }): Promise<unknown>;
+  executeCode(params: { code: string; language: string }): Promise<string>;
+  stopSession(): Promise<void>;
+}
+interface BrowserClient {
+  navigate(params: BrowserNavigateInput): Promise<void>;
+  click(params: BrowserClickInput): Promise<void>;
+  fill(params: BrowserFillInput): Promise<void>;
+  stopSession(): Promise<void>;
+}
+
+/** The same error for each part of the package, when it is not installed. */
+function explain(error: unknown): unknown {
+  const reason = error instanceof MissingPackageError ? error.cause : error;
+  if (!isMissingPackage(reason, BEDROCK_AGENTCORE_METADATA.packageName)) return error;
+  const { id, packageName, install, requiredEnv, docsSlug } = BEDROCK_AGENTCORE_METADATA;
+  return new MissingDependencyError(id, packageName, install, requiredEnv, docsSlug);
+}
+
+async function newCodeInterpreter(): Promise<CodeInterpreterClient> {
   try {
     // @ts-ignore - Optional dependency
-    return await import('bedrock-agentcore');
-  } catch {
-    throw new MissingDependencyError(
-      BEDROCK_AGENTCORE_METADATA.id,
-      BEDROCK_AGENTCORE_METADATA.packageName,
-      BEDROCK_AGENTCORE_METADATA.install,
-      BEDROCK_AGENTCORE_METADATA.requiredEnv,
-      BEDROCK_AGENTCORE_METADATA.docsSlug
-    );
+    const { CodeInterpreter } = await optionalImport<any>('bedrock-agentcore', () => import('bedrock-agentcore/code-interpreter'), { neededBy: 'The Bedrock code interpreter' });
+    return new CodeInterpreter({}) as CodeInterpreterClient;
+  } catch (error) {
+    throw explain(error);
+  }
+}
+
+async function newBrowser(): Promise<BrowserClient> {
+  try {
+    // @ts-ignore - Optional dependency
+    const { PlaywrightBrowser } = await optionalImport<any>('bedrock-agentcore', () => import('bedrock-agentcore/browser/playwright'), { neededBy: 'The Bedrock browser' });
+    return new PlaywrightBrowser({}) as BrowserClient;
+  } catch (error) {
+    throw explain(error);
+  }
+}
+
+/** One browser for each conversation, so that a click finds the page that was opened before. */
+const browsers = new Map<string, { client: BrowserClient; opener: object; timer?: ReturnType<typeof setTimeout> }>();
+
+async function closeBrowser(key: string): Promise<void> {
+  const open = browsers.get(key);
+  browsers.delete(key);
+  clearTimeout(open?.timer);
+  await open?.client.stopSession().catch(() => {}); // AWS also ends it by itself.
+}
+
+async function useBrowser(
+  context: ToolExecutionContext | undefined,
+  config: BrowserConfig | undefined,
+  act: (browser: BrowserClient) => Promise<void>,
+  /** The tool that may open a browser, and closes it with its `close()`. */
+  opener?: object,
+): Promise<BrowserResult> {
+  // An Agent gives its name and session.
+  const { agentName, sessionId } = (context ?? {}) as { agentName?: string; sessionId?: string };
+  const key = JSON.stringify([agentName ?? context?.agentId, sessionId ?? context?.runId]);
+  const isNew = !browsers.has(key);
+  if (isNew) {
+    if (!opener) return { success: false, error: 'No page is open. Open one with bedrockBrowserNavigate first.' };
+    const client = await newBrowser();
+    if (!browsers.has(key)) browsers.set(key, { client, opener });
+  }
+  const open = browsers.get(key)!;
+  clearTimeout(open.timer);
+  try {
+    await act(open.client);
+    return { success: true };
+  } catch (error) {
+    if (isNew) await closeBrowser(key);
+    if (isMissingPackage(error, 'playwright')) throw new MissingPackageError('playwright', { neededBy: 'The Bedrock browser' }, error);
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    clearTimeout(open.timer);
+    if (browsers.get(key) === open) open.timer = setTimeout(() => void closeBrowser(key), config?.timeout ?? 120_000);
   }
 }
 
@@ -92,7 +164,7 @@ async function loadBedrockPackage() {
 export function bedrockCodeInterpreter(config?: CodeInterpreterConfig): PraisonTool<CodeInterpreterInput, CodeInterpreterResult> {
   return {
     name: 'bedrockCodeInterpreter',
-    description: 'Execute code in a secure AWS-managed sandbox. Supports Python, JavaScript, and TypeScript.',
+    description: `Execute ${{ python: 'Python', javascript: 'JavaScript', typescript: 'TypeScript' }[config?.language ?? 'python']} code in a secure AWS-managed sandbox. Each call starts afresh. Print a value to see it.`,
     parameters: {
       type: 'object',
       properties: {
@@ -103,38 +175,34 @@ export function bedrockCodeInterpreter(config?: CodeInterpreterConfig): PraisonT
       },
       required: ['code'],
     },
-    execute: async (input: CodeInterpreterInput, context?: ToolExecutionContext): Promise<CodeInterpreterResult> => {
-      const pkg = await loadBedrockPackage();
-      
-      // Try to get CodeInterpreterTools from the package
-      const CodeInterpreterTools = (pkg as Record<string, unknown>).CodeInterpreterTools;
-      if (CodeInterpreterTools && typeof CodeInterpreterTools === 'function') {
-        const interpreter = new (CodeInterpreterTools as new () => {
-          tools: Record<string, { execute: (input: unknown) => Promise<unknown> }>;
-        })();
-        
-        // Find the execute code tool
-        const executeTool = interpreter.tools?.executeCode;
-        if (executeTool && typeof executeTool.execute === 'function') {
-          const result = await executeTool.execute(input);
-          return {
-            output: String(result),
-            success: true,
-          };
-        }
+    execute: async ({ code }: CodeInterpreterInput, context?: ToolExecutionContext): Promise<CodeInterpreterResult> => {
+      const interpreter = await newCodeInterpreter();
+      context?.signal?.throwIfAborted();
+      const stop = () => interpreter.stopSession().catch(() => {}); // AWS also ends it by itself.
+      const timeout = config?.timeout && Math.max(1, Math.ceil(config.timeout / 1000));
+      await interpreter.startSession({ ...(timeout && { timeout }) });
+      context?.signal?.addEventListener('abort', stop, { once: true });
+      try {
+        const output = await interpreter.executeCode({ code, language: config?.language ?? 'python' });
+        // The package returns a failed call as this text.
+        const error = /^Error: ([^]*)/.exec(output)?.[1];
+        return error === undefined ? { output, success: true } : { output: '', success: false, error };
+      } finally {
+        context?.signal?.removeEventListener('abort', stop);
+        await stop();
       }
-      
-      return { output: '', success: false, error: 'Code interpreter not available' };
     },
   };
 }
 
 /**
- * Create a Bedrock Browser Navigate tool
+ * Create a Bedrock Browser Navigate tool. Its `close()` closes the browsers it
+ * opened: until then, or until `timeout`, they keep the program running.
  */
 export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<BrowserNavigateInput, BrowserResult> {
-  return {
+  const tool: PraisonTool<BrowserNavigateInput, BrowserResult> = {
     name: 'bedrockBrowserNavigate',
+    parallel: false,
     description: 'Navigate to a URL using cloud-based browser automation.',
     parameters: {
       type: 'object',
@@ -146,25 +214,13 @@ export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<Brow
       },
       required: ['url'],
     },
-    execute: async (input: BrowserNavigateInput, context?: ToolExecutionContext): Promise<BrowserResult> => {
-      const pkg = await loadBedrockPackage();
-      
-      const BrowserTools = (pkg as Record<string, unknown>).BrowserTools;
-      if (BrowserTools && typeof BrowserTools === 'function') {
-        const browser = new (BrowserTools as new () => {
-          tools: Record<string, { execute: (input: unknown) => Promise<unknown> }>;
-        })();
-        
-        const navigateTool = browser.tools?.navigate;
-        if (navigateTool && typeof navigateTool.execute === 'function') {
-          await navigateTool.execute(input);
-          return { success: true };
-        }
-      }
-      
-      return { success: false, error: 'Browser tools not available' };
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.navigate({ url: input.url }), tool),
+    close: async () => {
+      const own = [...browsers].filter(([, { opener }]) => opener === tool);
+      await Promise.all(own.map(([key]) => closeBrowser(key)));
     },
   };
+  return tool;
 }
 
 /**
@@ -173,6 +229,7 @@ export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<Brow
 export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<BrowserClickInput, BrowserResult> {
   return {
     name: 'bedrockBrowserClick',
+    parallel: false,
     description: 'Click an element on the page using a CSS selector.',
     parameters: {
       type: 'object',
@@ -184,24 +241,7 @@ export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<Browser
       },
       required: ['selector'],
     },
-    execute: async (input: BrowserClickInput, context?: ToolExecutionContext): Promise<BrowserResult> => {
-      const pkg = await loadBedrockPackage();
-      
-      const BrowserTools = (pkg as Record<string, unknown>).BrowserTools;
-      if (BrowserTools && typeof BrowserTools === 'function') {
-        const browser = new (BrowserTools as new () => {
-          tools: Record<string, { execute: (input: unknown) => Promise<unknown> }>;
-        })();
-        
-        const clickTool = browser.tools?.click;
-        if (clickTool && typeof clickTool.execute === 'function') {
-          await clickTool.execute(input);
-          return { success: true };
-        }
-      }
-      
-      return { success: false, error: 'Browser tools not available' };
-    },
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.click({ selector: input.selector })),
   };
 }
 
@@ -211,6 +251,7 @@ export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<Browser
 export function bedrockBrowserFill(config?: BrowserConfig): PraisonTool<BrowserFillInput, BrowserResult> {
   return {
     name: 'bedrockBrowserFill',
+    parallel: false,
     description: 'Fill a form field with text using a CSS selector.',
     parameters: {
       type: 'object',
@@ -226,24 +267,7 @@ export function bedrockBrowserFill(config?: BrowserConfig): PraisonTool<BrowserF
       },
       required: ['selector', 'value'],
     },
-    execute: async (input: BrowserFillInput, context?: ToolExecutionContext): Promise<BrowserResult> => {
-      const pkg = await loadBedrockPackage();
-      
-      const BrowserTools = (pkg as Record<string, unknown>).BrowserTools;
-      if (BrowserTools && typeof BrowserTools === 'function') {
-        const browser = new (BrowserTools as new () => {
-          tools: Record<string, { execute: (input: unknown) => Promise<unknown> }>;
-        })();
-        
-        const fillTool = browser.tools?.fill;
-        if (fillTool && typeof fillTool.execute === 'function') {
-          await fillTool.execute(input);
-          return { success: true };
-        }
-      }
-      
-      return { success: false, error: 'Browser tools not available' };
-    },
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.fill({ selector: input.selector, value: input.value })),
   };
 }
 

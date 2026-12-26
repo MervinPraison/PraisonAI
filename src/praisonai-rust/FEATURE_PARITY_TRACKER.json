@@ -1,14 +1,14 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-24",
+  "lastUpdated": "2026-12-25",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "status": "IN_PROGRESS",
   "summary": {
-    "pythonCoreFeatures": 433,
+    "pythonCoreFeatures": 435,
     "rustFeatures": 732,
-    "gapCount": 150,
-    "parityPercentage": 65.4
+    "gapCount": 152,
+    "parityPercentage": 65.1
   },
   "pythonCoreSDK": {
     "exports": [
@@ -291,6 +291,7 @@
       "TerminationReason",
       "TodoItem",
       "TodoList",
+      "ToolConfig",
       "ToolExecutionError",
       "ToolPluginProtocol",
       "ToolRegistry",
@@ -405,6 +406,7 @@
       "register_tool",
       "register_toolset",
       "repeat",
+      "require_approval",
       "resolve",
       "resolve_autonomy",
       "resolve_caching",
@@ -4896,6 +4898,15 @@
         "category": "other"
       },
       {
+        "feature": "ToolConfig",
+        "python": true,
+        "rust": false,
+        "priority": "P3",
+        "effort": "low",
+        "status": "TODO",
+        "category": "config"
+      },
+      {
         "feature": "ToolExecutionError",
         "python": true,
         "rust": false,
@@ -5614,6 +5625,15 @@
         "effort": "low",
         "status": "TODO",
         "category": "other"
+      },
+      {
+        "feature": "require_approval",
+        "python": true,
+        "rust": false,
+        "priority": "P3",
+        "effort": "low",
+        "status": "TODO",
+        "category": "app"
       },
       {
         "feature": "resolve",

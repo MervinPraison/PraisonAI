@@ -28,12 +28,13 @@ Usage::
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import threading
 import warnings
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable, Dict, Any, Optional, List, Union
+from typing import AsyncIterator, Callable, Dict, Any, Optional, List, Set, Union
 from enum import Enum
 
 from ._managed_base import ManagedBackendBase
@@ -193,6 +194,192 @@ class VaultManager:
         self.client.beta.vaults.delete(vault_id)
 
 
+class DeploymentManager:
+    """Manager for Anthropic scheduled deployments.
+
+    Anthropic runs the schedule, and each run is a new session. The local
+    ``praisonai schedule`` timer is not involved. Needs ``anthropic>=0.109.0``.
+
+    Example::
+
+        deployments = DeploymentManager(client)
+        created = deployments.create(
+            "Weekly report", "Write the weekly report.",
+            cron="0 20 * * 5", timezone="America/New_York",
+            agent_id="agent_01...", environment_id="env_01...", budget_usd=20,
+        )
+        deployments.runs(created["id"])
+        deployments.pause(created["id"])
+    """
+
+    def __init__(self, client: Any):
+        self.client = client
+
+    @staticmethod
+    def _resource(client: Any, name: str = "deployments") -> Any:
+        resource = getattr(client.beta, name, None)
+        if resource is None:
+            raise RuntimeError(
+                "The installed anthropic SDK has no scheduled deployments. "
+                "Install with: pip install 'anthropic>=0.109.0'"
+            )
+        return resource
+
+    def create(
+        self,
+        name: str,
+        prompt: str,
+        cron: str,
+        timezone: str,
+        agent_id: str,
+        environment_id: str,
+        budget_usd: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Register a schedule that sends ``prompt`` to a new session on each run.
+
+        The request is never repeated, because a second one would register a
+        second schedule. After a lost connection, look at ``list()`` first.
+
+        Args:
+            name: Deployment name
+            prompt: User message that starts each session
+            cron: Five POSIX fields (e.g. "0 20 * * 5")
+            timezone: IANA name (e.g. "America/New_York")
+            agent_id: Agent to run
+            environment_id: Environment to run it in
+            budget_usd: Optional limit in US dollars for each single run
+
+        Raises:
+            ValueError: Bad cron, time zone or budget. Nothing was sent.
+            RuntimeError: The installed anthropic SDK is too old.
+        """
+        if len(cron.split()) != 5:
+            raise ValueError(f"cron needs exactly five fields, such as '0 20 * * 5': {cron!r}")
+        self._check_timezone(timezone)
+        kwargs: Dict[str, Any] = {}
+        if budget_usd is not None:
+            kwargs["budget"] = {
+                "type": "limit",
+                "max_list_cost": {"amount": self._cents(budget_usd), "currency": "USD"},
+            }
+        deployments = self._resource(self.client.with_options(max_retries=0))
+        try:
+            created = deployments.create(
+                name=name,
+                agent=agent_id,
+                environment_id=environment_id,
+                initial_events=[
+                    {"type": "user.message", "content": [{"type": "text", "text": prompt}]}
+                ],
+                schedule={"type": "cron", "expression": cron, "timezone": timezone},
+                **kwargs,
+            )
+        except TypeError as e:
+            # SDK 0.109 to 0.120 knows deployments, but not their budget.
+            if kwargs and "'budget'" in str(e):
+                raise RuntimeError(
+                    "The installed anthropic SDK has no deployment budgets. "
+                    "Install with: pip install 'anthropic>=0.121.0'"
+                ) from e
+            raise
+        return self._to_dict(created)
+
+    def list(self, **kwargs) -> List[Dict[str, Any]]:
+        """List one page: ``agent_id``, ``status``, ``include_archived``, ``limit``."""
+        page = self._resource(self.client).list(**kwargs)
+        return [self._to_dict(d) for d in getattr(page, "data", page)]
+
+    def retrieve(self, deployment_id: str) -> Dict[str, Any]:
+        """Retrieve one deployment. An archived one has ``archived_at`` set."""
+        return self._to_dict(self._resource(self.client).retrieve(deployment_id))
+
+    def pause(self, deployment_id: str) -> Dict[str, Any]:
+        """Stop future scheduled runs. Sessions already started continue."""
+        return self._to_dict(self._resource(self.client).pause(deployment_id))
+
+    def unpause(self, deployment_id: str) -> Dict[str, Any]:
+        """Let a paused deployment run on its schedule again."""
+        return self._to_dict(self._resource(self.client).unpause(deployment_id))
+
+    def archive(self, deployment_id: str) -> Dict[str, Any]:
+        """Archive a deployment. This is final."""
+        return self._to_dict(self._resource(self.client).archive(deployment_id))
+
+    def runs(self, deployment_id: str, **kwargs) -> List[Dict[str, Any]]:
+        """List one page of a deployment's runs: ``has_error``, ``limit``.
+
+        A run has either a ``session_id`` or an ``error``. A session ID says
+        that the session was created, not that its work finished.
+        """
+        # The ID is only a filter here: an empty one could match every deployment.
+        if not deployment_id:
+            raise ValueError("deployment_id must not be empty")
+        page = self._resource(self.client, "deployment_runs").list(
+            deployment_id=deployment_id, **kwargs
+        )
+        return [
+            {
+                "id": getattr(run, "id", None),
+                "deployment_id": getattr(run, "deployment_id", None),
+                "created_at": getattr(run, "created_at", None),
+                "trigger": getattr(getattr(run, "trigger_context", None), "type", None),
+                "session_id": getattr(run, "session_id", None),
+                "error": self._pick(getattr(run, "error", None), "type", "message"),
+            }
+            for run in getattr(page, "data", page)
+        ]
+
+    @staticmethod
+    def _check_timezone(timezone: str) -> None:
+        from zoneinfo import ZoneInfo
+
+        try:
+            if timezone:
+                ZoneInfo(timezone)
+                return
+        except (KeyError, ValueError, OSError):  # OSError: a folder such as "America"
+            pass
+        raise ValueError(
+            f"Unknown time zone {timezone!r}. Use an IANA name such as 'America/New_York' "
+            "(a system without time zone data needs: pip install tzdata)."
+        )
+
+    @staticmethod
+    def _cents(budget_usd: float) -> str:
+        """Convert dollars to the API's string of whole cents."""
+        from decimal import Decimal
+
+        try:
+            cents = Decimal(str(budget_usd)) * 100
+            valid = cents.is_finite() and cents > 0 and cents == int(cents)
+        except ArithmeticError:
+            valid = False
+        if not valid:
+            raise ValueError(f"budget_usd must be a positive amount in whole cents: {budget_usd!r}")
+        return str(int(cents))
+
+    @staticmethod
+    def _pick(source: Any, *names: str) -> Optional[Dict[str, Any]]:
+        return None if source is None else {n: getattr(source, n, None) for n in names}
+
+    @classmethod
+    def _to_dict(cls, deployment: Any) -> Dict[str, Any]:
+        result = cls._pick(
+            deployment, "id", "name", "status", "paused_reason", "archived_at", "budget", "schedule"
+        )
+        reason = result["paused_reason"]
+        if hasattr(reason, "model_dump"):
+            result["paused_reason"] = reason.model_dump()
+        budget = cls._pick(result["budget"], "type", "max_list_cost")
+        if budget:
+            budget["max_list_cost"] = cls._pick(budget["max_list_cost"], "amount", "currency")
+        result["budget"] = budget
+        result["schedule"] = cls._pick(
+            result["schedule"], "expression", "timezone", "last_run_at", "upcoming_runs_at"
+        )
+        return result
+
+
 # ---------------------------------------------------------------------------
 # ManagedConfig — Anthropic-specific configuration dataclass
 # Lives in the Wrapper (not Core SDK) because its fields map directly to
@@ -313,6 +500,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         
         # Lazy-initialized managers
         self._vault_manager: Optional[VaultManager] = None
+        self._deployment_manager: Optional[DeploymentManager] = None
 
     # ------------------------------------------------------------------
     # Client
@@ -349,6 +537,13 @@ class AnthropicManagedAgent(ManagedBackendBase):
             client = self._get_client()
             self._vault_manager = VaultManager(client)
         return self._vault_manager
+
+    @property
+    def deployments(self) -> DeploymentManager:
+        """Lazy-initialized manager for schedules that Anthropic runs."""
+        if self._deployment_manager is None:
+            self._deployment_manager = DeploymentManager(self._get_client())
+        return self._deployment_manager
 
     # ------------------------------------------------------------------
     # Agent
@@ -614,6 +809,89 @@ class AnthropicManagedAgent(ManagedBackendBase):
     # ------------------------------------------------------------------
     # Event processing helpers
     # ------------------------------------------------------------------
+    def _answer_tool_event(self, client, session_id: str, event) -> Set[str]:
+        """Send the replies a tool event waits for; return the id if it got one.
+
+        A tool whose policy is ``always_ask`` arrives with
+        ``evaluated_permission == "ask"``. It runs only if
+        ``on_tool_confirmation`` says so, and is denied when there is none.
+        A call the service denied itself (``"deny"``) is over: nothing to run or send.
+        """
+        permission = getattr(event, "evaluated_permission", None)
+        if permission == "deny":
+            return set()
+        name = getattr(event, "name", "unknown")
+        tool_input = getattr(event, "input", {})
+        tool_use_id = getattr(event, "id", "")
+        replies: List[Dict[str, Any]] = []
+
+        approved = True
+        if (
+            permission == "ask"
+            or getattr(event, "needs_confirmation", None) is True
+        ):
+            confirm = self.on_tool_confirmation
+            answer = confirm and confirm({"name": name, "input": tool_input, "tool_use_id": tool_use_id})
+            if inspect.isawaitable(answer):
+                logger.warning("[managed] on_tool_confirmation must be a plain function, not async; denied %r", name)
+                if inspect.iscoroutine(answer):
+                    answer.close()
+                answer = False
+            approved = bool(answer)
+            reply = {
+                "type": "user.tool_confirmation",
+                "tool_use_id": tool_use_id,
+                "result": "allow" if approved else "deny",
+            }
+            if not confirm:
+                logger.warning(
+                    "[managed] Denied the tool %r: it needs approval and no on_tool_confirmation is set. "
+                    "Pass on_tool_confirmation=<function that returns True or False> to decide yourself, "
+                    "or give the tool the permission policy always_allow.", name)
+                reply["deny_message"] = "Nobody is available to approve this tool."
+            replies.append(reply)
+
+        if approved and getattr(event, "type", None) == "agent.custom_tool_use":
+            result = ""
+            if self.on_custom_tool:
+                try:
+                    result = self.on_custom_tool(name, tool_input)
+                except Exception as exc:
+                    result = f"Error: {exc}"
+                    logger.warning("[managed] custom tool error: %s", exc)
+            replies.append({
+                "type": "user.custom_tool_result",
+                "custom_tool_use_id": tool_use_id,
+                "content": [{"type": "text", "text": str(result)}],
+            })
+
+        if not replies:
+            return set()
+        client.beta.sessions.events.send(session_id, events=replies)
+        return {tool_use_id}
+
+    @staticmethod
+    def _turn_is_over(event, answered: Set[str]) -> bool:
+        """True when no more output follows for this prompt."""
+        etype = getattr(event, "type", None)
+        if etype == "session.status_idle":
+            stop = getattr(event, "stop_reason", None)
+            reason = getattr(stop, "type", None)
+            if reason == "requires_action":
+                waiting = set(getattr(stop, "event_ids", None) or [])
+                if waiting and waiting <= answered:
+                    return False
+            if reason != "end_turn" and isinstance(reason, str):
+                logger.warning("[managed] session stopped before the end of the turn: %s", reason)
+            return True
+        if etype == "session.error":
+            err = getattr(event, "error", None)
+            if getattr(getattr(err, "retry_status", None), "type", None) == "retrying":
+                return False
+            logger.error("[managed] session error: %s", getattr(err, "message", None) or str(err) or "Unknown error")
+            return True
+        return etype == "session.status_terminated"
+
     def _process_events(self, client, session_id, stream, *, collect: bool = True, stream_live: bool = False, emitter=None):
         """Walk the SSE stream and return (text_parts, tool_log).
 
@@ -621,7 +899,8 @@ class AnthropicManagedAgent(ManagedBackendBase):
         - ``agent.message``          → collect text
         - ``agent.tool_use``         → log tool invocations
         - ``agent.custom_tool_use``  → call ``on_custom_tool`` callback
-        - ``session.status_idle``    → break (turn is done)
+        - ``session.status_idle``    → break, unless it waits for a tool reply
+          that was sent (the session then goes on)
         - tool confirmation requests → call ``on_tool_confirmation``
         - usage tracking             → accumulate token counts
 
@@ -635,6 +914,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         text_parts: List[str] = []
         tool_log: List[str] = []
         tool_start_times = {}  # Track tool start times for duration calculation
+        answered: Set[str] = set()  # tool events that have had their reply
 
         for event in stream:
             etype = getattr(event, "type", None)
@@ -648,7 +928,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
                         _sys.stdout.write(text)
                         _sys.stdout.flush()
 
-            elif etype == "agent.tool_use":
+            elif etype in ("agent.tool_use", "agent.mcp_tool_use"):
                 name = getattr(event, "name", "unknown")
                 tool_id = getattr(event, "id", "")
                 tool_input = getattr(event, "input", {})
@@ -665,25 +945,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
                     emitter.tool_call_start(agent_name, name, tool_input)
                     tool_start_times[tool_id] = time.time()
 
-                # Handle tool confirmation (always_ask policy)
-                if getattr(event, "needs_confirmation", False):
-                    approved = True
-                    if self.on_tool_confirmation:
-                        info = {
-                            "name": name,
-                            "input": tool_input,
-                            "tool_use_id": tool_id,
-                        }
-                        approved = self.on_tool_confirmation(info)
-                    # Send confirmation back
-                    client.beta.sessions.events.send(
-                        session_id,
-                        events=[{
-                            "type": "user.tool_confirmation",
-                            "tool_use_id": tool_id,
-                            "allowed": approved,
-                        }],
-                    )
+                answered |= self._answer_tool_event(client, session_id, event)
 
                 # Emit synthetic tool_call_end since Anthropic doesn't provide a direct end event
                 # We emit this immediately after the tool_use event for now
@@ -694,37 +956,10 @@ class AnthropicManagedAgent(ManagedBackendBase):
                     del tool_start_times[tool_id]
 
             elif etype == "agent.custom_tool_use":
-                tool_name = getattr(event, "name", "custom_tool")
-                tool_input = getattr(event, "input", {})
-                tool_use_id = getattr(event, "id", "")
-                logger.debug("[managed] custom_tool_use: %s", tool_name)
+                logger.debug("[managed] custom_tool_use: %s", getattr(event, "name", "custom_tool"))
+                answered |= self._answer_tool_event(client, session_id, event)
 
-                result = ""
-                if self.on_custom_tool:
-                    try:
-                        result = self.on_custom_tool(tool_name, tool_input)
-                    except Exception as exc:
-                        result = f"Error: {exc}"
-                        logger.warning("[managed] custom tool error: %s", exc)
-
-                # Return custom tool result
-                client.beta.sessions.events.send(
-                    session_id,
-                    events=[{
-                        "type": "user.custom_tool_result",
-                        "custom_tool_use_id": tool_use_id,
-                        "content": [{"type": "text", "text": str(result)}],
-                    }],
-                )
-
-            elif etype == "session.status_idle":
-                logger.debug("[managed] session idle — turn done")
-                break
-
-            elif etype == "session.error":
-                err = getattr(event, "error", None)
-                error_msg = getattr(err, "message", None) or str(err) or "Unknown error"
-                logger.error("[managed] session error: %s", error_msg)
+            elif self._turn_is_over(event, answered):
                 break
 
             # Usage tracking (from event.usage or span.model_usage)
@@ -833,6 +1068,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
                     "content": [{"type": "text", "text": prompt}],
                 }],
             )
+            answered: Set[str] = set()
             for event in s:
                 etype = getattr(event, "type", None)
                 if etype == "agent.message":
@@ -840,7 +1076,9 @@ class AnthropicManagedAgent(ManagedBackendBase):
                         text = getattr(block, "text", None)
                         if text:
                             yield text
-                elif etype == "session.status_idle":
+                elif etype in ("agent.tool_use", "agent.mcp_tool_use", "agent.custom_tool_use"):
+                    answered |= self._answer_tool_event(client, session_id, event)
+                elif self._turn_is_over(event, answered):
                     return
 
     # ------------------------------------------------------------------
@@ -858,6 +1096,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         self._session_id = None
         self._client = None
         self._vault_manager = None
+        self._deployment_manager = None
         self.total_input_tokens = 0
         self.total_output_tokens = 0
 
@@ -1098,7 +1337,7 @@ def ManagedAgent(
     
     New canonical usage:
     - For hosted runtimes: HostedAgent(provider="anthropic", ...)  
-    - For local loops: LocalAgent(config=LocalAgentConfig(model="gpt-4o-mini"), ...)
+    - For local loops: LocalAgent(config=LocalAgentConfig(model="gpt-6-luna"), ...)
     
     Legacy behavior (deprecated):
     - provider="anthropic" → HostedAgent(provider="anthropic", ...)
@@ -1144,7 +1383,7 @@ def ManagedAgent(
             warnings.warn(
                 f"ManagedAgent(provider='{provider}') is deprecated. "
                 f"Use LocalAgent directly with model= instead: "
-                f"LocalAgent(config=LocalAgentConfig(model='gpt-4o-mini'))",
+                f"LocalAgent(config=LocalAgentConfig(model='gpt-6-luna'))",
                 DeprecationWarning,
                 stacklevel=2
             )

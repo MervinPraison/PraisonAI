@@ -54,6 +54,16 @@ pub async fn ask(agent: &Agent, prompt: &str, show: Show, verbose: bool) -> Resu
     line_ended?;
 
     let name = agent.name();
+    if run.content.trim().is_empty() {
+        let reason = match run.finish_reason.as_deref() {
+            Some("length" | "max_tokens") => Some("the model used up its tokens before it"),
+            Some("content_filter") => Some("the provider's content filter stopped it"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            anyhow::bail!("{name:?} gave no answer: {reason}");
+        }
+    }
     match run.finish_reason.as_deref() {
         Some("length" | "max_tokens") => output::note_line(&format!(
             "warning: the answer of {name:?} is incomplete: it was cut off at the token limit"

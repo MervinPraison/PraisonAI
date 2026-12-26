@@ -10,7 +10,6 @@ import types
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 
@@ -29,9 +28,9 @@ class ConnectRoutes(unittest.TestCase):
             "engine_server_connect", pathlib.Path(__file__).with_name("server.py"))
         self.server = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.server)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.server.Handler)
+        self.httpd = self.server.EngineServer(("127.0.0.1", 0), self.server.Handler)
         self.addCleanup(self.httpd.server_close)
-        self.worker = threading.Thread(target=self.httpd.serve_forever)
+        self.worker = threading.Thread(target=self.httpd.serve_forever, args=(0.01,))
         self.worker.start()
         self.addCleanup(self.worker.join)
         self.addCleanup(self.httpd.shutdown)

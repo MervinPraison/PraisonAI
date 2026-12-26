@@ -49,7 +49,8 @@ class TaskStore:
             Newly created Task in SUBMITTED state
         """
         task_id = f"task-{uuid.uuid4().hex[:12]}"
-        ctx_id = context_id or message.context_id
+        # Every task and stream event carries a context; the server names a new one.
+        ctx_id = context_id or message.context_id or f"ctx-{uuid.uuid4().hex[:12]}"
         
         # Create initial status
         status = TaskStatus(

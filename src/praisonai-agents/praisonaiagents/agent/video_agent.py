@@ -13,6 +13,7 @@ import os
 import time
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 import asyncio
 import warnings
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ class VideoConfig:
     
     Usage:
         # Simple string (model name)
-        VideoAgent(llm="openai/sora-2")
+        VideoAgent(llm="vertex_ai/veo-3.1-fast-generate-001")
         
         # Bool (enable/disable - uses default model)
         VideoAgent(video=True)  # Uses default model
@@ -79,6 +80,26 @@ class VideoConfig:
             "api_version": self.api_version,
         }
 
+
+class VideoProviderSetupError(ImportError, PraisonAIError):
+    """The chosen video provider needs a package that is not installed."""
+
+
+def google_setup_error(error: Exception) -> Optional[VideoProviderSetupError]:
+    """The error to raise when LiteLLM cannot sign in to Vertex AI, else None.
+
+    LiteLLM reports the missing package only as "No module named 'google'".
+    """
+    text = str(error)
+    if "No module named 'google'" not in text and "No module named 'google.auth" not in text:
+        return None
+    return VideoProviderSetupError(
+        "Vertex AI models need Google's sign-in package: pip install google-auth. "
+        "Then set GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT, or name "
+        "another video model."
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # VideoAgent Class - Agent-centric video generation
 # ─────────────────────────────────────────────────────────────────────────────
@@ -88,31 +109,29 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (OpenAI Sora, Azure, Gemini Veo, Vertex AI, RunwayML).
+    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, Replicate, fal, DashScope).
     
     Supported Providers:
-        - OpenAI: openai/sora-2, openai/sora-2-pro
         - Azure: azure/sora-2, azure/sora-2-pro
-        - Gemini Veo 3.1 (paid API, uses GOOGLE_API_KEY / GEMINI_API_KEY):
-            - gemini/veo-3.1-generate-preview       # Standard / cinematic quality
-            - gemini/veo-3.1-fast-generate-preview  # Fast
-            - gemini/veo-3.1-lite-generate-preview  # Lite (cheapest iteration)
-        - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS or VERTEXAI_PROJECT/VERTEXAI_LOCATION):
+        - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT/VERTEXAI_LOCATION):
             - vertex_ai/veo-3.1-generate-001        # GA Standard
-            - vertex_ai/veo-3.1-fast-generate-001   # GA Fast
-            - vertex_ai/veo-3.1-lite-generate-001   # Lite
+            - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
+            - vertex_ai/veo-3.1-lite-generate-001   # Lite (preview)
         - RunwayML: runwayml/gen4_turbo (requires input_reference)
-        - OpenRouter (uses OPENROUTER_API_KEY, requires the openrouter/ prefix):
-            - openrouter/google/veo-3.1, openrouter/kling/kling-3.0-std,
-              openrouter/minimax/hailuo-3, openrouter/bytedance/seedance-2.0, ...
-            - Discover exact model ids via GET https://openrouter.ai/api/v1/videos/models
-            - OpenRouter body fields (duration, resolution, aspect_ratio,
-              generate_audio, seed, ...) are passed straight through as kwargs to
-              generate(); e.g. agent.generate(prompt, duration=6, resolution="720p").
-            - HTTP-Referer / X-Title attribution headers are added automatically
-              (override via OPENROUTER_REFERER / OPENROUTER_APP_TITLE env vars).
+        - With litellm 1.113 or newer, each with the provider's own model id and key:
+            - replicate/<owner>/<model> (REPLICATE_API_KEY)
+            - fal_ai/<model id> (FAL_AI_API_KEY)
+            - dashscope/<wan model> (DASHSCOPE_API_KEY)
+            - Provider fields (resolution, aspect_ratio, seed, ...) are passed straight
+              through as kwargs to generate().
 
-    Deprecated (do NOT recommend; kept working only if LiteLLM still routes them):
+    OpenRouter: openrouter/<model> is accepted and its attribution headers are added,
+    but LiteLLM (checked up to 1.115) has no video backend for it, so generate() raises
+    ValueError.
+
+    Switched off by the provider (naming one still sends the request, which fails):
+        - openai/sora-2, openai/sora-2-pro (September 24, 2026)
+        - gemini/veo-3.1-*-preview (October 22, 2026)
         - gemini/veo-2.0-generate-001 (Gemini API shutdown 30 Jun 2026)
         - gemini/veo-3.0-generate-preview, gemini/veo-3.0-fast-generate-preview
         - vertex_ai/veo-3.0-* (migrate to the veo-3.1 IDs above)
@@ -126,7 +145,7 @@ class VideoAgent:
         from praisonaiagents import VideoAgent
         
         # Simple usage
-        agent = VideoAgent(llm="openai/sora-2")
+        agent = VideoAgent(llm="vertex_ai/veo-3.1-fast-generate-001")
         video = agent.generate(prompt="A cat playing with yarn")
         
         # Wait for completion
@@ -138,14 +157,14 @@ class VideoAgent:
         
         # With config
         agent = VideoAgent(
-            llm="gemini/veo-3.1-generate-preview",
+            llm="vertex_ai/veo-3.1-generate-001",
             video=VideoConfig(seconds="8", size="1280x720")
         )
         ```
     """
     
     # Default model when none specified
-    DEFAULT_MODEL = "openai/sora-2"
+    DEFAULT_MODEL = "vertex_ai/veo-3.1-fast-generate-001"
     
     def __init__(
         self,
@@ -170,7 +189,7 @@ class VideoAgent:
         Args:
             name: Agent name for identification
             instructions: Optional instructions (unused for video generation)
-            llm: Model name string (e.g., "openai/sora-2", "gemini/veo-3.1-generate-preview")
+            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001", "azure/sora-2")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -311,8 +330,7 @@ class VideoAgent:
     # Models with a working LiteLLM video backend, surfaced in the error
     # message when a provider has no video route (e.g. xai/grok-imagine-video-*).
     SUPPORTED_MODEL_HINTS = (
-        "openai/sora-2",
-        "gemini/veo-3.1-generate-preview",
+        "vertex_ai/veo-3.1-fast-generate-001",
         "runwayml/gen4_turbo",
     )
 
@@ -329,6 +347,9 @@ class VideoAgent:
         # ("video generation is not supported for <provider>") so a working
         # backend rejecting a bad request (e.g. "video size is not supported")
         # is NOT misclassified as a missing backend and left to propagate.
+        setup_error = google_setup_error(error)
+        if setup_error:
+            raise setup_error from error
         message = str(error).lower()
         if "video generation is not supported" in message:
             supported = ", ".join(self.SUPPORTED_MODEL_HINTS)
@@ -353,6 +374,35 @@ class VideoAgent:
             "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://praison.ai"),
             "X-Title": os.getenv("OPENROUTER_APP_TITLE", "PraisonAI"),
         }
+
+    def _job_params(self, kwargs: Dict[str, Any], video_id: Optional[str] = None) -> Dict[str, Any]:
+        """Add this agent's key and endpoint to a call about an existing video.
+
+        generate() sends them, so polling and downloading must too. They go only
+        to the agent's own provider: a video id can name another one.
+        """
+        config = self._video_config
+        connection = {
+            "api_key": config.api_key or self.api_key,
+            "api_base": config.api_base or self.base_url,
+            "api_version": config.api_version or self.api_version,
+        }
+        connection = {k: v for k, v in connection.items() if v}
+        if not connection:
+            return kwargs
+        from litellm import get_llm_provider
+        from litellm.types.videos.utils import decode_video_id_with_provider
+
+        try:
+            own = get_llm_provider(model=self.llm, api_base=connection.get("api_base"))[1]
+        except Exception:  # a model LiteLLM cannot place: the caller names the provider
+            return kwargs
+        target = kwargs.get("custom_llm_provider")
+        if not target and video_id:
+            target = decode_video_id_with_provider(video_id).get("custom_llm_provider")
+        if target and target != own:
+            return kwargs
+        return {"custom_llm_provider": own, **connection, **kwargs}
     
     # ─────────────────────────────────────────────────────────────────────────
     # Core Video Operations (5 operations, sync + async)
@@ -394,7 +444,7 @@ class VideoAgent:
             print(f"Status: {video.status}")
 
             # Veo 3.1 first + last frame interpolation (via kwargs passthrough)
-            veo = VideoAgent(llm="gemini/veo-3.1-generate-preview")
+            veo = VideoAgent(llm="vertex_ai/veo-3.1-generate-001")
             veo.generate(
                 prompt="Sunrise timelapse",
                 input_reference=start_image,  # first frame
@@ -484,11 +534,15 @@ class VideoAgent:
         Returns:
             VideoObject with updated status
         """
-        return self.video_module["video_status"](video_id=video_id, **kwargs)
+        return self.video_module["video_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def astatus(self, video_id: str, **kwargs) -> Any:
         """Async version of status()."""
-        return await self.video_module["avideo_status"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def content(self, video_id: str, **kwargs) -> bytes:
         """
@@ -501,11 +555,15 @@ class VideoAgent:
         Returns:
             Raw video bytes (MP4 format)
         """
-        return self.video_module["video_content"](video_id=video_id, **kwargs)
+        return self.video_module["video_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def acontent(self, video_id: str, **kwargs) -> bytes:
         """Async version of content()."""
-        return await self.video_module["avideo_content"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def list(self, **kwargs) -> List[Any]:
         """
@@ -519,11 +577,11 @@ class VideoAgent:
         Returns:
             List of VideoObject
         """
-        return self.video_module["video_list"](**kwargs)
+        return self.video_module["video_list"](**self._job_params(kwargs))
     
     async def alist(self, **kwargs) -> List[Any]:
         """Async version of list()."""
-        return await self.video_module["avideo_list"](**kwargs)
+        return await self.video_module["avideo_list"](**self._job_params(kwargs))
     
     def remix(self, video_id: str, prompt: str, **kwargs) -> Any:
         """
@@ -540,7 +598,7 @@ class VideoAgent:
         return self.video_module["video_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     async def aremix(self, video_id: str, prompt: str, **kwargs) -> Any:
@@ -548,7 +606,7 @@ class VideoAgent:
         return await self.video_module["avideo_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     # ─────────────────────────────────────────────────────────────────────────

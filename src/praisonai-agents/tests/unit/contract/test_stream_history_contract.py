@@ -276,10 +276,12 @@ def test_a_deferred_result_is_stored_after_the_calls_it_belongs_to(stub, mode, b
     STATE["tool_batch"], STATE["tool_rounds"] = batch, rounds
     agent = _with_deferred_calls(stub, mode)
     assert _turn(agent, mode) == "hello"
-    history = agent.chat_history
-    assert [m["role"] for m in history] == [
-        "user", *["assistant", *["tool"] * batch] * rounds, "tool", "assistant"]
-    assert history[-2]["content"] == "[deferred:lookup] ready"
+    calls = ["assistant", *["tool"] * batch]
+    # chat() stores its calls with the reply, a stream after each round.
+    late = 1 if mode == "stream" else rounds
+    expected = ["user", *calls * late, "tool", *calls * (rounds - late), "assistant"]
+    assert [m["role"] for m in agent.chat_history] == expected
+    assert agent.chat_history[1 + late * len(calls)]["content"] == "[deferred:lookup] ready"
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])
@@ -394,3 +396,64 @@ def test_an_exit_leaves_no_deferred_result_of_the_open_round(stub, late):  # noq
     if late:
         get_deferred_resolver().resolve(handle, "ready")
     assert agent.chat_history == BEFORE
+
+
+def test_a_late_deferred_result_never_outlives_the_call_a_cut_stream_removes(stub):  # noqa: F811
+    import threading
+
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    cancel, checked, removed = InterruptController(), threading.Event(), threading.Event()
+
+    def lookup(query: str):
+        """Look something up."""
+        return DeferredToolResult(handle_id="cut-while-stored", note="started")
+
+    agent = _with_history(_agent("openai_client", stub, tools=[lookup]))
+    is_stored, remove = agent._tool_call_is_stored, agent._remove_from_chat_history
+    job = threading.Thread(target=lambda: get_deferred_resolver().resolve("cut-while-stored", "ready"))
+
+    def slow_check(call_id):
+        stored = is_stored(call_id)
+        checked.set()
+        removed.wait(0.3)  # the stream removes its messages now, if it can
+        return stored
+
+    def remove_after_check(messages):
+        job.start()
+        assert checked.wait(10)
+        remove(messages)
+        removed.set()
+
+    agent._tool_call_is_stored, agent._remove_from_chat_history = slow_check, remove_after_check
+    stream = agent.start("go", stream=True, cancel_token=cancel)
+    next(stream)  # the answer after the tool round
+    cancel.request("stop")
+    with pytest.raises(InterruptedError):
+        list(stream)
+    job.join(10)
+    assert agent.chat_history == BEFORE
+
+
+def test_a_later_round_sees_the_result_of_a_finished_round_at_once(stub):  # noqa: F811
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    STATE["tool_rounds"] = 2
+    runs = []
+
+    def lookup(query: str):
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 1:
+            return DeferredToolResult(handle_id="earlier-round", note="started")
+        get_deferred_resolver().resolve("earlier-round", "ready")
+        return _turn(agent, "chat", "inner question")
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    assert _turn(agent, "stream") == "hello"
+    inner, follow_up = (request["messages"] for _, request in REQUESTS[-2:])
+    assert inner[-1]["content"] == "inner question"
+    assert inner[-2]["content"] == "[deferred:lookup] ready"
+    # The outer stream sends it where it belongs too: before the call that is still open.
+    assert [m["role"] for m in follow_up[-5:]] == ["assistant", "tool", "tool", "assistant", "tool"]
+    assert follow_up[-3]["content"] == "[deferred:lookup] ready"

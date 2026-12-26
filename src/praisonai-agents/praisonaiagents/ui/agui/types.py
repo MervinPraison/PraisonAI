@@ -7,7 +7,8 @@ following the ag-ui-protocol specification.
 
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
 
 
 class EventType(str, Enum):
@@ -29,12 +30,15 @@ class EventType(str, Enum):
     CUSTOM = "CUSTOM"
 
 
-class BaseEvent(BaseModel):
+class WireModel(BaseModel):
+    """AG-UI JSON is camelCase; the Python names are accepted as well."""
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, use_enum_values=True)
+
+
+class BaseEvent(WireModel):
     """Base event for all AG-UI events."""
     type: EventType
     timestamp: Optional[int] = None
-    
-    model_config = {"use_enum_values": True}
 
 
 # Text Message Events
@@ -141,35 +145,37 @@ class CustomEvent(BaseEvent):
 
 
 # Message Types
-class FunctionCall(BaseModel):
+class FunctionCall(WireModel):
     """Function call in a tool call."""
     name: str
     arguments: str
 
 
-class ToolCall(BaseModel):
+class ToolCall(WireModel):
     """Tool call in a message."""
     id: str
     function: FunctionCall
     type: str = "function"
 
 
-class Message(BaseModel):
+class Message(WireModel):
     """AG-UI Message type."""
-    role: Literal["user", "assistant", "system", "tool"]
-    content: Optional[str] = None
+    role: Literal["user", "assistant", "system", "tool", "developer", "reasoning", "activity"]
+    # Text, a list of content parts (multimodal) or an object (activity).
+    content: Optional[Union[str, List[Dict[str, Any]], Dict[str, Any]]] = None
+    id: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
 
 
-class RunAgentInput(BaseModel):
+class RunAgentInput(WireModel):
     """Input for running an agent."""
     thread_id: str
     run_id: Optional[str] = None
     messages: Optional[List[Message]] = Field(default_factory=list)
-    state: Optional[Dict[str, Any]] = None
-    forwarded_props: Optional[Dict[str, Any]] = None
+    state: Any = None
+    forwarded_props: Any = None
 
 
 # Union type for all events

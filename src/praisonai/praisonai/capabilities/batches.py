@@ -7,6 +7,8 @@ Provides batch processing functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict, Literal
 
+from ._request import call_kwargs, list_items
+
 
 @dataclass
 class BatchResult:
@@ -22,6 +24,36 @@ class BatchResult:
     completed_at: Optional[int] = None
     request_counts: Optional[Dict[str, int]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(
+    response: Any,
+    batch_id: str = '',
+    endpoint: Optional[str] = None,
+    input_file_id: Optional[str] = None,
+    metadata: Optional[Dict[str, str]] = None,
+) -> BatchResult:
+    request_counts = None
+    if hasattr(response, 'request_counts'):
+        request_counts = {
+            'total': getattr(response.request_counts, 'total', 0),
+            'completed': getattr(response.request_counts, 'completed', 0),
+            'failed': getattr(response.request_counts, 'failed', 0),
+        }
+    
+    return BatchResult(
+        id=getattr(response, 'id', batch_id),
+        object=getattr(response, 'object', 'batch'),
+        endpoint=getattr(response, 'endpoint', endpoint),
+        status=getattr(response, 'status', None),
+        input_file_id=getattr(response, 'input_file_id', input_file_id),
+        output_file_id=getattr(response, 'output_file_id', None),
+        error_file_id=getattr(response, 'error_file_id', None),
+        created_at=getattr(response, 'created_at', None),
+        completed_at=getattr(response, 'completed_at', None),
+        request_counts=request_counts,
+        metadata=metadata or {},
+    )
 
 
 def batch_create(
@@ -56,47 +88,19 @@ def batch_create(
         >>> print(result.id, result.status)
     """
     import litellm
-    
-    call_kwargs = {
-        'input_file_id': input_file_id,
-        'endpoint': endpoint,
-        'completion_window': completion_window,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if batch_metadata:
-        call_kwargs['metadata'] = batch_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.create_batch(**call_kwargs)
-    
-    request_counts = None
-    if hasattr(response, 'request_counts'):
-        request_counts = {
-            'total': getattr(response.request_counts, 'total', 0),
-            'completed': getattr(response.request_counts, 'completed', 0),
-            'failed': getattr(response.request_counts, 'failed', 0),
-        }
-    
-    return BatchResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'batch'),
-        endpoint=getattr(response, 'endpoint', endpoint),
-        status=getattr(response, 'status', None),
-        input_file_id=getattr(response, 'input_file_id', input_file_id),
-        output_file_id=getattr(response, 'output_file_id', None),
-        error_file_id=getattr(response, 'error_file_id', None),
-        created_at=getattr(response, 'created_at', None),
-        completed_at=getattr(response, 'completed_at', None),
-        request_counts=request_counts,
-        metadata=batch_metadata or {},
-    )
+
+    response = litellm.create_batch(**call_kwargs(
+        {
+            'input_file_id': input_file_id,
+            'endpoint': endpoint,
+            'completion_window': completion_window,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'api_key': api_key, 'api_base': api_base, 'metadata': batch_metadata},
+        kwargs,
+    ))
+    return _to_result(response, endpoint=endpoint, input_file_id=input_file_id, metadata=batch_metadata)
 
 
 async def abatch_create(
@@ -116,47 +120,19 @@ async def abatch_create(
     See batch_create() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'input_file_id': input_file_id,
-        'endpoint': endpoint,
-        'completion_window': completion_window,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if batch_metadata:
-        call_kwargs['metadata'] = batch_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.acreate_batch(**call_kwargs)
-    
-    request_counts = None
-    if hasattr(response, 'request_counts'):
-        request_counts = {
-            'total': getattr(response.request_counts, 'total', 0),
-            'completed': getattr(response.request_counts, 'completed', 0),
-            'failed': getattr(response.request_counts, 'failed', 0),
-        }
-    
-    return BatchResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'batch'),
-        endpoint=getattr(response, 'endpoint', endpoint),
-        status=getattr(response, 'status', None),
-        input_file_id=getattr(response, 'input_file_id', input_file_id),
-        output_file_id=getattr(response, 'output_file_id', None),
-        error_file_id=getattr(response, 'error_file_id', None),
-        created_at=getattr(response, 'created_at', None),
-        completed_at=getattr(response, 'completed_at', None),
-        request_counts=request_counts,
-        metadata=batch_metadata or {},
-    )
+
+    response = await litellm.acreate_batch(**call_kwargs(
+        {
+            'input_file_id': input_file_id,
+            'endpoint': endpoint,
+            'completion_window': completion_window,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'api_key': api_key, 'api_base': api_base, 'metadata': batch_metadata},
+        kwargs,
+    ))
+    return _to_result(response, endpoint=endpoint, input_file_id=input_file_id, metadata=batch_metadata)
 
 
 def batch_retrieve(
@@ -179,41 +155,13 @@ def batch_retrieve(
         BatchResult with batch status
     """
     import litellm
-    
-    call_kwargs = {
-        'batch_id': batch_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.retrieve_batch(**call_kwargs)
-    
-    request_counts = None
-    if hasattr(response, 'request_counts'):
-        request_counts = {
-            'total': getattr(response.request_counts, 'total', 0),
-            'completed': getattr(response.request_counts, 'completed', 0),
-            'failed': getattr(response.request_counts, 'failed', 0),
-        }
-    
-    return BatchResult(
-        id=getattr(response, 'id', batch_id),
-        object=getattr(response, 'object', 'batch'),
-        endpoint=getattr(response, 'endpoint', None),
-        status=getattr(response, 'status', None),
-        input_file_id=getattr(response, 'input_file_id', None),
-        output_file_id=getattr(response, 'output_file_id', None),
-        error_file_id=getattr(response, 'error_file_id', None),
-        created_at=getattr(response, 'created_at', None),
-        completed_at=getattr(response, 'completed_at', None),
-        request_counts=request_counts,
-    )
+
+    response = litellm.retrieve_batch(**call_kwargs(
+        {'batch_id': batch_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, batch_id)
 
 
 async def abatch_retrieve(
@@ -229,41 +177,13 @@ async def abatch_retrieve(
     See batch_retrieve() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'batch_id': batch_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.aretrieve_batch(**call_kwargs)
-    
-    request_counts = None
-    if hasattr(response, 'request_counts'):
-        request_counts = {
-            'total': getattr(response.request_counts, 'total', 0),
-            'completed': getattr(response.request_counts, 'completed', 0),
-            'failed': getattr(response.request_counts, 'failed', 0),
-        }
-    
-    return BatchResult(
-        id=getattr(response, 'id', batch_id),
-        object=getattr(response, 'object', 'batch'),
-        endpoint=getattr(response, 'endpoint', None),
-        status=getattr(response, 'status', None),
-        input_file_id=getattr(response, 'input_file_id', None),
-        output_file_id=getattr(response, 'output_file_id', None),
-        error_file_id=getattr(response, 'error_file_id', None),
-        created_at=getattr(response, 'created_at', None),
-        completed_at=getattr(response, 'completed_at', None),
-        request_counts=request_counts,
-    )
+
+    response = await litellm.aretrieve_batch(**call_kwargs(
+        {'batch_id': batch_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, batch_id)
 
 
 def batch_list(
@@ -288,49 +208,13 @@ def batch_list(
         List of BatchResult objects
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.list_batches(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            request_counts = None
-            if hasattr(item, 'request_counts'):
-                request_counts = {
-                    'total': getattr(item.request_counts, 'total', 0),
-                    'completed': getattr(item.request_counts, 'completed', 0),
-                    'failed': getattr(item.request_counts, 'failed', 0),
-                }
-            
-            results.append(BatchResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'batch'),
-                endpoint=getattr(item, 'endpoint', None),
-                status=getattr(item, 'status', None),
-                input_file_id=getattr(item, 'input_file_id', None),
-                output_file_id=getattr(item, 'output_file_id', None),
-                error_file_id=getattr(item, 'error_file_id', None),
-                created_at=getattr(item, 'created_at', None),
-                completed_at=getattr(item, 'completed_at', None),
-                request_counts=request_counts,
-            ))
-    
-    return results
+
+    response = litellm.list_batches(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider, 'limit': limit},
+        {'after': after, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]
 
 
 async def abatch_list(
@@ -347,49 +231,13 @@ async def abatch_list(
     See batch_list() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.alist_batches(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            request_counts = None
-            if hasattr(item, 'request_counts'):
-                request_counts = {
-                    'total': getattr(item.request_counts, 'total', 0),
-                    'completed': getattr(item.request_counts, 'completed', 0),
-                    'failed': getattr(item.request_counts, 'failed', 0),
-                }
-            
-            results.append(BatchResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'batch'),
-                endpoint=getattr(item, 'endpoint', None),
-                status=getattr(item, 'status', None),
-                input_file_id=getattr(item, 'input_file_id', None),
-                output_file_id=getattr(item, 'output_file_id', None),
-                error_file_id=getattr(item, 'error_file_id', None),
-                created_at=getattr(item, 'created_at', None),
-                completed_at=getattr(item, 'completed_at', None),
-                request_counts=request_counts,
-            ))
-    
-    return results
+
+    response = await litellm.alist_batches(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider, 'limit': limit},
+        {'after': after, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]
 
 
 def batch_cancel(
@@ -412,21 +260,12 @@ def batch_cancel(
         BatchResult with updated status
     """
     import litellm
-    
-    call_kwargs = {
-        'batch_id': batch_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.cancel_batch(**call_kwargs)
-    
+
+    response = litellm.cancel_batch(**call_kwargs(
+        {'batch_id': batch_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     return BatchResult(
         id=getattr(response, 'id', batch_id),
         object=getattr(response, 'object', 'batch'),
@@ -447,21 +286,12 @@ async def abatch_cancel(
     See batch_cancel() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'batch_id': batch_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.acancel_batch(**call_kwargs)
-    
+
+    response = await litellm.acancel_batch(**call_kwargs(
+        {'batch_id': batch_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     return BatchResult(
         id=getattr(response, 'id', batch_id),
         object=getattr(response, 'object', 'batch'),

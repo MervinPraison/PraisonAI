@@ -14,41 +14,17 @@
  *    with an error that names both ways to fix it, rather than quietly
  *    running the code in this process.
  *
- * The runner is an injectable interface. Only `subprocess` ships here;
- * `docker`, `e2b` and friends are provider integrations a host registers with
- * {@link registerSandboxRunner}, and naming one that is not registered fails
- * loudly instead of silently downgrading to local execution.
+ * The runner is an injectable interface. `subprocess` is here; `docker`, `e2b`,
+ * `daytona` and `modal` run on the compute provider of that name, loaded when
+ * first used. A host adds others with {@link registerSandboxRunner}, and naming
+ * one that is not registered fails loudly instead of silently downgrading to
+ * local execution.
  */
 
-import { buildChildEnv } from '../../utils/child-env';
+import { defaultSandboxConfig, resolveSandbox, type ExecuteCodeOptions, type SandboxConfig } from './sandbox-option';
+import { nodeBuiltin } from '../../utils/node-builtin';
 
-/** Python `SandboxConfig` (the subset the Agent needs). */
-export interface SandboxConfig {
-  sandboxType: string;
-  image: string;
-  workingDir: string;
-  /** Child variables; the host env is not inherited beyond {@link buildChildEnv}'s basics. */
-  env: Record<string, string>;
-  autoCleanup: boolean;
-  persistFiles: boolean;
-  /** Seconds a single execution may take. */
-  timeout: number;
-  metadata: Record<string, unknown>;
-}
-
-/** Python's `SandboxConfig` defaults (`sandbox/config.py`). */
-export function defaultSandboxConfig(sandboxType: string = 'subprocess'): SandboxConfig {
-  return {
-    sandboxType,
-    image: 'python:3.12-slim',
-    workingDir: '/workspace',
-    env: {},
-    autoCleanup: true,
-    persistFiles: false,
-    timeout: 30,
-    metadata: {},
-  };
-}
+export * from './sandbox-option';
 
 /** Python `SecurityWarning`. */
 export interface SecurityWarning {
@@ -72,13 +48,16 @@ export interface SandboxResult {
 export interface SandboxRunner {
   readonly sandboxType: string;
   execute(code: string, options: { language: string; config: SandboxConfig }): Promise<SandboxResult>;
+  /** End what the runner keeps between calls (`persistFiles`). */
+  close?(): Promise<void>;
 }
 
 type PatternRule = [RegExp, string, SecurityWarning['severity']];
 
 /** Python `DANGEROUS_PATTERNS`. */
 const PYTHON_PATTERNS: PatternRule[] = [
-  [/import\s+os\s*;?\s*os\.system/, 'Direct system command execution via os.system', 'high'],
+  [/\bos\.system\s*\(/, 'Direct system command execution via os.system', 'high'],
+  [/from\s+(os|subprocess)\s+import\s.*\b(system|call|run|Popen)\b/, 'Import of dangerous function', 'medium'],
   [/subprocess\.call.*shell\s*=\s*True/, 'Shell injection risk with subprocess', 'high'],
   [/subprocess\.run.*shell\s*=\s*True/, 'Shell injection risk with subprocess', 'high'],
   [/subprocess\.Popen.*shell\s*=\s*True/, 'Shell injection risk with subprocess', 'high'],
@@ -98,6 +77,7 @@ const PYTHON_PATTERNS: PatternRule[] = [
   [/os\.fork\s*\(/, 'Process forking', 'high'],
   [/multiprocessing\./, 'Multiprocessing usage', 'medium'],
   [/sys\.modules/, 'Module manipulation', 'high'],
+  [/importlib\./, 'Dynamic import manipulation', 'medium'],
   [/__builtins__/, 'Access to builtin functions', 'high'],
   [/while\s+True:/, 'Infinite loop (potential DoS)', 'medium'],
 ];
@@ -146,7 +126,7 @@ function scan(code: string, rules: readonly PatternRule[]): SecurityWarning[] {
 
 /**
  * Static analysis of code about to be sandboxed (Python `check_code_safety`).
- * Warnings only: the sandbox provides the real isolation.
+ * Warnings only: what isolates the code is the sandbox, and `subprocess` hardly does.
  */
 export function checkCodeSafety(code: string, language: string = 'python'): SecurityWarning[] {
   if (language === 'python') return scan(code, PYTHON_PATTERNS);
@@ -154,8 +134,8 @@ export function checkCodeSafety(code: string, language: string = 'python'): Secu
   return scan(code, GENERIC_PATTERNS);
 }
 
-/** Python `format_warnings`. */
-export function formatWarnings(warnings: readonly SecurityWarning[]): string {
+/** Python `format_warnings`. `sandboxType` is where the code runs: `subprocess` keeps it from nothing on this machine. */
+export function formatWarnings(warnings: readonly SecurityWarning[], sandboxType?: string): string {
   if (warnings.length === 0) return 'No security issues detected.';
   const bySeverity: Record<string, SecurityWarning[]> = { critical: [], high: [], medium: [], low: [] };
   for (const warning of warnings) bySeverity[warning.severity].push(warning);
@@ -171,55 +151,36 @@ export function formatWarnings(warnings: readonly SecurityWarning[]): string {
     }
     lines.push('');
   }
-  lines.push('Note: These are warnings only. The sandbox provides real isolation.');
+  lines.push(isSubprocess(sandboxType)
+    ? 'Note: These are warnings only. The code runs as a process on this machine and can reach your files and the network. A sandbox such as docker isolates it.'
+    : 'Note: These are warnings only. The sandbox provides real isolation.');
   return lines.join('\n');
 }
 
-const KNOWN_KEYS = new Set([
-  'sandboxType', 'sandbox_type', 'image', 'workingDir', 'working_dir', 'env',
-  'autoCleanup', 'auto_cleanup', 'persistFiles', 'persist_files', 'timeout', 'metadata',
-]);
-
-/**
- * Resolve the constructor option. `true` selects the subprocess sandbox
- * (Python `SandboxConfig.subprocess()`), a string names the sandbox type, an
- * object supplies fields (snake_case accepted).
- */
-export function resolveSandbox(
-  input: boolean | string | Record<string, unknown> | undefined | null
-): SandboxConfig | undefined {
-  if (input === undefined || input === null || input === false) return undefined;
-  if (input === true) return defaultSandboxConfig('subprocess');
-  if (typeof input === 'string') return defaultSandboxConfig(input);
-  if (typeof input !== 'object') throw new Error('sandbox must be a boolean, a sandbox type, or a config object');
-
-  const unknown = Object.keys(input).filter((k) => !KNOWN_KEYS.has(k));
-  if (unknown.length > 0) {
-    throw new Error(
-      `Unknown sandbox field(s): ${unknown.join(', ')}. Valid fields: sandboxType, image, workingDir, env, autoCleanup, persistFiles, timeout, metadata`
-    );
-  }
-  const base = defaultSandboxConfig(
-    (input.sandboxType ?? input.sandbox_type ?? 'subprocess') as string
-  );
-  return {
-    ...base,
-    image: (input.image as string) ?? base.image,
-    workingDir: (input.workingDir ?? input.working_dir ?? base.workingDir) as string,
-    env: (input.env as Record<string, string>) ?? base.env,
-    autoCleanup: (input.autoCleanup ?? input.auto_cleanup ?? base.autoCleanup) as boolean,
-    persistFiles: (input.persistFiles ?? input.persist_files ?? base.persistFiles) as boolean,
-    timeout: (input.timeout as number) ?? base.timeout,
-    metadata: (input.metadata as Record<string, unknown>) ?? base.metadata,
-  };
-}
+const isSubprocess = (type = '') => ['subprocess', 'local'].includes(type.toLowerCase());
 
 const runners = new Map<string, (config: SandboxConfig) => SandboxRunner>();
 
+/** Sandbox types that run on the compute provider of the same name. */
+const COMPUTE_SANDBOXES = ['docker', 'daytona', 'e2b', 'modal'];
+
+/** The runner for a compute provider. compute/ is loaded by the first call, so it stays off the agent's own graph. */
+export function computeRunner(sandboxType: string): SandboxRunner {
+  let real: Promise<SandboxRunner> | undefined;
+  const load = () => (real ??= Promise.all([import('../../compute'), import('../../compute/sandbox-runner')]).then(
+    ([compute, { ComputeSandboxRunner }]) => new ComputeSandboxRunner(sandboxType, compute.resolveComputeProvider(sandboxType)!)
+  ));
+  return {
+    sandboxType,
+    execute: async (code, options) => (await load()).execute(code, options),
+    close: async () => { await (await real)?.close?.(); },
+  };
+}
+
 /**
- * Register a sandbox implementation for a `sandboxType`. `docker`, `e2b` and
- * the rest are provider integrations, so a host supplies them; naming an
- * unregistered type errors rather than downgrading to local execution.
+ * Register a sandbox implementation for a `sandboxType`, or replace a built-in
+ * one. Naming a type that has none errors rather than downgrading to local
+ * execution.
  */
 export function registerSandboxRunner(
   sandboxType: string,
@@ -236,7 +197,7 @@ export function unregisterSandboxRunner(sandboxType: string): boolean {
 
 /** Every registered sandbox type. */
 export function sandboxRunnerNames(): string[] {
-  return ['subprocess', ...runners.keys()].filter((v, i, a) => a.indexOf(v) === i).sort();
+  return ['subprocess', ...COMPUTE_SANDBOXES, ...runners.keys()].filter((v, i, a) => a.indexOf(v) === i).sort();
 }
 
 /**
@@ -281,19 +242,9 @@ export function createSubprocessRunner(config: SandboxConfig): SandboxRunner {
           exitCode: 1,
         };
       }
-      // Loaded through computed specifiers so these never reach a browser
-      // bundle. `require()` is not enough: scripts/webview-gate.mjs counts a
-      // require-call as a static import, and only a true dynamic import keeps
-      // the builtin off the graph. Without this the Agent entry fails the gate
-      // with "Node builtins imported STATICALLY" -- a blank screen at import
-      // time in a webview, which is issue #4437 all over again.
-      const [fs, os, path, childProcess] = await Promise.all([
-        import(/* @vite-ignore */ ['n', 'ode:fs'].join('')) as Promise<typeof import('fs')>,
-        import(/* @vite-ignore */ ['n', 'ode:os'].join('')) as Promise<typeof import('os')>,
-        import(/* @vite-ignore */ ['n', 'ode:path'].join('')) as Promise<typeof import('path')>,
-        import(/* @vite-ignore */ ['n', 'ode:child_process'].join('')) as Promise<typeof import('child_process')>,
+      const [fs, os, path, { runProcess }] = await Promise.all([
+        nodeBuiltin('fs'), nodeBuiltin('os'), nodeBuiltin('path'), import('../../tools/local/run-process'),
       ]);
-      const { spawnSync } = childProcess;
 
       // Where the code runs and where relative paths resolve. `persistFiles`
       // reuses a stable workspace so artifacts one call writes are there for
@@ -325,18 +276,16 @@ export function createSubprocessRunner(config: SandboxConfig): SandboxRunner {
       const file = path.join(dir, `code${interpreter.extension}`);
       try {
         fs.writeFileSync(file, code, 'utf8');
-        const result = spawnSync(interpreter.command(), interpreter.args(file), {
-          cwd: dir,
-          encoding: 'utf8',
-          timeout: options.config.timeout * 1000,
-          env: buildChildEnv(options.config.env),
-        });
-        const exitCode = result.status ?? 1;
+        const { timeout, env } = options.config;
+        // Its own group, so that after `timeout` also what the code started ends.
+        const result = await runProcess(interpreter.command(), interpreter.args(file), {
+          cwd: dir, env, timeoutMs: timeout * 1000, maxOutput: 1024 * 1024,
+        }).catch((error: Error) => ({ stdout: '', stderr: error.message, exitCode: 1, stopped: undefined }));
         return {
-          success: exitCode === 0 && !result.error,
-          stdout: result.stdout ?? '',
-          stderr: result.error ? String(result.error.message) : (result.stderr ?? ''),
-          exitCode,
+          success: result.exitCode === 0 && !result.stopped,
+          stdout: result.stdout,
+          stderr: result.stopped ? `${result.stderr}\nStopped after ${timeout} seconds`.trim() : result.stderr,
+          exitCode: result.exitCode ?? 1,
         };
       } finally {
         // Only ever remove a temp directory this call created. `autoCleanup`
@@ -367,24 +316,12 @@ export function createSandboxRunner(config: SandboxConfig): SandboxRunner {
   const type = config.sandboxType.toLowerCase();
   const factory = runners.get(type);
   if (factory) return factory(config);
-  if (type === 'subprocess' || type === 'local') return createSubprocessRunner(config);
+  if (isSubprocess(type)) return createSubprocessRunner(config);
+  if (COMPUTE_SANDBOXES.includes(type)) return computeRunner(type);
   throw new Error(
     `No sandbox runner is registered for "${config.sandboxType}" (available: ${sandboxRunnerNames().join(', ')}).\n` +
     `  A remote sandbox is a provider integration: register one with registerSandboxRunner('${config.sandboxType}', ...).`
   );
-}
-
-/** Per-call options of `Agent.executeCode` (Python `execute_code`). */
-export interface ExecuteCodeOptions {
-  /** `python` (default), `bash`, `javascript`, ... */
-  language?: string;
-  /** Run the static pre-check (default true). */
-  checkSecurity?: boolean;
-  /**
-   * Where to run THIS call: a sandbox type, a config object, or `true` for
-   * the default subprocess sandbox. Overrides the agent's `sandbox`.
-   */
-  runIn?: boolean | string | Record<string, unknown>;
 }
 
 /**
@@ -392,9 +329,8 @@ export interface ExecuteCodeOptions {
  * resolve where it runs, analyse it first, execute, and attach the warnings
  * to the result rather than only logging them.
  *
- * Runners are cached per sandbox type in `runners`: building a fresh one per
- * call would start and tear down a container each time, which for Docker is
- * seconds of latency and for any backend loses the previous call's files.
+ * Runners are cached per sandbox type in `runners`, so one that keeps its
+ * instance (`persistFiles`) still has the previous call's files.
  */
 export async function executeCodeInSandbox(params: {
   code: string;
@@ -421,7 +357,7 @@ export async function executeCodeInSandbox(params: {
   let warnings: SecurityWarning[] = [];
   if (options.checkSecurity !== false) {
     warnings = checkCodeSafety(code, language);
-    if (warnings.length > 0) params.onWarning?.(formatWarnings(warnings));
+    if (warnings.length > 0) params.onWarning?.(formatWarnings(warnings, config.sandboxType));
   }
 
   let runner = runners.get(config.sandboxType);

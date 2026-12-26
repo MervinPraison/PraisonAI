@@ -24,6 +24,7 @@ _PROVIDER_DEFAULTS: Tuple[Tuple[str, str], ...] = (
     ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
     ("OPENROUTER_API_KEY", "openrouter/openai/gpt-6-luna"),
 )
+_WORKFLOW_MODEL_RE = re.compile(r"(vars\.OPENSHIP_MODEL \|\| ')[^']*(')")
 _API_KEY_VARS: Tuple[str, ...] = tuple(k for k, _ in _PROVIDER_DEFAULTS)
 _PROVIDER_MODEL_MAP: Dict[str, str] = dict(_PROVIDER_DEFAULTS)
 
@@ -55,9 +56,9 @@ permissions:
 
 env:
   # Works with ANY LLM provider supported by PraisonAI:
-  # OpenAI (gpt-4o-mini), Anthropic (claude-sonnet-4-6), Gemini (gemini/gemini-2.5-flash),
+  # OpenAI (gpt-6-luna), Anthropic (claude-sonnet-4-6), Gemini (gemini/gemini-2.5-flash),
   # OpenRouter (openrouter/...), or self-hosted/local Ollama (ollama/qwen3.5:9b).
-  OPENSHIP_MODEL: ${{ vars.OPENSHIP_MODEL || 'gpt-4o-mini' }}
+  OPENSHIP_MODEL: ${{ vars.OPENSHIP_MODEL || 'gpt-6-luna' }}
   OPENSHIP_EFFORT: ${{ vars.OPENSHIP_EFFORT || 'high' }}
 
 jobs:
@@ -320,6 +321,7 @@ class ReadinessReport:
     has_workflow: bool = False
     has_policy: bool = False
     has_review_md: bool = False
+    workflow_model_retiring: bool = False
 
     @property
     def has_llm(self) -> bool:
@@ -377,7 +379,7 @@ def render_workflow_yaml(model: Optional[str] = None, effort: str = "high") -> s
         cleaned = model.strip()
         if not _MODEL_SAFE_RE.match(cleaned):
             raise ValueError(f"invalid model name {model!r}")
-        text = text.replace("vars.OPENSHIP_MODEL || 'gpt-4o-mini'", f"vars.OPENSHIP_MODEL || '{cleaned}'", 1)
+        text = _WORKFLOW_MODEL_RE.sub(lambda m: f"{m[1]}{cleaned}{m[2]}", text, count=1)
     if effort != "high":
         text = text.replace("vars.OPENSHIP_EFFORT || 'high'", f"vars.OPENSHIP_EFFORT || '{effort}'", 1)
     return text
@@ -422,7 +424,15 @@ def check_readiness(
     ollama_installed = bool(which("ollama"))
     ui_installed = find_spec("praisonaiui") is not None
 
-    has_workflow = bool(repo_root and (repo_root / ".github" / "workflows" / "openship.yml").is_file())
+    workflow = repo_root / ".github" / "workflows" / "openship.yml" if repo_root else None
+    has_workflow = bool(workflow and workflow.is_file())
+    # Earlier versions wrote this default; OpenAI retires the model on Jan 14, 2027.
+    try:
+        workflow_model_retiring = has_workflow and (
+            "vars.OPENSHIP_MODEL || 'gpt-4o-mini'" in workflow.read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:  # an unreadable file must not hide the rest of the report
+        workflow_model_retiring = False
     has_policy = bool(repo_root and (repo_root / ".praisonai" / "approvals.yml").is_file())
     has_review_md = bool(
         repo_root and ((repo_root / "REVIEW.md").is_file() or (repo_root / ".praisonai" / "REVIEW.md").is_file())
@@ -441,6 +451,7 @@ def check_readiness(
         has_workflow=has_workflow,
         has_policy=has_policy,
         has_review_md=has_review_md,
+        workflow_model_retiring=workflow_model_retiring,
     )
 
 
@@ -487,9 +498,12 @@ def format_readiness(report: ReadinessReport) -> str:
     else:
         secret_var = report.llm_env_vars[0] if report.llm_env_vars else "OPENAI_API_KEY"
         next_steps.append(f'printf "%s" "${secret_var}" | gh secret set {secret_var}   # once per GitHub repo')
-        if secret_var != "OPENAI_API_KEY":
+        if secret_var != "OPENAI_API_KEY" or report.workflow_model_retiring:
             matched_model = _PROVIDER_MODEL_MAP[secret_var]
-            next_steps.append(f"gh variable set OPENSHIP_MODEL --body {shlex.quote(matched_model)}")
+            step = f"gh variable set OPENSHIP_MODEL --body {shlex.quote(matched_model)}"
+            if report.workflow_model_retiring:
+                step += "   # gpt-4o-mini stops on Jan 14, 2027; skip if this repository or organization variable names another model"
+            next_steps.append(step)
     if not report.ui_installed:
         next_steps.append('pip install "praisonai-code[ui]" && praisonai-code ship ui')
     else:

@@ -90,6 +90,18 @@ export function createContextEvent(
   };
 }
 
+function agentEvent(type: ContextEventType, agentName: string, data: Record<string, any>): ContextEvent {
+  return { type, timestamp: new Date(), agentName, data };
+}
+
+function toolEvent(type: ContextEventType, toolName: string, data: Record<string, any>): ContextEvent {
+  return { type, timestamp: new Date(), toolName, data };
+}
+
+function errorEvent(error: Error, context?: any): ContextEvent {
+  return createContextEvent(ContextEventType.ERROR, { error: error.message, stack: error.stack, context });
+}
+
 // ============================================================================
 // Trace Sink Protocols
 // ============================================================================
@@ -155,51 +167,23 @@ export class TraceSink implements TraceSinkProtocol {
  */
 export class ContextTraceSink extends TraceSink implements ContextTraceSinkProtocol {
   onAgentStart(agentName: string, input: string): void {
-    this.emit({
-      type: ContextEventType.AGENT_START,
-      timestamp: new Date(),
-      agentName,
-      data: { input },
-    });
+    this.emit(agentEvent(ContextEventType.AGENT_START, agentName, { input }));
   }
 
   onAgentEnd(agentName: string, output: string): void {
-    this.emit({
-      type: ContextEventType.AGENT_END,
-      timestamp: new Date(),
-      agentName,
-      data: { output },
-    });
+    this.emit(agentEvent(ContextEventType.AGENT_END, agentName, { output }));
   }
 
   onToolStart(toolName: string, args: any): void {
-    this.emit({
-      type: ContextEventType.TOOL_START,
-      timestamp: new Date(),
-      toolName,
-      data: { args },
-    });
+    this.emit(toolEvent(ContextEventType.TOOL_START, toolName, { args }));
   }
 
   onToolEnd(toolName: string, result: any): void {
-    this.emit({
-      type: ContextEventType.TOOL_END,
-      timestamp: new Date(),
-      toolName,
-      data: { result },
-    });
+    this.emit(toolEvent(ContextEventType.TOOL_END, toolName, { result }));
   }
 
   onError(error: Error, context?: any): void {
-    this.emit({
-      type: ContextEventType.ERROR,
-      timestamp: new Date(),
-      data: {
-        error: error.message,
-        stack: error.stack,
-        context,
-      },
-    });
+    this.emit(errorEvent(error, context));
   }
 }
 
@@ -294,63 +278,35 @@ export class ContextTraceEmitter {
    * Emit agent start event.
    */
   async emitAgentStart(agentName: string, input: string): Promise<void> {
-    await this.emit({
-      type: ContextEventType.AGENT_START,
-      timestamp: new Date(),
-      agentName,
-      data: { input },
-    });
+    await this.emit(agentEvent(ContextEventType.AGENT_START, agentName, { input }));
   }
 
   /**
    * Emit agent end event.
    */
   async emitAgentEnd(agentName: string, output: string): Promise<void> {
-    await this.emit({
-      type: ContextEventType.AGENT_END,
-      timestamp: new Date(),
-      agentName,
-      data: { output },
-    });
+    await this.emit(agentEvent(ContextEventType.AGENT_END, agentName, { output }));
   }
 
   /**
    * Emit tool start event.
    */
   async emitToolStart(toolName: string, args: any): Promise<void> {
-    await this.emit({
-      type: ContextEventType.TOOL_START,
-      timestamp: new Date(),
-      toolName,
-      data: { args },
-    });
+    await this.emit(toolEvent(ContextEventType.TOOL_START, toolName, { args }));
   }
 
   /**
    * Emit tool end event.
    */
   async emitToolEnd(toolName: string, result: any): Promise<void> {
-    await this.emit({
-      type: ContextEventType.TOOL_END,
-      timestamp: new Date(),
-      toolName,
-      data: { result },
-    });
+    await this.emit(toolEvent(ContextEventType.TOOL_END, toolName, { result }));
   }
 
   /**
    * Emit error event.
    */
   async emitError(error: Error, context?: any): Promise<void> {
-    await this.emit({
-      type: ContextEventType.ERROR,
-      timestamp: new Date(),
-      data: {
-        error: error.message,
-        stack: error.stack,
-        context,
-      },
-    });
+    await this.emit(errorEvent(error, context));
   }
 
   /**

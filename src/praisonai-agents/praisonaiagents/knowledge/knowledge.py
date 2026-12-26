@@ -2,12 +2,29 @@ import os
 import tempfile
 import logging
 from praisonaiagents._logging import get_logger
+from contextvars import ContextVar
 from datetime import datetime
+from ..errors import PraisonAIError
 from .chunking import Chunking, normalize_chunker_type
 from functools import cached_property
 
 
 logger = get_logger(__name__)
+
+# {"visible_to", "applied"} of the running search_knowledge() call. It reaches
+# Knowledge.search() also through an override that does not pass visible_to on.
+SEARCH_VISIBILITY: ContextVar = ContextVar("praisonai_knowledge_visibility", default=None)
+
+
+def visible_rows(rows, visible_to):
+    """``rows`` without those stored for an agent other than ``visible_to``."""
+    def owner(row):
+        get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
+        metadata = get("metadata")
+        return get("agent_id") or (metadata.get("agent_id") if isinstance(metadata, dict) else None)
+
+    return [row for row in rows if owner(row) in (None, "", visible_to)]
+
 
 class CustomMemory:
     @classmethod
@@ -53,8 +70,30 @@ class CustomMemory:
 
 from .cloud import is_cloud_source, fetch_cloud_source  # noqa: E402
 
+DOCUMENT_EXTENSIONS = {
+    'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
+    'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
+    'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
+    'archive': ('.zip',),
+}
+# The files that adding a directory picks up
+SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
+
+
+class EmptySourceError(ValueError, PraisonAIError):
+    """A source was read, but there is no text in it."""
+
 
 class Knowledge:
+    # {agent.agent_id: {"user_id", "agent_id"}}, set by the Agent that owns this
+    # store, so its per-instance id selects the rows it keeps under a stable key.
+    _agent_partitions: dict = {}
+
+    def _stored_ids(self, user_id, agent_id):
+        """The ids the rows of ``agent_id`` are stored under, never another user's."""
+        partition = self._agent_partitions.get(agent_id)
+        return (user_id or partition["user_id"], partition["agent_id"]) if partition else (user_id, agent_id)
+
     def __init__(self, config=None, verbose=None):
         self._config = config
         self._verbose = verbose or 0
@@ -371,6 +410,11 @@ class Knowledge:
                 set this so a chunk ending in ``.txt``/``.pdf``/``.doc``/``.docx``
                 is not mistaken for a path and re-dispatched to ``add()``.
         """
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
+        if agent_id:
+            # A search tells the entries of agents apart by this (_search_visible),
+            # also in a custom store that does not report the id itself.
+            metadata = {**(metadata or {}), "agent_id": agent_id}
         try:
             if isinstance(content, str):
                 if not is_content and any(content.lower().endswith(ext) for ext in ['.pdf', '.doc', '.docx', '.txt']):
@@ -405,13 +449,14 @@ class Knowledge:
 
     def get_all(self, user_id=None, agent_id=None, run_id=None):
         """Retrieve all memories."""
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         return self.memory.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
 
     def get(self, memory_id):
         """Retrieve a specific memory by ID."""
         return self.memory.get(memory_id)
 
-    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, **kwargs):
+    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, visible_to=None, **kwargs):
         """Search for memories related to a query.
         
         Args:
@@ -420,17 +465,29 @@ class Knowledge:
             agent_id: Optional agent ID for agent-specific search  
             run_id: Optional run ID for run-specific search
             rerank: Whether to use Mem0's advanced reranking. If None, uses config default
+            visible_to: Without ``agent_id``: leave out the entries of agents other
+                than this one ("" leaves out those of every agent)
             **kwargs: Additional search parameters to pass to Mem0 (keyword_search, filter_memories, etc.)
         
         Returns:
             List of search results, reranked if rerank=True
         """
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
+        visibility = SEARCH_VISIBILITY.get()
+        if visibility:
+            visibility["applied"] = True
+            if visible_to is None:
+                visible_to = visibility["visible_to"]
         # Use config default if rerank not explicitly specified
         if rerank is None:
             rerank = self.config.get("reranker", {}).get("default_rerank", False)
         
         try:
-            results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            if visible_to is None or agent_id is not None:
+                results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            else:
+                results = self._search_visible(
+                    query, visible_to, user_id=user_id, run_id=run_id, rerank=rerank, **kwargs)
         except TypeError as e:
             # Additional safeguard for mem0 MongoDB vector store issues
             error_msg = str(e).lower()
@@ -448,6 +505,24 @@ class Knowledge:
         self._emit_knowledge_event("search", query, results, agent_id)
         
         return results
+
+    def _search_visible(self, query, visible_to, limit=None, **kwargs):
+        """Search, leaving out rows whose ``agent_id`` is not ``visible_to``.
+
+        Stores can only match an id, so the rows are filtered here. When that
+        leaves too few, a wider search looks past the rows of other agents: up to
+        1000 rows for more entries, and through the whole store for a first one.
+        Without ``limit`` (a custom store may not take one) there is one search.
+        """
+        fetch = limit
+        while True:
+            found = self.memory.search(query, **({} if fetch is None else {"limit": fetch}), **kwargs)
+            rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
+            visible = visible_rows(rows, visible_to)
+            if (fetch is None or len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
+                    or fetch >= (1000 if visible else 1_000_000)):
+                return visible[:limit]
+            fetch = min(fetch * 10, 1000) if fetch < 1000 else 1_000_000
 
     def update(self, memory_id, data):
         """Update a memory."""
@@ -467,6 +542,7 @@ class Knowledge:
 
     def delete_all(self, user_id=None, agent_id=None, run_id=None):
         """Delete all memories."""
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         if hasattr(self.memory, "delete_all"):
             self.memory.delete_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
         else:
@@ -508,14 +584,21 @@ class Knowledge:
             results = []
             errors = []
             failed_chunks = 0
+            first_error = None
             for path in file_path:
-                result = self._process_single_input(path, user_id, agent_id, run_id, metadata)
+                try:
+                    result = self._process_single_input(path, user_id, agent_id, run_id, metadata and dict(metadata))
+                except Exception as e:  # logged; one bad source does not cost the ones after it
+                    first_error = first_error or e
+                    continue
                 results.extend(result.get('results', []))
                 # Per-path failures (e.g. a directory whose files all failed to
                 # embed) must survive aggregation; otherwise a list input hides
                 # them behind the old success-shaped response.
                 errors.extend(result.get('errors', []))
                 failed_chunks += result.get('failed_chunks', 0)
+            if first_error is not None:
+                raise first_error
             return {'results': results, 'relations': [], 'errors': errors,
                     'failed_chunks': failed_chunks}
         
@@ -524,23 +607,6 @@ class Knowledge:
     def _process_single_input(self, input_path, user_id=None, agent_id=None, run_id=None, metadata=None):
         """Process a single input which can be a file path, directory, or URL."""
         try:
-            # Define supported file extensions
-            DOCUMENT_EXTENSIONS = {
-                'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
-                'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
-                'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
-                'archive': '.zip'
-            }
-            
-            # Get all supported extensions as a flat tuple
-            all_extensions = []
-            for exts in DOCUMENT_EXTENSIONS.values():
-                if isinstance(exts, tuple):
-                    all_extensions.extend(exts)
-                else:
-                    all_extensions.append(exts)
-            all_extensions = tuple(all_extensions)
-
             # Cloud object storage (s3://, gs://, az://, Azure blob URL).
             # Checked BEFORE the http branch, because an Azure blob URL is https
             # and would otherwise be handed to the web fetcher. The object is
@@ -583,12 +649,19 @@ class Knowledge:
                 all_errors = []
                 dir_failed_chunks = 0
                 
-                # Walk through directory and process all supported files
+                # Walk through directory and process all supported files that
+                # its .praisonignore and .gitignore do not name, as in index().
+                from .indexing import IgnoreMatcher
+                ignored, left_out = IgnoreMatcher.from_directory(input_path).should_ignore, 0
                 for root, dirs, files in os.walk(input_path):
                     for filename in files:
                         file_path = os.path.join(root, filename)
                         # Only process files with supported extensions
-                        if filename.lower().endswith(all_extensions):
+                        if not filename.lower().endswith(SUPPORTED_EXTENSIONS):
+                            continue
+                        if ignored(os.path.relpath(file_path, input_path)):
+                            left_out += 1
+                        else:
                             try:
                                 result = self._process_single_input(
                                     file_path, user_id, agent_id, run_id, metadata
@@ -627,15 +700,14 @@ class Knowledge:
                             input_path, len(all_errors), all_errors[0]['error'],
                         )
                     else:
-                        logger.warning(f"No supported files found in directory: {input_path}")
+                        logger.warning("No supported files found in directory: %s%s", input_path,
+                                       f" (its ignore files name all {left_out})" if left_out else "")
                 
                 return {'results': all_results, 'relations': [], 'errors': all_errors,
                         'failed_chunks': dir_failed_chunks}
 
             # Check if input ends with any supported extension
-            is_supported_file = any(input_path.lower().endswith(ext) 
-                                  for exts in DOCUMENT_EXTENSIONS.values()
-                                  for ext in (exts if isinstance(exts, tuple) else (exts,)))
+            is_supported_file = input_path.lower().endswith(SUPPORTED_EXTENSIONS)
             
             if is_supported_file:
                 self._log(f"Processing as file path: {input_path}")
@@ -650,7 +722,7 @@ class Knowledge:
                     with open(input_path, 'r', encoding='utf-8') as file:
                         content = file.read().strip()
                     if not content:
-                        raise ValueError("Empty text file")
+                        raise EmptySourceError("Empty text file")
                     # Chunk like every other branch. This one used to store the
                     # whole file as a single memory and lowercase it, so
                     # chunk_size/chunk_overlap were inert on .md/.txt/.csv/.json
@@ -667,7 +739,7 @@ class Knowledge:
                     result = self.markdown.convert(input_path)
                     content = result.text_content
                     if not content:
-                        raise ValueError("No content could be extracted from file")
+                        raise EmptySourceError("No content could be extracted from file")
                     chunks = self.chunker.chunk(content)
                     memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip() 
                               for chunk in chunks if chunk]
@@ -695,7 +767,7 @@ class Knowledge:
                         f"Cannot read {input_path} as UTF-8 text: {read_error}"
                     ) from read_error
                 if not content:
-                    raise ValueError("Empty text file")
+                    raise EmptySourceError("Empty text file")
                 chunks = self.chunker.chunk(content)
                 memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip()
                             for chunk in chunks if chunk] or [content]
@@ -708,6 +780,10 @@ class Knowledge:
                 # Genuinely raw text handed in instead of a path.
                 memories = [self.normalize_content(input_path)]
 
+            if metadata and 'source_hash' in metadata:
+                # For index_source: fewer entries than this means it was cut short.
+                metadata['chunks'] = sum(map(bool, memories))
+
             # Create progress display
             from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
             progress = Progress(
@@ -718,82 +794,87 @@ class Knowledge:
                 transient=True
             )
 
-            # Store memories with progress bar
-            all_results = []
-            attempted = 0
-            failed_chunks = 0
             with progress:
                 store_task = progress.add_task(f"Adding to Knowledge from {os.path.basename(input_path)}", total=len(memories))
-                for memory in memories:
-                    if memory:
-                        attempted += 1
-                        # memories here are already-read file contents or literal
-                        # text the caller handed in -- never a path to re-open, so
-                        # bypass store()'s file-path heuristic (a chunk ending in
-                        # ".txt"/".pdf"/".doc"/".docx" would otherwise be mistaken
-                        # for a filename and silently dropped).
-                        memory_result = self.store(memory, user_id=user_id, agent_id=agent_id, 
-                                                 run_id=run_id, metadata=metadata, is_content=True)
-                        if memory_result:
-                            # Handle both dict and list formats for backward compatibility
-                            if isinstance(memory_result, dict):
-                                all_results.extend(memory_result.get('results', []))
-                            elif isinstance(memory_result, list):
-                                all_results.extend(memory_result)
-                            else:
-                                from .models import AddResult
-                                if isinstance(memory_result, AddResult):
-                                    if not memory_result.success:
-                                        raise RuntimeError(
-                                            memory_result.message or "Failed to store chunk"
-                                        )
-                                    all_results.append(memory_result.id)
-                                elif hasattr(memory_result, 'results'):
-                                    all_results.extend(memory_result.results)
-                                else:
-                                    # Log warning for unexpected types but don't break
-                                    logger.warning(f"Unexpected memory_result type: {type(memory_result)}, skipping")
-                            progress.advance(store_task)
-                        else:
-                            # store() catches embedding/persistence exceptions and
-                            # returns a falsy empty list rather than raising, so a
-                            # falsy result is the one reliable signal that this
-                            # chunk did not land -- distinct from a truthy result
-                            # that simply carries no 'results' ids (e.g. mem0's
-                            # {'ok': True} or a backend that echoes a bare id).
-                            failed_chunks += 1
-
-            # If we tried to store real content and every chunk was swallowed,
-            # the file failed; raise so the directory walk records it in
-            # ``errors`` and a single-file caller sees the failure instead of a
-            # false success. This is the exact silent drop this change exists to
-            # prevent (a wrong model, revoked key, or exhausted quota).
-            if attempted and failed_chunks == attempted:
-                raise RuntimeError(
-                    f"Stored nothing from {input_path}: all {attempted} chunk(s) "
-                    f"failed (embedding/vector-store backend). See earlier logs."
-                )
+                stored = self._store_chunks(
+                    memories, input_path, on_stored=lambda: progress.advance(store_task),
+                    user_id=user_id, agent_id=agent_id, run_id=run_id, metadata=metadata)
 
             # Emit trace event for knowledge add
             self._emit_knowledge_event("add", source=input_path, chunk_count=len(memories), 
                                        metadata=metadata, agent_id=agent_id)
             
-            # A *partial* loss -- some chunks landed, some were swallowed -- is
-            # not caught by the all-or-nothing raise above, yet it still means
-            # the document is incompletely indexed. Report the count so the
-            # directory walk and index() can record it in ``errors`` (and flip
-            # ``success``) rather than accepting a half-indexed file as whole.
-            partial_failed = failed_chunks if (0 < failed_chunks < attempted) else 0
-            return {
-                'results': all_results,
-                'relations': [],
-                'failed_chunks': partial_failed,
-                'attempted_chunks': attempted,
-            }
+            return stored
 
         except Exception as e:
             logger.error(f"Error processing input {input_path}: {str(e)}", exc_info=True)
             raise
+
+    def _store_chunks(self, memories, source, on_stored=None, **scope):
+        """Store the chunks of one file, text or page.
+
+        Raises when every chunk was lost. A *partial* loss is reported as
+        ``failed_chunks``, so that callers do not take a half-indexed source
+        for a whole one.
+        """
+        from .models import AddResult
+
+        all_results = []
+        attempted = failed_chunks = 0
+        for memory in memories:
+            if not memory:
+                continue
+            attempted += 1
+            # memories here are already-read contents or literal text the caller
+            # handed in -- never a path to re-open, so bypass store()'s file-path
+            # heuristic (a chunk ending in ".txt"/".pdf"/".doc"/".docx" would
+            # otherwise be mistaken for a filename and silently dropped).
+            memory_result = self.store(memory, is_content=True, **scope)
+            if not memory_result:
+                # store() catches embedding/persistence exceptions and returns a
+                # falsy empty list rather than raising, so a falsy result is the
+                # one reliable signal that this chunk did not land -- distinct
+                # from a truthy result that simply carries no 'results' ids (e.g.
+                # mem0's {'ok': True} or a backend that echoes a bare id).
+                failed_chunks += 1
+                continue
+            # Handle both dict and list formats for backward compatibility
+            if isinstance(memory_result, dict):
+                all_results.extend(memory_result.get('results', []))
+            elif isinstance(memory_result, list):
+                all_results.extend(memory_result)
+            elif isinstance(memory_result, AddResult):
+                if not memory_result.success:
+                    raise RuntimeError(memory_result.message or "Failed to store chunk")
+                # mem0 can make several entries of one chunk.
+                raw = memory_result.metadata.get("raw_result")
+                raw = raw.get("results") if isinstance(raw, dict) else raw
+                all_results.extend(raw if raw and isinstance(raw, list) else [memory_result.id])
+            elif isinstance(memory_result, str):  # a bare id, as MongoDB's
+                all_results.append(memory_result)
+            elif hasattr(memory_result, 'results'):
+                all_results.extend(memory_result.results)
+            else:
+                # Log warning for unexpected types but don't break
+                logger.warning(f"Unexpected memory_result type: {type(memory_result)}, skipping")
+            if on_stored:
+                on_stored()
+
+        # If we tried to store real content and every chunk was swallowed, raise
+        # so the directory walk records it in ``errors`` and a single-source
+        # caller sees the failure instead of a false success (a wrong model,
+        # revoked key, or exhausted quota).
+        if attempted and failed_chunks == attempted:
+            raise RuntimeError(
+                f"Stored nothing from {source}: all {attempted} chunk(s) "
+                f"failed (embedding/vector-store backend). See earlier logs."
+            )
+        return {
+            'results': all_results,
+            'relations': [],
+            'failed_chunks': failed_chunks,
+            'attempted_chunks': attempted,
+        }
 
     def _process_url(self, url, user_id=None, agent_id=None, run_id=None, metadata=None):
         """Fetch a URL, extract its content, and store it in memory.
@@ -830,39 +911,23 @@ class Knowledge:
         metadata['source_type'] = 'url'
         metadata['source'] = url
 
-        all_results = []
-        for memory in memories:
-            if not memory:
-                continue
-            memory_result = self.store(
-                memory, user_id=user_id, agent_id=agent_id,
-                run_id=run_id, metadata=metadata,
-            )
-            if not memory_result:
-                continue
-            if isinstance(memory_result, dict):
-                all_results.extend(memory_result.get('results', []))
-            elif isinstance(memory_result, list):
-                all_results.extend(memory_result)
-            else:
-                from .models import AddResult
-                if isinstance(memory_result, AddResult):
-                    if not memory_result.success:
-                        raise RuntimeError(
-                            memory_result.message or "Failed to store chunk"
-                        )
-                    all_results.append(memory_result.id)
-                elif hasattr(memory_result, 'results'):
-                    all_results.extend(memory_result.results)
-                elif isinstance(memory_result, str):
-                    # Some backends (e.g. MongoDB) return a bare document id.
-                    all_results.append(memory_result)
-
+        stored = self._store_chunks(memories, url, user_id=user_id, agent_id=agent_id, run_id=run_id, metadata=metadata)
         self._emit_knowledge_event(
             "add", source=url, chunk_count=len(memories),
             metadata=metadata, agent_id=agent_id,
         )
-        return {'results': all_results, 'relations': []}
+        return stored
+
+    def _delete_stale_chunks(self, ids, filepath):
+        """Delete ``ids``; returns those that failed, to be tried again next time."""
+        failed = []
+        for old_id in ids:
+            try:
+                self.delete(old_id)
+            except Exception as e:
+                failed.append(old_id)
+                logger.warning(f"Failed to delete stale chunk {old_id} for {filepath}: {e}")
+        return failed
 
     def index(
         self,
@@ -883,7 +948,10 @@ class Knowledge:
         Args:
             path: Directory or file path to index
             incremental: If True, only index changed files (default: True)
-            force: If True, re-index all files regardless of changes
+            force: If True, re-index all files regardless of changes. Either way
+                the new chunks of a file replace those of its last indexing.
+                mem0 needs the old ones removed first: if storing then fails,
+                the file has none until the next run, which indexes it again.
             include_glob: List of glob patterns to include (e.g., ["*.py", "*.md"])
             exclude_glob: List of glob patterns to exclude (e.g., ["*.log", "test_*"])
             user_id: Optional user ID for scoping
@@ -893,7 +961,7 @@ class Knowledge:
         Returns:
             IndexResult with indexing statistics
         """
-        from .indexing import IndexResult, CorpusStats, IgnoreMatcher, FileTracker
+        from .indexing import IndexResult, CorpusStats, IgnoreMatcher, load_file_tracker
         import time as time_module
         import fnmatch as fnmatch_module
         
@@ -905,11 +973,15 @@ class Knowledge:
         from ..paths import DEFAULT_DIR_NAME
         state_dir = os.path.join(os.path.dirname(path) if os.path.isfile(path) else path, DEFAULT_DIR_NAME)
         os.makedirs(state_dir, exist_ok=True)
-        state_file = os.path.join(state_dir, ".index_state.json")
-        
-        tracker = FileTracker(state_file=state_file)
-        if incremental and not force:
-            tracker.load()
+        stored_user, stored_agent = self._stored_ids(user_id, agent_id)
+        try:
+            tracker = load_file_tracker(
+                self, state_dir, {"user_id": stored_user, "agent_id": stored_agent, "run_id": run_id}
+            )
+        except RuntimeError as e:
+            result.success = False
+            result.errors.append(str(e))
+            return result
         
         # Initialize ignore matcher
         ignore_matcher = IgnoreMatcher.from_directory(path if os.path.isdir(path) else os.path.dirname(path))
@@ -963,21 +1035,20 @@ class Knowledge:
                     result.files_skipped += 1
                     continue
 
-                # Remove the previous version's chunks before re-adding a changed
-                # file, otherwise the vector store grows unbounded and stale,
-                # now-incorrect chunks stay retrievable alongside current content.
-                # IDs whose deletion fails are carried forward so the next
-                # re-index retries their cleanup instead of orphaning them.
-                undeleted_ids = []
-                if incremental:
-                    for old_id in tracker.get_memory_ids(filepath):
-                        try:
-                            self.delete(old_id)
-                        except Exception as e:
-                            undeleted_ids.append(old_id)
-                            logger.warning(f"Failed to delete stale chunk {old_id} for {filepath}: {e}")
+                # The new chunks replace the previous ones, which otherwise stay
+                # retrievable next to them. They go last, so that a failed
+                # indexing keeps them; mem0 may merge new text into an old
+                # entry, so there they go first.
+                old_ids = tracker.get_memory_ids(filepath)
+                partial_ids = tracker.get_memory_ids(filepath, "partial_ids")
+                complete_ids = [i for i in old_ids if i not in partial_ids]
+                delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
+                if delete_first:
+                    old_ids = self._delete_stale_chunks(old_ids, filepath)
+                    tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
+                unembedded = getattr(self.memory, "unembedded", 0)
                 add_result = self.add(
                     filepath,
                     user_id=user_id,
@@ -987,19 +1058,25 @@ class Knowledge:
                 
                 # Count chunks and collect the new memory IDs for this file
                 new_memory_ids = []
+                failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
-                    chunks = len(results_list)
-                    total_chunks += chunks
+                    # Not the entries: mem0 can make or change several for one chunk.
+                    stored = add_result.get('attempted_chunks', 0) - add_result.get('failed_chunks', 0)
+                    total_chunks += stored or len(results_list)
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
-                            new_memory_ids.append(entry['id'])
-                        elif isinstance(entry, str):
+                            # mem0 also names entries it only changed: maybe another file's.
+                            if entry.get('event', 'ADD') == 'ADD':
+                                new_memory_ids.append(entry['id'])
+                        elif entry and isinstance(entry, str):
                             new_memory_ids.append(entry)
 
                     # A file that stored only some of its chunks is indexed but
                     # incomplete; record it so ``success`` reflects the loss.
                     failed_chunks = add_result.get('failed_chunks', 0)
+                    # MongoDB stores a chunk whose embedding failed, but a search won't find it.
+                    failed_chunks += getattr(self.memory, "unembedded", 0) - unembedded
                     if failed_chunks:
                         attempted_chunks = add_result.get('attempted_chunks', 0)
                         result.errors.append(
@@ -1007,11 +1084,23 @@ class Knowledge:
                             f"chunk(s) failed to index"
                         )
                 
+                # A store that derives ids from the text can return an old one.
+                old_ids = [i for i in old_ids if i not in new_memory_ids]
+                if not delete_first:
+                    # An incomplete run replaces only what an incomplete one left.
+                    stale = [i for i in old_ids if not failed_chunks or i in partial_ids]
+                    failed = self._delete_stale_chunks(stale, filepath)
+                    old_ids = [i for i in old_ids if i not in stale or i in failed]
+
                 # Mark as indexed (with memory IDs for future stale-chunk
                 # cleanup). Any old IDs that failed to delete are retained so the
                 # next re-index retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
-                tracker.mark_indexed(filepath, file_info, memory_ids=undeleted_ids + new_memory_ids)
+                if failed_chunks:
+                    file_info["hash"] = None  # incomplete: index it again next time
+                    file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + [
+                        i for i in new_memory_ids if i not in complete_ids]
+                tracker.mark_indexed(filepath, file_info, memory_ids=old_ids + new_memory_ids)
                 
                 result.files_indexed += 1
                 
@@ -1019,8 +1108,7 @@ class Knowledge:
                 result.errors.append(f"{filepath}: {str(e)}")
         
         # Save tracker state
-        if incremental:
-            tracker.save()
+        tracker.save()
         
         # Calculate stats
         result.chunks_created = total_chunks

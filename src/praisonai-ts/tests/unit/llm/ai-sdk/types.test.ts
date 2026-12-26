@@ -46,7 +46,7 @@ describe('AISDKError', () => {
 
 describe('SAFE_DEFAULTS', () => {
   it('should have correct default values', () => {
-    expect(SAFE_DEFAULTS.timeout).toBe(60000);
+    expect(SAFE_DEFAULTS.timeout).toBe(600_000);
     expect(SAFE_DEFAULTS.maxRetries).toBe(2);
     expect(SAFE_DEFAULTS.maxOutputTokens).toBe(4096);
     expect(SAFE_DEFAULTS.redactLogs).toBe(true);

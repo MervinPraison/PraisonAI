@@ -79,6 +79,8 @@ else:
 """
 
 CLAUDE = r"""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -89,24 +91,44 @@ data = {"args": args, "cwd": str(Path.cwd()), "prompt": sys.stdin.read()}
 Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
+assert args[args.index("--model") + 1] == "claude-opus-5-6"
+assert args[args.index("--effort") + 1] == "high"
+assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-opus-5-6"
+assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] == os.environ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+assert os.environ["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] == "1"
 mode = os.environ["CLAUDE_MODE"]
-if mode == "triage-issue":
-    assert args[args.index("--tools") + 1] == ""
-    assert not Path(".git").exists()
-    print("SDK value: Marginal\nNeeds a reproducible case.")
-elif mode in ("fix-issue", "fix-pr"):
-    assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"}
-    assert not Path(".git").exists()
-    permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
-    assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
-    if os.environ.get("CLAUDE_NO_CHANGE"):
-        print("Status: NO_CHANGE\nAlready fixed on main.")
+answer = io.StringIO()
+with contextlib.redirect_stdout(answer):
+    if mode == "triage-issue":
+        assert args[args.index("--tools") + 1] == ""
+        assert not Path(".git").exists()
+        print("SDK value: Marginal\nNeeds a reproducible case.")
+    elif mode in ("fix-issue", "fix-pr"):
+        agents = {"Agent"} if mode == "fix-issue" else set()
+        assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"} | agents
+        assert not Path(".git").exists()
+        permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
+        assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
+        if os.environ.get("CLAUDE_NO_CHANGE"):
+            print("Status: NO_CHANGE\nAlready fixed on main.")
+        else:
+            Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
+            title_line = f"Title: {os.environ['CLAUDE_TITLE']}\n" if os.environ.get("CLAUDE_TITLE") else ""
+            print(f"Status: PATCH_READY\n{title_line}Suggested test: pytest tests/unit.")
     else:
-        Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
-        title_line = f"Title: {os.environ['CLAUDE_TITLE']}\n" if os.environ.get("CLAUDE_TITLE") else ""
-        print(f"Status: PATCH_READY\n{title_line}Suggested test: pytest tests/unit.")
-else:
-    print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
+        print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
+assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+print(json.dumps({"type": "assistant", "message": {"content": "::error::model text"}}))
+print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"seven_day": {"utilization": 0.35}}}}))
+usage = {"inputTokens": 1, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 300, "outputTokens": 4000}
+if os.environ.get("CLAUDE_STOPPED"):
+    raise SystemExit(124)
+print(json.dumps({
+    "type": "result", "result": answer.getvalue().rstrip("\n"), "duration_ms": 125000,
+    "total_cost_usd": os.environ.get("CLAUDE_COST") or 1.239,
+    "modelUsage": {"claude-opus-5-6": usage}, "subagent_stats": {"spawned": 12},
+}))
+raise SystemExit(int(os.environ.get("CLAUDE_EXIT", "0")))
 """
 
 
@@ -244,6 +266,21 @@ class OwnerClaudeTest(unittest.TestCase):
         self.run_handler("fix-issue", "publish-triage", cwd=self.publisher,
                          GH_COMMENT_HISTORY="<!-- claude-no-change:42 -->")
         self.assertFalse(any("POST" in call for call in self.calls()))
+
+    def test_issue_fix_asks_for_ten_agents_and_logs_only_usage_numbers(self):
+        self.run_handler("fix-issue", "prepare")
+        policy, _ = (self.handoff / "prompt").read_text().split("--- Issue context ---")
+        self.assertIn("at least 10 sub-agents", policy)
+        result = self.run_handler("fix-issue", "run")
+        usage = ("Claude run: 12 sub-agents, 2 min, 321 input and 4000 output tokens, "
+                 "$1.24 at list prices, weekly limit 35% used\n")
+        self.assertEqual(result.stdout, usage)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual((self.root / "summary").read_text(), usage)
+        self.run_handler("fix-issue", "run", CLAUDE_COST="changed")
+        self.run_handler("fix-issue", "run", expected=1, CLAUDE_EXIT="1")
+        stopped = self.run_handler("fix-issue", "run", expected=124, CLAUDE_STOPPED="1")
+        self.assertEqual(stopped.stdout, "Claude run: stopped without a result, usage unknown\n")
 
     def test_closed_issue_is_skipped_before_claude_runs(self):
         self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
@@ -385,6 +422,18 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("Daily automatic Claude limit reached (20/20", (self.root / "summary").read_text())
         self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
 
+    def test_daily_issue_limit_defaults_to_500(self):
+        self.assertIn("vars.CLAUDE_MAX_DAILY_RUNS || '500'", WORKFLOW.read_text())
+        ids = [str(1000 + i) for i in range(500)]
+        self.run_handler(
+            "fix-issue", "prepare", GITHUB_EVENT_NAME="issues", GH_DAILY_RUN_IDS="\n".join(ids[1:]),
+        )
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        self.run_handler(
+            "fix-issue", "prepare", GITHUB_EVENT_NAME="issues", GH_DAILY_RUN_IDS="\n".join(ids),
+        )
+        self.assertIn("Daily automatic Claude limit reached (500/500", (self.root / "summary").read_text())
+
     def test_daily_limit_skips_when_github_cannot_verify_usage(self):
         self.run_handler(
             "fix-issue", "prepare",
@@ -487,8 +536,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
 
     def test_review_quota_default_and_lookup_failure(self):
-        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '75'", WORKFLOW.read_text())
-        ids = [str(3000 + i) for i in range(75)]
+        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '500'", WORKFLOW.read_text())
+        ids = [str(3000 + i) for i in range(500)]
         env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids[:-1]))
         self.run_handler("review-pr", "prepare", **env)
         self.assertNotIn("skip=true", (self.root / "output").read_text())
@@ -497,7 +546,17 @@ class OwnerClaudeTest(unittest.TestCase):
         result = self.run_handler("review-pr", "prepare", GH_JOBS_FAILURE="1", **env)
         self.assertIn("Could not verify", result.stdout)
         result = self.run_handler("review-pr", "prepare", **env)
-        self.assertIn("75/75 pull_request runs", result.stdout)
+        self.assertIn("500/500 pull_request runs", result.stdout)
+
+    def test_review_quota_checks_at_most_25_runs(self):
+        ids = [str(3000 + i) for i in range(500)]
+        env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids))
+        self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[0]: []}), **env)
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        (self.root / "gh.jsonl").write_text("")
+        result = self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[150]: []}), **env)
+        self.assertIn("500/500 pull_request runs", result.stdout)
+        self.assertEqual(sum("/jobs?" in " ".join(call) for call in self.calls()), 25)
 
     def test_pull_request_daily_limit_and_review_dedupe(self):
         out_path = self.root / "output"
@@ -596,6 +655,58 @@ class OwnerClaudeTest(unittest.TestCase):
         res_moved = self.run_handler("fix-pr", "publish-fix", cwd=self.publisher, expected=1, PR_HEAD=self.base)
         self.assertIn("PR head changed", res_moved.stderr)
         self.assertEqual(self.git("rev-parse", "contributor", cwd=self.origin).strip(), self.pr_head)
+
+
+class PickOAuthTokenTest(unittest.TestCase):
+    REPLIES = {
+        "good": (0, "OK"),
+        "limited": (1, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
+        "quiet": (0, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
+        "revoked": (1, "Failed to authenticate. API Error: 401 OAuth token has been revoked."),
+        "busy": (1, "API Error: 529 Overloaded."),
+    }
+
+    def pick(self, *tokens, active="", expected=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "claude"
+            program.write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                f"code, text = {self.REPLIES!r}[os.environ['CLAUDE_CODE_OAUTH_TOKEN'].split('-')[0]]\n"
+                "assert sys.argv[sys.argv.index('--model') + 1] == 'claude-opus-5-6'\n"
+                "assert os.environ['CLAUDE_CODE_MAX_RETRIES'] == '5'\n"
+                "print(text)\nraise SystemExit(code)\n"
+            )
+            program.chmod(0o755)
+            names = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_B", "CLAUDE_CODE_OAUTH_TOKEN_C")
+            result = subprocess.run(
+                ["bash", str(SCRIPT.with_name("oauth-pick-token.sh"))],
+                env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(root / "output"),
+                     "CLAUDE_OAUTH_ACTIVE": active, **dict(zip(names, tokens))},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+            for token in filter(None, tokens):
+                self.assertNotIn(token, result.stdout + result.stderr)
+            if expected:
+                return None
+            lines = (root / "output").read_text().splitlines()
+            return lines[1], lines[3].removeprefix("slot=")
+
+    def test_backup_takes_over_when_the_preferred_token_cannot_run(self):
+        self.assertEqual(self.pick("good-a", "good-b"), ("good-a", "primary"))
+        for state in ("limited", "quiet", "revoked", "busy"):
+            self.assertEqual(self.pick(f"{state}-a", "good-b"), ("good-b", "secondary"))
+        self.assertEqual(self.pick("limited-a", "revoked-b", "good-c"), ("good-c", "tertiary"))
+        self.assertEqual(self.pick("good-a", "good-b", active="secondary"), ("good-b", "secondary"))
+        self.assertEqual(self.pick("good-a", "limited-b", active="secondary"), ("good-a", "primary"))
+
+    def test_a_limited_token_is_preferred_to_a_revoked_one(self):
+        self.assertEqual(self.pick("limited-a", "limited-b"), ("limited-a", "primary-unprobed"))
+        self.assertEqual(self.pick("revoked-a", "limited-b"), ("limited-b", "secondary-unprobed"))
+        self.assertEqual(self.pick("limited-a", "busy-b"), ("busy-b", "secondary-unprobed"))
+        self.assertEqual(self.pick("revoked-a", "revoked-b"), ("revoked-a", "primary-unprobed"))
+        self.pick("", "", expected=1)
 
 
 class ClaudeWorkflowRoutingTest(unittest.TestCase):

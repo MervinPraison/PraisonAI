@@ -941,6 +941,10 @@ def _app_factory():
     Each worker is a fresh process, so the config is read back from the
     environment variable set by :func:`serve` rather than shared in memory.
     """
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions, mark_served_to_others
+
+    apply_user_permissions()  # this process did not start from the command line
+    mark_served_to_others()
     raw = os.environ.get(_SERVE_CONFIG_ENV)
     config = json.loads(raw) if raw else {}
     return create_app(config)
@@ -1039,8 +1043,10 @@ def serve(
         )
         return
 
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
     from praisonaiagents.agent.origin_guard import guard_loopback_requests
 
+    mark_served_to_others()
     uvicorn.run(guard_loopback_requests(create_app(config), host), host=host, port=port, reload=reload)
 
 

@@ -1,5 +1,5 @@
 """
-Console summary shared by the suite commands (batch, docs, examples).
+Console summary and stats table shared by the suite commands (batch, docs, examples).
 
 Every status a run can end in gets its own row, so the rows add up to the
 Total line.
@@ -7,7 +7,12 @@ Total line.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List
+
+import typer
+
+from .models import RunItem
 
 # (status key, icon, label) in display order.
 _ROWS = (
@@ -18,6 +23,7 @@ _ROWS = (
     ("not_run", "📝", "Not Run"),
     ("xfail", "⚠️", "XFail"),
 )
+STATUS_ICONS = {key: icon for key, icon, _ in _ROWS}
 
 
 def summary_lines(totals: Dict[str, int], ci: bool = False) -> List[str]:
@@ -39,3 +45,24 @@ def summary_lines(totals: Dict[str, int], ci: bool = False) -> List[str]:
         lines.append("  ─────────────────")
         lines.append(f"  {'Total:':<11}{total}")
     return lines
+
+
+def print_stats(title: str, path: Path, items: List[RunItem]) -> None:
+    """Print the table of item counts per group."""
+    def row(name: str, items: List[RunItem]) -> str:
+        return (
+            f"{name:<20} {len(items):>8} {sum(i.runnable for i in items):>10} "
+            f"{sum(i.uses_agent for i in items):>8} {sum(i.uses_agents for i in items):>8} "
+            f"{sum(i.uses_workflow for i in items):>10}"
+        )
+
+    typer.echo(f"\n📊 {title}")
+    typer.echo(f"Path: {path}")
+    typer.echo("=" * 80)
+    typer.echo(f"\n{'Group':<20} {'Total':>8} {'Runnable':>10} {'Agent':>8} {'Agents':>8} {'Workflow':>10}")
+    typer.echo("-" * 80)
+    for group in sorted({item.group for item in items}):
+        typer.echo(row(group, [item for item in items if item.group == group]))
+    typer.echo("-" * 80)
+    typer.echo(row("TOTAL", items))
+    typer.echo()

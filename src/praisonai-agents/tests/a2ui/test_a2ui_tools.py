@@ -47,5 +47,5 @@ class TestSendA2uiMessagesIntegration:
         from praisonaiagents.tools.a2ui_tools import send_a2ui_messages
 
         result = send_a2ui_messages(messages=[SAMPLE_MSG])
-        assert result["mime_type"] == "application/json+a2ui"
+        assert result["mime_type"] == "application/a2ui+json"
         assert len(result["messages"]) == 1

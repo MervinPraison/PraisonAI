@@ -24,13 +24,13 @@ Design notes (mirrors the durable ``runs/sqlite_ledger.py`` posture):
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import threading
 import time
-from typing import Any, List, Optional, Protocol, runtime_checkable
+from typing import List, Optional, Protocol, runtime_checkable
 
 from .._logging import get_logger
+from ..storage.sqlite import dump_json, open_run_db
 from .event import Event, EventType
 
 logger = get_logger(__name__)
@@ -129,31 +129,9 @@ class SqliteEventLog(EventLogProtocol):
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            from ..paths import get_runs_dir
-
-            runs_dir = get_runs_dir()
-            os.makedirs(runs_dir, exist_ok=True)
-            db_path = str(runs_dir / "events.sqlite")
-        elif db_path != ":memory:":
-            parent = os.path.dirname(db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-
-        self._db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, isolation_level=None
-        )
-        self._conn.row_factory = sqlite3.Row
+        self._db_path, self._conn = open_run_db(db_path, "events.sqlite")
         with self._lock:
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            if db_path != ":memory:":
-                try:
-                    self._conn.execute("PRAGMA journal_mode = WAL")
-                    self._conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:  # pragma: no cover - defensive
-                    pass
             self._conn.executescript(_SCHEMA)
             self._migrate()
 
@@ -184,11 +162,8 @@ class SqliteEventLog(EventLogProtocol):
         """
         try:
             session_id = _session_id_of(event)
-            try:
-                data_json = json.dumps(event.data)
-            except (TypeError, ValueError):
-                data_json = json.dumps(event.data, default=str)
-            metadata_json = self._dumps_or_none(event.metadata)
+            data_json = dump_json(event.data)
+            metadata_json = dump_json(event.metadata) if event.metadata else None
             with self._lock:
                 try:
                     self._conn.execute("BEGIN IMMEDIATE")
@@ -230,16 +205,6 @@ class SqliteEventLog(EventLogProtocol):
                     raise
         except Exception as exc:  # best-effort: never break the originating turn
             logger.debug("SqliteEventLog.append skipped: %s", exc)
-
-    @staticmethod
-    def _dumps_or_none(value: Any) -> Optional[str]:
-        """Serialise ``value`` to JSON, coercing non-native types; ``None`` if empty."""
-        if not value:
-            return None
-        try:
-            return json.dumps(value)
-        except (TypeError, ValueError):
-            return json.dumps(value, default=str)
 
     def query(
         self, session_id: str, after_seq: int = 0, limit: int = 500

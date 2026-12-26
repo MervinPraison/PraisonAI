@@ -104,6 +104,7 @@ class DeliveryTarget:
     session_id: Optional[str] = None
     deliver: str = ""
     continuable: bool = True
+    account: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -116,6 +117,8 @@ class DeliveryTarget:
             d["session_id"] = self.session_id
         if self.deliver:
             d["deliver"] = self.deliver
+        if self.account:
+            d["account"] = self.account
         # Only persist when opting out — the default (True) is implied by
         # absence so existing serialised targets keep behaving unchanged.
         if not self.continuable:
@@ -131,6 +134,7 @@ class DeliveryTarget:
             session_id=d.get("session_id"),
             deliver=d.get("deliver", ""),
             continuable=d.get("continuable", True),
+            account=d.get("account"),
         )
 
     @classmethod

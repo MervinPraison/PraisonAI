@@ -115,6 +115,12 @@ def test_outcome_invalid_output_maps_to_format_error_and_stays_retryable():
     assert reply.retryable is True
 
 
+@pytest.mark.parametrize("why, reason", [("timeout", REASON_TIMEOUT), ("user", REASON_CANCELLED)])
+def test_a_stopped_turn_says_so_and_is_not_retried(why, reason):
+    reply = render_failure_reply(InterruptedError(f"OpenAI request cancelled: {why}"))
+    assert (reply.reason_code, reply.retryable) == (reason, False)
+
+
 def test_unknown_input_degrades_to_visible_generic_reply():
     reply = render_failure_reply("some raw string")
     assert reply.reason_code == REASON_UNKNOWN

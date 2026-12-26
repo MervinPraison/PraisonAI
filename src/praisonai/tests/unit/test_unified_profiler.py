@@ -317,6 +317,34 @@ class TestCallGraph:
         assert len(edges) == 1
         assert ("func_a", "func_b") in edges
 
+    @pytest.mark.parametrize("flag, shown, hidden, line", [
+        ("show_callers", "## Callers", "## Callees", "<- slow_outer:"),
+        ("show_callees", "## Callees", "## Callers", "-> slow_inner:"),
+    ])
+    def test_show_flags_report_their_direction(self, flag, shown, hidden, line):
+        """--show-callers and --show-callees each print who called what."""
+        from praisonai.cli.execution import profiler as mod
+        from praisonai.cli.execution.request import ExecutionRequest
+        from praisonai.cli.execution.result import ExecutionResult
+
+        def slow_inner():
+            return sum(range(200_000))
+
+        def slow_outer(request, timing):
+            slow_inner()
+            return ExecutionResult(output="ok", run_id="r")
+
+        def report(**flags):
+            config = mod.ProfilerConfig(layer=1, **flags)
+            with patch.object(mod, "_execute_core", slow_outer):
+                return mod.Profiler(config).profile_sync(ExecutionRequest(prompt="x"))[1]
+
+        text = report(**{flag: True}).to_text()
+        assert shown in text and line in text
+        assert hidden not in text
+        assert "Call Graph: 0 edges" not in text
+        assert report().call_graph is None
+
 
 class TestRequestTiming:
     """Tests for RequestTiming."""

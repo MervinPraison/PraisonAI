@@ -1,6 +1,7 @@
 """A minimal LLMTransportProtocol (stdlib http.client) and a stub server for fast-path tests."""
 
 import asyncio
+import functools
 import http.client
 import socket
 from urllib.parse import urlsplit
@@ -195,24 +196,36 @@ class LocalProxy:
 
 
 def tls_files(directory, host="localhost"):
-    """``(ca.pem, server.pem, server.key)`` for 127.0.0.1 and ``host``, made with the openssl CLI."""
+    """``(ca.pem, server.pem, server.key)`` in ``directory`` for 127.0.0.1 and ``host``."""
+    from pathlib import Path
+    paths = [Path(directory, name) for name in ("ca.pem", "server.pem", "server.key")]
+    for path, data in zip(paths, _tls_material(host)):
+        path.write_bytes(data)
+    return tuple(map(str, paths))
+
+
+@functools.lru_cache(maxsize=None)  # RSA keys take long to make; one set per host serves every test
+def _tls_material(host):
+    """The contents of those files, made with the openssl CLI."""
     import shutil
     import subprocess
+    import tempfile
+    from pathlib import Path
     if not shutil.which("openssl"):
         import pytest
         pytest.skip("openssl CLI not available")
-    d = str(directory)
-    ext = f"{d}/ext.cnf"
-    with open(ext, "w") as f:
-        f.write(f"subjectAltName=IP:127.0.0.1,DNS:{host}\nbasicConstraints=critical,CA:FALSE\n"
-                "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
-                "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n")
     run = lambda *a: subprocess.run(["openssl", *a], check=True, capture_output=True)  # noqa: E731
-    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test-ca",
-        "-keyout", f"{d}/ca.key", "-out", f"{d}/ca.pem",
-        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-    run("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", f"{d}/server.key",
-        "-out", f"{d}/server.csr")
-    run("x509", "-req", "-in", f"{d}/server.csr", "-CA", f"{d}/ca.pem", "-CAkey", f"{d}/ca.key",
-        "-CAcreateserial", "-days", "2", "-extfile", ext, "-out", f"{d}/server.pem")
-    return f"{d}/ca.pem", f"{d}/server.pem", f"{d}/server.key"
+    with tempfile.TemporaryDirectory() as d:
+        ext = f"{d}/ext.cnf"
+        with open(ext, "w") as f:
+            f.write(f"subjectAltName=IP:127.0.0.1,DNS:{host}\nbasicConstraints=critical,CA:FALSE\n"
+                    "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+                    "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n")
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test-ca",
+            "-keyout", f"{d}/ca.key", "-out", f"{d}/ca.pem",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        run("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", f"{d}/server.key",
+            "-out", f"{d}/server.csr")
+        run("x509", "-req", "-in", f"{d}/server.csr", "-CA", f"{d}/ca.pem", "-CAkey", f"{d}/ca.key",
+            "-CAcreateserial", "-days", "2", "-extfile", ext, "-out", f"{d}/server.pem")
+        return tuple(Path(d, name).read_bytes() for name in ("ca.pem", "server.pem", "server.key"))

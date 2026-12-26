@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .models import RunItem
-from .discovery import FileDiscovery, get_pythonpath_for_dev
+from .discovery import (
+    AGENT_PATTERN, AGENTS_PATTERN, WORKFLOW_PATTERN, FileDiscovery, get_pythonpath_for_dev,
+)
 
 
 # Patterns for fence detection
@@ -45,11 +47,6 @@ TERMINAL_ACTIONS = [
     r'\.main\s*\(',
 ]
 TERMINAL_PATTERN = re.compile('|'.join(TERMINAL_ACTIONS))
-
-# Agent-centric detection patterns
-AGENT_PATTERN = re.compile(r'\bAgent\s*\(')
-AGENTS_PATTERN = re.compile(r'\b(?:Agents|PraisonAIAgents)\s*\(')
-WORKFLOW_PATTERN = re.compile(r'\bWorkflow\s*\(')
 
 
 class DocsSource:

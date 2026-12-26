@@ -311,6 +311,7 @@ export class ToolsetRegistry {
       null,
       'System administration and shell operations',
     );
+    this.registerToolset('shell', [], ['system'], 'Another name for `system`');
     this.registerToolset(
       'scraping',
       ['scrape_page', 'extract_links', 'crawl', 'extract_text'],

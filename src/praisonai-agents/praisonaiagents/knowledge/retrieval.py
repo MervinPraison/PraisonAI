@@ -7,11 +7,11 @@ NO heavy imports - only stdlib and typing.
 Implementations are provided by the wrapper layer.
 """
 
-import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
+from ._factory_registry import SingletonFactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -94,58 +94,17 @@ class RetrieverProtocol(Protocol):
         """Async version of retrieve."""
         ...
 
-class RetrieverRegistry:
+class RetrieverRegistry(SingletonFactoryRegistry[RetrieverProtocol]):
     """
     Registry for retrieval strategies.
     """
     
-    _instance: Optional["RetrieverRegistry"] = None
-    _lock = threading.Lock()
-    
-    def __new__(cls) -> "RetrieverRegistry":
-        if cls._instance is None:
-            with cls._lock:
-                # Double-checked locking for multi-agent safety
-                if cls._instance is None:
-                    instance = super().__new__(cls)
-                    instance._retrievers: Dict[str, Callable[..., RetrieverProtocol]] = {}
-                    cls._instance = instance
-        return cls._instance
-    
-    def register(
-        self, 
-        name: str, 
-        factory: Callable[..., RetrieverProtocol]
-    ) -> None:
-        """Register a retriever factory. Thread-safe."""
-        with self._lock:
-            self._retrievers[name] = factory
-    
-    def get(
-        self, 
-        name: str, 
-        **kwargs
-    ) -> Optional[RetrieverProtocol]:
-        """Get a retriever by name. Thread-safe."""
-        with self._lock:
-            factory = self._retrievers.get(name)
-        if factory is None:
-            return None
-        try:
-            return factory(**kwargs)
-        except Exception as e:
-            logger.warning(f"Failed to initialize retriever '{name}': {e}")
-            return None
+    _kind = "retriever"
+    _logger = logger
     
     def list_retrievers(self) -> List[str]:
         """List all registered retriever names. Thread-safe."""
-        with self._lock:
-            return list(self._retrievers.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered retrievers. Thread-safe."""
-        with self._lock:
-            self._retrievers.clear()
+        return self._names()
 
 def get_retriever_registry() -> RetrieverRegistry:
     """Get the global retriever registry instance."""
@@ -168,12 +127,34 @@ def reciprocal_rank_fusion(
         Fused and re-ranked list of results
     """
     # Track scores by document ID
-    fused_scores: Dict[str, float] = {}
-    doc_map: Dict[str, RetrievalResult] = {}
+    fused_scores: Dict[Any, float] = {}
+    doc_map: Dict[Any, RetrievalResult] = {}
+    
+    # Some retrievers leave chunk_index unset. Take it from another hit with the
+    # same document and text, unless that text occurs in several chunks.
+    known_index: Dict[Any, Any] = {}
+    for results in result_lists:
+        for r in results:
+            if r.doc_id and r.chunk_index is not None:
+                index = known_index.setdefault((r.doc_id, r.text), r.chunk_index)
+                if index != r.chunk_index:
+                    known_index[(r.doc_id, r.text)] = None
+    
+    def chunk_index_of(result):
+        if result.chunk_index is not None:
+            return result.chunk_index
+        return known_index.get((result.doc_id, result.text))
     
     for results in result_lists:
         for rank, result in enumerate(results):
-            doc_key = result.doc_id or result.text[:100]  # Use text prefix as fallback key
+            # doc_id names the source document; chunks of one document only
+            # differ by chunk_index, so both are needed to identify a hit.
+            if result.doc_id:
+                chunk_index = chunk_index_of(result)
+                # Without an index, the text tells the chunks apart.
+                doc_key = (result.doc_id, result.text if chunk_index is None else chunk_index)
+            else:
+                doc_key = result.text
             
             # RRF score: 1 / (k + rank)
             rrf_score = 1.0 / (k + rank + 1)
@@ -196,7 +177,7 @@ def reciprocal_rank_fusion(
             score=fused_scores[key],
             metadata=result.metadata,
             doc_id=result.doc_id,
-            chunk_index=result.chunk_index
+            chunk_index=chunk_index_of(result)
         ))
     
     return fused_results
@@ -218,17 +199,17 @@ def merge_adjacent_chunks(
     if not results:
         return results
     
-    # Group by document ID
-    doc_groups: Dict[str, List[RetrievalResult]] = {}
-    for result in results:
-        doc_id = result.doc_id or "unknown"
-        if doc_id not in doc_groups:
-            doc_groups[doc_id] = []
-        doc_groups[doc_id].append(result)
-    
     merged_results = []
+
+    # Group by document ID. A result without one can't be tied to a document,
+    # so it gets a group of its own. 0 is a valid id.
+    doc_groups: Dict[Any, List[RetrievalResult]] = {}
+    for result in results:
+        missing = result.doc_id is None or result.doc_id == ""
+        key = ("", len(doc_groups)) if missing else result.doc_id
+        doc_groups.setdefault(key, []).append(result)
     
-    for doc_id, chunks in doc_groups.items():
+    for chunks in doc_groups.values():
         # Sort by chunk index
         chunks_with_index = [c for c in chunks if c.chunk_index is not None]
         chunks_without_index = [c for c in chunks if c.chunk_index is None]

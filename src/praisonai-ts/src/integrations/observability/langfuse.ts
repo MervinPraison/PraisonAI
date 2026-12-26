@@ -3,6 +3,11 @@
  */
 
 import { BaseObservabilityProvider, Span, TraceContext, LogEntry, Metric } from './base';
+import { flushBeforeExit, type ExitFlush } from '../../utils/exit-flush';
+import { timerDelay } from '../../utils/timers';
+
+/** A server that does not answer must not hold up the end of the program. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface LangfuseConfig {
   publicKey: string;
@@ -20,6 +25,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   private flushAt: number;
   private flushInterval: number;
   private flushTimer?: NodeJS.Timeout;
+  private exitFlush?: ExitFlush;
 
   constructor(config: LangfuseConfig) {
     super('LangfuseObservability');
@@ -37,7 +43,10 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
       if (this.queue.length > 0) {
         this.flush();
       }
-    }, this.flushInterval);
+    }, timerDelay(this.flushInterval));
+    // Telemetry must not keep a finished program running
+    this.flushTimer.unref?.();
+    this.exitFlush = flushBeforeExit(() => this.flush());
   }
 
   private async request(path: string, body: any): Promise<any> {
@@ -49,7 +58,8 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
         'Authorization': `Basic ${auth}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
     });
 
     if (!response.ok) {
@@ -62,22 +72,14 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
 
   private enqueue(event: any): void {
     this.queue.push(event);
+    this.exitFlush?.arm();
     if (this.queue.length >= this.flushAt) {
       this.flush();
     }
   }
 
   startSpan(name: string, attributes?: Record<string, any>, parentContext?: TraceContext): Span {
-    const span: Span = {
-      id: this.generateId(),
-      traceId: parentContext?.traceId || this.generateId(),
-      parentId: parentContext?.spanId,
-      name,
-      startTime: Date.now(),
-      status: 'unset',
-      attributes: attributes || {},
-      events: []
-    };
+    const span = this.createSpan(name, attributes, parentContext);
 
     // Create trace if this is root span
     if (!parentContext) {
@@ -199,6 +201,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
     }
+    this.exitFlush?.cancel();
     await this.flush();
   }
 }

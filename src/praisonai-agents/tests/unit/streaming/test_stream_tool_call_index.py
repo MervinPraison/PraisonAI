@@ -9,6 +9,7 @@ parallel calls sharing index 0 were merged into one call with invalid JSON
 arguments. ``llm/openai_client.py`` already handles both shapes.
 """
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -105,3 +106,29 @@ def test_sparse_indices_and_repeated_ids_in_followup(monkeypatch):
     )
     assert seen == ["Paris", "Tokyo", "Rome", "Oslo"]
     assert "done" in out
+
+
+def test_a_long_stream_does_not_keep_its_chunks(monkeypatch):
+    """Neither the first model call nor the one after a tool holds what it has already read."""
+    most = []
+
+    def long_answer(*first):
+        alive = weakref.WeakSet()
+        for chunk in [*first, *(_chunk(content="w") for _ in range(50))][::-1]:
+            pending.append(chunk)
+        while pending:
+            chunk = pending.pop()
+            alive.add(chunk)
+            yield chunk
+            del chunk
+            most.append(len(alive))
+
+    class Chunk(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    pending = []
+    monkeypatch.setitem(_chunk.__globals__, "SimpleNamespace", Chunk)
+    call = _chunk(tool_calls=[_tc(id="call_a", name="get_weather", arguments='{"city": "Paris"}')])
+    seen, out = _run(monkeypatch, long_answer(call), long_answer())
+    assert seen == ["Paris"] and out.count("w") == 100
+    assert len(most) == 101 and max(most) <= 3

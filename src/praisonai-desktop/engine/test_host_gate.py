@@ -21,7 +21,6 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 
 _HOME = tempfile.mkdtemp(prefix="praison-host-")
 os.environ["PRAISONAI_DESKTOP_HOME"] = _HOME
@@ -40,8 +39,8 @@ class HostGateOverHttp(unittest.TestCase):
     """Drive the real Handler over a real socket."""
 
     def setUp(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.port = self.httpd.server_address[1]
         self.base = "http://127.0.0.1:%d" % self.port
 

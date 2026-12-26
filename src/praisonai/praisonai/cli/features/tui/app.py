@@ -101,7 +101,7 @@ if TEXTUAL_AVAILABLE:
             
             self.workspace = workspace or os.getcwd()
             self.session_id = session_id or str(uuid.uuid4())[:8]
-            self.model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+            self.model = model or os.environ.get("OPENAI_MODEL", "gpt-6-luna")
             self.agent_config = agent_config or {}
             self.enable_acp = enable_acp
             self.enable_lsp = enable_lsp
@@ -289,6 +289,7 @@ if TEXTUAL_AVAILABLE:
                             "model": self.model,
                             "verbose": False,
                             "session_id": self.session_id,  # Pass to agent for history
+                            **{k: self.agent_config[k] for k in ("permissions", "approval") if k in self.agent_config},
                         }
                     }
                 )

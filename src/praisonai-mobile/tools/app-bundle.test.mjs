@@ -30,6 +30,7 @@ import {
   praisonaiRoot,
   CLI_ONLY_PACKAGES,
   SHELL_BUDGET_BYTES,
+  ENGINE_BUDGET_BYTES,
   LAZY_BUDGET_BYTES,
 } from "./bundle.mjs";
 
@@ -78,6 +79,14 @@ test("the engine's chunks are within the LAZY allowance", () => {
   assert.ok(
     report.lazyBytes < LAZY_BUDGET_BYTES,
     `lazy ${(report.lazyBytes / 1024).toFixed(1)}kB of ${(LAZY_BUDGET_BYTES / 1024).toFixed(0)}kB`,
+  );
+});
+
+test("the engine itself is within the ENGINE budget", () => {
+  assert.ok(report.engineBytes > 0 && report.engineBytes < report.lazyBytes);
+  assert.ok(
+    report.engineBytes < ENGINE_BUDGET_BYTES,
+    `engine ${(report.engineBytes / 1024).toFixed(1)}kB of ${(ENGINE_BUDGET_BYTES / 1024).toFixed(0)}kB`,
   );
 });
 

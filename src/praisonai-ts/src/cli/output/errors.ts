@@ -70,7 +70,7 @@ export function normalizeError(error: unknown): CLIError {
     // Try to categorize common errors
     const message = error.message.toLowerCase();
     
-    if (message.includes('api key') || message.includes('unauthorized') || message.includes('401')) {
+    if (/api[ _]?key/.test(message) || message.includes('unauthorized') || message.includes('401')) {
       return createError(ERROR_CODES.MISSING_API_KEY, error.message, EXIT_CODES.AUTH_ERROR);
     }
     
@@ -78,7 +78,7 @@ export function normalizeError(error: unknown): CLIError {
       return createError(ERROR_CODES.NETWORK_TIMEOUT, error.message, EXIT_CODES.NETWORK_ERROR);
     }
     
-    if (message.includes('network') || message.includes('econnrefused') || message.includes('enotfound')) {
+    if (message.includes('network') || message.includes('connection error') || message.includes('econnrefused') || message.includes('enotfound')) {
       return createError(ERROR_CODES.NETWORK_UNREACHABLE, error.message, EXIT_CODES.NETWORK_ERROR);
     }
     
@@ -105,5 +105,44 @@ export async function handleCommandError(outputFormat: string, error: unknown): 
   } else {
     await pretty.error(error instanceof Error ? error.message : String(error));
   }
+  process.exit(EXIT_CODES.RUNTIME_ERROR);
+}
+
+/** Report what stopped a command, and exit with the code that fits the error. `verbose` shows the stack too. */
+export async function exitWithNormalizedError(
+  outputFormat: string,
+  error: unknown,
+  { verbose, details }: { verbose?: boolean; details?: Record<string, unknown> } = {}
+): Promise<never> {
+  const cliError = normalizeError(error);
+  if (outputFormat === 'json') {
+    outputJson(formatError(cliError.code, cliError.message, details ? { ...cliError.details, ...details } : cliError.details));
+  } else {
+    await pretty.error(cliError.message);
+    if (verbose && error instanceof Error && error.stack) await pretty.dim(error.stack);
+  }
+  process.exit(cliError.exitCode);
+}
+
+/** Report a problem the command found itself, in the chosen output format, and exit. */
+export async function exitWithError(
+  outputFormat: string,
+  message: string,
+  { code = ERROR_CODES.UNKNOWN, exitCode = EXIT_CODES.RUNTIME_ERROR }: { code?: ErrorCode; exitCode?: number } = {}
+): Promise<never> {
+  if (outputFormat === 'json') outputJson(formatError(code, message));
+  else await pretty.error(message);
+  process.exit(exitCode);
+}
+
+/** `exitWithError` for an argument that was left out. */
+export function exitMissingArg(outputFormat: string, message: string): Promise<never> {
+  return exitWithError(outputFormat, message, { code: ERROR_CODES.MISSING_ARG, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+}
+
+/** Report a problem and exit, for a command whose JSON is plain `{ success, error }`. */
+export function fail(message: string, isJson: boolean): never {
+  if (isJson) console.log(JSON.stringify({ success: false, error: message }));
+  else console.error(`Error: ${message}`);
   process.exit(EXIT_CODES.RUNTIME_ERROR);
 }

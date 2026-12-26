@@ -1,11 +1,11 @@
 import { EventEmitter } from 'events';
-import { WebSocketTransport } from '../../src/mcp/transports';
+import { createTransport, WebSocketTransport } from '../../src/mcp/transports';
 
 class MockWebSocket extends EventEmitter {
     static last: MockWebSocket;
     send = jest.fn();
 
-    constructor(_url: string) {
+    constructor(_url: string, readonly options?: unknown) {
         super();
         MockWebSocket.last = this;
         queueMicrotask(() => this.emit('open'));
@@ -16,7 +16,7 @@ class MockWebSocket extends EventEmitter {
     }
 }
 
-jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }), { virtual: true });
+jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }));
 
 describe('WebSocketTransport response correlation', () => {
     let transport: WebSocketTransport;
@@ -40,6 +40,21 @@ describe('WebSocketTransport response correlation', () => {
 
         await expect(pending).resolves.toEqual(response);
         expect(received).toHaveBeenCalledWith(response);
+    });
+
+    it('sends a notification without an id, and does not wait for an answer', async () => {
+        await expect(transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' })).resolves.toBeUndefined();
+        expect(JSON.parse(MockWebSocket.last.send.mock.calls[0][0])).toEqual({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        // The answer to a ping of the server gets none either.
+        await expect(transport.send({ jsonrpc: '2.0', id: 9, result: {} })).resolves.toBeUndefined();
+    });
+
+    it('sends the key', async () => {
+        const keyed = createTransport('websocket', 'ws://localhost', { apiKey: 'dummy' });
+        await keyed.connect();
+        expect(MockWebSocket.last.options).toEqual({ headers: { Authorization: 'Bearer dummy' } });
+        expect(JSON.stringify(keyed)).not.toContain('dummy');
+        await keyed.disconnect();
     });
 
     it('rejects an error response with id zero', async () => {

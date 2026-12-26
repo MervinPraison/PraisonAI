@@ -194,24 +194,22 @@ async def test_manager_allow_always_can_widen_to_any_agent(store_path):
 
 
 @pytest.mark.allow_sleep
-def test_store_allows_enforces_ttl(store_path):
+def test_store_allows_enforces_ttl(store_path, advance_time):
     # A grant older than the TTL must not authorise a call.
     store = ScopedAllowlistStore(path=store_path, ttl_seconds=1)
     store.add(agent_id="agent-a", tool_name="shell")
     assert store.allows(agent_id="agent-a", tool_name="shell") is True
 
-    import time as _t
-    _t.sleep(1.3)
+    advance_time(1.3)
     assert store.allows(agent_id="agent-a", tool_name="shell") is False
 
 
 @pytest.mark.allow_sleep
-def test_store_list_commits_eviction(store_path):
+def test_store_list_commits_eviction(store_path, advance_time):
     store = ScopedAllowlistStore(path=store_path, ttl_seconds=1)
     store.add(agent_id="agent-a", tool_name="shell")
 
-    import time as _t
-    _t.sleep(1.3)
+    advance_time(1.3)
     # list() should evict AND persist the eviction.
     assert store.list() == []
     # A brand-new store instance (no in-memory state) confirms the row is gone.

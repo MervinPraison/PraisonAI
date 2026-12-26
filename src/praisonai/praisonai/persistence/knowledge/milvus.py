@@ -5,12 +5,24 @@ Requires: pymilvus
 Install: pip install pymilvus
 """
 
+import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
 
 logger = logging.getLogger(__name__)
+
+
+def _quote(value: Any) -> str:
+    """A value as a Milvus string literal, with quotes and backslashes escaped."""
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _expr(filters: Dict[str, Any]) -> str:
+    return " and ".join(
+        f"{validate_identifier(k, 'filter name')} == {_quote(v)}" for k, v in filters.items()
+    )
 
 
 class MilvusKnowledgeStore(KnowledgeStore):
@@ -180,8 +192,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
         
         expr = None
         if filters:
-            conditions = [f'{k} == "{v}"' for k, v in filters.items()]
-            expr = " and ".join(conditions)
+            expr = _expr(filters)
         
         results = col.search(
             data=[query_embedding],
@@ -220,7 +231,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
         col = Collection(collection)
         col.load()
         
-        id_list = ", ".join([f'"{i}"' for i in ids])
+        id_list = ", ".join(_quote(i) for i in ids)
         expr = f"id in [{id_list}]"
         
         results = col.query(
@@ -254,13 +265,12 @@ class MilvusKnowledgeStore(KnowledgeStore):
         col.load()
         
         if ids:
-            id_list = ", ".join([f'"{i}"' for i in ids])
+            id_list = ", ".join(_quote(i) for i in ids)
             expr = f"id in [{id_list}]"
             col.delete(expr)
             return len(ids)
         elif filters:
-            conditions = [f'{k} == "{v}"' for k, v in filters.items()]
-            expr = " and ".join(conditions)
+            expr = _expr(filters)
             col.delete(expr)
             return -1
         return 0

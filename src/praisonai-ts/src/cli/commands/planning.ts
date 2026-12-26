@@ -2,17 +2,26 @@
  * Planning command - Task planning and todo management
  */
 
-import { createPlan, createTodoList, TodoItem } from '../../planning';
+import { createPlan, TodoItem } from '../../planning';
+import { cliPath, readJson, updateJson } from '../runtime/local-store';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface PlanningOptions {
   verbose?: boolean;
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
 }
+
+interface SavedPlanning {
+  plans: Array<{ id: string; name: string; status: string; createdAt: number }>;
+  todos: Array<{ id: string; content: string; status: string; createdAt: number }>;
+}
+const file = () => cliPath('planning.json');
+const nothing = (): SavedPlanning => ({ plans: [], todos: [] });
 
 export async function execute(args: string[], options: PlanningOptions): Promise<void> {
   const action = args[0] || 'help';
@@ -23,6 +32,9 @@ export async function execute(args: string[], options: PlanningOptions): Promise
     switch (action) {
       case 'create':
         await createNewPlan(actionArgs, outputFormat);
+        break;
+      case 'list':
+        await listPlans(outputFormat);
         break;
       case 'todo':
         await manageTodo(actionArgs, outputFormat);
@@ -52,6 +64,9 @@ async function createNewPlan(args: string[], outputFormat: string): Promise<void
     name,
     description: name
   });
+  await updateJson(file(), nothing(), ({ plans }) => {
+    plans.push({ id: plan.id, name: plan.name, status: plan.status, createdAt: Date.now() });
+  });
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -65,11 +80,20 @@ async function createNewPlan(args: string[], outputFormat: string): Promise<void
   }
 }
 
+async function listPlans(outputFormat: string): Promise<void> {
+  const { plans } = readJson(file(), nothing());
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess({ plans, count: plans.length }));
+    return;
+  }
+  await pretty.heading('Plans');
+  if (plans.length === 0) await pretty.info('No plans');
+  for (const plan of plans) await pretty.plain(`  • ${plan.name} (${plan.id}, ${plan.status})`);
+}
+
 async function manageTodo(args: string[], outputFormat: string): Promise<void> {
   const subAction = args[0] || 'list';
   const todoArgs = args.slice(1);
-
-  const todoList = createTodoList();
 
   switch (subAction) {
     case 'add':
@@ -83,16 +107,20 @@ async function manageTodo(args: string[], outputFormat: string): Promise<void> {
         process.exit(EXIT_CODES.INVALID_ARGUMENTS);
       }
       const newItem = new TodoItem({ content });
-      todoList.add(newItem);
+      await updateJson(file(), nothing(), ({ todos }) => {
+        const { id, status, createdAt } = newItem;
+        todos.push({ id, content, status, createdAt });
+      });
       if (outputFormat === 'json') {
         outputJson(formatSuccess({ added: true, id: newItem.id, content: newItem.content }));
       } else {
         await pretty.success(`Todo added: ${content}`);
       }
       break;
+    case 'help':
+      return showHelp(outputFormat);
     case 'list':
-    default:
-      const items = todoList.items;
+      const items = readJson(file(), nothing()).todos;
       if (outputFormat === 'json') {
         outputJson(formatSuccess({ items, count: items.length }));
       } else {
@@ -107,6 +135,8 @@ async function manageTodo(args: string[], outputFormat: string): Promise<void> {
         }
       }
       break;
+    default:
+      await exitWithError(outputFormat, `Unknown subcommand: planning todo ${subAction}. Available: add, list`, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
   }
 }
 
@@ -115,20 +145,12 @@ async function showHelp(outputFormat: string): Promise<void> {
     command: 'planning',
     subcommands: [
       { name: 'create <goal>', description: 'Create a new plan' },
+      { name: 'list', description: 'List saved plans' },
       { name: 'todo add <title>', description: 'Add a todo item' },
       { name: 'todo list', description: 'List todo items' },
       { name: 'help', description: 'Show this help' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Planning Command');
-    await pretty.plain('Task planning and todo management\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Planning Command', description: 'Task planning and todo management\n' });
 }

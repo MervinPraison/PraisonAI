@@ -85,10 +85,10 @@ def available_memory_backends() -> List[str]:
 def validate_memory_backend(backend: Union[str, "MemoryBackend"]) -> str:
     """Normalise a backend name; raise rather than substitute a different store."""
     from .parse_utils import make_preset_error
-    from ..memory.adapters.registry import MEMORY_PROVIDER_ALIASES
+    from ..memory.adapters import registry  # the package first: see _lazy._import_module
 
     name = backend.value if isinstance(backend, MemoryBackend) else str(backend)
-    name = MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
+    name = registry.MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
     valid = available_memory_backends()
     if name in valid:
         return name
@@ -278,7 +278,8 @@ class MemoryConfig:
     # Continuous learning configuration
     learn: Optional[Union[bool, LearnConfig]] = None
     
-    # History injection (auto-inject session history into context)
+    # History injection (auto-inject session history into context).
+    # history_limit counts user and assistant messages, not their tool calls.
     history: bool = False
     history_limit: int = 10
 
@@ -429,6 +430,11 @@ class KnowledgeConfig:
     # Full config dict (for advanced use)
     config: Optional[Dict[str, Any]] = None
     
+    # Name of the partition ``sources`` are stored in, next to the user_id.
+    # None (default) keeps them with the agent, under a key that is stable
+    # across restarts. Give several agents the same value to share sources.
+    agent_id: Optional[str] = None
+    
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         return {
@@ -445,6 +451,7 @@ class KnowledgeConfig:
             "rerank_model": self.rerank_model,
             "auto_retrieve": self.auto_retrieve,
             "vector_store": self.vector_store,
+            "agent_id": self.agent_id,
             "config": self.config,
         }
 
@@ -598,8 +605,8 @@ class GuardrailConfig:
         # With a preset (sets max_retries only) plus a validator
         Agent(guardrails=["strict", {"validator": my_validator_fn}])
 
-        # For tool policy enforcement, use the dedicated `policy` param instead:
-        Agent(policy=PolicyEngine(...))  # policy strings on guardrails are NOT enforced
+        # For tool policy enforcement, set the agent's `policy` instead:
+        agent.policy = PolicyEngine(...)  # policy strings on guardrails are NOT enforced
 
         # With config
         Agent(guardrails=GuardrailConfig(
@@ -1274,7 +1281,7 @@ class ToolConfig:
     timeout: Optional[int] = None
     
     # Retry policy for tool execution with exponential backoff
-    retry_policy: Optional[Any] = None  # RetryPolicy instance
+    retry_policy: Optional[Any] = None  # RetryPolicy, or a dict of its fields
     
     # DEPRECATED ALIAS for ExecutionConfig.parallel_tool_calls, which is the
     # single source of truth for "run batched LLM tool calls in parallel".
@@ -1301,6 +1308,9 @@ class ToolConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration after initialization."""
+        if isinstance(self.retry_policy, dict):
+            from ..tools.retry import RetryPolicy
+            self.retry_policy = RetryPolicy.from_dict(self.retry_policy)
         if self.output_limit <= 0:
             raise ValueError("tool_config.output_limit must be > 0")
         if self.output_max_lines is not None and self.output_max_lines <= 0:
@@ -1333,18 +1343,9 @@ class ToolConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ToolConfig":
         """Create ToolConfig from dictionary."""
-        retry_policy = data.get("retry_policy")
-        if isinstance(retry_policy, dict):
-            try:
-                from ..tools.retry import RetryPolicy
-                retry_policy = RetryPolicy.from_dict(retry_policy)
-            except ImportError:
-                # Keep as dict if RetryPolicy not available
-                pass
-                
         return cls(
             timeout=data.get("timeout"),
-            retry_policy=retry_policy,
+            retry_policy=data.get("retry_policy"),
             parallel=data.get("parallel"),
             output_limit=data.get("output_limit", DEFAULT_TOOL_OUTPUT_LIMIT),
             output_max_lines=data.get("output_max_lines"),

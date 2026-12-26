@@ -520,7 +520,7 @@ def _get_default_mutator() -> BasicSkillMutator:
     return _default_mutator
 
 
-@tool
+@tool(approval="low")  # as the tool of the same name in praisonaiagents
 def skill_manage(
     action: str,
     name: str,

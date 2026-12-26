@@ -5,6 +5,7 @@ exposed by configured MCP servers alongside built-in / local / external /
 registered tools, with lazy, fail-soft discovery.
 """
 
+import threading
 from unittest import mock
 
 import pytest
@@ -28,6 +29,10 @@ def _make_tool(name, doc):
 class _FakeMCP:
     def __init__(self, tools):
         self._tools = tools
+        self.closed = threading.Event()
+
+    def shutdown(self):
+        self.closed.set()
 
     def __iter__(self):
         return iter(self._tools)
@@ -113,19 +118,10 @@ def test_discover_mcp_tools_disambiguates_duplicate_names():
     assert unavailable == {}
 
 
-def test_discover_mcp_tools_times_out_slow_server():
-    """A hung server is abandoned under the discovery timeout, not blocking."""
+def _discover(servers, fake_create, timeout=0.1):
     import praisonai_code.cli.configuration.resolver as resolver
 
-    servers = [{"name": "slow", "command": "npx"}]
-
-    def fake_create(self, server, timeout=30):
-        import time
-
-        time.sleep(5)
-        return _FakeMCP([_make_tool("read", "Read a file")])
-
-    with mock.patch.object(tools_cmd, "_MCP_DISCOVERY_TIMEOUT_S", 0.1), \
+    with mock.patch.object(tools_cmd, "_MCP_DISCOVERY_TIMEOUT_S", timeout), \
          mock.patch.object(resolver, "resolve_config", return_value=object()), \
          mock.patch(
              "praisonai_code.cli.commands.run._collect_mcp_servers_from_config",
@@ -135,11 +131,79 @@ def test_discover_mcp_tools_times_out_slow_server():
              "praisonai_code.cli.features.mcp.MCPHandler.create_mcp_from_server",
              new=fake_create,
          ):
-        tools, unavailable = tools_cmd._discover_mcp_tools()
+        return tools_cmd._discover_mcp_tools()
 
-    assert tools == {}
-    assert "slow" in unavailable
-    assert "timed out" in unavailable["slow"]
+
+def _discovery_threads():
+    return [t for t in threading.enumerate() if t.name == "mcp-discovery"]
+
+
+def test_discover_mcp_tools_leaves_a_server_that_does_not_answer():
+    """The listing goes on without a hung server, which is closed when it answers."""
+    release, gave_up = threading.Event(), threading.Event()
+    late = _FakeMCP([_make_tool("late", "Too late")])
+
+    def fake_create(self, server, timeout=30):
+        if server["name"] == "slow":
+            if not release.wait(20):
+                gave_up.set()  # discovery waited for this thread
+            return late
+        return _FakeMCP([_make_tool("read", "Read a file")])
+
+    # The good server answers at once, but on a busy machine: 3 seconds.
+    tools, unavailable = _discover(
+        [{"name": "slow", "command": "npx"}, {"name": "good", "command": "npx"}],
+        fake_create, timeout=3,
+    )
+    try:
+        assert not gave_up.is_set()
+        assert tools == {"read": "Read a file"}
+        assert unavailable == {"slow": "timed out after 3s"}
+        assert not late.closed.is_set()
+    finally:
+        release.set()
+    assert late.closed.wait(20)
+    for thread in _discovery_threads():
+        thread.join(20)
+    assert not _discovery_threads()
+
+
+def test_discover_mcp_tools_does_not_wait_for_a_server_to_close():
+    release, closed = threading.Event(), threading.Event()
+
+    class SlowToClose(_FakeMCP):
+        def shutdown(self):
+            if release.wait(20):
+                closed.set()
+
+    tools, unavailable = _discover(
+        [{"name": "a", "command": "npx"}],
+        lambda self, server, timeout=30: SlowToClose([_make_tool("read", "Read a file")]),
+        timeout=10,
+    )
+    assert tools == {"read": "Read a file"}
+    assert unavailable == {}
+    release.set()  # after the listing has returned
+    assert closed.wait(20)
+
+
+@pytest.mark.parametrize("configured, expected", [
+    (None, 8000), (30000, 8000), (2000, 2000), (0, 8000),
+])
+def test_discovery_timeout_also_limits_the_client(configured, expected):
+    """The client must not wait longer than the listing, or its server stays open."""
+    seen = []
+
+    def fake_create(self, server, timeout=30):
+        seen.append(server["timeout"])
+
+    server = {"name": "a", "command": "npx"}
+    if configured is not None:
+        server["timeout"] = configured
+    before = dict(server)
+    _discover([server], fake_create, timeout=8)
+    assert seen == [expected]
+    assert server == before
 
 
 def test_list_default_includes_mcp_bucket_and_summary():

@@ -3,6 +3,7 @@
  */
 
 import { ENV_VARS } from '../spec/cli-spec';
+import { getProviderKeyVariables } from '../../llm/providers/ai-sdk/provider-map';
 
 export interface EnvConfig {
   model?: string;
@@ -40,7 +41,7 @@ export function hasApiKey(provider: string): boolean {
       return !!process.env[ENV_VARS.ANTHROPIC_API_KEY];
     case 'google':
     case 'gemini':
-      return !!process.env[ENV_VARS.GOOGLE_API_KEY];
+      return getProviderKeyVariables('google').some((name) => process.env[name]);
     default:
       // For custom providers, check for provider-specific env var
       const envVarName = `${normalizedProvider.toUpperCase()}_API_KEY`;

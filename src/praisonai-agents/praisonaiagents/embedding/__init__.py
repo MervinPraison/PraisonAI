@@ -19,6 +19,8 @@ The module uses lazy imports to avoid loading litellm until actually needed,
 ensuring zero performance impact on import time.
 """
 
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
+
 __all__ = [
     'embedding',
     'aembedding',

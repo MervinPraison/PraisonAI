@@ -250,6 +250,7 @@ _LAZY_IMPORTS = {
     # Approval (agent-centric approval backends)
     'AutoApproveBackend': ('praisonaiagents.approval.backends', 'AutoApproveBackend'),
     'ConsoleBackend': ('praisonaiagents.approval.backends', 'ConsoleBackend'),
+    'require_approval': ('praisonaiagents.approval', 'require_approval'),
     
     # Flow display
     'FlowDisplay': ('praisonaiagents.flow_display', 'FlowDisplay'),
@@ -469,6 +470,7 @@ _LAZY_IMPORTS = {
     'MultiAgentExecutionConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentExecutionConfig'),
     'MultiAgentPlanningConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentPlanningConfig'),
     'MultiAgentMemoryConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentMemoryConfig'),
+    'ToolConfig': ('praisonaiagents.config.feature_configs', 'ToolConfig'),
     'ToolSearchConfig': ('praisonaiagents.config.feature_configs', 'ToolSearchConfig'),
     
     # Context compaction policies
@@ -829,6 +831,7 @@ def warmup(include_litellm: bool = False, include_openai: bool = True) -> dict:
     if include_litellm:
         start = time.perf_counter()
         try:
+            from . import _litellm_env  # noqa: F401  (before litellm loads a .env)
             import litellm
             # Also configure litellm to avoid first-call overhead
             litellm.telemetry = False

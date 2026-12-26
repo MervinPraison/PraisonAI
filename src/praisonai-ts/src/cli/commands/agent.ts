@@ -8,10 +8,13 @@
 
 import { Agent } from '../../agent';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, printError, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { createError, ERROR_CODES, exitMissingArg, exitWithNormalizedError } from '../output/errors';
+import { closeTools, loadTools } from '../runtime/tools';
+import { openStore } from '../runtime/local-store';
+import type { DbAdapter } from '../../db/types';
 
 export interface AgentOptions {
   instructions?: string;
@@ -23,21 +26,19 @@ export interface AgentOptions {
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
   sessionId?: string;
+  db?: string;
+  tools?: string;
 }
 
 /**
  * Execute agent chat subcommand
  */
 export async function executeChat(args: string[], options: AgentOptions): Promise<void> {
-  const prompt = args[0];
+  const prompt = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!prompt) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt');
-    } else {
-      await pretty.error('Please provide a prompt');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt');
   }
 
   const config = resolveConfig({
@@ -49,15 +50,20 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
+    const { sessionId } = options;
+    if (sessionId !== undefined && typeof sessionId !== 'string') throw createError(ERROR_CODES.MISSING_ARG, '--session-id needs a session ID', EXIT_CODES.INVALID_ARGUMENTS);
+    const tools = await loadTools(options.tools);
     const agent = new Agent({
+      ...(tools.length > 0 ? { tools } : {}),
       instructions: options.instructions || 'You are a helpful AI assistant.',
       llm: config.model,
       stream: config.stream && outputFormat !== 'json',
-      verbose: config.verbose,
-      sessionId: options.sessionId
+      // Pretty output shows the answer as it streams; a quiet agent prints nothing.
+      verbose: outputFormat !== 'json' && (config.verbose || (config.stream && outputFormat === 'pretty')),
+      // Where `chat --session` keeps its conversations too: --db, PRAISONAI_DB or the CLI's own folder.
+      ...(sessionId && { sessionId, db: (await openStore(options)).store as DbAdapter })
     });
 
     const response = await agent.chat(prompt);
@@ -86,19 +92,10 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
       await pretty.dim(`Completed in ${duration}ms`);
     }
 
+    await closeTools();
   } catch (error) {
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await closeTools();
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }
 
@@ -107,12 +104,7 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
  */
 export async function executeRun(args: string[], options: AgentOptions): Promise<void> {
   if (!options.instructions) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide --instructions');
-    } else {
-      await pretty.error('Please provide --instructions');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(options.json ? 'json' : (options.output || 'pretty'), 'Please provide --instructions');
   }
   
   return executeChat(args, options);

@@ -22,6 +22,8 @@ def _patch_launch(monkeypatch):
     monkeypatch.setattr(bridge, "wrapper_available", lambda: False)
     monkeypatch.setattr(async_tui, "AsyncTUI", _FakeTUI)
     monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+    # Do not read a .env in or above the folder the tests start in.
+    monkeypatch.setattr("praisonai_code.cli.legacy.env_security._env_loaded", True)
     _FakeTUI.last_config = None
 
 

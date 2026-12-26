@@ -8,7 +8,7 @@ Provides utilities to test each component of the browser automation system:
 - Environment configuration
 
 Usage:
-    from praisonai.browser.diagnostics import run_all_diagnostics
+    from praisonai_browser.diagnostics import run_all_diagnostics
     results = run_all_diagnostics()
 """
 
@@ -107,6 +107,7 @@ def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
         DiagnosticResult with validation status
     """
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
         
         from ._model_utils import is_gpt6_luna_model, is_reasoning_model
@@ -180,14 +181,18 @@ async def check_bridge_server(host: str = "localhost", port: int = 8765) -> Diag
                     data = await resp.json()
                     connections = data.get("connections", 0)
                     sessions = data.get("sessions", 0)
+                    from .launcher import count_extensions, extension_state
+                    extensions = count_extensions(data)
                     
                     return DiagnosticResult(
                         name="bridge_server",
                         status=DiagnosticStatus.PASS,
-                        message=f"Bridge server running ({connections} connections, {sessions} sessions)",
+                        message=f"Bridge server running ({connections} connections, {extensions} from an extension, {sessions} sessions)",
                         details={
                             "health_url": health_url,
                             "connections": connections,
+                            "extension_connections": extensions,
+                            "extension_state": extension_state(data),
                             "sessions": sessions,
                         },
                     )

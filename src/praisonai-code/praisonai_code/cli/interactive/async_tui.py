@@ -793,35 +793,26 @@ class AsyncTUI:
                     ]
                 logger.debug(f"Tools for agent: {len(tools) if tools else 0}")
                 
-                # Auto-inject project instruction files unless disabled
                 instructions = "You are Praison AI, a helpful assistant. Be concise and helpful. You have access to tools for file operations, code execution, and web search."
+
+                # Project instruction files. Core adds them to the system prompt,
+                # so they must not be repeated in the instructions here.
+                from praisonaiagents import RulesConfig
+                from praisonai_code.cli.commands.run import _rules_disabled
                 max_chars = 32000  # Default cap
-                
-                # Check config for rules settings with proper precedence
+                should_load_rules = not _rules_disabled(self.config.no_rules)
                 try:
                     from praisonai_code.cli.configuration.loader import load_config
                     config = load_config()
-                    if self.config.no_rules:
-                        should_load_rules = False
-                    else:
-                        should_load_rules = config.rules.auto
-                        max_chars = config.rules.max_chars
-                except Exception:
-                    # Config not available, use defaults
-                    should_load_rules = not self.config.no_rules
-                
-                if should_load_rules:
-                    try:
-                        from praisonaiagents.memory import RulesManager
-                        rules_manager = RulesManager(workspace_path=self.config.workspace or os.getcwd(), verbose=0)
-                        rules_context = rules_manager.build_rules_context(max_chars=max_chars)
-                        if rules_context:
-                            instructions = f"{rules_context}\n\n{instructions}"
-                            logger.debug("Project instruction files loaded")
-                    except ImportError:
-                        pass  # RulesManager not available
-                    except Exception as e:
-                        logger.debug(f"Error loading rules: {e}")
+                    should_load_rules = should_load_rules and config.rules.auto
+                    max_chars = config.rules.max_chars
+                except Exception as e:
+                    logger.debug("Config not available, using default rules settings: %s", e)
+                rules = (
+                    RulesConfig(char_budget=max_chars, workspace_path=self.config.workspace)
+                    if should_load_rules
+                    else False
+                )
 
                 # Build agent config
                 agent_config = {
@@ -829,6 +820,7 @@ class AsyncTUI:
                     "role": "AI Assistant", 
                     "goal": "Help the user with their requests",
                     "instructions": instructions,
+                    "rules": rules,
                     "llm": self.config.model,
                     "tools": tools,
                 }
@@ -2323,6 +2315,8 @@ Example: /handoff code "refactor the auth module" """
             root_logger.addHandler(log_capture)
             
             try:
+                from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
                 # Try async execution first for better non-blocking behavior
                 if hasattr(agent, 'astart'):
                     try:
@@ -2337,17 +2331,23 @@ Example: /handoff code "refactor the auth module" """
                             "praisonai._async_bridge"
                         ).run_sync_or_offload
                         response = run_sync_or_offload(
-                            agent.astart(prompt),
+                            achat_or_raise_if_cut(agent, prompt, _method="astart"),
                             thread_name="praisonai-tui-turn",
                         )
                         logger.debug("Used async execution (astart)")
+                    except InterruptedError:
+                        raise  # stopped or out of time: a second run would repeat its tools
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync
-                        response = agent.start(prompt)
+                        response = chat_or_raise_if_cut(agent, prompt, _method="start")
                 else:
-                    response = agent.start(prompt)
+                    response = chat_or_raise_if_cut(agent, prompt, _method="start")
                     logger.debug("Used sync execution (start)")
+            except InterruptedError:
+                if getattr(agent, "last_stop_reason", None) != "cancelled":
+                    raise
+                response = "Task interrupted: user"  # as the LiteLLM route answers
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr

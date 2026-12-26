@@ -5,44 +5,21 @@ cannot delete the old collection all carry on quietly. That behaviour stays,
 but the reason must be visible at debug level.
 """
 
-import ast
 import logging
-from pathlib import Path
 
-import praisonaiagents
 from praisonaiagents.memory import docs_manager
 from praisonaiagents.memory.adapters import factories
+from tests.source_scan import silent_handlers
 
-MEMORY_DIR = Path(praisonaiagents.__file__).parent / "memory"
 
 # (file, function) pairs allowed to keep a silent ``except Exception: pass``.
 # SqliteMemoryAdapter.close_connections can run from Agent.__del__ when the
 # adapter is passed in directly as the agent's memory, so it must not log.
-KEPT_SILENT = {("adapters/sqlite_adapter.py", "close_connections")}
-
-
-def _silent_broad_handlers():
-    found = set()
-    for path in sorted(MEMORY_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for func in ast.walk(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(func):
-                if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                        and isinstance(node.body[0], ast.Pass)):
-                    continue
-                t = node.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                         if isinstance(t, ast.Tuple) else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.relative_to(MEMORY_DIR).as_posix(), func.name))
-    return found
+KEPT_SILENT = {("memory/adapters/sqlite_adapter.py", "close_connections")}
 
 
 def test_only_known_silent_handlers_remain():
-    assert _silent_broad_handlers() == KEPT_SILENT
+    assert {(file, function) for file, function, _ in silent_handlers("memory")} == KEPT_SILENT
 
 
 def _records_with_exc_info(caplog, text):

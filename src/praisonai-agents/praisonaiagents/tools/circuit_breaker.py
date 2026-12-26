@@ -222,18 +222,10 @@ class CircuitBreaker:
             Exception: Original function exceptions
         """
         with self._lock:
-            self._stats.total_requests += 1
-            
-            # Check if circuit is open
-            if self._stats.state == CircuitState.OPEN:
-                if not self._should_attempt_reset():
-                    self._stats.rejected_requests += 1
-                    if self.config.graceful_degradation and self._fallback:
-                        return self._fallback(*args, **kwargs)
-                    raise CircuitBreakerException(self.name, self._stats.state)
-                else:
-                    self._stats.state = CircuitState.HALF_OPEN
-                    self._stats.success_count = 0
+            if not self._admit():
+                if self.config.graceful_degradation and self._fallback:
+                    return self._fallback(*args, **kwargs)
+                raise CircuitBreakerException(self.name, self._stats.state)
         
         # Execute function
         try:
@@ -261,21 +253,13 @@ class CircuitBreaker:
             Exception: Original function exceptions
         """
         with self._lock:
-            self._stats.total_requests += 1
-            
-            # Check if circuit is open
-            if self._stats.state == CircuitState.OPEN:
-                if not self._should_attempt_reset():
-                    self._stats.rejected_requests += 1
-                    if self.config.graceful_degradation and self._fallback:
-                        if asyncio.iscoroutinefunction(self._fallback):
-                            return await self._fallback(*args, **kwargs)
-                        else:
-                            return self._fallback(*args, **kwargs)
-                    raise CircuitBreakerException(self.name, self._stats.state)
-                else:
-                    self._stats.state = CircuitState.HALF_OPEN
-                    self._stats.success_count = 0
+            if not self._admit():
+                if self.config.graceful_degradation and self._fallback:
+                    if asyncio.iscoroutinefunction(self._fallback):
+                        return await self._fallback(*args, **kwargs)
+                    else:
+                        return self._fallback(*args, **kwargs)
+                raise CircuitBreakerException(self.name, self._stats.state)
         
         # Execute function
         try:
@@ -298,6 +282,17 @@ class CircuitBreaker:
             self._stats.failure_count = 0
             self._stats.success_count = 0
             self._failure_times.clear()
+    
+    def _admit(self) -> bool:
+        """Count a call and check if it may run. The caller holds the lock."""
+        self._stats.total_requests += 1
+        if self._stats.state == CircuitState.OPEN:
+            if not self._should_attempt_reset():
+                self._stats.rejected_requests += 1
+                return False
+            self._stats.state = CircuitState.HALF_OPEN
+            self._stats.success_count = 0
+        return True
     
     def _should_attempt_reset(self) -> bool:
         """Check if circuit should attempt to transition to half-open."""

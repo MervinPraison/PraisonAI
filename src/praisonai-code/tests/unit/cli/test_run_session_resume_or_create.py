@@ -335,7 +335,7 @@ def test_cli_session_overrides_unknown_yaml_run_flag(env, monkeypatch, tmp_path)
     assert execution["create_session"] is False
 
 
-def test_yaml_declarative_session_id_full_cli_path(monkeypatch, tmp_path):
+def test_yaml_declarative_session_id_full_cli_path(no_memory_models, monkeypatch, tmp_path):
     """E2E: ``praisonai run agents.yaml`` with only YAML ``session_id`` (no CLI flags)."""
     pytest.importorskip("praisonai")
     from praisonai_code.cli.state.project_sessions import session_exists_anywhere
@@ -491,7 +491,9 @@ def test_yaml_run_creates_session_with_the_exact_id(env, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["direct", "custom", "yaml", "profiled"])
-def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, mode):
+def test_explicit_session_creation_persists_and_resumes(
+    no_memory_models, monkeypatch, tmp_path, mode
+):
     from praisonai_code.cli.state.project_sessions import (
         get_project_session_store,
         session_exists_anywhere,

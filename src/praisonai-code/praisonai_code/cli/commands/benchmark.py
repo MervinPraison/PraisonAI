@@ -4,11 +4,33 @@ Benchmark command group for PraisonAI CLI.
 Provides comprehensive performance benchmarking across all execution paths.
 """
 
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
 app = typer.Typer(help="Comprehensive performance benchmarking")
+
+
+def _handler():
+    """The benchmark handler, or exit code 1 when its module cannot be loaded."""
+    try:
+        from praisonai_code.cli.features.benchmark import BenchmarkHandler
+    except ImportError as e:
+        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
+        raise typer.Exit(1)
+    return BenchmarkHandler()
+
+
+def _run_paths(prompt: str, iterations: int, paths: List[str], output_format: str) -> None:
+    """Benchmark ``paths`` and print the report as text or JSON."""
+    handler = _handler()
+    report = handler.run_full_benchmark(prompt=prompt, iterations=iterations, paths=paths, verbose=True)
+    
+    if output_format == "json":
+        import json
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        handler.print_report(report)
 
 
 @app.command("profile")
@@ -47,16 +69,10 @@ def benchmark_profile(
         praisonai benchmark profile "Hi" --deep --limit 50
         praisonai benchmark profile "Hi" --deep --format json --output results.json
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
+    handler = _handler()
     if deep:
         typer.echo("⚠️  Deep profiling enabled - this adds overhead to measurements", err=True)
     
-    handler = BenchmarkHandler()
     report = handler.run_full_benchmark(
         prompt=prompt, 
         iterations=iterations, 
@@ -97,13 +113,7 @@ def benchmark_compare(
         praisonai benchmark compare "Hi"
         praisonai benchmark compare "What is 2+2?" --iterations 3
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
+    handler = _handler()
     report = handler.run_full_benchmark(
         prompt=prompt, 
         iterations=iterations, 
@@ -127,20 +137,7 @@ def benchmark_sdk(
         praisonai benchmark sdk "Hi"
         praisonai benchmark sdk "What is 2+2?" --iterations 5
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
-    report = handler.run_full_benchmark(prompt=prompt, iterations=iterations, paths=["openai_sdk"], verbose=True)
-    
-    if output_format == "json":
-        import json
-        typer.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        handler.print_report(report)
+    _run_paths(prompt, iterations, ["openai_sdk"], output_format)
 
 
 @app.command("agent")
@@ -156,25 +153,7 @@ def benchmark_agent(
         praisonai benchmark agent "Hi"
         praisonai benchmark agent "What is 2+2?" --iterations 5
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
-    report = handler.run_full_benchmark(
-        prompt=prompt, 
-        iterations=iterations, 
-        paths=["openai_sdk", "praisonai_agent"],
-        verbose=True
-    )
-    
-    if output_format == "json":
-        import json
-        typer.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        handler.print_report(report)
+    _run_paths(prompt, iterations, ["openai_sdk", "praisonai_agent"], output_format)
 
 
 @app.command("cli")
@@ -190,25 +169,7 @@ def benchmark_cli(
         praisonai benchmark cli "Hi"
         praisonai benchmark cli "What is 2+2?" --iterations 5
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
-    report = handler.run_full_benchmark(
-        prompt=prompt, 
-        iterations=iterations, 
-        paths=["openai_sdk", "praisonai_cli", "praisonai_cli_profile"],
-        verbose=True
-    )
-    
-    if output_format == "json":
-        import json
-        typer.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        handler.print_report(report)
+    _run_paths(prompt, iterations, ["openai_sdk", "praisonai_cli", "praisonai_cli_profile"], output_format)
 
 
 @app.command("workflow")
@@ -224,25 +185,7 @@ def benchmark_workflow(
         praisonai benchmark workflow "Hi"
         praisonai benchmark workflow "What is 2+2?" --iterations 5
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
-    report = handler.run_full_benchmark(
-        prompt=prompt, 
-        iterations=iterations, 
-        paths=["openai_sdk", "praisonai_workflow_single", "praisonai_workflow_multi"],
-        verbose=True
-    )
-    
-    if output_format == "json":
-        import json
-        typer.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        handler.print_report(report)
+    _run_paths(prompt, iterations, ["openai_sdk", "praisonai_workflow_single", "praisonai_workflow_multi"], output_format)
 
 
 @app.command("litellm")
@@ -258,25 +201,7 @@ def benchmark_litellm(
         praisonai benchmark litellm "Hi"
         praisonai benchmark litellm "What is 2+2?" --iterations 5
     """
-    try:
-        from praisonai_code.cli.features.benchmark import BenchmarkHandler
-    except ImportError as e:
-        typer.echo(f"Error: Benchmark module not available: {e}", err=True)
-        raise typer.Exit(1)
-    
-    handler = BenchmarkHandler()
-    report = handler.run_full_benchmark(
-        prompt=prompt, 
-        iterations=iterations, 
-        paths=["openai_sdk", "praisonai_litellm", "litellm_standalone"],
-        verbose=True
-    )
-    
-    if output_format == "json":
-        import json
-        typer.echo(json.dumps(report.to_dict(), indent=2))
-    else:
-        handler.print_report(report)
+    _run_paths(prompt, iterations, ["openai_sdk", "praisonai_litellm", "litellm_standalone"], output_format)
 
 
 @app.callback(invoke_without_command=True)

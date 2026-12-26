@@ -11,6 +11,8 @@ import praisonaiagents.session as session
 lazy = (
     "praisonaiagents.agent.server_registry",
     "praisonaiagents.goal.judge",
+    "praisonaiagents.hooks.middleware",
+    "praisonaiagents.llm.error_classifier",
     "praisonaiagents.session.encrypted_store",
 )
 loaded = [m for m in lazy if m in sys.modules]

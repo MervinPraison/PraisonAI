@@ -1,10 +1,9 @@
 /**
  * AudioAgent - Speech synthesis and transcription agent
  * 
- * Wraps AI SDK's generateSpeech and transcribe functions for
- * text-to-speech and speech-to-text capabilities.
- * 
- * Requires AI SDK: npm install ai @ai-sdk/openai
+ * OpenAI, servers with OpenAI's API, and speech from ElevenLabs need no further
+ * package. The other providers need the AI SDK, such as:
+ * npm install ai @ai-sdk/deepgram
  * 
  * @example Text-to-Speech
  * ```typescript
@@ -15,25 +14,33 @@
  *   voice: 'alloy'
  * });
  * 
- * const audio = await agent.speak('Hello, world!');
- * // Returns audio buffer
+ * const { audio } = await agent.speak('Hello, world!'); // a Buffer
+ * await agent.say('Hello, world!', 'hello.mp3');         // or a file
  * ```
  * 
  * @example Speech-to-Text
  * ```typescript
  * const agent = new AudioAgent({ provider: 'openai' });
  * 
- * const text = await agent.transcribe('./audio.mp3');
+ * const { text } = await agent.transcribe('./audio.mp3');
  * console.log(text); // "Hello, world!"
  * ```
  */
 
+import { checkModelRequest } from '../model-harness/guard';
 import { randomUUID } from '../utils/uuid';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+import { defaultSpeechModel, speechModelName } from '../ai/chat-audio';
+import { speakWithElevenLabs, speakWithOpenAI, transcribeWithOpenAI, type AudioConnection } from '../ai/speech';
+import { saveFile } from './features/media-input';
 
 /**
  * Supported audio providers
  */
 export type AudioProvider = 'openai' | 'elevenlabs' | 'google' | 'deepgram' | 'groq';
+const PROVIDERS: readonly string[] = ['openai', 'elevenlabs', 'google', 'deepgram', 'groq'];
+const isProvider = (name: string | undefined): name is AudioProvider => !!name && PROVIDERS.includes(name);
 
 /**
  * Voice options by provider
@@ -79,16 +86,24 @@ export interface AudioAgentConfig {
     name?: string;
     /** Audio provider (default: 'openai') */
     provider?: AudioProvider;
-    /** Voice to use for TTS */
+    /** Voice to use for TTS (default: 'alloy' on OpenAI, the provider's own elsewhere) */
     voice?: string;
-    /** TTS model to use (provider-specific) */
+    /** Speech or transcription model. A name such as 'elevenlabs/eleven_v4' also chooses the provider */
     model?: string;
+    /** Same as `model` */
+    llm?: string;
     /** Audio output format */
     format?: AudioFormat;
     /** Speed multiplier for TTS (0.25 to 4.0) */
     speed?: number;
     /** Language for transcription */
     language?: string;
+    /** The same settings and a few more in one object, as in Python. The options above win */
+    audio?: boolean | AudioConfig;
+    /** API key (default: the provider's environment variable) */
+    apiKey?: string;
+    /** Address of the API (default for OpenAI: `OPENAI_BASE_URL`) */
+    baseURL?: string;
     /** Enable verbose logging */
     verbose?: boolean;
 }
@@ -105,17 +120,25 @@ export interface SpeakOptions {
     format?: AudioFormat;
     /** Override speed for this call */
     speed?: number;
+    /** Also save the speech to this file */
+    output?: string;
 }
 
 /**
  * Options for transcribe method
  */
 export interface TranscribeOptions {
+    /** Transcription model for this call */
+    model?: string;
     /** Language hint for transcription */
     language?: string;
-    /** Include word-level timestamps */
+    /** Names and context that help the model (OpenAI and compatible servers) */
+    prompt?: string;
+    /** Sampling temperature (OpenAI and compatible servers; gpt-transcribe takes none) */
+    temperature?: number;
+    /** Include word-level timestamps, or fail if the provider returns none (OpenAI: uses whisper-1, off from February 26, 2027) */
     timestamps?: boolean;
-    /** Return detailed segments */
+    /** Return detailed segments (OpenAI: uses whisper-1 too) */
     segments?: boolean;
 }
 
@@ -123,8 +146,8 @@ export interface TranscribeOptions {
  * Result from speak method
  */
 export interface SpeakResult {
-    /** Audio data as Buffer or ArrayBuffer */
-    audio: Buffer | ArrayBuffer;
+    /** Audio data */
+    audio: Buffer;
     /** Duration in seconds (if available) */
     duration?: number;
     /** Audio format */
@@ -147,46 +170,53 @@ export interface TranscribeResult {
     segments?: Array<{ text: string; start: number; end: number }>;
 }
 
+/** Whether a model name is of one that listens, not one that speaks. */
+const LISTENS = /transcribe|whisper|scribe|^nova-/;
+
 /**
  * AudioAgent - Speech synthesis and transcription
  */
 export class AudioAgent {
     readonly id: string;
     readonly name: string;
-    private config: Required<Omit<AudioAgentConfig, 'name'>>;
+    private config: Required<Omit<AudioAgentConfig, 'name' | 'language' | 'voice' | 'llm' | 'audio' | 'apiKey' | 'baseURL'>>
+        & { language?: string; voice?: string; temperature?: number };
+    private readonly connection!: AudioConnection;
+    private readonly listener?: string;
 
     constructor(config: AudioAgentConfig = {}) {
+        const audio = typeof config.audio === 'object' ? config.audio : {};
+        const chosen = config.model ?? config.llm;
+        const [, prefix, rest] = /^(\w+)\/(.+)$/.exec(chosen ?? '') ?? [];
+        const provider = config.provider ?? (isProvider(prefix) ? prefix : 'openai');
+        // OpenAI's prefix stays: other servers with its API can need it.
+        const model = prefix === provider && provider !== 'openai' ? rest : chosen;
+        const listens = !!model && LISTENS.test(model);
+
+        const own = connectionOf(config);
+        const more = connectionOf(audio);
         this.id = randomUUID();
         this.name = config.name ?? `AudioAgent_${randomUUID().slice(0, 8)}`;
+        setHidden(this, {
+            connection: {
+                apiKey: own.apiKey ?? more.apiKey,
+                baseURL: own.baseURL ?? more.baseURL,
+                timeout: audio.timeout,
+            },
+        });
+        this.listener = listens ? model : undefined;
         this.config = {
-            provider: config.provider ?? 'openai',
-            voice: config.voice ?? 'alloy',
-            model: config.model ?? this.getDefaultModel(config.provider ?? 'openai'),
-            format: config.format ?? 'mp3',
-            speed: config.speed ?? 1.0,
-            language: config.language ?? 'en',
+            provider,
+            voice: config.voice ?? audio.voice ?? (provider === 'openai' ? 'alloy' : undefined),
+            // Empty: the provider's own default.
+            model: model && !listens ? model : provider === 'openai' ? defaultSpeechModel(this.connection.baseURL) : '',
+            format: config.format ?? audio.responseFormat ?? 'mp3',
+            speed: config.speed ?? audio.speed ?? 1.0,
+            // No default: a wrong hint makes speech in other languages come out wrong.
+            language: config.language ?? audio.language,
+            temperature: audio.temperature,
             verbose: config.verbose ?? false,
         };
-    }
-
-    /**
-     * Get default TTS model for provider
-     */
-    private getDefaultModel(provider: AudioProvider): string {
-        switch (provider) {
-            case 'openai':
-                return 'tts-1';
-            case 'elevenlabs':
-                return 'eleven_multilingual_v2';
-            case 'google':
-                return 'text-to-speech';
-            case 'deepgram':
-                return 'aura-asteria-en';
-            case 'groq':
-                return 'whisper-large-v3';
-            default:
-                return 'tts-1';
-        }
     }
 
     /**
@@ -198,78 +228,46 @@ export class AudioAgent {
      * 
      * @example
      * ```typescript
-     * const result = await agent.speak('Hello, world!');
-     * fs.writeFileSync('output.mp3', result.audio);
+     * const { audio } = await agent.speak('Hello, world!');
+     * fs.writeFileSync('output.mp3', audio);
+     *
+     * await agent.speak('Hello, world!', { output: 'output.mp3' }); // the same
      * ```
      */
     async speak(text: string, options?: SpeakOptions): Promise<SpeakResult> {
-        const voice = options?.voice ?? this.config.voice;
-        const model = options?.model ?? this.config.model;
-        const speed = options?.speed ?? this.config.speed;
+        const { provider } = this.config;
+        const chosen = options?.model ?? this.config.model;
+        const model = provider === 'openai' ? speechModelName(chosen, this.connection.baseURL) : chosen;
+        const request = {
+            ...this.connection,
+            model: `${provider}/${model}`,
+            text,
+            voice: options?.voice ?? this.config.voice,
+            speed: options?.speed ?? this.config.speed,
+            format: options?.format ?? this.config.format,
+        };
 
         if (this.config.verbose) {
-            console.log(`[AudioAgent] Speaking with ${this.config.provider}/${model}, voice: ${voice}`);
+            console.log(`[AudioAgent] Speaking with ${provider}/${model || 'default'}, voice: ${request.voice ?? 'default'}`);
         }
+        checkModelRequest(request.model);
 
-        try {
-            // Lazy import AI SDK
-            const { experimental_generateSpeech: generateSpeech } = await import('ai');
+        const { audio: bytes, format } = provider === 'openai' ? await speakWithOpenAI(model, request)
+            : provider === 'elevenlabs' ? await speakWithElevenLabs(model, request)
+            : await (await import('../ai/audio-providers')).speakWithVendor(provider, model, request);
+        if (options?.output) await saveFile(options.output, bytes);
 
-            // Get provider-specific speech model
-            const speechModel = await this.getSpeechModel(model, voice);
-
-            const result = await generateSpeech({
-                model: speechModel,
-                text,
-                voice,
-                // Note: speed is provider-specific, may not be supported by all
-            });
-
-            // Handle both Buffer and audio file object types
-            const audioData = result.audio instanceof Buffer
-                ? result.audio
-                : ((result.audio as any).arrayBuffer
-                    ? await (result.audio as any).arrayBuffer()
-                    : result.audio);
-
-            return {
-                audio: audioData as Buffer,
-                format: this.config.format,
-                duration: (result as any).duration, // If available
-            };
-        } catch (error: any) {
-            // Check for common issues
-            if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
-            }
-            throw error;
-        }
+        return { audio: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), format };
     }
 
     /**
-     * Get provider-specific speech model
+     * Speak into a file (Python: `say`)
+     *
+     * @returns The path of the file
      */
-    private async getSpeechModel(model: string, voice: string): Promise<any> {
-        switch (this.config.provider) {
-            case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
-                return openai.speech(model);
-            }
-            case 'elevenlabs': {
-                // @ts-ignore - optional dependency
-                const elevenlabsModule = await import('@ai-sdk/elevenlabs').catch(() => null);
-                if (!elevenlabsModule) throw new Error('Install @ai-sdk/elevenlabs for ElevenLabs support');
-                return elevenlabsModule.elevenlabs.speech(model);
-            }
-            case 'google': {
-                const { google } = await import('@ai-sdk/google');
-                return (google as any).speech?.(model) ?? google(model);
-            }
-            default:
-                throw new Error(`Provider ${this.config.provider} not supported for TTS`);
-        }
+    async say(text: string, output = 'output.mp3', options?: Omit<SpeakOptions, 'output'>): Promise<string> {
+        await this.speak(text, { ...options, output });
+        return output;
     }
 
     /**
@@ -295,93 +293,47 @@ export class AudioAgent {
         audioInput: string | Buffer | ArrayBuffer,
         options?: TranscribeOptions
     ): Promise<TranscribeResult> {
-        const language = options?.language ?? this.config.language;
+        const { provider } = this.config;
 
         if (this.config.verbose) {
-            console.log(`[AudioAgent] Transcribing with ${this.config.provider}`);
+            console.log(`[AudioAgent] Transcribing with ${provider}`);
         }
+        checkModelRequest(`${provider} transcription`);
 
-        try {
-            // Lazy import AI SDK
-            const { experimental_transcribe: transcribe } = await import('ai');
+        const model = options?.model ?? this.listener ?? '';
+        const request = {
+            ...this.connection,
+            model: `${provider}/${model}`,
+            language: options?.language ?? this.config.language,
+            prompt: options?.prompt,
+            temperature: options?.temperature ?? this.config.temperature,
+            wordTimestamps: options?.timestamps,
+            // Times come only with this one.
+            format: options?.segments ? 'verbose_json' as const : undefined,
+        };
+        const { audioBytes, readAudioFile } = await import('../ai/audio-input');
+        // A string is a link or a path here, never base64.
+        const audio = typeof audioInput === 'string' && !/^(https?|data):/i.test(audioInput)
+            ? await readAudioFile(audioInput)
+            : await audioBytes(audioInput);
+        const result = provider === 'openai'
+            ? await transcribeWithOpenAI(speechModelName(model, this.connection.baseURL), audio, request)
+            : await (await import('../ai/audio-providers')).transcribeWithVendor(provider, model, audio, request);
 
-            // Convert input to appropriate format
-            const audio = await this.prepareAudioInput(audioInput);
-
-            // Get provider-specific transcription model
-            const transcriptionModel = await this.getTranscriptionModel();
-
-            const result = await transcribe({
-                model: transcriptionModel,
-                audio,
-                // language, // If supported by provider
-            });
-
-            return {
-                text: result.text,
-                language: (result as any).language,
-                duration: (result as any).duration,
-                words: options?.timestamps ? (result as any).words : undefined,
-                segments: options?.segments ? (result as any).segments : undefined,
-            };
-        } catch (error: any) {
-            if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
-            }
-            throw error;
-        }
+        return {
+            text: result.text,
+            language: result.language,
+            duration: result.durationSeconds,
+            words: result.words,
+            segments: options?.segments
+                ? result.segments?.map(({ text, start, end }) => ({ text, start, end }))
+                : undefined,
+        };
     }
 
-    /**
-     * Prepare audio input for transcription
-     */
-    private async prepareAudioInput(input: string | Buffer | ArrayBuffer): Promise<any> {
-        if (typeof input === 'string') {
-            // Check if it's a URL
-            if (input.startsWith('http://') || input.startsWith('https://')) {
-                return { type: 'url', url: input };
-            }
-
-            // Assume it's a file path - load with fs
-            const fs = await import('fs').catch(() => null);
-            if (!fs) {
-                throw new Error('File loading requires Node.js fs module');
-            }
-
-            const buffer = fs.readFileSync(input);
-            return { type: 'buffer', data: buffer };
-        }
-
-        // Already a buffer
-        return { type: 'buffer', data: input };
-    }
-
-    /**
-     * Get provider-specific transcription model
-     */
-    private async getTranscriptionModel(): Promise<any> {
-        switch (this.config.provider) {
-            case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
-                return openai.transcription('gpt-transcribe');
-            }
-            case 'groq': {
-                // @ts-ignore - optional dependency
-                const groqModule = await import('@ai-sdk/groq').catch(() => null);
-                if (!groqModule) throw new Error('Install @ai-sdk/groq for Groq support');
-                return (groqModule.groq as any).transcription?.('whisper-large-v3') ?? groqModule.groq('whisper-large-v3');
-            }
-            case 'deepgram': {
-                // @ts-ignore - optional dependency
-                const deepgramModule = await import('@ai-sdk/deepgram').catch(() => null);
-                if (!deepgramModule) throw new Error('Install @ai-sdk/deepgram for Deepgram support');
-                return (deepgramModule.deepgram as any).transcription?.('nova-2') ?? deepgramModule.deepgram('nova-2');
-            }
-            default:
-                throw new Error(`Provider ${this.config.provider} not supported for transcription`);
-        }
+    /** Transcribe and return only the text (Python: `listen`) */
+    async listen(audioInput: string | Buffer | ArrayBuffer, options?: TranscribeOptions): Promise<string> {
+        return (await this.transcribe(audioInput, options)).text;
     }
 
     /**
@@ -390,9 +342,7 @@ export class AudioAgent {
      */
     async chat(input: string): Promise<string> {
         // If input looks like a file path, transcribe it
-        if (input.endsWith('.mp3') || input.endsWith('.wav') ||
-            input.endsWith('.m4a') || input.endsWith('.ogg') ||
-            input.startsWith('http')) {
+        if (/\.(mp3|wav|m4a|ogg|flac|webm|mp4|mpga|mpeg)$/i.test(input) || /^https?:\/\/\S+$/i.test(input)) {
             const result = await this.transcribe(input);
             return result.text;
         }

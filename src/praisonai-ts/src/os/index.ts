@@ -27,22 +27,22 @@
 
 // Config
 export {
-    AgentOSConfig,
-    AgentAppConfig,  // Silent alias
+    type AgentOSConfig,
+    type AgentAppConfig,  // Silent alias
     DEFAULT_AGENTOS_CONFIG,
     mergeConfig,
 } from './config';
 
 // Protocols
 export {
-    AgentOSProtocol,
-    AgentAppProtocol,  // Silent alias
+    type AgentOSProtocol,
+    type AgentAppProtocol,  // Silent alias
 } from './protocols';
 
 // Implementation
 export {
     AgentOS,
     AgentApp,  // Silent alias
-    AgentOSOptions,
-    AgentAppOptions,  // Silent alias
+    type AgentOSOptions,
+    type AgentAppOptions,  // Silent alias
 } from './agentos';

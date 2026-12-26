@@ -109,7 +109,7 @@ def test_streams_ending_out_of_order_leave_no_turn_marked_held():
     next(iter(sy), None)
     sx.close()  # x ends first, y second
     sy.close()
-    assert _held.get() == frozenset()  # a stale mark would let x skip its lock
+    assert not any(_held.get().values())  # a stale mark would let x skip its lock
 
 
 def test_a_stream_resumed_in_a_fresh_context_can_call_its_own_agent():

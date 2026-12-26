@@ -3,6 +3,8 @@
  * Minimizes tokens and latency with deterministic caching
  */
 
+import { cosineSimilarity } from '../../search/entries';
+
 export interface FastContextConfig {
   maxTokens?: number;
   cacheEnabled?: boolean;
@@ -310,7 +312,7 @@ export class FastContext {
       if (source.relevance !== undefined) continue; // Already scored
 
       const sourceEmbedding = await this.config.embeddingProvider.embed(source.content);
-      source.relevance = this.cosineSimilarity(queryEmbedding, sourceEmbedding);
+      source.relevance = cosineSimilarity(queryEmbedding, sourceEmbedding);
     }
   }
 
@@ -458,26 +460,6 @@ export class FastContext {
    */
   private estimateTokens(text: string): number {
     return Math.ceil(text.length / 4);
-  }
-
-  /**
-   * Cosine similarity
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
   }
 
   /**

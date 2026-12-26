@@ -9,7 +9,7 @@ import typer
 app = typer.Typer(help="Research and analysis")
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 def research_main(
     ctx: typer.Context,
     query: str = typer.Argument(None, help="Research query"),
@@ -22,7 +22,7 @@ def research_main(
     
     Examples:
         praisonai research "What are the latest AI trends?"
-        praisonai research --model gpt-4o "Analyze market data"
+        praisonai research --model gpt-5.6-sol "Analyze market data"
     """
     from praisonai_code._wrapper_bridge import run_wrapper_command
     

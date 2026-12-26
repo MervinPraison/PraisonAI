@@ -6,35 +6,35 @@ code must at least log at debug with ``exc_info=True``. When you convert
 blocks, lower CEILING to the new count.
 """
 
-import ast
-from pathlib import Path
+import pytest
 
-import praisonaiagents
+from tests import source_scan
 
 CEILING = 41  # T-08 PRs (#6600-#6630) + agent.py __init__ local descriptor (T-05 2c)
 
 
-def _silent_handlers():
-    root = Path(praisonaiagents.__file__).parent
-    found = []
-    for path in sorted(root.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                    and isinstance(node.body[0], ast.Pass)):
-                continue
-            t = node.type
-            names = ([t.id] if isinstance(t, ast.Name)
-                     else [e.id for e in t.elts if isinstance(e, ast.Name)] if isinstance(t, ast.Tuple)
-                     else [])
-            if t is None or {"Exception", "BaseException"} & set(names):
-                found.append(f"{path.relative_to(root).as_posix()}:{node.lineno}")
-    return found
-
-
 def test_silent_except_blocks_do_not_grow():
-    found = _silent_handlers()
+    found = source_scan.silent_handlers()
     assert len(found) <= CEILING, (
         f"{len(found)} silent 'except Exception: pass' blocks, ceiling {CEILING}. "
         "Log the error (logger.debug(..., exc_info=True)) instead of passing. "
         f"Newest candidates: {found[-5:]}"
     )
+
+
+def test_silent_handlers_finds_every_scope(tmp_path, monkeypatch):
+    (tmp_path / "planted.py").write_text(
+        "try: a()\nexcept Exception: pass\n"
+        "def outer():\n"
+        "    try: b()\n    except (KeyError, BaseException): pass\n"
+        "    def inner():\n"
+        "        try: c()\n        except: pass\n"
+        "        try: d()\n        except KeyError: pass\n"
+        "        try: e()\n        except Exception: log()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(source_scan, "PACKAGE", tmp_path)
+    expected = [("planted.py", "<module>", 2), ("planted.py", "outer", 5), ("planted.py", "inner", 8)]
+    assert source_scan.silent_handlers() == source_scan.silent_handlers("planted.py") == expected
+    with pytest.raises(FileNotFoundError):
+        source_scan.silent_handlers("moved.py")

@@ -28,28 +28,65 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
+import { Logger } from '../utils/logger';
 
 /**
- * Hook event types - matching Python HooksManager + industry standard additions
+ * The moments at which an {@link Agent} runs hooks.
+ *
+ * Every context holds `agent`, `agentName`, `agentId` (all the agent's name) and
+ * `sessionId`, and what is listed below. A handler may return the context, changed
+ * or not; one that returns nothing leaves the context as it is, with any change
+ * made to it. Returning `null` from an event marked "can block" stops the
+ * operation: a tool call is refused and the model is told so, anything else fails
+ * the run. From the other events `null` changes nothing.
+ *
+ * A handler that throws, or takes longer than its `timeout`, is skipped: a warning
+ * is logged and the operation goes on. One that guards something should stop it
+ * instead. Give it `blockOnFailure: true`, in the third argument of
+ * {@link HooksManager.register} or beside `handler` in an Agent's `hooks` list.
+ *
+ * One turn, in order:
+ *
+ * | Event | When | Context | A handler can |
+ * | --- | --- | --- | --- |
+ * | `run_started` | before anything else of a run | `prompt` | block |
+ * | `pre_user_prompt` | the prompt arrived; the changed one is also what is remembered | `prompt` | change `prompt`, block |
+ * | `agent_start` | the turn begins; a change is only sent, not remembered | `prompt`, `taskName`... | change `prompt`, block |
+ * | `pre_llm_call` | before each request to the model | `model`, `prompt` (the newest user message), `messages`, `temperature`, `tools` | change `prompt`, `messages`, `temperature` for this request, block |
+ * | `post_llm_call` | after each request, also a failed one | the same, and `response`, `toolCalls`, `usage`, `finishReason`, `durationMs`, or `error` | change `response` |
+ * | `pre_tool_call` | before each tool call, and before approval is asked | `toolName`, `name`, `args`, `callId` | change `args`, block |
+ * | `pre_mcp_tool_use` | the same, for a tool of an MCP server | the same | change `args`, block |
+ * | `pre_run_command` | the same, for `execute_command`, `run_command`, `bash`, `shell` | the same, and `command` | change `command` or `args`, block |
+ * | `pre_read_code` | the same, for `read_file`, `read_code` | the same, and `filePath` | change `filePath` or `args`, block |
+ * | `pre_write_code` | the same, for `write_file`, `edit_file`, `create_file`, `apply_patch`, `write_code` | the same, and `filePath`, `content` | change those or `args`, block |
+ * | `post_mcp_tool_use`, `post_run_command`, `post_read_code`, `post_write_code` | after such a call, also a failed one | as before it, and `result` or `error`, `durationMs` | change `result` |
+ * | `post_tool_call` | after each tool call that ran, also a failed one | `toolName`, `name`, `args`, `callId`, `result` or `error`, `durationMs` | change `result` |
+ * | `agent_complete` | the answer passed the guardrails and is about to be kept | `prompt`, `response`, `taskName`... | change `response` |
+ * | `post_user_prompt` | the prompt was answered | `prompt`, `response` | watch |
+ * | `run_completed` | the end of every run that started, also a failed or cancelled one | `prompt`, `status` (`completed`, `error`, `cancelled`), `response` or `error`, `durationMs` | watch |
+ *
+ * The file and command events go by the name of the tool (`readFile` counts as
+ * `read_file`, `acp_edit_file` as `edit_file`). Tokens that were already streamed cannot be
+ * taken back, so a changed `response` then only changes the answer that is
+ * returned and kept; use `stream: false` to change it before anyone sees it.
+ * With a managed `backend` or a `runtime` the tools and model calls run
+ * elsewhere: only the run, prompt and agent events fire.
  */
-export type HookEvent =
-    // Code operations (Python parity)
-    | 'pre_read_code' | 'post_read_code'
-    | 'pre_write_code' | 'post_write_code'
-    // Command operations (Python parity)
-    | 'pre_run_command' | 'post_run_command'
-    // Prompt operations (Python parity)
-    | 'pre_user_prompt' | 'post_user_prompt'
-    // MCP operations (Python parity)
-    | 'pre_mcp_tool_use' | 'post_mcp_tool_use'
-    // LLM operations (CrewAI/Agno parity)
-    | 'pre_llm_call' | 'post_llm_call'
-    // Tool operations (CrewAI/Agno parity)
-    | 'pre_tool_call' | 'post_tool_call'
-    // Agent lifecycle (Agno parity)
-    | 'agent_start' | 'agent_complete'
-    // Run lifecycle (Agno parity)
-    | 'run_started' | 'run_completed';
+export type HookEvent = typeof HOOK_EVENTS[number];
+
+/** Every {@link HookEvent}. */
+export const HOOK_EVENTS = [
+    'pre_read_code', 'post_read_code',
+    'pre_write_code', 'post_write_code',
+    'pre_run_command', 'post_run_command',
+    'pre_user_prompt', 'post_user_prompt',
+    'pre_mcp_tool_use', 'post_mcp_tool_use',
+    'pre_llm_call', 'post_llm_call',
+    'pre_tool_call', 'post_tool_call',
+    'agent_start', 'agent_complete',
+    'run_started', 'run_completed',
+] as const;
 
 /**
  * Hook handler function type
@@ -79,8 +116,12 @@ export interface HookConfig {
     enabled: boolean;
     priority: number;
     timeout: number;
+    /** Whether a failure of the handler blocks, at the events that can block (default: false). */
     blockOnFailure: boolean;
 }
+
+/** What {@link HooksManager.register} takes besides the event and its handler. */
+export type HookOptions = Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>>;
 
 /**
  * HooksManager configuration
@@ -96,23 +137,29 @@ export interface HooksManagerConfig {
     workspacePath?: string;
 }
 
+let hookCount = 0;
+
 /**
  * HooksManager - Central hook orchestration
  */
 export class HooksManager {
-    readonly id: string;
+    private _id?: string;
     private hooks: Map<HookEvent, HookConfig[]> = new Map();
     private config: Required<HooksManagerConfig>;
     private loaded: boolean = false;
 
     constructor(config: HooksManagerConfig = {}) {
-        this.id = randomUUID();
         this.config = {
             timeout: config.timeout ?? 30000,
             enabled: config.enabled ?? true,
             logging: config.logging ?? false,
-            workspacePath: config.workspacePath ?? process.cwd(),
+            workspacePath: config.workspacePath ?? globalThis.process?.cwd?.() ?? '', // A page and a Worker have no folder.
         };
+    }
+
+    /** Made when first read: Cloudflare Workers allow no random values where an agent at module level is made. */
+    get id(): string {
+        return this._id ??= randomUUID();
     }
 
     /**
@@ -121,10 +168,10 @@ export class HooksManager {
     register(
         event: HookEvent,
         handler: HookHandler,
-        options: Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>> = {}
+        options: HookOptions = {}
     ): string {
         const hookConfig: HookConfig = {
-            id: randomUUID(),
+            id: `hook-${++hookCount}`,
             event,
             handler,
             enabled: options.enabled ?? true,
@@ -192,14 +239,15 @@ export class HooksManager {
                     break;
                 }
 
-                if (result !== undefined) {
+                // `(ctx) => seen.push(ctx)` returns a number, which is no context.
+                if (typeof result === 'object' || (result !== undefined && typeof currentContext !== 'object')) {
                     currentContext = result as T;
                 }
 
                 this.log(`Hook ${hook.id} executed for ${event}`);
             } catch (error) {
                 const errorMsg = error instanceof Error ? error.message : String(error);
-                this.log(`Hook ${hook.id} failed: ${errorMsg}`, 'error');
+                void Logger.warnAlways(`A ${event} hook failed${hook.blockOnFailure ? '' : ' and was skipped'}: ${errorMsg}`);
 
                 if (hook.blockOnFailure) {
                     return {
@@ -236,7 +284,7 @@ export class HooksManager {
             return await Promise.race([
                 promise,
                 new Promise<T>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(`Hook timeout after ${timeout}ms`)), timeout);
+                    timer = setTimeout(() => reject(new Error(`Hook timeout after ${timeout}ms`)), timerDelay(timeout));
                 }),
             ]);
         } finally {
@@ -324,32 +372,30 @@ export class HooksManager {
     }
 
     /**
-     * Load hooks from JSON config file
+     * Load script hooks from a JSON file: `configPath`, else `.praisonai/hooks.json`
+     * or `.praison/hooks.json` in the workspace. Does nothing when there is none.
+     *
+     * ```json
+     * { "timeout": 30, "hooks": { "pre_run_command": "./check.sh",
+     *   "post_write_code": { "command": "./format.sh", "block_on_failure": false } } }
+     * ```
+     *
+     * Each command runs without a shell, in the workspace, with the context in
+     * `PRAISON_HOOK_CONTEXT` (JSON) and its simple fields in `PRAISON_HOOK_<NAME>`.
+     * With `block_on_failure` an exit code other than 0 blocks. Output starting with
+     * `MODIFIED:` replaces the command, prompt, content or response, or, when it is a
+     * JSON object, those fields of the context. Timeouts are in seconds, as in Python;
+     * in a `.praison/hooks.json` they stay in milliseconds.
      */
     async loadConfig(configPath?: string): Promise<void> {
-        try {
-            const fs = await import('fs').then(m => m.promises);
-            const path = await import('path');
-
-            const filePath = configPath ??
-                path.join(this.config.workspacePath, '.praison', 'hooks.json');
-
-            const content = await fs.readFile(filePath, 'utf-8');
-            const config = JSON.parse(content);
-
-            if (config.enabled !== undefined) {
-                this.config.enabled = config.enabled;
-            }
-            if (config.timeout !== undefined) {
-                this.config.timeout = config.timeout;
-            }
-
-            this.loaded = true;
-            this.log(`Loaded hooks config from ${filePath}`);
-        } catch {
-            // Config file not found or invalid - that's OK
-            this.loaded = true;
-        }
+        const { readHooksConfig } = await import('./script-hooks');
+        const config = await readHooksConfig(this.config.workspacePath, configPath);
+        this.loaded = true;
+        if (!config) return;
+        this.config.enabled = config.enabled ?? this.config.enabled;
+        this.config.timeout = config.timeout ?? this.config.timeout;
+        for (const { event, handler, ...options } of config.hooks) this.register(event, handler, options);
+        this.log(`Loaded ${config.hooks.length} hooks from ${config.path}`);
     }
 
     private log(message: string, level: 'info' | 'error' = 'info'): void {
@@ -362,6 +408,18 @@ export class HooksManager {
             }
         }
     }
+}
+
+/** Managers that every agent listens to, besides the one in its own `hooks` option. */
+export const sharedHooks: HooksManager[] = [];
+
+/** Let every agent run the hooks of `manager` too (plugins do). The function returned takes it out again. */
+export function shareHooks(manager: HooksManager): () => void {
+    if (!sharedHooks.includes(manager)) sharedHooks.push(manager);
+    return () => {
+        const at = sharedHooks.indexOf(manager);
+        if (at !== -1) sharedHooks.splice(at, 1);
+    };
 }
 
 /**

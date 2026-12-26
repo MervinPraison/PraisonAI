@@ -23,7 +23,8 @@
 
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
-import { ApprovalManager, getApprovalManager, type ApprovalHandler, type ToolApprovalRequest } from '../ai/tool-approval';
+import { stableStringify } from '../agent/features/autonomy';
+import { ApprovalManager, askInTurn, getApprovalManager, printable, type ApprovalHandler, type ToolApprovalRequest } from '../ai/tool-approval';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Logger } from '../utils/logger';
 
@@ -79,17 +80,7 @@ export interface ApprovalBackendDecision {
 }
 
 /** Fields accepted by {@link approvalRequest}. */
-export interface ApprovalRequestInit {
-  toolName: string;
-  arguments: Record<string, unknown>;
-  riskLevel: string;
-  agentName?: string | null;
-  sessionId?: string | null;
-  context?: Record<string, unknown>;
-  approvalId?: string;
-  authorizedReviewers?: string[] | null;
-  liveness?: (() => boolean) | null;
-}
+export type ApprovalRequestInit = ApprovalBackendRequest;
 
 /**
  * Build an {@link ApprovalBackendRequest} with the Python dataclass defaults
@@ -167,6 +158,8 @@ const FILE_TOOL_PREFIXES: Readonly<Record<string, string>> = {
 
 const COMMAND_KEYS = ['command', 'cmd', 'code', 'query'];
 const PATH_KEYS = ['file_path', 'path', 'filename', 'file', 'target', 'filepath', 'src'];
+/** More arguments that say where a file or shell tool acts. */
+const PLACE_KEYS = ['dst', 'dest', 'destination', 'new_path', 'cwd', 'workdir', 'working_dir', 'directory', 'env'];
 
 /**
  * Build a permission-store target for a tool call.
@@ -415,23 +408,27 @@ export class ConsoleBackend implements ApprovalBackend {
     const riskColor: AnsiName = RISK_COLORS[riskLevel] ?? 'white';
     const c = this.colors;
 
-    let toolInfo = `${paint('Function:', 'bold', c)} ${request.toolName}\n`;
-    toolInfo += `${paint('Risk Level:', 'bold', c)} ${paint(riskLevel.toUpperCase(), riskColor, c)}\n`;
+    let toolInfo = `${paint('Function:', 'bold', c)} ${printable(request.toolName)}\n`;
+    toolInfo += `${paint('Risk Level:', 'bold', c)} ${paint(printable(riskLevel.toUpperCase()), riskColor, c)}\n`;
     if (request.agentName) {
-      toolInfo += `${paint('Agent:', 'bold', c)} ${request.agentName}\n`;
+      toolInfo += `${paint('Agent:', 'bold', c)} ${printable(request.agentName)}\n`;
     }
 
     const diff = request.context?.diff;
     if (typeof diff === 'string' && diff) {
       toolInfo += `${paint('Diff:', 'bold', c)}\n`;
-      toolInfo += ConsoleBackend.renderDiffMarkup(diff, 40, c);
+      toolInfo += ConsoleBackend.renderDiffMarkup(printable(diff), 40, c);
     } else {
       toolInfo += `${paint('Arguments:', 'bold', c)}\n`;
       for (const [key, value] of Object.entries(request.arguments ?? {})) {
         let strValue = typeof value === 'string' ? value : JSON.stringify(value);
         if (strValue === undefined) strValue = String(value);
-        if (strValue.length > 100) strValue = strValue.slice(0, 97) + '...';
-        toolInfo += `  ${key}: ${strValue}\n`;
+        if (strValue.length > 100) {
+          const rest = strValue.slice(97);
+          strValue = `${strValue.slice(0, 97)}... [${rest.length} more characters${rest.length > 60 ? ', the last ones' : ''}: ${rest.slice(-60)}]`;
+        }
+        // On one line, so that a value cannot look like the next argument.
+        toolInfo += `  ${printable(key)}: ${printable(strValue).replace(/\n/g, '\\n')}\n`;
       }
     }
 
@@ -440,10 +437,12 @@ export class ConsoleBackend implements ApprovalBackend {
       `\n${rule}\n${paint('🔒 Tool Approval Required', 'bold', c)}\n${rule}\n` + `${toolInfo.trimEnd()}\n${rule}\n`;
 
     const suggested = suggestScopePattern(request);
-    const alwaysLabel = suggested ? `always (${suggested})` : 'always';
+    const alwaysLabel = suggested ? `always (${printable(suggested).replace(/\n/g, '\\n')})` : 'always';
+    // Such an approval does not look at the arguments.
+    const session = suggested.startsWith('tool:') ? 'this session, with any arguments' : 'this session';
     const question =
-      `${paint(`Allow ${request.toolName}?`, riskColor, c)}  ` +
-      `[o] once   [s] this session   [a] ${alwaysLabel}   [n] no   [d] deny & redirect\n` +
+      `${paint(`Allow ${printable(request.toolName)}?`, riskColor, c)}  ` +
+      `[o] once   [s] ${session}   [a] ${alwaysLabel}   [n] no   [d] deny & redirect\n` +
       `Choice [o/s/a/n/d] (n): `;
     return { panel, question, suggested };
   }
@@ -530,6 +529,10 @@ export class ConsoleBackend implements ApprovalBackend {
    * `[approved, scope, scopePattern, feedback]`.
    */
   async promptUser(request: ApprovalBackendRequest): Promise<ConsolePromptResult> {
+    return askInTurn(this.reader ?? this.input, () => this.askUser(request));
+  }
+
+  private async askUser(request: ApprovalBackendRequest): Promise<ConsolePromptResult> {
     const { panel, question, suggested } = this.buildPrompt(request);
     this.write(panel);
 
@@ -666,6 +669,8 @@ export class AgentApproval implements ApprovalBackend {
         'Deny anything that looks destructive, dangerous, or unauthorized. ' +
         'Approve safe read-only operations.',
       llm: this.llm,
+      // The files of the project must not have a say in what is approved.
+      rules: false,
     }) as unknown as ApproverAgentLike;
     return this.approverAgent;
   }
@@ -674,7 +679,7 @@ export class AgentApproval implements ApprovalBackend {
   protected buildPrompt(request: ApprovalBackendRequest): string {
     const entries = Object.entries(request.arguments ?? {});
     const argsStr = entries.length
-      ? entries.map(([k, v]) => `  ${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join('\n')
+      ? entries.map(([k, v]) => `  ${k}: ${typeof v === 'string' ? v.replace(/\r\n?|[\n\u2028\u2029]/g, '\\n') : JSON.stringify(v)}`).join('\n')
       : '  (none)';
     return (
       'Tool Approval Request:\n' +
@@ -703,7 +708,8 @@ export class AgentApproval implements ApprovalBackend {
 
       const text = String(response).trim();
       const upper = text.toUpperCase();
-      const approved = upper.includes('APPROVE') && !upper.includes('DENY');
+      // The answer itself has to be the approval: "I do not approve" also holds the word.
+      const approved = /^\W*((DECISION|ANSWER|VERDICT|RESPONSE)\W+)?APPROVED?\b(?!\s*\?)/.test(upper) && !/DENY|DENIED/.test(upper);
       return approvalDecision({
         approved,
         reason: `Agent ${approved ? 'approved' : 'denied'}: ${text.slice(0, 200)}`,
@@ -789,10 +795,30 @@ export class CallbackBackend implements ApprovalBackend {
 
 /** Options for {@link approvalHandlerFromBackend} / {@link setApprovalBackend}. */
 export interface BackendHandlerOptions {
-  /** Risk level stamped on requests coming from `ApprovalManager` (it carries none). Default "medium". */
+  /** Risk level stamped on every request. Default: what the tool says, else {@link defaultRiskLevel}. */
   riskLevel?: string;
-  /** Agent name stamped on requests. */
+  /** Agent name stamped on requests. Default: the agent whose call it is. */
   agentName?: string | null;
+}
+
+/** Python's `DEFAULT_DANGEROUS_TOOLS` (approval/registry.py), by risk. */
+const TOOL_RISKS: Readonly<Record<string, readonly string[]>> = {
+  critical: [
+    'execute_command', 'kill_process', 'execute_code', 'acp_execute_command', 'execute_code_with_tools',
+    'computer_click', 'computer_move', 'computer_type', 'computer_key', 'computer_scroll',
+  ],
+  high: [
+    'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file', 'copy_file',
+    'acp_create_file', 'acp_edit_file', 'acp_delete_file', 'execute_query',
+    'github_create_branch', 'github_commit_and_push', 'github_create_pull_request',
+    'send_email', 'reply_email', 'forward_email', 'send_draft', 'smtp_send_email', 'send_message',
+  ],
+  low: ['schedule_remove', 'schedule_pause', 'schedule_resume'],
+};
+
+/** How risky a tool is taken to be: as in Python for the tools it lists, else "medium". */
+export function defaultRiskLevel(toolName: string): string {
+  return Object.keys(TOOL_RISKS).find((level) => TOOL_RISKS[level].includes(toolName)) ?? 'medium';
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -804,7 +830,7 @@ export function toApprovalBackendRequest(
   request: ToolApprovalRequest,
   options: BackendHandlerOptions = {},
 ): ApprovalBackendRequest {
-  const { riskLevel = 'medium', agentName = null } = options;
+  const { riskLevel = request.riskLevel ?? defaultRiskLevel(request.toolName), agentName = request.agentName ?? null } = options;
   return approvalRequest({
     toolName: request.toolName,
     arguments: isPlainObject(request.input) ? request.input : { input: request.input },
@@ -821,10 +847,98 @@ export function toApprovalBackendRequest(
 
 /** Adapt an {@link ApprovalBackend} into an `ApprovalManager` handler. */
 export function approvalHandlerFromBackend(backend: ApprovalBackend, options: BackendHandlerOptions = {}): ApprovalHandler {
-  return async (request: ToolApprovalRequest): Promise<boolean> => {
-    const decision = await backend.requestApproval(toApprovalBackendRequest(request, options));
-    return decision.approved;
+  return backendHandler(() => ({ backend, options }));
+}
+
+/**
+ * Ask the backend, unless an earlier `session` or `always` approval covers the
+ * call. Such an approval holds for the agent it was given to, until the program
+ * ends: nothing is written to disk.
+ */
+function backendHandler(slot: () => BackendSlot): ApprovalHandler {
+  let remembered = new WeakMap<object, RememberedTarget[]>();
+  let answeredBy: ApprovalBackend | null = null;
+  // A tool that asks by itself knows its agent by name only.
+  const byName = new Map<string, object>();
+  const namedOwner = (name: string) => {
+    if (!byName.has(name)) byName.set(name, {});
+    return byName.get(name)!;
   };
+  return async (request, context) => {
+    const { backend, options } = slot();
+    if (!backend) return false;
+    const asked = toApprovalBackendRequest(request, options);
+    const target = buildPermissionTarget(asked.toolName, asked.arguments);
+    const rest = unnamedArguments(target, asked.arguments);
+    const owner = context?.owner ?? namedOwner(request.agentName ?? '');
+    // One backend's yes is not the next one's.
+    if (answeredBy !== backend) remembered = new WeakMap();
+    answeredBy = backend;
+    if (remembered.get(owner)?.some((entry) => entry.rest === rest && coversTarget(entry, target)
+      && (entry.args === undefined || entry.args === stableStringify(asked.arguments)))) return true;
+
+    const decision = await backend.requestApproval(asked);
+    const { approved, modifiedArgs, feedback, scope, scopePattern } = decision;
+    context?.onDetails?.({ modifiedArgs, feedback });
+    if (approved && !context?.onDetails && modifiedArgs && Object.keys(modifiedArgs).length > 0) {
+      void Logger.warnAlways(`Tool "${asked.toolName}" was refused: it was approved with other arguments, which this caller cannot take.`);
+      return false;
+    }
+    if (approved && (scope === 'session' || scope === 'always')) {
+      // What was approved is the call with the changed arguments, not the one asked about.
+      const args = modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs : asked.arguments;
+      const allowed = buildPermissionTarget(asked.toolName, args);
+      const pattern = scope === 'always' && scopePattern ? scopePattern : allowed;
+      const entry: RememberedTarget = { text: pattern, isPattern: pattern !== allowed, rest: unnamedArguments(allowed, args) };
+      // An entry does not name such a change, so it would also let through what was not approved.
+      if (!entry.isPattern && argumentsBeside(allowed, args) !== argumentsBeside(allowed, asked.arguments)) {
+        entry.args = stableStringify(args);
+      }
+      remembered.set(owner, [...(remembered.get(owner) ?? []), entry]);
+    }
+    return approved;
+  };
+}
+
+interface RememberedTarget {
+  text: string;
+  /** Whether `*` stands for anything. In an approved command it is only itself. */
+  isPattern: boolean;
+  /** The other arguments that say where the call acts. */
+  rest: string;
+  /** All arguments, when only a call with exactly these was approved. */
+  args?: string;
+}
+
+/** The arguments that no entry for `target` names, such as the text to write. */
+function argumentsBeside(target: string, args: Record<string, unknown>): string {
+  if (target.startsWith('tool:')) return stableStringify(args);
+  const named = new Set([...COMMAND_KEYS, ...PATH_KEYS, ...PLACE_KEYS]);
+  return stableStringify(Object.fromEntries(Object.entries(args).filter(([key]) => !named.has(key))));
+}
+
+/**
+ * The arguments that say where a file or shell tool acts and that `target` does
+ * not name: the folder of a command, the destination of a copy, a second path.
+ * An approval holds only while they stay the same.
+ */
+function unnamedArguments(target: string, args: Record<string, unknown>): string {
+  if (target.startsWith('tool:')) return ''; // It covers every call of the tool.
+  const named = target.slice(target.indexOf(':') + 1);
+  const keys = target.startsWith('bash:') ? COMMAND_KEYS : PATH_KEYS;
+  const first = keys.find((key) => typeof args[key] === 'string' && (args[key] as string).trim() === named);
+  const others = [...COMMAND_KEYS, ...PATH_KEYS, ...PLACE_KEYS].filter((key) => key !== first && args[key] !== undefined);
+  return JSON.stringify(others.map((key) => [key, args[key]]));
+}
+
+/** Whether an earlier approval covers `target`. A pattern never covers a second command. */
+function coversTarget({ text, isPattern }: RememberedTarget, target: string): boolean {
+  if (text === target) return true;
+  if (!isPattern || (target.startsWith('bash:') && SHELL_OPERATORS.some((op) => target.includes(op)))) return false;
+  // `write:src/*` is not meant for what `src/../` leads to.
+  if (!target.startsWith('bash:') && /(^|[:/\\])\.\.([/\\]|$)/.test(target)) return false;
+  const escaped = text.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(`^${escaped.join('.*')}$`, 's').test(target);
 }
 
 interface BackendSlot {
@@ -836,7 +950,7 @@ const backendSlots = new WeakMap<ApprovalManager, BackendSlot>();
 
 /**
  * Install `backend` as the approval backend of `manager` (default: the global
- * `ApprovalManager`). A single delegating handler is registered per manager
+ * `ApprovalManager`, which also answers for every agent made with `approval: true`). A single delegating handler is registered per manager
  * the first time; later calls swap the backend behind it. Passing `null`
  * detaches the backend (the handler then declines, so the manager's other
  * handlers or its event flow decide).
@@ -852,16 +966,22 @@ export function setApprovalBackend(
   manager: ApprovalManager = getApprovalManager(),
   options: BackendHandlerOptions = {},
 ): void {
+  // Such a backend would refuse every tool without a word: a failed handler counts as a refusal.
+  if (backend && typeof backend.requestApproval !== 'function') {
+    throw new TypeError(
+      `setApprovalBackend() needs an object with requestApproval(request), or null; got ${typeof backend}. ` +
+      'For a function, use new CallbackBackend((toolName, args) => true or false), or give it to ' +
+      'an ApprovalManager with onApprovalRequest() and pass that manager as `approval`.'
+    );
+  }
+  // Read by agents made with `approval: true`, which must not import this module.
+  manager.hasBackend = Boolean(backend);
   let slot = backendSlots.get(manager);
   if (!slot) {
     slot = { backend, options };
     backendSlots.set(manager, slot);
     const current = slot;
-    manager.onApprovalRequest(async (request: ToolApprovalRequest) => {
-      if (!current.backend) return false;
-      const decision = await current.backend.requestApproval(toApprovalBackendRequest(request, current.options));
-      return decision.approved;
-    });
+    manager.onApprovalRequest(backendHandler(() => current));
     return;
   }
   slot.backend = backend;

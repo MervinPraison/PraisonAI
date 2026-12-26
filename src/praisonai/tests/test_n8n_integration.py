@@ -389,6 +389,35 @@ class TestN8nCLIIntegration:
         assert callable(preview)
 
 
+class TestN8nCommandErrors:
+    """The n8n commands turn an error into one line, a hint and exit code 1."""
+
+    @pytest.mark.parametrize("function, args, hint", [
+        ("export_from_n8n", ["pull", "abc", "out.yaml"], "Make sure n8n is running and accessible"),
+        ("preview_workflow", ["preview", "team.yaml"], "Make sure n8n is running. Start with: npx n8n start"),
+        ("sync_workflow", ["push", "team.yaml", "abc"], "Make sure n8n is running and accessible"),
+    ])
+    @pytest.mark.parametrize("error", [ConnectionError("refused"), ValueError("bad id")])
+    def test_error_text_and_exit_code(self, monkeypatch, tmp_path, function, args, hint, error):
+        import praisonai.n8n
+        from typer.testing import CliRunner
+        from praisonai.cli.commands.n8n import app
+
+        def fail(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(praisonai.n8n, function, fail)
+        monkeypatch.chdir(tmp_path)
+        Path("team.yaml").write_text("name: team\n")
+
+        result = CliRunner().invoke(app, args)
+
+        assert result.exit_code == 1
+        refused = isinstance(error, ConnectionError)
+        assert (f"Connection Error: {error}" if refused else f"Error: {error}") in result.output
+        assert (f"💡 {hint}\n" in result.output) == refused
+
+
 class TestN8nWorkflowPatterns:
     """Tests for different workflow patterns."""
     

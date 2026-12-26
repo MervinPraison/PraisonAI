@@ -102,6 +102,12 @@ class TavilyTools:
             self._async_client = AsyncTavilyClient(api_key=api_key)
         return self._async_client, None
     
+    @staticmethod
+    def _search_options(include_domains, exclude_domains, time_range, **options) -> Dict[str, Any]:
+        """The search options, with only the filters that were given."""
+        filters = {"include_domains": include_domains, "exclude_domains": exclude_domains, "time_range": time_range}
+        return {**options, **{name: value for name, value in filters.items() if value}}
+    
     def search(
         self,
         query: str,
@@ -143,24 +149,18 @@ class TavilyTools:
             return {"error": error}
         
         try:
-            kwargs = {
-                "query": query,
-                "search_depth": search_depth,
-                "topic": topic,
-                "max_results": max_results,
-                "include_answer": include_answer,
-                "include_raw_content": include_raw_content,
-                "include_images": include_images,
-            }
-            
-            if include_domains:
-                kwargs["include_domains"] = include_domains
-            if exclude_domains:
-                kwargs["exclude_domains"] = exclude_domains
-            if time_range:
-                kwargs["time_range"] = time_range
-            
-            response = client.search(**kwargs)
+            response = client.search(**self._search_options(
+                query=query,
+                search_depth=search_depth,
+                topic=topic,
+                max_results=max_results,
+                include_answer=include_answer,
+                include_raw_content=include_raw_content,
+                include_images=include_images,
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
+                time_range=time_range,
+            ))
             return response
             
         except Exception as e:
@@ -326,24 +326,18 @@ class TavilyTools:
             return {"error": error}
         
         try:
-            kwargs = {
-                "query": query,
-                "search_depth": search_depth,
-                "topic": topic,
-                "max_results": max_results,
-                "include_answer": include_answer,
-                "include_raw_content": include_raw_content,
-                "include_images": include_images,
-            }
-            
-            if include_domains:
-                kwargs["include_domains"] = include_domains
-            if exclude_domains:
-                kwargs["exclude_domains"] = exclude_domains
-            if time_range:
-                kwargs["time_range"] = time_range
-            
-            response = await client.search(**kwargs)
+            response = await client.search(**self._search_options(
+                query=query,
+                search_depth=search_depth,
+                topic=topic,
+                max_results=max_results,
+                include_answer=include_answer,
+                include_raw_content=include_raw_content,
+                include_images=include_images,
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
+                time_range=time_range,
+            ))
             return response
             
         except Exception as e:

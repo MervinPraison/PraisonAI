@@ -5,6 +5,10 @@
  * Compatible with AI SDK v6's UIMessage format for seamless integration.
  */
 
+import { redactError } from '../observability/redact';
+import { randomUUID } from '../utils/uuid';
+import { publicText, toolErrorText } from '../utils/web-server';
+
 // ============================================================================
 // Core Types
 // ============================================================================
@@ -276,7 +280,7 @@ export async function convertToModelMessages(
  */
 export function convertToUIMessages(
   messages: ModelMessage[],
-  generateId: () => string = () => crypto.randomUUID()
+  generateId: () => string = () => randomUUID()
 ): UIMessage[] {
   const uiMessages: UIMessage[] = [];
 
@@ -369,7 +373,7 @@ export function createTextMessage(
   id?: string
 ): UIMessage {
   return {
-    id: id || crypto.randomUUID(),
+    id: id || randomUUID(),
     role,
     parts: [{ type: 'text', text, state: 'done' }],
   };
@@ -380,7 +384,7 @@ export function createTextMessage(
  */
 export function createSystemMessage(text: string, id?: string): UIMessage {
   return {
-    id: id || crypto.randomUUID(),
+    id: id || randomUUID(),
     role: 'system',
     parts: [{ type: 'text', text, state: 'done' }],
   };
@@ -430,71 +434,272 @@ export interface UIMessageStreamOptions {
   onFinish?: (messages: UIMessage[]) => void;
 }
 
+/** What the stream helpers below take. */
+export type UIMessageStreamSource =
+  /** `agent.stream()`, `agent.streamEvents()`, `team.streamEvents()`, `flow.streamEvents()`, or chunks already in the `useChat` format. */
+  | AsyncIterable<any>
+  /** The result of `streamText()`. */
+  | StreamTextLike;
+
+interface StreamTextLike {
+  textStream: AsyncIterable<string>;
+  toUIMessageStreamResponse?: (options?: any) => Response;
+  toDataStreamResponse?: (options?: any) => Response;
+  pipeUIMessageStreamToResponse?: (response: any, options?: any) => void;
+  pipeDataStreamToResponse?: (response: any, options?: any) => void;
+}
+
+export interface UIMessageStreamErrorOptions {
+  /**
+   * The text the visitor sees when the answer fails. The default is
+   * "An error occurred.", because an error message can hold private details;
+   * the error itself then goes to the server's console.
+   */
+  onError?: (error: unknown) => string;
+}
+
+function defaultErrorText(error: unknown): string {
+  const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
+  if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', redactError(error));
+  return 'An error occurred.';
+}
+
+/** Turns text and `AgentEvent`s into the chunks that `useChat` of ai 5 and later reads. */
+class UIMessageChunks {
+  private began = false;
+  private textId = 0;
+  private textOpen = false;
+  /** The current step has said something. */
+  private answered = false;
+  /** The current step has tool results, so more text belongs to the next one. */
+  private toolsDone = false;
+  /** Text that the agent may still withdraw: `useChat` cannot take text back. */
+  private held = '';
+  /** The source brings its own chunks. */
+  private foreign = false;
+
+  constructor(private readonly errorText: (error: unknown) => string) {}
+
+  /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
+  next(piece: any): object[] {
+    const event = typeof piece === 'string' ? { type: 'text', delta: piece } : piece;
+    // From a team or a flow: what each task or step writes is not the answer. That comes with `finish`.
+    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) return this.begin();
+    switch (event?.type) {
+      case 'text':
+        if (typeof event.delta !== 'string') break;
+        if (event.provisional) {
+          this.held += event.delta;
+          return this.begin();
+        }
+        return [...this.begin(), ...this.say(event.delta)];
+      case 'retry':
+        if (typeof event.text !== 'string') break;
+        this.held = '';
+        return this.begin();
+      case 'tool_call':
+        return [
+          ...this.begin(), ...this.release(), ...this.nextStep(), ...this.closeText(),
+          { type: 'tool-input-available', toolCallId: event.callId, toolName: event.name, input: event.args },
+        ];
+      case 'tool_result':
+        this.toolsDone = true;
+        return [event.ok
+          ? { type: 'tool-output-available', toolCallId: event.callId, output: event.output }
+          : { type: 'tool-output-error', toolCallId: event.callId, errorText: toolErrorText(event) }];
+      case 'finish': {
+        if (typeof event.text !== 'string') break;
+        // A team that stopped before it had an answer.
+        if (!event.text && event.result?.error) throw new Error(event.result.error);
+        // The final answer takes the place of the draft that was held.
+        if (event.text) this.held = '';
+        const said = [...this.begin(), ...this.release()];
+        // An answer that was not streamed arrives here.
+        return this.answered && !this.toolsDone ? said : [...said, ...this.say(event.text)];
+      }
+      case 'error':
+        if (typeof event.error !== 'object') break;
+        throw event.error;
+    }
+    this.foreign = true;
+    return [piece];
+  }
+
+  /** The closing chunks. None when the source brought its own chunks. */
+  end(): object[] {
+    if (!this.began) return [];
+    return [...this.release(), ...this.closeText(), { type: 'finish-step' }, { type: 'finish' }];
+  }
+
+  /** The last chunk of a failed answer, or `undefined` when the source brought its own chunks. */
+  fail(error: unknown): object | undefined {
+    return this.began || !this.foreign ? { type: 'error', errorText: this.errorText(error) } : undefined;
+  }
+
+  private begin(): object[] {
+    if (this.began) return [];
+    this.began = true;
+    return [{ type: 'start' }, { type: 'start-step' }];
+  }
+
+  private say(delta: string): object[] {
+    if (!delta) return [];
+    const chunks = this.nextStep();
+    if (!this.textOpen) chunks.push({ type: 'text-start', id: `text-${++this.textId}` });
+    this.textOpen = this.answered = true;
+    chunks.push({ type: 'text-delta', id: `text-${this.textId}`, delta });
+    return chunks;
+  }
+
+  private release(): object[] {
+    const text = this.held;
+    this.held = '';
+    return this.say(text);
+  }
+
+  private closeText(): object[] {
+    if (!this.textOpen) return [];
+    this.textOpen = false;
+    return [{ type: 'text-end', id: `text-${this.textId}` }];
+  }
+
+  /** `useChat` looks at the last step to tell whether tool results still need an answer. */
+  private nextStep(): object[] {
+    if (!this.toolsDone) return [];
+    this.toolsDone = this.answered = false;
+    return [...this.closeText(), { type: 'finish-step' }, { type: 'start-step' }];
+  }
+}
+
+const isIterable = (source: UIMessageStreamSource): source is AsyncIterable<any> => Symbol.asyncIterator in source;
+
+/** The server-sent events for `source`, and a way to stop it at once. */
+function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions) {
+  const pieces = (isIterable(source) ? source : source.textStream)[Symbol.asyncIterator]();
+  let stopped = false;
+  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText);
+  const event = (chunk: unknown) => `data: ${JSON.stringify(chunk)}\n\n`;
+  async function* events(): AsyncGenerator<string, void> {
+    try {
+      for await (const piece of { [Symbol.asyncIterator]: () => pieces }) {
+        const ready = chunks.next(piece);
+        if (ready.length > 0) yield ready.map(event).join('');
+      }
+      yield chunks.end().map(event).join('') + 'data: [DONE]\n\n';
+    } catch (error) {
+      if (stopped) return;
+      const failure = chunks.fail(error);
+      if (!failure) throw error;
+      yield `${event(failure)}data: [DONE]\n\n`;
+    }
+  }
+  return {
+    events: events(),
+    /** Asks the source itself: `return()` of `events` would wait for the next piece. */
+    stop: async () => {
+      stopped = true;
+      await pieces.return?.();
+    },
+  };
+}
+
+const UI_MESSAGE_STREAM_HEADERS = {
+  'Content-Type': 'text/event-stream',
+  // `no-transform` and `X-Accel-Buffering`: compression or a proxy would hold the answer back.
+  'Cache-Control': 'no-cache, no-transform',
+  'Connection': 'keep-alive',
+  'X-Accel-Buffering': 'no',
+  'x-vercel-ai-ui-message-stream': 'v1',
+};
+
 /**
- * Create a UI message stream response for Next.js route handlers.
+ * Create a response that `useChat` (ai 5 and later) reads, from an agent's
+ * stream or from the result of `streamText()`.
+ *
+ * `agent.streamEvents()` also shows tool calls and their results;
+ * `agent.stream()` only text. `team.streamEvents()` shows the tool calls of every
+ * member, then the answer of the team. Chunks that are already in the `useChat` format
+ * are sent as they are.
  * 
  * @example
  * ```typescript
  * // In app/api/chat/route.ts
  * export async function POST(req: Request) {
- *   const { messages } = await req.json();
- *   const result = await streamText({ model, messages });
- *   return toUIMessageStreamResponse(result);
+ *   const { prompt } = await req.json();
+ *   const agent = new Agent({ instructions: 'You are helpful' });
+ *   return toUIMessageStreamResponse(agent.streamEvents(prompt, { signal: req.signal }));
  * }
  * ```
  */
 export function toUIMessageStreamResponse(
-  stream: AsyncIterable<any>,
-  options?: {
+  stream: UIMessageStreamSource,
+  options?: UIMessageStreamErrorOptions & {
     headers?: Record<string, string>;
     status?: number;
   }
 ): Response {
+  if (!isIterable(stream)) {
+    // ai knows its own stream best. With ai 4 this is what the `useChat` of ai 4 reads.
+    const respond = stream.toUIMessageStreamResponse ?? stream.toDataStreamResponse;
+    if (respond) return respond.call(stream, { ...options, headers: { ...options?.headers } });
+  }
   const encoder = new TextEncoder();
-  
+  const { events, stop } = uiMessageEvents(stream, options);
+
   const readable = new ReadableStream({
-    async start(controller) {
+    async pull(controller) {
       try {
-        for await (const chunk of stream) {
-          const data = JSON.stringify(chunk);
-          controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-        }
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-        controller.close();
+        const { done, value } = await events.next();
+        if (done) controller.close();
+        else controller.enqueue(encoder.encode(value));
       } catch (error) {
         controller.error(error);
       }
     },
+    cancel: stop,
   });
 
   return new Response(readable, {
     status: options?.status || 200,
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      ...options?.headers,
-    },
+    headers: { ...UI_MESSAGE_STREAM_HEADERS, ...options?.headers },
   });
 }
 
 /**
- * Pipe UI message stream to a Node.js response.
+ * Send the same stream as {@link toUIMessageStreamResponse} to a Node.js response
+ * (Express, Fastify, Next.js pages).
  */
 export function pipeUIMessageStreamToResponse(
-  stream: AsyncIterable<any>,
-  response: { write: (chunk: string) => void; end: () => void }
+  stream: UIMessageStreamSource,
+  response: { write: (chunk: string) => void; end: () => void },
+  options?: UIMessageStreamErrorOptions
 ): void {
+  if (!isIterable(stream)) {
+    const pipe = stream.pipeUIMessageStreamToResponse ?? stream.pipeDataStreamToResponse;
+    if (pipe) return pipe.call(stream, response, { ...options });
+  }
+  const { events, stop } = uiMessageEvents(stream, options);
+  const res = response as Partial<import('http').ServerResponse>;
+  let gone = false;
+  res.on?.('close', () => {
+    gone = true;
+    stop().catch(() => {});
+  });
+  if (res.setHeader && !res.headersSent) {
+    for (const [name, value] of Object.entries(UI_MESSAGE_STREAM_HEADERS)) {
+      if (!res.hasHeader?.(name)) res.setHeader(name, value);
+    }
+  }
   (async () => {
     try {
-      for await (const chunk of stream) {
-        const data = JSON.stringify(chunk);
-        response.write(`data: ${data}\n\n`);
+      for await (const event of events) {
+        if (gone) return;
+        response.write(event);
       }
-      response.write('data: [DONE]\n\n');
       response.end();
     } catch (error) {
-      response.write(`data: ${JSON.stringify({ error: String(error) })}\n\n`);
+      if (gone) return;
+      response.write(`data: ${JSON.stringify({ error: publicText(error, String(error)) })}\n\n`);
       response.end();
     }
   })();

@@ -23,14 +23,14 @@ RETRY_DELAY = 1.0  # seconds
 
 from praisonaiagents.utils.resilience import retry_with_backoff
 
-def _search_once(query: str, max_results: int) -> List[Dict]:
-    """Run a single DuckDuckGo text search."""
+def _search_once(query: str, max_results: int, **options) -> List[Dict]:
+    """Run a single DuckDuckGo text search. ``options`` go to ``DDGS.text``."""
     from ddgs import DDGS
     results = []
     ddgs = DDGS()
     
     # Try text search (use positional 'query' for v8+ compatibility)
-    search_results = list(ddgs.text(query, max_results=max_results))
+    search_results = list(ddgs.text(query, max_results=max_results, **options))
     
     for result in search_results:
         results.append({
