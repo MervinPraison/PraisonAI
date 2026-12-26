@@ -10097,6 +10097,15 @@ class WebSocketGateway:
         # retry stays degraded (it can recover without a restart), and
         # with no supervised channels at all (standalone gateway) neither
         # tier fills, so readiness is preserved.
+        #
+        # next_retry_at marks when a retry attempt starts, not when it
+        # finishes, and the transport stays down while that attempt
+        # connects -- promoting then would flap /ready between 200 and
+        # 503 on every reconnect. So a not-serving channel only counts
+        # as down once it has had a grace window to connect: the
+        # supervisor's max backoff (30s) past its retry time, or past
+        # gateway start for a first connect with no retry scheduled.
+        grace = 30.0
         statuses = self._channel_statuses()
         promoted = False
         if statuses and not any(
@@ -10104,11 +10113,12 @@ class WebSocketGateway:
         ):
             now = time.time()
             for name, status in statuses.items():
+                retry_at = status.next_retry_at or self._started_at or 0
                 if (
                     status.state == ChannelState.RUNNING
                     and getattr(self._channel_bots.get(name), "is_running", None)
                     is False
-                    and (status.next_retry_at or 0) <= now
+                    and retry_at + grace <= now
                 ):
                     entry = f"channel:{name}"
                     if entry in degraded:

@@ -446,6 +446,56 @@ def test_backoff_channel_stays_degraded_without_serving_channel():
     assert degraded == ["channel:telegram"]
 
 
+def test_retry_attempt_in_progress_stays_degraded():
+    """next_retry_at is when the attempt starts, not when it finishes:
+    while the only channel reconnects, /ready must not flap to 503."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING, next_retry_at=time.time() - 5
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:telegram"]
+
+
+def test_stuck_retry_attempt_is_not_ready():
+    """A retry attempt still not serving long past its start is down."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING, next_retry_at=time.time() - 120
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:telegram", "all-channels-down"]
+    assert degraded == []
+
+
+def test_first_connect_within_grace_stays_degraded():
+    """Initial connect right after gateway start is not a hard failure."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._started_at = time.time()
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:telegram"]
+
+
 if __name__ == "__main__":
     # Delegate to pytest so direct execution runs every test in this
     # file -- fixtures and parametrized cases included -- instead of
