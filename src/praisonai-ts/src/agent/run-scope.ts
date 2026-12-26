@@ -86,6 +86,8 @@ export function runStepOf(options: object | undefined): RunStep | undefined {
 export interface RunMark {
   /** Prints nothing, whatever the agent's `output` is. */
   silent?: boolean;
+  /** Nobody looks at the answer before it is whole. */
+  whole?: boolean;
   /** Receives what the run does. */
   log?: RunLog;
   /** Receives what is noted about each turn, also without a `log`. */

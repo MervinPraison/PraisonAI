@@ -239,6 +239,10 @@ export function isUnverifiedStreamError(err: unknown): boolean {
     return false;
 }
 
+/** Whether a server refused a request because it wants to be asked without `stream`, as some do for an answer with a schema. */
+const refusesToStream = (err: any): boolean =>
+    (err?.status === 400 || err?.status === 422) && /stream/i.test(`${JSON.stringify(err.error ?? '')} ${err.message}`);
+
 export async function warnUnverifiedStreamFallback(model: string, warned: Set<string>): Promise<void> {
     if (warned.has(model)) return;
     warned.add(model);
@@ -345,6 +349,8 @@ export class OpenAIService {
     }
 
     private uncountedWarned = false;
+    /** The server has refused to stream an answer that has a schema. */
+    private structuredOnlyWhole = false;
 
     /** Open a chat stream, asking for its usage only when a budget or a trace needs it. */
     private async createChatStream(client: ChatClient, params: any, signal?: AbortSignal): Promise<any> {
@@ -398,8 +404,8 @@ export class OpenAIService {
         const client = await this.getClient();
         let format = call.responseFormat;
         let wrapped = false;
-        // Text that is shown as it comes cannot be unwrapped. An agent does not stream a structured answer.
-        if (format?.type === 'json_schema' && !onToken) {
+        // The pieces of a streamed answer still have the wrapper around them; the answer that is returned has not.
+        if (format?.type === 'json_schema') {
             const root = withObjectRoot(format.json_schema.schema);
             ({ wrapped } = root);
             if (wrapped) format = { ...format, json_schema: { ...format.json_schema, schema: root.schema } };
@@ -413,15 +419,19 @@ export class OpenAIService {
             ...(format ? { response_format: format } : {})
         };
 
-        if (onToken) {
+        if (onToken && !(format && this.structuredOnlyWhole)) {
             let stream: AsyncIterable<any> | undefined;
             try {
                 stream = await this.createChatStream(client, params, signal);
             } catch (error) {
-                if (!isUnverifiedStreamError(error)) throw error;
-                await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                if (isUnverifiedStreamError(error)) await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                else if (format && refusesToStream(error)) this.structuredOnlyWhole = true;
+                else throw error;
             }
-            if (stream) return this.readStream(stream, call);
+            if (stream) {
+                const answer = await this.readStream(stream, call);
+                return wrapped ? { ...answer, content: unwrappedText(answer.content) } : answer;
+            }
         }
 
         const completion = await createChat(client, onToken ? { ...params, stream: false } : params, { signal, maxRetries: this.options.maxRetries });
@@ -445,8 +455,9 @@ export class OpenAIService {
     }
 
     /** The answer of a stream, once it is finished; rejects if the stream stops before that. */
-    private async readStream(stream: AsyncIterable<any>, { signal, onToken, onToolCall, onFinish, onUsage }: ChatCall): Promise<LLMResponse> {
+    private async readStream(stream: AsyncIterable<any>, { signal, onToken, onToolCall, onFinish, onUsage, responseFormat }: ChatCall): Promise<LLMResponse> {
         let content = '';
+        let refused = false;
         let finishReason: string | undefined;
         // A server may repeat the usage as it grows: the last one is the call's.
         let usage: unknown;
@@ -454,7 +465,9 @@ export class OpenAIService {
         await readUntilFinished(stream, (chunk) => {
             usage = chunk.usage ?? usage;
             const choice = chunk.choices?.[0];
-            const finished = choice?.finish_reason;
+            refused ||= Boolean(choice?.delta?.refusal);
+            // As in `ask()`: words of refusal are no answer that a schema can check.
+            const finished = choice?.finish_reason && (refused && responseFormat ? 'content_filter' : choice.finish_reason);
             if (finished) {
                 finishReason = finished;
                 this.reportFinish(finished, onFinish);

@@ -31,7 +31,7 @@ export type TeamEvent =
   /** The task starts. */
   | ({ type: 'task_start' } & TeamEventSource)
   /** What the agent says or does while it works on the task. */
-  | (Exclude<AgentEvent, { type: 'finish' | 'error' }> & TeamEventSource)
+  | (Exclude<AgentEvent, { type: 'partial' | 'finish' | 'error' }> & TeamEventSource)
   /** The answer so far was not accepted and is written again: drop the text of this task. */
   | ({ type: 'task_retry'; attempt: number; reason: string } & TeamEventSource)
   /** The task has ended. `text` is its whole answer, and `value` the checked one of a task with a schema. */
@@ -175,7 +175,7 @@ export async function startMember(
       previousResult,
       emit && ((delta) => emit({ type: 'text', delta, ...mark, ...source })),
       link?.signal ?? run.signal,
-      emit && ((event) => { if (event.type !== 'finish' && event.type !== 'error') emit({ ...event, ...source }); }),
+      emit && ((event) => { if (event.type !== 'partial' && event.type !== 'finish' && event.type !== 'error') emit({ ...event, ...source }); }),
       options,
     );
   } finally {

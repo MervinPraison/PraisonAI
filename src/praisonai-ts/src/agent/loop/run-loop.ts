@@ -10,7 +10,7 @@ import { stopReasonFor } from '../finish-reason';
 import type { StopReason } from '../simple';
 import type { LoopMessage, LoopToolCall, ModelPort, ModelReply, ModelRequest } from './types';
 
-export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken'> {
+export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken' | 'watchObject'> {
   port: ModelPort;
   /** What the model is asked with. In a run with tools, each reply and each tool result is added to it. */
   messages: LoopMessage[];
@@ -35,7 +35,7 @@ export interface LoopEnd extends Omit<ModelReply, 'toolCalls'> {
 }
 
 export async function runLoop(run: LoopInput): Promise<LoopEnd> {
-  const { port, messages, tools, schema, temperature, signal, onToken } = run;
+  const { port, messages, tools, schema, temperature, signal, onToken, watchObject } = run;
 
   const ask = async (request: ModelRequest): Promise<ModelReply> => {
     if (signal?.aborted) throw cancelledOr(undefined, signal);
@@ -66,7 +66,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
       toolChoice: roundToolChoice(run.toolChoice, round, wrapUp),
       onToken,
       wrapUp: Boolean(wrapUp),
-    } : { messages, schema, onToken });
+    } : { messages, schema, onToken, watchObject });
 
     const calls = tools && !wrapUp && reply.toolCalls?.length ? reply.toolCalls : undefined;
     if (tools) messages.push({ role: 'assistant', content: reply.text, tool_calls: calls });
@@ -77,7 +77,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     }
 
     // Providers refuse tools and a schema in one request, so the schema gets a request of its own.
-    const answer = tools && schema ? await ask({ messages, schema }) : reply;
+    const answer = tools && schema ? await ask({ messages, schema, watchObject }) : reply;
     const { text, finishReason, fits, decoded } = answer;
     return wrapUp
       ? { ...answerAtLimit(answer, messages), atLimit: true, finishReason, fits, decoded }

@@ -95,7 +95,7 @@ export function responseFormat(schema: Record<string, any>, name: string): Respo
 /** `schemaName` names the schema of a structured answer in the request. */
 export function servicePort(service: OpenAIService, schemaName = 'response'): ModelPort {
   return {
-    async ask({ messages: sent, tools, toolChoice, schema, temperature, signal, onToken, mayBeEmpty }) {
+    async ask({ messages: sent, tools, toolChoice, schema, temperature, signal, onToken, watchObject, mayBeEmpty }) {
       const messages = sent as any[];
       let finishReason: string | undefined;
       const onFinish = (reason: string) => { finishReason = reason; };
@@ -112,8 +112,9 @@ export function servicePort(service: OpenAIService, schemaName = 'response'): Mo
         return { text, finishReason };
       }
       const format = schema && responseFormat(schema, schemaName);
-      const { content, tool_calls: toolCalls, finishReason: reason } = onToken && !schema
-        ? await service.streamChatWithTools(messages, temperature, tools, onToken, toolChoice, undefined, signal)
+      const watch = schema ? await watchObject?.() : onToken;
+      const { content, tool_calls: toolCalls, finishReason: reason } = watch
+        ? await service.streamChatWithTools(messages, temperature, tools, watch, toolChoice, format, signal)
         : await service.generateChat(messages, temperature, tools, toolChoice, format, signal);
       // OpenAI takes the draft along with the schema. A server that has nothing to add to it leaves it as the answer.
       return { text: content || (schema && draftOf(sent)) || '', toolCalls, finishReason: reason };

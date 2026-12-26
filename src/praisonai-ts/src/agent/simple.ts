@@ -43,7 +43,7 @@ import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
 import { currentTurnSeed, registerScopedAgent, runMarkOf, runScopeOf, runStepOf, withRunMark, withRunStep, withTurnSeed } from './run-scope';
 import type { AgentAnswerEvent, AgentAnswerOptions, TypedOutput } from './loop/typed-output';
-import type { Infer, JsonSchema, Schema, Written } from '../tools/infer';
+import type { Infer, InputOf, JsonSchema, Schema, Written } from '../tools/infer';
 import type { TurnNotes } from './loop/record';
 import type { EndedRun } from './run-outcome';
 import type { AutonomyResult, RunAutonomousOptions, RunHost, RunInternals } from './autonomous-run';
@@ -326,7 +326,15 @@ export type AgentEvent =
    * identical to one that succeeded with one.
    */
   | { type: 'tool_result'; callId: string; name: string; ok: boolean; output: string }
-  /** The answer; `output` is its value when the call gave a schema as `output`. */
+  /**
+   * What the model has written so far of an answer to a schema in `output`, as data, for a form or a
+   * list that fills while it writes. It is NOT checked: fields may be missing, cut short or wrong, and the
+   * run can still fail. Only `output` of `finish` is the answer. Each one replaces the one before it: a
+   * second attempt begins again with less. Do not change it, its finished parts come back in the next one.
+   * Only OpenAI and compatible servers, with streaming on; other models give `finish` alone.
+   */
+  | { type: 'partial'; partial: unknown }
+  /** The answer; `output` is its checked value when the call gave a schema as `output`. */
   | { type: 'finish'; text: string; output?: unknown }
   | { type: 'error'; error: Error };
 
@@ -2338,9 +2346,9 @@ export class Agent {
   }
 
   /** The schema that the model is given for the answer of a call, and the one that the answer is checked against. */
-  private schemasOf(opts: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema'> {
+  private schemasOf(opts: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema' | 'watchObject'> {
     const typed = typedOutputOf(opts);
-    if (typed) return { outputSchema: typed.json, answerSchema: typed };
+    if (typed) return { outputSchema: typed.json, answerSchema: typed, watchObject: typed.watchObject };
     const outputSchema = opts.outputJson ?? (opts.outputPydantic ? toJsonSchema(opts.outputPydantic) : undefined) ?? this.outputSchema;
     // A zod schema that converted for `outputPydantic` still checks the answer itself.
     const answerSchema = !opts.outputJson && opts.outputPydantic && outputSchema && outputSchema !== this.outputSchema
@@ -2459,6 +2467,7 @@ export class Agent {
         temperature: turn.temperature,
         signal,
         onToken: turn.streaming ? onToken : undefined,
+        watchObject: turn.streaming ? turn.watchObject : undefined,
         roundsDone,
         maxRounds: this.maxIterations,
         repeats: turn.repeats,
@@ -2528,7 +2537,7 @@ export class Agent {
     const opts = given as AgentStreamOptions | undefined;
     let sawDelta = false;
     const structured = this.answersInSchema(opts);
-    const events = this.streamEvents(prompt, opts);
+    const events = this.streamEvents(prompt, givesSchema(opts) ? withRunMark(opts, { whole: true }) : opts);
     for await (const event of !structured && this.answersMayChange(opts) ? settledEvents(events) : events) {
       if (event.type === 'text') {
         if (structured) continue;
@@ -2575,8 +2584,19 @@ export class Agent {
    * ```
    */
   streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent>;
-  /** With a schema as `output`, the `finish` event also has the checked value, as `event.output`. */
-  streamEvents<TSchema extends Schema>(prompt: string, opts: AgentAnswerOptions<TSchema>): AsyncIterable<AgentAnswerEvent<Infer<TSchema>>>;
+  /**
+   * With a schema as `output`, the `finish` event also has the checked value, as `event.output`. Before
+   * it, `partial` events have what is written so far, as `event.partial`: nothing of that is checked.
+   *
+   * @example
+   * ```typescript
+   * for await (const event of agent.streamEvents('Plan a day in Paris', { output: Plan })) {
+   *   if (event.type === 'partial') show(event.partial.stops ?? []);  // still growing, not checked
+   *   if (event.type === 'finish') save(event.output);                // checked against the schema
+   * }
+   * ```
+   */
+  streamEvents<TSchema extends Schema>(prompt: string, opts: AgentAnswerOptions<TSchema>): AsyncIterable<AgentAnswerEvent<Infer<TSchema>, InputOf<TSchema>>>;
   streamEvents<TAnswer = unknown, TJson extends JsonSchema = JsonSchema>(prompt: string, opts: AgentAnswerOptions<TJson>): AsyncIterable<AgentAnswerEvent<Written<TAnswer>>>;
   streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent>;
   async *streamEvents(prompt: string, given?: AgentStreamOptions | AgentAnswerOptions<unknown>): AsyncIterable<AgentEvent> {
@@ -2612,8 +2632,18 @@ export class Agent {
       wake();
     };
 
+    // Of several that nobody has read yet, the last says it all: a slow reader gets fewer, not more to do.
+    const onPartial = (partial: unknown) => {
+      if (controller.signal.aborted) return;
+      if (queue[queue.length - 1]?.type === 'partial') queue.pop();
+      onEvent({ type: 'partial', partial });
+    };
+
     const run = this.savingFiles(async (): Promise<{ text: string; output?: unknown }> => {
-      if (givesSchema(opts)) opts = await readOutputSchema(opts!, this._templates);
+      if (givesSchema(opts)) {
+        opts = await readOutputSchema(opts!, this._templates);
+        if (!runMarkOf(opts)?.whole) (opts.output as unknown as TypedOutput).onPartial = onPartial;
+      }
       const text = await this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts);
       const typed = typedOutputOf(opts);
       return typed ? { text, output: await typed.read(text) } : { text };
