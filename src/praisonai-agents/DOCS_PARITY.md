@@ -21,19 +21,19 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 65 | 20506 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 725 |
-| ✅ Approval | 1 | 10 | 4909 |
+| ✅ Approval | 1 | 10 | 5041 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
 | ✅ Autonomy | 3 | 7 | 3158 |
 | ✅ Bots | 7 | 42 | 17530 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39328 |
+| ✅ CLI | 5 | 128 | 39488 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 4706 |
+| ✅ Code Execution | 2 | 14 | 4710 |
 | ✅ Conditions | 1 | 3 | 1444 |
 | ✅ Configuration | 3 | 8 | 3473 |
-| ✅ Context Management | 16 | 37 | 13881 |
+| ✅ Context Management | 16 | 37 | 13954 |
 | ✅ Deep Research | 8 | 2 | 582 |
 | ✅ Display | 6 | 3 | 866 |
 | ✅ Embeddings | 6 | 23 | 2082 |
@@ -45,13 +45,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 113 | 42632 |
 | ✅ Guardrails | 5 | 5 | 3100 |
-| ✅ Handoffs | 11 | 6 | 3113 |
+| ✅ Handoffs | 11 | 6 | 3216 |
 | ✅ Hooks | 2 | 9 | 5645 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5654 |
 | ✅ LLM | 3 | 19 | 7737 |
 | ✅ Loops | 4 | 5 | 1650 |
-| ✅ MCP | 1 | 71 | 18616 |
+| ✅ MCP | 1 | 71 | 18669 |
 | ✅ Memory | 6 | 17 | 6833 |
 | ✅ OCR | 2 | 1 | 239 |
 | ✅ Observability | 2 | 24 | 2944 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 2016 |
 | ✅ Plugins | 8 | 8 | 5191 |
 | ✅ Prompts | 2 | 9 | 2165 |
-| ✅ Providers | 1 | 52 | 8915 |
+| ✅ Providers | 1 | 52 | 8947 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 3131 |
 | ✅ Realtime | 2 | 5 | 709 |
@@ -70,18 +70,18 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3686 |
 | ✅ Security | 1 | 3 | 3418 |
-| ✅ Sessions | 4 | 20 | 8693 |
-| ✅ Skills | 6 | 15 | 5991 |
+| ✅ Sessions | 4 | 20 | 8704 |
+| ✅ Skills | 6 | 15 | 5995 |
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 136 | 45521 |
+| ✅ Tools | 13 | 136 | 45637 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 12 | 1774 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2908 |
-| ✅ Workflows | 5 | 22 | 10141 |
+| ✅ Workflows | 5 | 22 | 10210 |
 
 ## Documentation Without Features
 
