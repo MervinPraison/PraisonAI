@@ -90,6 +90,8 @@ export class GatewayApprovals implements ApprovalBackend {
   private readonly orphans = new Map<string, Orphan>();
   /** Those whose answer is being written. */
   private readonly answering = new Set<Orphan>();
+  /** Runs that go on already, until they ask again. */
+  private readonly goingOn = new Set<string>();
   /** Those that were closed here, which a list read a moment earlier still has. */
   private readonly closed = new Set<string>();
 
@@ -120,6 +122,7 @@ export class GatewayApprovals implements ApprovalBackend {
     for (const { timer } of this.orphans.values()) clearTimeout(timer);
     this.orphans.clear();
     this.closed.clear();
+    this.goingOn.clear();
     this.loaded?.stop();
     for (const { settle } of [...this.pending.values()]) void settle(refused('The gateway stopped.'), true);
     const kept = await saved;
@@ -155,6 +158,7 @@ export class GatewayApprovals implements ApprovalBackend {
   async suspended(error: RunSuspendedError, turn: SuspendedTurn): Promise<void> {
     const saved = await this.saved;
     const expiresAt = Date.now() + NO_LIMIT_MS;
+    this.goingOn.delete(turn.runId);
     for (const [id, request] of questionsOf(error, turn)) {
       if (this.orphans.has(id)) continue;
       await saved?.persist(id, request, turn, expiresAt, () => true);
@@ -300,13 +304,19 @@ export class GatewayApprovals implements ApprovalBackend {
       return false;
     }
     const { run } = one;
-    const waits = run && [...this.orphans.values(), ...this.answering].some((other) => other.run?.runId === run.runId);
+    const isOpen = () => [...this.orphans.values(), ...this.answering].some((other) => other.run?.runId === run?.runId);
+    // Another gateway may have the answer to the others.
+    if (recorded && run && isOpen() && this.saved) await this.look(this.saved, tell);
+    const waits = run && isOpen();
     const told = {
       ...(run ? {} : { orphaned: true as const }),
       message: one.orphaned ?? (waits ? 'The run goes on when its other questions are answered.' : 'The run goes on.'),
     };
     this.drop(one, recorded ? { status: 'resolved', ...told } : undefined);
-    if (recorded && run && !waits) this.waiting?.goOn(run);
+    if (recorded && run && !waits && !this.goingOn.has(run.runId)) {
+      this.goingOn.add(run.runId);
+      this.waiting?.goOn(run);
+    }
     return recorded && { ...told, allow_always: false };
   }
 

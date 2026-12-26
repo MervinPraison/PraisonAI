@@ -187,6 +187,20 @@ it('of two gateways that show the question one goes on', async () => {
   expect(paid).toEqual(answers.find(({ status }) => status === 200)!.body.approved ? [{ n: 5 }] : []);
 });
 
+it('goes on when each of two gateways has answered one question', async () => {
+  const agents = () => ({ shop: shop([[call('c1', 1), call('c2', 2)]]) });
+  const first = await serve({ agents: agents() });
+  await expect((await connect(first, 'mine')).client.send('Order it')).rejects.toThrow(WAITS);
+  await first.stop();
+  const both = [await serve({ agents: agents() }), await serve({ agents: agents() })];
+  for (const gateway of both) await until(async () => (await open(gateway)).length === 2);
+  const [one, two] = await open(both[0]);
+  expect((await answer(both[0], one.request_id, true)).body.message).toBe('The run goes on when its other questions are answered.');
+  expect(await answer(both[1], two.request_id, true)).toEqual(GOES_ON(two.request_id, true));
+  await until(async () => (await interrupted()).length === 0);
+  expect(paid).toEqual([{ n: 1 }, { n: 2 }]);
+});
+
 it.each([[true, 200, [{ n: 5 }]], [false, 404, []]])('when the yes was written and the process killed before the run went on: %s', async (approved, status, done) => {
   const first = await serve();
   await expect((await connect(first, 'mine')).client.send('Order it')).rejects.toThrow(WAITS);
