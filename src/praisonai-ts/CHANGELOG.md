@@ -117,6 +117,13 @@ What changed in each release of the `praisonai` npm package.
 - When a provider's filter, or the model, refuses and leaves no text, `lastStopReason` is `content_filtered`
   instead of `error`, as in Python. The call still rejects with the code `REFUSED`.
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ### Behaviour changes in 1.15.0
 
 - **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
