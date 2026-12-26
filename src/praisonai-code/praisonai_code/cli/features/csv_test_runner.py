@@ -488,7 +488,7 @@ class CSVTestRunner:
                 judge_score = judge_result.get("score")
                 judge_passed = judge_result.get("passed")
                 judge_reasoning = judge_result.get("reasoning", "")
-                assertions["judge"] = judge_passed if judge_passed is not None else True
+                assertions["judge"] = bool(judge_passed)  # no score is not a pass
                 harness.artifacts.judge_result = judge_result
             
             # Determine overall status
@@ -575,15 +575,16 @@ REASONING: [Your detailed reasoning]
 
 Be strict but fair. A score of 7+ means the response adequately meets the rubric criteria.""",
                 llm=model,
-                verbose=False,
             )
             
             # Get evaluation
             eval_response = judge_agent.chat("Please evaluate the response based on the rubric.")
             
             # Parse score from response
-            score = self._parse_judge_score(eval_response)
-            passed = score >= threshold if score is not None else None
+            score = self._parse_judge_score(eval_response or "")
+            if score is None:
+                raise ValueError(f"no score in the answer of the judge: {eval_response!r}")
+            passed = score >= threshold
             
             return {
                 "score": score,

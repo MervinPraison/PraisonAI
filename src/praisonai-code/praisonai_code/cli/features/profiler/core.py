@@ -223,7 +223,6 @@ class QueryProfiler:
             "name": "ProfilerAgent",
             "role": "Assistant",
             "goal": "Complete the task",
-            "verbose": False,
         }
         if model:
             agent_config["llm"] = model
