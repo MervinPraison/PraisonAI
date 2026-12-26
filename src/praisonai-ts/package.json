@@ -885,7 +885,9 @@
     "ora": "^5.4.1",
     "@airweave/sdk": "^0.9.62",
     "@mendable/firecrawl-js": "^4.38.0",
-    "bedrock-agentcore": "^0.4.3"
+    "bedrock-agentcore": "^0.4.3",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
