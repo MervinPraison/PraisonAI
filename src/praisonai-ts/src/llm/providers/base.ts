@@ -11,12 +11,13 @@ import type {
   StreamChunk,
   GenerateObjectOptions,
   GenerateObjectResult,
+  TokenUsage,
   Message,
   ToolDefinition,
 } from './types';
 import type { LLMError } from '../../errors-base';
 import { checkModelRequest } from '../../model-harness/guard';
-import { readObject, readStreamChunk, refusedError, untilFinished } from '../answer-outcome';
+import { readObject, readStreamChunk, refusedError, untilFinished, withUsage } from '../answer-outcome';
 import { checkHeaders, jsonOrText, nameModel, noAnswer, readJson, statusIn, toModelError, type AskedModel } from '../model-error';
 import { DEFAULT_MAX_RETRIES, withRetries } from '../retry';
 import { readEventData } from '../sse';
@@ -146,8 +147,8 @@ export abstract class BaseProvider implements LLMProvider {
     }
   }
 
-  /** The value of a structured answer, or the error that says why there is none. Of several, the last one that fits `schema`. */
-  protected async objectIn<T>(text: string, reason: GenerateTextResult['finishReason'], schema?: unknown): Promise<T> {
+  /** The value of a structured answer, or the error that says why there is none. Of several, the last one that fits `schema`. The error carries `usage`. */
+  protected async objectIn<T>(text: string, reason: GenerateTextResult['finishReason'], schema?: unknown, usage?: TokenUsage): Promise<T> {
     try {
       if (reason === 'content_filter') throw refusedError(text);
       if (schema && allJsonIn(text).length > 1) {
@@ -157,7 +158,7 @@ export abstract class BaseProvider implements LLMProvider {
       }
       return readObject<T>(text, reason === 'length');
     } catch (error) {
-      throw nameModel(error, this.asked);
+      throw withUsage(nameModel(error, this.asked), usage);
     }
   }
 

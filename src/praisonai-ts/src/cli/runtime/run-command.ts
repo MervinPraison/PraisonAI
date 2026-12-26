@@ -42,7 +42,7 @@ export function wrongValue({ command, subcommand, options }: ParsedArgs): string
   for (const [name, value] of Object.entries(options)) {
     const flag = flags.find((one) => one.name === name);
     const formats = name === 'output' ? flag?.enum : undefined;
-    if (value === true && flag && flag.type !== 'boolean') return `--${name} requires a value${formats ? `: ${formats.join(', ')}` : ''}`;
+    if (value === true && flag && flag.type !== 'boolean' && !flag.optionalValue) return `--${name} requires a value${formats ? `: ${formats.join(', ')}` : ''}`;
     if (formats && !formats.includes(value as string)) return `Unknown output format: ${value}. Use one of: ${formats.join(', ')}`;
   }
   return undefined;

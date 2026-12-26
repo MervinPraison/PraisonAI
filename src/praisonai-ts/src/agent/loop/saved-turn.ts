@@ -33,10 +33,11 @@ export async function openSavedTurn(db: DbAdapter, run: RecordedRun) {
      * own would come back with the next restore as if it still had to be answered.
      *
      * @param ids - gets the id of each row, when the messages are in memory too
+     * @param idOf - gives the id of a row that a resumed run writes again
      */
-    keep: async (messages: readonly object[], askedAt: number, answeredAt: number, ids?: Set<string>) => {
+    keep: async (messages: readonly object[], askedAt: number, answeredAt: number, ids?: Set<string>, idOf?: (at: number) => string) => {
       for (const [i, message] of messages.entries()) {
-        const id = randomUUID();
+        const id = idOf?.(i) ?? randomUUID();
         ids?.add(id);
         await save(id, i === messages.length - 1 ? answeredAt : askedAt + i, message);
       }
