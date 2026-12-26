@@ -156,6 +156,7 @@ What changed in each release of the `praisonai` npm package.
   when the gateway is healthy. `GATEWAY_AUTH_TOKEN` is sent to this machine only.
 - A second `praisonai-ts gateway start` on the same address names the process that has it. In a
   folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
+- The gateway client does so too.
 - `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
   changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
   conversations, and a running answer is finished by the agent that began it. The bot from
