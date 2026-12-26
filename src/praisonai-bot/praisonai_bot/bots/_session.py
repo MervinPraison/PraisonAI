@@ -393,6 +393,7 @@ class BotSessionManager:
         # Tells two bots of one platform apart in the shared inbound journal.
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
+        self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
@@ -3042,7 +3043,7 @@ class BotSessionManager:
         while (now := time.monotonic()) < deadline:
             if self.running_turns():
                 self._last_work = now
-            elif now - self._last_work >= _REPLY_GRACE_SECONDS:
+            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
                 break
             await asyncio.sleep(0.1)
         return self.running_turns()
@@ -3460,7 +3461,8 @@ class BotSessionManager:
             entry: Mirror entry dict to append to history
             
         Returns:
-            bool: True on success, False on failure
+            bool: True on success, or when the save has been started on the running
+            event loop; False on failure
         """
         import asyncio
         
@@ -3491,12 +3493,13 @@ class BotSessionManager:
                     self._save_history(user_id, history)
                 return True
                 
-            # There's an event loop - we need to coordinate with asyncio locks
-            # This is more complex but necessary for thread safety
-            future = asyncio.run_coroutine_threadsafe(
-                self._add_mirror_entry_async(user_id, entry), loop
-            )
-            return future.result(timeout=10.0)  # 10 second timeout
+            # Waiting here would stop the loop, and with it the save itself. The task
+            # takes the lock of the user as soon as the loop goes on, so the reply to
+            # the message waits for it.
+            task = loop.create_task(self._add_mirror_entry_async(user_id, entry))
+            self._mirror_tasks.add(task)  # the loop keeps only a weak reference
+            task.add_done_callback(self._mirror_tasks.discard)
+            return True
         
         try:
             return _sync_add_entry()
