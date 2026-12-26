@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
+sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 
 from praisonai_bot.gateway.server import WebSocketGateway
 from praisonai_bot.gateway.supervisor import ChannelState, ChannelStatus
@@ -205,18 +206,6 @@ def test_health_includes_channel_reason_and_last_inbound():
     assert "last_activity" in ch
 
 
-if __name__ == "__main__":
-    test_readiness_startup_pending_before_start()
-    test_readiness_ready_when_running()
-    test_readiness_draining_flag()
-    test_readiness_failed_channel()
-    test_paused_channel_does_not_block_readiness()
-    test_event_loop_responsive_true()
-    test_unhealthy_channels_lists_failed_only()
-    test_draining_does_not_report_startup_pending()
-    test_draining_reset_clears_ready_after_restart()
-    print("All readiness/liveness tests passed")
-
 
 def test_running_supervision_without_transport_is_not_serving():
     """RUNNING is set before transport start and kept through backoff.
@@ -257,3 +246,49 @@ def test_redact_readiness_hides_channel_names():
     )
     assert failing == ["channel", "all-channels-down"]
     assert degraded == ["channel"]
+
+
+def test_single_running_channel_without_transport_is_not_ready():
+    """Only channel RUNNING but transport down -> 503 tier, not ready.
+
+    Supervision marks RUNNING before the transport starts and keeps it
+    through recoverable-error backoff; with nothing serving, /ready
+    must not report 200 just because no channel is FAILED yet.
+    """
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:telegram", "all-channels-down"]
+    assert degraded == []
+
+
+def test_not_serving_channel_degraded_while_another_serves():
+    """A backoff channel stays visible as degraded, gateway keeps 200."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
+    gw._channel_bots["discord"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:discord"]
+
+
+if __name__ == "__main__":
+    # Discover every test in this file so direct execution can never
+    # silently skip tests added below (or above) the runner.
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            _fn()
+    print("All readiness/liveness tests passed")

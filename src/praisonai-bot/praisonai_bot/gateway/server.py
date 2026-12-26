@@ -9572,11 +9572,11 @@ class WebSocketGateway:
         """Return ``(failing, degraded)`` readiness tiers (issue #8521).
 
         ``failing`` (draining, startup-pending, event-loop, supervisor
-        uninspectable, or FAILED channels with none serving, plus
-        ``all-channels-down``) makes ``/ready`` return 503. ``degraded``
-        (a FAILED channel while another RUNNING channel serves, and
-        credential-unavailable/skipped channels from #3159/#3348) stays
-        visible to operators while the gateway keeps serving at 200, so
+        uninspectable, or FAILED / RUNNING-but-not-serving channels with
+        none serving, plus ``all-channels-down``) makes ``/ready`` return
+        503. ``degraded`` (a FAILED or not-serving channel while another
+        RUNNING channel serves, and credential-unavailable/skipped
+        channels from #3159/#3348) stays visible to operators while the gateway keeps serving at 200, so
         one reconnecting platform never pulls the whole gateway offline.
         """
         failing: List[str] = []
@@ -9592,6 +9592,7 @@ class WebSocketGateway:
         # between the failed and serving checks.
         statuses = self._channel_statuses()
         failed: List[str] = []
+        not_serving: List[str] = []
         credential_down: List[str] = []
         serving = False
         if statuses is None:
@@ -9602,18 +9603,27 @@ class WebSocketGateway:
             for name, status in statuses.items():
                 if status.state == ChannelState.FAILED:
                     failed.append(name)
-                elif status.state == ChannelState.RUNNING and self._channel_serving(name):
-                    serving = True
+                elif status.state == ChannelState.RUNNING:
+                    if self._channel_serving(name):
+                        serving = True
+                    else:
+                        not_serving.append(name)
                 elif status.state == ChannelState.CREDENTIAL_UNAVAILABLE:
                     credential_down.append(name)
 
-        if failed and serving:
-            degraded += [f"channel:{name}" for name in failed]
-        elif failed:
-            failing += [f"channel:{name}" for name in failed]
+        # A RUNNING channel whose transport never came up (or is in
+        # backoff) is as down as a FAILED one: hard failure when nothing
+        # serves, degraded while another channel carries traffic. With
+        # no supervised channels at all (standalone gateway) neither
+        # list fills, so readiness is preserved.
+        down = failed + not_serving
+        if down and serving:
+            degraded += [f"channel:{name}" for name in down]
+        elif down:
+            failing += [f"channel:{name}" for name in down]
             failing.append("all-channels-down")
 
-        seen = set(failed)
+        seen = set(down)
         for name in credential_down:
             if name not in seen:
                 degraded.append(f"channel:{name}")
