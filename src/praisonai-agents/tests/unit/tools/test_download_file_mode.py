@@ -272,8 +272,22 @@ def test_symlinked_destination_is_treated_as_new(tools, tmp_path, umask_022):
     assert real.read_text() == "old"
 
 
+def _acl_entries(blob):
+    entry = struct.Struct("<HHI")
+    return {(tag, uid): perm for tag, perm, uid in entry.iter_unpack(blob[4:])}
+
+
 def test_unreadable_destination_stays_private(tools, tmp_path, monkeypatch, umask_022):
     from praisonaiagents.tools import file_tools
+    # The directory grants uid 54321 rw by default, which the staging file
+    # inherits; keeping it 0600 must leave that entry masked.
+    any_id = 0xFFFFFFFF
+    try:
+        os.setxattr(str(tmp_path), "system.posix_acl_default", _acl_xattr(
+            [(0x01, 6, any_id), (0x02, 6, 54321), (0x04, 4, any_id),
+             (0x10, 6, any_id), (0x20, 0, any_id)]))
+    except (AttributeError, OSError):
+        pytest.skip("POSIX ACLs not supported here")
     target = tmp_path / "wo.txt"
     target.write_text("old")
     os.chmod(target, 0o200)
@@ -290,6 +304,11 @@ def test_unreadable_destination_stays_private(tools, tmp_path, monkeypatch, umas
     assert result["success"], result
     assert target.read_bytes() == b"hello"
     assert _mode(target) == 0o600
+    acl = _access_acl(target)
+    assert acl is not None
+    entries = _acl_entries(acl)
+    assert entries[(0x02, 54321)] == 6
+    assert entries[(0x10, any_id)] == 0
 
 
 def test_new_download_honours_default_acl(tools, tmp_path, umask_022):
