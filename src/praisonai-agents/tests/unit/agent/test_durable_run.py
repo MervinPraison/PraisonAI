@@ -165,6 +165,8 @@ async def test_async_fatal_tool_execution_error_is_terminal():
 
 
 def test_pending_call_reuses_stable_idempotency_key_after_resume():
+    from praisonaiagents import Agent
+
     journal = RunJournal(":memory:")
     journal.open_run("run-1", task="task")
     original = DurableRunContext(journal, "run-1", replaying=False)
@@ -176,13 +178,14 @@ def test_pending_call_reuses_stable_idempotency_key_after_resume():
 
     captured = {}
 
-    def charge(_name, _arguments, *, tool_call_id=None, idempotency_key=None):
-        captured["call_id"] = tool_call_id
+    def charge_card(amount: int, idempotency_key: str = "") -> str:
         captured["key"] = idempotency_key
         return "charged"
 
+    charge_card.restart_safe = True  # it drops a second call with the same key
+    agent = Agent(name="agent", instructions="test", tools=[charge_card])
     resumed = DurableRunContext(journal, "run-1", replaying=True)
-    result = resumed.wrap_sync(charge)(
+    result = resumed.wrap_sync(agent.execute_tool)(
         "charge_card", {"amount": 10}, tool_call_id="new-call"
     )
 
