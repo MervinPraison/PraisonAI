@@ -73,6 +73,6 @@ Use the shared helper for each concern; do not write a one-off check:
 | Server bind and token | `require_bind_token`, `token_matches` (`agent/launch_security.py`) |
 | A path from a model, a peer or a project file | `resolve_inside` (`tools/path_safety.py`) |
 | An outbound URL from a model or a peer | `safe_fetch`, `safe_stream` (`tools/url_safety.py`) |
-| Project folder settings, `.env` | `key_allowed`, `drop_project_trust_keys` (`config/trust.py`), `drop_project_env` |
-| MCP servers named in a project file | `mcp/trust.py` (`mcp.trusted_servers` in the user's config) |
+| Project folder settings, `.env` | `key_allowed`, `drop_project_trust_keys`, `check_file_*` (`config/trust.py`), `drop_project_env` |
+| MCP servers named in a project file | `mcp/trust.py` (`mcp.trusted_servers`) |
 | A tool with an outside effect | Declare that it needs approval; `tests/unit/approval/test_side_effect_tools_require_approval.py` lists every such tool |

@@ -407,6 +407,50 @@ async def test_stop_on_another_replica_ends_the_run(replicas, chat_id):
 
 
 @pytest.mark.asyncio
+async def test_stop_prefers_the_run_in_its_chat_on_any_replica(replicas, monkeypatch):
+    monkeypatch.setattr(_session, "_REMOTE_STOP_POLL_SECONDS", 0.1)
+    redis, a, b = replicas
+    c = BotSessionManager(platform="telegram", turn_lock_map=RedisTurnLock(redis))
+    a._session_scope = c._session_scope = "per_chat"
+    async with running(a, chat="-1008") as (other, other_turn), running(c, chat="-1007") as (agent, turn):
+        await asyncio.sleep(0.05)  # both runs dropped old requests; ``a`` reads first
+        handle_stop_command(b, "5", "-1007")
+        await asyncio.wait_for(asyncio.shield(turn), 5)
+        assert agent.stopped == "user_stop_command"
+        await asyncio.sleep(0.3)
+        assert not other_turn.done()
+        # No run in the named chat: the sender's other run is cancelled, as locally.
+        handle_stop_command(b, "5", "-1009")
+        await asyncio.wait_for(asyncio.shield(other_turn), 5)
+        assert other.stopped == "user_stop_command"
+
+
+@pytest.mark.asyncio
+async def test_stop_for_another_chat_stays_in_redis_for_the_replica_that_runs_it(replicas, monkeypatch):
+    """Not taken out and written again: a failed write would lose it."""
+    monkeypatch.setattr(_session, "_REMOTE_STOP_POLL_SECONDS", 0.1)
+    redis, a, b = replicas
+    async with running(a, chat="-1008") as (other, other_turn):
+        await asyncio.sleep(0.05)  # the run dropped old requests
+        handle_stop_command(b, "5", "-1009")
+        await until(lambda: stop_keys(redis))
+        sent = time.monotonic()
+
+        async def failing_set(*args, **kwargs):
+            raise RuntimeError("redis down")
+
+        monkeypatch.setattr(redis, "set", failing_set)
+        while time.monotonic() < sent + 0.15:  # one poll at least
+            assert stop_keys(redis)
+            await asyncio.sleep(0.005)
+        await asyncio.wait_for(asyncio.shield(other_turn), 5)
+        # Every other replica looked at least once before the run in another chat ends.
+        assert time.monotonic() - sent >= 0.2
+        assert other.stopped == "user_stop_command"
+    assert not stop_keys(redis)
+
+
+@pytest.mark.asyncio
 async def test_stop_from_before_the_run_does_not_end_it(replicas):
     redis, a, b = replicas
     assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS

@@ -208,7 +208,9 @@ def workflow_with_permissions(**settings: Any) -> Any:
     For files that ``YAMLWorkflowParser``, which applies them itself, does not read.
     """
     from praisonaiagents import AgentFlow
+    from praisonaiagents.config.trust import check_file_model_addresses
 
+    check_file_model_addresses(settings)
     rules = permission_rules(settings.pop("permissions", None), "permissions")
     for step in settings.get("steps") or ():
         agent = step.get("agent") if isinstance(step, dict) else None

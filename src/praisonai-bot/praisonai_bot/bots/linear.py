@@ -394,35 +394,30 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.warning(f"Could not fetch bot user: {e}")
 
     async def _send_comment(self, issue_id: str, comment: str, session_id: Optional[str] = None) -> None:
-        """Send a comment to a Linear issue."""
+        """Send a comment to a Linear issue. A failure is only logged."""
         try:
-            mutation = """mutation($input: CommentCreateInput!) {
-              commentCreate(input: $input) {
-                success
-                comment { id url }
-              }
-            }"""
-            
-            variables = {
-                "input": {
-                    "issueId": issue_id,
-                    "body": comment
-                }
-            }
-            
-            data = await self._gql_query(mutation, variables)
-            
-            if data.get("commentCreate", {}).get("success"):
-                logger.info(f"Comment posted to issue {issue_id}")
-                
-                # Optionally update agent session status
-                if session_id:
-                    await self._update_agent_session(session_id, "response", comment)
-            else:
-                logger.error("Failed to post comment to Linear")
-                
+            await self._post_comment(issue_id, comment)
+
+            # Optionally update agent session status
+            if session_id:
+                await self._update_agent_session(session_id, "response", comment)
         except Exception as e:
             logger.error(f"Error sending comment: {e}")
+
+    async def _post_comment(self, issue_id: str, comment: str) -> None:
+        """Post a comment to a Linear issue; raises when Linear did not take it."""
+        mutation = """mutation($input: CommentCreateInput!) {
+          commentCreate(input: $input) {
+            success
+            comment { id url }
+          }
+        }"""
+        data = await self._gql_query(
+            mutation, {"input": {"issueId": issue_id, "body": comment}}
+        )
+        if not ((data or {}).get("commentCreate") or {}).get("success"):
+            raise RuntimeError("Linear did not accept the comment")
+        logger.info(f"Comment posted to issue {issue_id}")
 
     async def _update_agent_session(self, session_id: str, activity_type: str, content: str) -> None:
         """Update agent session with activity."""
@@ -504,7 +499,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # the reply in the outbound DLQ on permanent failure instead of
             # dropping it.
             await self.deliver_outbound(
-                lambda: self._send_comment(channel_id, text),
+                lambda: self._post_comment(channel_id, text),
                 channel_id=channel_id,
                 reply_text=text,
                 thread_id=thread_id,

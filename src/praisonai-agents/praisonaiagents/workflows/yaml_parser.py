@@ -241,6 +241,9 @@ class YAMLWorkflowParser:
         Returns:
             Workflow object
         """
+        from ..config.trust import check_file_model_addresses
+        check_file_model_addresses(data)
+
         # Extract workflow metadata
         name = data.get('name', 'Unnamed Workflow')
         description = data.get('description', '')
@@ -298,7 +301,7 @@ class YAMLWorkflowParser:
         if including:  # rules of the file that includes this one
             data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
         for agent_id, agent in self._agents.items():
-            attach_file_permissions(agent, agents_data[agent_id], data)
+            attach_file_permissions(agent, agents_data[agent_id], {'permissions': data.get('permissions')})
         
         # Parse callbacks
         callbacks_data = data.get('callbacks', {})
@@ -855,11 +858,10 @@ class YAMLWorkflowParser:
             else:
                 # Fallback: try to import from praisonaiagents.tools
                 try:
-                    from praisonaiagents import tools as builtin_tools
-                    if hasattr(builtin_tools, tool_name):
-                        tool_func = getattr(builtin_tools, tool_name)
-                        if callable(tool_func):
-                            tools.append(tool_func)
+                    from ..tools.resolver import get_builtin_tool
+                    tool_func = get_builtin_tool(tool_name)
+                    if callable(tool_func):
+                        tools.append(tool_func)
                 except (ImportError, AttributeError):
                     pass
         return tools

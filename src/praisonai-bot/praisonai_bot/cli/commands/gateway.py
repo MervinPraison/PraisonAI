@@ -248,6 +248,13 @@ def gateway_start(
         "then needs the gateway token (a strong one), local requests too. Add "
         "--trusted-proxy 127.0.0.1 to rate-limit each visitor separately (#8519)",
     ),
+    tracing: Optional[bool] = typer.Option(
+        None, "--tracing/--no-tracing",
+        help="Publish a start and an end event for each WebSocket and channel turn "
+        "on the default EventBus, for a plugin that exports traces. Events carry no "
+        "message text, but a session id can contain a user's phone number or email "
+        "address. Defaults to the config's gateway.tracing (off) (#8577)",
+    ),
 ):
     """Start the gateway server.
 
@@ -275,6 +282,7 @@ def gateway_start(
 
     # A direct Python call that omits the option gets Typer's OptionInfo here.
     tunnel = tunnel if isinstance(tunnel, str) else None
+    tracing = tracing if isinstance(tracing, bool) else None
     if tunnel not in (None, "cloudflared", "ngrok"):
         raise typer.BadParameter("Expected cloudflared or ngrok.", param_hint="--tunnel")
 
@@ -455,6 +463,7 @@ def gateway_start(
         ),
         safe_mode=True if pure else None,
         tunnel=tunnel,
+        tracing=tracing,
     )
     raise typer.Exit(code if isinstance(code, int) else 0)
 
@@ -3024,6 +3033,7 @@ Manage the gateway server: praisonai gateway <command>
   --overflow-policy {reject,queue,shed_oldest}  --drain-timeout S
   --scale-to-zero --idle-minutes N  --identity-store PATH  --drain-marker PATH
   --watchdog [--watchdog-timeout S]  --tunnel {cloudflared,ngrok}
+  --tracing/--no-tracing
 
 [bold]Multi-Bot Mode:[/bold]
   praisonai gateway start --config gateway.yaml

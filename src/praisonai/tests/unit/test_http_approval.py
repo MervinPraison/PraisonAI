@@ -141,6 +141,29 @@ class TestApprovalFlowAsync:
         assert len(backend._pending) == 0
         assert decision.approved is False
 
+    @pytest.mark.parametrize("captured", [False, True])
+    def test_the_link_is_on_stdout_and_seen_when_that_is_captured(self, monkeypatch, captured):
+        import io
+        import sys
+
+        from praisonai.bots._http_approval import HTTPApproval
+
+        backend = HTTPApproval(port=0, timeout=0.1)
+
+        async def mock_server():
+            backend._server_started = True
+
+        backend._ensure_server = mock_server
+        stdout, terminal = io.StringIO(), io.StringIO()
+        monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.setattr(sys, "__stdout__", terminal if captured else stdout)
+        monkeypatch.setattr(sys, "__stderr__", terminal)
+
+        asyncio.run(backend.request_approval(self._make_request()))
+
+        assert "/approve/" in stdout.getvalue()
+        assert ("/approve/" in terminal.getvalue()) is captured
+
     def test_simulated_approval(self):
         """Simulate a user clicking approve via _pending dict."""
         from praisonai.bots._http_approval import HTTPApproval

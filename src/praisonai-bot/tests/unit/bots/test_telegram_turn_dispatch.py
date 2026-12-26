@@ -103,6 +103,7 @@ class SlowAgent:
 def start(request, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(module, "PairingStore", lambda: PairingStore(
         store_dir=str(tmp_path / "pairing"), secret="synthetic-test-secret"))
@@ -260,7 +261,77 @@ async def test_messages_keep_their_side_of_new(start):
         await stop()
 
 
+@pytest.mark.parametrize("handlers", [False, True])  # they wait at another place
+@pytest.mark.asyncio
+async def test_interrupt_mode_answers_the_new_message_instead(start, handlers):
+    api, agent, stop = await start(busy_mode="interrupt")
+    if handlers:
+        api.bot.on_message(lambda message: None)
+    try:
+        api.say("first")
+        await api.until(lambda: agent.calls)
+        api.say("second")
+        await api.until(lambda: agent.calls == ["first", "second"])
+        assert agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to second" in api.sent)
+        assert "answer to first" not in api.sent
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("mode,user,chat", [
+    ("interrupt", 6, -77),  # another member of the group
+    ("interrupt", 5, 5),  # the same person in another chat
+    ("queue", 5, -77),
+])
+@pytest.mark.asyncio
+async def test_a_turn_is_only_cancelled_by_its_sender_in_its_chat(start, mode, user, chat):
+    api, agent, stop = await start(group_policy="respond_all", busy_mode=mode)
+    try:
+        api.say("first", chat=-77)
+        await api.until(lambda: agent.calls)
+        api.say("second", user=user, chat=chat)
+        await asyncio.sleep(0.2)
+        assert agent.calls == ["first"] and not agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to second" in api.sent)
+        assert "answer to first" in api.sent
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_message_does_not_cancel_its_own_turn(start):
+    api, agent, stop = await start(busy_mode="interrupt")
+    try:
+        api.say("first")
+        delivered = list(api.updates)
+        await api.until(lambda: agent.calls)
+        api.updates += delivered
+        await asyncio.sleep(0.2)
+        assert not agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to first" in api.sent)
+        assert agent.calls == ["first"]
+    finally:
+        await stop()
+
+
 standalone = pytest.mark.parametrize("start", ["standalone"], indirect=True)
+
+
+@standalone
+@pytest.mark.parametrize("mode", ["interrupt", "steer"])
+@pytest.mark.asyncio
+async def test_queue_command_does_not_promise_a_follow_up(start, mode):
+    api, agent, stop = await start(busy_mode=mode)
+    try:
+        api.say("/queue later", entities=[{"type": "bot_command", "offset": 0, "length": 6}])
+        await api.until(lambda: api.sent)
+        assert "isn't enabled" in api.sent[0]
+    finally:
+        await stop()
 
 
 @standalone
