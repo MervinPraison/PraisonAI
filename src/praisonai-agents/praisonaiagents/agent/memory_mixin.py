@@ -205,7 +205,7 @@ class MemoryMixin:
             if owned is not None:
                 owned.append(msg)
 
-    def _add_to_chat_history_if_not_duplicate(self, role, content) -> Optional[dict]:
+    def _add_to_chat_history_if_not_duplicate(self, role, content, *, staging=False) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
         
         Atomically checks for duplicate and adds message under the same lock to prevent TOCTOU races.
@@ -222,7 +222,9 @@ class MemoryMixin:
             if (self.chat_history and 
                 self.chat_history[-1].get("role") == role and 
                 self.chat_history[-1].get("content") == content):
-                return None
+                # Another turn's staged prompt can still disappear on rollback.
+                if not staging or id(self.chat_history[-1]) not in _live_turn_message_ids():
+                    return None
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}

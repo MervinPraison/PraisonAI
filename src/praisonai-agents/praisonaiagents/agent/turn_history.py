@@ -53,6 +53,13 @@ def chat_with_transcript_filter(
         if not fork._is_ephemeral():
             writes.append(partial(write, *args, **kwargs))
 
+    def defer_messages(messages):
+        # A filtered prompt becomes visible only when this fork commits.
+        if len(messages) == 1 and "_staged_at" in messages[0]:
+            defer(agent._persist_message, "user", messages[0]["content"])
+        else:
+            defer(agent._persist_messages, messages)
+
     def append_deferred(message):
         with agent._auto_save_lock:
             if committed is None:
@@ -84,7 +91,7 @@ def chat_with_transcript_filter(
     fork._budget_cost = agent._budget_cost
     fork._cli_backend_session_state = agent._cli_backend_session_state
     fork._persist_message = partial(defer, agent._persist_message)
-    fork._persist_messages = partial(defer, agent._persist_messages)
+    fork._persist_messages = defer_messages
     fork._persist_compaction_checkpoint = checkpoint
     fork._persist_assistant_delta = noop
     fork._discard_partial_assistant_turn = noop

@@ -1681,7 +1681,12 @@ class DefaultSessionStore:
             def insert_prompt(session: SessionData) -> None:
                 index = len(session.messages)
                 while index and session.messages[index - 1].timestamp > prompt.timestamp:
+                    if session.messages[index - 1].metadata.get("compaction"):
+                        break  # the synthetic retention summary must stay first
                     index -= 1
+                if session.last_compaction and index < session.last_compaction.message_index:
+                    # The summary never saw this prompt. Resume from the transcript instead.
+                    session.last_compaction = None
                 session.messages.insert(index, prompt)
                 self._merge_metadata(session, metadata)
 
