@@ -24,6 +24,17 @@ export interface WhatsAppBotOptions extends ChatBotOptions {
   verifyToken?: string;
   /** Default: https://graph.facebook.com/v27.0 */
   apiUrl?: string;
+  /**
+   * Phone numbers and user ids (`US.13491208655302741918`) that may write. A message has the number of its sender, the
+   * user id, or both, and is compared with every id it has. So list both of a user who may hide the number.
+   */
+  allowedUsers?: string[];
+  /**
+   * Phone numbers and user ids that never get an answer. Both of a user can be listed, as in `allowedUsers`. With a
+   * blocklist, a sender without a visible number is not answered, unless the user id is the owner's, in `allowedUsers`
+   * or approved.
+   */
+  blocklist?: string[];
 }
 
 /** Meta's codes for "too many messages", which come with HTTP status 400. */
@@ -124,7 +135,7 @@ export class WhatsAppBot extends ChatBot {
   };
 
   private onWhatsAppMessage(message: any, contacts: any[] | undefined, context: Parameters<WebhookHandler>[1]): void {
-    const from: string | undefined = message.from ?? message.from_user_id;
+    const [from, ...otherIds] = [message.from, message.from_user_id, message.from_parent_user_id].filter(Boolean) as string[];
     if (!from || NOT_A_MESSAGE.has(message.type)) return;
     const text = message.text?.body ?? message.button?.text ?? message.interactive?.button_reply?.title
       ?? message.interactive?.list_reply?.title ?? message[message.type]?.caption ?? '';
@@ -134,6 +145,7 @@ export class WhatsAppBot extends ChatBot {
       id: message.id,
       chatId: from,
       userId: from,
+      otherIds,
       userName: contacts?.find((contact) => contact.wa_id === from || contact.user_id === from)?.profile?.name,
       text,
       isGroup: false,
@@ -148,9 +160,14 @@ export class WhatsAppBot extends ChatBot {
     return USER_ID.test(key) ? key : key.replace(/@.*$/, '').replace(/\D/g, '');
   }
 
-  /** A direct chat has the user's own number, so a listed user needs no second entry for the chat. */
+  /** A direct chat has the id of its user, so a listed user needs no second entry for the chat. */
   protected isChatAllowed(message: IncomingChatMessage): boolean {
-    return super.isChatAllowed(message) || this.config.allowedUsers.some((user) => this.userKey(user) === this.userKey(message.userId));
+    return super.isChatAllowed(message) || this.isSenderListed(message, [...this.config.allowedChannels, ...this.config.allowedUsers]);
+  }
+
+  protected notComparable({ userId }: IncomingChatMessage): string | undefined {
+    if (!this.options.blocklist?.length || !USER_ID.test(userId)) return undefined;
+    return 'has no visible phone number to compare with the blocklist';
   }
 
   /** WhatsApp has the bold and headings of Slack, but shows a link as its address. */

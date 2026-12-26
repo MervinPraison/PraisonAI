@@ -81,6 +81,8 @@ describe('Discord', () => {
     acks?: boolean;
     /** Takes the place of READY or RESUMED for the connection with this index. */
     greet?: (connection: MinimalWsConnection, index: number) => boolean | void;
+    /** Drops the connection to this path before it is open. */
+    drop?: (url: string) => boolean;
     /** Answers POST /channels/:id/messages. */
     post?: (request: ApiRequest) => unknown;
     options?: Record<string, unknown>;
@@ -93,8 +95,9 @@ describe('Discord', () => {
     return payload;
   };
 
-  const start = async ({ heartbeat = HEARTBEAT, acks = true, greet, post, options }: Discord = {}) => {
+  const start = async ({ heartbeat = HEARTBEAT, acks = true, greet, drop, post, options }: Discord = {}) => {
     ws = await startMinimalWsServer({
+      drop,
       onConnection: (connection) => {
         const index = ws!.connections.indexOf(connection);
         connection.send({ t: null, s: null, op: 10, d: { heartbeat_interval: heartbeat, _trace: [] } });
@@ -287,6 +290,28 @@ describe('Discord', () => {
     expect(ws!.connections[1].url).toContain('/v1/realtime?');
     // The session goes on, so that nothing is lost.
     expect(hello(ws!.connections[1])).toMatchObject({ op: 6, d: { seq: 1 } });
+  });
+
+  it('goes back to the address for resuming after an outage of both', async () => {
+    const tried: string[] = [];
+    let down = false;
+    await start({
+      drop: (url) => {
+        tried.push(url.replace(/^.*\/|\?.*$/g, ''));
+        return down;
+      },
+    });
+    down = true;
+    ws!.connections[0].close(4000);
+    await until(() => tried.length === 3, 'an attempt at each address');
+    down = false;
+    await until(() => ws!.connections[1] && hello(ws!.connections[1]), 'a second connection');
+    expect(tried).toEqual(['realtime', 'resume', 'realtime', 'resume']);
+    expect(hello(ws!.connections[1])).toMatchObject({ op: 6, d: { seq: 1 } });
+    // One that works is used again the next time.
+    ws!.connections[1].close(4000);
+    await until(() => ws!.connections[2] && hello(ws!.connections[2]), 'a third connection');
+    expect(tried.slice(4)).toEqual(['resume']);
   });
 
   it('waits as long as a 429 says, then sends the same answer', async () => {
@@ -490,6 +515,73 @@ describe('WhatsApp', () => {
     await deliver(load('whatsapp', 'text-from-username'));
     await idle();
     expect(texts()).toEqual([]);
+  });
+
+  describe('sender rules', () => {
+    const NUMBER = '+1 555 010 0123';
+    /** What the bot answers to a message with these ids, and whether the agent got it. */
+    const write = async (ids: { from?: string; from_user_id?: string; from_parent_user_id?: string }, options: Record<string, unknown>) => {
+      await start(undefined, { unknownUserPolicy: undefined, ...options });
+      const payload = load('whatsapp', 'text');
+      const { value } = payload.entry[0].changes[0];
+      const { from: _from, from_user_id: _id, ...message } = value.messages[0];
+      value.messages = [{ ...message, ...ids }];
+      value.contacts = [{ profile: { name: 'Ann' }, ...(ids.from ? { wa_id: ids.from } : {}), user_id: ids.from_user_id }];
+      expect(await deliver(payload)).toBe(200);
+      await idle();
+      return texts().map(([, text]) => text);
+    };
+    const both = { from: ANN, from_user_id: BO };
+    const hidden = { from_user_id: BO };
+    const YES = ['heard: Do you deliver?'];
+
+    it.each<[string, Parameters<typeof write>[0], Record<string, unknown>, string[]]>([
+      ['a number in allowedUsers', both, { allowedUsers: [NUMBER] }, YES],
+      ['a user id in allowedUsers, with the number visible', both, { allowedUsers: [BO] }, YES],
+      ['a user id in allowedChannels', both, { allowedChannels: [BO], unknownUserPolicy: 'allow' }, YES],
+      ['the id of a parent account', { ...both, from_parent_user_id: 'US.ENT.900' }, { allowedUsers: ['US.ENT.900'] }, YES],
+      ['the owner by user id', both, { ownerUserId: BO, allowedUsers: ['1'] }, YES],
+      ['somebody else', both, { allowedUsers: ['US.1', '15550100999'] }, []],
+      ['a number in the blocklist', both, { blocklist: [NUMBER] }, []],
+      ['a user id in the blocklist, with the number visible', both, { blocklist: [BO], allowedUsers: [NUMBER] }, []],
+      ['a user id in the blocklist, without a number', hidden, { blocklist: [BO], allowedUsers: [BO] }, []],
+      ['another number in the blocklist', both, { blocklist: ['15550100999'] }, YES],
+      ['no blocklist, without a number', hidden, {}, YES],
+      ['an empty blocklist, without a number', hidden, { blocklist: [] }, YES],
+      ['a blocklist and an allowed user id, without a number', hidden, { blocklist: [NUMBER], allowedUsers: [BO] }, YES],
+      ['a blocklist and the owner, without a number', hidden, { blocklist: [NUMBER], ownerUserId: BO }, YES],
+    ])('%s', async (_name, ids, options, expected) => expect(await write(ids, options)).toEqual(expected));
+
+    it.each([undefined, 'allow', 'pair'])('does not answer a sender without a visible number when there is a blocklist, and logs it once (%s)', async (unknownUserPolicy) => {
+      expect(await write(hidden, { blocklist: ['15550100999'], unknownUserPolicy })).toEqual([]);
+      const again = load('whatsapp', 'text-from-username');
+      again.entry[0].changes[0].value.messages[0].id = 'wamid.AGAIN';
+      await deliver(again);
+      await idle();
+      expect(texts()).toEqual([]);
+      const lines = warnings.mock.calls.map(String).filter((line) => line.includes(BO));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('has no visible phone number to compare with the blocklist');
+    });
+
+    it('a user who was approved by user id may write with and without the number', async () => {
+      const pairingStore = new PairingStore({ storeDir: dir });
+      await pairingStore.approve('whatsapp', await pairingStore.generateCode('whatsapp', BO));
+      const options = { unknownUserPolicy: 'deny', pairingStore, blocklist: ['15550100999'] };
+      expect(await write(both, options)).toEqual(YES);
+      await bot!.stop();
+      await api.close();
+      expect(await write(hidden, options)).toEqual(YES);
+    });
+
+    it('/approve and /deny know the owner by user id', async () => {
+      await start(undefined, { ownerUserId: BO });
+      const payload = load('whatsapp', 'text');
+      payload.entry[0].changes[0].value.messages[0].text.body = '/deny NOCODE99';
+      await deliver(payload);
+      await idle();
+      expect(texts().map(([, text]) => text)).toEqual(['No request has this code. It may have expired.']);
+    });
   });
 
   it('does not try again when the 24 hours are over, and says so in the log', async () => {

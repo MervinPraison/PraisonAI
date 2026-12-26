@@ -36,6 +36,8 @@ export interface MinimalWsServerOptions {
    * handshake - how a bad API key looks on the wire (OpenAI answers 401).
    */
   rejectWithStatus?: number;
+  /** Drop the connection without an answer when this returns true for the requested path. */
+  drop?: (url: string) => boolean;
   /** Echo back one of the client's requested subprotocols, if offered. */
   acceptSubprotocol?: boolean;
   /** Called once a connection is established. */
@@ -143,6 +145,8 @@ export async function startMinimalWsServer(
       socket.destroy();
       return;
     }
+
+    if (options.drop?.(req.url ?? '')) return void socket.destroy();
 
     const key = req.headers['sec-websocket-key'];
     const accept = crypto
