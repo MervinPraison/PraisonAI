@@ -1939,7 +1939,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2729",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2731",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],

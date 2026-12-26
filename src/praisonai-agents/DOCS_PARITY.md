@@ -21,7 +21,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 65 | 20532 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
-| ✅ Approval | 1 | 10 | 5064 |
+| ✅ Approval | 1 | 10 | 5104 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
 | ✅ Autonomy | 3 | 7 | 3158 |
@@ -45,7 +45,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 113 | 42768 |
 | ✅ Guardrails | 5 | 5 | 3180 |
-| ✅ Handoffs | 11 | 6 | 3216 |
+| ✅ Handoffs | 11 | 6 | 3215 |
 | ✅ Hooks | 2 | 9 | 5707 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5575 |
@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2046 |
-| ✅ Plugins | 8 | 8 | 5198 |
+| ✅ Plugins | 8 | 8 | 5193 |
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 8959 |
 | ✅ Query | 1 | 2 | 736 |
@@ -75,7 +75,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 137 | 44616 |
+| ✅ Tools | 13 | 137 | 44620 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |

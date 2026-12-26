@@ -92,6 +92,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
       agentConfig: setHidden({}, {
         model: agent['_modelInput'], llm: agent['_llmConfig'], apiKey: agent['_apiKey'], baseURL: agent['_baseURL'],
         fetch: agent['attributedFetch'](), reasoningEffort: agent['reasoningEffort'], stream: opts.stream ?? agent['streamEnabled'],
+        outputContinuation: agent['outputContinuation'],
       }),
       systemPrompt: agent['systemMessages'](found)[0]?.content ?? null,
       modelRef: agent['llm'],
