@@ -46,6 +46,7 @@ _SECRET_KEYS = frozenset(
         "access_token",
         "refresh_token",
         "bearer",
+        "approval_notify_url",  # a push relay URL holds its own token
     }
 )
 

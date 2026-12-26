@@ -128,7 +128,10 @@ export async function execute(args: string[], options: RunOptions): Promise<void
     });
     if (conversation.history.length > 0) agent.setHistory(conversation.history);
 
-    if (resume !== undefined) task ||= (await taskOf(resume, agent.name)) ?? '';
+    if (resume !== undefined) {
+      const before = await taskOf(resume, agent.name);
+      task ||= before ?? '';
+    }
 
     // Execute task. Pretty output shows the answer while it arrives.
     let shown = false;

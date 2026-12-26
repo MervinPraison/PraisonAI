@@ -63,7 +63,7 @@ describe('task output review', () => {
       if (terminal) Object.defineProperty(process.stdin, 'isTTY', terminal);
       else delete (process.stdin as any).isTTY;
     }
-  }, 2000);
+  });
 
   it('a custom prompt reaches the reviewer', async () => {
     const seen: any[] = [];

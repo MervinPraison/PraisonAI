@@ -23,20 +23,24 @@ on:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
       - 'src/praisonai-ts/jest.config.ts'
+      - 'src/praisonai-ts/eslint.config.mjs'
       - 'src/praisonai-ts/tsconfig*.json'
       - '.github/workflows/praisonai-ts-tests.yml'
   pull_request:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
       - 'src/praisonai-ts/jest.config.ts'
+      - 'src/praisonai-ts/eslint.config.mjs'
       - 'src/praisonai-ts/tsconfig*.json'
       - '.github/workflows/praisonai-ts-tests.yml'
 
@@ -51,6 +55,23 @@ jobs:
   tests:
     name: unit tests
     runs-on: ubuntu-22.04
+    # The database code is tried against real servers. Their tests are skipped
+    # where the variables of the step "Tests" are not set.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 12
     defaults:
       run:
         working-directory: src/praisonai-ts
@@ -76,6 +97,10 @@ jobs:
         run: npm test
         env:
           PRAISONAI_PARITY_SILENT: '1'
+          # Not DATABASE_URL and REDIS_URL: other tests check what happens without them.
+          PRAISONAI_TEST_PG_URL: postgres://postgres:test@localhost:5432/postgres
+          PRAISONAI_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/postgres
+          PRAISONAI_TEST_REDIS_URL: redis://localhost:6379
 
   # The tarball, not the repository: a missing file, a wrong `exports` entry or
   # a heavier install shows only here. One job, because it needs one build. The
@@ -113,6 +138,10 @@ jobs:
       - name: Typecheck
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npx tsc -p tsconfig.test.json
+      # Mostly for promises that nobody waits for: a failed one ends the program of the user.
+      - name: Lint
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run lint
       # The samples on praison.ai/docs/js, against the dist/ that packing built:
       # shows which pages a renamed option breaks. Only a warning, because the
       # pages are in another repository and may be ahead of the package or
@@ -129,6 +158,10 @@ jobs:
             echo "::warning title=Samples of the documentation::$(tail -n 1 "$report"). See the summary of this run. If a page is wrong, change it in PraisonAIDocs, or keep the old name working."
             { echo '### Samples of the documentation'; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # Compiled only: some examples need a key, a server or the network.
+      - name: Typecheck the examples
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:examples
       - uses: actions/setup-node@v4
         with:
           node-version: '18'

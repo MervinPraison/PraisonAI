@@ -1,0 +1,50 @@
+{
+  "$source": "https://docs.discord.com/developers/resources/message#attachment-object",
+  "op": 0,
+  "s": 3,
+  "t": "MESSAGE_CREATE",
+  "d": {
+    "id": "1200000000000000008",
+    "channel_id": "1100000000000000902",
+    "channel_type": 1,
+    "author": {
+      "id": "1100000000000000005",
+      "username": "ann.example",
+      "global_name": "Ann",
+      "discriminator": "0",
+      "avatar": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "public_flags": 0,
+      "avatar_decoration_data": null,
+      "collectibles": null,
+      "primary_guild": null
+    },
+    "content": "",
+    "timestamp": "2026-11-02T09:15:27.299000+00:00",
+    "edited_timestamp": null,
+    "tts": false,
+    "mention_everyone": false,
+    "mentions": [],
+    "mention_roles": [],
+    "attachments": [
+      {
+        "id": "1200000000000000600",
+        "filename": "menu.png",
+        "content_type": "image/png",
+        "size": 48213,
+        "width": 800,
+        "height": 600,
+        "url": "https://cdn.discordapp.com/attachments/1100000000000000902/1200000000000000600/menu.png?ex=0&is=0&hm=0&",
+        "proxy_url": "https://media.discordapp.net/attachments/1100000000000000902/1200000000000000600/menu.png?ex=0&is=0&hm=0&",
+        "placeholder": "3PcNNYSFeXh/k5oFLXeAi5Z4iQ==",
+        "placeholder_version": 1,
+        "flags": 0
+      }
+    ],
+    "embeds": [],
+    "components": [],
+    "pinned": false,
+    "type": 0,
+    "flags": 0,
+    "nonce": "1200000000000000500"
+  }
+}

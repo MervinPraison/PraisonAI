@@ -14,12 +14,17 @@ wrapper-side ``RedisTurnLock`` / ``build_turn_lock`` with an in-memory fake Redi
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from contextlib import asynccontextmanager
 
 import pytest
 
 from praisonai_bot._lockmap import LockMap
+from praisonai_bot.bots import _session
+from praisonai_bot.bots._commands import handle_stop_command
 from praisonai_bot.bots._redis_turn_lock import RedisTurnLock, build_turn_lock
+from praisonai_bot.bots._session import BotSessionManager
 from praisonaiagents.gateway import TurnLockConfig
 
 
@@ -301,3 +306,234 @@ async def test_redis_turn_lock_fails_open_and_serialises_on_outage():
     assert events[1].endswith("exit")
     assert events[0].split("-")[0] != events[2].split("-")[0]
     assert marks  # degradation surfaced
+
+
+# /stop on a replica that does not run the turn (#6893).
+
+NOTHING_TO_STOP = "ℹ️ No active task to cancel."
+SENT_TO_OTHERS = (
+    "⏳ No task runs on this gateway replica. A stop request was sent to the others."
+)
+
+
+class StoppableAgent:
+    """Works until it is released or its token is set."""
+
+    name = "a"
+
+    def __init__(self):
+        self.chat_history = []
+        self.started, self.release = threading.Event(), threading.Event()
+        self.stopped = None
+        self.ignores_stop = False
+
+    def chat(self, prompt, cancel_token=None):
+        self.started.set()
+        deadline = time.monotonic() + 10
+        while not self.release.is_set() and time.monotonic() < deadline:
+            if cancel_token is not None and cancel_token.is_set() and not self.ignores_stop:
+                self.stopped = cancel_token.reason
+                break
+            time.sleep(0.005)
+        return "answer"
+
+
+@asynccontextmanager
+async def running(manager, user="5", chat="7"):
+    """A turn of ``user`` that runs on ``manager`` until the block ends."""
+    agent = StoppableAgent()
+    turn = asyncio.create_task(manager.chat(agent, user, "hi", chat_id=chat))
+    try:
+        assert await asyncio.to_thread(agent.started.wait, 10)
+        yield agent, turn
+    finally:
+        agent.release.set()
+        await asyncio.wait_for(turn, 10)
+
+
+async def until(check):
+    for _ in range(1000):
+        if check():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("timed out")
+
+
+def stop_keys(redis):
+    return [key for key in redis.store if "-stop:" in key]
+
+
+@pytest.fixture
+def replicas(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    # A bot turn changes this process-wide switch; put it back afterwards.
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
+    monkeypatch.setattr(_session, "_REMOTE_STOP_POLL_SECONDS", 0.01)
+    redis = FakeRedis()
+    a, b = (
+        BotSessionManager(platform="telegram", turn_lock_map=RedisTurnLock(redis))
+        for _ in range(2)
+    )
+    return redis, a, b
+
+
+@pytest.mark.asyncio
+async def test_stop_request_is_taken_once_and_never_uses_a_lease_key():
+    now = [0.0]
+    redis = FakeRedis(clock=lambda: now[0])
+    lock = RedisTurnLock(redis)
+    assert await lock.take_stop("s") is None
+    for chat_id in ("7", ""):
+        await lock.request_stop("s", chat_id)
+        (key,) = redis.store
+        assert not key.startswith(lock._prefix)
+        assert await lock.take_stop("s") == chat_id
+        assert await lock.take_stop("s") is None
+    await lock.request_stop("s")
+    now[0] = 10.0
+    assert await lock.take_stop("s") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_id", ["7", ""])  # some channels name no chat
+async def test_stop_on_another_replica_ends_the_run(replicas, chat_id):
+    redis, a, b = replicas
+    async with running(a) as (agent, turn):
+        assert handle_stop_command(b, "5", chat_id) == SENT_TO_OTHERS
+        await asyncio.wait_for(asyncio.shield(turn), 5)
+        assert agent.stopped == "user_stop_command"
+    assert not stop_keys(redis)
+
+
+@pytest.mark.asyncio
+async def test_stop_from_before_the_run_does_not_end_it(replicas):
+    redis, a, b = replicas
+    assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
+    await until(lambda: stop_keys(redis))
+    async with running(a) as (agent, turn):
+        await until(lambda: not stop_keys(redis))
+        await asyncio.sleep(0.1)
+        assert not turn.done()
+    assert agent.stopped is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user,bot_key", [("6", ""), ("5", "other-bot")])
+async def test_stop_of_another_user_or_bot_does_not_end_the_run(replicas, user, bot_key):
+    redis, a, b = replicas
+    b._bot_key = bot_key
+    async with running(a) as (agent, turn):
+        assert handle_stop_command(b, user, "7") == SENT_TO_OTHERS
+        await asyncio.sleep(0.1)
+        assert len(stop_keys(redis)) == 1  # nobody took it
+        assert not turn.done()
+    assert agent.stopped is None
+
+
+@pytest.mark.asyncio
+async def test_local_run_is_cancelled_without_a_redis_request(replicas, monkeypatch):
+    _, a, _ = replicas
+    sent = []
+
+    async def request_stop(self, scope, chat_id=""):
+        sent.append(scope)
+
+    monkeypatch.setattr(RedisTurnLock, "request_stop", request_stop)
+    async with running(a) as (agent, turn):
+        assert handle_stop_command(a, "5", "7").startswith("✅ Current task cancelled.")
+        await asyncio.wait_for(asyncio.shield(turn), 5)
+        assert agent.stopped == "user_stop_command"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_local_lock_has_no_watcher_and_keeps_its_answer(replicas):
+    manager = BotSessionManager(platform="telegram", turn_lock_map=LockMap())
+    async with running(manager):
+        assert handle_stop_command(manager, "6", "7") == NOTHING_TO_STOP
+        assert not manager._remote_stop_tasks
+
+
+@pytest.mark.asyncio
+async def test_degraded_lock_sends_no_stop_request(replicas):
+    redis, _, b = replicas
+    b._locks._mark_degraded("redis down")
+    assert handle_stop_command(b, "5", "7") == NOTHING_TO_STOP
+    assert not b._remote_stop_tasks and not redis.store
+
+
+def test_stop_without_an_event_loop_sends_no_request(replicas):
+    _, _, b = replicas
+    assert handle_stop_command(b, "5", "7") == NOTHING_TO_STOP
+
+
+@pytest.mark.asyncio
+async def test_watcher_ends_with_its_run(replicas):
+    redis, a, b = replicas
+    async with running(a):
+        assert len(a._remote_stop_tasks) == 1
+    await until(lambda: not a._remote_stop_tasks)
+    assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
+    await asyncio.sleep(0.1)
+    assert len(stop_keys(redis)) == 1  # nobody listens any more
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_that_still_works_takes_no_more_stops(replicas):
+    redis, a, b = replicas
+    async with running(a) as (agent, turn):
+        agent.ignores_stop = True
+        handle_stop_command(a, "5", "7")
+        await until(lambda: not a._remote_stop_tasks)
+        assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
+        await asyncio.sleep(0.1)
+        assert len(stop_keys(redis)) == 1  # left for a run on another replica
+        assert not turn.done()
+
+
+@pytest.mark.asyncio
+async def test_watcher_ends_when_redis_hangs(replicas, monkeypatch):
+    redis, a, _ = replicas
+    monkeypatch.setattr(_session, "_REMOTE_STOP_TIMEOUT_SECONDS", 0.01)
+
+    async def hanging_get(key):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(redis, "get", hanging_get)
+    async with running(a):
+        assert len(a._remote_stop_tasks) == 1
+    await until(lambda: not a._remote_stop_tasks)
+
+
+@pytest.mark.asyncio
+async def test_watcher_survives_a_redis_error(replicas, monkeypatch):
+    redis, a, b = replicas
+    reads, get = [], redis.get
+
+    async def flaky_get(key):
+        reads.append(key)
+        if len(reads) <= 2:
+            raise RuntimeError("redis down")
+        return await get(key)
+
+    monkeypatch.setattr(redis, "get", flaky_get)
+    async with running(a) as (agent, turn):
+        await until(lambda: len(reads) > 3)
+        assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
+        await asyncio.wait_for(asyncio.shield(turn), 5)
+        assert agent.stopped == "user_stop_command"
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_request_is_logged(replicas, monkeypatch, caplog):
+    redis, _, b = replicas
+
+    async def failing_set(*args, **kwargs):
+        raise RuntimeError("redis down")
+
+    monkeypatch.setattr(redis, "set", failing_set)
+    with caplog.at_level("WARNING", logger=_session.__name__):
+        assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
+        await until(lambda: not b._remote_stop_tasks)
+    assert "Failed to send a stop request" in caplog.text
