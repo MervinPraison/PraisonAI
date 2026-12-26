@@ -369,6 +369,37 @@ def _suggest_scope_pattern(request: ApprovalRequest) -> str:
     except Exception:  # noqa: BLE001 — suggestion is advisory only
         return target
 
+
+def _outside_workspace_line(request: ApprovalRequest) -> Optional[str]:
+    """Say which folders outside the workspace a shell command touches, if any.
+
+    A hint for the person who approves, not protection. Never raises, because
+    the prompt must always appear.
+    """
+    try:
+        import os
+
+        from ..permissions.manager import PermissionManager, _run_context
+        from .utils import fold_argument_names
+
+        args = fold_argument_names(request.arguments)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        start, env = _run_context(args)  # the tool starts in the current folder, also if the workspace is another
+        root = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
+        folders = PermissionManager(
+            agent_name=request.agent_name, workspace_root=root).outside_workspace(command, start, env)
+        if folders is None:
+            return "Could not work out which folders this command touches."
+        # A line break or escape code in a name must not look like part of the prompt.
+        shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+        return f"Outside the workspace: {shown}" if shown else None
+    except Exception:  # noqa: BLE001 — the line is advisory only
+        logger.debug("Could not look for folders outside the workspace", exc_info=True)
+        return None
+
+
 class AutoApproveBackend:
     """Always approves.  Use for bots or trusted unattended environments."""
 
@@ -469,6 +500,9 @@ class ConsoleBackend:
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
                 tool_info.append(f"  {key}: {str_value}\n")
+            outside = _outside_workspace_line(request)
+            if outside:
+                tool_info.append(f"{outside}\n")
 
         tool_info.rstrip()
         console.print(Panel(
