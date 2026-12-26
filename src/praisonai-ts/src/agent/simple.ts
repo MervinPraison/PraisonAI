@@ -2108,7 +2108,7 @@ export class Agent {
     if (options?.resumeRunId !== undefined) this.checkDurable(true);
     else if (!this.durable) return run();
     durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
-    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run);
+    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run, signal ?? this.signal);
   }
 
   private async runAndRecord(
@@ -2299,6 +2299,7 @@ export class Agent {
     // rather than the caller restarting the task. Bounded by
     // maxGuardrailRetries (3 with guardrails, as in Python; 0 without).
     for (let attempt = 0; ; attempt++) {
+      turn.restMissing = undefined;
       const response = await ask();
       let reflected = response;
       const step = runStepOf(options);
@@ -2504,7 +2505,6 @@ export class Agent {
         repeats: turn.repeats,
         replies: turn.replies,
         unanswered: turn.durable?.takeUnanswered(),
-        usedIds: turn.durable?.usedIds,
         runTools: (calls) => {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
