@@ -154,6 +154,16 @@ describe.each(databases)('%s keeps what an agent saves', (_name, urlOf) => {
     expect(await writer.getMessages(s)).toHaveLength(1);
     expect(writer.isConnected()).toBe(true);
   });
+
+  // Redis connects again for the next command of an operation.
+  (_name === 'Redis server' ? it.skip : it)('and stays disconnected when an operation of several statements ran', async () => {
+    await writer.saveMessage(message('1', 1));
+    const deleted = writer.deleteMessages(s);
+    await writer.disconnect();
+    await deleted;
+    expect(writer.isConnected()).toBe(false);
+    expect(await reader.getMessages(s)).toEqual([]);
+  });
 });
 
 it('sends the Turso token as a header, to the server only', () => {
