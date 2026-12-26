@@ -3,6 +3,11 @@ name: Claude Fork Reviews
 # Pull requests from forks get no secrets, so claude.yml cannot review them on
 # their own events. This timer starts its read-only `review-pr` mode for them.
 # No step here may fetch, build or run code from a fork.
+#
+# Limits: 5 reviews per timer run, 30 per UTC day and 6 per day and author. The
+# variables CLAUDE_MAX_DAILY_FORK_REVIEWS and CLAUDE_MAX_DAILY_FORK_REVIEWS_PER_AUTHOR
+# change the daily ones, and 0 switches the reviews off. The limits for issues and
+# same-repository reviews in claude.yml are separate.
 
 on:
   schedule:

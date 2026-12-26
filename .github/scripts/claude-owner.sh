@@ -436,8 +436,10 @@ publish_triage() {
 }
 
 publish_review() {
-  local current marker reviews
-  current=$(gh api "repos/$repo/pulls/$number" --jq 'select(.state == "open") | .head.sha')
+  local pr current head_repo marker reviews
+  pr=$(gh api "repos/$repo/pulls/$number")
+  current=$(jq -r 'select(.state == "open") | .head.sha' <<< "$pr")
+  head_repo=$(jq -r '.head.repo.full_name // ""' <<< "$pr")
   [[ "$current" == "${REVIEW_HEAD:?missing reviewed SHA}" ]] ||
     { echo "PR head changed or closed. Dispatch a new review." >&2; exit 1; }
   marker="<!-- claude-owner-review:$GITHUB_RUN_ID:$REVIEW_HEAD -->"
@@ -451,8 +453,8 @@ publish_review() {
   validate_grade "$publish/review.md"
   {
     printf "Reviewed commit \`%s\` using AGENTS.md from main at \`%s\`.\n\n" "$REVIEW_HEAD" "$base"
-    if [[ -n "${EXPECTED_HEAD:-}" ]]; then
-      printf 'This pull request comes from a fork. Claude read the diff as text and ran none of its code. The author can influence this text, so it is not an approval or a security check.\n\n'
+    if [[ "$head_repo" != "$repo" ]]; then
+      printf 'This pull request comes from a fork. Claude read the diff as text and ran none of its code. The author can influence this text, so it is not an approval or a security check. An invisible character follows each at sign, so retype code that contains one.\n\n'
       # Outside text must not notify people, start other bots or hide comments.
       sed $'s/@/@\xe2\x80\x8b/g; s/&\\(#\\|commat\\)/\\&\xe2\x80\x8b\\1/g; s/<!--/<!\xe2\x80\x8b--/g' "$publish/review.md"
     else

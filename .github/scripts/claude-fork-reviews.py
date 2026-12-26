@@ -33,6 +33,14 @@ def gh_lines(path, jq):
     return [json.loads(line) for line in out.splitlines()]
 
 
+def has_review(number, sha):
+    """Ask GitHub about a review that is older than the run history or was started by hand."""
+    return bool(gh_lines(
+        f"repos/{REPO}/pulls/{number}/reviews?per_page=100",
+        f".[] | select(.user.login == \"{BOT}\" and .commit_id == \"{sha}\""
+        " and (.body | contains(\"<!-- claude-owner-review:\"))) | .id"))
+
+
 def main():
     max_daily = limit("CLAUDE_MAX_DAILY_FORK_REVIEWS", 30)
     max_author = limit("CLAUDE_MAX_DAILY_FORK_REVIEWS_PER_AUTHOR", 6)
@@ -92,6 +100,8 @@ def main():
             break
         if by_author[author] >= max_author:
             print(f"#{number} waits: its author has had {max_author} reviews today.")
+            continue
+        if has_review(number, sha):
             continue
         subprocess.run(
             ["gh", "api", "--method", "POST", f"repos/{REPO}/actions/workflows/claude.yml/dispatches",

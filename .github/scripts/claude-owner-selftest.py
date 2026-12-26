@@ -646,6 +646,13 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertIn("event=COMMENT", posts[0])
 
+        # The pull request's origin decides, not who started the review.
+        for repo, marked in (("outsider/PraisonAI", True), ("__NULL__", True), ("MervinPraison/PraisonAI", False)):
+            self.run_handler("review-pr", "publish-review", cwd=self.publisher, PR_HEAD_REPO=repo)
+            body = (self.handoff / "review-body.md").read_text()
+            self.assertEqual("comes from a fork" in body, marked)
+            self.assertEqual("@claude" in body, not marked)
+
     def test_fork_review_skips_a_moved_or_reviewed_commit(self):
         out_path = self.root / "output"
         self.run_handler("review-pr", "prepare", EXPECTED_HEAD=self.base)
@@ -782,6 +789,8 @@ else:
         data = os.environ["RUNS"]
     elif path.endswith("/pulls") or "/pulls?" in path:
         data = os.environ["PULLS"]
+    elif "/reviews?" in path:
+        data = os.environ.get("REVIEWS", "[]")
     else:
         data = json.dumps({"user": {"login": json.loads(os.environ["AUTHORS"])[path.split("/")[-1]]}})
     subprocess.run(["jq", "-cr", args[-1]], input=data, text=True, check=True)
@@ -850,6 +859,14 @@ else:
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, old, None)]), [])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")]), [1])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")] * 2), [])
+        # A review older than the run history, or started by hand, uses no slot.
+        def review(sha, login="github-actions[bot]", body="<!-- claude-owner-review:1:x -->"):
+            return json.dumps([{"id": 1, "user": {"login": login}, "commit_id": sha, "body": body}])
+
+        now = format(1, "040x")
+        self.assertEqual(self.started([self.pull(1)], REVIEWS=review(now)), [])
+        for other in (review(old), review(now, login="outsider"), review(now, body="Another bot")):
+            self.assertEqual(self.started([self.pull(1)], REVIEWS=other), [1])
         # A maintainer's unfinished review is left alone, a finished one is no attempt.
         manual = {**self.run_record(1, conclusion=None, actor="owner"), "display_title": "Claude review-pr #1"}
         self.assertEqual(self.started([self.pull(1), self.pull(2)], [manual]), [2])
