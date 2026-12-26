@@ -6,24 +6,29 @@ import type { ApprovalBackendDecision, ApprovalBackendRequest } from './backends
 
 const MAX_DEPTH = 100;
 
-/** `value` as JSON can hold it. What it has no form for becomes a text, as `default=str` does in Python. */
-export function plain(value: unknown, above: readonly object[] = []): unknown {
+/**
+ * `value` as JSON can hold it. What it has no form for becomes a text, as `default=str` does in Python.
+ * `onLoss` is told when that text does not say all that was there.
+ */
+export function plain(value: unknown, above: readonly object[] = [], onLoss?: () => void): unknown {
+  const short = (text: string): string => { onLoss?.(); return text; };
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
-  if (typeof value === 'function') return `[function ${value.name || 'without a name'}]`;
+  if (typeof value === 'function') return short(`[function ${value.name || 'without a name'}]`);
+  if (typeof value === 'symbol') return short(String(value));
   if (typeof value !== 'object') return String(value);
-  if (above.includes(value)) return '[circular]';
-  if (above.length >= MAX_DEPTH) return '[too deep]';
+  if (above.includes(value)) return short('[circular]');
+  if (above.length >= MAX_DEPTH) return short('[too deep]');
   const inside = [...above, value];
   try {
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return `[${value.byteLength} bytes]`;
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return short(`[${value.byteLength} bytes]`);
     const { toJSON } = value as { toJSON?: unknown };
-    if (typeof toJSON === 'function') return plain(toJSON.call(value, ''), inside);
-    if (value instanceof Error) return String(value);
-    if (Array.isArray(value) || value instanceof Set || value instanceof Map) return Array.from(value as Iterable<unknown>, (one) => plain(one, inside));
-    return Object.fromEntries(Object.entries(value).filter(([, one]) => one !== undefined).map(([key, one]) => [key, plain(one, inside)]));
+    if (typeof toJSON === 'function') return plain(toJSON.call(value, ''), inside, onLoss);
+    if (value instanceof Error) return short(String(value));
+    if (Array.isArray(value) || value instanceof Set || value instanceof Map) return Array.from(value as Iterable<unknown>, (one) => plain(one, inside, onLoss));
+    return Object.fromEntries(Object.entries(value).filter(([, one]) => one !== undefined).map(([key, one]) => [key, plain(one, inside, onLoss)]));
   } catch {
-    return '[unreadable]';
+    return short('[unreadable]');
   }
 }
 

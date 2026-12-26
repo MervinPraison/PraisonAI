@@ -113,8 +113,11 @@ export class GatewayApprovals implements ApprovalBackend {
     if (!this.saved) return;
     // One at a time, so that an older list never takes the place of a newer one.
     const looking = this.refreshing ??= this.look(this.saved, this.tell);
-    await looking;
-    if (this.refreshing === looking) this.refreshing = undefined;
+    try {
+      await looking;
+    } finally {
+      if (this.refreshing === looking) this.refreshing = undefined;
+    }
   }
 
   private async look(saved: Promise<SavedApprovals>, tell: Tell | undefined): Promise<void> {
@@ -168,8 +171,12 @@ export class GatewayApprovals implements ApprovalBackend {
     try {
       JSON.stringify(request.arguments);
     } catch {
-      // Such as a BigInt. An operator can only be asked about what can be sent.
-      request = { ...request, arguments: (await import('../approval/store-json')).plain(request.arguments) as Record<string, unknown> };
+      // Such as a BigInt, which is shown as a text. An operator can only be asked about what can be shown in full.
+      let isComplete = true;
+      const { plain } = await import('../approval/store-json');
+      const shown = plain(request.arguments, [], () => { isComplete = false; }) as Record<string, unknown>;
+      if (!isComplete) return refused('Its arguments cannot be shown to an operator.', 'The arguments of this call cannot be written as JSON, so nobody can be asked about them.');
+      request = { ...request, arguments: shown };
     }
     const id = `apr-${randomUUID()}`;
     const saved = this.saved && await this.saved;

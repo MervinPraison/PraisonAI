@@ -389,10 +389,12 @@ function readHooks(config: Fields, reader: Reader): GatewayHook[] {
 export async function readGatewayConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<GatewayConfig> {
   const reader = new Reader();
   let raw: Fields;
+  let directory: string | undefined;
   if (typeof source === 'string') {
     if (!existsSync(source)) throw new Error(`There is no file ${source}.`);
     const file = realpathSync(source);
-    raw = await readFileWithIncludes(file, dirname(file));
+    directory = dirname(file);
+    raw = await readFileWithIncludes(file, directory);
   } else raw = source;
   const config: Fields = reader.fill(raw);
 
@@ -448,6 +450,8 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
   const timeout = reader.number(session.timeout, 'gateway.session.timeout');
   const store = gateway.approval_store;
   if (!isUnset(store) && typeof store !== 'string') throw new Error('gateway.approval_store must be the path of a file.');
+  // Beside the gateway.yaml, so that a start from another directory finds the same file.
+  const storeFile = store && directory && !/^~(?=$|[\\/])/.test(store) ? resolve(directory, store) : store;
   const settings: WebSocketGatewayOptions = {
     host: options.host ?? (gateway.host || undefined),
     port, agents, hooks,
@@ -456,7 +460,7 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
     heartbeatInterval: read('heartbeat_interval') || undefined,
     // 0 is "never" in Python.
     sessionTimeout: timeout === 0 ? Infinity : timeout,
-    approvalStore: store ? new (await import('../approval/sqlite-store')).ApprovalStore(store) : undefined,
+    approvalStore: storeFile ? new (await import('../approval/sqlite-store')).ApprovalStore(storeFile) : undefined,
   };
   setHidden(settings, { authScopes, authToken: gateway.auth_token == null ? undefined : reader.secret(gateway.auth_token, 'gateway.auth_token') });
   return { options: settings, channels, notes: reader.notes, problems: reader.problems };

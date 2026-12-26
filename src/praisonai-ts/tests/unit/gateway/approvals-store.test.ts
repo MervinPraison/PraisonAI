@@ -175,7 +175,7 @@ it('leaves a question to the gateway that asked while that one runs, and knows w
   await leave('ended', { context: context('1') });
   const approvals = open();
   await approvals.refresh();
-  expect(approvals.list(boss).map((one) => one.request_id)).toEqual(fs.existsSync('/proc/self/stat') ? ['ended'] : []);
+  expect(approvals.list(boss).map((one) => one.request_id)).toEqual(['ended']);
 });
 
 it('records nothing for a question whose time ended before the timer noticed', async () => {
@@ -254,14 +254,14 @@ describe('when another gateway decides the same question first', () => {
     expect(await answer).toMatchObject({ approved: false, approver: 'ann', feedback: 'No.' });
   });
 
-  it('its yes counts, also when the time here ends', async () => {
+  it('its yes starts nothing when the time here ends', async () => {
     jest.spyOn(store, 'resolve').mockImplementationOnce(async (id, decision) => {
       expect(decision.metadata.terminal).toBe('expired');
       await other().resolve(id, approvalDecision({ approved: true, approver: 'ann', scope: 'always' }));
       return ApprovalStore.prototype.resolve.call(store, id, decision);
     });
     const { answer } = await ask(0.05);
-    expect(await answer).toMatchObject({ approved: true, approver: 'ann', scope: 'once' });
+    expect(await answer).toMatchObject({ approved: false, approver: 'gateway' });
   });
 
   it('a no here still refuses, also after its yes', async () => {
@@ -288,12 +288,16 @@ describe('when another gateway decides the same question first', () => {
     expect((await answer).approved).toBe(alsoHere);
   });
 
-  it.each([
-    ['closed it without an answer', approvalDecision({ approved: false, metadata: { terminal: 'expired' } })],
-    ['approved other arguments', approvalDecision({ approved: true, modifiedArgs: { path: '/' } })],
-  ])('and %s, a yes here does not count', async (_, decision) => {
+  it('and approved other arguments, a yes here is for those that were asked about here', async () => {
     const { approvals, answer, id } = await ask();
-    await other().resolve(id, decision);
+    await other().resolve(id, approvalDecision({ approved: true, modifiedArgs: { path: '/' } }));
+    expect(await approvals.answer(boss, id, { approved: true })).toBe(true);
+    expect(await answer).toMatchObject({ approved: true, approver: 'token:boss', modifiedArgs: {} });
+  });
+
+  it('and closed it without an answer, a yes here does not count', async () => {
+    const { approvals, answer, id } = await ask();
+    await other().resolve(id, approvalDecision({ approved: false, metadata: { terminal: 'expired' } }));
     expect(await approvals.answer(boss, id, { approved: true })).toBe(false);
     expect(await answer).toMatchObject({ approved: false, approver: 'gateway' });
   });
@@ -319,16 +323,24 @@ it('at the end of the time either the answer or the end counts, and the file say
 });
 
 it('asks about arguments that JSON cannot hold, with a store and without', async () => {
-  const circular: Record<string, unknown> = { big: 10n };
-  circular.self = circular;
   for (const kept of [store, undefined]) {
     const approvals = open(kept);
-    const answer = approvals.requestApproval(request(circular));
+    const answer = approvals.requestApproval(request({ big: 10n, all: new Set([1, 2n]) }));
     const id = await approvals.asked();
-    expect(approvals.frames.find((frame) => frame.type === 'server_request').request.arguments).toEqual({ big: '10', self: '[circular]' });
+    expect(approvals.frames.find((frame) => frame.type === 'server_request').request.arguments).toEqual({ big: '10', all: [1, '2'] });
     await approvals.answer(boss, id, { approved: true });
     expect((await answer).approved).toBe(true);
   }
+});
+
+it('asks nobody about arguments that cannot be shown in full', async () => {
+  const circular: Record<string, unknown> = { big: 10n };
+  circular.self = circular;
+  const approvals = open(undefined);
+  for (const args of [circular, { big: 10n, file: new Uint8Array(3) }, { big: 10n, run: () => 1 }]) {
+    expect(await approvals.requestApproval(request(args))).toMatchObject({ approved: false, feedback: expect.stringContaining('cannot be written as JSON') });
+  }
+  expect(approvals.frames).toEqual([]);
 });
 
 describe('with a store that does not work', () => {
@@ -347,6 +359,18 @@ describe('with a store that does not work', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0])).toContain('disk full');
     expect(String(warn.mock.calls[0])).not.toContain('sk-abc');
+  });
+
+  it('takes undefined for a missing row, and something that is no list for a failure', async () => {
+    const listPending = jest.fn(async (): Promise<any> => undefined);
+    const approvals = open({ persist: async () => undefined, listPending, resolve: async () => false, get: async () => undefined as any });
+    const answer = approvals.requestApproval(request());
+    expect(await approvals.answer(boss, await approvals.asked(), { approved: true })).toBe(true);
+    expect((await answer).approved).toBe(true);
+    const before = listPending.mock.calls.length;
+    await approvals.refresh();
+    await approvals.refresh();
+    expect(listPending.mock.calls.length).toBeGreaterThan(before);
   });
 
   it('keeps a question open when its answer cannot be recorded', async () => {
@@ -412,6 +436,10 @@ it('makes no file and loads nothing without a store', async () => {
 
 it('takes the file from gateway.yaml', async () => {
   const read = (approval_store: unknown) => readGatewayConfig({ agents: { a: { instructions: 'x' } }, gateway: { approval_store } });
+  const file = path.join(dir, 'gateway.yaml');
+  fs.writeFileSync(file, 'agents: { a: { instructions: x } }\ngateway: { approval_store: kept/a.sqlite }\n');
+  expect(((await readGatewayConfig(file)).options.approvalStore as ApprovalStore).path).toBe(path.join(fs.realpathSync(dir), 'kept', 'a.sqlite'));
+  fs.rmSync(file);
   const { options, notes } = await read(store.path);
   expect((options.approvalStore as ApprovalStore).path).toBe(store.path);
   expect(notes).toEqual([]);

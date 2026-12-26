@@ -9,7 +9,7 @@ import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import { hostname } from 'os';
 import { approvalDecision, type ApprovalBackendDecision, type ApprovalBackendRequest } from '../approval/backends';
-import type { ApprovalStoreProtocol, StoredApproval } from '../approval/store';
+import type { ApprovalStoreProtocol } from '../approval/store';
 import { redactError } from '../observability/redact';
 import { Logger } from '../utils/logger';
 
@@ -108,7 +108,8 @@ export class SavedApprovals {
 
   /**
    * Record how a question of this gateway was decided, and give the decision that counts: another
-   * gateway on the same store may have been first. With `isFinal` nothing but this one can count.
+   * gateway on the same store may have been first. Its no counts, its yes does not: who gave it was
+   * told that it starts nothing, so a yes here is still needed. With `isFinal` nothing but this one can count.
    */
   record(id: string, decision: ApprovalBackendDecision, isFinal: boolean): Promise<ApprovalBackendDecision> {
     return this.track(async () => {
@@ -117,11 +118,10 @@ export class SavedApprovals {
       if (!decision.approved && decision.approver !== 'gateway') return decision;
       const { get } = this.store;
       const found = get && await this.ask(() => get.call(this.store, id));
-      // Somebody deleted the row, so nobody else has decided.
-      if (found?.value === null) return decision;
-      // Who approved it was told that it starts nothing. So it does not, and a yes here is still needed.
-      if (found?.value.decision?.approved && found.value.decision.metadata.orphaned) return decision;
-      return theirs(found?.value) ?? (decision.approved ? approvalDecision({ approved: false, reason: 'The request was closed elsewhere before this answer.', approver: 'gateway' }) : decision);
+      // Without a row somebody deleted it, so nobody else has decided.
+      if (found && (!found.value || found.value.status === 'approved')) return decision;
+      if (found?.value?.status === 'denied' && found.value.decision) return { ...found.value.decision, approved: false };
+      return decision.approved ? approvalDecision({ approved: false, reason: 'The request was closed elsewhere before this answer.', approver: 'gateway' }) : decision;
     });
   }
 
@@ -140,8 +140,12 @@ export class SavedApprovals {
   }
 
   /** The open questions that no running gateway asks. Undefined when the store cannot say. Never rejects. */
-  async orphans(isKnown: (id: string) => boolean): Promise<{ open: Set<string>; found: SavedQuestion[] } | undefined> {
-    const pending = await this.ask(() => this.store.listPending());
+  orphans(isKnown: (id: string) => boolean): Promise<{ open: Set<string>; found: SavedQuestion[] } | undefined> {
+    return this.track(() => this.look(isKnown));
+  }
+
+  private async look(isKnown: (id: string) => boolean): Promise<{ open: Set<string>; found: SavedQuestion[] } | undefined> {
+    const pending = await this.ask(() => this.listPending());
     if (!pending) return undefined;
     const open = new Set<string>();
     const found: SavedQuestion[] = [];
@@ -175,10 +179,10 @@ export class SavedApprovals {
     return this.track(async () => {
       if (decision.approver !== 'gateway') {
         // A store closes a row also after its time, so that is looked at here.
-        const pending = await this.ask(() => this.store.listPending());
+        const pending = await this.ask(() => this.listPending());
         if (!pending) return undefined;
         if (!pending.value.some(([one]) => one === id)) return false;
-        // The gateway that asked may run on another machine, and must know what was approved here.
+        // For who reads the record: this answer came from a gateway that did not ask.
         decision = { ...decision, metadata: { ...decision.metadata, orphaned: true } };
       }
       const done = await this.ask(() => this.store.resolve(id, withEnd(decision)));
@@ -201,6 +205,12 @@ export class SavedApprovals {
     const done = work();
     this.working.add(done);
     return done.finally(() => this.working.delete(done));
+  }
+
+  private async listPending(): Promise<Array<[string, ApprovalBackendRequest]>> {
+    const rows: unknown = await this.store.listPending();
+    if (!Array.isArray(rows)) throw new Error('listPending() gave no list');
+    return rows;
   }
 
   /** The answer of the store, or undefined when it failed or took too long. Never rejects. */
@@ -236,14 +246,4 @@ export class SavedApprovals {
 /** Python parity: what the gateway refuses by itself is no decision of an operator, so it is recorded as `'expired'`. */
 function withEnd(decision: ApprovalBackendDecision): ApprovalBackendDecision {
   return decision.approver === 'gateway' ? { ...decision, metadata: { ...decision.metadata, terminal: 'expired' } } : decision;
-}
-
-/** What somebody else decided, if it can be followed here. */
-function theirs(row: StoredApproval | undefined): ApprovalBackendDecision | undefined {
-  const { decision, status } = row ?? {};
-  if (!decision || (status !== 'approved' && status !== 'denied')) return undefined;
-  if (status === 'denied') return { ...decision, approved: false };
-  // Python adds changed arguments to the others, JavaScript replaces them all, so it is not clear what was approved.
-  if (!decision.approved || Object.keys(decision.modifiedArgs).length || decision.metadata.removed_args) return undefined;
-  return { ...decision, scope: 'once', scopePattern: null };
 }

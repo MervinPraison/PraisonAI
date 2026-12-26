@@ -9,6 +9,10 @@
  * Python parity: praisonai_bot/bots/_approval_store.py. Both languages can use
  * the same file, also at the same time. As there, each call opens the file and
  * closes it again, so there is nothing to close.
+ *
+ * What is kept: the tool, its arguments and the context as they are, and the
+ * decision with who gave it, for `ttlSeconds` after the decision. A file made
+ * here can be read by its owner only; the rights of an existing file stay.
  */
 import * as fs from 'fs/promises';
 import { homedir } from 'os';

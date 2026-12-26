@@ -8,10 +8,12 @@ What changed in each release of the `praisonai` npm package.
   ApprovalStore() })` with `ApprovalStore` from `praisonai/approval/sqlite-store`, or `gateway.approval_store:
   <path>` in `gateway.yaml`. Operators see a question again after a restart, marked `orphaned`, and their
   answer is recorded; the run that asked is gone, so it starts nothing. The file keeps every decision for seven
-  days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. The first answer
-  counts, but a refusal always refuses. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
-  instead of the terminal.
-- The gateway asks about arguments that JSON cannot hold, such as a `BigInt`; until now the call failed.
+  days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. A tool runs
+  only after a yes at the gateway that asked; a no counts wherever it is given. A relative path starts at the
+  directory of `gateway.yaml`. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
+  instead of the terminal. With a store `gateway.approvals.answer()` returns a promise, so await it.
+- The gateway asks about arguments with a `BigInt`, a `Map` or a `Set`; until now the call failed. Arguments that
+  cannot be shown in full are refused.
 
 ## 1.14.0 (December 2026)
 

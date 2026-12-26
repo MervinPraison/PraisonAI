@@ -58,8 +58,11 @@ export interface WebSocketGatewayOptions {
   /** Seconds a tool waits for an operator's approval before it is refused. Default: 120. */
   approvalTimeout?: number;
   /**
-   * Keeps open approvals through a restart and records every decision, such as `new ApprovalStore()` of
+   * Keeps open approvals through a restart and records what operators decide, such as `new ApprovalStore()` of
    * `praisonai/approval/sqlite-store`. Default: they are in memory only.
+   *
+   * Tool names, arguments and context are written as they are, so give the file the protection its contents need.
+   * The first decision about a question stays in the record, also when a later refusal here still stopped the call.
    */
   approvalStore?: ApprovalStoreProtocol;
   /** Agents by the id clients ask for, or a list that is known by name. */
