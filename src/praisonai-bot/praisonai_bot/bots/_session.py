@@ -79,6 +79,8 @@ _MAX_JOB_TURNS = 5
 _JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
 # The controllers of the turn that launched the job, see ``_launcher_ended()``.
 _JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
+# Filled for the turn of a job when a later message cuts it: that is no stop.
+_JOB_CUT: contextvars.ContextVar = contextvars.ContextVar("job_cut", default=None)
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
@@ -1979,6 +1981,8 @@ class BotSessionManager:
         agent = bound[0]
         _JOB_TURNS.set(started)
         _JOB_LAUNCHED_BY.set(controllers)
+        cut: list = []
+        _JOB_CUT.set(cut)
         self.bind_turn(*bound)
         if getattr(agent, "voices", None):
             from ._room import REPLY_TARGET
@@ -1990,7 +1994,8 @@ class BotSessionManager:
                     agent, prompt=prompt, correlation_id=f"job:{job_id}", **route
                 )
             except InterruptedError as e:
-                if not str(e).endswith("timeout"):  # else its own time limit cut it
+                # A later message or its own time limit cut it, else it was stopped.
+                if not (cut or str(e).endswith("timeout")):
                     logger.info("The turn for background job %s was stopped", job_id)
                     return
                 reply = fallback
@@ -2933,6 +2938,8 @@ class BotSessionManager:
                                     # else ``/new`` cleared this conversation
                                     not self._was_reset([controller])
                                 ):
+                                    if job_turn:
+                                        _JOB_CUT.get().append(True)
                                     # The next message is often about this one.
                                     try:
                                         await loop.run_in_executor(None, partial(

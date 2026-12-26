@@ -406,6 +406,30 @@ def test_a_reset_and_then_a_message_that_interrupts_the_turn():
     assert asyncio.run(run()) == ({}, [])
 
 
+def test_a_message_that_interrupts_the_turn_does_not_lose_the_result():
+    entered, release = threading.Event(), threading.Event()
+
+    def during(prompt, _):
+        if prompt == "job done":
+            entered.set()
+            assert release.wait(5)
+
+    async def run():
+        manager, bot = _session()
+        manager._busy_mode = "interrupt"
+        messenger = await _launch(manager, _Agent(during=during))
+        assert await messenger.continue_turn("job done", **JOB) is True
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert manager.supersede_run("u1", chat_id="123", message_id="2")
+        finally:
+            release.set()
+        await _settle(manager)
+        return bot.sent
+
+    assert [text for _, text, _ in asyncio.run(run())] == [JOB["fallback"]]
+
+
 def test_in_a_shared_chat_the_result_is_not_the_senders_message():
     async def run():
         manager, bot = _session()
