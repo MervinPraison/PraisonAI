@@ -76,6 +76,7 @@ _START_FLAG_KEYS = (
     "queue_depth", "overflow_policy", "reliability", "openai_api", "mcp",
     "identity_store", "scale_to_zero", "idle_minutes", "drain_marker",
     "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode", "tunnel",
+    "tracing",
 )
 
 
@@ -332,6 +333,7 @@ class GatewayHandler:
         trusted_proxies: Optional[list] = None,
         safe_mode: Optional[bool] = None,
         tunnel: Optional[str] = None,
+        tracing: Optional[bool] = None,
     ) -> int:
         """Start the gateway server.
 
@@ -372,6 +374,11 @@ class GatewayHandler:
             safe_mode: Skip external plugins and inbound YAML hooks (#5747)
                 by setting ``PRAISONAI_NO_PLUGINS`` for this process. Persisted
                 so a direct ``restart`` stays in safe mode.
+            tunnel: Installed program (``cloudflared`` | ``ngrok``) that gives
+                the gateway a public address (#8519). Overrides
+                ``gateway.tunnel``.
+            tracing: Publish trace events of WebSocket and channel turns on
+                the default ``EventBus`` (#8577). Overrides ``gateway.tracing``.
         """
         # Ensure INFO-level logs surface to bot-stdout.log / bot-stderr.log
         # when running under launchd / systemd. Many key lifecycle events
@@ -388,14 +395,10 @@ class GatewayHandler:
         if _root.level > logging.INFO or _root.level == logging.NOTSET:
             _root.setLevel(logging.INFO)
 
-        # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
-        # substitution — daemons don't inherit shell env.
-        _load_praisonai_env_file()
-
         # Validate --tunnel before anything is saved (#8519): an invalid
         # or unavailable provider must not overwrite a running gateway's
-        # restart flags, or its next restart would fail to relaunch.
-        # An empty value is an error, not a silent YAML fallback.
+        # restart flags, and it is a fatal config error, not a transient
+        # failure a supervisor should retry.
         if tunnel is not None:
             import shutil
 
@@ -413,6 +416,10 @@ class GatewayHandler:
                     f"or not on PATH; install {tunnel} first"
                 )
                 return GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+        # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
+        # substitution — daemons don't inherit shell env.
+        _load_praisonai_env_file()
 
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
@@ -448,6 +455,7 @@ class GatewayHandler:
             "trusted_proxies": trusted_proxies,
             "safe_mode": safe_mode,
             "tunnel": tunnel,
+            "tracing": tracing,
         }
 
         def _commit_start_flags() -> None:
@@ -485,9 +493,6 @@ class GatewayHandler:
             # CLI --trusted-proxy overrides gateway.trusted_proxies in YAML (#5312)
             if trusted_proxies:
                 self._gateway._trusted_proxies_override = list(trusted_proxies)
-            # CLI --tunnel overrides gateway.tunnel in YAML (#8519)
-            if tunnel is not None:
-                self._gateway._tunnel_override = tunnel
             # CLI --reliability preset overrides gateway.reliability in YAML (#2531)
             if reliability is not None:
                 self._gateway._reliability_override = reliability
@@ -532,6 +537,11 @@ class GatewayHandler:
                 self._gateway._watchdog_override = watchdog
             if watchdog_timeout is not None:
                 self._gateway._watchdog_timeout_override = watchdog_timeout
+            if tunnel is not None:
+                self._gateway._tunnel_override = tunnel
+            # CLI --tracing/--no-tracing overrides gateway.tracing in YAML (#8577)
+            if tracing is not None:
+                self._gateway._tracing_override = tracing
             print(f"Loading gateway config from {config_file}")
             # Config wiring validated; the gateway is about to bind. Persist the
             # launch posture now so a restart can replay it, but only after the
@@ -557,6 +567,13 @@ class GatewayHandler:
                 print(f"Fatal config error: {e}")
                 return GATEWAY_FATAL_CONFIG_EXIT_CODE
             except Exception as e:
+                # A refused startup configuration (e.g. a tunnel with a
+                # weak token or TLS) will not fix itself on retry.
+                from praisonai_bot.gateway.auth import GatewayStartupError
+
+                if isinstance(e, GatewayStartupError):
+                    print(f"Fatal config error: {e}")
+                    return GATEWAY_FATAL_CONFIG_EXIT_CODE
                 print(f"Error starting gateway: {e}")
                 return classify_exit_reason(e)
             return GATEWAY_OK_EXIT_CODE
@@ -569,11 +586,14 @@ class GatewayHandler:
             config.trusted_proxies = [
                 str(p).strip() for p in trusted_proxies if str(p).strip()
             ]
+        trace_hook = None
+        if tracing:
+            from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+            trace_hook = EventBusGatewayTraceHook()
         self._gateway = WebSocketGateway(
-            config=config, openai_api=openai_api, mcp=mcp
+            config=config, openai_api=openai_api, mcp=mcp, trace_hook=trace_hook
         )
-        if tunnel is not None:
-            self._gateway._tunnel_override = tunnel
         # CLI --watchdog also applies in no-config mode (#3410): build the
         # opt-in liveness watchdog directly since start_with_config's YAML
         # wiring is skipped here. No-op unless --watchdog is passed.
@@ -583,6 +603,8 @@ class GatewayHandler:
             self._gateway._configure_watchdog(
                 self._gateway._merge_watchdog_overrides(None)
             )
+        if tunnel is not None:
+            self._gateway._tunnel_override = tunnel
         # Resolved graceful-drain window for this no-config run. Defaults to the
         # explicit ``--drain-timeout`` (``None`` → gateway default) and is
         # replaced below by the ``--reliability`` preset's drain when a preset
@@ -659,6 +681,13 @@ class GatewayHandler:
             print(f"Fatal config error: {e}")
             return GATEWAY_FATAL_CONFIG_EXIT_CODE
         except Exception as e:
+            # A refused startup configuration (e.g. a tunnel with a
+            # weak token or TLS) will not fix itself on retry.
+            from praisonai_bot.gateway.auth import GatewayStartupError
+
+            if isinstance(e, GatewayStartupError):
+                print(f"Fatal config error: {e}")
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
             print(f"Error starting gateway: {e}")
             return classify_exit_reason(e)
         return GATEWAY_OK_EXIT_CODE
@@ -690,6 +719,12 @@ class GatewayHandler:
             )
 
         from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
+
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            raise FatalConfigError(f"Agent file {file_path}: {e}") from e
 
         agents = config["agents"]
         if not isinstance(agents, list):

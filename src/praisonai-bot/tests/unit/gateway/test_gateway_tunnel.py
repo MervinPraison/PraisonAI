@@ -1,448 +1,787 @@
-"""Gateway public tunnel via cloudflared/ngrok (#8519)."""
+"""``gateway start --tunnel``: a public address from an installed program (#8519).
+
+``FakeProcess`` stands in for cloudflared and ngrok; one test runs a shell script.
+"""
 
 import asyncio
-import shutil
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import textwrap
+import time
+from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
-from praisonai_bot.gateway.auth import GatewayStartupError
+pytest.importorskip("starlette")
+uvicorn = pytest.importorskip("uvicorn")
+
 from praisonai_bot.gateway import tunnel as tunnel_module
-from praisonai_bot.gateway.tunnel import GatewayTunnel
+from praisonai_bot.gateway.auth import GatewayStartupError
+from praisonai_bot.gateway.server import WebSocketGateway
+from praisonai_bot.gateway.tunnel import GatewayTunnel, assert_tunnel_safe
+from praisonaiagents.gateway.config import GatewayConfig, SessionConfig
+
+TOKEN = "tunnel-test-token-0123456789"
+CLOUDFLARED = "https://calm-river-12.trycloudflare.com"
+NGROK = "https://ab12-203-0-113-9.ngrok-free.app"
+CLOUDFLARED_LINES = [
+    "INF Requesting new quick Tunnel on trycloudflare.com...",
+    f"INF |  {CLOUDFLARED}  |",
+]
+NGROK_LINES = [
+    "t=2026-12-25 lvl=info msg=\"starting web service\" obj=web addr=127.0.0.1:4040",
+    f"t=2026-12-25 lvl=info msg=\"started tunnel\" addr=http://127.0.0.1:8765 url={NGROK}",
+]
 
 
-class _FakeStdout:
-    def __init__(self, lines):
-        self._lines = list(lines)
+class FakeProcess:
+    """A tunnel program that prints ``lines`` and runs until it is stopped."""
 
-    async def readline(self):
-        if self._lines:
-            return self._lines.pop(0)
-        await asyncio.sleep(3600)
-        return b""
-
-
-class _FakeProcess:
-    def __init__(self, lines):
-        self.stdout = _FakeStdout(lines)
+    def __init__(self, lines, stubborn=False):
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_data("".join(f"{line}\n" for line in lines).encode())
         self.returncode = None
-        self.terminated = False
-        self.killed = False
+        self.signals = []  # True for a forced stop
+        self._stubborn = stubborn
+        self._ended = asyncio.Event()
 
-    def terminate(self):
-        self.terminated = True
-        self.returncode = 0
+    def end(self, code):
+        if self.returncode is None:
+            self.returncode = code
+            self.stdout.feed_eof()
+            self._ended.set()
 
-    def kill(self):
-        self.killed = True
-        self.returncode = -9
+    def signal(self, force):
+        self.signals.append(force)
+        if force or not self._stubborn:
+            self.end(-9 if force else -15)
 
     async def wait(self):
+        await self._ended.wait()
         return self.returncode
 
 
-def _install_fake(monkeypatch, lines):
-    process = _FakeProcess(lines)
-    calls = {}
+class Programs:
+    """The programs started so far, and what the next one prints."""
 
-    async def fake_exec(*argv, **kwargs):
-        calls["argv"] = argv
-        calls["kwargs"] = kwargs
+    def __init__(self):
+        self.lines = CLOUDFLARED_LINES
+        self.stubborn = False
+        self.exits = False
+        self.calls = []
+        self.processes = []
+
+    async def start(self, *command, **kwargs):
+        process = FakeProcess(self.lines, self.stubborn)
+        if self.exits:
+            process.end(1)
+        self.calls.append((command, kwargs))
+        self.processes.append(process)
         return process
 
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    return process, calls
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for var in ("PRAISONAI_HOME", "HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", TOKEN)
+    # Unset, so that a direct local request normally needs no token.
+    monkeypatch.setenv("ALLOW_LOOPBACK_BYPASS", "")
+    monkeypatch.setenv("GATEWAY_ALLOWED_ORIGINS", "")
 
 
-@pytest.mark.asyncio
-async def test_cloudflared_address_found_and_api_ignored(monkeypatch):
-    _, calls = _install_fake(
-        monkeypatch,
-        [
-            b"INF api.trycloudflare.com endpoint https://api.trycloudflare.com\n",
-            b"INF |  https://brave-river-1234.trycloudflare.com  |\n",
-        ],
+@pytest.fixture
+def programs(monkeypatch):
+    programs = Programs()
+    monkeypatch.setattr(tunnel_module.shutil, "which", lambda name: f"/opt/{name}")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", programs.start)
+    # Never signal a real process group on behalf of a fake one.
+    monkeypatch.setattr(
+        GatewayTunnel, "_signal", staticmethod(lambda process, force: process.signal(force))
     )
+    return programs
+
+
+def _gateway(**config):
+    return WebSocketGateway(config=GatewayConfig(
+        **{"auth_token": TOKEN, "session_config": SessionConfig(persist=False), **config}
+    ))
+
+
+async def _start_up_only(server, sockets=None):
+    """``uvicorn.Server.serve`` that ends once the gateway has started."""
+    await server.startup(sockets=sockets)
+
+
+@asynccontextmanager
+async def _running(provider=None, **config):
+    """The real app and start-up, with only the listener replaced."""
+    serving, shutdown = asyncio.Event(), asyncio.Event()
+
+    async def serve(server):
+        await server.startup()
+        serving.set()
+        await shutdown.wait()
+
+    gateway = _gateway(**config)
+    gateway._tunnel_override = provider
+    with patch("uvicorn.Server.serve", serve), patch("uvicorn.Server.startup", AsyncMock()):
+        task = asyncio.create_task(gateway._start_locked())
+        try:
+            await asyncio.wait_for(serving.wait(), 5)
+            yield gateway
+        finally:
+            shutdown.set()
+            await task
+            await gateway.stop()
+
+
+async def _get(gateway, path="/info", **headers):
+    transport = httpx.ASGITransport(app=gateway._server.config.app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        return (await client.get(path, headers=headers)).status_code
+
+
+# --- the program ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("provider, lines, address, arguments", [
+    ("cloudflared", CLOUDFLARED_LINES, CLOUDFLARED,
+     ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:9000"]),
+    ("ngrok", NGROK_LINES, NGROK,
+     ["http", "http://127.0.0.1:9000", "--log", "stdout", "--log-format", "logfmt"]),
+])
+async def test_address_is_found_and_close_ends_the_program(
+    programs, monkeypatch, provider, lines, address, arguments
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-for-the-tunnel")
+    monkeypatch.setenv("NGROK_AUTHTOKEN", "ngrok-own-setting")
+    programs.lines = lines
+    tunnel = GatewayTunnel(provider, 9000)
+
+    assert await tunnel.start() == address
+
+    (command, kwargs), = programs.calls
+    assert list(command) == [f"/opt/{provider}", *arguments]
+    assert kwargs["stderr"] == asyncio.subprocess.STDOUT
+    assert "GATEWAY_AUTH_TOKEN" not in kwargs["env"]
+    assert "OPENAI_API_KEY" not in kwargs["env"]
+    assert kwargs["env"]["NGROK_AUTHTOKEN"] == "ngrok-own-setting"
+
+    await tunnel.close()
+    await tunnel.close()
+    assert programs.processes[0].signals == [False]
+
+
+async def test_the_api_address_of_cloudflare_is_ignored(programs):
+    programs.lines = ["ERR https://api.trycloudflare.com/tunnel is slow", *CLOUDFLARED_LINES]
     tunnel = GatewayTunnel("cloudflared", 8765)
-    assert await tunnel.start() == "https://brave-river-1234.trycloudflare.com"
-    assert calls["argv"][1:] == (
-        "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8765",
-    )
+    assert await tunnel.start() == CLOUDFLARED
     await tunnel.close()
 
 
-@pytest.mark.asyncio
-async def test_ngrok_address_found(monkeypatch):
-    _, calls = _install_fake(
-        monkeypatch,
-        [b't=2026 lvl=info msg="started tunnel" url=https://abc.ngrok-free.app\n'],
-    )
-    tunnel = GatewayTunnel("ngrok", 9000)
-    assert await tunnel.start() == "https://abc.ngrok-free.app"
-    assert calls["argv"][1:] == (
-        "http", "http://127.0.0.1:9000",
-        "--log", "stdout", "--log-format", "logfmt",
-    )
-    await tunnel.close()
-
-
-@pytest.mark.asyncio
-async def test_missing_program_names_it(monkeypatch):
-    monkeypatch.setattr(shutil, "which", lambda name: None)
+async def test_missing_program_is_named(programs, monkeypatch):
+    monkeypatch.setattr(tunnel_module.shutil, "which", lambda name: None)
     with pytest.raises(GatewayStartupError, match="cloudflared"):
         await GatewayTunnel("cloudflared", 8765).start()
+    assert programs.calls == []
 
 
-@pytest.mark.asyncio
-async def test_timeout_stops_process(monkeypatch):
-    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
-    with pytest.raises(GatewayStartupError, match="did not print"):
-        await GatewayTunnel("ngrok", 8765).start(timeout=0.05)
-    assert process.terminated
+async def test_no_address_in_time_stops_the_program(programs, monkeypatch):
+    monkeypatch.setattr(tunnel_module, "START_TIMEOUT", 0.05)
+    programs.lines = ["INF still trying"]
+    with pytest.raises(GatewayStartupError, match="no public address"):
+        await GatewayTunnel("cloudflared", 8765).start()
+    assert programs.processes[0].signals == [False]
 
 
-@pytest.mark.asyncio
-async def test_close_twice_is_safe(monkeypatch):
-    process, _ = _install_fake(
-        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
-    )
+async def test_program_that_ends_early_is_reported_without_its_output(programs):
+    programs.lines, programs.exits = ["ERROR: bad authtoken: ngrok-secret"], True
+    with pytest.raises(GatewayStartupError, match="no public address") as error:
+        await GatewayTunnel("ngrok", 8765).start()
+    assert "ngrok-secret" not in str(error.value)
+
+
+async def test_cancelled_start_stops_the_program(programs):
+    programs.lines = []
+    task = asyncio.create_task(GatewayTunnel("cloudflared", 8765).start())
+    while not programs.processes:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert programs.processes[0].returncode is not None
+
+
+async def test_close_kills_a_program_that_does_not_stop(programs, monkeypatch):
+    monkeypatch.setattr(tunnel_module, "STOP_TIMEOUT", 0.05)
+    programs.stubborn = True
     tunnel = GatewayTunnel("cloudflared", 8765)
     await tunnel.start()
     await tunnel.close()
+    assert programs.processes[0].signals == [False, True]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a shell and process groups")
+async def test_close_ends_what_a_launcher_script_started(tmp_path, monkeypatch, is_gone):
+    """The ``ngrok`` on the PATH may be a script that runs the real program."""
+    script, child = tmp_path / "cloudflared", tmp_path / "child"
+    script.write_text(f'#!/bin/sh\nsleep 60 &\necho $! > "{child}"\necho {CLOUDFLARED} >&2\nwait\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(tunnel_module.shutil, "which", lambda name: str(script))
+
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    assert await tunnel.start() == CLOUDFLARED
+    process, pid = tunnel._process, int(child.read_text())
     await tunnel.close()
-    assert process.terminated
+
+    assert process.returncode == -signal.SIGTERM
+    for _ in range(300):
+        if is_gone(pid):
+            break
+        await asyncio.sleep(0.01)
+    assert is_gone(pid)
 
 
-def test_unknown_provider_refused():
-    with pytest.raises(GatewayStartupError, match="Unknown tunnel provider"):
-        GatewayTunnel("tailscale", 8765)
+async def test_output_is_read_after_the_address_and_an_early_end_is_logged(programs, caplog):
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    await tunnel.start()
+    process = programs.processes[0]
+    process.stdout.feed_data(b"x" * 300_000)
+    process.end(1)
+    await asyncio.wait_for(tunnel._reader, 5)
+    assert process.stdout.at_eof()
+    assert "no longer works" in caplog.text
+    await tunnel.close()
+    assert process.signals == []
 
 
-@pytest.mark.asyncio
-async def test_weak_token_refused_before_binding(monkeypatch):
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
-    from praisonaiagents.gateway import GatewayConfig
+# --- what is refused before the gateway binds ----------------------------
 
-    from praisonai_bot.gateway.server import WebSocketGateway
 
-    config = GatewayConfig(host="127.0.0.1", port=8765, auth_token="change-me")
-    gateway = WebSocketGateway(config=config)
+@pytest.mark.parametrize("config, reason", [
+    ({"auth_token": "change-me"}, "weak"),
+    ({"auth_token": ""}, "weak"),
+    ({"auth_token": "  "}, "weak"),
+    ({"ssl_cert": "cert.pem", "ssl_key": "key.pem"}, "ssl_cert"),
+    ({"host": "192.168.1.5"}, "192.168.1.5"),
+])
+def test_unsafe_configuration_is_refused(programs, config, reason):
+    with pytest.raises(GatewayStartupError, match=reason):
+        assert_tunnel_safe("cloudflared", GatewayConfig(**{"auth_token": TOKEN, **config}))
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "localhost", "0.0.0.0", "::"])
+def test_loopback_and_wildcard_hosts_are_accepted(programs, host):
+    assert_tunnel_safe("ngrok", GatewayConfig(host=host, auth_token=TOKEN))
+
+
+async def test_weak_token_stops_the_start_before_anything_runs(programs):
+    gateway = _gateway(auth_token="change-me")
     gateway._tunnel_provider = "cloudflared"
     with pytest.raises(GatewayStartupError):
         await gateway._start_locked()
+    assert gateway._server is None and programs.calls == []
 
 
-def test_tunnel_schema_accepts_providers_and_rejects_others():
-    from pydantic import ValidationError
-
-    from praisonai_bot.bots._config_schema import GatewayServerSchema
-
-    assert GatewayServerSchema(tunnel="ngrok").tunnel == "ngrok"
-    assert GatewayServerSchema().tunnel is None
-    with pytest.raises(ValidationError):
-        GatewayServerSchema(tunnel="tailscale")
+def test_weak_token_is_refused_on_reload_while_a_tunnel_is_set():
+    gateway = _gateway()
+    gateway._check_reloaded_auth_token({"auth_token": "change-me"})  # loopback only: allowed
+    gateway._tunnel_provider = "ngrok"
+    for weak in ("change-me", "  "):
+        with pytest.raises(ValueError, match="placeholder"):
+            gateway._check_reloaded_auth_token({"auth_token": weak})
 
 
-def test_reload_weak_token_refused_with_tunnel_on_loopback():
-    from praisonaiagents.gateway import GatewayConfig
+@pytest.mark.parametrize("attribute", ["_tunnel_override", "_tunnel_provider"])
+def test_shell_tools_see_a_public_gateway(attribute):
+    """Blanket shell approval is for a gateway that only this machine can reach."""
+    gateway = _gateway()
+    assert gateway._resolve_gateway_bind_host() == "127.0.0.1"
+    setattr(gateway, attribute, "ngrok")
+    assert gateway._resolve_gateway_bind_host() == "0.0.0.0"
 
-    from praisonai_bot.gateway.server import WebSocketGateway
 
-    config = GatewayConfig(
-        host="127.0.0.1", port=8765, auth_token="a-strong-token-0123456789"
+# --- the running gateway -------------------------------------------------
+
+
+async def test_without_a_tunnel_nothing_changes(programs, capsys):
+    async with _running() as gateway:
+        assert await _get(gateway) == 200
+        assert gateway.config.allowed_origins == []
+    assert programs.calls == []
+    assert "Public URL" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bypass", ["", "true"])
+async def test_direct_local_request_needs_a_token_with_a_tunnel(programs, capsys, monkeypatch, bypass):
+    monkeypatch.setenv("ALLOW_LOOPBACK_BYPASS", bypass)
+    async with _running("cloudflared", allowed_origins=["https://ui.example"]) as gateway:
+        assert await _get(gateway) == 401
+        assert await _get(gateway, Authorization=f"Bearer {TOKEN}") == 200
+        assert gateway.config.allowed_origins == ["https://ui.example", CLOUDFLARED]
+        page = {"Authorization": f"Bearer {TOKEN}", "Origin": CLOUDFLARED}
+        assert await _get(gateway, **page) == 200
+        assert programs.processes[0].signals == []
+    assert programs.processes[0].signals == [False]
+    printed = capsys.readouterr()
+    assert f"Public URL: {CLOUDFLARED}" in printed.out
+    assert TOKEN not in printed.out + printed.err
+
+
+async def test_shutdown_ends_the_program_before_serve_returns(programs):
+    """After ``serve()`` uvicorn raises SIGTERM again, which can end the process."""
+    async with _running("cloudflared") as gateway:
+        with patch("uvicorn.Server.shutdown", AsyncMock()):
+            await gateway._server.shutdown()
+        assert programs.processes[0].signals == [False]
+
+
+async def test_stop_request_ends_the_wait_for_an_address(programs):
+    programs.lines = []
+    gateway = _gateway()
+    gateway._tunnel_override = "cloudflared"
+    with patch("uvicorn.Server.serve", _start_up_only), patch("uvicorn.Server.startup", AsyncMock()):
+        task = asyncio.create_task(gateway._start_locked())
+        while not programs.processes:
+            await asyncio.sleep(0.01)
+        gateway._server.should_exit = True
+        await asyncio.wait_for(task, 5)
+    assert programs.processes[0].signals == [False]
+    await gateway.stop()
+
+
+async def _serve_of_old_uvicorn(server, sockets=None):
+    """``uvicorn.Server._serve`` of 0.34, which the package allows."""
+    server.config.load()
+    server.lifespan = server.config.lifespan_class(server.config)
+    await server.startup(sockets=sockets)
+    if server.should_exit:
+        return
+    await server.main_loop()
+    await server.shutdown(sockets=sockets)
+
+
+@pytest.mark.parametrize("serve", [_serve_of_old_uvicorn, uvicorn.Server._serve])
+async def test_stop_request_during_the_wait_closes_the_port(programs, serve):
+    programs.lines = []
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    gateway = _gateway(port=port)
+    gateway._tunnel_override = "cloudflared"
+    shutdowns, shutdown = [], uvicorn.Server.shutdown
+
+    async def counted(server, sockets=None):
+        shutdowns.append(server)
+        await shutdown(server, sockets)
+
+    with patch("uvicorn.Server._serve", serve), patch("uvicorn.Server.shutdown", counted):
+        task = asyncio.create_task(gateway._start_locked())
+        while not programs.processes:
+            await asyncio.sleep(0.01)
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        gateway._server.should_exit = True
+        await asyncio.wait_for(task, 10)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), 5).close()
+    assert len(shutdowns) == 1
+    await gateway.stop()
+
+
+@pytest.mark.parametrize("lines", [[], CLOUDFLARED_LINES], ids=["during the wait", "while serving"])
+async def test_cancelled_start_closes_the_port(programs, lines):
+    programs.lines = lines
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    gateway = _gateway(port=port)
+    gateway._tunnel_override = "cloudflared"
+    task = asyncio.create_task(gateway._start_locked())
+    while not (gateway.config.allowed_origins if lines else programs.processes):
+        await asyncio.sleep(0.01)
+    socket.create_connection(("127.0.0.1", port), 5).close()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), 5).close()
+    assert programs.processes[0].signals == [False]
+    await gateway.stop()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a shell and POSIX signals")
+@pytest.mark.parametrize("number, prints_address", [
+    (signal.SIGTERM, False), (signal.SIGTERM, True),
+    # A closed terminal. (Windows has no SIGHUP.)
+    (getattr(signal, "SIGHUP", None), False), (getattr(signal, "SIGHUP", None), True),
+])
+def test_no_program_is_left_when_a_signal_ends_the_gateway(tmp_path, is_gone, number, prints_address):
+    """The real server in its own process, also while it still waits for an address."""
+    child, script = tmp_path / "child", tmp_path / "cloudflared"
+    script.write_text(
+        f'#!/bin/sh\n{f"echo {CLOUDFLARED}" if prints_address else ":"}\necho $$ > "{child}"\nexec sleep 60\n'
     )
-    gateway = WebSocketGateway(config=config)
+    script.chmod(0o755)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    code = textwrap.dedent(f"""
+        import asyncio
+        from praisonai_bot.gateway.server import WebSocketGateway
+        from praisonaiagents.gateway.config import GatewayConfig, SessionConfig
+        gateway = WebSocketGateway(config=GatewayConfig(
+            port={port}, auth_token="{TOKEN}", session_config=SessionConfig(persist=False)))
+        gateway._tunnel_override = "cloudflared"
+        asyncio.run(gateway.start())
+    """)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+           "PYTHONPATH": os.pathsep.join(sys.path)}
+    gateway = subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        if prints_address:
+            assert gateway.stdout.readline().strip() == f"Public URL: {CLOUDFLARED}"
+        deadline = time.monotonic() + 60
+        while not (child.exists() and child.read_text().strip()):
+            assert gateway.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        # The gateway already serves this machine while it waits.
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        gateway.send_signal(number)
+        gateway.wait(30)
+        pid = int(child.read_text())
+        for _ in range(100):
+            if is_gone(pid):
+                break
+            time.sleep(0.05)
+        assert is_gone(pid)
+    finally:
+        gateway.kill()
+        gateway.communicate()
+        if child.exists() and child.read_text().strip():
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(int(child.read_text()), signal.SIGKILL)
+
+
+async def test_no_tunnel_opens_when_the_port_is_taken(programs):
+    """Else the address would show another program's service."""
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        gateway = _gateway(port=other.getsockname()[1])
+        gateway._tunnel_override = "cloudflared"
+        with pytest.raises(SystemExit):
+            # Not a task: asyncio would raise SystemExit through the loop too.
+            await gateway._start_locked()
+    assert programs.calls == []
+
+
+@pytest.mark.parametrize("override, signals", [(None, [False]), ("cloudflared", [])])
+async def test_removing_the_yaml_key_closes_the_tunnel_on_reload(programs, tmp_path, override, signals):
+    config = {"agents": {"a": {"instructions": "hi"}},
+              "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}}}
+    path = tmp_path / "gateway.yaml"
+    path.write_text(json.dumps(config))
+    async with _running("cloudflared") as gateway:
+        gateway._tunnel_override = override
+        gateway._loaded_config = gateway.load_gateway_config(
+            {**config, "gateway": {"tunnel": "cloudflared"}})
+        with patch.multiple(gateway, start_channels=AsyncMock(
+            side_effect=lambda *_a, **_k: gateway._channel_bots.update(telegram=object())
+        ), stop_channels=AsyncMock(), _load_declarative_schedules=lambda *_a: None):
+            await gateway.reload_config(str(path))
+        gateway._channel_bots.clear()
+        assert programs.processes[0].signals == signals
+        assert await _get(gateway) == 401  # the access rules stay
+
+
+@pytest.mark.parametrize("lines", [[], CLOUDFLARED_LINES], ids=["no address", "address"])
+async def test_tunnel_removed_while_its_program_is_created_does_not_open(
+    programs, monkeypatch, capsys, lines
+):
+    programs.lines = lines
+    creating, created = asyncio.Event(), asyncio.Event()
+
+    async def slow_start(*command, **kwargs):
+        creating.set()
+        await created.wait()
+        return await programs.start(*command, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_start)
+    gateway = _gateway()
     gateway._tunnel_provider = "cloudflared"
-    with pytest.raises(ValueError):
-        gateway._check_reloaded_auth_token({"auth_token": "change-me"})
-    # Without a tunnel, loopback reload keeps the permissive rule.
-    gateway._tunnel_provider = None
-    gateway._check_reloaded_auth_token({"auth_token": "change-me"})
+    gateway._server = SimpleNamespace(should_exit=False)
+    opening = asyncio.create_task(gateway._open_tunnel())
+    await creating.wait()
+    await gateway._close_tunnel()  # as a reload does
+    created.set()
+    await asyncio.wait_for(opening, 5)
+    assert programs.processes[0].signals == [False]
+    assert gateway.config.allowed_origins == []
+    assert "Public URL" not in capsys.readouterr().out
 
 
-@pytest.mark.asyncio
-async def test_tunnel_opens_only_after_listener_started(monkeypatch):
-    from praisonaiagents.gateway import GatewayConfig
-
-    from praisonai_bot.gateway.server import WebSocketGateway
-
-    opened = []
-
-    class _FakeTunnel:
-        def __init__(self, provider, port, host="127.0.0.1"):
-            opened.append((provider, port, host))
-
-        async def start(self):
-            return "https://example.trycloudflare.com"
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
-    config = GatewayConfig(
-        host="127.0.0.1", port=8765, auth_token="a-strong-token-0123456789"
-    )
-    gateway = WebSocketGateway(config=config)
-    gateway._tunnel_provider = "cloudflared"
-
-    class _Server:
-        started = False
-
-    gateway._server = _Server()
-    task = asyncio.create_task(gateway._open_tunnel_when_listening())
-    await asyncio.sleep(0.25)
-    assert opened == []  # listener not up yet: no tunnel, no public URL
-    gateway._server.started = True
-    await asyncio.wait_for(task, timeout=5)
-    assert opened == [("cloudflared", gateway._port, "127.0.0.1")]
-    assert "https://example.trycloudflare.com" in gateway.config.allowed_origins
+@pytest.mark.parametrize("override, started", [(None, 0), ("cloudflared", 1)])
+async def test_tunnel_removed_before_it_opens_is_not_started(programs, override, started):
+    """A reload can come while the gateway still resumes interrupted turns."""
+    gateway = _gateway()
+    gateway._tunnel_override, gateway._tunnel_provider = override, "cloudflared"
+    gateway._loaded_config = {"gateway": {"port": 8765}}
+    gateway._server = SimpleNamespace(should_exit=False)
+    await gateway._open_tunnel()
+    await gateway._close_tunnel()
+    assert len(programs.calls) == started
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "host,expected",
-    [("127.0.0.2", "http://127.0.0.2:8765"), ("::1", "http://[::1]:8765")],
-)
-async def test_tunnel_forwards_to_bound_loopback(monkeypatch, host, expected):
-    _, calls = _install_fake(
-        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
-    )
+async def test_gateway_serves_locally_when_the_tunnel_fails(programs, caplog):
+    programs.lines, programs.exits = [], True
+    async with _running("cloudflared") as gateway:
+        assert await _get(gateway, Authorization=f"Bearer {TOKEN}") == 200
+        assert await _get(gateway) == 401
+        assert gateway.config.allowed_origins == []
+    assert "No public address" in caplog.text
+
+
+@pytest.mark.parametrize("provider, last", [(None, "origin_not_allowed"), ("cloudflared", "rate_limited")])
+def test_websocket_attempts_are_limited_with_a_tunnel(programs, provider, last):
+    from starlette.testclient import TestClient
+
+    async def build():
+        async with _running(provider) as gateway:
+            return gateway._server.config.app
+
+    with TestClient(asyncio.run(build()), base_url="http://127.0.0.1:8765") as client:
+        for _ in range(11):
+            with client.websocket_connect("/ws", headers={"origin": "https://foreign.example"}) as ws:
+                code = ws.receive_json()["code"]
+    assert code == last
+
+
+@pytest.mark.parametrize("override, started", [(None, "ngrok"), ("cloudflared", "cloudflared")])
+def test_yaml_key_opens_a_tunnel_and_the_cli_wins(
+    programs, monkeypatch, capsys, model_catalogue_cache, override, started
+):
+    programs.lines = [*NGROK_LINES, *CLOUDFLARED_LINES]
+    gateway = _gateway()
+    gateway._tunnel_override = override
+    monkeypatch.setattr(gateway, "start", gateway._start_locked)
+    monkeypatch.setattr(gateway, "_start_scheduler_tick", lambda *_a, **_k: None)
+    monkeypatch.setattr(gateway, "_acquire_state_lock", lambda *_a, **_k: None)
+    config = {"agents": {"a": {"instructions": "hi"}}, "gateway": {"tunnel": "ngrok"},
+              "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}}}
+    monkeypatch.setattr(gateway, "start_channels", AsyncMock())
+    with patch("uvicorn.Server.serve", _start_up_only), patch("uvicorn.Server.startup", AsyncMock()):
+        asyncio.run(gateway.start_with_config(config))
+    assert [command[0] for command, _ in programs.calls] == [f"/opt/{started}"]
+    assert "Public URL: https://" in capsys.readouterr().out
+
+
+def test_yaml_rejects_another_program():
+    with pytest.raises(ValueError, match="cloudflared"):
+        WebSocketGateway.load_gateway_config({
+            "agents": {"a": {"instructions": "hi"}}, "gateway": {"tunnel": "tailscale"},
+            "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}},
+        })
+
+
+# --- hardening merged from #8533 ------------------------------------------
+
+
+@pytest.mark.parametrize("host, expected", [
+    ("127.0.0.2", "http://127.0.0.2:8765"),
+    ("::1", "http://[::1]:8765"),
+])
+async def test_tunnel_forwards_to_the_bound_loopback(programs, host, expected):
     tunnel = GatewayTunnel("cloudflared", 8765, host=host)
-    await tunnel.start()
-    assert expected in calls["argv"]
+    assert await tunnel.start() == CLOUDFLARED
+    (command, _), = programs.calls
+    assert expected in command
     await tunnel.close()
 
 
-@pytest.mark.asyncio
-async def test_close_keeps_draining_until_process_exits(monkeypatch):
-    process, _ = _install_fake(
-        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
-    )
+async def test_second_start_is_refused_and_reuse_after_close_works(programs):
     tunnel = GatewayTunnel("cloudflared", 8765)
-    await tunnel.start()
-    drain_task = tunnel._drain_task
-    assert drain_task is not None
-    seen = {}
-
-    async def wait():
-        seen["drain_done_during_wait"] = drain_task.done()
-        return process.returncode
-
-    process.wait = wait
+    assert await tunnel.start() == CLOUDFLARED
+    with pytest.raises(GatewayStartupError, match="already started"):
+        await tunnel.start()
+    assert len(programs.processes) == 1  # no leaked second child
     await tunnel.close()
-    # Drain was still running while waiting for the process to exit,
-    # and is cleaned up afterwards.
-    assert seen["drain_done_during_wait"] is False
-    assert tunnel._drain_task is None
+    assert await tunnel.start() == CLOUDFLARED
+    await tunnel.close()
+    assert [p.signals for p in programs.processes] == [[False], [False]]
 
 
-@pytest.mark.asyncio
-async def test_failed_start_closes_spawned_process(monkeypatch):
-    process, _ = _install_fake(monkeypatch, [b"boom\n", b""])
-    with pytest.raises(GatewayStartupError, match="exited before"):
-        await GatewayTunnel("ngrok", 8765).start()
-    assert process.terminated
-
-
-def test_cli_rejects_invalid_tunnel_before_saving_flags(monkeypatch):
-    from praisonaiagents.gateway import GATEWAY_FATAL_CONFIG_EXIT_CODE
-
-    from praisonai_bot.cli.features import gateway as gateway_feature
-
-    saved = []
-    monkeypatch.setattr(
-        gateway_feature, "_persist_start_flags",
-        lambda *a, **k: saved.append(a),
-    )
-    handler = gateway_feature.GatewayHandler()
-    for bad in ("", "tailscale"):
-        assert handler.start(tunnel=bad) == GATEWAY_FATAL_CONFIG_EXIT_CODE
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    assert (
-        handler.start(tunnel="ngrok")
-        == GATEWAY_FATAL_CONFIG_EXIT_CODE
-    )
-    assert saved == []
-
-
-@pytest.mark.asyncio
-async def test_close_during_pending_spawn_stops_child(monkeypatch):
+async def test_close_during_pending_spawn_stops_the_child(programs, monkeypatch):
     """Shutdown while subprocess creation is pending must not lose the child."""
-    process = _FakeProcess([b"https://calm-lake-42.trycloudflare.com\n"])
-    spawn_gate = asyncio.Event()
+    gate = asyncio.Event()
+    real_start = programs.start
 
-    async def fake_exec(*argv, **kwargs):
-        await spawn_gate.wait()
-        return process
+    async def gated_start(*command, **kwargs):
+        await gate.wait()
+        return await real_start(*command, **kwargs)
 
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", gated_start)
     tunnel = GatewayTunnel("cloudflared", 8765)
     start_task = asyncio.create_task(tunnel.start())
-    await asyncio.sleep(0.05)  # spawn pending, _process not yet assigned
+    await asyncio.sleep(0.05)  # spawn pending, no process handle yet
     close_task = asyncio.create_task(tunnel.close())
     await asyncio.sleep(0.05)
-    spawn_gate.set()  # child creation finishes after shutdown began
-    await asyncio.wait_for(close_task, timeout=5)
+    gate.set()  # child creation finishes after shutdown began
+    await asyncio.wait_for(close_task, 5)
     with pytest.raises(asyncio.CancelledError):
         await start_task
-    assert process.terminated
+    assert programs.processes[0].returncode is not None
     assert tunnel._process is None
 
 
-@pytest.mark.asyncio
-async def test_cancelled_close_still_terminates_and_keeps_ownership(monkeypatch):
-    """Cancelling close() mid-wait must not release a live child."""
-    process, _ = _install_fake(
-        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
-    )
+async def test_cancelled_close_keeps_ownership_until_the_child_exits(programs):
+    programs.stubborn = True
     tunnel = GatewayTunnel("cloudflared", 8765)
     await tunnel.start()
-    wait_gate = asyncio.Event()
-
-    async def blocking_wait():
-        await wait_gate.wait()
-        return process.returncode
-
-    process.wait = blocking_wait
     close_task = asyncio.create_task(tunnel.close())
     await asyncio.sleep(0.05)
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await close_task
-    # Termination is still in flight; ownership retained, drain alive.
-    assert tunnel._process is process
-    wait_gate.set()
-    await asyncio.wait_for(tunnel.close(), timeout=5)  # joins same close
-    assert process.terminated
+    # Termination is still in flight; the handle is not lost.
+    assert tunnel._process is programs.processes[0]
+    programs.processes[0].end(-15)
+    await asyncio.wait_for(tunnel.close(), 5)  # joins the same close
     assert tunnel._process is None
-    assert tunnel._drain_task is None
+    assert tunnel._reader is None
 
 
-@pytest.mark.asyncio
-async def test_cancelled_start_terminates_spawned_process(monkeypatch):
-    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
-    tunnel = GatewayTunnel("ngrok", 8765)
-    start_task = asyncio.create_task(tunnel.start())
-    await asyncio.sleep(0.05)
-    start_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await start_task
-    assert process.terminated
-    assert tunnel._process is None
-
-
-@pytest.mark.asyncio
-async def test_close_during_startup_with_caller_cleanup_does_not_hang(monkeypatch):
-    """Shutdown during startup must not deadlock on the caller's cleanup.
-
-    Mirrors ``_open_tunnel_when_listening``: the task that ran ``start()``
-    calls ``close()`` again from its cancellation handler, while the
-    shutdown ``close()`` is already waiting for that task to finish.
-    """
-    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
-    tunnel = GatewayTunnel("ngrok", 8765)
+async def test_close_during_startup_with_caller_cleanup_does_not_hang(programs):
+    """Shutdown must wait for startup only, not the caller's whole task."""
+    programs.lines = ["INF still starting"]
+    tunnel = GatewayTunnel("cloudflared", 8765)
 
     async def open_tunnel():
         try:
             await tunnel.start()
         except asyncio.CancelledError:
-            await tunnel.close()
+            await asyncio.create_task(tunnel.close())
             raise
 
     open_task = asyncio.create_task(open_tunnel())
-    await asyncio.sleep(0.05)  # spawned, still waiting for the address
+    while not programs.processes:
+        await asyncio.sleep(0)
     close_task = asyncio.create_task(tunnel.close())
     try:
-        # Timeout guard: a regression fails here instead of hanging.
-        await asyncio.wait_for(close_task, timeout=5)
+        await asyncio.wait_for(close_task, 5)
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(open_task, timeout=5)
+            await asyncio.wait_for(open_task, 5)
     finally:
         open_task.cancel()
         close_task.cancel()
         await asyncio.gather(open_task, close_task, return_exceptions=True)
-    assert process.terminated
+    assert programs.processes[0].returncode is not None
     assert tunnel._process is None
 
 
-@pytest.mark.parametrize(
-    "provider, expected",
-    [
-        # Tunnel hop is trusted for attribution: bucket on the real
-        # client the tunnel appended, never the spoofed prefix.
-        ("cloudflared", ["203.0.113.9", "198.51.100.7", "127.0.0.1"]),
-        # No tunnel: forwarding headers stay untrusted, bucket on peer.
-        (None, ["127.0.0.1", "127.0.0.1"]),
-    ],
-)
-def test_tunnel_clients_get_own_preauth_buckets(
-    monkeypatch, tmp_path, provider, expected
+@pytest.mark.parametrize("preconfigured, kept", [
+    (["https://ui.example"], ["https://ui.example"]),
+    # Already configured before startup: not tunnel-added, keep it.
+    ([CLOUDFLARED], [CLOUDFLARED]),
+])
+async def test_tunnel_origin_is_removed_on_close(programs, preconfigured, kept):
+    async with _running("cloudflared", allowed_origins=list(preconfigured)) as gateway:
+        assert CLOUDFLARED in gateway.config.allowed_origins
+        await gateway._close_tunnel()
+        assert gateway.config.allowed_origins == kept
+
+
+async def test_no_tunnel_opens_once_draining(programs):
+    gateway = _gateway()
+    gateway._tunnel_provider = "cloudflared"
+    gateway._server = SimpleNamespace(should_exit=False)
+    gateway._draining = True  # shutdown began before the opener ran
+    await gateway._open_tunnel()
+    assert programs.calls == []
+    assert gateway._tunnel is None
+
+
+async def test_address_is_not_published_when_shutdown_wins_the_race(
+    programs, monkeypatch, capsys
 ):
-    """Tunnel clients must not share one pre-auth budget (and vice versa)."""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
+    gateway = _gateway()
+    gateway._tunnel_provider = "cloudflared"
+    gateway._server = SimpleNamespace(should_exit=False)
 
-    from praisonaiagents.gateway import GatewayConfig
+    class SlowTunnel:
+        def __init__(self, provider, port, host="127.0.0.1"):
+            self.closed = False
 
-    from praisonai_bot.gateway.server import WebSocketGateway
+        async def start(self):
+            gateway._draining = True  # shutdown begins mid-startup
+            return CLOUDFLARED
 
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(tunnel_module, "GatewayTunnel", SlowTunnel)
+    await gateway._open_tunnel()
+    assert gateway._tunnel is None
+    assert CLOUDFLARED not in gateway.config.allowed_origins
+    assert "Public URL" not in capsys.readouterr().out
+
+
+async def test_ready_details_need_a_token_with_a_tunnel(programs):
+    async with _running("cloudflared") as gateway:
+        transport = httpx.ASGITransport(
+            app=gateway._server.config.app, client=("127.0.0.1", 50000)
+        )
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8765"
+        ) as client:
+            public = await client.get("/ready")
+            assert set(public.json()) == {"ready"}
+            authed = await client.get(
+                "/ready", headers={"Authorization": f"Bearer {TOKEN}"}
+            )
+            assert {"ready", "failing", "degraded"} <= set(authed.json())
+
+
+def test_tunnel_clients_get_their_own_preauth_buckets(programs, monkeypatch):
+    """Per-client buckets, incl. a verified address in a second XFF field."""
     seen = []
 
-    class _Budget:
-        def __init__(self, *a, **kw):
+    class Budget:
+        def __init__(self, *args, **kwargs):
             pass
 
         def acquire(self, ip):
             seen.append(ip)
-            return False  # exhausted -> rejected before auth
+            return False  # exhausted: rejected before auth
 
         def release(self, ip):
             pass
 
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setattr(
-        "praisonai_bot.gateway.rate_limiter.PreauthConnectionBudget", _Budget
+        "praisonai_bot.gateway.rate_limiter.PreauthConnectionBudget", Budget
     )
-    monkeypatch.setattr(
-        "praisonai_bot.gateway.port_utils.check_port_available",
-        lambda *a: (True, None),
-    )
-    lock = SimpleNamespace(
-        acquire_lock=Mock(return_value=True), release_lock=Mock()
-    )
-    monkeypatch.setattr(
-        "praisonai_bot.gateway.port_utils.GatewayPIDLock", lambda **kw: lock
-    )
-    server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
 
-    def capture_server(cfg):
-        cfg.load()
-        server.app = cfg.loaded_app
-        return server
+    async def build():
+        async with _running("cloudflared") as gateway:
+            return gateway._server.config.app
 
-    monkeypatch.setattr("uvicorn.Server", capture_server)
-    gateway = WebSocketGateway(
-        config=GatewayConfig(
-            host="127.0.0.1", port=8765,
-            auth_token="a-strong-token-0123456789",
-        )
-    )
-    asyncio.run(gateway.start())
-    gateway._tunnel_provider = provider
-    if provider is None:
-        gateway._host = "0.0.0.0"  # external bind: budget applies, peer-keyed
-    gateway._loaded_config = {"gateway": {}}  # no trusted_proxies configured
+    app = asyncio.run(build())
 
-    async def connect(forwarded_for):
+    async def connect(headers):
         scope = {
             "type": "websocket", "path": "/ws", "raw_path": b"/ws",
             "query_string": b"", "scheme": "ws",
             "server": ("gateway", 80), "client": ("127.0.0.1", 5555),
-            "headers": [(b"host", b"gateway")] + (
-                [(b"x-forwarded-for", forwarded_for.encode())]
-                if forwarded_for else []
-            ),
+            "headers": [(b"host", b"gateway"), *headers],
             "subprotocols": [], "asgi": {"version": "3.0"},
         }
         inbox = [{"type": "websocket.connect"}]
@@ -456,172 +795,39 @@ def test_tunnel_clients_get_own_preauth_buckets(
         async def send(message):
             pass
 
-        await asyncio.wait_for(server.app(scope, receive, send), 5)
+        await asyncio.wait_for(app(scope, receive, send), 5)
 
     async def scenario():
-        # Spoofed prefix + real client appended by the tunnel hop.
-        await connect("192.0.2.1, 203.0.113.9")
-        await connect("198.51.100.7")
+        # Spoofed prefix in one field, verified client appended by the
+        # tunnel program as a separate field: bucket on the verified one.
+        await connect([
+            (b"x-forwarded-for", b"192.0.2.1"),
+            (b"x-forwarded-for", b"203.0.113.9"),
+        ])
+        await connect([(b"x-forwarded-for", b"198.51.100.7")])
         # No forwarding headers: with a tunnel up there is no loopback
-        # exemption (bucketed on the peer); without one, direct local
-        # stays exempt and never reaches the budget.
-        await connect(None)
+        # exemption, so this is bucketed on the peer too.
+        await connect([])
 
     asyncio.run(scenario())
-    assert seen == expected
+    assert seen == ["203.0.113.9", "198.51.100.7", "127.0.0.1"]
 
 
-@pytest.mark.asyncio
-async def test_await_settled_returns_completed_result_despite_cancellation():
-    """A second cancellation must not lose a completed spawn's handle."""
-    gate = asyncio.Event()
+def test_cli_rejects_an_invalid_tunnel_before_saving_flags(monkeypatch):
+    import shutil
 
-    async def spawn():
-        await gate.wait()
-        return "process-handle"
+    from praisonaiagents.gateway import GATEWAY_FATAL_CONFIG_EXIT_CODE
 
-    child = asyncio.create_task(spawn())
-    waiter = asyncio.create_task(tunnel_module._await_settled(child))
-    await asyncio.sleep(0.05)
-    gate.set()  # child completes first...
-    waiter.cancel()  # ...then the shielded waiter is cancelled
-    assert await asyncio.wait_for(waiter, timeout=5) == "process-handle"
+    from praisonai_bot.cli.features import gateway as gateway_feature
 
-
-@pytest.mark.asyncio
-async def test_close_during_startup_caller_cleanup_via_task_does_not_hang(
-    monkeypatch,
-):
-    """Shutdown close waits for startup only, not the caller's whole task.
-
-    The opener's cancellation cleanup joins the in-flight close from a
-    separate task; if close awaited the opener task itself, each side
-    would wait for the other forever.
-    """
-    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
-    tunnel = GatewayTunnel("ngrok", 8765)
-
-    async def open_tunnel():
-        try:
-            await tunnel.start()
-        except asyncio.CancelledError:
-            await asyncio.create_task(tunnel.close())
-            raise
-
-    open_task = asyncio.create_task(open_tunnel())
-    await asyncio.sleep(0.05)  # spawned, still waiting for the address
-    close_task = asyncio.create_task(tunnel.close())
-    try:
-        await asyncio.wait_for(close_task, timeout=5)
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(open_task, timeout=5)
-    finally:
-        open_task.cancel()
-        close_task.cancel()
-        await asyncio.gather(open_task, close_task, return_exceptions=True)
-    assert process.terminated
-    assert tunnel._process is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "preconfigured,expected_after_close",
-    [
-        (["https://app.example.com"], ["https://app.example.com"]),
-        # Already configured before startup: not tunnel-added, keep it.
-        (
-            ["https://example.trycloudflare.com"],
-            ["https://example.trycloudflare.com"],
-        ),
-    ],
-)
-async def test_tunnel_origin_removed_on_close(
-    monkeypatch, preconfigured, expected_after_close
-):
-    from praisonaiagents.gateway import GatewayConfig
-
-    from praisonai_bot.gateway.server import WebSocketGateway
-
-    urls = iter(
-        [
-            "https://example.trycloudflare.com",
-            "https://second.trycloudflare.com",
-        ]
+    saved = []
+    monkeypatch.setattr(
+        gateway_feature, "_persist_start_flags",
+        lambda *args, **kwargs: saved.append(args),
     )
-
-    class _FakeTunnel:
-        def __init__(self, provider, port, host="127.0.0.1"):
-            pass
-
-        async def start(self):
-            return next(urls)
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
-    config = GatewayConfig(
-        host="127.0.0.1", port=8765,
-        auth_token="a-strong-token-0123456789",
-        allowed_origins=list(preconfigured),
-    )
-    gateway = WebSocketGateway(config=config)
-    gateway._tunnel_provider = "cloudflared"
-
-    class _Server:
-        started = True
-
-    gateway._server = _Server()
-    await gateway._open_tunnel_when_listening()
-    assert "https://example.trycloudflare.com" in gateway.config.allowed_origins
-    await gateway._close_tunnel()
-    assert gateway.config.allowed_origins == expected_after_close
-    # Restarting the same gateway object must not resurrect the old URL.
-    await gateway._open_tunnel_when_listening()
-    assert gateway.config.allowed_origins == [
-        *expected_after_close,
-        "https://second.trycloudflare.com",
-    ]
-    await gateway._close_tunnel()
-    assert gateway.config.allowed_origins == expected_after_close
-
-
-@pytest.mark.asyncio
-async def test_tunnel_opener_rejects_startup_once_draining(monkeypatch):
-    """Shutdown before listener readiness must not publish a tunnel.
-
-    ``announce_and_shutdown`` flips ``_draining`` before announcing
-    drain; the opener must honour it even when no tunnel exists yet
-    to close, instead of starting one and printing the public URL
-    during shutdown.
-    """
-    from praisonaiagents.gateway import GatewayConfig
-
-    from praisonai_bot.gateway.server import WebSocketGateway
-
-    constructed = []
-
-    class _FakeTunnel:
-        def __init__(self, provider, port, host="127.0.0.1"):
-            constructed.append(provider)
-
-        async def start(self):
-            return "https://example.trycloudflare.com"
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
-    gateway = WebSocketGateway(
-        config=GatewayConfig(host="127.0.0.1", port=8765)
-    )
-    gateway._tunnel_provider = "cloudflared"
-
-    class _Server:
-        started = True
-
-    gateway._server = _Server()
-    gateway._draining = True  # shutdown began before the opener ran
-    await gateway._open_tunnel_when_listening()
-    assert constructed == []
-    assert gateway._tunnel is None
+    handler = gateway_feature.GatewayHandler()
+    for bad in ("", "tailscale"):
+        assert handler.start(tunnel=bad) == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert handler.start(tunnel="ngrok") == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    assert saved == []
