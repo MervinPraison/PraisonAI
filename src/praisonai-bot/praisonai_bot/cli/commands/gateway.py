@@ -2550,6 +2550,9 @@ def gateway_portal_open(
     Anyone who has the link can use the service until it expires, is closed,
     or the gateway stops. The link is shown only once.
 
+    The page must use relative addresses (for Vite: base './'). WebSockets do
+    not work.
+
     Examples:
         praisonai gateway portal open 5173 --name dashboard --ttl 3600
         praisonai gateway portal open 5173 --public-url https://bots.example.com

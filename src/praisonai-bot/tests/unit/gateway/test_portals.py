@@ -202,7 +202,7 @@ async def test_request_is_forwarded_without_credentials_or_gateway_addresses(mon
                 **AUTH, "Cookie": "praisonai_session=secret", "Origin": "https://bots.example.com",
                 "Referer": f"https://bots.example.com{_link(portal, token)}",
                 "Connection": "keep-alive, X-Hop", "X-Hop": "1", "Upgrade": "h2c", "TE": "trailers",
-                "X-Forwarded-For": "10.9.9.9", "X-Real-IP": "10.9.9.9", "Forwarded": "for=10.9.9.9",
+                "X-Forwarded-For": "10.9.9.9", "X-Forwarded-User": "admin", "X-Real-IP": "10.9.9.9", "Forwarded": "for=10.9.9.9",
                 "Proxy-Authorization": "Basic c2VjcmV0", "Expect": "100-continue",
                 "Content-Type": "text/plain", "X-Custom": "kept",
             },
@@ -218,7 +218,7 @@ async def test_request_is_forwarded_without_credentials_or_gateway_addresses(mon
     assert sent["content-type"] == "text/plain" and sent["x-custom"] == "kept"
     assert not set(sent) & {
         "authorization", "cookie", "host", "origin", "referer", "connection", "x-hop", "upgrade", "te",
-        "content-length", "x-real-ip", "forwarded", "proxy-authorization", "expect",
+        "content-length", "x-real-ip", "x-forwarded-user", "forwarded", "proxy-authorization", "expect",
     }
     assert TOKEN not in repr(call) and token not in repr(call)
     [options] = service.options

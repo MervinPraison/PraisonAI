@@ -35,7 +35,7 @@ _HOP_BY_HOP = frozenset({
 # Credentials and addresses of the gateway, and what aiohttp sets itself.
 _REQUEST_DROP = _HOP_BY_HOP | {
     "authorization", "cookie", "host", "origin", "referer", "content-length", "expect",
-    "forwarded", "x-forwarded-for", "x-real-ip",
+    "forwarded", "x-real-ip",
 }
 # Replaced below, set by the server, or able to change the gateway's own origin.
 _ANSWER_DROP = _HOP_BY_HOP | {
@@ -161,7 +161,10 @@ async def proxy_request(portal: Portal, request, client_address: str):
 
     body = await request.body()
     drop = _REQUEST_DROP | _listed_in_connection(request.headers.getlist("connection"))
-    headers = [(name, value) for name, value in request.headers.items() if name not in drop]
+    headers = [
+        (name, value) for name, value in request.headers.items()
+        if name not in drop and not name.startswith("x-forwarded-")  # a caller can forge them
+    ]
     headers.append(("X-Forwarded-For", client_address))
     # The raw path keeps an encoded slash; the server has decoded the other one.
     raw = request.scope.get("raw_path", b"").split(b"?")[0].split(b"/", 4)
