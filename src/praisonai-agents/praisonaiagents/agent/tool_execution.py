@@ -4804,13 +4804,26 @@ class ToolExecutionMixin:
         return processed
 
     def _check_tool_policy_and_guardrails(self, function_name, arguments, tools=None):
-        """Gate a tool call through the attached PolicyEngine and tool guardrails.
+        """Gate a tool call through availability, PolicyEngine, and tool guardrails.
 
-        Consults ``self._policy`` (a ``PolicyEngine``) via ``check_tool`` and any
+        Checks the declared tool's ``check_availability`` first, then consults
+        ``self._policy`` (a ``PolicyEngine``) via ``check_tool`` and any
         tool-call guardrails exposing ``validate_tool_call``. Returns an error
         dict when the call is denied, or ``(None, arguments)`` (arguments possibly
-        rewritten by a guardrail) when allowed. Zero overhead when neither is set.
+        rewritten by a guardrail) when allowed.
         """
+        from ..tools.schema import _tool_availability
+
+        tool_obj = self._find_declared_tool(function_name, tools)
+        available, reason = _tool_availability(tool_obj)
+        if not available:
+            detail = f": {reason}" if reason else ""
+            logger.info("Tool %r is not available%s", function_name, detail)
+            return {
+                "error": f"Tool '{function_name}' is not available{detail}",
+                "_praison_retryable": False,
+            }
+
         offered, own, remote = function_name, (), ()
         if getattr(self, "_policy", None) is not None or getattr(self, "_tool_call_guardrails", None):
             with _checking_tools(self, tools):

@@ -665,6 +665,19 @@ def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
     return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
+def _tool_availability(tool: Any) -> Tuple[bool, Any]:
+    """Return ``(available, reason)`` from ``tool``'s availability check."""
+    check = getattr(tool, "check_availability", None)
+    if not callable(check) or isinstance(tool, type):
+        return True, None
+    try:
+        result = check()
+        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
+    except Exception as e:
+        return False, f"availability check failed: {e}"
+    return bool(available), reason
+
+
 def _is_tool_available(tool: Any, find: Optional[_cabc.Callable[[str], Any]] = None) -> bool:
     """Whether to offer ``tool`` to the model now (``ToolAvailabilityProtocol``).
 
@@ -672,17 +685,10 @@ def _is_tool_available(tool: Any, find: Optional[_cabc.Callable[[str], Any]] = N
     """
     if isinstance(tool, str) and find is not None:
         tool = find(tool)
-    check = getattr(tool, "check_availability", None)
-    if not callable(check) or isinstance(tool, type):
-        return True
-    try:
-        result = check()
-        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
-    except Exception as e:
-        available, reason = False, f"availability check failed: {e}"
+    available, reason = _tool_availability(tool)
     if not available:
         logger.info("Tool %r is not offered to the model: %s", getattr(tool, "name", tool), reason)
-    return bool(available)
+    return available
 
 
 def _settle_tool_choice(params: Dict[str, Any]) -> None:
