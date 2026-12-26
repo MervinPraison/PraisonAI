@@ -1,5 +1,8 @@
 import { Logger } from '../../../src/utils/logger';
 
+// An ES module, which jest cannot load.
+jest.mock('boxen', () => ({ __esModule: true, default: (text: string) => text }));
+
 describe('Logger', () => {
     let consoleLogSpy: jest.SpyInstance;
     let consoleErrorSpy: jest.SpyInstance;
@@ -73,5 +76,36 @@ describe('Logger', () => {
     it('should handle empty context', async () => {
         await Logger.info('test info', {});
         expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('[INFO] test info'));
+    });
+});
+
+describe('A line that cannot be printed as asked', () => {
+    // Most of the package logs without waiting, so a rejection would end the program.
+    afterEach(() => {
+        Logger.setFormatter(null);
+        Logger.setPretty(false);
+        jest.restoreAllMocks();
+    });
+
+    it('comes out plain when the formatter fails', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        Logger.setFormatter({ format: () => { throw new Error('bad formatter'); } });
+        await expect(Logger.warn('disk almost full')).resolves.toBeUndefined();
+        expect(warn).toHaveBeenCalledWith('[WARN] disk almost full');
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('bad formatter'));
+    });
+
+    it.each(['info', 'warn', 'error', 'success'] as const)('shows circular data with setPretty(true): %s', async (method) => {
+        const lines: string[] = [];
+        for (const stream of ['log', 'warn', 'error'] as const) {
+            jest.spyOn(console, stream).mockImplementation((...words) => { lines.push(words.join(' ')); });
+        }
+        const data: Record<string, unknown> = { tool: 'search' };
+        data.self = data;
+        Logger.setPretty(true);
+        await expect(Logger[method]('tool result', data)).resolves.toBeUndefined();
+        expect(lines.join('\n')).toContain('tool result');
+        expect(lines.join('\n')).toContain('"tool": "search"');
     });
 });

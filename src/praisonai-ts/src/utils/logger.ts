@@ -92,7 +92,8 @@ function circularReplacer() {
     };
 }
 
-function safeStringify(value: unknown, indent?: number): string {
+/** JSON of anything: circular data and errors as well. @internal */
+export function safeStringify(value: unknown, indent?: number): string {
     try {
         return JSON.stringify(value, circularReplacer(), indent);
     } catch {
@@ -412,42 +413,48 @@ export class Logger {
             return;
         }
 
-        if (this.formatter) {
-            const callSite = captureCallSite();
-            const errorFromContext =
-                context && typeof context === 'object' && (context as any).error instanceof Error
-                    ? (context as any).error
-                    : undefined;
-            const record: LogRecord = {
-                name: name ?? ROOT_LOGGER_NAME,
-                level: LEVEL_NAMES[level],
-                message,
-                timestamp: new Date(),
-                ...callSite,
-                error: errorFromContext,
-                context: context === undefined ? undefined : context,
-                extraData: extraData ?? undefined,
-            };
-            this.write(level, this.formatter.format(record));
-            return;
-        }
-
-        const labelled = name ? `[${name}] ${message}` : message;
-        if (this.pretty) {
-            if (level === LogLevel.WARN) {
-                await (await prettyLogger()).warning(labelled, context);
-            } else if (level === LogLevel.ERROR) {
-                await (await prettyLogger()).error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
-            } else {
-                await (await prettyLogger()).info(labelled, context);
+        // Most callers do not wait for a line, and a rejection that nobody handles ends the program.
+        try {
+            if (this.formatter) {
+                const callSite = captureCallSite();
+                const errorFromContext =
+                    context && typeof context === 'object' && (context as any).error instanceof Error
+                        ? (context as any).error
+                        : undefined;
+                const record: LogRecord = {
+                    name: name ?? ROOT_LOGGER_NAME,
+                    level: LEVEL_NAMES[level],
+                    message,
+                    timestamp: new Date(),
+                    ...callSite,
+                    error: errorFromContext,
+                    context: context === undefined ? undefined : context,
+                    extraData: extraData ?? undefined,
+                };
+                this.write(level, this.formatter.format(record));
+                return;
             }
-            return;
-        }
 
-        this.write(
-            level,
-            `[${LEVEL_TAGS[level]}] ${labelled}${context ? '\nContext: ' + this.formatContext(context) : ''}`
-        );
+            const labelled = name ? `[${name}] ${message}` : message;
+            if (this.pretty) {
+                if (level === LogLevel.WARN) {
+                    await (await prettyLogger()).warning(labelled, context);
+                } else if (level === LogLevel.ERROR) {
+                    await (await prettyLogger()).error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
+                } else {
+                    await (await prettyLogger()).info(labelled, context);
+                }
+                return;
+            }
+
+            this.write(
+                level,
+                `[${LEVEL_TAGS[level]}] ${labelled}${context ? '\nContext: ' + this.formatContext(context) : ''}`
+            );
+        } catch (error) {
+            this.write(level, `[${LEVEL_TAGS[level]}] ${name ? `[${name}] ` : ''}${message}`);
+            console.error(`[ERROR] The line above could not be printed as asked: ${(error as Error)?.message ?? error}`);
+        }
     }
 
     private static write(level: LogLevel, line: string): void {
