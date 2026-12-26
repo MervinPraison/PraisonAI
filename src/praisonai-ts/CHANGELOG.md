@@ -7,9 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
   changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
   conversations, and a running answer is finished by the agent that began it. The bot from
-  before runs on when the platform refuses the new one. The result, also in `health().reload`,
-  says what changed and which settings need a restart. New: `gateway.removeChannel(name)` and
-  `bot.stop({ answers: 'finish' })`.
+  before runs on when the platform refuses the new one, but only for people whom both settings
+  let in. The result, also in `health().reload`, says what changed and which settings need a
+  restart. New: `gateway.removeChannel(name)` and `bot.stop({ answers: 'finish' })`.
 - `praisonai-ts gateway start` uses `gateway.yaml` again when it, or a file it includes, is
   saved, and on SIGHUP. It prints what changed. A file with an error changes nothing: the
   gateway runs on and says why. `--no-watch` turns the watching off. In your own program:

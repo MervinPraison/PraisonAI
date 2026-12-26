@@ -135,6 +135,14 @@ export class Bot<P extends string = string> {
     return this.configure((bot) => bot.setAgent(this.options.agent!, routes));
   }
 
+  /**
+   * Let in only whom `other` lets in as well, until it is called without one.
+   * @internal For a bot whose successor cannot start.
+   */
+  limitTo(other?: Bot): void {
+    this.configure((bot) => bot.limitTo(other?.options));
+  }
+
   /** Answer messages yourself, before the agent sees them. */
   onMessage(handler: ChatMessageHandler): this {
     return this.configure((bot) => bot.onMessage(handler));

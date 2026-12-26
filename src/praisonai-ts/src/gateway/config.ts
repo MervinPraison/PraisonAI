@@ -343,9 +343,9 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
   const secrets = { app_token: secret('app_token'), signing_secret: secret('signing_secret'), verify_token: secret('verify_token'), app_secret: secret('app_secret') };
   const [dm, group] = [route('dm'), route('group')];
   const source = {
-    ...pick(from, CHANNEL_FIELDS.filter((field) => !['enabled', 'routing', 'bindings', 'auto_approve_tools'].includes(field))),
+    ...pick(from, CHANNEL_FIELDS.filter((field) => !['enabled', 'routing', 'bindings'].includes(field))),
     ...Object.fromEntries(['allowed_users', 'allowlist', 'blocklist', 'allowed_channels'].map((field) => [field, ids(field)])),
-    token, ...secrets, unknown_user_policy: policy, session: scope,
+    token, ...secrets, unknown_user_policy: policy, session: scope, auto_approve_tools: askFirst ? false : undefined,
     routes: { default: String(wanted), dm: dm && String(routes.dm), group: group && String(routes.group) },
   };
   const bot = new Bot<string>(platform, {

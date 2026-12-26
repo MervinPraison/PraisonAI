@@ -9,8 +9,9 @@
  * Python parity: `reload_config` in praisonai_bot/gateway/server.py, and
  * `classify_reload` and `ReloadStatus` of praisonaiagents/gateway. Two things are
  * kinder here: an agent that did not change keeps its conversations, and the bot
- * from before keeps running until the platform accepted the new one. This file is
- * loaded by the first reload.
+ * from before keeps running until the platform accepted the new one. Whom the file
+ * does not let in any more gets no answer from the one from before either. This
+ * file is loaded by the first reload.
  */
 import type { Bot } from '../bots/bot';
 import type { BotAgent } from '../bots/chat-bot';
@@ -75,7 +76,14 @@ export interface ReloadHost {
 
 type Source = Record<string, any>;
 interface Channel { bot: Bot; source: Source }
-interface Swap extends Channel { name: string; before?: Bot; known?: Channel; why?: string }
+interface Swap extends Channel {
+  name: string;
+  before?: Bot;
+  known?: Channel;
+  /** Whether other people may write now. */
+  access: boolean;
+  why?: string;
+}
 
 /** The longest wait for a platform. A bot goes on connecting after it. */
 const PLATFORM_MS = 30_000;
@@ -180,8 +188,17 @@ export class GatewayReloads {
     const kept = new Map<string, Channel>();
     for (const [name, source] of Object.entries(sources.channels)) {
       const known = this.channels.get(name);
-      if (known && !changedPaths({ ...known.source, routes: 0 }, { ...source, routes: 0 }).length) kept.set(name, { bot: known.bot, source });
-      else swaps.push({ name, source, bot: channels[name], known, before: host.channels.get(name) });
+      const bot = channels[name];
+      if (known && !changedPaths({ ...known.source, routes: 0 }, { ...source, routes: 0 }).length) {
+        known.bot.limitTo();
+        kept.set(name, { bot: known.bot, source });
+        continue;
+      }
+      const access = !known || ACCESS.some((field) => changedPaths(known.source[field], source[field]).length);
+      swaps.push({ name, source, bot, known, access, before: host.channels.get(name) });
+      bot.limitTo();
+      // Whom the file does not let in any more gets no answer from now on, also when the new bot cannot take over.
+      if (access) known?.bot.limitTo(bot);
     }
     // The bots from before stay online until the platform knows the new ones.
     if (host.isRunning()) await Promise.all(swaps.map(async (swap) => { swap.why = await this.refusal(swap.bot, signal); }));
@@ -203,17 +220,20 @@ export class GatewayReloads {
     const removed = [...this.channels].filter(([name]) => !(name in sources.channels));
     const next = new Map<string, Channel>();
     for (const [name, channel] of kept) {
-      const { routes } = this.channels.get(name)!.source;
-      applied.push(...changedPaths(routes, channel.source.routes).map((path) => `channels.${name}.routes.${path}`));
+      const known = this.channels.get(name)!;
+      const { routes } = known.source;
       const same = ['default', 'dm', 'group'].every((kind) => agentsBefore.get(routes[kind])?.agent === agents.get(channel.source.routes[kind]));
-      if (!same) route(channel, agents);
-      next.set(name, channel);
+      const why = same ? undefined : route(channel, agents);
+      if (why === undefined) applied.push(...routePaths(name, known, channel));
+      else errors.push(`channels.${name}: ${why}`);
+      next.set(name, why === undefined ? channel : known);
     }
     for (const swap of swaps) {
-      route(swap, agents);
+      const unfit = route(swap, agents);
+      swap.why ??= unfit;
       if (swap.why === undefined) continue;
-      errors.push(`channels.${swap.name}: the new bot was refused${swap.before?.isRunning ? ', so the one from before runs on' : ''}: ${swap.why}`);
-      if (swap.known) next.set(swap.name, this.keep(swap, agents));
+      errors.push(`channels.${swap.name}: the new bot was refused${swap.before?.isRunning ? `, so the one from before runs on${forWhom(swap)}` : ''}: ${swap.why}`);
+      if (swap.known) next.set(swap.name, this.keep(swap, agents, applied));
     }
     const accepted = swaps.filter((swap) => swap.why === undefined);
     this.channels = next;
@@ -230,13 +250,14 @@ export class GatewayReloads {
       ...accepted.map(({ before }) => before && this.takeOffline(before)),
     ]);
     await Promise.all(accepted.map(async (swap) => {
-      const { name, source, bot, before, known } = swap;
+      const { name, source, bot, before, known, access } = swap;
+      this.leaving.delete(bot); // A program can give a configuration again whose bot still writes.
       host.addChannel(bot, name);
       const failure = host.isRunning() ? await this.bringOnline(bot, name, signal) : undefined;
       if (failure === undefined) {
         next.set(name, { bot, source });
         applied.push(...changedPaths({ [name]: known?.source }, { [name]: source }).map((path) => `channels.${path}`));
-        if (before) this.letGo(before, !known || ACCESS.some((field) => changedPaths(known.source[field], source[field]).length));
+        if (before) this.letGo(before, access);
         return;
       }
       host.channels.delete(name);
@@ -244,9 +265,9 @@ export class GatewayReloads {
       if (before) {
         host.channels.set(name, before);
         const again = host.isRunning() ? await this.bringOnline(before, name, signal) : undefined;
-        then = again === undefined ? ', so the one from before runs again' : `, and the one from before did not start again (${again})`;
+        then = again === undefined ? `, so the one from before runs again${forWhom(swap)}` : `, and the one from before did not start again (${again})`;
       }
-      if (known) next.set(name, this.keep(swap, agents));
+      if (known) next.set(name, this.keep(swap, agents, applied));
       errors.push(`channels.${name}: the new bot did not start${then}: ${failure}`);
     }));
 
@@ -278,12 +299,12 @@ export class GatewayReloads {
     return new Map([...after].map(([id, { agent }]) => [id, agent]));
   }
 
-  /** The bot from before with the agents of now. One that is gone is replaced by the one that the new bot would have had. */
-  private keep({ known, source }: Swap, agents: Map<string, BotAgent>): Channel {
-    const { routes } = known!.source;
-    const fallback = agents.has(routes.default) ? routes.default : source.routes.default;
-    route({ bot: known!.bot, source: { routes: { ...routes, default: fallback } } }, agents);
-    return known!;
+  /** The bot from before, with the agents and routes of now. It keeps its own when it may not have these: `auto_approve_tools: false`. */
+  private keep({ name, known, source }: Swap, agents: Map<string, BotAgent>, applied: string[]): Channel {
+    const channel = { bot: known!.bot, source: { ...known!.source, routes: source.routes } };
+    if (route(channel, agents) !== undefined) return known!;
+    applied.push(...routePaths(name, known!, channel));
+    return channel;
   }
 
   /** Why the platform does not take this bot, or undefined when it does. */
@@ -319,7 +340,7 @@ export class GatewayReloads {
   /** Let an offline bot finish its last answers, or cancel them. Nothing waits for it: a tool may not stop when it is told to. */
   private letGo(bot: Bot, cancel: boolean): void {
     this.leaving.add(bot);
-    const timer = setTimeout(() => void bot.stop().catch(() => undefined), cancel || !this.host.isRunning() ? 0 : LAST_ANSWERS_MS);
+    const timer = setTimeout(() => this.leaving.has(bot) && void bot.stop().catch(() => undefined), cancel || !this.host.isRunning() ? 0 : LAST_ANSWERS_MS);
     timer.unref?.();
     void bot.adapter().then((adapter) => adapter.idle?.()).catch(() => undefined).then(() => {
       clearTimeout(timer);
@@ -330,10 +351,20 @@ export class GatewayReloads {
 
 const agentsOf = (options: GatewayConfig['options']): Record<string, BotAgent> => options.agents as Record<string, BotAgent>;
 
-/** Point a bot at the agents that are used now. */
-function route({ bot, source: { routes } }: Channel, agents: Map<string, BotAgent>): void {
-  bot.setAgent(agents.get(routes.default)!, { dm: agents.get(routes.dm), group: agents.get(routes.group) });
+/** Point a bot at the agents that are used now, or say why it may not have them. */
+function route({ bot, source: { routes } }: Channel, agents: Map<string, BotAgent>): string | undefined {
+  try {
+    bot.setAgent(agents.get(routes.default)!, { dm: agents.get(routes.dm), group: agents.get(routes.group) });
+    return undefined;
+  } catch (error) {
+    return reasonOf(error);
+  }
 }
+
+const routePaths = (name: string, before: Channel, after: Channel): string[] =>
+  changedPaths(before.source.routes, after.source.routes).map((path) => `channels.${name}.routes.${path}`);
+
+const forWhom = ({ access, known }: Swap): string => (access && known ? ', for those whom both let in' : '');
 
 function withoutSecrets(text: string, secrets: string[]): string {
   // The longest first: one can be the beginning of another. Below three characters it would take words apart.

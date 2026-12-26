@@ -9,7 +9,7 @@
 import { createHmac } from 'crypto';
 import { tokenMatches } from '../utils/bind-guard';
 import { markdownToSlack, SendResult, type ChatId, type MessageContent, type SendOptions } from './base';
-import { ChatBot, type ChatBotOptions, type IncomingChatMessage } from './chat-bot';
+import { ChatBot, type BotAccess, type ChatBotOptions, type IncomingChatMessage } from './chat-bot';
 import { callJson, PlatformApiError, type WebhookHandler } from './http';
 import { PlatformCapabilities } from './protocols';
 
@@ -139,8 +139,8 @@ export class WhatsAppBot extends ChatBot {
   }
 
   /** A direct chat has the user's own number, so a listed user needs no second entry for the chat. */
-  protected isChatAllowed(message: IncomingChatMessage): boolean {
-    return super.isChatAllowed(message) || this.config.allowedUsers.some((user) => this.userKey(user) === this.userKey(message.userId));
+  protected isChatAllowed(message: IncomingChatMessage, access: BotAccess = this.config): boolean {
+    return super.isChatAllowed(message, access) || Boolean(access.allowedUsers?.some((user) => this.userKey(user) === this.userKey(message.userId)));
   }
 
   /** WhatsApp has the bold and headings of Slack, but shows a link as its address. */

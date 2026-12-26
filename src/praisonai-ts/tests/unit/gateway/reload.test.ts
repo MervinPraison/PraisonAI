@@ -410,6 +410,155 @@ it('removes a channel by hand', async () => {
   expect(gateway.health().channels).toEqual({});
 });
 
+describe('auto_approve_tools: false', () => {
+  const asking = (more: Settings = {}) => file({ channels: { tg: telegram({ auto_approve_tools: false, ...more }) } });
+  const free = (more: Settings = {}): Settings => file({ agents: { helper: agent('three', { tools: ['read_file'] }), other: agent('two') }, channels: { tg: telegram(more) } });
+  const setting = async () => (await (gateway as any).channels.get('tg').adapter()).config.autoApproveTools;
+
+  it('comes and goes with a new bot, and the agent may have tools only without it', async () => {
+    await run(asking());
+    expect(await reload(free())).toMatchObject({ error: null, changed_paths: ['agents.helper.instructions', 'agents.helper.tools', 'channels.tg.auto_approve_tools'] });
+    expect(await setting()).toBe(true);
+    say(TOKENS.a, 'hi');
+    await until(() => sent().length === 1);
+    expect(sent()).toEqual([[TOKENS.a, 'three: hi']]);
+
+    const both = free();
+    both.channels.tg.auto_approve_tools = false;
+    expect(await reload(both)).toMatchObject({ last_result: 'failed', changed_paths: [], error: expect.stringContaining('auto_approve_tools') });
+    expect(await reload(asking())).toMatchObject({ error: null, changed_paths: expect.arrayContaining(['channels.tg.auto_approve_tools']) });
+    expect(await setting()).toBe(false);
+    // Written in another way it is the same setting.
+    expect((await reload(asking({ auto_approve_tools: 'no' }))).last_result).toBe('no_changes');
+  });
+
+  it('keeps the bot and its agent when the bot without it is refused', async () => {
+    await run(asking());
+    const more = { fresh: telegram({ token: TOKENS.b }) };
+    const next = free({ token: TOKENS.bad });
+    const status = await reload({ ...next, channels: { ...next.channels, ...more } });
+    expect(status.error).toMatch(/^channels\.tg: the new bot was refused, so the one from before runs on: [^.]*Unauthorized/);
+    expect(status.changed_paths).toContain('channels.fresh');
+    say(TOKENS.a, 'hi');
+    say(TOKENS.b, 'ho');
+    await until(() => sent().length === 2);
+    expect(sent().sort()).toEqual([[TOKENS.a, 'one: hi'], [TOKENS.b, 'three: ho']]);
+    expect(await reload(free())).toMatchObject({ error: null });
+    say(TOKENS.a, 'hi');
+    await until(() => sent().length === 3);
+    expect(sent()[2]).toEqual([TOKENS.a, 'three: hi']);
+  });
+});
+
+describe('who may write changes in a save whose bot cannot take over', () => {
+  const both = { allowed_users: ['9', '10'] };
+
+  it.each([
+    ['another list', { allowed_users: ['9'] }],
+    ['a block list', { ...both, blocklist: ['10'] }],
+    ['a setting that no bot can have', { allowed_users: ['9'], group_policy: 'nonsense' }],
+  ])('%s holds for the bot from before', async (_, access) => {
+    await run(file({ channels: { tg: telegram(both) } }));
+    const releases: Record<string, () => void> = {};
+    model.setScript((request) => {
+      const text = String(request.messages.at(-1)!.content);
+      return { text: `to ${text}`, waitFor: new Promise<void>((resolve) => (releases[text] = resolve)) };
+    });
+    say(TOKENS.a, 'nine');
+    say(TOKENS.a, 'ten', 10);
+    await model.waitForRequests(2);
+    const status = await reload(file({ channels: { tg: telegram({ ...access, token: TOKENS.bad }) } }));
+    expect(status.error).toMatch(/channels\.tg: the new bot was refused, so the one from before runs on, for those whom both let in: /);
+    await model.waitForAborts(1);
+    releases.nine();
+    await until(() => sent().length === 1);
+    model.setScript(() => ({ text: 'answer' }));
+    say(TOKENS.a, 'again', 10);
+    say(TOKENS.a, 'again');
+    await until(() => sent().length === 2);
+    expect(api.to('sendMessage').map(({ body }) => String(body.chat_id))).toEqual(['9', '9']);
+
+    // The file from before gives it back.
+    expect(await reload(file({ channels: { tg: telegram(both) } }))).toMatchObject({ last_result: 'no_changes', error: null });
+    say(TOKENS.a, 'back', 10);
+    await until(() => sent().length === 3);
+    expect(api.to('sendMessage')[2].body.chat_id).toEqual(expect.anything());
+    expect(String(api.to('sendMessage')[2].body.chat_id)).toBe('10');
+  });
+
+  it('holds while the platform is asked, and after a new bot that did not start', async () => {
+    await run(file({ channels: { tg: telegram(both) } }));
+    let release = () => {};
+    getMe = new Promise<void>((resolve) => (release = resolve));
+    const asked = api.to('getMe').length;
+    const next = await readGatewayConfig(file({ channels: { tg: telegram() } }));
+    (await next.channels.tg.adapter() as any).connect = async () => { throw new Error('no route'); };
+    const status = gateway.reload(next);
+    await api.waitFor('getMe', asked + 1);
+    say(TOKENS.a, 'one', 10);
+    say(TOKENS.a, 'two');
+    await until(() => sent().length === 1);
+    release();
+    expect((await status).error).toBe('channels.tg: the new bot did not start, so the one from before runs again, for those whom both let in: no route');
+    say(TOKENS.a, 'three', 10);
+    say(TOKENS.a, 'four');
+    await until(() => sent().length === 2);
+    expect(api.to('sendMessage').map(({ body }) => String(body.chat_id))).toEqual(['9', '9']);
+  });
+
+  it('asks nobody to pair who is no longer let in', async () => {
+    await run(file({ channels: { tg: telegram({ unknown_user_policy: 'pair' }) } }));
+    await reload(file({ channels: { tg: telegram({ unknown_user_policy: 'deny', token: TOKENS.bad }) } }));
+    say(TOKENS.a, 'hello?', 11);
+    say(TOKENS.a, 'hi');
+    await until(() => sent().length === 1);
+    expect(sent()).toEqual([[TOKENS.a, 'one: hi']]);
+  });
+});
+
+it('gives the bot from before the agents of the file, when the new one is refused', async () => {
+  await run(file({ channels: { tg: telegram({ routes: { default: 'other', dm: 'helper' } }) } }));
+  const status = await reload(file({ channels: { tg: telegram({ token: TOKENS.bad, routes: { default: 'other' } }) } }));
+  expect(status).toMatchObject({ last_result: 'failed', changed_paths: ['channels.tg.routes.dm'] });
+  say(TOKENS.a, 'hi');
+  await until(() => sent().length === 1);
+  expect(sent()).toEqual([[TOKENS.a, 'two: hi']]);
+});
+
+it('leaves a bot out of it whose agent got a tool by hand, and applies the rest', async () => {
+  const asking = (id: string) => telegram({ auto_approve_tools: false, routes: { default: id } });
+  await run(file({ channels: { tg: asking('helper') } }));
+  const { toolFunctions } = (gateway as any).agents.get('other');
+  toolFunctions.remove = () => 'gone';
+  const next = file({ channels: { tg: asking('other'), fresh: { ...asking('helper'), token: TOKENS.b } } });
+  expect(await reload(next)).toMatchObject({ changed_paths: ['channels.fresh'], error: expect.stringMatching(/^channels\.tg: autoApproveTools.*'remove'/) });
+  say(TOKENS.a, 'hi');
+  await until(() => sent().length === 1);
+  expect(sent()).toEqual([[TOKENS.a, 'one: hi']]);
+  delete toolFunctions.remove; // It is tried again.
+  expect(await reload(next)).toMatchObject({ changed_paths: ['channels.tg.routes.default'], error: null });
+});
+
+it('takes a configuration again that it had before, while its bot writes the last answers', async () => {
+  let release = () => {};
+  model.setScript(() => ({ text: 'slow', waitFor: new Promise<void>((resolve) => (release = resolve)) }));
+  const [day, night] = await Promise.all([telegram(), telegram({ blocklist: ['8'] })].map((tg) => readGatewayConfig(file({ channels: { tg } }))));
+  gateway = await gatewayFromConfig(file());
+  await gateway.start();
+  await gateway.reload(day);
+  say(TOKENS.a, 'hi');
+  await model.waitForRequests(1);
+  await Promise.all([gateway.reload(night), gateway.reload(day)]);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  release();
+  expect(gateway.health().channels).toEqual({ tg: { running: true } });
+  model.setScript(() => ({ text: 'fast' }));
+  say(TOKENS.a, 'one more', 8); // Listed in neither.
+  say(TOKENS.a, 'again');
+  await until(() => sent().some(([, text]) => text === 'fast'));
+  expect(clashes).toBe(0);
+});
+
 it('has one connection of a bot that is stopped and started again while the platform is slow', async () => {
   let release = () => {};
   getMe = new Promise<void>((resolve) => (release = resolve));
