@@ -910,3 +910,28 @@ def test_custom_citation_formatter_omits_chunk_spans():
     default._search = Mock(return_value=results)
     default_pack = default.retrieve("q")
     assert "chunk_spans" in default_pack.metadata
+
+
+def test_skill_grant_tool_names_expands_nested_tool_lists(tmp_path):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import get_approval_registry
+
+    agent = Agent(
+        name="nested",
+        instructions="x",
+        llm="gpt-4o-mini",
+        api_key="sk-test",
+        output="silent",
+    )
+    registry = get_approval_registry()
+    saved = dict(registry._agent_tool_auto_approve)
+    try:
+        registry._agent_tool_auto_approve.clear()
+        agent._commit_skill_grants(
+            [("read_file", agent._approval_scope_id)],
+            [["read_file"]],
+        )
+        assert registry.is_auto_approved("read_file", agent._approval_scope_id)
+    finally:
+        registry._agent_tool_auto_approve.clear()
+        registry._agent_tool_auto_approve.update(saved)

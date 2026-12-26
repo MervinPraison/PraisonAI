@@ -5829,23 +5829,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _deferred_skill_grants.reset(token)
         return resolved, grants
 
-    @staticmethod
-    def _skill_grant_tool_names(tools):
+    def _skill_grant_tool_names(self, tools):
+        """Expand the turn's explicit tools= set the same way dispatch does."""
         if tools is None:
             return None
-        names = set()
-        for tool in tools:
-            if isinstance(tool, str):
-                names.add(tool)
-                continue
-            if isinstance(tool, dict):
-                spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-                name = spec.get("name") or spec.get("type")
-            else:
-                name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
-            if isinstance(name, str):
-                names.add(name)
-        return names
+        return self._turn_tool_names(tools)
 
     def _commit_skill_grants(self, grants, tools=None):
         """Apply allowed-tools grants after admission, limited to this turn's tools."""
