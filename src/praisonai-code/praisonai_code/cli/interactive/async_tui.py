@@ -164,6 +164,7 @@ class AsyncTUIConfig:
     show_cost: bool = True  # Show running session cost in the status bar (hide for shared screens)
     enable_acp: bool = True  # Load ACP tools + start the ACP runtime (disable via --no-acp)
     enable_lsp: bool = True  # Load LSP tools + start the LSP runtime (disable via --no-lsp)
+    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
     # Consolidated Agent capability params threaded from `chat`/`code` CLI flags
     # so an interactive session honours --knowledge/--guardrails/--web/etc.
     # exactly as `run`/YAML/Python do. Each is None when the flag was not
@@ -858,6 +859,12 @@ class AsyncTUI:
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
 
+                # The agent asks its own backend instead of the one in the registry.
+                # It has to be the same object, because /plan changes its mode.
+                # A review keeps the default policy, whatever the session may do.
+                if self.config.approval is not None and not read_only:
+                    agent_config["approval"] = self.config.approval
+
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
                 logger.debug("Agent created successfully")
@@ -1127,6 +1134,8 @@ class AsyncTUI:
         must not discard the approval mode).
         """
         from praisonaiagents.permissions import PermissionMode
+        if not enabled and not self.config.plan_mode:
+            return False  # nothing to leave: keep the chosen mode
         if enabled:
             # Remember whatever mode is currently active so we can restore it.
             backend = self._get_live_backend()
@@ -1705,8 +1714,15 @@ Tips:
             # the approval backend (PLAN denies write/edit/delete/bash/shell),
             # not just a one-shot prompt. Reuses set_permission_mode so the very
             # next turn is actually blocked from mutating the workspace.
+            from praisonaiagents.approval.backends import AutoApproveBackend
+
             sub = args.strip().lower() if args else ""
-            if sub == "off":
+            if sub != "off" and not self.config.plan_mode and isinstance(self.config.approval, AutoApproveBackend):
+                self.messages.append(ChatMessage(role="system", content=(
+                    "Plan mode is not available with --approval auto, which approves every call. "
+                    "Start with --approval bypass to switch it on and off."
+                )))
+            elif sub == "off":
                 # Explicit exit — flip enforcement back to normal.
                 self._set_plan_mode(False)
                 self.messages.append(ChatMessage(

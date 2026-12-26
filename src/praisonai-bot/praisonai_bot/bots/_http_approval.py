@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import sys
 import time
 import uuid
 from typing import Any, Dict, Iterable, Optional
@@ -286,7 +287,8 @@ async function decide(d) {{
         if token:
             url = f"{url}?token={token}"
         logger.info(f"HTTPApproval: Waiting for decision at {url}")
-        print(f"\n🔗 Open this URL to approve/deny:\n   {url}\n")
+        # stdout may be captured during the turn, and then nobody would see the URL
+        print(f"\n🔗 Open this URL to approve/deny:\n   {url}\n", file=sys.__stderr__ or sys.stderr)
 
         # Poll for decision
         deadline = time.monotonic() + self._timeout

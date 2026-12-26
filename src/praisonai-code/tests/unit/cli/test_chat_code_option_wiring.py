@@ -11,6 +11,7 @@ the config and prompt that actually reach it.
 """
 
 import ast
+import io
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from typer.testing import CliRunner
 
 import praisonai_code.cli.commands.chat as chat_module
 import praisonai_code.cli.commands.code as code_module
+from praisonai_code.cli.interactive.async_tui import AsyncTUI
 
 
 class _CapturingTUI:
@@ -293,3 +295,93 @@ def _unread_params(module, func_name, exempt=frozenset({"ctx", "pure"})):
 def test_code_declares_no_option_it_ignores():
     """`code` has no unwired-option warning, so it must have none to warn about."""
     assert _unread_params(code_module, "code_main") == []
+
+
+# --------------------------------------------------------------------------
+# --approval
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def approval_registry():
+    from praisonaiagents.approval import get_approval_registry
+
+    registry = get_approval_registry()
+    before = registry._configured_backend()  # get_backend() makes one where none is set
+    registry.set_backend(None)
+    yield registry
+    registry.set_backend(before)
+
+
+def _tui_of(config, monkeypatch, tmp_path, tools=()):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda *_a: False))
+    monkeypatch.chdir(tmp_path)
+    tui = AsyncTUI(config=config)
+    monkeypatch.setattr(tui, "_load_tools", lambda: list(tools))
+    return tui
+
+
+@pytest.mark.parametrize("mode", ["console", "plan", "accept-edits", "bypass", "auto"])
+def test_chat_approval_reaches_the_agent(mode, tui, approval_registry, monkeypatch, tmp_path):
+    result = _invoke(chat_module.chat_main, ["hi", "--approval", mode])
+
+    assert result.exit_code == 0, result.output
+    backend = approval_registry.get_backend()
+    real_tui = _tui_of(tui.last_config, monkeypatch, tmp_path)
+    assert real_tui._get_agent()._approval_backend is backend
+    # A review does not take over what the session may do.
+    assert real_tui._get_agent(read_only=True)._approval_backend is None
+
+
+@pytest.mark.parametrize("args", [[], ["--approval", "none"]])
+def test_chat_without_a_backend_keeps_the_default_approval(args, tui, approval_registry, monkeypatch, tmp_path):
+    result = _invoke(chat_module.chat_main, ["hi", *args])
+
+    assert result.exit_code == 0, result.output
+    assert tui.last_config.approval is None
+    assert _tui_of(tui.last_config, monkeypatch, tmp_path)._get_agent()._approval_backend is None
+
+
+@pytest.mark.parametrize("mode, runs", [
+    ("none", False), ("console", False), ("plan", False), ("accept-edits", False), ("bypass", True), ("auto", True),
+])
+def test_chat_approval_decides_about_a_command(mode, runs, tui, approval_registry, monkeypatch, tmp_path):
+    ran = []
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        ran.append(command)
+        return "ran"
+
+    _invoke(chat_module.chat_main, ["hi", "--approval", mode])
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    real_tui = _tui_of(tui.last_config, monkeypatch, tmp_path, [execute_command])
+
+    def call():
+        ran.clear()
+        real_tui._get_agent().execute_tool("execute_command", {"command": "echo hi"})
+        return bool(ran)
+
+    assert call() is runs
+    if mode == "auto":  # it has no plan mode, so the screen must not say so
+        real_tui._handle_command("/plan")
+        assert real_tui.config.plan_mode is False and "not available" in real_tui.messages[-1].content
+    if mode == "bypass":
+        real_tui._handle_command("/plan off")  # nothing to leave
+        assert call() is True
+        real_tui._handle_command("/plan")
+        assert call() is False
+        real_tui._handle_command("/plan off")
+        assert call() is True
+
+
+def test_chat_approval_does_not_wait_or_hide(tui, approval_registry, tmp_path):
+    """A silent stdin is no answer, and "always allow" counts for the workspace."""
+    result = _invoke(chat_module.chat_main, ["hi", "--approval", "console", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    backend = tui.last_config.approval
+    assert (backend.ready_answers_only, backend.project_dir) == (True, str(tmp_path))
