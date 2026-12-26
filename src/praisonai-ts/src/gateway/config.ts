@@ -19,6 +19,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { Agent, type SimpleAgentConfig } from '../agent/simple';
 import { loadTools } from '../agent/features/toolsets';
 import { Bot, listBotPlatforms } from '../bots';
+import { approversOf } from '../bots/approvals';
 import type { BotAgent } from '../bots/chat-bot';
 import type { UnknownUserPolicy } from '../bots/config';
 import { suggest_similar } from '../config';
@@ -239,6 +240,7 @@ const CHANNEL_FIELDS = [
   'platform', 'enabled', 'token', 'app_token', 'signing_secret', 'verify_token', 'app_secret', 'phone_number_id', 'webhook_url', 'mode', 'whatsapp_mode',
   'group_policy', 'allowed_users', 'allowlist', 'blocklist', 'allowed_channels', 'unknown_user_policy', 'owner_user_id', 'api_url',
   'allow_silence', 'silence_token', 'session', 'routing', 'routes', 'bindings', 'auto_approve_tools',
+  'approval_users', 'approval_channel',
 ];
 
 interface Around { agents: Record<string, Agent>; groups: Fields; anyTools: boolean }
@@ -267,9 +269,6 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
   // These say who may do what. Without them the bot would allow more than the file does.
   if (!isUnset(from.bindings)) throw new Error(`${place}.bindings is not supported in JavaScript. Use routes with dm, group and default.`);
   const askFirst = from.auto_approve_tools != null && !reader.flag(from.auto_approve_tools);
-  if (askFirst && anyTools) {
-    throw new Error(`${place}.auto_approve_tools: false needs agents without tools, because a bot cannot ask in the chat and this file has no setting for approval. Take the tools from the agents, remove the field, or make the agents and the bot in code, with \`approval\`.`);
-  }
 
   reader.unknown(from, place, CHANNEL_FIELDS);
   const session = reader.map(from.session, `${place}.session`);
@@ -284,9 +283,19 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     policy = 'deny';
     reader.note(`${place}: allowed_users names nobody, so unknown users get no answer.`);
   }
-  for (const field of ['blocklist', 'allowed_channels']) {
+  for (const field of ['blocklist', 'allowed_channels', 'approval_users', 'approval_channel']) {
     // An empty list would mean "no limit", which is not what was written.
     if (namesNobody(from[field], ids(field))) throw new Error(`${place}.${field} is there but names nothing. Is an environment variable not set?`);
+  }
+
+  const ownerUserId = from.owner_user_id ? String(from.owner_user_id).trim() : undefined;
+  const approvals = from.approval_users == null && from.approval_channel == null ? undefined : {
+    chatId: from.approval_channel == null ? undefined : String(from.approval_channel).trim(),
+    allowedApprovers: from.approval_users == null ? undefined : ids('approval_users'),
+  };
+  if ((approvals || (askFirst && anyTools)) && !approversOf(platform, { autoApproveTools: !askFirst, approvals, ownerUserId, allowedUsers }).length) {
+    throw new Error(`${place}.${approvals ? 'approval_users and approval_channel' : 'auto_approve_tools: false'}: the ${platform} bot asks in the chat before it runs a tool, `
+      + 'and that takes Telegram and somebody who may approve (approval_users, owner_user_id or allowed_users). Set them, take the tools from the agents, or remove the field.');
   }
 
   const routes = reader.map(isUnset(from.routing) ? from.routes : from.routing, `${place}.routes`);
@@ -316,8 +325,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     groupPolicy: from.group_policy || 'mention_only',
     allowedUsers, blocklist: ids('blocklist'), allowedChannels: ids('allowed_channels'),
     ...(policy && { unknownUserPolicy: policy as UnknownUserPolicy }),
-    ownerUserId: from.owner_user_id ? String(from.owner_user_id).trim() : undefined,
-    autoApproveTools: askFirst ? false : undefined,
+    ownerUserId, autoApproveTools: askFirst ? false : undefined, approvals,
     allowSilence: reader.flag(from.allow_silence) || undefined,
     silenceToken: from.silence_token || undefined,
     sessionScope: scope === 'per_chat' ? 'per_chat' : 'per_user',

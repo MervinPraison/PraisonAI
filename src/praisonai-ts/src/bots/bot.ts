@@ -13,17 +13,18 @@
  * is loaded when its bot starts, so a program pays only for what it runs.
  */
 import type { SendResult } from './base';
-import type { BotAgent, BotStartOptions, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
+import type { BotAgent, BotStartOptions, ChatActionHandler, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
 import type { DiscordBotOptions } from './discord';
 import type { WebhookHandler } from './http';
 import type { BotOSProtocol } from './protocols';
 import type { SlackBotOptions } from './slack';
 import type { TelegramBotOptions } from './telegram';
 import type { WhatsAppBotOptions } from './whatsapp';
+import { approversOf } from './approvals';
 import { requireToolApproval } from './tool-approval';
 import { setHidden } from '../utils/hidden';
 
-export type { BotAgent, BotStartOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
+export type { BotAgent, BotApprovalOptions, BotStartOptions, ChatAction, ChatActionHandler, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
 export type { DiscordBotOptions } from './discord';
 export type { WebhookContext, WebhookHandler } from './http';
 export type { SlackBotOptions } from './slack';
@@ -72,7 +73,7 @@ export class Bot<P extends string = string> {
       throw new Error(`Unknown bot platform '${platform}'. Available: ${listBotPlatforms().join(', ')}. Add one with registerBotPlatform().`);
     }
     const { agent, routes } = options as ChatBotOptions;
-    requireToolApproval(options as ChatBotOptions, agent, routes?.dm, routes?.group);
+    requireToolApproval(options as ChatBotOptions, approversOf(this.platform, options as ChatBotOptions).length > 0, agent, routes?.dm, routes?.group);
     setHidden(this, { options, loading: undefined, loaded: undefined, setup: [] });
   }
 
@@ -124,7 +125,7 @@ export class Bot<P extends string = string> {
 
   /** Give the bot its agent, or another one. */
   setAgent(agent: BotAgent): this {
-    requireToolApproval(this.options, agent);
+    requireToolApproval(this.options, approversOf(this.platform, this.options).length > 0, agent);
     this.options = { ...this.options, agent };
     return this.configure((bot) => bot.setAgent(this.options.agent!));
   }
@@ -132,6 +133,11 @@ export class Bot<P extends string = string> {
   /** Answer messages yourself, before the agent sees them. */
   onMessage(handler: ChatMessageHandler): this {
     return this.configure((bot) => bot.onMessage(handler));
+  }
+
+  /** Be told when somebody presses a button that the bot put below a message. */
+  onAction(handler: ChatActionHandler): this {
+    return this.configure((bot) => bot.onAction(handler));
   }
 
   /** Add a command: `bot.registerCommand('ping', () => 'pong', 'Check the bot')`. */

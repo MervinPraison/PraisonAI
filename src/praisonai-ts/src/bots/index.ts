@@ -14,3 +14,4 @@ export * from './protocols';
 export * from './base';
 export * from './config';
 export * from './bot';
+export { TelegramApproval, type TelegramApprovalOptions } from './approvals';

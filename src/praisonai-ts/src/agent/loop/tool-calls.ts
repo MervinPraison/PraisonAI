@@ -2,7 +2,7 @@
  * Running the tool calls of one model reply: from what the model wrote to the
  * answers it reads. {@link runToolCalls} is the whole way of a call, top to bottom.
  */
-import type { ApprovalManager } from '../../ai/tool-approval';
+import { turnApproval, type ApprovalManager } from '../../ai/tool-approval';
 import { MODEL_FAILURE, modelErrorIn } from '../../errors-base';
 import { wait } from '../../llm/retry';
 import { parseToolArguments } from '../../tools/agent-tools';
@@ -166,8 +166,9 @@ export async function runToolCalls(
       if (blockedBy) return answer(call, false, `Error: Tool call "${name}" was blocked by a ${blockedBy} hook.`);
 
       let input = hookedArgs;
-      if (host.approval) {
-        const decision = await approveCall(host, { id, name, args: input }, signal, turn);
+      const approval = host.approval ?? turnApproval()?.gate;
+      if (approval) {
+        const decision = await approveCall({ ...host, approval }, { id, name, args: input }, signal, turn);
         // Cancelled while waiting: stop the run, whatever the answer was.
         stopIfCancelled(signal);
         if ('refusal' in decision) {

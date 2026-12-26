@@ -312,9 +312,11 @@ export class ApprovalManager extends SimpleEventEmitter {
     };
 
     // If we have handlers, use them
-    const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
-      ? [fallback]
-      : this.handlers;
+    const inTurn = this === globalApprovalManager ? turnApproval()?.ask : undefined;
+    const handlers = inTurn ? [inTurn]
+      : this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
+        ? [fallback]
+        : this.handlers;
     if (handlers.length > 0) {
       for (const handler of handlers) {
         let details: ToolApprovalDetails | undefined;
@@ -416,6 +418,25 @@ export class ApprovalManager extends SimpleEventEmitter {
 // ============================================================================
 
 let globalApprovalManager: ApprovalManager | null = null;
+
+/** @internal Who answers during one turn, for a chat bot that asks in its chat. */
+export interface TurnApproval {
+  /** Answers in place of the handlers of the shared manager. Its rules still count. */
+  ask?: ApprovalHandler;
+  /** Asked about every tool of agents without an `approval` of their own. */
+  gate?: ApprovalManager;
+}
+
+interface Turns { run<R>(turn: TurnApproval, body: () => R): R; getStore(): TurnApproval | undefined }
+/** One for the process: `require('praisonai')` and `import 'praisonai'` each have their own copy of this module. */
+const shared = globalThis as { [TURNS]?: Turns };
+const TURNS = Symbol.for('praisonai.approvalTurns');
+
+/** @internal The turns of all bots that ask in their chat. The first one makes the store; without one nothing is looked up. */
+export const openTurns = (make: () => Turns): Turns => (shared[TURNS] ??= make());
+
+/** @internal */
+export const turnApproval = (): TurnApproval | undefined => shared[TURNS]?.getStore();
 
 /**
  * Get the global approval manager.

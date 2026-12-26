@@ -13,11 +13,14 @@ import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
+import { APPROVAL_DATA, approversOf, NOT_AUTHORIZED, NOT_OPEN } from './approvals';
+import type { ApprovalPlatform } from './chat-approval';
 import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
 import { PairingStore } from './pairing';
 import { ChatCommandInfo, type ChatCommandProtocol } from './protocols';
 import { requireToolApproval } from './tool-approval';
+import type { BotApprovals } from './turn-approvals';
 
 /** One message a person sent, in the same shape for every platform. */
 export interface IncomingChatMessage {
@@ -48,6 +51,39 @@ export type ChatMessageHandler = (message: IncomingChatMessage) => unknown;
 /** A command such as `/status`. Text it returns is sent as the answer. */
 export type ChatCommandHandler = (message: IncomingChatMessage, args: string) => unknown;
 
+/** A button that a person pressed below a message of the bot. */
+export interface ChatAction {
+  /** The platform's id of the press. */
+  id: string;
+  userId: string;
+  userName?: string;
+  /** Empty when the platform does not say it. */
+  chatId: string;
+  /** The message with the button. Empty when the platform does not say it. */
+  messageId: string;
+  /** What the button stands for. */
+  data: string;
+}
+
+/**
+ * Take a pressed button. Text is shown to the person who pressed it, and to
+ * nobody else; '' shows nothing; `undefined` leaves the button to other handlers.
+ */
+export type ChatActionHandler = (action: ChatAction) => string | undefined | Promise<string | undefined>;
+
+/** Where a bot asks before a tool runs, and who may answer. */
+export interface BotApprovalOptions {
+  /** One chat for all questions. Default: the chat the message came from. */
+  chatId?: string;
+  /**
+   * User ids that may approve. Default: the variable `TELEGRAM_APPROVERS` (or the name of the other
+   * platform), else the owner of the bot, else `allowedUsers`.
+   */
+  allowedApprovers?: string[];
+  /** Seconds until a question without an answer counts as no. Default: 300. */
+  timeout?: number;
+}
+
 /** Anything with `chat()`: an Agent, an AgentTeam, or your own object. */
 export interface BotAgent {
   name?: string;
@@ -67,6 +103,11 @@ export interface ChatBotOptions extends BotConfigOptions {
   sessionScope?: 'per_chat' | 'per_user';
   /** Conversations kept in memory. Default: 1000. Give the agent a `db` to keep them for good. */
   maxSessions?: number;
+  /**
+   * Ask in the chat, with buttons, before a tool runs that needs an approval. With
+   * `autoApproveTools: false` that is every tool. An agent with an `ApprovalManager` keeps it.
+   */
+  approvals?: BotApprovalOptions;
   /** Where approved users are kept. Default: the file the Python gateway uses. */
   pairingStore?: PairingStore;
   /** Address the webhook server listens on. Default: 127.0.0.1. */
@@ -90,7 +131,7 @@ const REMEMBERED_IDS = 2000;
 
 /** The settings, from `config` and from the options written next to it. */
 export function readBotConfig(options: ChatBotOptions): BotConfig {
-  const { agent: _a, routes: _r, config, blocklist: _b, sessionScope: _s, maxSessions: _m, pairingStore: _p, webhookHost: _w, ...own } = options;
+  const { agent: _a, routes: _r, config, blocklist: _b, sessionScope: _s, maxSessions: _m, pairingStore: _p, webhookHost: _w, approvals: _q, ...own } = options;
   const written = Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined));
   return new BotConfig({ ...(config as BotConfigOptions | undefined), ...written });
 }
@@ -118,6 +159,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare readonly sessions: AgentSessions;
   private declare readonly commands: Map<string, { info: ChatCommandInfo; run: ChatCommandHandler }>;
   private declare readonly handlers: ChatMessageHandler[];
+  private declare readonly actionHandlers: ChatActionHandler[];
+  private declare turnApprovals: Promise<BotApprovals> | undefined;
   private declare readonly seen: Set<string>;
   private declare readonly warned: Set<string>;
   private declare readonly active: Map<string, Set<AbortController>>;
@@ -137,7 +180,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const written: BotConfigOptions = options.config instanceof BotConfig ? options : { ...options.config, ...options };
     setHidden(this, {
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
-      sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
+      sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], actionHandlers: [], turnApprovals: undefined, seen: new Set(),
       warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
       identified: undefined, server: undefined, ownServer: true,
     });
@@ -150,7 +193,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (!['queue', 'interrupt'].includes(config.busyMode)) {
       throw new Error(`busyMode must be 'queue' or 'interrupt'. '${config.busyMode}' is not available in JavaScript yet.`);
     }
-    requireToolApproval(config, options.agent, options.routes?.dm, options.routes?.group);
+    requireToolApproval(config, this.asksInChat, options.agent, options.routes?.dm, options.routes?.group);
     this.maxRetries = config.retryAttempts;
     // Of a BotConfig object, what differs from the default was written.
     const plain = options.config instanceof BotConfig ? new BotConfig() : config;
@@ -177,6 +220,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     // run() reports a later failure; without run() it was already logged.
     this.finished.catch(() => undefined);
     try {
+      await this.approvals();
       await this.connect();
     } catch (error) {
       this.finished = undefined;
@@ -270,6 +314,67 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     while (this.work.size) await Promise.allSettled([...this.work]);
   }
 
+  // ---- Buttons and approvals ------------------------------------------------
+
+  /** Be told when somebody presses a button that `send()` put below a message. */
+  onAction(handler: ChatActionHandler): this {
+    this.actionHandlers.push(handler);
+    return this;
+  }
+
+  /** Hand a pressed button to its handler. It is no message: the agent does not see it. `tell` confirms it to the platform. */
+  protected press(action: ChatAction, tell: (text: string) => Promise<unknown>, context: WebhookContext = {}): void {
+    if (this.isRepeated(`press:${action.id}`)) return;
+    const task = this.track(this.takeAction(action).then(tell));
+    context.waitUntil?.(task);
+  }
+
+  private async takeAction(action: ChatAction): Promise<string> {
+    if (!action.userId || this.isListed(action.userId, this.options.blocklist ?? [])) return NOT_AUTHORIZED;
+    for (const handler of this.actionHandlers) {
+      const said = await handler(action);
+      if (said !== undefined) return said;
+    }
+    return APPROVAL_DATA.test(action.data) ? NOT_OPEN : '';
+  }
+
+  /** The platform by name, and how it shows a question with buttons. Without it, the bot cannot ask in its chat. */
+  protected get approvalPlatform(): { name: string; connect(): Promise<ApprovalPlatform> } | undefined {
+    return undefined;
+  }
+
+  /** Who may approve, when the bot can ask in the chat. */
+  private get approvers(): string[] {
+    return approversOf(this.approvalPlatform?.name, { approvals: this.options.approvals, config: this.config });
+  }
+
+  private get asksInChat(): boolean {
+    return this.approvers.length > 0;
+  }
+
+  /** What answers for the tools of a turn, when the bot was told to ask and can. */
+  private approvals(): Promise<BotApprovals> | undefined {
+    const { approvals } = this.options;
+    if (!approvals && !this.asksInChat) return undefined;
+    if (!this.turnApprovals) {
+      this.turnApprovals = (async () => {
+        const { approvers, approvalPlatform: platform } = this;
+        const who = `The ${this.platform} bot`;
+        if (!platform) throw new Error(`${who} cannot ask for approvals in a chat. Use setApprovalBackend() instead.`);
+        if (!approvers.length) throw new Error(`${who} needs somebody who may approve. Set approvals: { allowedApprovers: [...] } or ownerUserId.`);
+        const { BotApprovals } = await import('./turn-approvals');
+        return new BotApprovals(this, await platform.connect(), { approvals, approvers, directChat: (userId) => this.directChat(userId) });
+      })();
+      this.turnApprovals.catch(() => (this.turnApprovals = undefined));
+    }
+    return this.turnApprovals;
+  }
+
+  /** The id of the chat with one user. On most platforms it is the id of the user. */
+  protected async directChat(userId: string): Promise<string> {
+    return userId;
+  }
+
   // ---- Messages -----------------------------------------------------------
 
   /** Answer messages yourself, before the agent sees them. */
@@ -293,7 +398,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Give the bot another agent. Conversations start again. */
   setAgent(agent: BotAgent): void {
-    requireToolApproval(this.config, agent);
+    requireToolApproval(this.config, this.asksInChat, agent);
     this.agent = agent;
   }
 
@@ -452,12 +557,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const typing = this.showTyping(message.chatId);
     let reply: unknown;
     try {
+      const approvals = await this.approvals();
       reply = await this.sessions.run(agent as ChatAgent, key, (own) => {
         turn.signal.throwIfAborted();
         // Checked for each answer, because an agent can get tools at any time.
-        requireToolApproval(this.config, own);
+        requireToolApproval(this.config, Boolean(approvals), own);
         // A team's second argument is a settings object, so only an Agent gets the signal.
-        return isSdkAgent(own) ? own.chat(message.text, undefined, turn.signal) : (own as BotAgent).chat(message.text);
+        const chat = async () => (isSdkAgent(own) ? own.chat(message.text, undefined, turn.signal) : (own as BotAgent).chat(message.text));
+        return approvals ? approvals.during(message, this.config.autoApproveTools !== true, chat, turn.signal) : chat();
       });
     } catch (error) {
       if (turn.signal.aborted) return;

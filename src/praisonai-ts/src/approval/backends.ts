@@ -868,6 +868,8 @@ function backendHandler(slot: () => BackendSlot): ApprovalHandler {
     const { backend, options } = slot();
     if (!backend) return false;
     const asked = toApprovalBackendRequest(request, options);
+    const signal = context?.signal;
+    if (signal) asked.liveness = () => !signal.aborted;
     const target = buildPermissionTarget(asked.toolName, asked.arguments);
     const rest = unnamedArguments(target, asked.arguments);
     const owner = context?.owner ?? namedOwner(request.agentName ?? '');

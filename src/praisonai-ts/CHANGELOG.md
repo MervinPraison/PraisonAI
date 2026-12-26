@@ -2,6 +2,20 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- Approve a tool from your phone: `setApprovalBackend(new TelegramApproval({ bot, chatId: '123456789' }))`
+  sends the tool, its risk and all its arguments to Telegram with the buttons "✅ Approve" and
+  "❌ Deny". Only the people you name can press them. No answer in time, a cancelled run and
+  arguments that are too long to show all mean that the tool does not run.
+- `approvals: { chatId, allowedApprovers }` does the same for the agents of one Telegram bot, and
+  `autoApproveTools: false` asks about every tool, in the chat where the message came from. A bot that
+  cannot ask, or has nobody who may approve, takes only agents that ask by themselves (`approval`), and
+  no bot takes an agent whose tools run elsewhere, such as in a managed backend. In `gateway.yaml`:
+  `auto_approve_tools: false`, `approval_users` and `approval_channel`.
+- `bot.onAction(handler)` tells you when somebody presses a button that your bot sent. A Telegram bot
+  now asks for presses as well as messages. If you register its webhook yourself, call `setWebhook()` once more.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
