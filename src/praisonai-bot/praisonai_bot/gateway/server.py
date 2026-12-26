@@ -23,6 +23,7 @@ import sqlite3
 import sys
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from itertools import chain
@@ -396,6 +397,10 @@ _RETRYABLE_TURN_ERRORS = frozenset({"rate_limit", "overloaded", "transient", "id
 # before any credential is proven, so it must be bounded (GitHub caps webhook
 # payloads at 25 MB).
 _HOOK_MAX_BODY_BYTES = 25 * 1024 * 1024
+_MAX_HOOK_RECEIPTS = 1000
+# Fields of a hook result that a repeated request may see: no message, reply or error text.
+_HOOK_RECEIPT_FIELDS = ("action", "agent", "session", "delivered", "execution_session")
+_MAX_HOOK_RECEIPT_TEXT = 1024  # A session key comes from the payload; a longer value is left out.
 
 
 async def _reserve_sqlite_hook(store, key: str, current=None):
@@ -538,10 +543,15 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
 
 
 def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
-    """Fold a channel's debounce and acknowledgement settings into BotConfig.
+    """Fold a channel's busy mode, debounce and acknowledgement settings into BotConfig.
 
     Only keys that are written are set, so BotConfig keeps the defaults.
     """
+    busy_mode = ch_cfg.get("busy_mode")
+    if busy_mode in ("queue", "interrupt", "steer"):
+        config_kwargs["busy_mode"] = busy_mode
+    elif busy_mode is not None:
+        logger.warning("Ignoring busy_mode %r: use queue, interrupt or steer", busy_mode)
     for key in ("ack_emoji", "done_emoji", "ack_scope"):
         value = ch_cfg.get(key)
         if value is not None:
@@ -2035,6 +2045,8 @@ class WebSocketGateway:
         # contract; the durable backend makes the atomic "already seen or in
         # flight" claim a crash-safe ``UNIQUE`` insert.
         self._hook_idem: Any = None
+        # State of recent uncoalesced requests by idempotency key, for repeats (#8512).
+        self._hook_receipts: "OrderedDict[str, dict]" = OrderedDict()
         self._hook_idem_generation = object()
         self._hook_fallback = None
         # Burst coalescer for hooks with ``coalesce`` (#5867).
@@ -3314,6 +3326,7 @@ class WebSocketGateway:
             generation = None
             if hook.coalesce and not hook.auth and not signature_only:
                 generation = self._auth_generation()
+            limit = None
             if not signature_only or getattr(hook, "auth", None):
                 auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
@@ -3388,6 +3401,20 @@ class WebSocketGateway:
                 )
 
             duplicate = {"ok": True, "deduplicated": True}
+
+            def repeated():
+                """Answer a repeat with the state of the first request, if still known."""
+                known = self._hook_receipts.get(idem)
+                if known is None:
+                    return JSONResponse(duplicate)
+                brief = {**duplicate, "state": known["state"]}
+                if limit is not None and known.get("agent") not in limit:
+                    return JSONResponse(brief)  # The hook may have run another agent then.
+                try:
+                    return JSONResponse({**duplicate, **known})
+                except UnicodeEncodeError:  # a session key with a lone surrogate
+                    return JSONResponse(brief)
+
             try:
                 idem = hook.resolve_idempotency_key(payload)
                 group = hook.resolve_coalesce_key(payload)
@@ -3407,7 +3434,7 @@ class WebSocketGateway:
                 if not route_current():
                     return unavailable("Hook configuration changed; retry")
                 if self._hook_fallback_hit(idem):
-                    return JSONResponse(duplicate)
+                    return repeated()
 
                 receipt = None
                 if durable and group is not None:
@@ -3437,14 +3464,14 @@ class WebSocketGateway:
                             return unavailable("Hook configuration changed; retry")
                         stamp, receipt = claim
                         if stamp is None and receipt is None:
-                            return JSONResponse(duplicate)
+                            return repeated()
                     elif durable and await asyncio.to_thread(self._has_hook_history):
                         # The route may no longer coalesce; its prior receipts still count.
                         return unavailable()
                     elif not route_current():
                         return unavailable("Hook configuration changed; retry")
                     elif not store.reserve(idem):
-                        return JSONResponse(duplicate)
+                        return repeated()
             except UnicodeEncodeError:
                 return JSONResponse({"error": "hook text must be valid UTF-8"}, status_code=400)
             except (sqlite3.Error, OSError):
@@ -3461,7 +3488,13 @@ class WebSocketGateway:
                     body["pending"] = count
                 return JSONResponse(body, status_code=status)
 
+            # A new claim makes any receipt of an expired one obsolete.
+            receipts, own = self._hook_receipts, {"state": "executing"}
+            receipts.pop(idem, None)
+
             async def release():
+                if receipts.get(idem) is own:  # A newer claim may own the key after the lease expired.
+                    del receipts[idem]
                 if isinstance(store, SqliteIdempotencyStore):
                     await asyncio.to_thread(store.release, idem, reserved_at=stamp)
                 else:
@@ -3482,8 +3515,14 @@ class WebSocketGateway:
                     status_code=202,
                 )
 
+            receipts[idem] = own
+            if len(receipts) > _MAX_HOOK_RECEIPTS:
+                receipts.popitem(last=False)
             try:
                 result = await self._run_hook(hook, payload, route_current=route_current)
+            except asyncio.CancelledError:
+                own["state"] = "uncertain"  # The key stays reserved; tools may have run.
+                raise
             except Exception as e:  # noqa: BLE001
                 await release()
                 logger.error("Hook '%s' execution error: %s", path, e)
@@ -3491,9 +3530,21 @@ class WebSocketGateway:
                     {"ok": False, "error": str(e)}, status_code=500,
                 )
 
+            if limit is not None and result.get("found"):
+                # The answer does not reveal sessions of other agents to a limited token.
+                woken = self._sessions.get(result["session"])
+                result["found"] = woken is not None and woken.agent_id in limit
+
             ok = result.get("ok", False)
             # An interrupted in-flight turn may already have changed external state.
-            retain = ok or result.get("state") == "uncertain"
+            uncertain = result.get("state") == "uncertain"
+            retain = ok or uncertain
+            if retain:
+                own["state"] = "uncertain" if uncertain else "completed"
+                own.update({
+                    k: result[k] for k in _HOOK_RECEIPT_FIELDS
+                    if k in result and len(str(result[k])) <= _MAX_HOOK_RECEIPT_TEXT
+                })
             if isinstance(store, SqliteIdempotencyStore) and retain:
                 await asyncio.to_thread(store.record, idem, immediate=True)
             elif retain:
@@ -7827,6 +7878,10 @@ class WebSocketGateway:
         (or, with ``action="wake"``, nudges an existing session), then delivers
         the reply through the delivery router to ``deliver_to``.
 
+        ``action="wake"`` only records activity on the session. It never runs
+        the model, and the response reports in ``found`` whether the gateway
+        has an active session with that id.
+
         Args:
             hook: An existing ``HookConfig`` or a dict; mutually exclusive with
                 the keyword form.
@@ -7935,6 +7990,7 @@ class WebSocketGateway:
         if backend != self._hook_idempotency_backend:
             self._hook_idempotency_backend = backend
             self._hook_idem = None  # rebuild lazily under the new backend
+            self._hook_receipts = OrderedDict()  # A running request still updates the old one.
             self._hook_idem_generation = object()
             self._hook_fallback = None
             if getattr(self, "_is_running", False) and self._sqlite_hooks():
@@ -8278,7 +8334,8 @@ class WebSocketGateway:
             session = self._sessions.get(session_key)
             if session is not None:
                 session._last_activity = time.time()
-            return {"ok": True, "action": "wake", "session": session_key}
+            found = session is not None and session.is_active
+            return {"ok": True, "action": "wake", "session": session_key, "found": found}
 
         # action == "agent": resolve agent, run a turn on the templated message.
         agent_id = hook.agent
@@ -8307,7 +8364,6 @@ class WebSocketGateway:
             )
 
         import json
-        from collections import OrderedDict
         from copy import deepcopy
 
         cache_key = (hook.path, agent_id, session_key)
@@ -13239,6 +13295,11 @@ class WebSocketGateway:
                     message_text = batch.final
                 # Control/empty/media-bearing message: dispatch as its own
                 # turn, unchanged.
+                if not getattr(message, "is_command", False):
+                    # ``chat()`` is only reached once the running turn has ended.
+                    bot._session.supersede_run(
+                        user_id, chat_id or "", _session_ids["message_id"], message.content,
+                    )
                 async with turn_lock:
                     if resets_done.get(
                         _session_key(message, chat_id or ""), 0

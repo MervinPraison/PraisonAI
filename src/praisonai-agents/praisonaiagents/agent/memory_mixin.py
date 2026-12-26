@@ -123,6 +123,7 @@ def _complete_exchanges(history: list) -> list:
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .message_steering import without_events
 
 logger = get_logger(__name__)
 
@@ -1281,11 +1282,18 @@ class MemoryMixin:
             _do_store()
 
     def _recent_learning_messages(self):
-        """The user's message and the final answer, without the tool traffic between."""
+        """The user's message and the final answer, without the tool traffic and outside events between."""
         recent = []
         for message in reversed(self.chat_history):
             if message.get("role") == "tool" or message.get("tool_calls"):
                 continue
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, str):
+                own = without_events(self, content)
+                if own != content:
+                    if own in ("", "[steering]"):
+                        continue
+                    message = {**message, "content": own}
             recent.append(message)
             if len(recent) == 2:
                 break

@@ -252,7 +252,9 @@ async function joinModules(root, modules) {
   }
 }
 
-async function main(root) {
+async function main(folder) {
+  // esbuild names files by their real path: `/private/tmp` for `/tmp` on macOS, long names for short ones on Windows.
+  const root = fs.realpathSync.native(folder);
   const modules = await readModules(root);
   // After `build:esm` alone there is no CommonJS build to write an index for.
   const dist = path.dirname(root);

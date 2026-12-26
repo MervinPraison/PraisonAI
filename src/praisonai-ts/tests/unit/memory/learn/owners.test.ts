@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { LearnManager, PersonaStore, SQLiteLearnBackend } from '../../../../src/memory/learn';
 import { Logger } from '../../../../src/utils/logger';
+import { removeFolder } from '../../../helpers/remove-folder';
 
 let home: string;
 const saved = process.env.PRAISONAI_HOME;
@@ -10,7 +11,7 @@ beforeEach(() => { home = process.env.PRAISONAI_HOME = fs.mkdtempSync(path.join(
 afterEach(() => {
   jest.restoreAllMocks();
   if (saved === undefined) delete process.env.PRAISONAI_HOME; else process.env.PRAISONAI_HOME = saved;
-  fs.rmSync(home, { recursive: true, force: true });
+  removeFolder(home);
 });
 
 type Owner = [userId?: string | null, agentName?: string | null];

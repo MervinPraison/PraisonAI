@@ -170,13 +170,8 @@ export abstract class BaseExternalAgent {
    * Check if a command exists
    */
   protected async commandExists(command: string): Promise<boolean> {
-    const { spawn } = await import('child_process');
-    
-    return new Promise((resolve) => {
-      const proc = spawn('which', [command], { stdio: 'pipe', env: { ...process.env, ...this.config.env } });
-      proc.on('close', (code) => resolve(code === 0));
-      proc.on('error', () => resolve(false));
-    });
+    const { programExists } = await import('../../utils/program-exists');
+    return programExists(command, { ...process.env, ...this.config.env });
   }
 }
 

@@ -94,7 +94,7 @@ describe('child process environment', () => {
       'utils/node-builtin.ts',
     ]);
     // `mcp start` is run by the operator, but the server it starts is third-party code.
-    const modelRun = ['cli/runtime/foreground.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/local/run-process.ts', 'snapshot/file-history.ts'];
+    const modelRun = ['cli/runtime/foreground.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/local/run-process.ts', 'snapshot/file-history.ts', 'utils/kill-tree.ts'];
     const walk = (dir: string): string[] =>
       fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
         e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);
@@ -104,9 +104,10 @@ describe('child process environment', () => {
       .filter((rel) => !operatorRun.has(rel) && rel !== 'tools/builtins/code-mode.ts');
     expect(spawning.sort()).toEqual([...modelRun].sort());
     // runProcess() filters by itself, except for the scripts the user names in hooks.json
-    // (as in Python) and the `sandbox` command, which filters its own.
+    // (as in Python), the `sandbox` command, which filters its own, and the operator's docker
+    // client: it needs DOCKER_HOST and its configuration, and had the full environment before.
     const whole = files.filter((rel) => /fullEnv: /.test(fs.readFileSync(path.join(src, rel), 'utf8')));
-    expect(whole.sort()).toEqual(['cli/features/sandbox-executor.ts', 'hooks/script-hooks.ts']);
+    expect(whole.sort()).toEqual(['cli/features/sandbox-executor.ts', 'compute/docker.ts', 'hooks/script-hooks.ts']);
     for (const rel of modelRun) {
       const text = fs.readFileSync(path.join(src, rel), 'utf8');
       expect({ rel, spreadsHostEnv: /\.\.\.process\.env/.test(text) }).toEqual({ rel, spreadsHostEnv: false });
