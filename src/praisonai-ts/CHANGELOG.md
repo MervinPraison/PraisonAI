@@ -7,10 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
-- `bot.stop()` no longer waits until Telegram, Slack or another platform allows the next
-  message. After a "too many requests" that could take minutes. An answer that waits to be
-  sent again is given up, also after a short fault such as a 503. The log names its chat and
-  the reason, not its text.
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
 
 ## 1.14.0 (December 2026)
 
