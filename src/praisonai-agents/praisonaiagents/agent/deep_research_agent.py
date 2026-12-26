@@ -1047,7 +1047,7 @@ You are a professional research analyst. When conducting research:
         except Exception as e:
             if not is_complete and time.monotonic() >= deadline:
                 self._close_gemini_stream(stream)
-                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s") from e
+                raise self._gemini_timeout(interaction_id) from e
             # Handle reconnection if needed
             if interaction_id and not is_complete:
                 if self.verbose:
@@ -1059,7 +1059,7 @@ You are a professional research analyst. When conducting research:
         
         if time.monotonic() >= deadline:
             self._close_gemini_stream(stream)
-            raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+            raise self._gemini_timeout(interaction_id)
 
         # Fallback: construct response from streamed content
         return DeepResearchResponse(
@@ -1069,40 +1069,49 @@ You are a professional research analyst. When conducting research:
             interaction_id=interaction_id
         )
     
-    def _gemini_stream_interactions(self, *, creating: bool = False):
+    def _gemini_timeout(self, interaction_id: Optional[str] = None) -> TimeoutError:
+        message = f"Gemini Deep Research timed out after {self.max_wait_time}s"
+        if interaction_id:
+            message += f" (interaction {interaction_id})"
+        return TimeoutError(message)
+
+    def _gemini_stream_interactions(self):
         from copy import copy
 
-        retries = 0
-        interactions = self.gemini_client.interactions
+        resource = self.gemini_client.interactions
         # Disable fixed-timeout retries on a local copy, keeping Vertex routing and the transport.
-        module = type(interactions).__module__
-        if module.startswith("google.genai._interactions."):
-            client = copy(interactions._client)
-            retries = client.max_retries
-            client.max_retries = 0
-            interactions = type(interactions)(client)
-        elif module == "google.genai._gaos.google_genai":
-            interactions = copy(interactions)
-            config = copy(interactions.sdk_configuration)
-            retries = getattr(config.retry_config, "max_retries", 0) or 0
-            codes = getattr(config.retry_config, "status_codes_override", None)
-            if creating and codes and "429" not in codes:
-                retries = 0
-            config.retry_config = None
-            interactions.sdk_configuration = config
-        return interactions, min(3, retries)
+        module = type(resource).__module__
+        try:
+            if module.startswith("google.genai._interactions."):
+                client = copy(resource._client)
+                retries = client.max_retries
+                client.max_retries = 0
+                return type(resource)(client), min(3, retries), None
+            if module == "google.genai._gaos.google_genai":
+                interactions = copy(resource)
+                config = copy(resource.sdk_configuration)
+                retries = getattr(config.retry_config, "max_retries", 0) or 0
+                codes = getattr(config.retry_config, "status_codes_override", None)
+                config.retry_config = None
+                interactions.sdk_configuration = config
+                return interactions, min(3, retries), codes
+        except AttributeError:
+            # The SDK's private retry settings may change between versions.
+            pass
+        return resource, 0, None
 
     def _create_gemini_stream(self, create_params: Dict[str, Any], deadline: float):
-        interactions, retries = self._gemini_stream_interactions(creating=True)
+        interactions, retries, codes = self._gemini_stream_interactions()
         while True:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
-                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+                raise self._gemini_timeout()
             try:
                 return interactions.create(timeout=timeout, **create_params)
             except Exception as exc:
                 # Only an explicit rejection is safe to replay. A lost response can hide a live job.
-                if retries <= 0 or getattr(exc, "status_code", None) != 429:
+                status = getattr(exc, "status_code", None)
+                if retries <= 0 or status not in (429, 503) or (codes and str(status) not in codes):
                     raise
                 headers = getattr(getattr(exc, "response", None), "headers", {})
                 if headers.get("x-should-retry") == "false":
@@ -1134,7 +1143,7 @@ You are a professional research analyst. When conducting research:
         def remaining() -> float:
             seconds = deadline - time.monotonic()
             if seconds <= 0:
-                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+                raise self._gemini_timeout(interaction_id)
             return seconds
 
         def permanent_client_error(exc: Exception) -> bool:
@@ -1142,7 +1151,7 @@ You are a professional research analyst. When conducting research:
             return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429)
 
         max_retries = 3
-        interactions, poll_retries = self._gemini_stream_interactions()
+        interactions, poll_retries, _ = self._gemini_stream_interactions()
         saw_completion = False
         for retry_count in range(1, max_retries + 1):
             time.sleep(min(2, remaining()))
@@ -1209,6 +1218,8 @@ You are a professional research analyst. When conducting research:
                 time.sleep(hint if hint is not None else min(2 if saw_completion else 1, budget))
                 continue
             remaining()
+            if not saw_completion:
+                retries_left = poll_retries
             if interaction.status == "completed":
                 if self.verbose and saw_completion:
                     print("\n\n✅ Research Complete (resumed)")

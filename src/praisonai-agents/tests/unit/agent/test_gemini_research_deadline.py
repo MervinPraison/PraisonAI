@@ -62,7 +62,8 @@ def test_initial_request_does_not_retry_a_stalled_post(dropped_stream):
 
 
 @pytest.mark.parametrize("retry_after", ["3", "30"])
-def test_rate_limited_create_uses_the_remaining_budget(dropped_stream, retry_after):
+@pytest.mark.parametrize("status", [429, 503])
+def test_rejected_create_uses_the_remaining_budget(dropped_stream, retry_after, status):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
     import httpx
@@ -75,7 +76,7 @@ def test_rate_limited_create_uses_the_remaining_budget(dropped_stream, retry_aft
         if len(timeouts) == 1:
             clock.sleep(1)
             return httpx.Response(
-                429, headers={"Retry-After": retry_after}, json={"error": {"message": "slow down"}},
+                status, headers={"Retry-After": retry_after}, json={"error": {"message": "slow down"}},
             )
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
 
@@ -129,7 +130,7 @@ def test_initial_stream_stops_at_the_deadline_without_reconnecting(dropped_strea
             closed = True
 
     interactions.create = events
-    with pytest.raises(TimeoutError, match="8s"):
+    with pytest.raises(TimeoutError, match="8s.*i1"):
         agent.research("question")
     interactions.get.assert_not_called()
     assert closed
@@ -163,7 +164,7 @@ def test_retries_and_fallback_polling_share_the_deadline(dropped_stream, raises)
         return SimpleNamespace(status="in_progress")
 
     interactions.get.side_effect = get
-    with pytest.raises(TimeoutError, match="8s"):
+    with pytest.raises(TimeoutError, match="8s.*i1"):
         agent.research("question")
     assert clock.now == 8
     calls = interactions.get.call_args_list
@@ -363,11 +364,13 @@ def test_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatc
     assert clock.now == 8
 
 
-@pytest.mark.parametrize("retry_after, delay", [
-    (None, 1), ("invalid", 1), ("Wed, 21 Oct 9999999999 07:28:00 GMT", 1), ("5", 5), ("30", None),
+@pytest.mark.parametrize("retry_after, delay, failures", [
+    (None, 1, 5),
+    (None, 1, 1), ("invalid", 1, 1), ("Wed, 21 Oct 9999999999 07:28:00 GMT", 1, 1),
+    ("5", 5, 1), ("30", None, 1),
 ])
 def test_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
-    dropped_stream, monkeypatch, retry_after, delay
+    dropped_stream, monkeypatch, retry_after, delay, failures
 ):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
@@ -375,17 +378,19 @@ def test_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
     from google.oauth2.credentials import Credentials
 
     agent, interactions, clock = dropped_stream
-    agent.max_wait_time = 14
+    agent.max_wait_time = 20
+    agent.poll_interval = 1
     timeouts = []
 
     def reply(request):
         if request.url.params.get("stream") == "true":
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
         timeouts.append(request.extensions["timeout"]["read"])
-        if len(timeouts) == 1:
+        if len(timeouts) % 2:
             headers = {"Retry-After": retry_after} if retry_after else {}
             return httpx.Response(503, headers=headers, json={"error": {"message": "temporary"}})
-        return httpx.Response(200, json={"id": "i1", "status": "completed"})
+        status = "completed" if len(timeouts) == failures * 2 else "in_progress"
+        return httpx.Response(200, json={"id": "i1", "status": status})
 
     options = {"client_args": {"transport": httpx.MockTransport(reply)}}
     with genai.Client(vertexai=True, project="test-project", location="us-central1",
@@ -395,9 +400,26 @@ def test_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
         if delay is None:
             with pytest.raises(TimeoutError):
                 agent.research("question")
-            assert timeouts == [8]
-            assert clock.now == 14
+            assert timeouts == [14]
+            assert clock.now == 20
+        elif failures == 5:
+            assert agent.research("question").interaction_id == "i1"
+            assert timeouts == list(range(14, 4, -1))
         else:
             assert agent.research("question").interaction_id == "i1"
-            assert timeouts == [8, 8 - delay]
+            assert timeouts == [14, 14 - delay]
             assert clock.now == 6 + delay
+
+
+@pytest.mark.parametrize("module", ["google.genai._interactions.resources", "google.genai._gaos.google_genai"])
+def test_unknown_sdk_layout_uses_the_original_resource(dropped_stream, module):
+    agent, _, _ = dropped_stream
+
+    class Interactions:
+        __module__ = module
+
+        def create(self, **kwargs):
+            return iter(())
+
+    agent._gemini_client.interactions = Interactions()
+    assert agent.research("question").report == ""
