@@ -5,7 +5,7 @@ import io
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import aiohttp
 import httpx
@@ -358,6 +358,25 @@ async def test_portals_close_with_their_session_and_with_the_gateway(monkeypatch
         assert (await client.get(_link(free, free_token))).status_code == 404
 
 
+async def test_the_portal_of_an_evicted_session_closes_when_the_session_expires(monkeypatch):
+    gateway, _ = await _start(monkeypatch)
+    gateway.portals.open(5173, session_id="s1")
+    free, _token = gateway.portals.open(5174)
+    gateway._is_running, gateway._session_store = True, MagicMock()
+    gateway._session_ttls["s1"] = 0  # no longer live, and past its resume window
+    ticks = []
+
+    async def one_tick(_seconds):
+        if ticks:
+            raise asyncio.CancelledError
+        ticks.append(True)
+
+    monkeypatch.setattr(asyncio, "sleep", one_tick)
+    await gateway._start_session_cleanup()
+    await gateway._cleanup_task
+    assert gateway.portals.list() == [free]
+
+
 async def test_portals_close_when_a_signal_ends_the_server(monkeypatch):
     """SIGTERM unwinds ``serve()`` without a call of ``stop()``."""
     opened = []
@@ -467,8 +486,9 @@ def test_cli_uses_https_for_a_gateway_that_serves_it(monkeypatch, operator_api):
     assert operator_api.calls[0][0] == ("127.0.0.1", 8765, {"context": "ctx"})
 
 
-def test_cli_refuses_a_public_url_without_a_scheme(operator_api):
-    result = CliRunner().invoke(cli, ["portal", "open", "5173", "--public-url", "bots.example.com"])
+@pytest.mark.parametrize("url", ["bots.example.com", "http://bots.example.com", "https://"])
+def test_cli_refuses_a_public_url_that_is_not_private(operator_api, url):
+    result = CliRunner().invoke(cli, ["portal", "open", "5173", "--public-url", url])
     assert result.exit_code == 1 and operator_api.calls == []
 
 

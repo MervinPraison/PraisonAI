@@ -2547,8 +2547,8 @@ def gateway_portal_open(
 ):
     """Publish a local web service and print its private link.
 
-    Anyone who has the link can use the service until it expires, is closed,
-    or the gateway stops. The link is shown only once.
+    Anyone who has the link can use whatever listens on that port until the
+    link expires, is closed, or the gateway stops. It is shown only once.
 
     The page must use relative addresses (for Vite: base './'). WebSockets do
     not work.
@@ -2559,9 +2559,15 @@ def gateway_portal_open(
     """
     import time
 
-    if public_url and not public_url.startswith(("http://", "https://")):
-        print("Error: --public-url must start with http:// or https://")
-        raise typer.Exit(1)
+    if public_url:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(public_url)
+        local = parts.hostname in ("127.0.0.1", "localhost", "::1")
+        if not (parts.scheme == "https" and parts.hostname or parts.scheme == "http" and local):
+            # The token is in the link, so it must not cross a network in the clear.
+            print("Error: --public-url must start with https://, or http:// for this computer")
+            raise typer.Exit(1)
     address, portal = _portal_request(
         host, port, "POST", "/api/portals", {"port": target_port, "name": name, "ttl": ttl},
     )

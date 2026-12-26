@@ -10733,6 +10733,9 @@ class WebSocketGateway:
                             # Remove from TTL tracking
                             self._session_ttls.pop(sid, None)
                             
+                            if self._portals is not None:  # also an evicted one
+                                self._portals.close_session(sid)
+
                             # Delete from persistent store
                             if self._session_store:
                                 self._session_store.delete_session(sid)
