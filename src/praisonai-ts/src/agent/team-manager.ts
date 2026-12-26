@@ -81,6 +81,8 @@ export interface HierarchicalOptions {
   onManagerUsage?: (name: string, usage: AgentUsageDetails) => void;
   /** Set with `durable`: what the manager said is written down. */
   coordinate?: CoordinatorTurn;
+  /** Set with `durable`: the last answer of the manager cannot be used, so it is asked again when the run goes on. */
+  unusable?: () => Promise<void>;
 }
 
 /** Why the loop stopped. Useful to callers and to tests. */
@@ -180,7 +182,10 @@ Provide a JSON with the structure:
       throw managerFailed((error as Error | undefined)?.message ?? String(error), error);
     }
     const instructions = parseManagerInstructions(reply);
-    if (!instructions) throw managerFailed('its reply was not the requested JSON.');
+    if (!instructions) {
+      await options.unusable?.();
+      throw managerFailed('its reply was not the requested JSON.');
+    }
 
     if (instructions.action.toLowerCase() === 'stop') {
       await Logger.debug('Manager decided to stop task execution');
@@ -192,6 +197,7 @@ Provide a JSON with the structure:
     if (!known) {
       invalidSelections += 1;
       if (invalidSelections > MAX_INVALID_SELECTIONS) {
+        await options.unusable?.();
         throw managerFailed(`it chose a task that does not exist ${invalidSelections} times in a row.`);
       }
       const validIds = summary.map((view) => view.task_id);
