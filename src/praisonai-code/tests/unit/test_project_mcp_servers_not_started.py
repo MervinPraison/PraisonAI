@@ -150,6 +150,7 @@ SPAWN_SITES = {
     "praisonai-code/praisonai_code/cli/features/doctor/checks/mcp_checks.py": "_find_mcp_config (filtered)",
     "praisonai-mcp/praisonai_mcp/cli/commands/mcp.py": "ConfigLoader servers (filtered)",
     "praisonai-bot/praisonai_bot/gateway/server.py": "the gateway YAML the operator starts",
+    "praisonai-desktop/engine/server.py": "the desktop engine's own connector settings",
     "praisonai/praisonai/capabilities/mcp.py": "function arguments from code",
     "praisonai/praisonai/endpoints/providers/mcp.py": "constructor arguments from code",
 }
