@@ -8,6 +8,7 @@ command handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import tempfile
@@ -268,6 +269,21 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         backoff = self._outbound_backoff
         super()._ensure_outbound_resilience()
         self._outbound_backoff = backoff
+
+    def _default_outbound_dlq_path(self) -> Optional[str]:
+        """The default store of this bot account, beside its callback store.
+
+        One store for all Telegram bots would let one bot send another's reply.
+        """
+        path = super()._default_outbound_dlq_path()
+        if path is None:
+            return None
+        account_id = self._token.partition(":")[0]
+        return os.path.join(
+            os.path.dirname(path),
+            hashlib.sha256(account_id.encode("utf-8")).hexdigest(),
+            os.path.basename(path),
+        )
 
     def configure_streaming(self, config: StreamingConfig) -> None:
         """Configure streaming reply mode.
