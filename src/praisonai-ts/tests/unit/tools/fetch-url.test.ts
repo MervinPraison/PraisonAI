@@ -75,11 +75,18 @@ describe('fetchUrl and scrapeUrl', () => {
     isPublic();
     expect((await fetchUrl(`http://docs.example.com:${port}/moved\r\n`)).success).toBe(true);
     expect(requests.map(({ url }) => url)).toEqual(['/moved', '/caf%C3%A9']);
+    redirect = '/café'; // as an older server sends it
+    isPublic();
+    isPublic();
+    await fetchUrl(`http://docs.example.com:${port}/moved`);
+    expect(requests.slice(2).map(({ url }) => url)).toEqual(['/moved', '/caf%C3%A9']);
   });
 
   it('ends with an error when no page comes back', async () => {
     isPublic();
     expect(await fetchUrl(`http://docs.example.com:${port}/upgrade`)).toEqual({ success: false, error: expect.stringMatching(/No page at/) });
+    isPublic();
+    expect((await fetchUrl(`http://ann:word@docs.example.com:${port}/upgrade`)).error).toMatch(/No page at http:\/\/docs\.example\.com:\d+\/upgrade$/);
     // Nothing listens on port 1 of either address.
     process.env.ALLOW_LOCAL_CRAWL = 'true';
     lookup.mockImplementationOnce((_host: string, _options: unknown, done: any) =>

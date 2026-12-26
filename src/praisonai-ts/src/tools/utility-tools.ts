@@ -166,7 +166,8 @@ export async function grepFiles(
 
 /**
  * Fetch URL content. Addresses inside your own machine or network are refused,
- * also after a redirect, unless ALLOW_LOCAL_CRAWL=true. Works on Node only.
+ * also after a redirect, unless ALLOW_LOCAL_CRAWL=true. Works on Node only, and connects
+ * directly, not through a proxy.
  */
 export async function fetchUrl(url: string, options?: { headers?: Record<string, string> }): Promise<ToolResult<string>> {
     try {
