@@ -301,6 +301,21 @@ class RAG:
             max_tokens=self.config.max_context_tokens,
             deduplicate=True,
         )
+
+    def _build_context_with_spans(self, results):
+        """Build context plus chunk spans, respecting a subclass override."""
+        if type(self)._build_context is not RAG._build_context:
+            context, used_results = self._build_context(results)
+            return context, used_results, None
+        from .context import build_context
+        spans = []
+        context, used_results = build_context(
+            results=results,
+            max_tokens=self.config.max_context_tokens,
+            deduplicate=True,
+            spans=spans,
+        )
+        return context, used_results, spans
     
     def _format_citations(
         self,
@@ -434,25 +449,31 @@ class RAG:
         )
         
         # 3. Build context
-        context, used_results = self._build_context(results)
+        context, used_results, spans = self._build_context_with_spans(results)
         
         # 4. Format citations
         citations = self._format_citations(used_results)
         
         elapsed = time.time() - start_time
-        
+        metadata = {
+            "elapsed_seconds": elapsed,
+            "num_results": len(results),
+            "num_citations": len(citations),
+            "retrieval_strategy": self._strategy_name(hybrid),
+            "reranked": self._reranked(rerank),
+            "top_k": eff_top_k,
+        }
+        if (
+            spans is not None
+            and len(citations) == len(spans)
+            and type(self.citation_formatter).format is DefaultCitationFormatter.format
+        ):
+            metadata["chunk_spans"] = spans
         return ContextPack(
             context=context,
             citations=citations,
             query=query,
-            metadata={
-                "elapsed_seconds": elapsed,
-                "num_results": len(results),
-                "num_citations": len(citations),
-                "retrieval_strategy": self._strategy_name(hybrid),
-                "reranked": self._reranked(rerank),
-                "top_k": eff_top_k,
-            },
+            metadata=metadata,
         )
     
     async def aretrieve(

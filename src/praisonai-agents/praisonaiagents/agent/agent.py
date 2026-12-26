@@ -14,7 +14,14 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import (
+    ChatMixin,
+    _TurnCancelToken,
+    _deadline_scope,
+    _loop_window_scope,
+    _turn_context_pack,
+    _turn_context_suppressed,
+)
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -6054,26 +6061,36 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # Keep the user's message verbatim in history; the retrieved context is
+        # injected into this turn's model prompt only (once, then cleared).
+        token = _turn_context_pack.set((self, context.context, False))
+        suppress_token = _turn_context_suppressed.set(None)
+        try:
+            response = self.chat(message, **kwargs)
+            suppression = _turn_context_suppressed.get()
+            pending = _turn_context_pack.get()
+            context_suppressed = (
+                (suppression is not None and suppression[0] is self)
+                or (
+                    pending is not None
+                    and pending[0] is self
+                    and (len(pending) < 4 or pending[3] is None)
+                )
+            )
+        finally:
+            _turn_context_pack.reset(token)
+            _turn_context_suppressed.reset(suppress_token)
 
-Context:
-{context.context}
+        if not isinstance(response, str):
+            return response
 
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if citations_mode == "append" and context.has_citations:
+        if not context_suppressed and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
             response = response + sources
-        
+
         return response
     
     def _process_knowledge(self, knowledge_item, stored):
@@ -6381,18 +6398,22 @@ Answer:"""
 
         Returns (success, result, error). Fails closed on error.
         """
+        pending = self._pending_turn_context()
+        candidate = self._apply_turn_context(prompt, pending) if pending else prompt
         fn = getattr(self, "_guardrail_fn", None)
         if fn is None or not hasattr(fn, "validate_input"):
-            return True, prompt, None
+            return True, candidate, None
         # String guardrails are output-only validators; do not run them as an
         # input gate (would add a synchronous LLM call to every chat/achat).
         if getattr(fn, "_praison_output_only", False):
-            return True, prompt, None
+            return True, candidate, None
         try:
             with self._bind_model_middleware():
-                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+                is_valid, result = fn.validate_input(candidate, agent_name=self.name)
             if is_valid:
-                return True, (result if isinstance(result, str) else prompt), None
+                if isinstance(result, str):
+                    return True, result, None
+                return True, candidate, None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in input guardrail validation: {e}")
@@ -7047,7 +7068,9 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(
+        self, prompt: str, cli_backend: Any = None, history_prompt: Optional[str] = None, **kwargs
+    ) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7062,6 +7085,7 @@ Answer:"""
         backend = cli_backend or self._cli_backend
         if not backend:
             raise RuntimeError("CLI backend not configured")
+        history_prompt = prompt if history_prompt is None else history_prompt
 
         # Bound before the try so the failure hook can carry the backend's
         # result (and its audit metadata) when execution returned an error.
@@ -7191,7 +7215,7 @@ Answer:"""
                 if hasattr(self, '_append_to_chat_history'):
                     self._append_to_chat_history({
                         "role": "user",
-                        "content": prompt
+                        "content": history_prompt
                     })
                     if content:
                         self._append_to_chat_history({

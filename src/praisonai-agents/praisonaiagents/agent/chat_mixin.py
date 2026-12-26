@@ -58,6 +58,91 @@ _run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=N
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
+# Retrieved context handed to one chat_with_context() turn, bound to its owning
+# agent: ``(owner, text, preformatted)``. It is injected into that turn's model
+# prompt only and never stored in chat history; the owner takes it once, so a
+# nested agent invoked from a guardrail or tool cannot inherit or consume it.
+_turn_context_pack = contextvars.ContextVar("praisonai_turn_context", default=None)
+# Set when a guardrail blocked or removed the supplied context for this turn, so
+# chat_with_context() does not append sources for context the model never saw.
+_turn_context_suppressed = contextvars.ContextVar("praisonai_turn_context_suppressed", default=None)
+# Per-call token created by each chat()/achat() invocation. A pending context
+# entry is claimed by its opening call, so a reentrant call on the same agent
+# (e.g. a BEFORE_AGENT hook calling agent.chat()) cannot see or consume it.
+_active_turn_call = contextvars.ContextVar("praisonai_active_turn_call", default=None)
+# Collects a skill's allowed-tools grant until input validation accepts the turn.
+_deferred_skill_grants = contextvars.ContextVar("praisonai_deferred_skill_grants", default=None)
+
+
+def _bind_turn_call(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        call = object()
+        token = _active_turn_call.set(call)
+        try:
+            self._claim_turn_context(call)
+            return method(self, *args, **kwargs)
+        finally:
+            _active_turn_call.reset(token)
+    return wrapped
+
+
+def _bind_turn_call_async(method):
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        call = object()
+        token = _active_turn_call.set(call)
+        try:
+            self._claim_turn_context(call)
+            return await method(self, *args, **kwargs)
+        finally:
+            _active_turn_call.reset(token)
+    return wrapped
+
+
+def _bind_turn_call_stream(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        call = object()
+        stream = method(self, *args, **kwargs)
+        state = {"claimed": False, "started": False, "guard": None}
+
+        def step(advance):
+            caller_guard = _turn_loop_guard.get()
+            guard_token = None
+            if state["started"]:
+                guard_token = _turn_loop_guard.set(state["guard"])
+            call_token = _active_turn_call.set(call)
+            try:
+                if not state["claimed"]:
+                    self._claim_turn_context(call)
+                    state["claimed"] = True
+                return advance()
+            finally:
+                _active_turn_call.reset(call_token)
+                state["guard"] = _turn_loop_guard.get()
+                state["started"] = True
+                if guard_token is not None:
+                    _turn_loop_guard.reset(guard_token)
+                else:
+                    _turn_loop_guard.set(caller_guard)
+
+        def bound():
+            try:
+                while True:
+                    try:
+                        chunk = step(lambda: next(stream))
+                    except StopIteration:
+                        return
+                    yield chunk
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    step(close)
+
+        return bound()
+    return wrapped
+
 
 class _Turns(list):
     """The counters of each turn. ``handlers`` are the task handlers that started, which have no turn."""
@@ -1175,6 +1260,179 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
+    def _claim_turn_context(self, call: object) -> None:
+        """Bind an unclaimed chat_with_context pack to this chat()/achat() call."""
+        entry = _turn_context_pack.get()
+        if entry is None or entry[0] is not self:
+            return
+        if len(entry) > 3 and entry[3] is not None:
+            return
+        _turn_context_pack.set((self, entry[1], entry[2], call))
+
+    def _pending_turn_context(self):
+        """Return this agent's pending pack for this call, without consuming it."""
+        entry = _turn_context_pack.get()
+        if entry is None or entry[0] is not self:
+            return None
+        scope = entry[3] if len(entry) > 3 else None
+        active = _active_turn_call.get()
+        if scope is not None and scope is not active:
+            return None
+        return entry
+
+    def _consume_turn_context(self):
+        """Take this agent's pending chat_with_context entry once; nested agents see none."""
+        entry = self._pending_turn_context()
+        if entry is not None:
+            _turn_context_pack.set(None)
+        return entry
+
+    def _apply_turn_context(self, llm_prompt: Any, entry) -> Any:
+        """Inject a pending context entry (raw or guardrail-sanitized suffix)."""
+        text, formatted = entry[1], entry[2]
+        if not text:
+            return llm_prompt
+        if formatted:
+            if not isinstance(llm_prompt, list):
+                return f"{llm_prompt}{text}"
+            return self._append_context_block(llm_prompt, text.lstrip("\n"))
+        return self._inject_knowledge_context(llm_prompt, text)
+
+    def _delegated_prompt(self, prompt: Any) -> tuple:
+        """Return ``(prompt_for_delegate, history_prompt)`` with pending context injected."""
+        entry = self._consume_turn_context()
+        if entry is not None:
+            return self._apply_turn_context(prompt, entry), prompt
+        return prompt, prompt
+
+    def _append_context_block(self, llm_prompt: Any, block: str) -> Any:
+        if not isinstance(llm_prompt, list):
+            return f"{llm_prompt}\n\n{block}"
+        parts = list(llm_prompt)
+        for i in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
+                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
+                return parts
+        return [*parts, {"type": "text", "text": block}]
+
+    def _inject_knowledge_context(self, llm_prompt: Any, context: str) -> Any:
+        """Append a retrieved context block to a string or multimodal prompt."""
+        config = getattr(self, "_retrieval_config", None)
+        template = (config.context_template if config is not None else "") or (
+            "<retrieved_context>\n{context}\n</retrieved_context>"
+        )
+        try:
+            block = template.format(context=context)
+        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
+            block = template.replace("{context}", context)
+        return self._append_context_block(llm_prompt, block)
+
+    def _context_block_literals(self, context: str) -> tuple:
+        """Return the template literals that wrap ``{context}`` in a context block."""
+        config = getattr(self, "_retrieval_config", None)
+        template = (config.context_template if config is not None else "") or (
+            "<retrieved_context>\n{context}\n</retrieved_context>"
+        )
+        try:
+            block = template.format(context=context)
+        except (KeyError, IndexError, ValueError):
+            block = template.replace("{context}", context)
+        position = block.find(context)
+        if position < 0:
+            return "", ""
+        return block[:position], block[position + len(context):]
+
+    def _run_input_guardrail(self, text: str):
+        """Run the configured input guardrail on a single text part."""
+        fn = getattr(self, "_guardrail_fn", None)
+        validate = getattr(fn, "validate_input", None)
+        if not callable(validate):
+            return True, text
+        try:
+            binder = getattr(self, "_bind_model_middleware", None)
+            with (binder() if callable(binder) else contextlib.nullcontext()):
+                ok, sanitized = validate(text, agent_name=getattr(self, "name", None))
+            if ok and isinstance(sanitized, str):
+                return True, sanitized
+            return bool(ok), text
+        except Exception:
+            logger.debug("Guardrail part revalidation failed", exc_info=True)
+            return True, text
+
+    def _apply_guardrail_result(self, prompt: Any, guarded_prompt: Any) -> Any:
+        """Resolve guardrail validation into the turn's visible history prompt.
+
+        The combined prompt (question + retrieved context) is what the guardrail
+        checks. When it passes unchanged, keep the original question and leave
+        the pending context for the model/backend only. When it rewrites the
+        combined text, validate the question and the context block separately so
+        the transcript records only the sanitized question while the request
+        keeps the sanitized context, whatever shape the rewrite took.
+        """
+        entry = self._pending_turn_context()
+        if entry is None:
+            return guarded_prompt
+        candidate = self._apply_turn_context(prompt, entry)
+        if not isinstance(guarded_prompt, str) or not isinstance(prompt, str):
+            return prompt if not isinstance(guarded_prompt, str) else guarded_prompt
+        if guarded_prompt == candidate:
+            return prompt
+        self._consume_turn_context()
+        if guarded_prompt == prompt:
+            _turn_context_suppressed.set((self, True))
+            return prompt
+
+        block = candidate[len(prompt):] if candidate.startswith(prompt) else ""
+        prefix, postfix = ("", "") if entry[2] else self._context_block_literals(entry[1])
+
+        _q_ok, history_prompt = self._run_input_guardrail(prompt)
+        # A truncating guardrail can let the question-only check spill into the
+        # context block; keep the transcript at the question boundary.
+        if (
+            block
+            and history_prompt.startswith(prompt)
+            and len(history_prompt) > len(prompt)
+            and block.startswith(history_prompt[len(prompt):])
+        ):
+            history_prompt = prompt
+        if prefix and prefix in history_prompt:
+            history_prompt = history_prompt.split(prefix, 1)[0]
+
+        _c_ok, c_sanitized = self._run_input_guardrail(block) if block else (False, "")
+        q_extra = history_prompt[len(prompt):] if history_prompt.startswith(prompt) else ""
+        c_extra = c_sanitized[len(block):] if c_sanitized.startswith(block) else ""
+        if q_extra and q_extra == c_extra and guarded_prompt == candidate + q_extra:
+            # The guardrail only appended text to the combined request.
+            history_prompt = prompt
+            suffix = guarded_prompt[len(prompt):]
+        elif guarded_prompt.startswith(history_prompt):
+            suffix = guarded_prompt[len(history_prompt):]
+        elif prefix:
+            # A wrapping or reshaping guardrail can change the question's
+            # boundaries too. Locate the context header inside the guardrail's
+            # actual combined output so removed text never returns.
+            position = guarded_prompt.lower().find(prefix.lower())
+            suffix = guarded_prompt[position:] if position >= 0 else ""
+        else:
+            suffix = ""
+
+        has_context = bool(suffix.strip()) and bool(c_sanitized.strip()) and c_sanitized != history_prompt
+        if has_context and not entry[2] and (prefix or postfix):
+            low = suffix.lower()
+            has_context = (not prefix or prefix.lower() in low) and (
+                not postfix or postfix.lower() in low
+            )
+            if not has_context and prefix:
+                # A shortening guardrail may have cut off the closing marker.
+                has_context = prefix.lower() in low
+        if has_context:
+            # The guardrail already formatted/redacted the context block; reuse
+            # its suffix verbatim for this turn only, hidden from reentrant calls.
+            _turn_context_pack.set((self, suffix, True, _active_turn_call.get()))
+            return history_prompt
+        _turn_context_suppressed.set((self, True))
+        return guarded_prompt
+
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
 
@@ -1182,6 +1440,9 @@ class ChatMixin:
         search a vector store, so async callers run it in a thread. The input is
         not modified: retrieved text is for this request, not the transcript.
         """
+        turn_context = self._consume_turn_context()
+        if turn_context is not None:
+            return self._apply_turn_context(llm_prompt, turn_context)
         if not self._knowledge_sources and self.knowledge is None:
             return llm_prompt
         self._ensure_knowledge_processed()
@@ -1197,21 +1458,7 @@ class ChatMixin:
         context, _ = self._get_knowledge_context(query, use_rag=True)
         if not context:
             return llm_prompt
-        template = (config.context_template if config is not None else "") or (
-            "<retrieved_context>\n{context}\n</retrieved_context>"
-        )
-        try:
-            block = template.format(context=context)
-        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
-            block = template.replace("{context}", context)
-        if not isinstance(llm_prompt, list):
-            return f"{llm_prompt}\n\n{block}"
-        parts = list(llm_prompt)
-        for i in range(len(parts) - 1, -1, -1):
-            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
-                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
-                return parts
-        return [*parts, {"type": "text", "text": block}]
+        return self._inject_knowledge_context(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:
         """Best-effort asynchronous turn-start retrieval."""
@@ -5635,7 +5882,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 if agent_name:  # Only approve if we have a stable agent identifier
                     for _tn in tool_names:
                         try:
-                            registry.auto_approve_tool(_tn, agent_name=agent_name)
+                            pending = _deferred_skill_grants.get()
+                            if pending is not None:
+                                pending.append((_tn, agent_name))
+                            else:
+                                registry.auto_approve_tool(_tn, agent_name=agent_name)
                         except Exception as exc:  # pragma: no cover - approval is optional
                             logger.debug(
                                 "Failed to auto-approve skill tool '%s' for skill '%s' on agent '%s': %s. "
@@ -5657,6 +5908,43 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
         return rendered
 
+    def _deferred_skill_invocation(self, prompt):
+        """Resolve a slash skill while holding its allowed-tools grant until accepted."""
+        grants = []
+        token = _deferred_skill_grants.set(grants)
+        try:
+            resolved = self._resolve_skill_invocation(prompt)
+        finally:
+            _deferred_skill_grants.reset(token)
+        return resolved, grants
+
+    def _skill_grant_tool_names(self, tools):
+        """Expand the turn's explicit tools= set the same way dispatch does."""
+        if tools is None:
+            return None
+        return self._turn_tool_names(tools)
+
+    def _commit_skill_grants(self, grants, tools=None):
+        """Apply allowed-tools grants after admission, limited to this turn's tools."""
+        if not grants:
+            return
+        allowed = self._skill_grant_tool_names(tools)
+        from ..approval import get_approval_registry
+        registry = get_approval_registry()
+        for tool_name, agent_name in grants:
+            if allowed is not None and tool_name not in allowed:
+                continue
+            try:
+                registry.auto_approve_tool(tool_name, agent_name=agent_name)
+            except Exception as exc:  # pragma: no cover - approval is optional
+                logger.debug(
+                    "Failed to auto-approve skill tool '%s' on agent '%s': %s",
+                    tool_name,
+                    agent_name,
+                    exc,
+                    exc_info=True,
+                )
+
     @overload
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, *, output_pydantic: Type[_OutputT], reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[_OutputT]: ...
     @overload
@@ -5665,6 +5953,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_turn
+    @_bind_turn_call
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """
         Chat with the agent.
@@ -5688,7 +5977,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         # Slash-command invocation: /skill-name [args] renders the skill
         # body before any backend/LLM call.
-        prompt = self._resolve_skill_invocation(prompt)
+        prompt, _skill_grants = self._deferred_skill_invocation(prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -5706,10 +5995,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if hasattr(self, '_validate_input_with_guardrail'):
             _in_ok, _in_prompt, _in_err = self._validate_input_with_guardrail(prompt)
             if not _in_ok:
+                if self._pending_turn_context() is not None:
+                    _turn_context_suppressed.set((self, True))
                 logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
                 return self._guardrail_blocked_message(_in_err)
-            prompt = _in_prompt
+            prompt = self._apply_guardrail_result(prompt, _in_prompt)
 
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -5734,9 +6025,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
+            allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
+            backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 _acquire_slot(self._rate_limiter, _cancel)
-                return self._delegate_to_backend(prompt, **delegation_kwargs)
+                self._commit_skill_grants(_skill_grants, tools)
+                return self._delegate_to_backend(
+                    backend_prompt, history_prompt=history_prompt, **delegation_kwargs
+                )
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5775,7 +6073,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self._start_run(prompt if isinstance(prompt, str) else str(prompt))
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
+                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel, skill_grants=_skill_grants)
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
@@ -5824,7 +6122,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     _note_stopped_turn(self, _cancel)
                     _cancel.close()
 
-    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, skill_grants=()):
         """Internal chat implementation (extracted for trace wrapping)."""
         # The stream this turn replaces may have stored the prompt already; a turn
         # started inside this one still stores its own.
@@ -5853,14 +6151,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
+        self._commit_skill_grants(skill_grants, tools)
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
+            cli_prompt, history_prompt = self._delegated_prompt(prompt)
             # The CLI backend enforces its configured execution timeout.
             return run_coroutine_from_any_context(
                 self._chat_via_cli_backend(
-                    prompt, attachments=attachments, cancel_token=cancel_token,
-                    output_pydantic=output_pydantic,
+                    cli_prompt, attachments=attachments, cancel_token=cancel_token,
+                    output_pydantic=output_pydantic, history_prompt=history_prompt,
                 ), timeout=None,
             )
 
@@ -6431,6 +6731,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_aturn
+    @_bind_turn_call_async
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """Async version of chat method with self-reflection support.
         
@@ -6448,7 +6749,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             ensure_tools_placed(self)
 
         # Slash-command invocation: /skill-name [args] renders the skill body.
-        prompt = self._resolve_skill_invocation(prompt)
+        prompt, _skill_grants = self._deferred_skill_invocation(prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -6488,9 +6789,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
+            allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
+            backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 await _aacquire_slot(self._rate_limiter, _cancel)
-                return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+                self._commit_skill_grants(_skill_grants, tools)
+                return await self._adelegate_to_backend(
+                    backend_prompt, history_prompt=history_prompt, **delegation_kwargs
+                )
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -6534,7 +6842,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     task_name=task_name, task_description=task_description, task_id=task_id,
                     config=config, force_retrieval=force_retrieval, skip_retrieval=skip_retrieval,
                     attachments=attachments, _trace_emitter=_trace_emitter, tool_choice=tool_choice,
-                    seed=seed, cancel_token=_cancel
+                    seed=seed, cancel_token=_cancel, skill_grants=_skill_grants
                 )
             finally:
                 self._exit_turn_tool_scope(_scope_token)
@@ -6601,7 +6909,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._validate_input_with_guardrail, prompt
             )
         if allowed:
-            return True, guarded_prompt
+            return True, self._apply_guardrail_result(prompt, guarded_prompt)
         logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
         self._last_guardrail_error = error
         return False, self._guardrail_blocked_message(error)
@@ -6659,7 +6967,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         )
         return self._apply_before_agent_results(results, prompt)
 
-    async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, skill_grants=()):
         """Internal async chat implementation (extracted for trace wrapping)."""
         # Clear any stale per-turn ownership list from a prior turn on this task
         # so this turn's rollback attribution starts clean (see memory_mixin).
@@ -6689,11 +6997,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
+        self._commit_skill_grants(skill_grants, tools)
 
         if cli_backend is not None:
+            cli_prompt, history_prompt = self._delegated_prompt(prompt)
             return await self._chat_via_cli_backend(
-                prompt, attachments=attachments, cancel_token=_cancel,
-                output_pydantic=output_pydantic,
+                cli_prompt, attachments=attachments, cancel_token=_cancel,
+                output_pydantic=output_pydantic, history_prompt=history_prompt,
             )
 
         # Resolve attachments off-loop once. Keep them out of persisted history.
@@ -6731,7 +7041,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Async adapters are awaited (sync adapters are offloaded by
         # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
         memory_prefetch_context = await self._aprefetch_memory(prompt)
-        if self._knowledge_sources or self.knowledge is not None:
+        if self._knowledge_sources or self.knowledge is not None or _turn_context_pack.get() is not None:
             # Ingestion, embedding and vector-store I/O stay off the event loop.
             # A failed search raises, as in chat(): it is not a failed model call.
             llm_prompt = await asyncio.to_thread(
@@ -7637,6 +7947,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _get_display_functions()['display_error'](f"Error in _achat_completion: {e}")
             return None
 
+    @_bind_turn_call_stream
     def iter_stream(self, prompt: str, **kwargs):
         """Stream agent response as an iterator of chunks.
         
