@@ -8,6 +8,9 @@
 import { redactError } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 import { publicText, toolErrorText } from '../utils/web-server';
+import { calledBy, TaskParts } from './task-parts';
+
+export type { StepDataPart, TaskDataPart } from './task-parts';
 
 // ============================================================================
 // Core Types
@@ -458,7 +461,18 @@ export interface UIMessageStreamErrorOptions {
   onError?: (error: unknown) => string;
 }
 
-function defaultErrorText(error: unknown): string {
+export interface UIMessageStreamTaskOptions {
+  /**
+   * Show which task of a team, or step of a flow, is at work, and which agent made a tool
+   * call. A page gets a `data-task` part for each task, with {@link TaskDataPart} as its
+   * data, or a `data-step` part with {@link StepDataPart}. They hold names and a status,
+   * never what a task says. Default: false, because names of agents and tasks are often
+   * internal, and every visitor can read them.
+   */
+  showTasks?: boolean;
+}
+
+export function defaultErrorText(error: unknown): string {
   const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
   if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', redactError(error));
   return 'An error occurred.';
@@ -478,13 +492,15 @@ class UIMessageChunks {
   /** The source brings its own chunks. */
   private foreign = false;
 
-  constructor(private readonly errorText: (error: unknown) => string) {}
+  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts, private readonly messageId?: string, private readonly keepId = false) {}
 
   /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
   next(piece: any): object[] {
     const event = typeof piece === 'string' ? { type: 'text', delta: piece } : piece;
     // From a team or a flow: what each task or step writes is not the answer. That comes with `finish`.
-    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) return this.begin();
+    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) {
+      return [...this.begin(), ...this.tasks?.next(event) ?? []];
+    }
     switch (event?.type) {
       case 'text':
         if (typeof event.delta !== 'string') break;
@@ -497,10 +513,14 @@ class UIMessageChunks {
         if (typeof event.text !== 'string') break;
         this.held = '';
         return this.begin();
+      case 'partial':
+        if (!('partial' in event)) break;
+        // Not checked yet: the answer comes with `finish`.
+        return this.begin();
       case 'tool_call':
         return [
           ...this.begin(), ...this.release(), ...this.nextStep(), ...this.closeText(),
-          { type: 'tool-input-available', toolCallId: event.callId, toolName: event.name, input: event.args },
+          { type: 'tool-input-available', toolCallId: event.callId, toolName: event.name, input: event.args, ...(this.tasks && calledBy(event)) },
         ];
       case 'tool_result':
         this.toolsDone = true;
@@ -522,24 +542,25 @@ class UIMessageChunks {
         throw event.error;
     }
     this.foreign = true;
-    return [piece];
+    return [event?.type === 'start' && this.messageId && !(this.keepId && event.messageId) ? { ...event, messageId: this.messageId } : piece];
   }
 
   /** The closing chunks. None when the source brought its own chunks. */
   end(): object[] {
     if (!this.began) return [];
-    return [...this.release(), ...this.closeText(), { type: 'finish-step' }, { type: 'finish' }];
+    return [...this.tasks?.end() ?? [], ...this.release(), ...this.closeText(), { type: 'finish-step' }, { type: 'finish' }];
   }
 
-  /** The last chunk of a failed answer, or `undefined` when the source brought its own chunks. */
-  fail(error: unknown): object | undefined {
-    return this.began || !this.foreign ? { type: 'error', errorText: this.errorText(error) } : undefined;
+  /** The last chunks of a failed answer, or `undefined` when the source brought its own chunks. */
+  fail(error: unknown): object[] | undefined {
+    if (!this.began && this.foreign) return undefined;
+    return [...this.tasks?.end() ?? [], { type: 'error', errorText: this.errorText(error) }];
   }
 
   private begin(): object[] {
     if (this.began) return [];
     this.began = true;
-    return [{ type: 'start' }, { type: 'start-step' }];
+    return [{ type: 'start', messageId: this.messageId }, { type: 'start-step' }];
   }
 
   private say(delta: string): object[] {
@@ -573,11 +594,16 @@ class UIMessageChunks {
 
 const isIterable = (source: UIMessageStreamSource): source is AsyncIterable<any> => Symbol.asyncIterator in source;
 
+/** With an id of the caller's own the answer may continue a message, whose parts stay. */
+export const tasksFor = (messageId?: string): TaskParts => new TaskParts(messageId && `${randomUUID().slice(0, 8)}-`);
+
 /** The server-sent events for `source`, and a way to stop it at once. */
-function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions) {
+function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & { messageId?: string; keepId?: boolean }) {
   const pieces = (isIterable(source) ? source : source.textStream)[Symbol.asyncIterator]();
   let stopped = false;
-  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText);
+  const { showTasks, messageId } = options ?? {};
+  const tasks = (showTasks as unknown) instanceof TaskParts ? showTasks as unknown as TaskParts : showTasks ? tasksFor(messageId) : undefined;
+  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, tasks, messageId, options?.keepId);
   const event = (chunk: unknown) => `data: ${JSON.stringify(chunk)}\n\n`;
   async function* events(): AsyncGenerator<string, void> {
     try {
@@ -590,7 +616,7 @@ function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStrea
       if (stopped) return;
       const failure = chunks.fail(error);
       if (!failure) throw error;
-      yield `${event(failure)}data: [DONE]\n\n`;
+      yield `${failure.map(event).join('')}data: [DONE]\n\n`;
     }
   }
   return {
@@ -603,7 +629,7 @@ function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStrea
   };
 }
 
-const UI_MESSAGE_STREAM_HEADERS = {
+export const UI_MESSAGE_STREAM_HEADERS = {
   'Content-Type': 'text/event-stream',
   // `no-transform` and `X-Accel-Buffering`: compression or a proxy would hold the answer back.
   'Cache-Control': 'no-cache, no-transform',
@@ -618,8 +644,8 @@ const UI_MESSAGE_STREAM_HEADERS = {
  *
  * `agent.streamEvents()` also shows tool calls and their results;
  * `agent.stream()` only text. `team.streamEvents()` shows the tool calls of every
- * member, then the answer of the team. Chunks that are already in the `useChat` format
- * are sent as they are.
+ * member, then the answer of the team, and with `showTasks: true` which task is at work.
+ * Chunks that are already in the `useChat` format are sent as they are.
  * 
  * @example
  * ```typescript
@@ -633,7 +659,9 @@ const UI_MESSAGE_STREAM_HEADERS = {
  */
 export function toUIMessageStreamResponse(
   stream: UIMessageStreamSource,
-  options?: UIMessageStreamErrorOptions & {
+  options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & {
+    /** Id of the message that the page gets. Without it the page makes one up. */
+    messageId?: string;
     headers?: Record<string, string>;
     status?: number;
   }
@@ -641,7 +669,10 @@ export function toUIMessageStreamResponse(
   if (!isIterable(stream)) {
     // ai knows its own stream best. With ai 4 this is what the `useChat` of ai 4 reads.
     const respond = stream.toUIMessageStreamResponse ?? stream.toDataStreamResponse;
-    if (respond) return respond.call(stream, { ...options, headers: { ...options?.headers } });
+    const { messageId } = options ?? {};
+    // How ai is told the id.
+    const named = messageId && { originalMessages: [], generateMessageId: () => messageId };
+    if (respond) return respond.call(stream, { ...named, ...options, headers: { ...options?.headers } });
   }
   const encoder = new TextEncoder();
   const { events, stop } = uiMessageEvents(stream, options);
@@ -672,7 +703,7 @@ export function toUIMessageStreamResponse(
 export function pipeUIMessageStreamToResponse(
   stream: UIMessageStreamSource,
   response: { write: (chunk: string) => void; end: () => void },
-  options?: UIMessageStreamErrorOptions
+  options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions
 ): void {
   if (!isIterable(stream)) {
     const pipe = stream.pipeUIMessageStreamToResponse ?? stream.pipeDataStreamToResponse;
