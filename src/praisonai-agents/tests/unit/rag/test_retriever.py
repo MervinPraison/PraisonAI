@@ -49,6 +49,41 @@ class TestSmartRetriever:
         assert len(normalized) == 1
         assert normalized[0]["text"] == "world"
     
+    def test_nullable_path_fields_fall_back_to_source(self):
+        from unittest.mock import Mock
+        from praisonaiagents.rag.retriever import SmartRetriever
+
+        store = Mock()
+        metadata = {"filename": None, "filepath": None, "source": "docs/guide.md"}
+        store.search.return_value = [
+            {"text": "guide", "metadata": metadata},
+            {"text": "draft", "metadata": {"source": "docs/draft.md"}},
+            {"text": "no path", "metadata": {"source": None}},
+        ]
+        retriever = SmartRetriever(knowledge=store)
+        result = retriever.retrieve(
+            "help", include_glob=["*.md"], exclude_glob=["*draft.md"], path_filter=r"^docs/"
+        )
+        assert [chunk["text"] for chunk in result.chunks] == ["guide"]
+        assert metadata["filepath"] is None
+
+    def test_null_metadata_does_not_hide_top_level_filter_fields(self):
+        from unittest.mock import Mock
+        from praisonaiagents.rag.retriever import SmartRetriever
+
+        store = Mock()
+        retriever = SmartRetriever(knowledge=store)
+        for key in ("source", "filename"):
+            item = {"text": "guide", key: "docs/guide.md", "metadata": {key: None}}
+            store.search.return_value = [item]
+            included = retriever.retrieve("guide", include_glob=["*.md"])
+            assert [chunk["text"] for chunk in included.chunks] == ["guide"]
+            assert retriever.retrieve("guide", exclude_glob=["*.md"]).chunks == []
+            assert item["metadata"][key] is None
+
+            item["metadata"][key] = "notes.txt"
+            assert retriever.retrieve("guide", include_glob=["*.md"]).chunks == []
+
     def test_apply_filters_include(self):
         """SmartRetriever should filter by include patterns."""
         from praisonaiagents.rag.retriever import SmartRetriever
