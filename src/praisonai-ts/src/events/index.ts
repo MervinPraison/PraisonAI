@@ -4,6 +4,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { ignoreResult } from '../utils/callback';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
 
@@ -32,7 +33,7 @@ export abstract class PubSub {
  */
 export class EventEmitterPubSub extends PubSub {
   private emitter: EventEmitter;
-  private handlers = new Map<string, Map<EventHandler, EventHandler>>();
+  private handlers = new Map<string, Map<EventHandler, (event: Event, ack?: () => Promise<void>) => void>>();
   private pendingWaits = new Set<() => void>();
 
   constructor(existingEmitter?: EventEmitter) {
@@ -61,7 +62,10 @@ export class EventEmitterPubSub extends PubSub {
       this.handlers.set(topic, handlers);
     }
     if (handlers.has(handler)) return;
-    const listener = handler.bind(this.emitter);
+    // The emitter does not look at what a listener returns, so nobody would catch the failure of an async one.
+    const listener = (event: Event, ack?: () => Promise<void>): void => ignoreResult(handler.call(this.emitter, event, ack), (error) => {
+      console.error(`[PubSub] a handler of '${topic}' failed:`, error);
+    });
     handlers.set(handler, listener);
     try {
       this.emitter.on(topic, listener);
@@ -172,9 +176,7 @@ export class AgentEventBus {
    * Listen for agent events
    */
   async on(eventType: string, handler: (data: any) => void | Promise<void>): Promise<void> {
-    await this.pubsub.subscribe(`agent:${this.agentId}:${eventType}`, (event) => {
-      handler(event.data);
-    });
+    await this.pubsub.subscribe(`agent:${this.agentId}:${eventType}`, (event) => handler(event.data));
   }
 
   /**
@@ -191,9 +193,7 @@ export class AgentEventBus {
    * Listen for broadcast events
    */
   async onBroadcast(eventType: string, handler: (data: any, sourceAgentId: string) => void | Promise<void>): Promise<void> {
-    await this.pubsub.subscribe(`broadcast:${eventType}`, (event) => {
-      handler(event.data, event.metadata?.sourceAgentId);
-    });
+    await this.pubsub.subscribe(`broadcast:${eventType}`, (event) => handler(event.data, event.metadata?.sourceAgentId));
   }
 
   /**
