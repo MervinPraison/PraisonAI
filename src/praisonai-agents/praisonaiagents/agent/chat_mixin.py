@@ -102,23 +102,32 @@ def _bind_turn_call_stream(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         call = object()
-        context = contextvars.copy_context()
-        context.run(_active_turn_call.set, call)
-        context.run(self._claim_turn_context, call)
         stream = method(self, *args, **kwargs)
+        claimed = False
 
         def bound():
+            nonlocal claimed
             try:
                 while True:
+                    token = _active_turn_call.set(call)
                     try:
-                        chunk = context.run(next, stream)
+                        if not claimed:
+                            self._claim_turn_context(call)
+                            claimed = True
+                        chunk = next(stream)
                     except StopIteration:
                         return
+                    finally:
+                        _active_turn_call.reset(token)
                     yield chunk
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
-                    context.run(close)
+                    token = _active_turn_call.set(call)
+                    try:
+                        close()
+                    finally:
+                        _active_turn_call.reset(token)
 
         return bound()
     return wrapped
@@ -5885,7 +5894,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self._last_guardrail_error = _in_err
                 return self._guardrail_blocked_message(_in_err)
             prompt = self._apply_guardrail_result(prompt, _in_prompt)
-        self._commit_skill_grants(_skill_grants)
 
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -5913,6 +5921,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 _acquire_slot(self._rate_limiter, _cancel)
+                self._commit_skill_grants(_skill_grants)
                 return self._delegate_to_backend(
                     backend_prompt, history_prompt=history_prompt, **delegation_kwargs
                 )
@@ -5954,7 +5963,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self._start_run(prompt if isinstance(prompt, str) else str(prompt))
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
+                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel, skill_grants=_skill_grants)
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
@@ -6003,7 +6012,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     _note_stopped_turn(self, _cancel)
                     _cancel.close()
 
-    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, skill_grants=()):
         """Internal chat implementation (extracted for trace wrapping)."""
         # The stream this turn replaces may have stored the prompt already; a turn
         # started inside this one still stores its own.
@@ -6032,6 +6041,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
+        self._commit_skill_grants(skill_grants)
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -6644,7 +6654,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         allowed, prompt = await self._aprepare_guarded_prompt(prompt)
         if not allowed:
             return prompt
-        self._commit_skill_grants(_skill_grants)
 
         # Check if external managed backend is configured (async parity with the
         # sync chat() path). Without this the configured backend is silently
@@ -6673,6 +6682,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 await _aacquire_slot(self._rate_limiter, _cancel)
+                self._commit_skill_grants(_skill_grants)
                 return await self._adelegate_to_backend(
                     backend_prompt, history_prompt=history_prompt, **delegation_kwargs
                 )
@@ -6719,7 +6729,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     task_name=task_name, task_description=task_description, task_id=task_id,
                     config=config, force_retrieval=force_retrieval, skip_retrieval=skip_retrieval,
                     attachments=attachments, _trace_emitter=_trace_emitter, tool_choice=tool_choice,
-                    seed=seed, cancel_token=_cancel
+                    seed=seed, cancel_token=_cancel, skill_grants=_skill_grants
                 )
             finally:
                 self._exit_turn_tool_scope(_scope_token)
@@ -6844,7 +6854,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         )
         return self._apply_before_agent_results(results, prompt)
 
-    async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, skill_grants=()):
         """Internal async chat implementation (extracted for trace wrapping)."""
         # Clear any stale per-turn ownership list from a prior turn on this task
         # so this turn's rollback attribution starts clean (see memory_mixin).
@@ -6874,6 +6884,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
+        self._commit_skill_grants(skill_grants)
 
         if cli_backend is not None:
             cli_prompt, history_prompt = self._delegated_prompt(prompt)

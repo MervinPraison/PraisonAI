@@ -272,6 +272,7 @@ def build_context(
     deduplicate: bool = True,
     separator: str = "\n\n---\n\n",
     include_source: bool = True,
+    spans: Optional[List[Tuple[int, int]]] = None,
 ) -> Tuple[str, List[ResultItem]]:
     """
     Build context string from retrieval results.
@@ -284,6 +285,7 @@ def build_context(
         deduplicate: Whether to deduplicate chunks
         separator: Separator between chunks
         include_source: Whether to include source info
+        spans: Optional list receiving each chunk's (start, end) offset in the context
         
     Returns:
         Tuple of (context_string, used_results)
@@ -299,6 +301,7 @@ def build_context(
     used_results: List[ResultItem] = []
     current_tokens = 0
     separator_tokens = _estimate_tokens(separator)
+    offset = 0
     
     for i, result in enumerate(results):
         # Skip None results
@@ -334,10 +337,15 @@ def build_context(
                 truncated = truncate_context(chunk_text, remaining_tokens, "...")
                 context_parts.append(truncated)
                 used_results.append(result)
+                if spans is not None:
+                    spans.append((offset, offset + len(truncated)))
             break
         
         context_parts.append(chunk_text)
         used_results.append(result)
+        if spans is not None:
+            spans.append((offset, offset + len(chunk_text)))
+        offset += len(chunk_text) + len(separator)
         current_tokens += chunk_tokens + separator_tokens
     
     context = separator.join(context_parts)

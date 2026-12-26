@@ -1025,11 +1025,11 @@ class ExecutionMixin:
         check_cancelled()
         if not allowed:
             return failed(planning_prompt, "The planning input was blocked by a guardrail")
-        self._commit_skill_grants(_skill_grants)
         allowed, planning_prompt = await self._aprepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
         check_cancelled()
         if not allowed:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
+        self._commit_skill_grants(_skill_grants)
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
         with self._track_planned_turn() as turn:

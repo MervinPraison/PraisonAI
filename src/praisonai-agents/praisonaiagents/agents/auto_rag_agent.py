@@ -326,42 +326,41 @@ class AutoRagAgent:
             return self.rag.retrieve(**options, **scope)
 
     @staticmethod
-    def _context_labels(context: str) -> set:
-        """Return chunk labels emitted by build_context (``[label]\n...``)."""
-        labels = set()
-        for part in context.split("\n\n---\n\n"):
-            head, sep, _ = part.partition("\n")
-            if sep and len(head) >= 2 and head.startswith("[") and head.endswith("]"):
-                labels.add(head[1:-1])
-        return labels
+    def _chunk_spans(context_pack: "ContextPack") -> Optional[list]:
+        """Read structural chunk offsets recorded by build_context."""
+        metadata = getattr(context_pack, "metadata", None)
+        if not isinstance(metadata, dict):
+            return None
+        spans = metadata.get("chunk_spans")
+        if not isinstance(spans, (list, tuple)):
+            return None
+        parsed = []
+        for span in spans:
+            if not isinstance(span, (list, tuple)) or len(span) != 2:
+                return None
+            start, end = span
+            if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end < start:
+                return None
+            parsed.append((start, end))
+        return parsed
 
     @classmethod
     def _citations_for_context(cls, context_pack: "ContextPack", trimmed: str, original: str) -> list:
-        """Keep only citations whose chunk is still present in the trimmed context."""
+        """Keep citations whose structural chunk overlaps the retained context."""
         citations = getattr(context_pack, "citations", None)
         if not isinstance(citations, list):
             return citations
-        # Custom RAG packs may not emit [label] headers; don't discard citations blindly.
-        if not cls._context_labels(original):
-            return citations
-        labels = cls._context_labels(trimmed)
-        if not labels:
+        spans = cls._chunk_spans(context_pack)
+        if spans is None or any(end > len(original) for _, end in spans):
             return []
-        kept = []
-        for index, citation in enumerate(citations):
-            candidates = {f"Source {index + 1}"}
-            source = getattr(citation, "source", None)
-            if isinstance(source, str):
-                candidates.add(source)
-            metadata = getattr(citation, "metadata", None)
-            if isinstance(metadata, dict):
-                for key in ("filename", "source"):
-                    value = metadata.get(key)
-                    if isinstance(value, str):
-                        candidates.add(value)
-            if candidates & labels:
-                kept.append(citation)
-        return kept
+        retained = len(trimmed)
+        marker = "\n\n[Context truncated...]"
+        if trimmed.endswith(marker):
+            retained = max(0, retained - len(marker))
+        return [
+            citation for index, citation in enumerate(citations)
+            if index < len(spans) and spans[index][0] < retained
+        ]
 
     def _fit_context_budget(self, context_pack: "ContextPack") -> "ContextPack":
         """Trim retrieved context to ``max_context_tokens`` and keep citations aligned."""

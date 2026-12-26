@@ -352,6 +352,12 @@ def test_auto_rag_trims_citations_to_retained_chunks():
             Citation(id="2", source="b.pdf", text="b"),
         ],
         query="q",
+        metadata={
+            "chunk_spans": [
+                (0, len(first)),
+                (len(first) + len("\n\n---\n\n"), len(context)),
+            ]
+        },
     )
     budget = estimate_tokens(first) + 1
     auto_rag = AutoRagAgent(
@@ -522,8 +528,9 @@ def test_auto_rag_budget_ignores_unhashable_citation_metadata():
 
     first = "[doc.pdf]\n" + "A" * 120
     second = "[b.pdf]\n" + "B" * 120
+    context = first + "\n\n---\n\n" + second
     pack = ContextPack(
-        context=first + "\n\n---\n\n" + second,
+        context=context,
         citations=[
             Citation(
                 id="1",
@@ -536,6 +543,12 @@ def test_auto_rag_budget_ignores_unhashable_citation_metadata():
             ),
         ],
         query="q",
+        metadata={
+            "chunk_spans": [
+                (0, len(first)),
+                (len(first) + len("\n\n---\n\n"), len(context)),
+            ]
+        },
     )
     budget = estimate_tokens(first) + 1
     auto_rag = AutoRagAgent(
@@ -545,6 +558,102 @@ def test_auto_rag_budget_ignores_unhashable_citation_metadata():
 
     assert "[doc.pdf]" in trimmed.context and "[b.pdf]" not in trimmed.context
     assert [c.source for c in trimmed.citations] == ["doc.pdf"]
+
+
+def test_auto_rag_matches_duplicate_labels_by_chunk_occurrence():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    first = "[a.pdf]\n" + "A" * 120
+    second = "[a.pdf]\n" + "B" * 120
+    context = first + "\n\n---\n\n" + second
+    pack = ContextPack(
+        context=context,
+        citations=[
+            Citation(id="1", source="a.pdf", text="first"),
+            Citation(id="2", source="a.pdf", text="second"),
+        ],
+        query="q",
+        metadata={
+            "chunk_spans": [
+                (0, len(first)),
+                (len(first) + len("\n\n---\n\n"), len(context)),
+            ]
+        },
+    )
+    auto_rag = AutoRagAgent(
+        Mock(rag=None),
+        config=AutoRagConfig(max_context_tokens=estimate_tokens(first) + 1),
+    )
+
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert [c.id for c in trimmed.citations] == ["1"]
+    assert len(pack.citations) == 2
+
+
+def test_auto_rag_ignores_separator_like_body_text_when_matching_citations():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    first = "[a.pdf]\nbody\n\n---\n\n[x]\nstill first chunk"
+    second = "[x]\n" + "B" * 120
+    context = first + "\n\n---\n\n" + second
+    pack = ContextPack(
+        context=context,
+        citations=[
+            Citation(id="1", source="a.pdf", text="a"),
+            Citation(id="2", source="x", text="x"),
+        ],
+        query="q",
+        metadata={
+            "chunk_spans": [
+                (0, len(first)),
+                (len(first) + len("\n\n---\n\n"), len(context)),
+            ]
+        },
+    )
+    auto_rag = AutoRagAgent(
+        Mock(rag=None),
+        config=AutoRagConfig(max_context_tokens=estimate_tokens(first) + 1),
+    )
+
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert trimmed.context.startswith("[a.pdf]\nbody")
+    assert second not in trimmed.context
+    assert [c.source for c in trimmed.citations] == ["a.pdf"]
+
+
+def test_auto_rag_clears_citations_when_chunk_spans_are_missing():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    first = "[a.pdf]\n" + "A" * 120
+    second = "[b.pdf]\n" + "B" * 120
+    pack = ContextPack(
+        context=first + "\n\n---\n\n" + second,
+        citations=[
+            Citation(id="1", source="a.pdf", text="a"),
+            Citation(id="2", source="b.pdf", text="b"),
+        ],
+        query="q",
+    )
+    auto_rag = AutoRagAgent(
+        Mock(rag=None),
+        config=AutoRagConfig(max_context_tokens=estimate_tokens(first) + 1),
+    )
+
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert trimmed.context and trimmed.citations == []
+    assert len(pack.citations) == 2
 
 
 def test_auto_rag_zero_context_budget_removes_context_and_citations():
@@ -616,7 +725,10 @@ def test_auto_rag_blank_user_id_keeps_the_agents_user_scope(stub, tmp_path):
     assert "BOB-ONLY-MARKER" not in text
 
 
-def test_rejected_skill_invocation_does_not_record_allowed_tools_grant(stub, tmp_path):
+@pytest.mark.parametrize("blocker", ["guardrail", "before_agent"])
+def test_rejected_skill_invocation_does_not_record_allowed_tools_grant(
+    stub, tmp_path, blocker
+):
     from praisonaiagents.approval import get_approval_registry
     from tests.unit.contract.test_chat_path_contract import _agent
 
@@ -636,15 +748,33 @@ def test_rejected_skill_invocation_does_not_record_allowed_tools_grant(stub, tmp
     saved = dict(registry._agent_tool_auto_approve)
     try:
         registry._agent_tool_auto_approve.clear()
+        extra = {"guardrails": Guardrail()}
+        if blocker == "before_agent":
+            from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+            hooks = HookRegistry()
+            allowed_once = {"skip": False}
+
+            def _hook(data):
+                if allowed_once["skip"]:
+                    return HookResult.allow()
+                allowed_once["skip"] = True
+                return HookResult.block("blocked before agent")
+
+            hooks.register_function(HookEvent.BEFORE_AGENT, _hook)
+            extra = {"hooks": hooks}
         agent = _agent(
             "openai_client",
             stub,
             skills=[str(skill_dir)],
-            guardrails=Guardrail(),
+            **extra,
         )
 
         blocked = agent.chat_with_context("/demo", _pack("SECRET-CONTEXT"))
-        assert "safety guardrail" in blocked
+        if blocker == "guardrail":
+            assert "safety guardrail" in blocked
+        else:
+            assert blocked is None
         assert not registry.is_auto_approved("read_file", agent._approval_scope_id)
 
         assert agent.chat("/demo") == "hello"
@@ -654,19 +784,26 @@ def test_rejected_skill_invocation_does_not_record_allowed_tools_grant(stub, tmp
         registry._agent_tool_auto_approve.update(saved)
 
 
-def test_nested_before_agent_stream_does_not_consume_outer_context(stub):
+@pytest.mark.parametrize("created_before", [False, True])
+def test_nested_before_agent_stream_does_not_consume_outer_context(
+    stub, created_before
+):
     from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
     from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
 
     registry = HookRegistry()
     flag = {"nested": False}
     agent = _agent("openai_client", stub, hooks=registry)
+    pending = agent.iter_stream("auxiliary stream") if created_before else None
 
     def hook(_data):
         if not flag["nested"]:
             flag["nested"] = True
             try:
-                list(agent.iter_stream("auxiliary stream"))
+                stream = pending if pending is not None else agent.iter_stream(
+                    "auxiliary stream"
+                )
+                list(stream)
             finally:
                 flag["nested"] = False
         return HookResult.allow()
