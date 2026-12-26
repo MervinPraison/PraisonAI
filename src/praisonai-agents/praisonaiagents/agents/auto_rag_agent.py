@@ -291,7 +291,7 @@ class AutoRagAgent:
         }
         if self._uses_agent_retrieve():
             kwargs = dict(options)
-            if user_id is not None:
+            if user_id:
                 kwargs["user_id"] = user_id
             try:
                 context_pack = self.agent.retrieve(message, **kwargs)
@@ -371,7 +371,7 @@ class AutoRagAgent:
             return context_pack
         from praisonaiagents.rag.context import truncate_context
         trimmed = truncate_context(context, budget)
-        if trimmed == context:
+        if trimmed == context and not (budget == 0 and getattr(context_pack, "citations", None)):
             return context_pack
         updates = {
             "context": trimmed,

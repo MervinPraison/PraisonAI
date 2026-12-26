@@ -109,7 +109,7 @@ def test_auto_rag_explicit_arguments_override_config_without_mutating_it():
     )
 
 
-def test_auto_rag_uses_agent_retrieve_and_context_budget(monkeypatch):
+def test_auto_rag_uses_agent_retrieve_and_context_budget(monkeypatch, stub):
     from praisonaiagents import Agent, AutoRagAgent
     from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
 
@@ -564,3 +564,127 @@ def test_auto_rag_zero_context_budget_removes_context_and_citations():
     assert trimmed.citations == []
     assert pack.context == "[doc.pdf]\nretrieved text"
     assert len(pack.citations) == 1
+
+
+def test_auto_rag_zero_context_budget_clears_citations_on_empty_context():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    pack = ContextPack(
+        context="",
+        citations=[Citation(id="1", source="doc.pdf", text="text")],
+        query="q",
+    )
+    auto_rag = AutoRagAgent(Mock(rag=None), config=AutoRagConfig(max_context_tokens=0))
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert trimmed is not pack
+    assert trimmed.context == ""
+    assert trimmed.citations == []
+    assert len(pack.citations) == 1
+
+
+def test_auto_rag_blank_user_id_keeps_the_agents_user_scope(stub, tmp_path):
+    from praisonaiagents import Agent, AutoRagAgent
+    from praisonaiagents.config import KnowledgeConfig, MemoryConfig
+
+    vector_store = {"provider": "sqlite", "config": {"db_path": str(tmp_path / "shared.db")}}
+
+    def _agent_for(user, marker):
+        return Agent(
+            name=user,
+            instructions="x",
+            output="silent",
+            knowledge=KnowledgeConfig(
+                sources=[marker], vector_store=vector_store, agent_id="shared"
+            ),
+            memory=MemoryConfig(user_id=user),
+        )
+
+    alice = _agent_for("alice", "ALICE-ONLY-MARKER")
+    bob = _agent_for("bob", "BOB-ONLY-MARKER")
+    alice._ensure_knowledge_processed()
+    bob._ensure_knowledge_processed()
+    alice.chat_with_context = lambda message, context, **_: context.context
+
+    text = AutoRagAgent(agent=alice, retrieval_policy="always").chat(
+        "ALICE-ONLY-MARKER", user_id=""
+    )
+
+    assert "ALICE-ONLY-MARKER" in text
+    assert "BOB-ONLY-MARKER" not in text
+
+
+def test_rejected_skill_invocation_does_not_record_allowed_tools_grant(stub, tmp_path):
+    from praisonaiagents.approval import get_approval_registry
+    from tests.unit.contract.test_chat_path_contract import _agent
+
+    skill_dir = tmp_path / "demo"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: demo skill\nallowed-tools: read_file\n---\n\nDemo body.\n"
+    )
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            if "SECRET-CONTEXT" in content:
+                return False, "blocked by policy"
+            return True, content
+
+    registry = get_approval_registry()
+    saved = dict(registry._agent_tool_auto_approve)
+    try:
+        registry._agent_tool_auto_approve.clear()
+        agent = _agent(
+            "openai_client",
+            stub,
+            skills=[str(skill_dir)],
+            guardrails=Guardrail(),
+        )
+
+        blocked = agent.chat_with_context("/demo", _pack("SECRET-CONTEXT"))
+        assert "safety guardrail" in blocked
+        assert not registry.is_auto_approved("read_file", agent._approval_scope_id)
+
+        assert agent.chat("/demo") == "hello"
+        assert registry.is_auto_approved("read_file", agent._approval_scope_id)
+    finally:
+        registry._agent_tool_auto_approve.clear()
+        registry._agent_tool_auto_approve.update(saved)
+
+
+def test_nested_before_agent_stream_does_not_consume_outer_context(stub):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    registry = HookRegistry()
+    flag = {"nested": False}
+    agent = _agent("openai_client", stub, hooks=registry)
+
+    def hook(_data):
+        if not flag["nested"]:
+            flag["nested"] = True
+            try:
+                list(agent.iter_stream("auxiliary stream"))
+            finally:
+                flag["nested"] = False
+        return HookResult.allow()
+
+    registry.register_function(HookEvent.BEFORE_AGENT, hook)
+    agent.chat_with_context("outer question", _pack("OUTER-STREAM-CONTEXT"))
+
+    auxiliary = [
+        str(req)
+        for _, req in REQUESTS
+        if str(req["messages"][-1].get("content", "")).startswith("auxiliary stream")
+    ]
+    outer = [
+        str(req)
+        for _, req in REQUESTS
+        if str(req["messages"][-1].get("content", "")).startswith("outer question")
+    ]
+    assert auxiliary and all(
+        "OUTER-STREAM-CONTEXT" not in req for req in auxiliary
+    )
+    assert outer and any("OUTER-STREAM-CONTEXT" in req for req in outer)

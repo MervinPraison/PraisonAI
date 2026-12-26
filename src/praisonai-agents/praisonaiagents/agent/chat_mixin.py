@@ -68,6 +68,8 @@ _turn_context_suppressed = contextvars.ContextVar("praisonai_turn_context_suppre
 # entry is claimed by its opening call, so a reentrant call on the same agent
 # (e.g. a BEFORE_AGENT hook calling agent.chat()) cannot see or consume it.
 _active_turn_call = contextvars.ContextVar("praisonai_active_turn_call", default=None)
+# Collects a skill's allowed-tools grant until input validation accepts the turn.
+_deferred_skill_grants = contextvars.ContextVar("praisonai_deferred_skill_grants", default=None)
 
 
 def _bind_turn_call(method):
@@ -93,6 +95,32 @@ def _bind_turn_call_async(method):
             return await method(self, *args, **kwargs)
         finally:
             _active_turn_call.reset(token)
+    return wrapped
+
+
+def _bind_turn_call_stream(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        call = object()
+        context = contextvars.copy_context()
+        context.run(_active_turn_call.set, call)
+        context.run(self._claim_turn_context, call)
+        stream = method(self, *args, **kwargs)
+
+        def bound():
+            try:
+                while True:
+                    try:
+                        chunk = context.run(next, stream)
+                    except StopIteration:
+                        return
+                    yield chunk
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    context.run(close)
+
+        return bound()
     return wrapped
 
 
@@ -5747,7 +5775,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 if agent_name:  # Only approve if we have a stable agent identifier
                     for _tn in tool_names:
                         try:
-                            registry.auto_approve_tool(_tn, agent_name=agent_name)
+                            pending = _deferred_skill_grants.get()
+                            if pending is not None:
+                                pending.append((_tn, agent_name))
+                            else:
+                                registry.auto_approve_tool(_tn, agent_name=agent_name)
                         except Exception as exc:  # pragma: no cover - approval is optional
                             logger.debug(
                                 "Failed to auto-approve skill tool '%s' for skill '%s' on agent '%s': %s. "
@@ -5768,6 +5800,34 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 exc_info=True,
             )
         return rendered
+
+    def _deferred_skill_invocation(self, prompt):
+        """Resolve a slash skill while holding its allowed-tools grant until accepted."""
+        grants = []
+        token = _deferred_skill_grants.set(grants)
+        try:
+            resolved = self._resolve_skill_invocation(prompt)
+        finally:
+            _deferred_skill_grants.reset(token)
+        return resolved, grants
+
+    def _commit_skill_grants(self, grants):
+        """Apply allowed-tools grants after input validation accepted the turn."""
+        if not grants:
+            return
+        from ..approval import get_approval_registry
+        registry = get_approval_registry()
+        for tool_name, agent_name in grants:
+            try:
+                registry.auto_approve_tool(tool_name, agent_name=agent_name)
+            except Exception as exc:  # pragma: no cover - approval is optional
+                logger.debug(
+                    "Failed to auto-approve skill tool '%s' on agent '%s': %s",
+                    tool_name,
+                    agent_name,
+                    exc,
+                    exc_info=True,
+                )
 
     @overload
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, *, output_pydantic: Type[_OutputT], reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[_OutputT]: ...
@@ -5801,7 +5861,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         # Slash-command invocation: /skill-name [args] renders the skill
         # body before any backend/LLM call.
-        prompt = self._resolve_skill_invocation(prompt)
+        prompt, _skill_grants = self._deferred_skill_invocation(prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -5825,6 +5885,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self._last_guardrail_error = _in_err
                 return self._guardrail_blocked_message(_in_err)
             prompt = self._apply_guardrail_result(prompt, _in_prompt)
+        self._commit_skill_grants(_skill_grants)
 
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -6568,7 +6629,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             ensure_tools_placed(self)
 
         # Slash-command invocation: /skill-name [args] renders the skill body.
-        prompt = self._resolve_skill_invocation(prompt)
+        prompt, _skill_grants = self._deferred_skill_invocation(prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -6583,6 +6644,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         allowed, prompt = await self._aprepare_guarded_prompt(prompt)
         if not allowed:
             return prompt
+        self._commit_skill_grants(_skill_grants)
 
         # Check if external managed backend is configured (async parity with the
         # sync chat() path). Without this the configured backend is silently
@@ -7761,6 +7823,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _get_display_functions()['display_error'](f"Error in _achat_completion: {e}")
             return None
 
+    @_bind_turn_call_stream
     def iter_stream(self, prompt: str, **kwargs):
         """Stream agent response as an iterator of chunks.
         

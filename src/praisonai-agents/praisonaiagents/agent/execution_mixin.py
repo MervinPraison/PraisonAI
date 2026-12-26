@@ -1020,11 +1020,12 @@ class ExecutionMixin:
         check_cancelled()
         self._last_stop_reason = "completed"
         self._last_error = None
-        planning_prompt = self._resolve_skill_invocation(prompt)
+        planning_prompt, _skill_grants = self._deferred_skill_invocation(prompt)
         allowed, planning_prompt = await self._aprepare_guarded_prompt(planning_prompt)
         check_cancelled()
         if not allowed:
             return failed(planning_prompt, "The planning input was blocked by a guardrail")
+        self._commit_skill_grants(_skill_grants)
         allowed, planning_prompt = await self._aprepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
         check_cancelled()
         if not allowed:
