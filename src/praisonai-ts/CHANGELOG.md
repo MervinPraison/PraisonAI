@@ -2,6 +2,22 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+### Fixes
+
+- `db('redis://...')` and `memory: 'redis'` work with version 6 of the `redis` package. They
+  took it for version 3 and refused it.
+- Redis: programs that change different fields of one run or session at the same time no longer
+  undo each other's change, and `disconnect()` returns when the server is gone.
+- Postgres: `disconnect()` waits for what was called before it. Those calls never returned, and
+  nothing was saved.
+- `createNLPostgres()` and `createPostgresTool()`: a connection that the server ends during a
+  query fails that query. It ended the program.
+- `PostgresSessionStorage` can be used by programs, or calls, that start together on an empty
+  database. `NeonPostgresAdapter.execute()` gives the number of rows that a statement changed;
+  it was 0.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

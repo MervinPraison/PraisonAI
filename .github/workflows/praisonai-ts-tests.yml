@@ -51,6 +51,23 @@ jobs:
   tests:
     name: unit tests
     runs-on: ubuntu-22.04
+    # The database code is tried against real servers. Their tests are skipped
+    # where the variables of the step "Tests" are not set.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 12
     defaults:
       run:
         working-directory: src/praisonai-ts
@@ -76,6 +93,10 @@ jobs:
         run: npm test
         env:
           PRAISONAI_PARITY_SILENT: '1'
+          # Not DATABASE_URL and REDIS_URL: other tests check what happens without them.
+          PRAISONAI_TEST_PG_URL: postgres://postgres:test@localhost:5432/postgres
+          PRAISONAI_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/postgres
+          PRAISONAI_TEST_REDIS_URL: redis://localhost:6379
 
   # The tarball, not the repository: a missing file, a wrong `exports` entry or
   # a heavier install shows only here. One job, because it needs one build. The
