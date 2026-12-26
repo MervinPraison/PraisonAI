@@ -612,14 +612,62 @@ def parse_since_window(since: str) -> float:
     return 600.0
 
 
-def _gateway_auth_headers(host: str, scheme: str = "http") -> Dict[str, str]:
+def _persisted_gateway_token() -> str:
+    """The token onboarding/the daemon persisted to ``~/.praisonai/.env``.
+
+    It is not exported into every shell, so a separately launched probe
+    that only reads the environment sends no credential at all.
+    """
+    env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
+        "~/.praisonai/.env"
+    )
+    try:
+        with open(env_path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                if key.strip() == "GATEWAY_AUTH_TOKEN":
+                    return val.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_gateway_auth_token(config_path: str) -> str:
+    """The credential the gateway at ``config_path`` expects, for probing.
+
+    Mirrors how the gateway itself resolves it: the YAML
+    ``gateway.auth_token`` (``${VAR}``/secret references resolved) wins,
+    then an exported ``GATEWAY_AUTH_TOKEN``, then the persisted
+    onboarding ``.env`` value.
+    """
+    try:
+        cfg = load_composed_yaml(config_path) or {}
+    except Exception:
+        cfg = {}
+    gateway_cfg = cfg.get("gateway") or {}
+    yaml_token = resolve_env_token(gateway_cfg.get("auth_token"))
+    if isinstance(yaml_token, str) and yaml_token.strip() not in ("", "***"):
+        return yaml_token.strip()
+    return (
+        os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+        or _persisted_gateway_token()
+    )
+
+
+def _gateway_auth_headers(
+    host: str, scheme: str = "http", token: Optional[str] = None
+) -> Dict[str, str]:
     """Build auth headers for gateway endpoints that require a token.
 
     The bearer token is only attached when it cannot be exposed to a network
     observer: over loopback, or over HTTPS. Sending it over plaintext HTTP to a
     remote host would leak the credential, so it is deliberately withheld there.
     """
-    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    token = (token or os.environ.get("GATEWAY_AUTH_TOKEN", "")
+             or _persisted_gateway_token()).strip()
     if not token:
         return {}
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
@@ -634,6 +682,7 @@ def _http_get_json(
     path: str,
     timeout: float = 5.0,
     auth: bool = False,
+    token: Optional[str] = None,
 ) -> RuntimeProbeResult:
     """Fetch a JSON endpoint from the gateway."""
     import json
@@ -642,7 +691,7 @@ def _http_get_json(
 
     scheme, tls = local_endpoint(host, port)
     url = f"{scheme}://{host}:{port}{path}"
-    headers = _gateway_auth_headers(host, scheme=scheme) if auth else {}
+    headers = _gateway_auth_headers(host, scheme=scheme, token=token) if auth else {}
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, **tls) as resp:
@@ -682,9 +731,10 @@ def check_runtime(
     # /ready (with a tunnel) return only a status, and this operator
     # probe is where the channel details are read. The header is only
     # attached over loopback or HTTPS (``_gateway_auth_headers``).
-    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True)
-    health = _http_get_json(host, port, "/health", timeout=timeout, auth=True)
-    ready = _http_get_json(host, port, "/ready", timeout=timeout, auth=True)
+    token = resolve_gateway_auth_token(config_path)
+    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True, token=token)
+    health = _http_get_json(host, port, "/health", timeout=timeout, auth=True, token=token)
+    ready = _http_get_json(host, port, "/ready", timeout=timeout, auth=True, token=token)
     live = _http_get_json(host, port, "/live", timeout=timeout)
     ok = info.ok and health.ok and ready.ok and live.ok
     return RuntimeCheckResult(

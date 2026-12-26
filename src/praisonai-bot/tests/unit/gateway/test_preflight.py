@@ -526,7 +526,7 @@ def test_check_runtime_success(monkeypatch, tmp_path):
 
     auth_by_path = {}
 
-    def fake_get(host, port, path, timeout=5.0, auth=False):
+    def fake_get(host, port, path, timeout=5.0, auth=False, token=None):
         auth_by_path[path] = auth
         if path == "/info":
             body = {"name": "PraisonAI Gateway", "version": "1.0.0"}
@@ -549,6 +549,34 @@ def test_check_runtime_success(monkeypatch, tmp_path):
     assert auth_by_path == {
         "/info": True, "/health": True, "/ready": True, "/live": False,
     }
+
+
+def test_probe_token_from_yaml_and_persisted_env(monkeypatch, tmp_path):
+    """A separately launched probe finds the token wherever it lives."""
+    from praisonai_bot.gateway.preflight import (
+        _gateway_auth_headers,
+        resolve_gateway_auth_token,
+    )
+
+    monkeypatch.delenv("GATEWAY_AUTH_TOKEN", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("GATEWAY_AUTH_TOKEN=persisted-token\n")
+    monkeypatch.setenv("PRAISONAI_ENV_FILE", str(env_file))
+
+    cfg = tmp_path / "bot.yaml"
+    cfg.write_text("gateway:\n  host: 127.0.0.1\n  auth_token: yaml-token\n")
+    assert resolve_gateway_auth_token(str(cfg)) == "yaml-token"
+
+    cfg.write_text("gateway:\n  host: 127.0.0.1\n")
+    assert resolve_gateway_auth_token(str(cfg)) == "persisted-token"
+    # The header actually carries it on loopback, never remote plaintext.
+    assert _gateway_auth_headers("127.0.0.1") == {
+        "Authorization": "Bearer persisted-token"
+    }
+    assert _gateway_auth_headers("203.0.113.9") == {}
+
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "exported-token")
+    assert resolve_gateway_auth_token(str(cfg)) == "exported-token"
 
 
 def test_check_duplicates_shared_token(tmp_path, monkeypatch):
