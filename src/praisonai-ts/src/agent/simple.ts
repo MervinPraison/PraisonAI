@@ -2501,6 +2501,7 @@ export class Agent {
         repeats: turn.repeats,
         replies: turn.replies,
         unanswered: turn.durable?.takeUnanswered(),
+        usedIds: turn.durable?.usedIds,
         runTools: (calls) => {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();

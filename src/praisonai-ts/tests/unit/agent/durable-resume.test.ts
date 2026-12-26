@@ -237,6 +237,26 @@ it('counts the rounds from before toward maxIterations', async () => {
   expect(fresh.requests[0].messages[fresh.requests[0].messages.length - 1].role).toBe('user');
 });
 
+it('counts a Python round with several calls as one', async () => {
+  const id = 'py-2';
+  await journal.openRun(id, { agent: 'Shop', task: 'Order it' });
+  await journal.append(['c1', 'c2', 'c3'].flatMap((callId, seq) => [
+    { seq, kind: 'model_decision', payload: { message: { role: 'assistant', content: '', tool_calls: [call(callId, 'pay', { n: seq })] } } },
+    { seq, kind: 'tool_result', payload: { tool_call_id: callId, result: 'fine' } },
+    ...(seq === 0 ? [{ seq, kind: 'iteration', payload: { index: 0 } }] : []),
+  ]).map((row) => ({ runId: id, ...row }) as any));
+  await make([call('c4', 'pay', { n: 4 }), 'Ordered.'], { maxIterations: 2 }).start('Order it', { resumeRunId: id });
+  expect(paid).toEqual(['4']);
+});
+
+it('gives each call an id of its own when the server begins again in each round', async () => {
+  const id = await cutOff([1, 2, 3].map((n) => call('call_0', 'pay', { n })));
+  await make([call('call_0', 'pay', { n: 4 }), 'Ordered.']).start('Order it', { resumeRunId: id });
+  expect(paid).toEqual(['1', '2', '3', '4']);
+  const ids = (await journal.events(id)).filter(({ kind }) => kind === 'tool_result').map(({ payload }) => payload.tool_call_id);
+  expect(new Set(ids).size).toBe(4);
+});
+
 it('sends the model the conversation that the first process had', async () => {
   const script = [{ text: 'Paying.', toolCalls: [call('c1', 'pay', { n: 1 }), call('c2', 'pay', { n: 2 })] }, call('c3', 'pay', { n: 3 })] as any;
   const whole = mockModel([...script, 'Ordered.']);
@@ -295,7 +315,7 @@ it('tells the whole run in its outcome', async () => {
   expect(run).toMatchObject({ succeeded: true, output: 'Ordered.' });
   expect(run.steps.map(({ toolCalls }) => toolCalls)).toEqual([
     [{ callId: 'call_0', name: 'pay', args: { n: 1 }, ok: true, output: 'paid 1' }],
-    [{ callId: 'call_0', name: 'pay', args: { n: 2 }, ok: true, output: 'paid 2' }], []]);
+    [{ callId: expect.stringMatching(/^call_\w{32}$/), name: 'pay', args: { n: 2 }, ok: true, output: 'paid 2' }], []]);
   expect(run.messages.map(({ role }) => role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']);
 });
 
