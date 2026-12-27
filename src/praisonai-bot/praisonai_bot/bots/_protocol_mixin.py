@@ -537,7 +537,8 @@ class MessageHookMixin:
         from ._session import clear_routed_turn
 
         clear_routed_turn()  # here too: the hooks run in a copy of the context
-        window = (getattr(getattr(self, "_debouncer", None), "_debounce_s", 0)
+        debouncer = getattr(self, "_debouncer", None)
+        window = (getattr(debouncer, "_debounce_s", 0)
                   or getattr(getattr(self, "_album", None), "_window_s", 0))
         # Messages that the window may join go on together, when none of their hooks waits any more.
         key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
@@ -546,7 +547,16 @@ class MessageHookMixin:
         if not window or not should_debounce_inbound(message.content or ""):
             bursts.pop(key, None)  # a command does not wait for later messages, and ends the burst
             return await self._fire_off_loop("message_received", message)
-        burst = bursts.setdefault(key, SimpleNamespace(hooks=0, joined=False, done=asyncio.Event()))
+        # Reuse the text debouncer's maximum window for accepting later hooks.
+        # Earlier hooks can finish independently of a new batch of arrivals.
+        max_wait = getattr(debouncer, "_max_wait_s", 0)
+        now = asyncio.get_running_loop().time()
+        burst = bursts.get(key)
+        if burst is None or (burst.deadline is not None and now >= burst.deadline):
+            burst = bursts[key] = SimpleNamespace(
+                hooks=0, joined=False, done=asyncio.Event(),
+                deadline=now + max_wait if max_wait else None,
+            )
         burst.hooks += 1
         try:
             result = await self._fire_off_loop("message_received", message)

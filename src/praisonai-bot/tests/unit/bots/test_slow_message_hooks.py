@@ -145,12 +145,48 @@ def test_debounce_joins_a_message_that_comes_during_the_hook_of_an_earlier_one()
                 third.append(asyncio.run_coroutine_threadsafe(_write(bot, ("1", "three")), loop))
             time.sleep(0.2)  # longer than the window
 
-        bot = _whatsapp(hook, debounce_ms=50)
+        bot = _whatsapp(hook, debounce_ms=100)
         await _write(bot, ("1", "one"), ("1", "two"))
         await asyncio.wrap_future(third[0])
         return bot._session_mgr.prompts
 
     assert asyncio.run(run()) == ["one\ntwo\nthree"]
+
+
+@pytest.mark.asyncio
+async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch):
+    bot = _whatsapp(lambda data: None, debounce_ms=5)
+    first_started, late_started = asyncio.Event(), asyncio.Event()
+    finish_first, finish_late = asyncio.Event(), asyncio.Event()
+
+    async def hook(_event, message):
+        if message.content == "first":
+            first_started.set()
+            await finish_first.wait()
+        else:
+            late_started.set()
+            await finish_late.wait()
+        return {}
+
+    async def receive(text):
+        return await bot.afire_message_received(BotMessage(
+            message_id=text, content=text, sender=BotUser(user_id="1"),
+            channel=BotChannel(channel_id="group"),
+        ))
+
+    monkeypatch.setattr(bot, "_fire_off_loop", hook)
+    first = asyncio.create_task(receive("first"))
+    await first_started.wait()
+    await asyncio.sleep(2 * bot._debouncer._max_wait_s)
+    late = asyncio.create_task(receive("late"))
+    await late_started.wait()
+    try:
+        finish_first.set()
+        await asyncio.wait_for(asyncio.shield(first), timeout=1)
+        assert not late.done()
+    finally:
+        finish_late.set()
+        await asyncio.gather(first, late)
 
 
 @pytest.mark.parametrize("debounce_ms, first, sender", [(0, "one", "1"), (50, "one", "2"), (50, "stop", "1")])
