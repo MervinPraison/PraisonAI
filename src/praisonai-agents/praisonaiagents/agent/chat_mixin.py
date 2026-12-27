@@ -2903,7 +2903,28 @@ class ChatMixin:
             return None
         return callback if callable(callback) else None
 
-    def _notify_memory_pre_compress(self, messages, compacted):
+    def _pre_compress_history_guard(self):
+        """Capture raw history before a potentially asynchronous memory handoff."""
+        memory = getattr(self, "_memory_instance", None)
+        state = getattr(self, "_history_lock", None)
+        if memory is None or state is None or not any(
+            self._memory_pre_compress_hook(memory, name) is not None
+            for name in ("on_pre_compress", "aon_pre_compress")
+        ):
+            return None
+        if getattr(self, "_memory_writes_disabled", lambda: False)():
+            return None
+        with state.lock():
+            return state.value, list(state.value)
+
+    def _check_pre_compress_history(self, guard):
+        if guard is not None and not self._history_snapshot_matches(*guard):
+            raise InterruptedError("Agent chat cancelled: history changed during compaction")
+
+    def _notify_memory_pre_compress(self, messages, compacted, history_guard=None):
+        if history_guard is None:
+            history_guard = self._pre_compress_history_guard()
+        self._check_pre_compress_history(history_guard)
         turn = _active_turn_cancel.get()
         token = turn[1] if turn is not None and turn[0] is self else None
         attempt = None
@@ -2924,8 +2945,12 @@ class ChatMixin:
             if isinstance(exc, InterruptedError) and token is not None and token.is_set():
                 raise
             logger.warning("Memory on_pre_compress hook failed: %s", exc)
+        self._check_pre_compress_history(history_guard)
 
-    async def _anotify_memory_pre_compress(self, messages, compacted):
+    async def _anotify_memory_pre_compress(self, messages, compacted, history_guard=None):
+        if history_guard is None:
+            history_guard = self._pre_compress_history_guard()
+        self._check_pre_compress_history(history_guard)
         turn = _active_turn_cancel.get()
         token = turn[1] if turn is not None and turn[0] is self else None
         check = partial(_check_chat_cancelled, token)
@@ -2959,6 +2984,7 @@ class ChatMixin:
             if isinstance(exc, InterruptedError) and token is not None and token.is_set():
                 raise
             logger.warning("Memory on_pre_compress hook failed: %s", exc)
+        self._check_pre_compress_history(history_guard)
 
     def _apply_compaction(self, messages, compactor, policy):
         """Apply standard context compaction."""
@@ -2983,9 +3009,10 @@ class ChatMixin:
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
         captured = getattr(self, "_compaction_view", None)
+        history_guard = self._pre_compress_history_guard()
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
-            self._notify_memory_pre_compress(messages, compacted_msgs)
+            self._notify_memory_pre_compress(messages, compacted_msgs, history_guard)
         
         logger.info(
             f"[proactive-compaction] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -3223,9 +3250,10 @@ class ChatMixin:
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
         captured = getattr(self, "_compaction_view", None)
+        history_guard = self._pre_compress_history_guard()
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
-            await self._anotify_memory_pre_compress(messages, compacted_msgs)
+            await self._anotify_memory_pre_compress(messages, compacted_msgs, history_guard)
         
         logger.info(
             f"[proactive-compaction-async] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -4477,6 +4505,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             # Update messages in-place so callers see the changes
             messages[:] = compacted_messages
+        except InterruptedError:
+            raise
         except Exception as _ce:
             # Fallback to original messages if proactive handling fails
             if getattr(self, '_strict_hooks', False):
@@ -6146,6 +6176,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         )
                         # Use compacted history for further processing
                         working_history = compacted_history
+                    except InterruptedError:
+                        raise
                     except Exception as _ce:
                         # Fallback to original chat history if proactive handling fails
                         if getattr(self, '_strict_hooks', False):
@@ -6258,7 +6290,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError):
+                except (ToolExecutionError, BudgetExceededError, InterruptedError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -6268,6 +6300,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
+            except InterruptedError:
+                self._rollback_chat_history_to(chat_history_length)
+                raise
             except (ToolExecutionError, BudgetExceededError):
                 raise
             except Exception as e:
@@ -6954,6 +6989,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if (current_view is not source_view and current_view[1] is source_view[1]
                                 and current_view[2].as_message() in compacted_history):
                             saved_view = current_view
+                except InterruptedError:
+                    raise
                 except Exception as _ce:
                     if getattr(self, '_strict_hooks', False):
                         raise
@@ -7167,6 +7204,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     system_prompt=None  # Already included in messages from _build_messages()
                 )
                 messages[:] = compacted_messages
+            except InterruptedError:
+                raise
             except Exception as _ce2:
                 if getattr(self, '_strict_hooks', False):
                     raise
@@ -9316,6 +9355,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Preserve late appends when compacting shared history.
             live_history = messages is getattr(self, "chat_history", None)
             source = list(messages) if live_history else messages
+            history_guard = self._pre_compress_history_guard()
             with protect_turn(getattr(self, 'interrupt_controller', None)):
                 if _strategy == CompactionStrategy.LLM_SUMMARIZE and _llm_fn:
                     # Drive the async summariser through the shared bridge so it runs
@@ -9336,7 +9376,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     compacted_msgs, _cr = _compactor.compact(source)
                 if live_history and not self._history_snapshot_matches(messages, source):
                     raise InterruptedError("Agent chat cancelled: history changed during compaction")
-                self._notify_memory_pre_compress(source, compacted_msgs)
+                self._notify_memory_pre_compress(source, compacted_msgs, history_guard)
             
             if live_history:
                 if self._replace_chat_history(compacted_msgs, previous_history=source,
@@ -9421,6 +9461,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Snapshot shared history before any compaction or notification await.
             live_history = messages is self.chat_history
             source = list(messages) if live_history else messages
+            history_guard = self._pre_compress_history_guard()
             with protect_turn(getattr(self, 'interrupt_controller', None)):
                 if _strategy == CompactionStrategy.LLM_SUMMARIZE and _llm_fn:
                     compacted_msgs, _cr = await _compactor.compact_async(source)
@@ -9428,7 +9469,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     compacted_msgs, _cr = _compactor.compact(source)
                 if live_history and not self._history_snapshot_matches(messages, source):
                     raise InterruptedError("Agent chat cancelled: history changed during compaction")
-                await self._anotify_memory_pre_compress(source, compacted_msgs)
+                await self._anotify_memory_pre_compress(source, compacted_msgs, history_guard)
             
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place

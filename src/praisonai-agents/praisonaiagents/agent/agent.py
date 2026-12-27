@@ -2956,6 +2956,46 @@ Your Role: {self.role}
                 self._prune_pre_compress_seen(state)
             return matches
 
+    @staticmethod
+    def _merge_compaction_appends(new_history, previous_history, appended):
+        """Retain late appends without orphaning a deferred tool's exchange."""
+        from .memory_mixin import _exchange_spans
+
+        result = list(new_history)
+
+        def find_call(messages, call_id):
+            for start, end in _exchange_spans(messages):
+                for call in messages[start].get("tool_calls") or ():
+                    identifier = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+                    if identifier == call_id:
+                        return start, end
+            return None
+
+        for message in appended:
+            call_id = message.get("tool_call_id") if message.get("role") == "tool" else None
+            old_span = find_call(previous_history, call_id) if call_id else None
+            if old_span is None:
+                result.append(message)
+                continue
+            span = find_call(result, call_id)
+            if span is None:
+                # Restore the actual recorded exchange (not a fabricated call).
+                # Keep the current user's trailing prompt last when possible.
+                start, end = old_span
+                exchange = previous_history[start:end]
+                pos = len(result) - 1 if result and result[-1].get("role") == "user" else len(result)
+                result[pos:pos] = exchange
+                span = pos, pos + len(exchange)
+            start, end = span
+            for j in range(start + 1, end):
+                if result[j].get("tool_call_id") == call_id:
+                    # The resolved result replaces the provisional note.
+                    result[j] = message
+                    break
+            else:
+                result.insert(end, message)
+        return result
+
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None, expected_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
@@ -2973,7 +3013,7 @@ Your Role: {self.role}
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
                 appended = [message for message in history if id(message) not in known]
-                new_history = new_history + appended
+                new_history = self._merge_compaction_appends(new_history, previous_history, appended)
             # Re-sync the positional auto-save cursor (#6217): resume at the
             # first unsaved survivor, or right after the last survivor so
             # appended messages (e.g. durable replays) are saved; summaries

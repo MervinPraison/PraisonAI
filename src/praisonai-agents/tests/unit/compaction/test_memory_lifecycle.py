@@ -575,3 +575,120 @@ def test_custom_achat_reset_after_local_compaction_cannot_restore_history(monkey
     with pytest.raises(InterruptedError, match="history changed"):
         asyncio.run(agent.achat("continue", stream=False))
     assert agent.chat_history == [fresh]
+
+
+@pytest.mark.parametrize("entry,custom_backend,proactive", [
+    (entry, custom, route)
+    for entry in ("chat", "achat")
+    for custom in (False, True)
+    for route in (False, True, "truncate")
+    if not (entry == "chat" and custom and route is False)
+])
+def test_public_compaction_reset_aborts_all_turn_paths(entry, custom_backend, proactive, monkeypatch):
+    from unittest.mock import Mock
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent = _agent()
+    agent._using_custom_llm = custom_backend
+    agent.chat_history.extend(_history())
+    fresh = {"role": "user", "content": "new conversation"}
+
+    def clear(messages):
+        agent.clear_history()
+        agent.chat_history.append(fresh)
+
+    async def aclear(messages):
+        await asyncio.sleep(0)
+        clear(messages)
+
+    agent._memory_instance = SimpleNamespace(on_pre_compress=clear, aon_pre_compress=aclear)
+    native_complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="must not send", tool_calls=None), finish_reason="stop",
+    )], usage=None))
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=native_complete)))
+    custom_complete = Mock(return_value="must not send")
+    acustom_complete = AsyncMock(return_value="must not send")
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery", custom_complete)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", acustom_complete)
+
+    if not proactive:
+        def route(*, messages, **kwargs):
+            return CompactionRoute.FITS, messages
+        async def aroute(*, messages, **kwargs):
+            return route(messages=messages)
+        monkeypatch.setattr(agent, "_compute_context_budget_and_route", route)
+        monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", aroute)
+    else:
+        compactor = ContextCompactor(max_tokens=100, target_tokens=80, preserve_recent=2)
+        policy = ContextCompactionPolicyAdapter(strategy="truncate")
+        if proactive == "truncate":
+            agent.chat_history.extend([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call-1", "content": "large result " * 200},
+            ])
+            monkeypatch.setattr(agent, "_compute_context_budget_and_route", lambda **kw: agent._apply_tool_truncation(kw["messages"], compactor, policy))
+            monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", lambda **kw: agent._apply_tool_truncation_async(kw["messages"], compactor, policy))
+        else:
+            monkeypatch.setattr(agent, "_compute_context_budget_and_route", lambda **kw: agent._apply_compaction(kw["messages"], compactor, policy))
+            monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", lambda **kw: agent._apply_compaction_async(kw["messages"], compactor, policy))
+
+    with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+          patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
+        with pytest.raises(InterruptedError, match="history changed"):
+            if entry == "chat":
+                agent.chat("continue", stream=False)
+            else:
+                asyncio.run(agent.achat("continue", stream=False))
+    custom_complete.assert_not_called()
+    acustom_complete.assert_not_awaited()
+    native_complete.assert_not_awaited()
+    assert agent.chat_history == [fresh]
+
+
+@pytest.mark.parametrize("call_retained", [False, True])
+def test_compaction_keeps_late_tool_result_in_its_recorded_exchange(call_retained):
+    agent = _agent()
+    call = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": "deferred-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+    }, {"id": "peer-2", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+    note = {"role": "tool", "tool_call_id": "deferred-1", "content": "pending"}
+    peer = {"role": "tool", "tool_call_id": "peer-2", "content": "peer result"}
+    prompt = {"role": "user", "content": "continue"}
+    late = {"role": "tool", "tool_call_id": "deferred-1", "content": "completed value"}
+    agent.chat_history.extend([call, note, peer, prompt])
+    snapshot = list(agent.chat_history)
+    agent.chat_history.append(late)
+    compacted = [call, note, peer, prompt] if call_retained else [prompt]
+    assert agent._replace_chat_history(compacted, previous_history=snapshot)
+    assert agent.chat_history == [call, late, peer, prompt]
+
+
+def test_public_custom_achat_compaction_pairs_late_deferred_tool_result(monkeypatch):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent = _agent()
+    agent._using_custom_llm = True
+    call = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": "deferred-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+    }]}
+    note = {"role": "tool", "tool_call_id": "deferred-1", "content": "pending"}
+    late = {"role": "tool", "tool_call_id": "deferred-1", "content": "completed value"}
+    agent.chat_history.extend([call, note] + _history())
+
+    async def route(*, messages, **kwargs):
+        return CompactionRoute.FITS, messages
+
+    async def notify(messages):
+        assert any(message is call for message in messages)
+        agent._append_deferred_tool_message(late)
+
+    agent._memory_instance = SimpleNamespace(aon_pre_compress=notify)
+    complete = AsyncMock(return_value="done")
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", route)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", complete)
+    assert asyncio.run(agent.achat("continue", stream=False)) == "done"
+    submitted = complete.await_args.args[0]["chat_history"]
+    i = next(i for i,m in enumerate(submitted) if m is late)
+    assert submitted[i-1] is call
+    assert note not in submitted
+    assert sum(m.get("tool_call_id") == "deferred-1" for m in submitted) == 1
