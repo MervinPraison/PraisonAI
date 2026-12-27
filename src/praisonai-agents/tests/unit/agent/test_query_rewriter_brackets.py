@@ -58,3 +58,25 @@ def test_plain_fenced_array_unchanged():
         result = rewriter.rewrite("q", strategy=RewriteStrategy.SUB_QUERIES)
 
     assert result.rewritten_queries == ["first query", "second query"]
+
+
+def test_numbered_list_with_index_brackets_uses_lines():
+    rewriter = QueryRewriterAgent()
+    reply = "1. Explain list[int] type hints\n2. Explain arr[0] indexing"
+    with patch.object(rewriter, "_call_agent", return_value=reply):
+        result = rewriter.rewrite("q", strategy=RewriteStrategy.SUB_QUERIES)
+
+    assert result.rewritten_queries == [
+        "Explain list[int] type hints",
+        "Explain arr[0] indexing",
+    ]
+
+
+def test_prose_with_numeric_brackets_before_array():
+    rewriter = QueryRewriterAgent()
+    reply = 'See note [1] and [] below:\n["first query", "second query"]'
+    with patch.object(rewriter, "_call_agent", return_value=reply):
+        result = rewriter.rewrite("q", strategy=RewriteStrategy.SUB_QUERIES)
+
+    assert result.rewritten_queries == ["first query", "second query"]
+
