@@ -41,6 +41,39 @@ from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
 
 
+def _fit_tool_output(content: str, budget: int) -> str:
+    """Keep head, truncation marker, and tail within ``budget`` heuristic tokens."""
+    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+    if estimate_tokens_heuristic(marker) <= budget:
+        # Both head and tail grow monotonically with ``keep``, and
+        # ``keep <= len(content) - 1`` prevents head/tail overlap.
+        low, high = 0, len(content) - 1
+        best = None
+        while low <= high:
+            keep = (low + high) // 2
+            tail_size = min(keep // 5, 1000)
+            head = content[: keep - tail_size]
+            tail = content[-tail_size:] if tail_size > 0 else ""
+            candidate = f"{head}{marker}{tail}"
+            if estimate_tokens_heuristic(candidate) <= budget:
+                best = (keep, candidate)
+                low = keep + 1
+            else:
+                high = keep - 1
+        if best is not None and best[0] > 0:
+            return best[1]
+
+    # Marker alone exhausts budget or leaves no room for any content.
+    low, high = 0, len(content)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens_heuristic(content[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return content[:low]
+
+
 def _fit_user_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
     """Keep both ends of each long text, including the marker and metadata in the estimate."""
     content = msg["content"]
@@ -829,23 +862,24 @@ class ContextManager:
     def truncate_tool_output(self, tool_name: str, output: str, tool_call_id: str = None, run_id: str = None) -> str:
         """Truncate tool output according to its budget."""
         max_tokens = self.get_tool_budget(tool_name)
-        
+
         # Estimate current tokens
         current_tokens, _ = self.estimate_tokens(output)
-        
+
         if current_tokens <= max_tokens:
             return output
-        
-        # Truncate by character ratio (approximate)
-        ratio = max_tokens / current_tokens
-        max_chars = int(len(output) * ratio * 0.9)  # 10% safety margin
-        
-        # Use smart truncation format that judge recognizes as OK
-        tail_size = min(max_chars // 5, 1000)
-        head = output[:max_chars - tail_size]
-        tail = output[-tail_size:] if tail_size > 0 else ""
-        truncated = f"{head}\n...[{len(output):,} chars, showing first/last portions]...\n{tail}"
-        
+
+        if max_tokens <= 0:
+            self._add_history_event(
+                OptimizationEventType.CAP_OUTPUTS,
+                tokens_before=current_tokens,
+                tokens_after=0,
+                details={"tool_name": tool_name, "original_length": len(output)},
+            )
+            return ""
+
+        truncated = _fit_tool_output(output, max_tokens)
+
         # Store full output for later retrieval
         try:
             from ..runtime.tool_output_store import get_tool_output_store
@@ -856,14 +890,14 @@ class ContextManager:
                 logger.debug(f"Stored full {tool_name} output ({len(output)} bytes) at {metadata.get('path')}")
         except Exception as e:
             logger.debug(f"Failed to store tool output: {e}")
-        
+
         self._add_history_event(
             OptimizationEventType.CAP_OUTPUTS,
             tokens_before=current_tokens,
-            tokens_after=max_tokens,
+            tokens_after=estimate_tokens_heuristic(truncated),
             details={"tool_name": tool_name, "original_length": len(output)},
         )
-        
+
         return truncated
     
     def _add_history_event(

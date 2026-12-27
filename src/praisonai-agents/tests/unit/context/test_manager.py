@@ -221,6 +221,61 @@ class TestContextManager:
         assert len(truncated) < len(large_output)
         # Should have some indication of truncation (chars, portions, etc)
         assert "chars" in truncated or "truncated" in truncated.lower() or "..." in truncated
+
+    def test_truncate_tool_output_fits_mixed_and_tight_token_budgets(self):
+        """Truncated body (with marker) must fit heuristic budgets across scripts."""
+        from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+        class _NoopStore:
+            def store(self, tool_name, output, call_id=None):
+                return {}
+
+            def format_reference(self, metadata, truncated_preview):
+                return truncated_preview
+
+        manager = ContextManager(model="gpt-4o-mini")
+        cases = [
+            ("mixed", "中" * 400 + "a" * 800, 200),
+            ("cjk", "中" * 300, 100),
+            ("tight_ascii", "a" * 200, 15),
+            ("marker_boundary", "a" * 200, 12),
+            ("tiny_ascii", "a" * 200, 5),
+            ("zero", "a" * 200, 0),
+            ("negative", "中" * 20, -10),
+        ]
+        with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store", return_value=_NoopStore()):
+            for name, payload, budget in cases:
+                manager.set_tool_budget(name, budget)
+                truncated = manager.truncate_tool_output(name, payload)
+                assert estimate_tokens_heuristic(truncated) <= max(0, budget), (name, budget)
+                if budget <= 0:
+                    assert truncated == "", name
+
+    def test_truncate_tool_output_does_not_overlap_head_and_tail(self):
+        """Head and tail slices must stay disjoint on dense CJK payloads."""
+        from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+        class _NoopStore:
+            def store(self, tool_name, output, call_id=None):
+                return {}
+
+            def format_reference(self, metadata, truncated_preview):
+                return truncated_preview
+
+        manager = ContextManager(model="gpt-4o-mini")
+        manager.set_tool_budget("cjk_tool", 100)
+        payload = "".join(chr(0x4E00 + i) for i in range(250))
+
+        with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store", return_value=_NoopStore()):
+            truncated = manager.truncate_tool_output("cjk_tool", payload)
+
+        marker = f"\n...[{len(payload):,} chars, showing first/last portions]...\n"
+        assert marker in truncated
+        head, tail = truncated.split(marker, 1)
+        assert len(head) + len(tail) < len(payload)
+        assert payload.startswith(head)
+        assert payload.endswith(tail)
+        assert estimate_tokens_heuristic(truncated) <= 100
     
     def test_optimization_history(self):
         """Test optimization history tracking."""
