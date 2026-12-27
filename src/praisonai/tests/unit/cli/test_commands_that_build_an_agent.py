@@ -56,6 +56,13 @@ def model(monkeypatch, tmp_path):
     ("SCORE: 8 / 100\nREASONING: invalid", "failed", None),
     ("9 was suggested.\nSCORE: unknown", "failed", None),
     ("8.5 is my assessment", "passed", 8.5),
+    ("**SCORE: 8**\nREASONING: good", "passed", 8.0),
+    ("**SCORE:** **7.5**\nREASONING: good", "passed", 7.5),
+    ("SCORE: **8 / 10**\nREASONING: good", "passed", 8.0),
+    ("__SCORE__: __10__\nREASONING: best", "passed", 10.0),
+    ("**SCORE: 10.5**\nREASONING: invalid", "failed", None),
+    ("SCORE: **9e2**\nREASONING: invalid", "failed", None),
+    ("SCORE: **9**e2\nREASONING: invalid", "failed", None),
 ])
 def test_the_judge_decides_an_interactive_test(model, tmp_path, answer, status, score):
     from praisonai_code.cli.features.csv_test_runner import CSVTestRunner

@@ -608,11 +608,18 @@ Be strict but fair. A score of 7+ means the response adequately meets the rubric
         import re
         
         # A supplied label takes precedence over an unrelated leading number.
-        label = re.search(r"\bSCORE:\s*", response, re.IGNORECASE)
+        # Markdown emphasis may wrap the label, the score, or both.
+        emphasis = r"(?:\*{1,2}|_{1,2})"
+        label = re.search(
+            rf"(?<!\w){emphasis}?SCORE{emphasis}?:(?:{emphasis}(?=\s))?\s*",
+            response,
+            re.IGNORECASE,
+        )
         value = response[label.end():] if label else response.lstrip()
+        value = re.sub(rf"^{emphasis}", "", value)
         # Accept a complete decimal value, optionally written as "8 / 10".
         match = re.match(
-            r"(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?(?![ \t]*/)"
+            rf"(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?{emphasis}?(?![ \t]*/)"
             r"(?=$|\s|[.,:;!?](?=\s|$))",
             value,
         )
