@@ -116,21 +116,21 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
     from praisonaiagents.bots import ProbeResult
 
     async def _probe_one(name: str, ch_cfg: dict):
-        platform = ch_cfg.get("platform", name)
+        platform = str(resolve_env_token(ch_cfg.get("platform", name)) or "").strip().lower()
         token = resolve_env_token(ch_cfg.get("token", ""))
         extras = {
             k: resolve_env_token(v)
             for k, v in ch_cfg.items()
             if k not in ("platform", "token")
         }
-        if str(platform).lower() == "whatsapp":
+        if platform == "whatsapp":
             extras["mode"] = whatsapp_mode(extras)
         try:
             bot = Bot(platform, token=token, **extras)
             result = await asyncio.wait_for(bot.probe(), timeout=timeout)
             # As at run time, SLACK_APP_TOKEN applies when the channel sets no app_token.
             app_token = ch_cfg.get("app_token", os.environ.get("SLACK_APP_TOKEN", ""))
-            if str(platform).lower() == "slack" and not resolve_env_token(app_token):
+            if platform == "slack" and not resolve_env_token(app_token):
                 warnings = list((result.details or {}).get("warnings") or [])
                 warnings.append("SLACK_APP_TOKEN missing — Socket Mode will not start")
                 result.details = {**(result.details or {}), "warnings": warnings}

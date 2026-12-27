@@ -3,7 +3,7 @@
 import asyncio
 import socket
 import urllib.request
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -15,6 +15,14 @@ from praisonai_bot.gateway.server import WebSocketGateway
 
 @pytest.fixture
 def write(tmp_path, monkeypatch):
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / "fixture.env"))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     for name in ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_APP_SECRET", "TELEGRAM_BOT_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 
@@ -121,3 +129,56 @@ def test_other_channels_keep_their_modes(write, mode):
 def test_the_probe_reads_the_mode_as_the_gateway_does(write):
     result = asyncio.run(probe_channels_from_config(write(whatsapp={"whatsapp_mode": "web"})))["whatsapp"]
     assert result.ok and result.details == {"mode": "web"}
+
+
+def test_preflight_resolves_the_platform_and_mode_from_the_environment(write, monkeypatch):
+    monkeypatch.setenv("WHATSAPP_TEST_PLATFORM", "WhatsApp")
+    monkeypatch.setenv("WHATSAPP_TEST_MODE", "web")
+    path = write(team={
+        "platform": "${WHATSAPP_TEST_PLATFORM}",
+        "mode": "${WHATSAPP_TEST_MODE}",
+    })
+    result = asyncio.run(probe_channels_from_config(path))["team"]
+    assert result.ok and result.details == {"mode": "web"}
+
+
+def _cloud_probe_session(status):
+    response = MagicMock(status=status)
+    response.json = AsyncMock(return_value={"verified_name": "fixture"})
+    response.text = AsyncMock(return_value="request rejected")
+    session = MagicMock(closed=False)
+    session.__aenter__.return_value = session
+    session.get.return_value.__aenter__.return_value = response
+    return session
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_cloud_preflight_owns_a_temporary_session(write, monkeypatch, status):
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "fixture")
+    session = _cloud_probe_session(status)
+    with patch("aiohttp.ClientSession", return_value=session) as create_session:
+        result = asyncio.run(probe_channels_from_config(
+            write(team={"platform": "whatsapp", "token": "fixture", "mode": "cloud"})
+        ))["team"]
+
+    assert result.ok is (status == 200)
+    if status != 200:
+        assert result.error == "HTTP 403: request rejected"
+    create_session.assert_called_once()
+    session.get.assert_called_once()
+    session.__aexit__.assert_awaited_once()
+
+
+def test_cloud_probe_keeps_the_running_adapter_session():
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    bot = WhatsAppBot(token="fixture", phone_number_id="fixture")
+    session = _cloud_probe_session(200)
+    bot._http_session = session
+    with patch("aiohttp.ClientSession") as create_session:
+        result = asyncio.run(bot.probe())
+
+    assert result.ok and bot._http_session is session
+    create_session.assert_not_called()
+    session.get.assert_called_once()
+    session.__aexit__.assert_not_awaited()

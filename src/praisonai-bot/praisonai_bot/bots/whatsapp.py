@@ -1494,10 +1494,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if self._mode == "web":
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
+            from contextlib import nullcontext
+
             import aiohttp
             url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
-            async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            session = self._http_session
+            timeout = aiohttp.ClientTimeout(total=10)
+            # Preflight creates an adapter without starting its webhook server.
+            # Health checks on a running adapter must keep its session open.
+            client = nullcontext(session) if session is not None else aiohttp.ClientSession()
+            async with client as http:
+                async with http.get(url, headers=headers, timeout=timeout) as resp:
                     elapsed = (time.time() - started) * 1000
                     if resp.status == 200:
                         data = await resp.json()
@@ -1506,9 +1514,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             bot_username=data.get("display_phone_number", self._phone_number_id),
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
-                    else:
-                        text = await resp.text()
-                        return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
+                    text = await resp.text()
+                    return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
 
