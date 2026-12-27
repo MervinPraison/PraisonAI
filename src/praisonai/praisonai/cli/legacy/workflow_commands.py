@@ -585,7 +585,6 @@ def _validate_yaml_workflow(self, yaml_file: str):
         from rich import print
         from rich.table import Table
         from rich.console import Console
-        import yaml
         
         console = Console()
         
@@ -595,11 +594,16 @@ def _validate_yaml_workflow(self, yaml_file: str):
         
         print(f"[cyan]Validating: {yaml_file}[/cyan]")
         
-        # Load raw YAML to check for non-canonical names
-        from praisonaiagents.utils.text_file import open_text
-        with open_text(yaml_file) as f:
-            raw_data = yaml.safe_load(f)
-        
+        raw_data = _load_raw_yaml(yaml_file)
+        if raw_data.get("type") in ("job", "hybrid"):
+            from ..features.workflow import WorkflowHandler
+
+            if not raw_data.get("steps"):
+                print(_no_steps_error(yaml_file, raw_data))
+                return 1
+            WorkflowHandler()._validate_job_workflow(raw_data, yaml_file)
+            return 0
+
         # Check for non-canonical names and suggest canonical ones
         suggestions = self._get_canonical_suggestions(raw_data)
         

@@ -309,3 +309,27 @@ class HybridWorkflowExecutor:
     _parse_flags = JobWorkflowExecutor._parse_flags
     _eval_condition = JobWorkflowExecutor._eval_condition
     _safe_eval_ast = JobWorkflowExecutor._safe_eval_ast
+
+
+def _validate_job_workflow_steps(data: dict, file_path: str) -> None:
+    """Check job and hybrid step shapes using the same detectors as execution."""
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Workflow has no steps to run. Add a non-empty steps list.")
+
+    hybrid = HybridWorkflowExecutor(data, file_path) if data.get("type") == "hybrid" else None
+    job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
+
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            raise ValueError(f"Step {index} must be a mapping.")
+        kind = hybrid._detect_step_type(step) if hybrid else job._detect_step_type(step)[0]
+        if kind in (None, "unknown"):
+            raise ValueError(f"Step {index} has an unknown step type.")
+        if kind == "parallel":
+            siblings = step["parallel"]
+            if not isinstance(siblings, list):
+                raise ValueError(f"Step {index} parallel steps must be a list.")
+            for part, sibling in enumerate(siblings, 1):
+                if not isinstance(sibling, dict) or hybrid._detect_step_type(sibling) in ("unknown", "parallel"):
+                    raise ValueError(f"Step {index}.{part} has an invalid parallel step type.")

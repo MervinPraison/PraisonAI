@@ -68,3 +68,29 @@ def test_a_file_without_steps_is_an_error(workflow, verb, text, hint):
 def test_a_broken_job_file_is_an_error(workflow):
     code, out = workflow("type: job\nflags: 5\nsteps:\n  - run: mkdir made\n")
     assert code == 1 and "Workflow failed" in out and "completed" not in out
+
+
+@pytest.mark.parametrize("kind, steps, valid", [
+    ("job", "  - run: mkdir made", True),
+    ("job", "  - agent: {instructions: Help}", True),
+    ("hybrid", "  - parallel:\n      - run: mkdir made", True),
+    ("hybrid", "  - parallel:\n      - typo: mkdir made", False),
+    ("job", "  - typo: mkdir made", False),
+    ("job", "  - not-a-mapping", False),
+])
+def test_job_validation_matches_both_entrypoints(tmp_path, monkeypatch, workflow, kind, steps, valid):
+    from praisonai.cli.features.workflow import WorkflowHandler
+
+    monkeypatch.delenv("PRAISONAI_ALLOW_JOB_WORKFLOWS")
+    code, out = workflow(f"type: {kind}\nname: build\nsteps:\n{steps}\n", verb="validate")
+    assert (code == 0) is valid, out
+    assert WorkflowHandler().action_validate([str(tmp_path / "flow.yaml")]) is valid
+    assert not (tmp_path / "made").exists()
+
+
+def test_exported_validator_rejects_empty_workflow(tmp_path):
+    from praisonai.cli.features.workflow import WorkflowHandler
+
+    path = tmp_path / "empty.yaml"
+    path.write_text("name: empty\nsteps: []\n")
+    assert WorkflowHandler().action_validate([str(path)]) is False
