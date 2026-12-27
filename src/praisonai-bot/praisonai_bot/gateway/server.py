@@ -11197,10 +11197,10 @@ class WebSocketGateway:
                 if not isinstance(cdef, dict):
                     continue
                 platform = str(cdef.get("platform", cname)).lower()
-                is_wa_web = (
-                    platform == "whatsapp"
-                    and whatsapp_mode(cdef) == "web"
-                )
+                is_wa_web = platform == "whatsapp" and whatsapp_mode({
+                    "mode": _resolve(cdef.get("mode")),
+                    "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
+                }) == "web"
                 if (
                     "token" not in cdef
                     and platform not in _tokenless

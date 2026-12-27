@@ -55,6 +55,23 @@ def test_the_whatsapp_channel_starts_in_its_mode(write, name, platform, channel,
     assert gateway._channel_bots[name]._mode == mode
 
 
+@pytest.mark.parametrize("mode_key", ["mode", "whatsapp_mode"])
+def test_environment_can_select_web_without_a_token(write, monkeypatch, mode_key):
+    monkeypatch.setenv("WHATSAPP_TEST_MODE", " Web ")
+    config = WebSocketGateway.load_gateway_config(
+        write(team={"platform": "WhatsApp", mode_key: "${WHATSAPP_TEST_MODE}"})
+    )
+    assert config["channels"]["team"]["mode"] == "web"
+
+
+def test_environment_does_not_make_cloud_tokenless(write, monkeypatch):
+    monkeypatch.setenv("WHATSAPP_TEST_MODE", "cloud")
+    with pytest.raises(ValueError, match="missing 'token'"):
+        WebSocketGateway.load_gateway_config(
+            write(whatsapp={"mode": "${WHATSAPP_TEST_MODE}"})
+        )
+
+
 def test_the_webhook_of_a_started_channel_answers(write, monkeypatch):
     monkeypatch.setenv("PRAISONAI_WEBHOOK_HOST", "127.0.0.1")
     with socket.socket() as free:
