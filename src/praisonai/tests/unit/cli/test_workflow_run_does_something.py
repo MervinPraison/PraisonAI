@@ -77,6 +77,13 @@ def test_a_broken_job_file_is_an_error(workflow):
     ("hybrid", "  - parallel:\n      - typo: mkdir made", False),
     ("job", "  - typo: mkdir made", False),
     ("job", "  - not-a-mapping", False),
+    ("job", "  - run: mkdir made\n    if: true", False),
+    ("hybrid", "  - run: mkdir made\n    if: false", False),
+    ("job", "  - run: mkdir made\n    if: 'True'", True),
+    ("job", "  - agent: null", False),
+    ("hybrid", "  - parallel:\n      - agent: null", False),
+    ("job", "  - run: [echo, hello]", False),
+    ("hybrid", "  - workflow: null", False),
 ])
 def test_job_validation_matches_both_entrypoints(tmp_path, monkeypatch, workflow, kind, steps, valid):
     from praisonai.cli.features.workflow import WorkflowHandler

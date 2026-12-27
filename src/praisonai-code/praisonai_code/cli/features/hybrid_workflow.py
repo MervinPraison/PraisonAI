@@ -320,16 +320,36 @@ def _validate_job_workflow_steps(data: dict, file_path: str) -> None:
     hybrid = HybridWorkflowExecutor(data, file_path) if data.get("type") == "hybrid" else None
     job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
 
-    for index, step in enumerate(steps, 1):
+    def validate_step(step: object, label: str, *, allow_parallel: bool) -> None:
         if not isinstance(step, dict):
-            raise ValueError(f"Step {index} must be a mapping.")
-        kind = hybrid._detect_step_type(step) if hybrid else job._detect_step_type(step)[0]
-        if kind in (None, "unknown"):
-            raise ValueError(f"Step {index} has an unknown step type.")
-        if kind == "parallel":
-            siblings = step["parallel"]
-            if not isinstance(siblings, list):
-                raise ValueError(f"Step {index} parallel steps must be a list.")
-            for part, sibling in enumerate(siblings, 1):
-                if not isinstance(sibling, dict) or hybrid._detect_step_type(sibling) in ("unknown", "parallel"):
-                    raise ValueError(f"Step {index}.{part} has an invalid parallel step type.")
+            raise ValueError(f"{label} must be a mapping.")
+        condition = step.get("if")
+        if condition is not None and not isinstance(condition, str):
+            raise ValueError(f"{label} if condition must be a string.")
+
+        kind, target = job._detect_step_type(step)
+        if kind in ("agent", "judge", "approve"):
+            if not isinstance(target, (str, dict)):
+                raise ValueError(f"{label} {kind} must be a string or mapping.")
+            return
+        if kind is not None:
+            if not isinstance(target, str):
+                raise ValueError(f"{label} {kind} must be a string.")
+            return
+
+        hybrid_kind = hybrid._detect_step_type(step) if hybrid else "unknown"
+        if hybrid_kind == "workflow":
+            if not isinstance(step["workflow"], dict):
+                raise ValueError(f"{label} workflow must be a mapping.")
+            return
+        if hybrid_kind != "parallel" or not allow_parallel:
+            raise ValueError(f"{label} has an unknown step type.")
+
+        siblings = step["parallel"]
+        if not isinstance(siblings, list):
+            raise ValueError(f"{label} parallel steps must be a list.")
+        for part, sibling in enumerate(siblings, 1):
+            validate_step(sibling, f"{label}.{part}", allow_parallel=False)
+
+    for index, step in enumerate(steps, 1):
+        validate_step(step, f"Step {index}", allow_parallel=True)
