@@ -70,6 +70,33 @@ async def test_wait_all_timeout_cancels_submit_sync_task():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_wait_all_bounds_cleanup_when_a_task_suppresses_cancellation(remote):
+    runner = BackgroundRunner()
+    caller = asyncio.get_running_loop()
+    started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def worker():
+        caller.call_soon_threadsafe(started.set)
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            caller.call_soon_threadsafe(cancelled.set)
+            await release.wait()
+
+    task = runner.submit_sync(worker) if remote else await runner.submit(worker)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        tasks = await asyncio.wait_for(runner.wait_all(timeout=0.01), timeout=3)
+        assert tasks == [task]
+        assert cancelled.is_set()
+        assert task.is_running
+    finally:
+        task._future.get_loop().call_soon_threadsafe(release.set)
+        await runner.wait_all(timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_zero_timeout_waiters_both_see_pre_start_cancellation():
     runner = BackgroundRunner()
     started = asyncio.Event()

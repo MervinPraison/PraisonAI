@@ -18,6 +18,7 @@ from .config import BackgroundConfig
 logger = get_logger(__name__)
 
 _TASK_ID_SPACE = 1 << 32
+_CANCEL_GRACE_SECONDS = 1.0
 
 
 def _safe_on_complete(
@@ -52,6 +53,7 @@ def _signal_stop(task: "BackgroundTask") -> None:
 async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> bool:
     """Wait for the batch, returning False if a pending task's loop stopped."""
     loop = asyncio.get_running_loop()
+    deadline = loop.time() + _CANCEL_GRACE_SECONDS if cancel else None
     local, remote = [], []
     changed = asyncio.Event()
 
@@ -89,14 +91,20 @@ async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> b
                 return False
             stopped = True
         if remote:
+            interval = 0.1
+            if deadline is not None:
+                interval = min(interval, deadline - loop.time())
+                if interval <= 0:
+                    break
             changed.clear()
             try:
-                await asyncio.wait_for(changed.wait(), timeout=0.1)
+                await asyncio.wait_for(changed.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
     if local:
         # A pre-start cancellation publishes its status in a done callback.
-        await asyncio.wait(local)
+        remaining = None if deadline is None else max(0, deadline - loop.time())
+        await asyncio.wait(local, timeout=remaining)
     return not stopped
 
 
@@ -411,12 +419,16 @@ class BackgroundRunner:
     async def wait_all(self, timeout: Optional[float] = None) -> List[BackgroundTask]:
         """
         Wait for all tasks to complete.
+
+        On timeout, request cancellation and allow up to one extra second for
+        the whole batch to clean up. Tasks that suppress cancellation may
+        still be running when this returns.
         
         Args:
             timeout: Maximum time to wait
             
         Returns:
-            List of completed tasks
+            Snapshot of the tracked tasks
         """
         tasks = self.tasks
         finished = False
