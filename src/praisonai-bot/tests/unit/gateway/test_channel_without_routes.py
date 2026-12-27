@@ -102,3 +102,44 @@ def test_an_auto_enabled_channel_keeps_a_declared_room_default(monkeypatch):
         "routing": {"default": "room:standup"},
     })
     assert config["channels"]["discord"]["routes"]["default"] == "room:standup"
+
+
+@pytest.mark.parametrize("from_environment", [False, True])
+def test_a_declared_default_room_starts_and_keeps_its_route(monkeypatch, from_environment):
+    from praisonaiagents import Agent
+    from praisonai_bot.bots._room import GatewayRoom
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    async def answer(self, _prompt, **_kwargs):
+        return f"{self.name} replied"
+
+    monkeypatch.setattr(Agent, "achat", answer)
+    gateway = WebSocketGateway(host="127.0.0.1", port=8899)
+    config = {
+        "agents": {
+            "default": {"instructions": "Alternate agent"},
+            "helper": {"instructions": "Room member"},
+        },
+        "rooms": {"standup": {"agents": ["helper"], "max_messages": 2}},
+        "routing": {"default": "room:standup"},
+        "channels": {"telegram": {"token": "fixture"}},
+    }
+    channel_name = "discord" if from_environment else "telegram"
+    if from_environment:
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "fixture")
+
+    async def serve():
+        registered = gateway._agents["room:standup"]
+        roster = gateway._channel_bots[channel_name]._agent
+        assert isinstance(roster, GatewayRoom)
+        assert roster is not registered
+        assert roster.agents["helper"] is not registered.agents["helper"]
+        routed = gateway._resolve_agent_for_message(channel_name, "dm")
+        assert routed is registered
+        assert await routed.achat("hello") == "**helper**: helper replied"
+        assert roster.chat_history == []
+
+    with patch.object(gateway, "_run_bot_safe", new=AsyncMock()), patch.object(
+        gateway, "start", new=serve
+    ):
+        asyncio.run(gateway.start_with_config(config))
