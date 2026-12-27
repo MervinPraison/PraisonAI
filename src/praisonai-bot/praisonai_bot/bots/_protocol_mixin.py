@@ -540,19 +540,21 @@ class MessageHookMixin:
         from ._session import clear_routed_turn
 
         clear_routed_turn()  # here too: the hooks run in a copy of the context
-        debouncer = getattr(self, "_debouncer", None)
-        window = (getattr(debouncer, "_debounce_s", 0)
-                  or getattr(getattr(self, "_album", None), "_window_s", 0))
-        # Messages that the window may join go on together, when none of their hooks waits any more.
+        album_id = getattr(message, "_inbound_media_group_id", None)
+        if album_id is None:
+            debouncer = getattr(self, "_debouncer", None)
+            window = getattr(debouncer, "_debounce_s", 0)
+            max_wait = getattr(debouncer, "_max_wait_s", 0) or window
+        else:
+            window = getattr(getattr(self, "_album", None), "_window_s", 0)
+            max_wait = window
+        # Album siblings and text bursts have independent deadlines.
         key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
-               getattr(message, "thread_id", None))
+               getattr(message, "thread_id", None), album_id)
         bursts = self.__dict__.setdefault("_inbound_hooks", {})
-        if not window or not should_debounce_inbound(message.content or ""):
+        if not window or (album_id is None and not should_debounce_inbound(message.content or "")):
             bursts.pop(key, None)  # a command does not wait for later messages, and ends the burst
             return await self._fire_off_loop("message_received", message)
-        # Reuse the text debouncer's maximum window for accepting later hooks.
-        # Earlier hooks can finish independently of a new batch of arrivals.
-        max_wait = getattr(debouncer, "_max_wait_s", 0) or window
         now = asyncio.get_running_loop().time()
         burst = bursts.get(key)
         if burst is None or now >= burst.deadline:

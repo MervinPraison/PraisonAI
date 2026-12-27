@@ -539,6 +539,53 @@ async def test_an_album_stays_one_turn_when_a_hook_takes_longer_than_its_window(
         await stop()
 
 
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_plain_text_does_not_split_a_later_album(start, monkeypatch):
+    api, agent, stop = await start(
+        metadata={"media_group_window_ms": 400, "max_inbound_media_bytes": 0}
+    )
+    entered = {
+        label: asyncio.Event()
+        for label in ("plain text", "two photos", "[Media received]")
+    }
+    release_first = asyncio.Event()
+    release_last = asyncio.Event()
+    hook = api.bot._fire_off_loop
+
+    async def fire(event, *args, **kwargs):
+        if event != "message_received":
+            return await hook(event, *args, **kwargs)
+        label = args[0].content
+        entered[label].set()
+        await (release_last if label == "[Media received]" else release_first).wait()
+        return {}
+
+    monkeypatch.setattr(api.bot, "_fire_off_loop", fire)
+    agent.release.set()
+    try:
+        photo = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
+        api.say("plain text")
+        await asyncio.wait_for(entered["plain text"].wait(), timeout=2)
+        await asyncio.sleep(0.24)
+        api.say("", photo=photo, caption="two photos", media_group_id="album")
+        await asyncio.wait_for(entered["two photos"].wait(), timeout=2)
+        await asyncio.sleep(0.24)
+        api.say("", photo=photo, media_group_id="album")
+        await asyncio.wait_for(entered["[Media received]"].wait(), timeout=2)
+
+        release_first.set()
+        await asyncio.sleep(0.5)
+        release_last.set()
+        await api.until(lambda: len(api.sent) >= 2)
+        await asyncio.sleep(0.5)
+        assert agent.calls == ["plain text", "two photos"]
+    finally:
+        release_first.set()
+        release_last.set()
+        await stop()
+
+
 def test_cancel_run_prefers_the_run_of_the_chat():
     from praisonai_bot.bots._session import BotSessionManager
 

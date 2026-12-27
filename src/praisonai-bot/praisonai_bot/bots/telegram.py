@@ -2872,7 +2872,10 @@ async def process_inbound_telegram_message(
 
     # Set channel type for pairing system
     message._channel_type = "telegram"
-    
+    media_group_id = getattr(update.message, "media_group_id", None)
+    if media_group_id:
+        message._inbound_media_group_id = str(media_group_id)
+
     # Fire message received event (inbound gate: may drop or redact)
     user, chat = message.sender, message.channel
     if user and chat.channel_type == "dm" and is_sender_allowed(bot, user.user_id, chat.channel_id, user.username):

@@ -174,10 +174,13 @@ async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch, album_o
         return {}
 
     async def receive(text):
-        return await bot.afire_message_received(BotMessage(
+        message = BotMessage(
             message_id=text, content=text, sender=BotUser(user_id="1"),
             channel=BotChannel(channel_id="group"),
-        ))
+        )
+        if album_only:
+            message._inbound_media_group_id = "album"
+        return await bot.afire_message_received(message)
 
     monkeypatch.setattr(bot, "_fire_off_loop", hook)
     first = asyncio.create_task(receive("first"))
