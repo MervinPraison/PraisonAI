@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -770,6 +771,9 @@ class LooplingMediaTests(unittest.TestCase):
         self.assertEqual(self.sup.list_recent("video"), [])
         _, (second,) = self._generate(self.DONE)
         self.assertEqual(self._key(first), self._key(second))
+        with patch.object(Path, "write_bytes", full_disk), patch.object(Path, "unlink", side_effect=PermissionError("busy")):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                self.sup._save_video(b"mp4-bytes", model=self.MODEL, prompt="a drone shot", job_id="vgen_1")
 
     def test_an_older_request_does_not_settle_a_later_order(self):
         later = []
@@ -787,6 +791,27 @@ class LooplingMediaTests(unittest.TestCase):
         _, (repeat,) = self._generate(self.DONE)
         self.assertEqual(self._key(repeat), self._key(later[0]))
         self.assertNotEqual(self._key(repeat), self._key(older))
+
+    def test_a_later_order_cannot_slip_in_while_an_older_one_settles(self):
+        clip = ("loopling-key", self.MODEL, "a drone shot")
+
+        def later_order():
+            with media.LOOPLING_PENDING_LOCK:
+                media.LOOPLING_PENDING[clip] = "later"
+
+        later = threading.Thread(target=later_order)
+
+        class Pending(dict):
+            def get(self, *args):
+                kept = super().get(*args)
+                later.start()  # between the comparison and the removal
+                later.join(0.2)
+                return kept
+
+        with patch("media.LOOPLING_PENDING", Pending({clip: "older"})):
+            media._loopling_settled(clip, "older")
+            later.join()
+            self.assertEqual(media.LOOPLING_PENDING, {clip: "later"})
 
     def test_missing_package_is_named_before_any_order(self):
         with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": None}):
