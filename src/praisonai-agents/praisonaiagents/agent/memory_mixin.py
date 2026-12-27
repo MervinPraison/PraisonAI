@@ -1434,6 +1434,18 @@ class MemoryMixin:
             "persist this knowledge for future use. Skip if nothing noteworthy."
         )
 
+    def _has_unsaved_compaction_notice(self):
+        """A late result must be saved before per-turn persistence advances the cursor."""
+        if (not self.auto_save or self.auto_save != self._session_id
+                or self._session_store is None or self._is_ephemeral()):
+            return False
+        with self._history_lock.lock():
+            return any(
+                msg.get("role") == "assistant"
+                and str(msg.get("content", "")).startswith("[deferred-result:")
+                for msg in self._history_lock.value[getattr(self, "_auto_save_last_index", 0):]
+            )
+
     def _auto_save_session(self):
         """Auto-save session if auto_save is enabled.
         

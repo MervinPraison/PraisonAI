@@ -722,3 +722,51 @@ def test_late_compaction_notice_preserves_auto_save_prefix(tmp_path, call_retain
     contents = [m.get("content") for m in saved]
     assert contents.count("saved peer") == contents.count("saved prompt") == 1
     assert contents.count("[deferred-result:late-1] resolved") == 1
+
+
+def test_public_astart_persists_late_compaction_notice_before_reply(tmp_path, monkeypatch):
+    from praisonaiagents.config import MemoryConfig
+    from praisonaiagents.context.policy import CompactionRoute
+    from praisonaiagents.session import DefaultSessionStore
+
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    agent = Agent(model="gpt-4o-mini", instructions="test", output="silent",
+                  memory=MemoryConfig(history=True, auto_save="late-compaction"),
+                  execution=ExecutionConfig(context_compaction=True, max_context_tokens=100,
+                                            compaction_strategy=CompactionStrategy.TRUNCATE))
+    agent._session_store = store
+    agent._init_session_store()
+    agent._using_custom_llm = True
+    call = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": "late-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+    }, {"id": "peer-2", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+    pending = {"role": "tool", "tool_call_id": "late-1", "content": "pending"}
+    peer = {"role": "tool", "tool_call_id": "peer-2", "content": "saved peer"}
+    late = {"role": "tool", "tool_call_id": "late-1", "content": "resolved"}
+    agent.chat_history.extend([call, pending, peer] + _history())
+    agent._auto_save_session()
+
+    async def route(*, messages, **kwargs):
+        return CompactionRoute.FITS, messages
+
+    async def notify(messages):
+        assert any(message is call for message in messages)
+        agent._append_deferred_tool_message(late)
+
+    agent._memory_instance = SimpleNamespace(aon_pre_compress=notify)
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", route)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", AsyncMock(return_value="approved reply"))
+    assert asyncio.run(agent.astart("continue", stream=False)) == "approved reply"
+    saved = store.get_chat_history("late-compaction")
+    contents = [m.get("content") for m in saved]
+    notice = "[deferred-result:late-1] resolved"
+    assert contents.count("saved peer") == contents.count("continue") == 1
+    assert contents.count(notice) == contents.count("approved reply") == 1
+    assert contents.index(notice) < contents.index("approved reply")
+    resumed = Agent(model="gpt-4o-mini", instructions="test", output="silent",
+                    memory=MemoryConfig(history=True, auto_save="late-compaction"))
+    resumed._session_store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    resumed._init_session_store()
+    replayed = [m.get("content") for m in resumed.chat_history]
+    assert replayed.count(notice) == replayed.count("approved reply") == 1
+    assert replayed.index(notice) < replayed.index("approved reply")

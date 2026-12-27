@@ -7119,6 +7119,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if self._replace_chat_history(effective_history, previous_history=history_snapshot,
                                                       expected_history=turn_history_ref) is False:
                             raise InterruptedError("Agent chat cancelled: history changed during compaction")
+                        if self._has_unsaved_compaction_notice():
+                            await asyncio.to_thread(self._auto_save_session)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -9390,6 +9392,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if self._replace_chat_history(compacted_msgs, previous_history=source,
                                               expected_history=messages) is False:
                     raise InterruptedError("Agent chat cancelled: history changed during compaction")
+                if self._has_unsaved_compaction_notice():
+                    self._auto_save_session()
             else:
                 messages[:] = compacted_msgs
             logger.info(
@@ -9485,6 +9489,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if self._replace_chat_history(compacted_msgs, previous_history=source,
                                               expected_history=messages) is False:
                     raise InterruptedError("Agent chat cancelled: history changed during compaction")
+                if self._has_unsaved_compaction_notice():
+                    await asyncio.to_thread(self._auto_save_session)
             else:
                 messages[:] = compacted_msgs
             logger.info(
