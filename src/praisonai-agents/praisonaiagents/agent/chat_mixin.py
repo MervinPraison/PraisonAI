@@ -2808,6 +2808,43 @@ class ChatMixin:
             agent_name=getattr(self, "name", None),
         )
 
+    def _pre_compress_input(self, messages, compacted):
+        """Offer only context lost by the compactor, before replacing history."""
+        memory = getattr(self, "_memory_instance", None)
+        writes_disabled = getattr(self, "_memory_writes_disabled", None)
+        if memory is None or (writes_disabled and writes_disabled()):
+            return None, []
+        if not any(callable(getattr(memory, name, None)) for name in ("on_pre_compress", "aon_pre_compress")):
+            return None, []
+        retained = {id(message) for message in compacted}
+        return memory, [message for message in messages if id(message) not in retained]
+
+    def _notify_memory_pre_compress(self, messages, compacted):
+        memory, discarded = self._pre_compress_input(messages, compacted)
+        if not discarded:
+            return
+        try:
+            callback = getattr(memory, "on_pre_compress", None)
+            if callable(callback):
+                callback(discarded)
+        except Exception as exc:
+            logger.warning("Memory on_pre_compress hook failed: %s", exc)
+
+    async def _anotify_memory_pre_compress(self, messages, compacted):
+        memory, discarded = self._pre_compress_input(messages, compacted)
+        if not discarded:
+            return
+        try:
+            callback = getattr(memory, "aon_pre_compress", None)
+            if callable(callback):
+                await callback(discarded)
+            else:
+                callback = getattr(memory, "on_pre_compress", None)
+                if callable(callback):
+                    await asyncio.to_thread(callback, discarded)
+        except Exception as exc:
+            logger.warning("Memory on_pre_compress hook failed: %s", exc)
+
     def _apply_compaction(self, messages, compactor, policy):
         """Apply standard context compaction."""
         from ..compaction.strategy import CompactionStrategy as LegacyStrategy
@@ -2833,6 +2870,7 @@ class ChatMixin:
         captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
+            self._notify_memory_pre_compress(messages, compacted_msgs)
         
         logger.info(
             f"[proactive-compaction] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -3070,6 +3108,7 @@ class ChatMixin:
         captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
+            await self._anotify_memory_pre_compress(messages, compacted_msgs)
         
         logger.info(
             f"[proactive-compaction-async] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -9163,6 +9202,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 else:
                     compacted_msgs, _cr = _compactor.compact(messages)
+                self._notify_memory_pre_compress(messages, compacted_msgs)
             
             messages[:] = compacted_msgs  # in-place update so callers see the change
             logger.info(
@@ -9243,6 +9283,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     compacted_msgs, _cr = await _compactor.compact_async(messages)
                 else:
                     compacted_msgs, _cr = _compactor.compact(messages)
+                await self._anotify_memory_pre_compress(messages, compacted_msgs)
             
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
