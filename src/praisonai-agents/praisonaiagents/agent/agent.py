@@ -2898,6 +2898,7 @@ Your Role: {self.role}
         state = self._history_lock
         with state.lock():
             state.value = value
+            self._prune_pre_compress_seen(state)
     
     @property
     def _history_lock(self):
@@ -2967,6 +2968,7 @@ Your Role: {self.role}
                         cursor = i
                         break
             history[:] = new_history
+            self._prune_pre_compress_seen(self._history_lock)
             self._auto_save_last_index = cursor
 
     @property

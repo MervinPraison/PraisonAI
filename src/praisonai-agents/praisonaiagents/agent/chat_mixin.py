@@ -247,6 +247,46 @@ def _check_chat_cancelled(cancel_token):
         raise InterruptedError(f"Agent chat cancelled: {reason}")
 
 
+class _PreCompressAttempt:
+    """Keep a reservation until an actual callback failure, not waiter cancellation."""
+
+    def __init__(self, retry):
+        self._retry = retry
+        self._lock = threading.Lock()
+        self._started = False
+        self._abandoned = False
+
+    def _start(self):
+        with self._lock:
+            if self._abandoned:
+                return False
+            self._started = True
+            return True
+
+    def abandon(self):
+        with self._lock:
+            self._abandoned = True
+            started = self._started
+        if not started:
+            self._retry()
+
+    def invoke(self, callback, messages):
+        if self._start():
+            try:
+                return callback(messages)
+            except BaseException:
+                self._retry()
+                raise
+
+    async def ainvoke(self, callback, messages):
+        if self._start():
+            try:
+                return await callback(messages)
+            except BaseException:
+                self._retry()
+                raise
+
+
 def _run_in_turn(agent, cancel_token, fn, *args, **kwargs):
     """Run a streamed turn's tool with that turn's token and deadline (a generator cannot keep them set)."""
     if cancel_token is None:
@@ -2832,16 +2872,25 @@ class ChatMixin:
                 previous = (memory, session, {})
                 state._pre_compress_seen = previous
             seen = previous[2]
-            # Keep references only for still-live raw history; object identity
-            # distinguishes identical text in two distinct conversation turns.
-            for key in list(seen):
-                if live.get(key) is not seen[key]:
-                    del seen[key]
+            self._prune_pre_compress_seen(state, live)
             fresh = [message for message in discarded if seen.get(id(message)) is not message]
             claimed = {id(message): message for message in fresh
                        if live.get(id(message)) is message}
             seen.update(claimed)
         return fresh, (state, seen, claimed)
+
+    @staticmethod
+    def _prune_pre_compress_seen(state, live=None):
+        """Drop discarded raw-history references (caller holds the state lock)."""
+        previous = getattr(state, "_pre_compress_seen", None)
+        if previous is None:
+            return
+        if live is None:
+            live = {id(message): message for message in state.value}
+        seen = previous[2]
+        for key in list(seen):
+            if live.get(key) is not seen[key]:
+                del seen[key]
 
     @staticmethod
     def _retry_pre_compress(reservation):
@@ -2852,55 +2901,65 @@ class ChatMixin:
                     if seen.get(key) is message:
                         del seen[key]
 
+    @staticmethod
+    def _memory_pre_compress_hook(memory, name):
+        from ..memory.protocols import AgentMemoryLifecycleProtocol
+
+        callback = getattr(memory, name, None)
+        if getattr(callback, "__func__", None) is getattr(AgentMemoryLifecycleProtocol, name):
+            return None
+        return callback if callable(callback) else None
+
     def _notify_memory_pre_compress(self, messages, compacted):
-        reservation = None
         turn = _active_turn_cancel.get()
         token = turn[1] if turn is not None and turn[0] is self else None
+        attempt = None
         try:
             memory, discarded = self._pre_compress_input(messages, compacted)
-            callback = getattr(memory, "on_pre_compress", None)
-            if discarded and callable(callback):
+            callback = self._memory_pre_compress_hook(memory, "on_pre_compress")
+            if discarded and callback is not None:
                 discarded, reservation = self._reserve_pre_compress(memory, discarded)
                 if discarded:
+                    attempt = _PreCompressAttempt(partial(self._retry_pre_compress, reservation))
                     if token is None:
-                        callback(discarded)
+                        attempt.invoke(callback, discarded)
                     else:
-                        run_limited(partial(_check_chat_cancelled, token), callback, discarded)
+                        run_limited(partial(_check_chat_cancelled, token), attempt.invoke, callback, discarded)
         except Exception as exc:
-            self._retry_pre_compress(reservation)
+            if attempt is not None:
+                attempt.abandon()
             if isinstance(exc, InterruptedError) and token is not None and token.is_set():
                 raise
             logger.warning("Memory on_pre_compress hook failed: %s", exc)
 
     async def _anotify_memory_pre_compress(self, messages, compacted):
-        from ..memory.protocols import AgentMemoryLifecycleProtocol
-
-        reservation = None
         turn = _active_turn_cancel.get()
         token = turn[1] if turn is not None and turn[0] is self else None
         check = partial(_check_chat_cancelled, token)
+        attempt = None
         try:
             memory, discarded = self._pre_compress_input(messages, compacted)
-            callback = getattr(memory, "aon_pre_compress", None)
-            if getattr(callback, "__func__", None) is AgentMemoryLifecycleProtocol.aon_pre_compress:
-                callback = None  # inherited optional no-op is not an async override
-            sync = getattr(memory, "on_pre_compress", None)
-            if not discarded or not (callable(callback) or callable(sync)):
+            callback = self._memory_pre_compress_hook(memory, "aon_pre_compress")
+            sync = self._memory_pre_compress_hook(memory, "on_pre_compress")
+            if not discarded or (callback is None and sync is None):
                 return
             discarded, reservation = self._reserve_pre_compress(memory, discarded)
             if not discarded:
                 return
-            if callable(callback):
-                await arun_limited(check, callback(discarded))
+            attempt = _PreCompressAttempt(partial(self._retry_pre_compress, reservation))
+            if callback is not None:
+                await arun_limited(check, attempt.ainvoke(callback, discarded))
             elif token is not None:
-                await asyncio.to_thread(run_limited, check, sync, discarded)
+                await asyncio.to_thread(run_limited, check, attempt.invoke, sync, discarded)
             else:
-                await asyncio.to_thread(sync, discarded)
+                await asyncio.to_thread(attempt.invoke, sync, discarded)
         except asyncio.CancelledError:
-            self._retry_pre_compress(reservation)
+            if attempt is not None:
+                attempt.abandon()
             raise
         except Exception as exc:
-            self._retry_pre_compress(reservation)
+            if attempt is not None:
+                attempt.abandon()
             if isinstance(exc, InterruptedError) and token is not None and token.is_set():
                 raise
             logger.warning("Memory on_pre_compress hook failed: %s", exc)

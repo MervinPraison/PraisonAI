@@ -301,3 +301,77 @@ def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry):
         create.assert_not_awaited()
     finally:
         release.set()
+
+
+def test_cancelled_waiter_does_not_retry_running_sync_callback():
+    from threading import Event
+
+    agent = _agent()
+    message = {"role": "user", "content": "preserve once"}
+    agent.chat_history.append(message)
+    started, release, finished = Event(), Event(), Event()
+    calls = []
+
+    def callback(messages):
+        calls.extend(messages)
+        started.set()
+        release.wait(3)
+        finished.set()
+
+    agent._memory_instance = SimpleNamespace(on_pre_compress=callback)
+
+    async def exercise():
+        task = asyncio.create_task(agent._anotify_memory_pre_compress([message], []))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # Second turn may see the same raw history before the worker ends.
+            await agent._anotify_memory_pre_compress([message], [])
+            assert calls == [message]
+        finally:
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 1)
+        await agent._anotify_memory_pre_compress([message], [])
+        assert calls == [message]
+
+    asyncio.run(exercise())
+
+
+def test_inherited_sync_noop_does_not_reserve_occurrences():
+    from praisonaiagents.memory.protocols import AgentMemoryLifecycleProtocol
+
+    class Provider(AgentMemoryLifecycleProtocol):
+        def __init__(self):
+            self.seen = []
+
+        async def aon_pre_compress(self, messages):
+            self.seen.extend(messages)
+
+    agent = _agent()
+    message = {"role": "user", "content": "preserve"}
+    agent.chat_history.append(message)
+    provider = Provider()
+    agent._memory_instance = provider
+    agent._notify_memory_pre_compress([message], [])
+    asyncio.run(agent._anotify_memory_pre_compress([message], []))
+    assert provider.seen == [message]
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_history_removal_releases_notified_message_reference(replace):
+    agent = _agent()
+    old = {"role": "user", "content": "discarded"}
+    keep = {"role": "user", "content": "retained"}
+    agent.chat_history.extend([old, keep])
+    agent._memory_instance = SimpleNamespace(on_pre_compress=lambda messages: None)
+    agent._notify_memory_pre_compress([old, keep], [])
+    state = agent._history_lock
+    seen = state._pre_compress_seen[2]
+    assert list(seen.values()) == [old, keep]
+    if replace:
+        agent._replace_chat_history([keep])
+    else:
+        agent.chat_history = [keep]
+    assert list(seen.values()) == [keep]
