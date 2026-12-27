@@ -794,6 +794,7 @@ class LooplingMediaTests(unittest.TestCase):
 
     def test_a_later_order_cannot_slip_in_while_an_older_one_settles(self):
         clip = ("loopling-key", self.MODEL, "a drone shot")
+        held = []
 
         def later_order():
             with media.LOOPLING_PENDING_LOCK:
@@ -804,12 +805,14 @@ class LooplingMediaTests(unittest.TestCase):
         class Pending(dict):
             def get(self, *args):
                 kept = super().get(*args)
+                held.append(media.LOOPLING_PENDING_LOCK.locked())
                 later.start()  # between the comparison and the removal
                 later.join(0.2)
                 return kept
 
         with patch("media.LOOPLING_PENDING", Pending({clip: "older"})):
             media._loopling_settled(clip, "older")
+            self.assertEqual(held, [True])
             later.join()
             self.assertEqual(media.LOOPLING_PENDING, {clip: "later"})
 
