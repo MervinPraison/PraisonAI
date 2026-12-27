@@ -55,11 +55,13 @@ def test_the_whatsapp_channel_starts_in_its_mode(write, name, platform, channel,
     assert gateway._channel_bots[name]._mode == mode
 
 
+@pytest.mark.parametrize("platform", ["WhatsApp", "${WHATSAPP_TEST_PLATFORM}"])
 @pytest.mark.parametrize("mode_key", ["mode", "whatsapp_mode"])
-def test_environment_can_select_web_without_a_token(write, monkeypatch, mode_key):
+def test_environment_can_select_web_without_a_token(write, monkeypatch, mode_key, platform):
     monkeypatch.setenv("WHATSAPP_TEST_MODE", " Web ")
+    monkeypatch.setenv("WHATSAPP_TEST_PLATFORM", "WhatsApp")
     config = WebSocketGateway.load_gateway_config(
-        write(team={"platform": "WhatsApp", mode_key: "${WHATSAPP_TEST_MODE}"})
+        write(team={"platform": platform, mode_key: "${WHATSAPP_TEST_MODE}"})
     )
     assert config["channels"]["team"]["mode"] == "web"
 

@@ -11196,7 +11196,7 @@ class WebSocketGateway:
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
-                platform = str(cdef.get("platform", cname)).lower()
+                platform = str(_resolve(cdef.get("platform", cname))).lower()
                 is_wa_web = platform == "whatsapp" and whatsapp_mode({
                     "mode": _resolve(cdef.get("mode")),
                     "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
