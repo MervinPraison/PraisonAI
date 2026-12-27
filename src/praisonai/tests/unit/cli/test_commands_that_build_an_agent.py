@@ -84,6 +84,9 @@ def test_the_judge_decides_an_interactive_test(model, tmp_path, answer, status, 
     path.write_text("id,name,prompts,judge_rubric\n1,one,say hi,is friendly\n")
     result = CSVTestRunner(str(path), artifacts_dir=tmp_path / "out").run().results[0]
     assert (result.status, result.judge_score) == (status, score)
+    assert model.asked[-1] == ["Please evaluate the response based on the rubric."]
+    if score is None:
+        assert "no score in the answer of the judge" in result.judge_reasoning
 
 
 def test_persistence_run_and_resume_keep_the_conversation(model, tmp_path, capsys):
