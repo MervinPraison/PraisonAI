@@ -607,21 +607,34 @@ Be strict but fair. A score of 7+ means the response adequately meets the rubric
         """Parse score from judge response."""
         import re
         
-        # A supplied label takes precedence over an unrelated leading number.
-        # Markdown emphasis may wrap the label, the score, or both.
         emphasis = r"(?:\*{1,2}|_{1,2})"
-        label = re.search(
-            rf"(?<!\w){emphasis}?SCORE{emphasis}?:(?:{emphasis}(?=\s))?\s*",
-            response,
+        label = re.compile(
+            rf"^ {{0,3}}{emphasis}?SCORE{emphasis}?:(?:{emphasis}(?=[ \t]))?[ \t]*",
             re.IGNORECASE,
         )
-        value = response[label.end():] if label else response.lstrip()
-        value = re.sub(rf"^{emphasis}", "", value)
-        # Accept a complete decimal value, optionally written as "8 / 10".
-        match = re.match(
-            rf"(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?{emphasis}?(?![ \t]*/)"
-            r"(?=$|\s|[.,:;!?](?=\s|$))",
-            value,
+
+        # Only a standalone field outside a Markdown code block is a verdict.
+        fields = []
+        fence = None
+        for line in response.splitlines():
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+            if marker:
+                delimiter, suffix = marker.groups()
+                if fence is None:
+                    fence = delimiter
+                elif delimiter[0] == fence[0] and len(delimiter) >= len(fence) and not suffix.strip():
+                    fence = None
+                continue
+            if fence is None and (field := label.match(line)):
+                fields.append(line[field.end():])
+        if len(fields) > 1:
+            return None
+
+        # Keep bare numbers as a fallback only when they are the entire reply.
+        value = fields[0] if fields else response
+        match = re.fullmatch(
+            rf"{emphasis}?(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?{emphasis}?[.,:;!?]?",
+            value.strip(),
         )
         if match is None:
             return None
