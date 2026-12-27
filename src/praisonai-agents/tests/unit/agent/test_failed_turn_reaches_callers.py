@@ -244,6 +244,20 @@ def test_a_trial_is_an_error_and_not_scored(server):
     assert (report.summary()["total_scored"], report.summary()["overall_pass_rate"]) == (0, 0.0)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_evaluation_loop_does_not_score_a_failed_turn(server, asynchronous):
+    from praisonaiagents.eval.loop import EvaluationLoop
+
+    scored = []
+    loop = EvaluationLoop(_agent(), "quality", metric=lambda out: scored.append(out) or 10.0)
+    with pytest.raises(Exception, match=REASON):
+        if asynchronous:
+            asyncio.run(loop.run_async("q"))
+        else:
+            loop.run("q")
+    assert scored == []
+
+
 def test_reliability_does_not_pass(server):
     from praisonaiagents.eval.reliability import ReliabilityEvaluator
     result = ReliabilityEvaluator(agent=_agent(), input_text="q", forbidden_tools=["rm"]).run()
