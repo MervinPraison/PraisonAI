@@ -1831,7 +1831,14 @@ class Memory(MemoryCoreMixin):
         # (possibly overridden) search_long_term with its original signature.
         user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
-        all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
+        search = self.search_long_term
+        if getattr(search, "__func__", None) is Memory.search_long_term:
+            # Filter by category inside the search so it over-fetches: other
+            # long-term rows must not use up the candidate window, and
+            # limit > 20 must not be capped at 20.
+            return search(query, limit=limit, metadata_filter={"category": "entity"}, **scope)
+        # Preserve the call signature of legacy overrides.
+        all_hits = search(query, limit=max(20, limit * 10), **scope)
         ents = []
         for h in all_hits:
             meta = h.get("metadata") or {}
