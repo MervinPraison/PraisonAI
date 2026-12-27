@@ -49,6 +49,25 @@ def _signal_stop(task: "BackgroundTask") -> None:
         stop.set()
 
 
+def _completion_future(future: asyncio.Future) -> asyncio.Future:
+    """Observe work from submit_sync() without moving it off its own loop."""
+    loop = asyncio.get_running_loop()
+    owner = future.get_loop()
+    if owner is loop:
+        return future
+    if not owner.is_running():
+        raise ValueError("Pending tasks must belong to a running event loop")
+
+    done = loop.create_future()
+
+    def notify(_):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(done.set_result, None)
+
+    owner.call_soon_threadsafe(future.add_done_callback, notify)
+    return done
+
+
 class BackgroundRunner:
     """
     Manages background task execution.
@@ -367,23 +386,32 @@ class BackgroundRunner:
         Returns:
             List of completed tasks
         """
-        with self._tasks_lock:
-            futures = [t._future for t in self._tasks.values() if t._future]
-        
-        if not futures:
-            with self._tasks_lock:
-                return list(self._tasks.values())
-        
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*futures, return_exceptions=True),
-                timeout=timeout
-            )
-        except asyncio.TimeoutError:
-            pass
-        
-        with self._tasks_lock:
-            return list(self._tasks.values())
+        futures = [
+            task._future for task in self.tasks
+            if task._future is not None and (not task._future.done() or not task.is_completed)
+        ]
+        waiters = [_completion_future(future) for future in futures]
+        if waiters:
+            try:
+                if timeout is None or timeout > 0:
+                    await asyncio.wait(waiters, timeout=timeout)
+            finally:
+                # Unlike wait_tasks(), wait_all() cancels unfinished work on
+                # timeout or cancellation and waits for its cleanup to finish.
+                pending = []
+                for future, waiter in zip(futures, waiters):
+                    if not waiter.done():
+                        owner = future.get_loop()
+                        if not owner.is_running():
+                            raise ValueError("Background task event loop stopped while waiting")
+                        if owner is asyncio.get_running_loop():
+                            future.cancel()
+                        else:
+                            owner.call_soon_threadsafe(future.cancel)
+                        pending.append(waiter)
+                if pending:
+                    await asyncio.wait(pending)
+        return self.tasks
     
     def clear_completed(self):
         """Remove completed tasks from tracking."""
