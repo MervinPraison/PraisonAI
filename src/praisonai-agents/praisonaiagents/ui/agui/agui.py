@@ -38,7 +38,7 @@ class AGUI:
     Exposes a PraisonAI Agent or Agents workflow via the AG-UI protocol,
     enabling integration with CopilotKit and other AG-UI compatible frontends.
     
-    Usage:
+    Usage (needs FastAPI and Uvicorn: pip install "praisonaiagents[api]"):
         from praisonaiagents import Agent
         from praisonaiagents.ui.agui import AGUI
         from praisonaiagents.agent.origin_guard import guard_loopback_requests
