@@ -80,3 +80,11 @@ def test_prose_with_numeric_brackets_before_array():
 
     assert result.rewritten_queries == ["first query", "second query"]
 
+
+def test_fenced_empty_array_keeps_original_query():
+    rewriter = QueryRewriterAgent()
+    with patch.object(rewriter, "_call_agent", return_value="```json\n[]\n```"):
+        result = rewriter.rewrite("numpy indexing", strategy=RewriteStrategy.SUB_QUERIES)
+
+    assert result.rewritten_queries == ["numpy indexing"]
+

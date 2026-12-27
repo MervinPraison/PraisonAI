@@ -332,6 +332,7 @@ Improved version:"""
         # query strings ([0], []), so plain numbered lists still reach the
         # line fallback below.
         decoder = json.JSONDecoder()
+        empty_array = False
         start = text.find('[')
         while start != -1:
             prev = text[start - 1] if start else ''
@@ -341,10 +342,14 @@ Improved version:"""
                 except json.JSONDecodeError:
                     pass
                 else:
-                    if (isinstance(result, list) and result
+                    if result == []:
+                        empty_array = True
+                    elif (isinstance(result, list)
                             and all(isinstance(item, str) for item in result)):
                         return result
             start = text.find('[', start + 1)
+        if empty_array:
+            return []
         
         # Fallback: split by newlines and clean up
         lines = [line.strip() for line in text.split('\n') if line.strip()]
