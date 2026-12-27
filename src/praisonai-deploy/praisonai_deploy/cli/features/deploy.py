@@ -28,12 +28,10 @@ def _build_deploy_config_from_args(args):
     from praisonai_deploy.schema import validate_agents_yaml
 
     deploy_type = DeployType(args.type)
-    # A cloud section may leave out what the options give, as in `deploy fly --region ams`.
-    options = {key: getattr(args, key, None) for key in ('provider', 'region', 'service_name')}
     yaml_config = None
     try:
-        yaml_config = validate_agents_yaml(
-            args.file, cloud_defaults={key: value for key, value in options.items() if value})
+        # A deploy section must also be readable by plan, status, and destroy.
+        yaml_config = validate_agents_yaml(args.file)
     except FileNotFoundError:
         pass  # the CLI flags alone are enough
     except ValueError as e:

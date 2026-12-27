@@ -357,17 +357,44 @@ def test_the_text_of_the_file_check_is_shown_as_it_is(tmp_path, capsys, command,
     assert shown in capsys.readouterr().out.replace("\n", "")
 
 
-def test_an_option_fills_what_the_cloud_section_leaves_out(tmp_path):
+def test_incomplete_cloud_section_is_not_deployed_with_launch_only_defaults(tmp_path, capsys):
     from praisonai_deploy.cli.features.deploy import handle_deploy_command
 
     path = tmp_path / "agents.yaml"
     path.write_text("deploy: {type: cloud, cloud: {service_name: shop, image: shop:v3}}\n", encoding="utf-8")
-    with patch("praisonai_deploy.Deploy") as deploy:
-        deploy.return_value.deploy.return_value = Mock(success=True, url=None, metadata=None)
-        assert handle_deploy_command(["fly", "--region", "ams", "--file", str(path)]) == 0
-        cloud = deploy.call_args.args[0].cloud
-        assert (cloud.provider.value, cloud.region, cloud.image) == ("fly", "ams", "shop:v3")
-        assert handle_deploy_command(["fly", "--file", str(path)]) == 1
+
+    with patch("praisonai_deploy.Deploy.deploy") as deploy:
+        code = handle_deploy_command(["fly", "--region", "ams", "--file", str(path), "--json"])
+
+    deploy.assert_not_called()
+    assert code == 1
+    assert "Cloud provider is required" in capsys.readouterr().out
+
+
+def test_cloud_config_can_be_reloaded_for_deploy_status_and_destroy(tmp_path):
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult, DeployStatus, DestroyResult, ServiceState
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        "deploy: {type: cloud, cloud: {provider: fly, region: ams, service_name: shop, image: 'shop:v3'}}\n",
+        encoding="utf-8",
+    )
+
+    deployed = DeployResult(success=True, message="Deployed")
+    running = DeployStatus(state=ServiceState.RUNNING)
+    destroyed = DestroyResult(success=True, message="Destroyed")
+    with (
+        patch.object(Deploy, "deploy", autospec=True, return_value=deployed) as run,
+        patch.object(Deploy, "status", autospec=True, return_value=running) as status,
+        patch.object(Deploy, "destroy", autospec=True, return_value=destroyed) as destroy,
+    ):
+        for command in (["fly"], ["status"], ["destroy", "--yes"]):
+            assert handle_deploy_command([*command, "--file", str(path), "--json"]) == 0
+
+    assert run.call_args.args[0].config == status.call_args.args[0].config == destroy.call_args.args[0].config
+    assert destroy.call_args.kwargs["force"] is False
 
 
 def test_build_deploy_config_from_args_api_yaml_wins_when_cli_unset():
