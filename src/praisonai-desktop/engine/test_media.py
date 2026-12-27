@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -768,53 +769,40 @@ class LooplingMediaTests(unittest.TestCase):
         with patch.object(Path, "write_bytes", full_disk):
             error, (first,) = self._generate(self.DONE)
         self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model and prompt")
-        self.assertEqual(self.sup.list_recent("video"), [])
-        _, (second,) = self._generate(self.DONE)
-        self.assertEqual(self._key(first), self._key(second))
+        self.assertEqual([p for p in self.sup.out.rglob("*") if p.is_file()], [])
         with patch.object(Path, "write_bytes", full_disk), patch.object(Path, "unlink", side_effect=PermissionError("busy")):
             with self.assertRaisesRegex(OSError, "No space left"):
                 self.sup._save_video(b"mp4-bytes", model=self.MODEL, prompt="a drone shot", job_id="vgen_1")
+        self.assertEqual(self.sup.list_recent("video"), [])
+        _, (second,) = self._generate(self.DONE)
+        self.assertEqual(self._key(first), self._key(second))
 
-    def test_an_older_request_does_not_settle_a_later_order(self):
-        later = []
+    def test_the_same_request_meanwhile_waits_for_that_clip(self):
+        joined, others = threading.Event(), []
 
-        def meanwhile(*_, **__):
-            # While this one downloads, another request saves the same clip and a new order's answer is lost.
-            self.stream.side_effect = lambda *_, **__: _artifact(b"mp4-bytes")
-            self._generate(self.DONE)
-            later.extend(self._generate(TimeoutError("timed out"))[1])
-            return _artifact(b"mp4-bytes")
+        class Watched(media.Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout)
 
-        self.stream.side_effect = meanwhile
-        result, (older,) = self._generate(self.DONE)
-        self.assertEqual(result["provider_job_id"], "vgen_1")
+        def again_in_another_window(seconds):
+            if not others:
+                other = media.MediaSupervisor(Path(self.tmp.name))
+                others.append(pool.submit(other.generate_video, "a drone shot", settings={}, model=self.MODEL))
+                self.assertTrue(joined.wait(10))
+            self._sleep(seconds)
+
+        for ending in ([self.DONE], [{"id": "vgen_1", "status": "failed"}], [self._refusal(401) for _ in range(6)]):
+            joined.clear()
+            others.clear()
+            with self.subTest(ending=ending), ThreadPoolExecutor(1) as pool, patch("media.Future", Watched), \
+                    patch("media.time.sleep", side_effect=again_in_another_window):
+                outcome, (order, *polls) = self._generate(self.QUEUED, *ending)
+                self.assertIs(others[0].exception(10) or others[0].result(), outcome)
+                self.assertEqual([self._key(poll) for poll in polls], [None] * len(ending))
+                self.assertEqual(media.LOOPLING_RUNNING, {})
         _, (repeat,) = self._generate(self.DONE)
-        self.assertEqual(self._key(repeat), self._key(later[0]))
-        self.assertNotEqual(self._key(repeat), self._key(older))
-
-    def test_a_later_order_cannot_slip_in_while_an_older_one_settles(self):
-        clip = ("loopling-key", self.MODEL, "a drone shot")
-        held = []
-
-        def later_order():
-            with media.LOOPLING_PENDING_LOCK:
-                media.LOOPLING_PENDING[clip] = "later"
-
-        later = threading.Thread(target=later_order)
-
-        class Pending(dict):
-            def get(self, *args):
-                kept = super().get(*args)
-                held.append(media.LOOPLING_PENDING_LOCK.locked())
-                later.start()  # between the comparison and the removal
-                later.join(0.2)
-                return kept
-
-        with patch("media.LOOPLING_PENDING", Pending({clip: "older"})):
-            media._loopling_settled(clip, "older")
-            self.assertEqual(held, [True])
-            later.join()
-            self.assertEqual(media.LOOPLING_PENDING, {clip: "later"})
+        self.assertEqual(self._key(order), self._key(repeat))
 
     def test_missing_package_is_named_before_any_order(self):
         with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": None}):

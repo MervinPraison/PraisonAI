@@ -9,12 +9,12 @@ import itertools
 import json
 import os
 import pathlib
-import threading
 import time
 import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import Future
 
 OUTPUT_ROOT = "media-output"
 
@@ -36,9 +36,9 @@ YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
 
 LOOPLING_VIDEO_API = "https://loopling.ai/v1/video/generations"
-# (key, model, prompt) of a clip whose outcome is still open -> the Idempotency-Key it was ordered with.
+# Both by (key, model, prompt): the request making that clip now, and the Idempotency-Key of a clip whose outcome is open.
+LOOPLING_RUNNING: dict[tuple[str, str, str], Future] = {}
 LOOPLING_PENDING: dict[tuple[str, str, str], str] = {}
-LOOPLING_PENDING_LOCK = threading.Lock()
 
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
@@ -489,6 +489,22 @@ class MediaSupervisor:
         return self._save_video(raw, model=model, prompt=prompt, job_id=job_id)
 
     def _generate_video_loopling(self, prompt: str, *, model: str) -> dict:
+        api_key = self._loopling_key()
+        if not api_key:
+            raise ValueError("loopling API key required (LOOPLING_API_KEY)")
+        # The same request while its clip is being made, say after a reload, waits for that clip and orders none.
+        clip, mine = (api_key, model, prompt), Future()
+        running = LOOPLING_RUNNING.setdefault(clip, mine)
+        if running is mine:
+            try:
+                mine.set_result(self._loopling_clip(*clip))
+            except BaseException as exc:
+                mine.set_exception(exc)
+            finally:
+                del LOOPLING_RUNNING[clip]
+        return running.result()
+
+    def _loopling_clip(self, api_key: str, model: str, prompt: str) -> dict:
         try:  # before the submission, so a missing package cannot cost a clip
             import httpx
             from praisonaiagents.tools.url_safety import safe_stream
@@ -496,22 +512,18 @@ class MediaSupervisor:
             raise RuntimeError(
                 "loopling requires praisonaiagents 1.8.8 or later with httpx. Update the Desktop engine."
             ) from None
-        api_key = self._loopling_key()
-        if not api_key:
-            raise ValueError("loopling API key required (LOOPLING_API_KEY)")
         body = {"model": model.split("/", 1)[1], "prompt": prompt, "resolution": "720p", "duration": 5,
                 "aspect_ratio": "16:9", "metadata": {"client": "praisonai"}}
         again = "To collect it without a second charge, generate again with the same model and prompt before quitting the app."
         # loopling answers a used Idempotency-Key with the clip it started. Keep the key until that clip is settled.
         clip = (api_key, model, prompt)
-        with LOOPLING_PENDING_LOCK:
-            unsettled = clip in LOOPLING_PENDING
-            key = LOOPLING_PENDING.setdefault(clip, uuid.uuid4().hex)
+        unsettled = clip in LOOPLING_PENDING
+        key = LOOPLING_PENDING.setdefault(clip, uuid.uuid4().hex)
         try:
             job = _loopling_call(api_key, body=body, headers={"Idempotency-Key": key})
         except (ValueError, RuntimeError) as exc:
             if isinstance(exc, ValueError) and not unsettled:
-                _loopling_settled(clip, key)
+                LOOPLING_PENDING.pop(clip, None)
                 raise
             raise RuntimeError(f"{exc}. The clip may still render and be charged. {again}") from exc
         job_id, misses = job["id"], 0
@@ -526,7 +538,7 @@ class MediaSupervisor:
                 if misses > 5:
                     raise RuntimeError(f"{exc}. Clip {job_id} may still finish and be charged. {again}") from exc
         if job["status"] != "succeeded":
-            _loopling_settled(clip, key)
+            LOOPLING_PENDING.pop(clip, None)
             reason = (job.get("error") or {}).get("message") or "no reason given"
             raise RuntimeError(f"loopling clip {job['status']}, not charged: {reason[:400]}")
         try:
@@ -538,17 +550,19 @@ class MediaSupervisor:
             saved = self._save_video(raw, model=model, prompt=prompt, job_id=job_id)
         except (httpx.HTTPError, OSError, ValueError):  # their text can hold the signed URL
             raise RuntimeError(f"loopling clip {job_id} is ready but was not saved. {again}") from None
-        _loopling_settled(clip, key)
+        LOOPLING_PENDING.pop(clip, None)
         return saved
 
     def _save_video(self, raw: bytes, *, model: str, prompt: str, job_id: str) -> dict:
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
+        part = self.out / f"{file_id}.part"  # the tab lists every file in videos/, so only a whole one goes there
         try:
-            local_path.write_bytes(raw)
+            part.write_bytes(raw)
+            part.replace(local_path)
         except OSError:
             with contextlib.suppress(OSError):  # the write's own error counts
-                local_path.unlink(missing_ok=True)  # or the tab lists half a clip
+                part.unlink(missing_ok=True)
             raise
         # Like the SDK path: the app CSP blocks remote media, so preview from a data URL.
         data_url = "data:video/mp4;base64," + base64.b64encode(raw).decode()
@@ -656,13 +670,6 @@ def _yir_call(
     if not isinstance(job, dict):
         raise RuntimeError(f"Malformed Yir job response{uncertain}")
     return job
-
-
-def _loopling_settled(clip: tuple[str, str, str], key: str) -> None:
-    """Forget a clip's key, unless a later order has put its own there."""
-    with LOOPLING_PENDING_LOCK:
-        if LOOPLING_PENDING.get(clip) == key:
-            del LOOPLING_PENDING[clip]
 
 
 def _loopling_call(api_key: str, path: str = "", *, body: dict | None = None, headers: dict | None = None) -> dict:
