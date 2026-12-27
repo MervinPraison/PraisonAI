@@ -2819,30 +2819,72 @@ class ChatMixin:
         retained = {id(message) for message in compacted}
         return memory, [message for message in messages if id(message) not in retained]
 
+    def _reserve_pre_compress(self, memory, discarded):
+        """Do not repeatedly extract the same raw-history occurrence."""
+        state = getattr(self, "_history_lock", None)
+        if state is None or not discarded:
+            return discarded, None
+        session = getattr(self, "_session_id", None)
+        with state.lock():
+            live = {id(message): message for message in state.value}
+            previous = getattr(state, "_pre_compress_seen", None)
+            if previous is None or previous[0] is not memory or previous[1] != session:
+                previous = (memory, session, {})
+                state._pre_compress_seen = previous
+            seen = previous[2]
+            # Keep references only for still-live raw history; object identity
+            # distinguishes identical text in two distinct conversation turns.
+            for key in list(seen):
+                if live.get(key) is not seen[key]:
+                    del seen[key]
+            fresh = [message for message in discarded if seen.get(id(message)) is not message]
+            claimed = {id(message): message for message in fresh
+                       if live.get(id(message)) is message}
+            seen.update(claimed)
+        return fresh, (state, seen, claimed)
+
+    @staticmethod
+    def _retry_pre_compress(reservation):
+        if reservation is not None:
+            state, seen, claimed = reservation
+            with state.lock():
+                for key, message in claimed.items():
+                    if seen.get(key) is message:
+                        del seen[key]
+
     def _notify_memory_pre_compress(self, messages, compacted):
-        memory, discarded = self._pre_compress_input(messages, compacted)
-        if not discarded:
-            return
+        reservation = None
         try:
+            memory, discarded = self._pre_compress_input(messages, compacted)
             callback = getattr(memory, "on_pre_compress", None)
-            if callable(callback):
-                callback(discarded)
+            if discarded and callable(callback):
+                discarded, reservation = self._reserve_pre_compress(memory, discarded)
+                if discarded:
+                    callback(discarded)
         except Exception as exc:
+            self._retry_pre_compress(reservation)
             logger.warning("Memory on_pre_compress hook failed: %s", exc)
 
     async def _anotify_memory_pre_compress(self, messages, compacted):
-        memory, discarded = self._pre_compress_input(messages, compacted)
-        if not discarded:
-            return
+        reservation = None
         try:
+            memory, discarded = self._pre_compress_input(messages, compacted)
             callback = getattr(memory, "aon_pre_compress", None)
+            sync = getattr(memory, "on_pre_compress", None)
+            if not discarded or not (callable(callback) or callable(sync)):
+                return
+            discarded, reservation = self._reserve_pre_compress(memory, discarded)
+            if not discarded:
+                return
             if callable(callback):
                 await callback(discarded)
             else:
-                callback = getattr(memory, "on_pre_compress", None)
-                if callable(callback):
-                    await asyncio.to_thread(callback, discarded)
+                await asyncio.to_thread(sync, discarded)
+        except asyncio.CancelledError:
+            self._retry_pre_compress(reservation)
+            raise
         except Exception as exc:
+            self._retry_pre_compress(reservation)
             logger.warning("Memory on_pre_compress hook failed: %s", exc)
 
     def _apply_compaction(self, messages, compactor, policy):
@@ -3005,7 +3047,7 @@ class ChatMixin:
             )
             return None
 
-    def _apply_tool_truncation(self, messages, compactor, policy, log_tag="tool-truncation"):
+    def _apply_tool_truncation(self, messages, compactor, policy, log_tag="tool-truncation", *, notify_memory=True):
         """Apply targeted tool output truncation."""
         from ..context.policy import CompactionRoute
         import logging
@@ -3035,6 +3077,8 @@ class ChatMixin:
             f"(truncated large tool outputs)"
         )
         
+        if notify_memory:
+            self._notify_memory_pre_compress(messages, truncated_msgs)
         return CompactionRoute.TRUNCATE_TOOLS, truncated_msgs
 
     async def _compute_context_budget_and_route_async(self, messages, tools=None, system_prompt=None):
@@ -3139,8 +3183,12 @@ class ChatMixin:
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
     async def _apply_tool_truncation_async(self, messages, compactor, policy):
-        """Async wrapper around _apply_tool_truncation (no awaitable work involved)."""
-        return self._apply_tool_truncation(messages, compactor, policy, log_tag="tool-truncation-async")
+        """Truncate tool results and await the memory lifecycle hook."""
+        route, truncated = self._apply_tool_truncation(
+            messages, compactor, policy, log_tag="tool-truncation-async", notify_memory=False,
+        )
+        await self._anotify_memory_pre_compress(messages, truncated)
+        return route, truncated
 
     def _get_next_fallback_model(self, fallback_index):
         """Get the next fallback model from the chain, if available.

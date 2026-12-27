@@ -157,3 +157,72 @@ def test_read_only_memory_does_not_receive_discarded_context():
     messages = _history()
     assert agent._apply_context_compaction(messages, HookEvent)
     assert not memory.calls
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_targeted_tool_truncation_notifies_for_original_result(asynchronous):
+    agent = _agent()
+    memory = _Memory()
+    agent._memory_instance = memory
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "large result " * 200},
+        {"role": "user", "content": "latest"},
+    ]
+    compactor = ContextCompactor(max_tokens=100)
+    policy = ContextCompactionPolicyAdapter()
+    if asynchronous:
+        _, compacted = asyncio.run(agent._apply_tool_truncation_async(messages, compactor, policy))
+    else:
+        _, compacted = agent._apply_tool_truncation(messages, compactor, policy)
+    assert compacted[1]["content"] != messages[1]["content"]
+    assert memory.calls == [("async" if asynchronous else "sync", [messages[1]])]
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+def test_request_only_compaction_notifies_same_history_occurrence_once(entry):
+    agent = _agent()
+    memory = _Memory()
+    agent._memory_instance = memory
+    old = _history()
+    agent.chat_history.extend(old)
+    response = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="done", tool_calls=None), finish_reason="stop",
+    )], usage=None)
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response))))
+    with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+          patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
+        if entry == "chat":
+            assert agent.chat("first", stream=False) == "done"
+            assert agent.chat("second", stream=False) == "done"
+        else:
+            assert asyncio.run(agent.achat("first", stream=False)) == "done"
+            assert asyncio.run(agent.achat("second", stream=False)) == "done"
+    seen = [id(message) for _, messages in memory.calls for message in messages]
+    old_ids = {id(m) for m in old}
+    # Native requests may leave all the original messages in raw history.
+    assert any(id(m) in old_ids for m in agent.chat_history)
+    assert old_ids.intersection(seen)
+    old_seen = [item for item in seen if item in old_ids]
+    assert len(old_seen) == len(set(old_seen))
+
+
+def test_failed_hook_can_retry_same_raw_occurrence_and_distinct_turns_are_not_collapsed():
+    agent = _agent()
+    first = {"role": "user", "content": "same text"}
+    second = dict(first)
+    agent.chat_history.extend([first, second])
+    calls = []
+    def deliver(messages):
+        calls.append(list(messages))
+        if len(calls) == 1:
+            raise ValueError("temporary failure")
+    agent._memory_instance = SimpleNamespace(on_pre_compress=deliver)
+    for _ in range(3):
+        agent._notify_memory_pre_compress([first, second], [])
+    assert len(calls) == 2
+    assert calls[1][0] is first and calls[1][1] is second
+    new_provider = _Memory()
+    agent._memory_instance = new_provider
+    agent._notify_memory_pre_compress([first, second], [])
+    assert new_provider.calls == [("sync", [first, second])]
