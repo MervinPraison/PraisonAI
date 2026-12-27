@@ -77,18 +77,43 @@ def test_the_session_block_applies_at_start_and_on_reload(platform):
 
 
 def test_access_settings_stay_next_to_the_session_block():
+    from praisonai_bot.bots._session import _GATEWAY_CHANNEL_SESSION_METADATA_KEY
     from praisonai_bot.gateway.server import _apply_session_settings
 
-    kwargs = {"metadata": {"blocklist": ["9"]}}
+    kwargs = {"metadata": {"blocklist": ["9"], "session": "vendor-specific"}}
     _apply_session_settings(kwargs, {"session": {"timestamps": True}})
-    assert kwargs == {"metadata": {"blocklist": ["9"], "session": {"timestamps": True}}}
+    assert kwargs == {"metadata": {
+        "blocklist": ["9"],
+        "session": "vendor-specific",
+        _GATEWAY_CHANNEL_SESSION_METADATA_KEY: {"timestamps": True},
+    }}
 
 
 @pytest.mark.parametrize("block, expected", [
     ("    max_history: 5\n", ("per_user", 100)),
     ("    max_history: 5\n" + SESSION, ("per_chat", 5)),
+    ("    max_history: 5\n    session: {}\n", ("per_user", 5)),
     ("    session:\n", ("per_user", 100)),
 ])
 def test_max_history_next_to_the_block_wins_and_needs_the_block(block, expected):
     (session,) = _sessions("telegram", block)
     assert (session._session_scope, session._max_history) == expected
+
+
+def test_empty_session_block_applies_history_override_on_reload():
+    first, empty_block, null_block = _sessions(
+        "telegram",
+        "",
+        "    max_history: 5\n    session: {}\n",
+        "    max_history: 5\n    session:\n",
+    )
+    assert [session._max_history for session in (first, empty_block, null_block)] == [100, 5, 100]
+
+
+@pytest.mark.parametrize("extension_metadata", ["opaque", {"max_history": 5, "session_scope": "per_chat"}])
+def test_a_standalone_bots_session_metadata_does_not_change_its_session(extension_metadata):
+    from praisonai_bot.bots._session import build_session_manager
+    from praisonaiagents.bots import BotConfig
+
+    session = build_session_manager(BotConfig(metadata={"session": extension_metadata}), "telegram")
+    assert _settings(session) == DEFAULTS

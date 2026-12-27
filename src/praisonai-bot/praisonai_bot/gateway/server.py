@@ -591,15 +591,21 @@ def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any
 def _apply_session_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
     """Hand a channel's ``session:`` block to ``build_session_manager``.
 
-    BotConfig has no field for it, so it travels in the metadata. A channel
-    without the block keeps the defaults.
+    BotConfig has no field for it, so it travels in reserved metadata. An
+    omitted or null block keeps the defaults. An empty mapping is explicit.
     """
     session = ch_cfg.get("session")
-    if not session:
+    if session is None:
         return
+
+    from praisonai_bot.bots._session import _GATEWAY_CHANNEL_SESSION_METADATA_KEY
+
     if ch_cfg.get("max_history") is not None:  # the older place of this key, which wins
         session = {**session, "max_history": ch_cfg["max_history"]}
-    config_kwargs["metadata"] = {**(config_kwargs.get("metadata") or {}), "session": session}
+    config_kwargs["metadata"] = {
+        **(config_kwargs.get("metadata") or {}),
+        _GATEWAY_CHANNEL_SESSION_METADATA_KEY: session,
+    }
 
 
 def _should_bypass_loopback_auth(

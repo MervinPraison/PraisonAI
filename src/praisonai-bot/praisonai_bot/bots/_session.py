@@ -65,6 +65,9 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
 
+# Reserved metadata for the Gateway channel schema handoff to this package.
+_GATEWAY_CHANNEL_SESSION_METADATA_KEY = "_praisonai_gateway_channel_session"
+
 # The reply to a message that arrives while the bot is draining for a restart.
 RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
 
@@ -4100,10 +4103,11 @@ def build_session_manager(
             # a recovered gateway no longer reports non-durable sessions.
             clear_durability_degraded("session")
     
-    # The channel's ``session:`` block. The gateway hands it over as metadata.
     session = getattr(config, "session", None)
-    raw_session = (getattr(config, "metadata", None) or {}).get("session")
-    if not session and raw_session:
+    raw_session = (getattr(config, "metadata", None) or {}).get(
+        _GATEWAY_CHANNEL_SESSION_METADATA_KEY
+    )
+    if session is None and raw_session is not None:
         from ._config_schema import SessionConfigSchema
 
         session = SessionConfigSchema.model_validate(raw_session)
