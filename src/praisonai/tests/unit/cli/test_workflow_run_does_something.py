@@ -101,3 +101,28 @@ def test_exported_validator_rejects_empty_workflow(tmp_path):
     path = tmp_path / "empty.yaml"
     path.write_text("name: empty\nsteps: []\n")
     assert WorkflowHandler().action_validate([str(path)]) is False
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_hybrid_workflow_accepts_agent_shorthand(workflow, tmp_path, monkeypatch, parallel):
+    from unittest.mock import Mock
+    from praisonai.cli.features.workflow import WorkflowHandler
+
+    agent = Mock()
+    agent.chat.return_value = "summary"
+    monkeypatch.setattr("praisonaiagents.Agent", Mock(return_value=agent))
+    step = "  - parallel:\n      - workflow: researcher" if parallel else "  - workflow: researcher"
+    text = (
+        "type: hybrid\nagents:\n"
+        "  researcher: {instructions: Help, goal: Summarize}\n"
+        f"steps:\n{step}\n"
+    )
+    code, out = workflow(text, verb="validate")
+    handler = WorkflowHandler()
+    assert (code == 0, handler.action_validate([str(tmp_path / "flow.yaml")])) == (True, True), out
+    dry_code, dry_out = workflow(text, "--dry-run")
+    assert dry_code == 0 and "1 steps planned" in dry_out
+    agent.chat.assert_not_called()
+    run_code, run_out = workflow(text)
+    assert run_code == 0, run_out
+    agent.chat.assert_called_once_with("Summarize")

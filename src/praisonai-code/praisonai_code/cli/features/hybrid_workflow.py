@@ -187,6 +187,11 @@ class HybridWorkflowExecutor:
             return "parallel"
         return "unknown"
 
+    @staticmethod
+    def _workflow_step_config(step: Dict) -> Any:
+        config = step.get("workflow", {})
+        return {"agent": config} if isinstance(config, str) else config
+
     def _format_dry_run_display(self, step_type: str, step: Dict) -> str:
         """Format dry-run display based on step type."""
         if step_type == "agent":
@@ -205,7 +210,7 @@ class HybridWorkflowExecutor:
             risk = approve_info.get("risk_level", "medium") if isinstance(approve_info, dict) else "medium"
             return f"approve: risk={risk}"
         elif step_type == "workflow":
-            workflow_info = step.get("workflow", {})
+            workflow_info = self._workflow_step_config(step)
             agent_ref = workflow_info.get("agent", "unknown") if isinstance(workflow_info, dict) else workflow_info
             return f"workflow: agent={agent_ref}"
         elif step_type == "parallel":
@@ -238,10 +243,10 @@ class HybridWorkflowExecutor:
 
     def _execute_workflow_step(self, step: Dict, flags: Dict) -> Dict:
         """Execute a multi-agent workflow step."""
-        workflow_config = step.get("workflow", {})
-        
-        # Get agent reference
-        agent_ref = workflow_config.get("agent") if isinstance(workflow_config, dict) else workflow_config
+        workflow_config = self._workflow_step_config(step)
+
+        # Get agent reference from a mapping or the normalized shorthand.
+        agent_ref = workflow_config.get("agent") if isinstance(workflow_config, dict) else None
         
         if not agent_ref:
             return {"ok": False, "error": "Workflow step requires 'agent' reference"}
@@ -339,8 +344,8 @@ def _validate_job_workflow_steps(data: dict, file_path: str) -> None:
 
         hybrid_kind = hybrid._detect_step_type(step) if hybrid else "unknown"
         if hybrid_kind == "workflow":
-            if not isinstance(step["workflow"], dict):
-                raise ValueError(f"{label} workflow must be a mapping.")
+            if not isinstance(hybrid._workflow_step_config(step), dict):
+                raise ValueError(f"{label} workflow must name an agent or provide a mapping.")
             return
         if hybrid_kind != "parallel" or not allow_parallel:
             raise ValueError(f"{label} has an unknown step type.")
