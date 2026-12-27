@@ -27,6 +27,19 @@ def test_entity_behind_other_long_term_rows_is_found(tmp_path):
     assert hits[0]["metadata"]["category"] == "entity"
 
 
+def test_small_limit_still_searches_a_wide_window(tmp_path):
+    m = _memory(tmp_path)
+    for i in range(15):
+        m.store_long_term(f"Note {i}: Acme shipped release {i}")
+    m.store_entity("Acme", "company", "a widget maker", "none")
+    for i in range(15, 30):
+        m.store_long_term(f"Note {i}: Acme shipped release {i}")
+
+    hits = m.search_entity("Acme", limit=1)
+
+    assert [h["metadata"]["category"] for h in hits] == ["entity"]
+
+
 def test_limit_above_twenty_is_honoured(tmp_path):
     m = _memory(tmp_path)
     for i in range(30):

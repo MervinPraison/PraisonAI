@@ -1835,8 +1835,10 @@ class Memory(MemoryCoreMixin):
         if getattr(search, "__func__", None) is Memory.search_long_term:
             # Filter by category inside the search so it over-fetches: other
             # long-term rows must not use up the candidate window, and
-            # limit > 20 must not be capped at 20.
-            return search(query, limit=limit, metadata_filter={"category": "entity"}, **scope)
+            # limit > 20 must not be capped at 20. Never search a smaller
+            # window than the old fixed 20 rows, even for a small limit.
+            hits = search(query, limit=max(limit, 20), metadata_filter={"category": "entity"}, **scope)
+            return hits[:limit]
         # Preserve the call signature of legacy overrides.
         all_hits = search(query, limit=max(20, limit * 10), **scope)
         ents = []
