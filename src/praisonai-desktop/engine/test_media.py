@@ -646,6 +646,7 @@ class LooplingMediaTests(unittest.TestCase):
             patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
             patch("media.time.time", side_effect=lambda: self.clock),
             patch("media.time.sleep", side_effect=self._sleep),
+            patch.dict(media.LOOPLING_PENDING, clear=True),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -721,6 +722,8 @@ class LooplingMediaTests(unittest.TestCase):
             with self.subTest(answer=answer):
                 error, (lost,) = self._generate(answer)
                 self.assertRegex(str(error), "may still render and be charged.*same model and prompt")
+                # Two first requests at once can each build a supervisor.
+                self.sup = media.MediaSupervisor(Path(self.tmp.name))
                 # A refusal of the repeat says nothing about the first submission.
                 error, (refused,) = self._generate(self._refusal(402))
                 self.assertRegex(str(error), "Say no.*may still render and be charged")
@@ -753,6 +756,43 @@ class LooplingMediaTests(unittest.TestCase):
                     result, (second,) = self._generate(self.DONE)
                     self.assertEqual(self._key(first), self._key(second))
                     Path(result["path"]).unlink()
+
+    def test_half_a_file_is_not_left_behind(self):
+        write_bytes = Path.write_bytes
+
+        def full_disk(path, raw):
+            write_bytes(path, raw[:3])
+            raise OSError("No space left on device")
+
+        with patch.object(Path, "write_bytes", full_disk):
+            error, (first,) = self._generate(self.DONE)
+        self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model and prompt")
+        self.assertEqual(self.sup.list_recent("video"), [])
+        _, (second,) = self._generate(self.DONE)
+        self.assertEqual(self._key(first), self._key(second))
+
+    def test_an_older_request_does_not_settle_a_later_order(self):
+        later = []
+
+        def meanwhile(*_, **__):
+            # While this one downloads, another request saves the same clip and a new order's answer is lost.
+            self.stream.side_effect = lambda *_, **__: _artifact(b"mp4-bytes")
+            self._generate(self.DONE)
+            later.extend(self._generate(TimeoutError("timed out"))[1])
+            return _artifact(b"mp4-bytes")
+
+        self.stream.side_effect = meanwhile
+        result, (older,) = self._generate(self.DONE)
+        self.assertEqual(result["provider_job_id"], "vgen_1")
+        _, (repeat,) = self._generate(self.DONE)
+        self.assertEqual(self._key(repeat), self._key(later[0]))
+        self.assertNotEqual(self._key(repeat), self._key(older))
+
+    def test_missing_package_is_named_before_any_order(self):
+        with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": None}):
+            error, requests = self._generate()
+        self.assertRegex(str(error), "Update the Desktop engine")
+        self.assertEqual(requests, [])
 
     def test_ended_without_a_clip_is_not_charged_and_not_repeated(self):
         for status, extra in (("failed", {"error": {"code": "provider_failed", "message": "The render did not finish."}}), ("cancelled", {})):
