@@ -514,7 +514,7 @@ class MediaSupervisor:
             ) from None
         body = {"model": model.split("/", 1)[1], "prompt": prompt, "resolution": "720p", "duration": 5,
                 "aspect_ratio": "16:9", "metadata": {"client": "praisonai"}}
-        again = "To collect it without a second charge, generate again with the same model and prompt before quitting the app."
+        again = "To collect it without a second charge, generate again with the same model, prompt and API key before quitting the app."
         # loopling answers a used Idempotency-Key with the clip it started. Keep the key until that clip is settled.
         clip = (api_key, model, prompt)
         unsettled = clip in LOOPLING_PENDING
@@ -556,7 +556,7 @@ class MediaSupervisor:
     def _save_video(self, raw: bytes, *, model: str, prompt: str, job_id: str) -> dict:
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
-        part = self.out / f"{file_id}.part"  # the tab lists every file in videos/, so only a whole one goes there
+        part = local_path.with_suffix(".part")  # list_recent skips it, so the tab never shows half a clip
         try:
             part.write_bytes(raw)
             part.replace(local_path)
@@ -620,7 +620,8 @@ class MediaSupervisor:
         folder = self.out / sub
         if not folder.is_dir():
             return []
-        files = sorted(folder.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        files = [p for p in folder.iterdir() if p.suffix != ".part"]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         out: list[dict] = []
         for fp in files[:limit]:
             out.append(

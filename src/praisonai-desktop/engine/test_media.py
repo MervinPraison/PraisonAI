@@ -723,7 +723,7 @@ class LooplingMediaTests(unittest.TestCase):
                        self._refusal(409), self._refusal(500), self._refusal(502, envelope=False)):
             with self.subTest(answer=answer):
                 error, (lost,) = self._generate(answer)
-                self.assertRegex(str(error), "may still render and be charged.*same model and prompt")
+                self.assertRegex(str(error), "may still render and be charged.*same model, prompt and API key")
                 # Two first requests at once can each build a supervisor.
                 self.sup = media.MediaSupervisor(Path(self.tmp.name))
                 # A refusal of the repeat says nothing about the first submission.
@@ -751,7 +751,7 @@ class LooplingMediaTests(unittest.TestCase):
                 with self.subTest(failure=failure):
                     self.stream.side_effect = failure
                     error, (first,) = self._generate(self.DONE)
-                    self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model and prompt")
+                    self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model, prompt and API key")
                     self.assertNotIn("signature", str(error))
                     self.assertEqual(list(folder.iterdir()), [])
                     self.stream.side_effect = [_artifact(b"mp4-bytes")]
@@ -763,12 +763,13 @@ class LooplingMediaTests(unittest.TestCase):
         write_bytes = Path.write_bytes
 
         def full_disk(path, raw):
+            self.assertEqual(path.parent.name, "videos")  # it may be a link to another disk, where no rename reaches
             write_bytes(path, raw[:3])
             raise OSError("No space left on device")
 
         with patch.object(Path, "write_bytes", full_disk):
             error, (first,) = self._generate(self.DONE)
-        self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model and prompt")
+        self.assertRegex(str(error), "vgen_1 is ready but was not saved.*same model, prompt and API key")
         self.assertEqual([p for p in self.sup.out.rglob("*") if p.is_file()], [])
         with patch.object(Path, "write_bytes", full_disk), patch.object(Path, "unlink", side_effect=PermissionError("busy")):
             with self.assertRaisesRegex(OSError, "No space left"):
@@ -829,9 +830,9 @@ class LooplingMediaTests(unittest.TestCase):
 
     def test_abandoned_wait_names_the_clip_and_collects_it_later(self):
         lost, (first, *_) = self._generate(self.QUEUED, *[self._refusal(401) for _ in range(6)])
-        self.assertRegex(str(lost), "Say no.*vgen_1 may still finish and be charged.*same model and prompt")
+        self.assertRegex(str(lost), "Say no.*vgen_1 may still finish and be charged.*same model, prompt and API key")
         late, (second, *_) = self._generate(self.QUEUED, *[self.QUEUED] * 500)
-        self.assertRegex(str(late), "vgen_1 is past its deadline.*same model and prompt")
+        self.assertRegex(str(late), "vgen_1 is past its deadline.*same model, prompt and API key")
         self.assertGreaterEqual(self.clock - self.NOW, 31 * 60)
         result, (third,) = self._generate(self.DONE)
         self.assertEqual(result["provider_job_id"], "vgen_1")
