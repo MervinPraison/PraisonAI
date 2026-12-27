@@ -218,11 +218,17 @@ describe('opening a stream', () => {
     mode = 'http500';
     failuresLeft = 9;
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 60);
-    const started = Date.now();
+    // The wait before the next try has no end here, so only the cancel can end the call.
+    const start = setTimeout;
+    const timers = jest.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number, ...args: []) => {
+      if (ms === undefined || ms < 375 || ms > 1000) return start(run, ms, ...args);
+      start(() => controller.abort(), 5);
+      return start(() => undefined, 2 ** 31 - 1).unref();
+    }) as typeof setTimeout);
     const provider = new AnthropicProvider('claude-x', { apiKey: 'test', baseUrl: origin });
     expect(await rejection(provider.generateText({ messages, signal: controller.signal }))).toMatchObject({ code: 'CANCELLED' });
-    expect(Date.now() - started).toBeLessThan(800);
+    timers.mockRestore();
+    expect(requests).toHaveLength(1);
   });
 });
 

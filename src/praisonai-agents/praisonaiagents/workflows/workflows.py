@@ -6166,6 +6166,7 @@ class WorkflowManager:
                 file_path,
             )
             return None
+        from ..config.trust import check_file_model_addresses
         try:
             content = file_path.read_text(encoding="utf-8")
             frontmatter, body = self._parse_frontmatter(content)
@@ -6186,6 +6187,11 @@ class WorkflowManager:
             default_agent_config = frontmatter.get("default_agent_config")
             
             steps = self._parse_steps(body)
+            try:
+                check_file_model_addresses({**frontmatter, "steps": [step.agent_config for step in steps]})
+            except ValueError as e:
+                logger.error("Not loading workflow file '%s': %s", file_path, e)
+                return None
             
             # Build consolidated planning config if needed
             planning_config = None

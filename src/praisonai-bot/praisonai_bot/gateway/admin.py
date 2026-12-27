@@ -84,8 +84,8 @@ def _check_gateway_secret_strength(config_path: str):
             f'Or:   export GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"'
         )
 
-    # Present-but-weak token: warn on loopback, fail closed externally.
-    if is_local:
+    # Present-but-weak token: warn on loopback, fail closed externally or with a tunnel.
+    if is_local and not gw.get("tunnel"):
         # Advisory only — must go to stderr so callers rendering a
         # machine-readable JSON document to stdout stay parseable.
         print(

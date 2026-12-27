@@ -469,6 +469,12 @@ Example:
                             "error"
                         )
                         return None
+                    from praisonaiagents.config.trust import check_file_model_addresses
+                    try:
+                        check_file_model_addresses(raw_data)  # before the first step runs
+                    except ValueError as e:
+                        self.print_status(f"Workflow failed: {e}", "error")
+                        return None
                     
                     if workflow_type == "job":
                         from .job_workflow import JobWorkflowExecutor

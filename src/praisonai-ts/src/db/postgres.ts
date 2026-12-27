@@ -43,6 +43,10 @@ export class NeonPostgresAdapter implements PostgresAdapter {
   }
 
   async query<T = any>(sql: string, params?: any[]): Promise<T[]> {
+    return (await this.send(sql, params)).rows || [];
+  }
+
+  private async send(sql: string, params?: any[]): Promise<{ rows?: any[]; rowCount?: number | null }> {
     // Neon's serverless driver posts to `https://${host}/sql`. Derive the host
     // via the URL API — the previous replace/split produced `https:/sql` for
     // any connection string with a database path, so every request failed.
@@ -65,13 +69,12 @@ export class NeonPostgresAdapter implements PostgresAdapter {
       throw new Error(`PostgreSQL error: ${response.status} - ${error}`);
     }
 
-    const data = await response.json();
-    return data.rows || [];
+    return response.json();
   }
 
   async execute(sql: string, params?: any[]): Promise<{ rowCount: number }> {
-    const rows = await this.query(sql, params);
-    return { rowCount: rows.length };
+    const { rows, rowCount } = await this.send(sql, params);
+    return { rowCount: rowCount ?? rows?.length ?? 0 };
   }
 
   /**
@@ -265,7 +268,7 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
 export class PostgresSessionStorage {
   private db: PostgresAdapter;
   private tableName: string;
-  private initialized: boolean = false;
+  private tables?: Promise<void>;
 
   constructor(db: PostgresAdapter, tableName: string = 'sessions') {
     this.db = db;
@@ -273,9 +276,19 @@ export class PostgresSessionStorage {
   }
 
   async init(): Promise<void> {
-    if (this.initialized) return;
+    this.tables ??= this.createTables().catch((error) => {
+      this.tables = undefined;
+      throw error;
+    });
+    await this.tables;
+  }
 
-    await this.db.execute(`
+  private async createTables(): Promise<void> {
+    // Of two programs that start together on an empty database, the second one fails in spite
+    // of IF NOT EXISTS, and then finds the table. Any other failure repeats.
+    const create = (sql: string) => this.db.execute(sql).catch(() => this.db.execute(sql));
+
+    await create(`
       CREATE TABLE IF NOT EXISTS ${this.tableName} (
         id TEXT PRIMARY KEY,
         data JSONB NOT NULL,
@@ -284,7 +297,7 @@ export class PostgresSessionStorage {
       )
     `);
 
-    await this.db.execute(`
+    await create(`
       CREATE TABLE IF NOT EXISTS ${this.tableName}_messages (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL REFERENCES ${this.tableName}(id),
@@ -294,8 +307,6 @@ export class PostgresSessionStorage {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
-
-    this.initialized = true;
   }
 
   async createSession(id: string, data: Record<string, any> = {}): Promise<void> {

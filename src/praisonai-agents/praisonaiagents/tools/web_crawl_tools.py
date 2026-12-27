@@ -198,6 +198,8 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
     _CODE_OPEN = "\x00CODE_OPEN\x00"
     _CODE_CLOSE = "\x00CODE_CLOSE\x00"
 
+    _MARKUP_KIND = {"a": "a", "strong": "strong", "b": "strong", "em": "em", "i": "em"}
+
     class _MarkdownParser(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
@@ -213,6 +215,9 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             self._pre_buffer: Optional[List[str]] = None
             self._code_buffer: Optional[List[str]] = None
             self._list_stack: List[Dict[str, Any]] = []
+            # For each open <a>/<strong>/<em> (b and i count as strong and em):
+            # whether its opener wrote Markdown, so the closer can match it.
+            self._markup_open: Dict[str, List[bool]] = {"a": [], "strong": [], "em": []}
 
         _SKIP_TAGS = {"script", "style", "head", "noscript"}
         _BLOCK_TAGS = {
@@ -235,6 +240,16 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 return
             if tag == "title":
                 self._in_title = True
+                return
+            code = self._pre_buffer if self._pre_buffer is not None else self._code_buffer
+            kind = _MARKUP_KIND.get(tag)
+            if kind:
+                self._markup_open[kind].append(code is None)
+            if code is not None and (kind or tag == "br"):
+                # Markdown markup can't be shown inside code: keep only the
+                # text, and turn <br> into the line break it stands for.
+                if tag == "br":
+                    code.append("\n" if self._pre_buffer is not None else " ")
                 return
             if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
                 level = int(tag[1])
@@ -297,6 +312,16 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             if tag == "title":
                 self._in_title = False
                 return
+            kind = _MARKUP_KIND.get(tag)
+            if kind:
+                opened = self._markup_open[kind]
+                if opened:
+                    # Close the same way it was opened, even if a code
+                    # boundary sits in between.
+                    if not opened.pop():
+                        return
+                elif self._pre_buffer is not None or self._code_buffer is not None:
+                    return
             if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
                 self._newline(2)
             elif tag == "pre":

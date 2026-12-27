@@ -4,7 +4,7 @@
   //   npx tsc -p tsconfig.test.json
   //
   // jest itself no longer reports type errors (see tsconfig.jest.json), so CI
-  // must run this. `tests/live` stays out, as it does in jest.config.ts.
+  // must run this. That includes `tests/live`, which jest.config.ts leaves out.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     // As in tsconfig.jest.json and in tools that compile file by file.
@@ -26,5 +26,5 @@
     "tests/**/*.spec.ts",
     "tests/types/samples/*.ts"
   ],
-  "exclude": ["node_modules", "dist", "tests/live"]
+  "exclude": ["node_modules", "dist"]
 }

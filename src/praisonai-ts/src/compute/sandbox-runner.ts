@@ -13,8 +13,11 @@ const COMMANDS: Record<string, [string, string]> = {
   python: ['python3', '.py'], bash: ['bash', '.sh'], sh: ['sh', '.sh'], javascript: ['node', '.js'], node: ['node', '.js'],
 };
 
-/** A shell refuses a single argument over 128 KB, so longer code is sent in parts. */
-const PART = 90_000;
+/**
+ * Longer code is sent in parts: a shell refuses a single argument over 128 KB,
+ * and Windows a command line, here that of `docker`, over 32,767 characters.
+ */
+const partSize = () => (process.platform === 'win32' ? 24_000 : 90_000);
 
 /** Fewer processes than this and a container cannot start its own shell (Python: MIN_CONTAINER_PIDS). */
 const MIN_CONTAINER_PIDS = 128;
@@ -65,12 +68,13 @@ export class ComputeSandboxRunner implements SandboxRunner {
       const [command, extension] = how;
       const file = `/tmp/praison-${Math.random().toString(36).slice(2)}`;
       const encoded = Buffer.from(code, 'utf8').toString('base64');
-      for (let at = 0; at < encoded.length; at += PART) {
-        const sent = await this.provider.execute(instance.id, `printf %s ${shellQuote(encoded.slice(at, at + PART))} >> ${file}.b64`);
+      const part = partSize();
+      for (let at = 0; at < encoded.length; at += part) {
+        const sent = await this.provider.execute(instance.id, `printf %s ${shellQuote(encoded.slice(at, at + part))} >> ${file}.b64`);
         if (sent.exitCode !== 0) throw new ComputeError(`Could not send the code to the sandbox: ${sent.stderr || sent.stdout}`, this.sandboxType);
       }
       const result = await this.provider.execute(
-        instance.id, `base64 -d ${file}.b64 > ${file}${extension} && ${command} ${file}${extension}`, { timeoutSeconds: config.timeout },
+        instance.id, `base64 -d < ${file}.b64 > ${file}${extension} && ${command} ${file}${extension}`, { timeoutSeconds: config.timeout },
       );
       return {
         success: result.exitCode === 0,

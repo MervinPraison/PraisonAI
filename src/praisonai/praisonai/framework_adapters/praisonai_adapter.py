@@ -714,7 +714,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # resolve to an instance here in the wrapper layer.
             cli_backend_config = details.get('cli_backend')
             if cli_backend_config is not None:
-                from praisonai.agents_generator import _resolve_yaml_cli_backend
+                from praisonai.agents_generator import _cli_backend_name, _resolve_yaml_cli_backend
                 resolved_backend = _resolve_yaml_cli_backend(
                     cli_backend_config, logger
                 )
@@ -724,7 +724,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     # LLM path (different tools, credentials, and billing).
                     raise ValueError(
                         f"Agent {role_filled!r} requests cli_backend="
-                        f"{cli_backend_config!r} but it could not be "
+                        f"{_cli_backend_name(cli_backend_config)!r} but it could not be "
                         "resolved. Install praisonai-code and use an id from "
                         "'praisonai backends', or remove the cli_backend field."
                     )

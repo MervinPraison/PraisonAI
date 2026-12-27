@@ -76,7 +76,10 @@ def test_export_redacts_secrets_by_default(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     cfg = _write_yaml(
         tmp_path / "gateway.yaml",
-        {"channels": {"telegram": {"platform": "telegram", "token": "SECRET123"}}},
+        {"channels": {"telegram": {
+            "platform": "telegram", "token": "SECRET123",
+            "approval_notify_url": "https://push.example/SECRET123",
+        }}},
     )
     _persist_start_flags("127.0.0.1", 8765, {"config_file": cfg})
 
@@ -84,6 +87,7 @@ def test_export_redacts_secrets_by_default(tmp_path, monkeypatch):
     assert "SECRET123" not in text
     loaded = yaml.safe_load(text)
     assert loaded["channels"]["telegram"]["token"] == "<set>"
+    assert loaded["channels"]["telegram"]["approval_notify_url"] == "<set>"
 
 
 def test_export_no_redact_keeps_values(tmp_path, monkeypatch):

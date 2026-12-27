@@ -10,13 +10,13 @@ async function main() {
 
     const summaryAgent = new Agent({
         name: "SummaryAgent",
-        instructions: "Create a concise summary of the research findings about renewable energy sources. Use {previous_result} as input.",
+        instructions: "Create a concise summary of the research findings about renewable energy sources.",
         verbose: true
     });
 
     const recommendationAgent = new Agent({
         name: "RecommendationAgent",
-        instructions: "Based on the summary in {previous_result}, provide specific recommendations for implementing renewable energy solutions.",
+        instructions: "Based on the summary, provide specific recommendations for implementing renewable energy solutions.",
         verbose: true
     });
 
@@ -44,7 +44,4 @@ async function main() {
     }
 }
 
-// Run the example
-if (require.main === module) {
-    main();
-}
+main();

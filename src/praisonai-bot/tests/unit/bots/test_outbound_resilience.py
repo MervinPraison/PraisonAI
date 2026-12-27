@@ -8,6 +8,7 @@ instead of silently dropping the agent's reply.
 
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -302,6 +303,233 @@ async def test_reply_waiting_for_a_retry_is_parked_when_the_bot_stops(tmp_path):
 
     (parked,) = adapter._outbound_dlq.list()
     assert (parked.channel_id, parked.reply_text, parked.thread_id) == ("c1", "the answer", "t1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later, resent", [
+    (700, []),  # the sender still waits, and sends it itself
+    (4300, ["the answer"]),  # long after the wait: its pid may be another program's
+])
+async def test_another_process_leaves_a_reply_that_waits_for_a_long_retry_after(
+    monkeypatch, tmp_path, later, resent,
+):
+    import asyncio
+    import os
+    import time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots import _dlq
+
+    class _Flood(ConnectionError):
+        retry_after = 3600
+
+    waiting = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay == 3600:
+            waiting.set()
+        await real_sleep(delay)
+
+    async def send():
+        raise _Flood("429 too many requests")
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sending = asyncio.create_task(adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer"))
+    await asyncio.wait_for(waiting.wait(), 10)
+
+    replayed = []
+
+    async def resend(entry):
+        replayed.append(entry.reply_text)
+        return True
+
+    # As another gateway at its start: another pid, and nothing in ``_sending``.
+    other_pid, now = os.getpid() + 1, time.time() + later
+    with monkeypatch.context() as other:
+        other.setattr(_dlq, "_sending", set())
+        other.setattr(_dlq.os, "getpid", lambda: other_pid)
+        other.setattr(_dlq, "time", SimpleNamespace(time=lambda: now))
+        await _dlq.OutboundDLQ(path=tmp_path / "dlq.sqlite").replay(resend)
+    assert replayed == resent
+
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+
+
+@pytest.mark.asyncio
+async def test_reply_is_stored_while_it_is_sent(tmp_path):
+    """A process killed during the send or a retry wait must find the reply again."""
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    stored = []
+
+    async def send():
+        stored.append([e.reply_text for e in adapter._outbound_dlq.list()])
+        if len(stored) == 1:
+            raise ConnectionError("connection reset by peer")
+        return "ok"
+
+    assert await adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer") == "ok"
+    assert stored == [["the answer"], ["the answer"]]
+    assert adapter._outbound_dlq.size() == 0
+
+
+@pytest.mark.asyncio
+async def test_reply_is_kept_when_its_send_is_cancelled(tmp_path):
+    import asyncio
+
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    started = asyncio.Event()
+
+    async def send():
+        started.set()
+        await asyncio.Event().wait()
+
+    sending = asyncio.create_task(adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer"))
+    await started.wait()
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+
+    (parked,) = adapter._outbound_dlq.list()
+    assert parked.reply_text == "the answer"
+    assert "CancelledError" in parked.error
+    replayed = []
+
+    async def resend(entry):
+        replayed.append(entry.reply_text)
+
+    assert await adapter._outbound_dlq.redeliver(resend) == 1  # no longer counts as being sent
+    assert replayed == ["the answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_enqueue_outbound_sync", "_finish_sync"])
+async def test_store_error_never_stops_the_send(monkeypatch, tmp_path, method):
+    import sqlite3
+
+    from praisonai_bot.bots._dlq import OutboundDLQ
+
+    def broken(self, *args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(OutboundDLQ, method, broken)
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sends = []
+
+    async def send():
+        sends.append(1)
+        return "ok"
+
+    assert await adapter.deliver_outbound(send, channel_id="c1", reply_text="hi") == "ok"
+    assert sends == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["_sending_preview", "_outbox_managed_send"])
+async def test_previews_and_outbox_sends_are_not_stored(tmp_path, switch):
+    from praisonai_bot.bots import _resilience
+
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    stored = []
+
+    async def send():
+        stored.append(adapter._outbound_dlq.size())
+
+    token = getattr(_resilience, switch).set(True)
+    try:
+        await adapter.deliver_outbound(send, channel_id="c1", reply_text="hi")
+    finally:
+        getattr(_resilience, switch).reset(token)
+    assert stored == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_telegram_has_a_default_store(monkeypatch, tmp_path, enabled):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.telegram import TelegramBot
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+    config = BotConfig(token="123:synthetic")
+    if not enabled:
+        config.outbound_resilience = SimpleNamespace(enabled=False)
+    bot = TelegramBot(token="123:synthetic", config=config)
+    account = hashlib.sha256(b"123").hexdigest()  # each bot has its own store
+    path = tmp_path / "state" / "telegram" / account / "outbound_dlq.sqlite"
+    assert not path.exists()  # opened on first use
+    stored = []
+
+    async def send_message(**kwargs):
+        dlq = bot._outbound_dlq
+        stored.append(None if dlq is None else [(e.channel_id, e.reply_text) for e in dlq.list()])
+        return SimpleNamespace(message_id=1)
+
+    bot._application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+    await bot.send_message("42", "one")
+    await bot._send_long_message(42, "two")
+
+    assert stored == ([[("42", "one")], [("42", "two")]] if enabled else [None, None])
+    assert path.exists() is enabled
+    assert bot._outbound_backoff.max_attempts == 3
+    if enabled:
+        assert bot._outbound_dlq.size() == 0
+
+
+def test_two_telegram_bots_do_not_share_a_store(monkeypatch, tmp_path):
+    """Or the sweep of one bot would send the replies of the other."""
+    from praisonai_bot.bots.telegram import TelegramBot
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    first, second, new_token = (TelegramBot(token=t) for t in ("1:a", "2:b", "1:c"))
+    for bot in (first, second, new_token):
+        bot._ensure_outbound_resilience()
+    assert first._outbound_dlq.path != second._outbound_dlq.path
+    assert first._outbound_dlq.path == new_token._outbound_dlq.path
+
+
+@pytest.mark.asyncio
+async def test_replies_started_together_are_sent_in_order(tmp_path):
+    import asyncio
+
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sent = []
+
+    def sending(n):
+        async def send():
+            sent.append(n)
+
+        return adapter.deliver_outbound(send, channel_id="c1", reply_text=str(n))
+
+    await asyncio.gather(*(sending(n) for n in range(100)))
+    assert sent == list(range(100))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [RuntimeError("401"), {"commentCreate": {"success": False}}])
+async def test_linear_keeps_a_reply_that_linear_did_not_take(monkeypatch, tmp_path, answer):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.linear import LinearBot
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    config = BotConfig(token="lin_x", mode="webhook")
+    config.outbound_resilience = SimpleNamespace(max_attempts=1, dlq_path=str(tmp_path / "dlq.sqlite"))
+    bot = LinearBot(token="lin_x", config=config)
+
+    async def query(*args, **kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(bot, "_gql_query", query)
+    assert "error" in (await bot.send_message("I1", "the answer")).metadata
+    await WebSocketGateway._replay_outbound_dlq(bot)
+    (row,) = bot._outbound_dlq.list()
+    assert (row.reply_text, row.attempts) == ("the answer", 1)
 
 
 def test_all_shipped_adapters_use_the_mixin():

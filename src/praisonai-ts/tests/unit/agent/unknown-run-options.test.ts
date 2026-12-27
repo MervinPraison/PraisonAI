@@ -1,11 +1,16 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { sleep, until } from '../../helpers/wait';
 import { Agent } from '../../../src/agent/simple';
 
 /** Options of one call that nothing reads were ignored in silence: a cancel button that did not work, for example. */
 let server: ModelServer;
 let warned: string[];
 const silent = process.env.PRAISONAI_PARITY_SILENT;
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+/** Warnings come a little later: waits for as many as there have to be, and then for one too many. */
+const settle = async (count = 0) => {
+  await until(() => warned.length >= count);
+  await sleep(20);
+};
 const make = () => new Agent({ instructions: 'x', llm: { model: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url }, verbose: false, rules: false });
 
 beforeAll(async () => { server = await startModelServer(() => ({ text: 'Hi' })); });
@@ -37,7 +42,7 @@ it.each([
   for (let i = 0; i < 2; i++) await agent.start('Hi', { [name]: value } as any);
   await agent.chat('Hi', undefined, undefined, { [name]: value } as any);
   for await (const _ of agent.stream('Hi', { [name]: value } as any));
-  await settle();
+  await settle(1);
   expect(warned).toEqual([expect.stringMatching(text)]);
 });
 
@@ -46,7 +51,7 @@ it.each([
   ['a function', () => () => {}, /function.*start\(prompt, options, onToken\)/],
 ])('says that %s in the place of the options does nothing', async (_, value, text) => {
   await make().start('Hi', value() as any);
-  await settle();
+  await settle(1);
   expect(warned).toEqual([expect.stringMatching(text)]);
 });
 
@@ -54,7 +59,7 @@ it('says where returnOutcome and errorsAsNull work when a method does not read t
   const agent = make();
   for await (const _ of agent.stream('Hi', { returnOutcome: true } as any));
   for (const method of ['start', 'run'] as const) await agent[method]('Hi', { errorsAsNull: true } as any);
-  await settle();
+  await settle(2);
   expect(warned).toEqual([
     expect.stringMatching(/returnOutcome has no effect here.*agent\.run\(\)/),
     expect.stringMatching(/errorsAsNull has no effect here.*agent\.chat\(\)/),
@@ -77,7 +82,7 @@ it('says nothing about options that work, unset ones, an earlier answer, or its 
 it('points from the constructor to the call for an option of one call', async () => {
   new Agent({ toolChoice: 'required' } as any);
   new Agent({ output_json: {} } as any);
-  await settle();
+  await settle(2);
   expect(warned).toEqual([
     expect.stringMatching(/"toolChoice".*agent\.start\(prompt, \{ toolChoice \}\)/),
     expect.stringMatching(/"output_json".*agent\.start\(prompt, \{ outputJson \}\)/),

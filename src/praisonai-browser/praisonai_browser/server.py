@@ -336,7 +336,10 @@ class BrowserServer:
                 if disconnected_session in self._agents:
                     del self._agents[disconnected_session]
                 if self._sessions:
-                    self._sessions.update_session(disconnected_session, status="cancelled")
+                    # A client that leaves after the result keeps the final status.
+                    stored = self._sessions.get_session(disconnected_session)
+                    if stored and stored["status"] == "running":
+                        self._sessions.update_session(disconnected_session, status="cancelled")
                 # Release the session lock held by any other connection (e.g. the
                 # extension) so a stale session_id does not deadlock future runs.
                 for other in self._connections.values():

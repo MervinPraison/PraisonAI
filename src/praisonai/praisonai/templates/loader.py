@@ -729,6 +729,8 @@ def create_agents_from_template(
     
     # Import Agents lazily
     from praisonaiagents import AgentTeam
+    from praisonaiagents.config.trust import check_file_model_addresses
+    check_file_model_addresses(workflow_config)
     
     # Merge with kwargs
     final_config = {**workflow_config, **agents_kwargs}

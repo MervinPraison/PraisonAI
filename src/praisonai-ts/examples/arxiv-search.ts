@@ -1,4 +1,4 @@
-import { ArxivSearchTool, ArxivDownloadTool } from '../src/tools/arxivTools';
+import { ArxivSearchTool, ArxivDownloadTool } from 'praisonai/tools/arxivTools';
 
 async function main() {
     // Initialize tools

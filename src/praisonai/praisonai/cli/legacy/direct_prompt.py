@@ -422,13 +422,19 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
-    # Process @mentions in the prompt
+    # Process @mentions in the prompt, not in the text of a file that `run --file`
+    # put in front of it: that text goes to the model as it is.
     mention_context = ""
+    attached = getattr(getattr(self, "args", None), "attached_text", None)
+    if not (isinstance(attached, str) and prompt.startswith(attached)):
+        attached = ""
+    own_text = prompt[len(attached):]
     try:
         from praisonaiagents.tools.mentions import MentionsParser
         parser = MentionsParser(workspace_path=os.getcwd())
-        if parser.has_mentions(prompt):
-            mention_context, prompt = parser.process(prompt)
+        if parser.has_mentions(own_text):
+            mention_context, own_text = parser.process(own_text)
+            prompt = f"{attached}\n\n{own_text}" if attached else own_text
             if mention_context:
                 print("[bold cyan]Processing @mentions...[/bold cyan]")
     except ImportError:

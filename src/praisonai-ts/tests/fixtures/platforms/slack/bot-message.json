@@ -1,0 +1,37 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/message/bot_message",
+    "https://docs.slack.dev/apis/events-api/#callback-field"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "subtype": "bot_message",
+    "ts": "1766700008.000010",
+    "text": "<@U0LAN0Z89> Pushing is the answer",
+    "bot_id": "B0BB12033",
+    "username": "example-ci",
+    "icons": {},
+    "channel": "C123ABC456",
+    "event_ts": "1766700008.000010",
+    "channel_type": "channel"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC008",
+  "event_time": 1766700008,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC008"
+}

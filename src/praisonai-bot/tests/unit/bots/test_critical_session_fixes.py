@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -301,3 +303,128 @@ async def test_follow_up_stays_pending_when_another_run_owns_the_slot(mode, tmp_
     await real_finish("u", competing["generation"])
     assert await run_control._resume_pending("u") == "follow-up"
     assert await run_control._resume_pending("u") is None
+
+
+class _BusyAgent:
+    """Its first turn works until it is released or cancelled."""
+
+    name = "a"
+
+    def __init__(self, protected=False):
+        self.chat_history, self.prompts = [], []
+        self.interrupt_controller = None
+        self.protected, self.cancelled = protected, False
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def chat(self, prompt, cancel_token=None):
+        from praisonaiagents.agent.interrupt import protect_turn
+
+        self.prompts.append(prompt)
+        if len(self.prompts) == 1:
+            # The core opens this window for a subagent run and for a compaction.
+            with protect_turn(self.interrupt_controller if self.protected else None):
+                self.started.set()
+                deadline = time.monotonic() + 10
+                while (not cancel_token.is_set() and not self.release.wait(0.005)
+                       and time.monotonic() < deadline):
+                    pass
+                self.cancelled = cancel_token.is_set()
+        return f"re: {prompt}"
+
+
+async def _two_messages(
+    tmp_path, agent, mode="interrupt", user="5", chat="A", message_id="10", text="second"
+):
+    """Send a second message while the first turn works. Returns both outcomes and the history."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    session = BotSessionManager(
+        platform="discord", ingress_journal=InboundJournal(path=tmp_path / "ingress.sqlite"))
+    session._busy_mode = mode
+    turns = [asyncio.create_task(
+        session.chat(agent, "5", "first", chat_id="A", message_id="9"))]
+    try:
+        assert await asyncio.to_thread(agent.started.wait, 10)
+        turns.append(asyncio.create_task(
+            session.chat(agent, user, text, chat_id=chat, message_id=message_id)))
+        await asyncio.sleep(0.1)
+    finally:
+        agent.release.set()
+    outcomes = await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), 10)
+    assert session._run_origins == {} and session.get_active_runs() == []
+    assert agent.interrupt_controller is None  # as before the turns
+    return *outcomes, session._load_history("5")
+
+
+@pytest.mark.asyncio
+async def test_interrupt_mode_cancels_the_turn_of_the_same_sender_and_chat(tmp_path):
+    agent = _BusyAgent()
+    first, second, history = await _two_messages(tmp_path, agent)
+    assert agent.cancelled
+    assert isinstance(first, InterruptedError)
+    assert second == "re: second"
+    # The second message may only make sense with the first one.
+    assert [m["role"] for m in history] == ["user", "assistant"]
+    assert history[0]["content"] == "first" and "Tools may already have run" in history[1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    {"mode": "queue"},
+    {"user": "6"},
+    {"chat": "B"},
+    {"message_id": ""},  # a scheduled call
+    {"message_id": "9"},  # the first message, delivered again
+    {"message_id": "8"},  # an earlier message, held back by its debounce window
+    {"text": "yes"},  # may answer an approval request of the turn
+    {"text": '[In reply to: "Approve?"]\nNo'},
+    {"protected": True},
+], ids=["default", "other-user", "other-chat", "no-id", "repeated-id", "earlier-id",
+        "approval", "quoted-approval", "protected"])
+async def test_a_running_turn_is_not_cancelled(tmp_path, case):
+    case = dict(case)
+    agent = _BusyAgent(protected=case.pop("protected", False))
+    first, second, history = await _two_messages(tmp_path, agent, **case)
+    assert not agent.cancelled
+    assert first == "re: first" and history == []  # this agent records nothing itself
+    assert second == ("" if case.get("message_id") == "9" else f"re: {case.get('text', 'second')}")
+
+
+@pytest.mark.parametrize("message_id,than,later", [
+    ("10", "9", True), ("9", "10", False), ("9", "9", False),
+    ("1766700000.000200", "1766700000.000100", True),  # Slack
+    ("wamid.B", "wamid.A", True), ("wamid.A", "wamid.A", False),  # WhatsApp
+    ("10", "", True),  # the running turn is a scheduled one
+])
+def test_only_a_later_message_supersedes(message_id, than, later):
+    from praisonai_bot.bots._session import _is_later_message
+
+    assert _is_later_message(message_id, than) is later
+
+
+@pytest.mark.parametrize("busy_mode,used,warnings", [
+    ("queue", "queue", 0), ("interrupt", "interrupt", 0), ("steer", "queue", 1), ("soon", "queue", 1),
+])
+def test_session_manager_takes_the_busy_mode(busy_mode, used, warnings, tmp_path, monkeypatch, caplog):
+    from praisonai_bot.bots._session import build_session_manager
+    from praisonaiagents.bots import BotConfig
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    session = build_session_manager(BotConfig(token="t", busy_mode=busy_mode), "discord")
+    assert session._busy_mode == used
+    assert caplog.text.count("busy_mode") == warnings
+
+
+def test_events_without_a_chat_or_a_sender_never_cancel():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    session, run = BotSessionManager(), MagicMock(spec=["request"])
+    session._busy_mode = "interrupt"
+    for user, chat in (("webhook:/x", ""), ("unknown", "A")):
+        session._run_origins[id(run)] = (run, user, chat)
+        assert session.supersede_run(user, chat) is False
+    run.request.assert_not_called()
+    session._run_origins[id(run)] = (run, "5", "A")
+    assert session.supersede_run("5", "A", "10", "stop") is True
+    run.request.assert_called_once_with("user_new_message")

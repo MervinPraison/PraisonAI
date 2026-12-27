@@ -121,7 +121,8 @@ class AgentOS:
                 ``{key: {"name": "crm", "agents": ["support"]}}``. ``agents``,
                 ``teams`` and ``flows`` are optional; without any of them the key
                 reaches everything, with one the kinds left out are closed. What
-                an allowed agent, team or flow calls itself is not limited. The
+                an allowed agent, team or flow calls itself is not limited, nor
+                are routes that you add to ``get_app()`` yourself. The chat
                 sessions of a named key are stored as ``<name>:<session_id>``.
             **kwargs: Additional configuration passed to AgentOSConfig
         """

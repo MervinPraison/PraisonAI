@@ -1,0 +1,66 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/app_mention",
+    "https://docs.slack.dev/apis/events-api/#callback-field",
+    "https://docs.slack.dev/reference/block-kit/blocks/rich-text-block"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "app_mention",
+    "user": "U123ABC456",
+    "ts": "1766700001.000016",
+    "client_msg_id": "00000000-0000-4000-8000-000000000001",
+    "text": "<@U0LAN0Z89> is a &lt; b in <https://example.com/a?x=1&amp;y=2|this page>?",
+    "team": "T123ABC456",
+    "blocks": [
+      {
+        "type": "rich_text",
+        "block_id": "b0",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "user",
+                "user_id": "U0LAN0Z89"
+              },
+              {
+                "type": "text",
+                "text": " is a < b in "
+              },
+              {
+                "type": "link",
+                "url": "https://example.com/a?x=1&y=2",
+                "text": "this page"
+              },
+              {
+                "type": "text",
+                "text": "?"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "channel": "C123ABC456",
+    "event_ts": "1766700001.000016"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC001",
+  "event_time": 1766700001,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC001"
+}

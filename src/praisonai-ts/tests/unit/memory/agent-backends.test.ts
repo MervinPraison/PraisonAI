@@ -17,6 +17,7 @@ import { MemorySource } from '../../../src/memory/source';
 import { Logger } from '../../../src/utils/logger';
 import { mockModel } from '../../../src/testing';
 import { startChromaServer } from '../../helpers/chroma-server';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const FACT = 'I am allergic to peanuts';
 const QUESTION = 'Which foods should I avoid because of my allergies?';
@@ -37,7 +38,7 @@ describe('Agent memory backends', () => {
   afterEach(() => {
     for (const [name, value] of Object.entries({ REDIS_URL, DATABASE_URL })) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     process.chdir(cwd);
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeFolder(dir);
     warn.mockRestore();
     always.mockRestore();
   });
@@ -184,7 +185,7 @@ describe('Agent memory backends', () => {
         urls.push(url);
         return { isOpen: true, on() {}, ref() {}, unref() {}, connect: async () => undefined, sendCommand: async ([name, ...args]: string[]) => commands[name](...args) };
       },
-    }), { virtual: true });
+    }));
     process.env.REDIS_URL = 'redis://localhost:1/0';
     try {
       const memory = (userId: string) => ({ backend: 'redis', userId });
@@ -199,7 +200,6 @@ describe('Agent memory backends', () => {
     }
   });
 
-  // With the packages `redis` and `pg` installed.
   for (const [backend, url] of [['redis', process.env.PRAISONAI_TEST_REDIS_URL], ['postgres', process.env.PRAISONAI_TEST_POSTGRES_URL]]) {
     (url ? it : it.skip)(`recalls from a real ${backend} server`, async () => {
       process.env.REDIS_URL = process.env.DATABASE_URL = url;

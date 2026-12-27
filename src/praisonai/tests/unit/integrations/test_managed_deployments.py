@@ -164,6 +164,13 @@ def test_null_schedule_and_budget(client):
     assert found["budget"] is None
 
 
+def test_budget_of_an_sdk_without_a_budget_type(client):
+    """SDK 0.109 to 0.120 returns the unknown field as a plain dict."""
+    budget = {"type": "limit", "max_list_cost": {"amount": "2000", "currency": "USD"}}
+    client.beta.deployments.retrieve.return_value = _deployment(budget=budget)
+    assert DeploymentManager(client).retrieve("dep_1")["budget"] == budget
+
+
 def test_archived_state_is_kept_beside_the_active_status(client):
     client.beta.deployments.archive.return_value = _deployment(archived_at=NEXT)
     archived = DeploymentManager(client).archive("dep_1")

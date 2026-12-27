@@ -165,7 +165,7 @@ async function providersCommand(args: string[], options: LLMOptions, outputForma
       await pretty.dim('  Example: export OPENAI_API_KEY=sk-...');
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to list providers');
+    await handleError(error, outputFormat, 'Failed to list providers');
   }
 }
 
@@ -387,7 +387,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
     }
     if (!allPassed) process.exitCode = LLM_EXIT_CODES.GENERAL_ERROR;
   } catch (error) {
-    handleError(error, outputFormat, `Failed to validate provider '${providerId}'`);
+    await handleError(error, outputFormat, `Failed to validate provider '${providerId}'`);
   }
 }
 
@@ -486,7 +486,7 @@ async function runCommand(args: string[], options: LLMOptions, outputFormat: str
       }
     }
   } catch (error) {
-    handleError(error, outputFormat, `Failed to run prompt with model '${modelString}'`);
+    await handleError(error, outputFormat, `Failed to run prompt with model '${modelString}'`);
   }
 }
 
@@ -527,7 +527,7 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
       await pretty.info('Usage: praisonai-ts llm run "prompt" --model provider/model');
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to list models');
+    await handleError(error, outputFormat, 'Failed to list models');
   }
 }
 
@@ -583,7 +583,7 @@ async function configCommand(args: string[], options: LLMOptions, outputFormat: 
       }
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to show config');
+    await handleError(error, outputFormat, 'Failed to show config');
   }
 }
 
@@ -654,7 +654,7 @@ async function traceCommand(args: string[], options: LLMOptions, outputFormat: s
       await pretty.dim('Use --verbose for session ID.');
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to run trace demo');
+    await handleError(error, outputFormat, 'Failed to run trace demo');
   }
 }
 
@@ -705,7 +705,7 @@ async function toolsCommand(args: string[], options: LLMOptions, outputFormat: s
       }));
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to run tools demo');
+    await handleError(error, outputFormat, 'Failed to run tools demo');
   }
 }
 
@@ -777,7 +777,7 @@ async function jsonCommand(args: string[], options: LLMOptions, outputFormat: st
       }));
     }
   } catch (error) {
-    handleError(error, outputFormat, 'Failed to run JSON demo');
+    await handleError(error, outputFormat, 'Failed to run JSON demo');
   }
 }
 

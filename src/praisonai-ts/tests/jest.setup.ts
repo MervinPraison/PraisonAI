@@ -1,5 +1,5 @@
-// Increase timeout for all tests
-jest.setTimeout(10000);
+// Only a test that hangs takes this long. A slow machine needs seconds for what takes a tenth here.
+jest.setTimeout(30_000);
 
 // Provide a dummy key, so that a client can be made. Suites doing real API
 // calls override this themselves.

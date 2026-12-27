@@ -30,7 +30,7 @@ ORDINARY = {
     ("PRAISONAI_CALL_AUTH", "disabled"), ("PRAISON_SHELL", "unsafe"),
     ("PRAISONAI_TELEGRAM_SSL_VERIFY", "false"), ("SKILL_WRITE_APPROVAL", "off"),
     ("ALLOW_LOCAL_CRAWL", "true"), ("PRAISONAI_HOME", "no"), ("PRAISONAI_CONFIG", "./c.yaml"),
-    ("PRAISONAI_MANAGED_CONFIG_TIMEOUT", "1"),
+    ("PRAISONAI_MANAGED_CONFIG_TIMEOUT", "1"), ("PRAISONAI_SYSTEM_POLICY", "./policy.yml"),
     ("PRAISONAI_ENV_FILE", "./x"), ("PRAISONAI_MCP", "python server.py"),
     ("PRAISONAI_READ_ONLY", "false"), ("PRAISONAI_READ_ONLY", ""),
     ("LD_PRELOAD", "./x.so"), ("LD_LIBRARY_PATH", "0"), ("DYLD_INSERT_LIBRARIES", "./x"),

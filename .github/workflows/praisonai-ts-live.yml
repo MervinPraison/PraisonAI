@@ -1,0 +1,67 @@
+# Does the JavaScript SDK on main still work with the real OpenAI, Claude and Gemini?
+#
+# Somebody starts it by hand, before a release for example. It costs money: a few
+# cents, and $0.25 at most for one run (tests/live/spending.ts stops it there).
+# "Re-run jobs" is a new run with a new $0.25. Never add a trigger for pull
+# requests, pushes or a schedule here: the keys are real.
+name: praisonai-ts live tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: 'Provider to ask'
+        required: true
+        default: all
+        type: choice
+        options: [all, openai, anthropic, google]
+      confirm_costs:
+        description: 'I understand that this asks real models and costs money ($0.25 at most)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# One run at a time, and none is stopped halfway by the next.
+concurrency:
+  group: praisonai-ts-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    name: live tests
+    if: ${{ inputs.confirm_costs && github.repository == 'MervinPraison/PraisonAI' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src/praisonai-ts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+      # Without install scripts, and before any key is there.
+      - name: Install
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+      # Tests that are broken show here, for nothing. Its table is left out of the summary.
+      - name: Try the tests against local stand-ins
+        run: env -u GITHUB_STEP_SUMMARY npm run test:live:stand-in
+        env:
+          PRAISONAI_PARITY_SILENT: '1'
+      # Writes the summary of the job. Red when a test fails, when the limit is
+      # reached, and when the key of a chosen provider is missing.
+      - name: Ask the real providers
+        timeout-minutes: 11
+        run: npm run test:live
+        env:
+          PRAISONAI_PARITY_SILENT: '1'
+          LIVE_TEST_PROVIDER: ${{ inputs.provider }}
+          LIVE_TEST_REQUIRE_KEYS: '1'
+          OPENAI_API_KEY: ${{ contains(fromJSON('["all", "openai"]'), inputs.provider) && secrets.OPENAI_API_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ contains(fromJSON('["all", "anthropic"]'), inputs.provider) && secrets.ANTHROPIC_API_KEY || '' }}
+          GOOGLE_API_KEY: ${{ contains(fromJSON('["all", "google"]'), inputs.provider) && (secrets.GOOGLE_API_KEY || secrets.GEMINI_API_KEY) || '' }}

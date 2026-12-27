@@ -1,3 +1,4 @@
+import { callAndForget } from '../utils/callback';
 import { getDefaultStore, type ScheduleJob, type ScheduleStore } from './store';
 
 export interface ScheduleLoopOptions {
@@ -38,7 +39,7 @@ export class ScheduleLoop {
   start(): void {
     if (this.timer) return;
     const tick = () => this.fireDue().catch((error) => this.report(error));
-    this.timer = setInterval(tick, this.tickMs);
+    this.timer = setInterval(() => void tick(), this.tickMs);
     void tick();
   }
 
@@ -74,7 +75,8 @@ export class ScheduleLoop {
 
   private report(error: unknown, job?: ScheduleJob): void {
     const failure = error instanceof Error ? error : new Error(String(error));
-    if (this.options.onError) this.options.onError(failure, job);
+    const { onError } = this.options;
+    if (onError) callAndForget(() => onError(failure, job), (reason) => console.error('[ScheduleLoop] onError failed:', reason));
     else console.error(`[ScheduleLoop]${job ? ` ${job.name}` : ''}: ${failure.message}`);
   }
 }

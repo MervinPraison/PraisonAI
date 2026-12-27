@@ -3,13 +3,37 @@
  * the commands for real; E2B and Modal stand in for the vendors' packages.
  */
 import { spawnSync } from 'child_process';
+import { mkdtempSync, realpathSync } from 'fs';
 import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Agent } from '../../../src';
 import { ComputeToolPlace, DockerCompute, LocalCompute, registerComputeProvider } from '../../../src/compute';
 import { DaytonaCompute } from '../../../src/compute/daytona';
 import { E2BCompute } from '../../../src/compute/e2b';
 import { ModalCompute } from '../../../src/compute/modal';
+import { writeTimeoutCommand } from '../../helpers/linux-timeout';
+import { removeFolder } from '../../helpers/remove-folder';
+
+/**
+ * A cloud sandbox is a Linux computer. Its commands run here, on the computer of
+ * the test: not on Windows, which has neither /bin/sh nor /tmp.
+ */
+const itOnUnix = process.platform === 'win32' ? it.skip : it;
+
+const path = process.env.PATH;
+let programs: string;
+beforeAll(() => {
+  programs = mkdtempSync(join(tmpdir(), 'sandbox-programs-'));
+  if (process.platform !== 'darwin') return;
+  writeTimeoutCommand(programs);
+  process.env.PATH = `${programs}:${path}`;
+});
+afterAll(() => {
+  process.env.PATH = path;
+  removeFolder(programs);
+});
 
 const shell = (command: string, o: { cwd?: string; env?: Record<string, string>; timeoutMs?: number } = {}) => {
   const r = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', cwd: o.cwd, env: { PATH: process.env.PATH, ...o.env } as any, timeout: o.timeoutMs });
@@ -94,7 +118,7 @@ describe('Daytona', () => {
 
   const make = () => new DaytonaCompute({ apiKey: 'dt-key', apiUrl: `${base}/api` });
 
-  it('starts a sandbox, runs commands in it and deletes it', async () => {
+  itOnUnix('starts a sandbox, runs commands in it and deletes it', async () => {
     const daytona = make();
     const { id } = await daytona.provision({ image: 'python:3.12-slim', memoryMb: 2048, cpu: 2, env: { WHO: 'you there' }, idleTimeoutS: 600 });
     expect(requests[0]).toMatchObject({
@@ -109,7 +133,7 @@ describe('Daytona', () => {
     await expect(daytona.execute(id, 'true')).rejects.toThrow(/No such daytona sandbox/);
   });
 
-  it('asks for the command address when the sandbox does not carry it', async () => {
+  itOnUnix('asks for the command address when the sandbox does not carry it', async () => {
     proxy = undefined;
     const daytona = make();
     const { id } = await daytona.provision();
@@ -130,7 +154,7 @@ describe('Daytona', () => {
     expect(JSON.stringify(strict)).not.toContain('dt-key');
   });
 
-  it('runs an agent\'s code and tools there', async () => {
+  itOnUnix('runs an agent\'s code and tools there', async () => {
     registerComputeProvider('daytona-test', make);
     const agent = new Agent({ instructions: 'x', verbose: false, sandbox: 'daytona-test' });
     expect(await agent.executeCode('print(6 * 7)')).toMatchObject({ success: true, stdout: '42\n' });
@@ -142,7 +166,7 @@ describe('Daytona', () => {
 });
 
 describe('E2B', () => {
-  it('uses the image as a template name and treats a failed command as an answer', async () => {
+  itOnUnix('uses the image as a template name and treats a failed command as an answer', async () => {
     const e2b = new E2BCompute({ apiKey: 'e2b-key' });
     const { id } = await e2b.provision({ image: 'my-template', env: { A: '1' }, networking: { type: 'none' } });
     expect(e2bCalls[0]).toEqual(['create', 'my-template', { apiKey: 'e2b-key', timeoutMs: 300_000, envs: { A: '1' }, allowInternetAccess: false }]);
@@ -167,7 +191,7 @@ describe('E2B', () => {
   });
 });
 
-it('Modal: runs commands with the time limit inside the sandbox', async () => {
+itOnUnix('Modal: runs commands with the time limit inside the sandbox', async () => {
   const modal = new ModalCompute({ tokenId: 'ak-1', tokenSecret: 'as-1' });
   const { id } = await modal.provision({ memoryMb: 256, workdir: '/tmp' });
   expect(modalCalls).toEqual([
@@ -175,7 +199,7 @@ it('Modal: runs commands with the time limit inside the sandbox', async () => {
     ['app', 'praisonai-compute', { createIfMissing: true }],
     ['create', 'python:3.12-slim', { timeoutMs: 300_000, memoryMiB: 256 }],
   ]);
-  expect(await modal.execute(id, 'pwd; echo e >&2; exit 2')).toMatchObject({ stdout: '/tmp\n', stderr: 'e\n', exitCode: 2 });
+  expect(await modal.execute(id, 'pwd; echo e >&2; exit 2')).toMatchObject({ stdout: `${realpathSync('/tmp')}\n`, stderr: 'e\n', exitCode: 2 });
   expect(await modal.execute(id, 'sleep 5', { timeoutSeconds: 0.2 })).toMatchObject({ exitCode: null, timedOut: true });
   await modal.shutdown(id);
   expect(modalCalls.at(-1)).toEqual(['terminate']);
@@ -195,14 +219,14 @@ it('a limit that cannot be enforced is refused, not ignored', async () => {
 
 it('a failed setup command ends the instance', async () => {
   const local = new LocalCompute();
-  await expect(local.provision({ setup: ['echo missing tool >&2; exit 9'] })).rejects.toThrow(/missing tool/);
+  await expect(local.provision({ setup: [`node -e "console.error('missing tool'); process.exit(9)"`] })).rejects.toThrow(/missing tool/);
   expect((await local.listInstances())[0].status).toBe('stopped');
 });
 
 it('Docker: limits reach `docker run`', async () => {
   const docker: any = new DockerCompute();
   const commands: string[] = [];
-  docker.runOnHost = async (command: string) => { commands.push(command); return { stdout: 'c1\n', stderr: '', exitCode: 0, timedOut: false, durationMs: 1 }; };
+  docker.runOnHost = async (args: string[]) => { commands.push(args.join(' ')); return { stdout: 'c1\n', stderr: '', exitCode: 0, timedOut: false, durationMs: 1 }; };
   await docker.provision({ cpu: 1, memoryMb: 512, networking: { type: 'none' }, options: { pidsLimit: 128 } });
   expect(commands[0]).toContain('--cpus 1 --memory 512m --network none --pids-limit 128');
   await docker.shutdown('c1');

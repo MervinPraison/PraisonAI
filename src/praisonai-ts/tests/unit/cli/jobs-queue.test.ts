@@ -6,6 +6,7 @@ import { createFileJobStorage, createJobQueue, type JobQueue } from '../../../sr
 import { createScheduler } from '../../../src/cli/features/scheduler';
 import { startModelServer } from '../../helpers/http-model-server';
 import { runCli } from '../../helpers/run-cli';
+import { until } from '../../helpers/wait';
 
 const saved = { ...process.env };
 let dir: string;
@@ -20,9 +21,6 @@ afterEach(() => {
   process.env = { ...saved };
   fs.rmSync(dir, { recursive: true, force: true });
 });
-const until = async (done: () => unknown) => {
-  for (let i = 0; i < 300 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-};
 const queues: JobQueue[] = [];
 const queueOn = (config = {}) => {
   const queue = createJobQueue({ storage: createFileJobStorage(file), retryDelay: 1, ...config });
@@ -109,7 +107,8 @@ it('a task that fails uses up maxRuns too', async () => {
   const said = jest.spyOn(console, 'error').mockImplementation(() => undefined);
   scheduler.add({ name: 'a', interval: 1, maxRuns: 2, task: async () => { runs++; throw new Error('no'); }, onError: () => { throw new Error('handler'); } } as any);
   scheduler.start();
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await until(() => runs === 2);
+  await new Promise((resolve) => setTimeout(resolve, 50)); // a third would come at once
   scheduler.stop();
   said.mockRestore();
   expect(runs).toBe(2);

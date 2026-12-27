@@ -360,7 +360,11 @@ class DeploymentManager:
 
     @staticmethod
     def _pick(source: Any, *names: str) -> Optional[Dict[str, Any]]:
-        return None if source is None else {n: getattr(source, n, None) for n in names}
+        if source is None:
+            return None
+        if isinstance(source, dict):  # a field that this SDK version has no type for
+            return {n: source.get(n) for n in names}
+        return {n: getattr(source, n, None) for n in names}
 
     @classmethod
     def _to_dict(cls, deployment: Any) -> Dict[str, Any]:

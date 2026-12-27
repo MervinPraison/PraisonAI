@@ -10,6 +10,7 @@ import { WebSocketGateway } from '../../../src/gateway/server';
 import { PairingStore } from '../../../src/bots/pairing';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startPlatformApi } from '../../helpers/platform-api';
+import { until } from '../../helpers/wait';
 
 let model: ModelServer;
 let gateway: WebSocketGateway;
@@ -20,12 +21,6 @@ const connect = async (options: any = {}) => {
   clients.push(client);
   await client.connect();
   return client;
-};
-const until = async (done: () => unknown) => {
-  for (const end = Date.now() + 3000; !done();) {
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
 };
 /** What a client that is not ours sees. */
 const raw = (url: string, options: any, ...frames: unknown[]) => new Promise<{ frames: any[]; code: number }>((resolve) => {

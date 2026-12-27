@@ -1,10 +1,10 @@
 /**
  * Knowledge Base Example - RAG with agents
  * 
- * Run: npx ts-node examples/features/knowledge.ts
+ * Run: npx tsx examples/features/knowledge.ts
  */
 
-import { Agent, BaseKnowledgeBase, type Knowledge } from '../../src';
+import { Agent, BaseKnowledgeBase } from 'praisonai';
 
 async function main() {
   // Create knowledge base
@@ -43,13 +43,13 @@ async function main() {
   console.log("=== Searching Knowledge Base ===");
   const results = kb.searchKnowledge("agent");
   console.log("Found", results.length, "relevant entries");
-  results.forEach((r: Knowledge, i: number) => {
+  results.forEach((r, i) => {
     console.log(`\n[${i + 1}] ID: ${r.id}`);
     console.log(String(r.content).substring(0, 100) + "...");
   });
 
   // Create agent that uses knowledge
-  const knowledgeContext = results.map((r: Knowledge) => r.content).join('\n\n');
+  const knowledgeContext = results.map((r) => r.content).join('\n\n');
   const agent = new Agent({
     instructions: `You are a helpful assistant. Use the following knowledge to answer questions:
     

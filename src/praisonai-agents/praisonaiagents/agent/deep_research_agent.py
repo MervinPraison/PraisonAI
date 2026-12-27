@@ -148,6 +148,11 @@ class Provider(Enum):
     GEMINI = "gemini"
     LITELLM = "litellm"
 
+
+_GEMINI_START_EVENTS = ("interaction.start", "interaction.created")
+_GEMINI_DELTA_EVENTS = ("content.delta", "step.delta")
+_GEMINI_COMPLETE_EVENTS = ("interaction.complete", "interaction.completed")
+
 class DeepResearchAgent:
     """
     Agent for performing deep research using multiple provider APIs.
@@ -479,6 +484,19 @@ You are a professional research analyst. When conducting research:
             raw_response=response
         )
     
+    def _gemini_text_from_interaction(self, interaction: Any) -> str:
+        """Read report text from google-genai 2.x interactions."""
+        text = getattr(interaction, "output_text", None)
+        if isinstance(text, str) and text:
+            return text
+        parts = []
+        for step in getattr(interaction, "steps", None) or []:
+            if getattr(step, "type", None) == "model_output":
+                for part in getattr(step, "content", None) or []:
+                    if isinstance(getattr(part, "text", None), str):
+                        parts.append(part.text)
+        return "".join(parts)
+
     def _parse_gemini_response(
         self, 
         interaction: Any, 
@@ -515,6 +533,8 @@ You are a professional research analyst. When conducting research:
                     report = content.text
                 else:
                     report = str(content)
+        if not report:
+            report = self._gemini_text_from_interaction(interaction)
         
         # Path 2: Direct result attribute
         if not report and hasattr(interaction, 'result'):
@@ -792,6 +812,21 @@ You are a professional research analyst. When conducting research:
         
         return self._parse_litellm_response(response)
     
+    def _gemini_create_params(self, query: str, instructions: Optional[str] = None,
+                              model: Optional[str] = None, file_search: bool = False,
+                              file_search_stores: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Build the Interactions API request shared by sync and async paths."""
+        system = instructions or self.instructions
+        params: Dict[str, Any] = {
+            "input": f"{system}\n\n{query}" if system else query,
+            "agent": model or self.model,
+            "background": True,
+        }
+        tools = self._build_gemini_tools(file_search=file_search, file_search_stores=file_search_stores)
+        if tools:
+            params["tools"] = tools
+        return params
+
     def _research_gemini(
         self,
         query: str,
@@ -802,27 +837,7 @@ You are a professional research analyst. When conducting research:
         stream: bool = False,
     ) -> DeepResearchResponse:
         """Perform research using Gemini Deep Research API (Interactions API)."""
-        # Build input with instructions
-        input_text = query
-        if instructions or self.instructions:
-            system_instructions = instructions or self.instructions
-            input_text = f"{system_instructions}\n\n{query}"
-        
-        tools = self._build_gemini_tools(
-            file_search=file_search,
-            file_search_stores=file_search_stores
-        )
-        
-        # Create interaction with background=True (required for Deep Research)
-        create_params = {
-            "input": input_text,
-            "agent": model or self.model,
-            "background": True,
-        }
-        
-        if tools:
-            create_params["tools"] = tools
-        
+        create_params = self._gemini_create_params(query, instructions, model, file_search, file_search_stores)
         # Use streaming for real-time progress updates
         if stream:
             return self._research_gemini_streaming(create_params)
@@ -866,8 +881,7 @@ You are a professional research analyst. When conducting research:
         instructions: Optional[str] = None,
         model: Optional[str] = None,
         file_search: bool = False,
-        file_search_stores: Optional[List[Dict[str, Any]]] = None,
-        grounding_file_prompt: Optional[str] = None,
+        file_search_stores: Optional[List[str]] = None,
     ) -> DeepResearchResponse:
         """
         Async version of _research_gemini with non-blocking polling.
@@ -882,23 +896,7 @@ You are a professional research analyst. When conducting research:
         if not self.gemini_client:
             raise RuntimeError("Gemini client is required for Deep Research")
         
-        create_params = {
-            "query": query,
-            "file_search": file_search,
-        }
-        
-        if instructions:
-            create_params["instructions"] = instructions
-        
-        if model:
-            create_params["model"] = model
-        
-        if file_search_stores:
-            create_params["file_search_stores"] = file_search_stores
-        
-        if grounding_file_prompt:
-            create_params["grounding_file_prompt"] = grounding_file_prompt
-        
+        create_params = self._gemini_create_params(query, instructions, model, file_search, file_search_stores)
         interaction = await asyncio.to_thread(
             self.gemini_client.interactions.create, **create_params
         )
@@ -970,8 +968,9 @@ You are a professional research analyst. When conducting research:
             stream = self.gemini_client.interactions.create(**create_params)
             
             for chunk in stream:
+                event_type = getattr(chunk, 'event_type', None)
                 # Capture interaction ID for reconnection
-                if chunk.event_type == "interaction.start":
+                if event_type in _GEMINI_START_EVENTS:
                     interaction_id = chunk.interaction.id
                     if self.verbose:
                         print(f"📋 Research started: {interaction_id}\n")
@@ -981,7 +980,7 @@ You are a professional research analyst. When conducting research:
                     last_event_id = chunk.event_id
                 
                 # Handle content deltas
-                if chunk.event_type == "content.delta":
+                if event_type in _GEMINI_DELTA_EVENTS:
                     delta = chunk.delta
                     if hasattr(delta, 'type'):
                         if delta.type == "text":
@@ -1003,7 +1002,7 @@ You are a professional research analyst. When conducting research:
                                     print(f"💭 {thought}", flush=True)
                 
                 # Check for completion
-                if chunk.event_type == "interaction.complete":
+                if event_type in _GEMINI_COMPLETE_EVENTS:
                     is_complete = True
                     if self.verbose:
                         print("\n\n" + "=" * 60)
@@ -1036,7 +1035,7 @@ You are a professional research analyst. When conducting research:
                             interaction_id=interaction_id
                         )
                 
-                elif chunk.event_type == "error":
+                elif event_type == "error":
                     error_msg = getattr(chunk, 'error', 'Unknown streaming error')
                     raise RuntimeError(f"Gemini streaming error: {error_msg}")
         
@@ -1081,7 +1080,7 @@ You are a professional research analyst. When conducting research:
                     if hasattr(chunk, 'event_id') and chunk.event_id:
                         last_event_id = chunk.event_id
                     
-                    if chunk.event_type == "content.delta":
+                    if getattr(chunk, 'event_type', None) in _GEMINI_DELTA_EVENTS:
                         delta = chunk.delta
                         if hasattr(delta, 'type'):
                             if delta.type == "text":
@@ -1098,7 +1097,7 @@ You are a professional research analyst. When conducting research:
                                     if self.verbose:
                                         print(f"💭 {thought}", flush=True)
                     
-                    if chunk.event_type == "interaction.complete":
+                    if getattr(chunk, 'event_type', None) in _GEMINI_COMPLETE_EVENTS:
                         if self.verbose:
                             print("\n\n✅ Research Complete (resumed)")
                         final_interaction = self.gemini_client.interactions.get(interaction_id)
@@ -1107,6 +1106,8 @@ You are a professional research analyst. When conducting research:
                             fallback_text=accumulated_text,
                             fallback_reasoning=reasoning_steps
                         )
+                # A resumed stream that ends cleanly without completion still used an attempt.
+                retry_count += 1
                 
             except Exception as e:
                 retry_count += 1
@@ -1390,7 +1391,8 @@ GUIDELINES:
                 input=f"{clarifying_prompt}\n\nUser query: {query}",
                 model=model or "gemini-3.8-flash"
             )
-            return interaction.outputs[-1].text if interaction.outputs else ""
+            text = interaction.outputs[-1].text if getattr(interaction, "outputs", None) else ""
+            return text or self._gemini_text_from_interaction(interaction)
         else:
             response = self.openai_client.responses.create(
                 model=model or "gpt-6-luna",
@@ -1434,7 +1436,8 @@ GUIDELINES:
                 input=f"{rewriting_prompt}\n\nUser query: {query}",
                 model=model or "gemini-3.8-flash"
             )
-            return interaction.outputs[-1].text if interaction.outputs else ""
+            text = interaction.outputs[-1].text if getattr(interaction, "outputs", None) else ""
+            return text or self._gemini_text_from_interaction(interaction)
         else:
             response = self.openai_client.responses.create(
                 model=model or "gpt-6-luna",

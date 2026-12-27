@@ -35,6 +35,21 @@ class TestDefaultCitationFormatter:
         assert citations[0].source == "paper.pdf"
         assert citations[0].score == 0.95
     
+    def test_citations_use_the_same_source_labels_as_context(self):
+        from praisonaiagents.knowledge.models import SearchResultItem
+        from praisonaiagents.rag.pipeline import DefaultCitationFormatter
+
+        item = SearchResultItem(text="paper", filename="paper.pdf", source="/docs/paper.pdf")
+        results = [
+            item,
+            {"text": "guide", "source": "docs/guide.md", "metadata": {"source": None}},
+            {"text": "notes", "filename": "raw.md", "metadata": {"filename": "notes.md"}},
+            {"text": "anonymous"},
+        ]
+        citations = DefaultCitationFormatter().format(results, start_id=3)
+        assert [c.source for c in citations] == ["paper.pdf", "docs/guide.md", "notes.md", "Source 6"]
+        assert item.metadata == {}
+
     def test_format_multiple_results(self):
         """Test formatting multiple results."""
         from praisonaiagents.rag.pipeline import DefaultCitationFormatter

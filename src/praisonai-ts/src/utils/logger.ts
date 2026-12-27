@@ -74,29 +74,44 @@ export interface LogFormatter {
     format(record: LogRecord): string;
 }
 
+/** Of objects that come more than once, so many are printed again: a net of objects has a huge number of paths. */
+const MAX_REPEATED = 1000;
+
 function circularReplacer() {
     const seen = new WeakSet();
-    return (key: string, value: any) => {
-        if (typeof value === 'object' && value !== null) {
-            if (seen.has(value)) {
-                return '[Circular]';
-            }
-            seen.add(value);
+    let repeated = 0;
+    /** The objects around the current value, outermost first, and what is printed for each. */
+    const around: { value: object; printed: object }[] = [];
+    return function (this: unknown, _key: string, value: any) {
+        if (typeof value !== 'object' || value === null) return value;
+        // `this` is the printed object that holds the value: those after it are complete.
+        while (around.length > 0 && around[around.length - 1].printed !== this) around.pop();
+        if (seen.has(value)) {
+            if (around.some((outer) => outer.value === value)) return '[Circular]';
+            if (++repeated > MAX_REPEATED) return '[Repeated]';
         }
+        seen.add(value);
+        let printed = value;
         // JSON.stringify(new Error('x')) is '{}': name, message and stack are not enumerable.
         if (value instanceof Error) {
             const { name, message, stack } = value;
-            return { ...value, name, message, stack };
+            printed = { ...value, name, message, stack };
         }
-        return value;
+        around.push({ value, printed });
+        return printed;
     };
 }
 
-function safeStringify(value: unknown, indent?: number): string {
+/** JSON of anything: circular data and errors as well. Never throws. @internal */
+export function safeStringify(value: unknown, indent?: number): string {
     try {
         return JSON.stringify(value, circularReplacer(), indent);
     } catch {
-        return String(value);
+        try {
+            return String(value);
+        } catch {
+            return '[cannot be printed]'; // no `toString`, or one that throws
+        }
     }
 }
 
@@ -284,18 +299,6 @@ export class Logger {
         return this._level;
     }
 
-    private static getCircularReplacer() {
-        return circularReplacer();
-    }
-
-    private static formatContext(context: any): string {
-        try {
-            return JSON.stringify(context, this.getCircularReplacer(), 2);
-        } catch (error) {
-            return String(context);
-        }
-    }
-
     /** The lowest level that is printed, in place of the environment variable `LOGLEVEL`. */
     static setLevel(level: 'debug' | 'info' | 'warn' | 'error'): void {
         this._level = LogLevel[level.toUpperCase() as keyof typeof LogLevel] ?? this.level;
@@ -412,42 +415,49 @@ export class Logger {
             return;
         }
 
-        if (this.formatter) {
-            const callSite = captureCallSite();
-            const errorFromContext =
-                context && typeof context === 'object' && (context as any).error instanceof Error
-                    ? (context as any).error
-                    : undefined;
-            const record: LogRecord = {
-                name: name ?? ROOT_LOGGER_NAME,
-                level: LEVEL_NAMES[level],
-                message,
-                timestamp: new Date(),
-                ...callSite,
-                error: errorFromContext,
-                context: context === undefined ? undefined : context,
-                extraData: extraData ?? undefined,
-            };
-            this.write(level, this.formatter.format(record));
-            return;
-        }
-
         const labelled = name ? `[${name}] ${message}` : message;
-        if (this.pretty) {
-            if (level === LogLevel.WARN) {
-                await (await prettyLogger()).warning(labelled, context);
-            } else if (level === LogLevel.ERROR) {
-                await (await prettyLogger()).error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
-            } else {
-                await (await prettyLogger()).info(labelled, context);
-            }
-            return;
-        }
-
-        this.write(
+        const plain = () => this.write(
             level,
-            `[${LEVEL_TAGS[level]}] ${labelled}${context ? '\nContext: ' + this.formatContext(context) : ''}`
+            `[${LEVEL_TAGS[level]}] ${labelled}${context ? '\nContext: ' + safeStringify(context, 2) : ''}`
         );
+        // Most callers do not wait for a line, and a rejection that nobody handles ends the program.
+        try {
+            if (this.formatter) {
+                const callSite = captureCallSite();
+                const errorFromContext =
+                    context && typeof context === 'object' && (context as any).error instanceof Error
+                        ? (context as any).error
+                        : undefined;
+                const record: LogRecord = {
+                    name: name ?? ROOT_LOGGER_NAME,
+                    level: LEVEL_NAMES[level],
+                    message,
+                    timestamp: new Date(),
+                    ...callSite,
+                    error: errorFromContext,
+                    context: context === undefined ? undefined : context,
+                    extraData: extraData ?? undefined,
+                };
+                this.write(level, this.formatter.format(record));
+                return;
+            }
+
+            if (this.pretty) {
+                if (level === LogLevel.WARN) {
+                    await (await prettyLogger()).warning(labelled, context);
+                } else if (level === LogLevel.ERROR) {
+                    await (await prettyLogger()).error(labelled, context);
+                } else {
+                    await (await prettyLogger()).info(labelled, context);
+                }
+                return;
+            }
+
+            plain();
+        } catch (error) {
+            plain();
+            console.error(`[ERROR] The line above could not be printed as asked: ${(error as Error)?.message ?? error}`);
+        }
     }
 
     private static write(level: LogLevel, line: string): void {

@@ -43,7 +43,7 @@ async function runChild({ serve }: CaseContext): Promise<Report> {
       const tooLong = setTimeout(() => {
         child.kill('SIGKILL');
         if (message) resolve({ ...message, exitedAt: Infinity, code: null });
-      }, 4000);
+      }, 50_000);
       child.on('message', (m) => (message = m));
       child.on('exit', (code) => {
         clearTimeout(tooLong);
@@ -59,7 +59,8 @@ async function runChild({ serve }: CaseContext): Promise<Report> {
 contractCase('A script ends by itself after its last run', async (context) => {
   const { code, exitedAt, finishedAt, refused } = await (report ??= runChild(context));
   expect({ code, refused }).toEqual({ code: 0, refused: [] });
-  expect(exitedAt - finishedAt).toBeLessThan(1000);
+  // Something left behind, as the time limit of its tool, would hold it for 20 seconds or more.
+  expect(exitedAt - finishedAt).toBeLessThan(10_000);
 });
 
 contractCase('No promise is left unhandled', async (context) => {

@@ -49,7 +49,8 @@ USER_CONFIG_LOCATION = frozenset({
     "XDG_CONFIG_HOME",  # also git's own config: $XDG_CONFIG_HOME/git/config
     "PRAISONAI_DESKTOP_HOME",  # settings, and the Python that the desktop engine runs with
     "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL",
-    "PRAISONAI_MANAGED_CONFIG_TIMEOUT"})
+    "PRAISONAI_MANAGED_CONFIG_TIMEOUT",
+    "PRAISONAI_SYSTEM_POLICY"})  # the operator's deny rules
 #: Variables that choose the code a child process loads, or the program to run. The first
 #: rows are the ones a YAML config may not set (``_BLOCKED_ENV_KEYS`` in praisonai-code).
 #: Its proxies, ``ENV`` and ``SHLVL`` are ordinary settings here.

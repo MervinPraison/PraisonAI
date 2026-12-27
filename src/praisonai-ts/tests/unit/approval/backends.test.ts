@@ -21,6 +21,7 @@ import {
   type ApprovalBackendRequest,
 } from '../../../src/approval/backends';
 import { ApprovalManager } from '../../../src/ai/tool-approval';
+import { until } from '../../helpers/wait';
 
 function request(overrides: Partial<ApprovalBackendRequest> = {}): ApprovalBackendRequest {
   return approvalRequest({
@@ -192,12 +193,14 @@ describe('ConsoleBackend', () => {
 
   it('asks one question after the other on the same input', async () => {
     const input = new PassThrough();
-    const backend = new ConsoleBackend({ input, output: new Writable({ write: (_c, _e, cb) => cb() }), colors: false });
+    let shown = '';
+    const asked = (times: number) => until(() => shown.split('[o] once').length > times);
+    const backend = new ConsoleBackend({ input, output: new Writable({ write: (c, _e, cb) => { shown += c; cb(); } }), colors: false });
     const both = [1, 2].map(() => backend.requestApproval(request()));
-    await new Promise((r) => setTimeout(r, 20));
+    await asked(1);
     input.write('y\n');
     await both[0];
-    await new Promise((r) => setTimeout(r, 20));
+    await asked(2);
     input.write('n\n');
     expect((await Promise.all(both)).map((d) => d.approved)).toEqual([true, false]);
   });

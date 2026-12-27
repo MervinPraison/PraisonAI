@@ -65,7 +65,7 @@ function nonPublic(): Net.BlockList {
   return blockList;
 }
 
-/** The IPv4 address inside a mapped, compatible, NAT64 or 6to4 IPv6 address. */
+/** The IPv4 address inside a mapped, translated, compatible, NAT64 or 6to4 IPv6 address. */
 function embeddedIPv4(address: string): string | undefined {
   // The URL parser writes every IPv6 address in one canonical, all-hex form.
   const [head, tail] = new URL(`http://[${address}]/`).hostname.slice(1, -1).split('::');
@@ -74,7 +74,7 @@ function embeddedIPv4(address: string): string | undefined {
   const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map((g) => parseInt(g, 16));
   const prefix = groups.slice(0, 6).map((g) => g.toString(16)).join(':');
   let pair: number[] | undefined;
-  if (['0:0:0:0:0:ffff', '0:0:0:0:0:0', '64:ff9b:0:0:0:0'].includes(prefix)) pair = groups.slice(6);
+  if (['0:0:0:0:0:ffff', '0:0:0:0:ffff:0', '0:0:0:0:0:0', '64:ff9b:0:0:0:0'].includes(prefix)) pair = groups.slice(6);
   else if (groups[0] === 0x2002) pair = groups.slice(1, 3);
   return pair && pair.map((g) => `${g >> 8}.${g & 255}`).join('.');
 }
@@ -128,23 +128,35 @@ function parseUrl(url: string, base?: URL): URL {
   return parsed;
 }
 
+/** Left out after a redirect to another origin, as `fetch` does. */
+const SAME_ORIGIN_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'host'];
+
 export interface SafeFetchOptions {
   signal?: AbortSignal;
+  /** Sent with the request. After a redirect to another scheme, host or port, credentials and `host` are left out. */
+  headers?: Record<string, string>;
   /** Fail when the body, packed or unpacked, is larger than this. */
   maxBytes?: number;
 }
 
-function request(url: URL, signal?: AbortSignal): Promise<Http.IncomingMessage> {
+/** An address as an error names it: without a user name and password. */
+const shown = (url: URL): string => url.href.replace(/^([a-z]+:\/\/)[^/@]*@/, '$1');
+
+function request(url: URL, headers: Headers, signal?: AbortSignal): Promise<Http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     const client = url.protocol === 'https:' ? https : http;
     const req = client.get(url, {
       lookup: checkedLookup,
       agent: false,
       signal,
-      headers: { accept: '*/*', 'accept-encoding': 'gzip, deflate, br', 'user-agent': 'praisonai' },
+      timeout: IDLE_TIMEOUT_MS,
+      headers: { accept: '*/*', 'accept-encoding': 'gzip, deflate, br', 'user-agent': 'praisonai', ...Object.fromEntries(headers) },
     }, resolve);
-    req.setTimeout(IDLE_TIMEOUT_MS, () => req.destroy(new Error(`Timed out loading ${url.href}`)));
-    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error(`Timed out loading ${shown(url)}`)));
+    // A host with several addresses fails with an error that has no text of its own.
+    req.on('error', (error: Error & { errors?: Error[] }) => reject(error.message ? error : error.errors?.[0] ?? error));
+    // An answer without a page, such as 101, gives neither a response nor an error.
+    req.on('close', () => reject(new Error(`No page at ${shown(url)}`)));
   });
 }
 
@@ -198,15 +210,20 @@ export async function safeFetch(
 ): Promise<Omit<SafeFetchResult, 'text'> & { body: Buffer }> {
   await loadUrlSafety();
   let current = parseUrl(url);
+  const headers = new Headers(options.headers);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const response = await request(current, options.signal);
+    const response = await request(current, headers, options.signal);
     const status = response.statusCode ?? 0;
     const contentType = response.headers['content-type'] ?? '';
     const location = response.headers.location;
     if (status >= 200 && status < 300) return { status, contentType, body: await readBody(response, options.maxBytes), url: current.href };
     response.destroy();
     if (![301, 302, 303, 307, 308].includes(status) || !location) return { status, contentType, body: Buffer.alloc(0), url: current.href };
-    current = parseUrl(location, current);
+    // Node reads a header as latin1. Most servers send UTF-8.
+    const utf8 = Buffer.from(location, 'latin1').toString();
+    const next = parseUrl(utf8.includes('\ufffd') ? location : utf8, current);
+    if (next.origin !== current.origin) for (const name of SAME_ORIGIN_HEADERS) headers.delete(name);
+    current = next;
   }
   throw new UnsafeURLError(`Too many redirects: ${url}`);
 }

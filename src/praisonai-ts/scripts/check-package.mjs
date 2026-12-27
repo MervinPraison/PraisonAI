@@ -6,6 +6,7 @@
  *   node scripts/check-package.mjs            # fails when over tests/runtimes/limits.json
  *   node scripts/check-package.mjs --write    # sets new limits, a little above what was measured
  *   node scripts/check-package.mjs --app DIR  # keeps the project in DIR (must not exist)
+ *   node scripts/check-package.mjs --no-limits  # shows the sizes, and never fails because of them
  *
  * Then, for another Node version: `node --test esm.mjs commonjs.cjs` in DIR.
  */
@@ -25,7 +26,10 @@ if (appArg > 0) mkdirSync(app);
 
 const run = (command, args, options = {}) =>
   execFileSync(command, args, { cwd: app, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...options });
-const npm = (args, options) => run(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, options);
+// Node does not start `npm.cmd` without a shell, so on Windows it runs the npm that came with it.
+const npm = (args, options) => (process.platform === 'win32'
+  ? run(process.execPath, [join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'), ...args], options)
+  : run('npm', args, options));
 
 function sizeOf(path) {
   const info = statSync(path);
@@ -101,7 +105,7 @@ try {
   const over = Object.keys(measured).filter((name) => !(measured[name] <= limits[name]));
   console.table(Object.fromEntries(Object.entries(measured).map(([name, value]) =>
     [name, { measured: value, limit: limits[name], ok: over.includes(name) ? 'NO' : 'yes' }])));
-  if (over.length > 0) {
+  if (over.length > 0 && !process.argv.includes('--no-limits')) {
     console.error(`Heavier than allowed: ${over.join(', ')}.`);
     console.error('Load or install less. If the growth is worth it, raise the limit in tests/runtimes/limits.json and say why.');
     process.exitCode = 1;

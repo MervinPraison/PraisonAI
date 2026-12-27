@@ -256,7 +256,7 @@ describe('MCP tools/list pagination', () => {
       finishReconnect();
       await client.disconnect();
     }
-  }, 2500);
+  });
 
   it('rejects pending WebSocket discovery and leaves the replacement open', async () => {
     jest.restoreAllMocks(); // the SDK's own client runs here
@@ -288,7 +288,7 @@ describe('MCP tools/list pagination', () => {
     expect(MockWebSocket.sockets[1].close).not.toHaveBeenCalled();
     expect(client.isConnected()).toBe(true);
     await client.disconnect();
-  }, 2500);
+  });
 
   it('stops when the server repeats a cursor', async () => {
     const request = jest.spyOn(Client.prototype, 'request')

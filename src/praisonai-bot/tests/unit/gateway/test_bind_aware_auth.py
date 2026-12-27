@@ -263,6 +263,14 @@ class TestDoctorGatewaySecretStrength:
         assert "known-weak" in captured.err
         assert captured.out == ""
 
+    def test_loopback_weak_token_fails_closed_with_a_tunnel(self, tmp_path, monkeypatch):
+        """``gateway start`` refuses it too: the tunnel makes the bind public (#8519)."""
+        err = self._check(
+            tmp_path, monkeypatch,
+            'gateway:\n  tunnel: ngrok\n  auth_token: "change-me"\n',
+        )
+        assert err is not None and "known-weak" in err
+
 
 class TestLoopbackAuthBypassDefault:
     """Test loopback auth bypass is permissive-by-default on loopback binds (#2945)."""

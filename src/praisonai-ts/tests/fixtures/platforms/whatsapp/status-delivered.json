@@ -1,0 +1,46 @@
+{
+  "$source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/status",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100000000000900",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550100001",
+              "phone_number_id": "100000000000001"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Ann Example"
+                },
+                "wa_id": "15550100123",
+                "user_id": "US.10000000000000000123"
+              }
+            ],
+            "statuses": [
+              {
+                "id": "wamid.MADEUPBYBOT1==",
+                "status": "delivered",
+                "timestamp": "1793610100",
+                "recipient_id": "15550100123",
+                "recipient_user_id": "US.10000000000000000123",
+                "pricing": {
+                  "billable": false,
+                  "pricing_model": "PMP",
+                  "type": "free_customer_service",
+                  "category": "service",
+                  "subtype": "free_tier"
+                }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

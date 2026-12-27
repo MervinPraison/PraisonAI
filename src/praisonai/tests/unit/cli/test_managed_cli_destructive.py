@@ -379,6 +379,38 @@ class TestDeployments:
         assert "five fields" in result.stdout
         assert mock_anthropic_client.mock_calls == []
 
+    @pytest.mark.parametrize("status, unsure", [(None, True), (500, True), (400, False)])
+    def test_create_without_a_clear_answer_warns_about_a_second_schedule(
+        self, cli_runner, mock_anthropic_client, status, unsure
+    ):
+        error = Exception("Request failed")
+        if status:
+            error.status_code = status
+        create = mock_anthropic_client.with_options.return_value.beta.deployments.create
+        create.side_effect = error
+        result = cli_runner.invoke(deployments_app, [*self.CREATE, "--cron", "0 20 * * 5"])
+        assert result.exit_code == 1
+        assert "Error creating deployment: Request failed" in result.stdout
+        assert ("may exist already" in result.stdout) is unsure
+        create.assert_called_once()
+
+    @pytest.mark.parametrize("limit, more", [("1", True), ("2", False)])
+    def test_list_says_when_the_page_is_full(self, cli_runner, mock_anthropic_client, limit, more):
+        mock_anthropic_client.beta.deployments.list.return_value = SimpleNamespace(
+            data=[_deployment()]
+        )
+        result = cli_runner.invoke(deployments_app, ["list", "--limit", limit])
+        assert result.exit_code == 0
+        assert ("There may be more" in result.stdout) is more
+
+    def test_get_names_the_error_that_paused_it(self, cli_runner, mock_anthropic_client):
+        mock_anthropic_client.beta.deployments.retrieve.return_value = _deployment(
+            status="paused",
+            paused_reason={"type": "error", "error": {"type": "environment_archived_error"}},
+        )
+        result = cli_runner.invoke(deployments_app, ["get", "dep_1"])
+        assert "Paused   : failed run (environment_archived_error)" in result.stdout
+
     def test_create_help_says_who_runs_the_schedule(self, cli_runner):
         result = cli_runner.invoke(deployments_app, ["create", "--help"])
         assert result.exit_code == 0
@@ -454,7 +486,7 @@ class TestDeployments:
         assert started.split()[:2] == ["drun_1", "sesn_1"]
         assert started.endswith("session started")
         assert failed.split()[:2] == ["drun_2", "-"]
-        assert failed.endswith("agent_archived")
+        assert failed.endswith("agent_archived: Gone")
         assert "completed" not in result.stdout
         mock_anthropic_client.beta.deployment_runs.list.assert_called_once_with(
             deployment_id="dep_1", limit=10

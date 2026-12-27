@@ -90,7 +90,7 @@ export class PostgresDbAdapter extends SqlServerAdapter {
     });
     // A connection that breaks while idle is replaced by the next query; without a listener it ends the process.
     pool.on('error', () => undefined);
-    const query = (sql: string, params: SqlValue[] = []) => {
+    const query = (sql: string, params: SqlValue[] = []): Promise<any> => {
       let position = 0;
       return pool.query(
         sql.replace(/\?/g, () => `$${++position}`),

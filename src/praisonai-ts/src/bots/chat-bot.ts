@@ -12,6 +12,7 @@ import type { Agent } from '../agent/simple';
 import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
 import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
@@ -28,6 +29,8 @@ export interface IncomingChatMessage {
   /** Thread or topic inside the chat. It is a conversation of its own. */
   threadId?: string;
   userId: string;
+  /** Other ids of the same user on this platform. A list that has any of the ids has the user. */
+  otherIds?: string[];
   userName?: string;
   /** The text without the mention of the bot. Empty for a picture, voice note or file. */
   text: string;
@@ -124,6 +127,10 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare readonly lastUsed: Map<string, number>;
   private declare readonly work: Set<Promise<unknown>>;
   private declare store: PairingStore | undefined;
+  /** Fires when the bot stops, so that a failed answer is not sent again. */
+  private declare stopping: AbortController;
+  /** Ends each wait of {@link sleep}. One listener per wait on the signal makes Node 18 and 20 warn of a leak. */
+  private declare readonly waits: Set<() => void>;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
   private declare identified: Promise<void> | undefined;
@@ -138,8 +145,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     setHidden(this, {
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
-      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true,
+      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), stopping: new AbortController(), waits: new Set(),
+      finish: undefined, finished: undefined, identified: undefined, server: undefined, ownServer: true,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -212,9 +219,15 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (!this.finished) return;
     const finish = this.finish;
     this.finished = undefined;
-    await this.disconnect();
-    for (const key of [...this.active.keys()]) this.cancelTurns(key);
-    await this.idle();
+    this.stopping.abort();
+    for (const end of [...this.waits]) end();
+    try {
+      await this.disconnect();
+      for (const key of [...this.active.keys()]) this.cancelTurns(key);
+      await this.idle();
+    } finally {
+      this.stopping = new AbortController();
+    }
     finish?.();
   }
 
@@ -366,13 +379,27 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return id.trim().replace(new RegExp(`^${this.platform}:`, 'i'), '').toLowerCase();
   }
 
-  private isListed(userId: string, list: Array<string | null | undefined>): boolean {
-    const key = this.userKey(userId);
+  private isListed(id: string, list: Array<string | null | undefined>): boolean {
+    const key = this.userKey(id);
     return key !== '' && list.some((entry) => entry && this.userKey(String(entry)) === key);
   }
 
-  private isOwner(userId: string): boolean {
-    return this.isListed(userId, [this.config.ownerUserId]);
+  /** Whether the list has the sender, under any of the ids that came with the message. */
+  protected isSenderListed({ userId, otherIds = [] }: IncomingChatMessage, list: Array<string | null | undefined>): boolean {
+    return [userId, ...otherIds].some((id) => this.isListed(id, list));
+  }
+
+  private isOwner(message: IncomingChatMessage): boolean {
+    return this.isSenderListed(message, [this.config.ownerUserId]);
+  }
+
+  private isBlocked(message: IncomingChatMessage): boolean {
+    return this.isSenderListed(message, this.options.blocklist ?? []);
+  }
+
+  /** Why a sender that no list has gets no answer although the bot is open to new users. */
+  protected notComparable(_message: IncomingChatMessage): string | undefined {
+    return undefined;
   }
 
   private get openToNewUsers(): boolean {
@@ -383,11 +410,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Python parity: is_sender_allowed. The block list wins over all, and the owner over the rest. */
   private mayWrite(message: IncomingChatMessage): boolean {
-    const { userId } = message;
-    if (!userId || this.isListed(userId, this.options.blocklist ?? [])) return false;
-    if (this.isOwner(userId)) return true;
+    const { userId, otherIds = [] } = message;
+    if (!userId || this.isBlocked(message)) return false;
+    if (this.isOwner(message)) return true;
     if (!this.isChatAllowed(message)) return false;
-    return this.openToNewUsers || this.isListed(userId, this.config.allowedUsers) || this.pairing().isPaired(userId, this.platform);
+    return (this.openToNewUsers && !this.notComparable(message)) || this.isSenderListed(message, this.config.allowedUsers)
+      || [userId, ...otherIds].some((id) => this.pairing().isPaired(id, this.platform));
   }
 
   protected isChatAllowed(message: IncomingChatMessage): boolean {
@@ -400,11 +428,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   private async askToPair(message: IncomingChatMessage): Promise<void> {
     const { userId } = message;
-    const blocked = this.isListed(userId, this.options.blocklist ?? []);
-    if (this.config.unknownUserPolicy !== 'pair' || blocked || !this.isChatAllowed(message)) {
+    const blocked = this.isBlocked(message);
+    const why = blocked ? undefined : this.notComparable(message);
+    if (this.config.unknownUserPolicy !== 'pair' || blocked || why || !this.isChatAllowed(message)) {
       if (this.warned.size < REMEMBERED_IDS && !this.warned.has(userId)) {
         this.warned.add(userId);
-        void Logger.warnAlways(`${this.platform} bot: user ${userId} in chat ${message.chatId} is not allowed to write, so the message was ignored.`);
+        void Logger.warnAlways(`${this.platform} bot: user ${userId} in chat ${message.chatId} ${why ?? 'is not allowed to write'}, so the message was ignored.`);
       }
       return;
     }
@@ -520,7 +549,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       replyTo: message.isGroup ? message.id : null,
       metadata: message.threadId ? { threadId: message.threadId } : null,
     });
-    if (!result.ok) void Logger.error(`${this.platform} bot: an answer could not be sent: ${result.error}`);
+    if (!result.ok) void Logger.error(`${this.platform} bot: an answer to chat ${message.chatId} could not be sent: ${result.error}`);
   }
 
   /** Python parity: `maxMessageLength` can lower the platform's own limit, not raise it. */
@@ -528,6 +557,23 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const limit = super.maxMessageLength;
     const own = this.config?.maxMessageLength ?? limit;
     return limit > 0 ? Math.min(limit, own > 0 ? own : limit) : own;
+  }
+
+  /** A platform can ask for minutes, which {@link stop} must not wait for. */
+  protected sleep(seconds: number): Promise<void> {
+    return new Promise((resolve) => {
+      const end = () => {
+        clearTimeout(timer);
+        this.waits.delete(end);
+        resolve();
+      };
+      const timer = setTimeout(end, timerDelay(seconds * 1000));
+      this.waits.add(end);
+    });
+  }
+
+  protected get stopSignal(): AbortSignal {
+    return this.stopping.signal;
   }
 
   classifyError(error: unknown): SendResult {
@@ -561,14 +607,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     add('whoami', 'Show your user id', (message) =>
       `User ID: ${message.userId}${message.userName ? `\nName: ${message.userName}` : ''}`);
     add('approve', 'Let a user in', async (message, code) => {
-      if (!this.isOwner(message.userId)) return 'Only the owner of this bot can do that.';
+      if (!this.isOwner(message)) return 'Only the owner of this bot can do that.';
       const paired = code ? await this.pairing().approve(this.platform, code) : null;
       if (!paired) return 'No request has this code. It may have expired.';
       await this.messageUser(paired.channelId, 'You have been approved. You can write to me now.');
       return `Approved ${paired.channelId}.`;
     }, true);
     add('deny', 'Refuse a user', async (message, code) => {
-      if (!this.isOwner(message.userId)) return 'Only the owner of this bot can do that.';
+      if (!this.isOwner(message)) return 'Only the owner of this bot can do that.';
       return (await this.pairing().reject(code)) ? 'Refused.' : 'No request has this code. It may have expired.';
     }, true);
   }

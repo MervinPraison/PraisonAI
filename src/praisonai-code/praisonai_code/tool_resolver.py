@@ -487,6 +487,12 @@ class ToolResolver:
                     # Use __getattr__ to lazily load the tool
                     try:
                         tool = getattr(agent_tools, name)
+                        if inspect.ismodule(tool) and callable(getattr(tool, name, None)):
+                            # `web_search` is a tool and also the submodule that
+                            # defines it. Once imported, the submodule hides the
+                            # tool, so ask the lazy loader again. The core has
+                            # get_builtin_tool for this, but an older core does not.
+                            tool = agent_tools.__getattr__(name)
                     except Exception as e:
                         # Tool exists in TOOL_MAPPINGS but failed to load
                         # (e.g. missing dependency like psutil)
@@ -1217,8 +1223,17 @@ class ToolResolver:
         tool_names = _yaml_tool_names(yaml_config)
         for name in tool_names:
             resolved = self._resolve_with_name_variations(name)
-            if resolved is not None:
+            if resolved is None:
+                continue
+            try:
                 tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
+            except Exception as e:
+                if any(resolved is tool for tool in self._load_local_tools().values()):
+                    raise  # a mistake in the user's own tools.py
+                # Only this tool cannot be used, for example because its optional
+                # package is missing. The warning below gives the reason.
+                with self._resolve_cache_lock:
+                    self._load_errors[name] = str(e) or repr(e)
 
         # Local class-based tools (path B semantics) are layered on top of the
         # chain result. Surface any name collision so a silent override of a

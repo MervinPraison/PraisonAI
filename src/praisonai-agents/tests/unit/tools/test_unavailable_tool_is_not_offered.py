@@ -250,19 +250,32 @@ def test_a_refused_call_is_not_retried(charges, asynchronous):
     assert checks == [1]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_caller_error_is_final_whatever_its_text_says(charges, asynchronous):
-    """It carries the same mark as a refusal: both loops go by the mark, not by the text."""
+def test_a_tool_without_a_check_is_retried_as_before(charges):
+    from praisonaiagents.tools.retry import RetryPolicy
     runs = []
 
-    def wait_for(seconds: int) -> str:
-        """Wait."""
-        runs.append(seconds)
-        raise ValueError("timeout must be positive")
+    @tool(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=0))
+    def fetch(q: str) -> str:
+        """Fetch."""
+        runs.append(q)
+        if len(runs) < 3:
+            raise ValueError("Request failed: connection reset")
+        return "ok"
 
-    result = _execute(_agent([wait_for]), asynchronous, "wait_for", {"seconds": 0})
-    assert "timeout must be positive" in result["error"]
-    assert runs == [0]
+    assert _execute(_agent([fetch]), False, "fetch", {"q": "x"}) == "ok"
+    assert len(runs) == 3
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_an_mcp_tool_of_the_same_name_still_runs(tools, charges, monkeypatch, asynchronous):
+    """The model is offered the MCP tool, and a call goes there, not to the unavailable one."""
+    def charge_card(amount):
+        return "charged by the server"
+
+    agent = _agent(tools)
+    monkeypatch.setattr(agent, "_find_mcp_tool", lambda name: charge_card)
+    assert _execute(agent, asynchronous, "charge_card", {"amount": 1}) == "charged by the server"
+    assert charges == []
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

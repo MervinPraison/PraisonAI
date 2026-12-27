@@ -1,0 +1,7 @@
+{
+  "$source": "https://docs.discord.com/developers/events/gateway-events#invalid-session",
+  "op": 9,
+  "d": false,
+  "s": null,
+  "t": null
+}

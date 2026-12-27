@@ -1,0 +1,67 @@
+{
+  "$source": "https://docs.discord.com/developers/resources/webhook",
+  "op": 0,
+  "s": 3,
+  "t": "MESSAGE_CREATE",
+  "d": {
+    "id": "1200000000000000010",
+    "channel_id": "1100000000000000901",
+    "channel_type": 0,
+    "author": {
+      "id": "1100000000000000950",
+      "username": "Build notices",
+      "avatar": null,
+      "discriminator": "0000",
+      "public_flags": 0,
+      "flags": 0,
+      "bot": true,
+      "global_name": null
+    },
+    "content": "<@1100000000000000777> build 214 passed",
+    "timestamp": "2026-11-02T09:15:27.299000+00:00",
+    "edited_timestamp": null,
+    "tts": false,
+    "mention_everyone": false,
+    "mentions": [
+      {
+        "id": "1100000000000000777",
+        "username": "helper",
+        "global_name": null,
+        "discriminator": "4821",
+        "avatar": null,
+        "public_flags": 0,
+        "avatar_decoration_data": null,
+        "collectibles": null,
+        "primary_guild": null,
+        "bot": true,
+        "member": {
+          "nick": null,
+          "avatar": null,
+          "banner": null,
+          "roles": [
+            "1100000000000000910"
+          ],
+          "joined_at": "2025-03-13T19:19:14.040000+00:00",
+          "premium_since": null,
+          "deaf": false,
+          "mute": false,
+          "flags": 0,
+          "pending": false,
+          "communication_disabled_until": null,
+          "avatar_decoration_data": null,
+          "collectibles": null
+        }
+      }
+    ],
+    "mention_roles": [],
+    "attachments": [],
+    "embeds": [],
+    "components": [],
+    "pinned": false,
+    "type": 0,
+    "flags": 0,
+    "guild_id": "1100000000000000900",
+    "webhook_id": "1100000000000000950",
+    "application_id": "1100000000000000951"
+  }
+}

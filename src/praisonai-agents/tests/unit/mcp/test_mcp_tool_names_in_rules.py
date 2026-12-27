@@ -414,3 +414,21 @@ def test_filters_on_a_limited_view_count_for_that_view_only(transport):
     view.apply_tool_filters(disabled_tools=["wipe"])
     names = [[t["function"]["name"] for t in s.to_openai_tool()] for s in (view, inner, server)]
     assert names == [["srv_look"], ["srv_look"], ["srv_wipe", "srv_look"]]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_renamed_turn_tool_does_not_take_the_calls_of_a_server_tool(is_async):
+    """``tool(search, name="search_a")`` in ``tools=`` of one turn, next to a server's ``search``."""
+    from praisonaiagents.tools.decorator import FunctionTool
+
+    def search(q: str) -> str:
+        return "renamed"
+
+    server = _server("stdio", "search", prefix=None)
+    agent = _agent(server)
+    token = agent._enter_turn_tool_scope([FunctionTool(search, name="search_a"), server])
+    try:
+        assert "ran search" in str(_call(agent, "search", is_async))
+        assert _call(agent, "search_a", is_async) == "renamed"
+    finally:
+        agent._exit_turn_tool_scope(token)

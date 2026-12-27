@@ -179,16 +179,17 @@ export function bedrockCodeInterpreter(config?: CodeInterpreterConfig): PraisonT
       const interpreter = await newCodeInterpreter();
       context?.signal?.throwIfAborted();
       const stop = () => interpreter.stopSession().catch(() => {}); // AWS also ends it by itself.
+      const onAbort = () => void stop();
       const timeout = config?.timeout && Math.max(1, Math.ceil(config.timeout / 1000));
       await interpreter.startSession({ ...(timeout && { timeout }) });
-      context?.signal?.addEventListener('abort', stop, { once: true });
+      context?.signal?.addEventListener('abort', onAbort, { once: true });
       try {
         const output = await interpreter.executeCode({ code, language: config?.language ?? 'python' });
         // The package returns a failed call as this text.
         const error = /^Error: ([^]*)/.exec(output)?.[1];
         return error === undefined ? { output, success: true } : { output: '', success: false, error };
       } finally {
-        context?.signal?.removeEventListener('abort', stop);
+        context?.signal?.removeEventListener('abort', onAbort);
         await stop();
       }
     },

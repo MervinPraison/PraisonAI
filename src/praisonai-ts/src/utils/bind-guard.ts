@@ -45,6 +45,27 @@ export function isFromForeignPage(req: IncomingMessage): boolean {
 export const FOREIGN_PAGE = 'Refused: this address belongs to a web page of another site. '
     + 'Open the server as localhost, or give it a token or `corsOrigins`.';
 
+/** The host name in an address, or '' when it is none. */
+function hostnameOf(url: string): string {
+    try {
+        return new URL(url).hostname;
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Whether `Host` names this machine (or a host of `allowedOrigins`), and `Origin`,
+ * when there is one, a page of this machine. For a server without a token.
+ * Python: `is_loopback_request` in `origin_guard.py`.
+ */
+export function isLoopbackRequest(req: IncomingMessage, allowedOrigins?: string[]): boolean {
+    const { host = '', origin } = req.headers;
+    const hostname = hostnameOf(`http://${host}`);
+    if (!isLocalName(hostname) && !allowedOrigins?.some((allowed) => hostnameOf(allowed) === hostname)) return false;
+    return origin === undefined || isLocalName(hostnameOf(origin));
+}
+
 /** Constant-time token check; a missing or empty value never matches. */
 export function tokenMatches(supplied: unknown, expected: string | undefined | null): boolean {
     if (typeof supplied !== 'string' || !supplied || !expected) return false;

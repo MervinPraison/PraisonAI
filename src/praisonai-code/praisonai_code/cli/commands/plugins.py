@@ -601,7 +601,7 @@ def _is_plugin_path(source: str) -> bool:
 def _install_plugin_by_name(name: str, dry_run: bool) -> None:
     """Install the official plugin pack for ``name`` unless it is there already."""
     from praisonai_code.cli.extension_catalogue import (
-        PLUGIN_PACKAGE, plugin_distributions, trust_level,
+        PLUGIN_PACKAGE, _canonical_name, plugin_distributions, trust_level,
     )
 
     distributions = plugin_distributions()
@@ -609,6 +609,17 @@ def _install_plugin_by_name(name: str, dry_run: bool) -> None:
         origin = distributions[name]
         typer.echo(f"{name} -> {origin or 'unknown package'}\nTrust: {trust_level(origin)}")
         typer.echo("Already installed.")
+    elif any(p["name"] == name and p.get("source") == "single_file" for p in _get_available_plugins()):
+        typer.echo(f"{name} -> plugin file\nTrust: {trust_level('', 'single_file')}\nAlready installed.")
+    elif PLUGIN_PACKAGE in map(_canonical_name, distributions.values()):
+        # Installing again without an upgrade could not add the name.
+        typer.echo(
+            f"Error: '{PLUGIN_PACKAGE}' is already installed and has no plugin '{name}'.\n"
+            "Run 'praisonai plugins search <query>', or 'praisonai plugins add <package>'\n"
+            f"('praisonai plugins add {PLUGIN_PACKAGE} --upgrade' gets the newest plugins).",
+            err=True,
+        )
+        raise typer.Exit(1)
     else:
         typer.echo(f"{name} -> {PLUGIN_PACKAGE}\nTrust: {trust_level(PLUGIN_PACKAGE)}")
         if dry_run:

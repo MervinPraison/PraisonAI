@@ -1385,7 +1385,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:683",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:682",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5668",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5673",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1899,7 +1899,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2683",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2684",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2178,7 +2178,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1780",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1779",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2975,7 +2975,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3115",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3150",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3929,7 +3929,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:613",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:636",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -7585,7 +7585,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:267"
+        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:274"
       },
       "ts_only": [
         {

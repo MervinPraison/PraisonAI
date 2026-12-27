@@ -108,7 +108,7 @@ export class InteractiveTUI {
     if (this.rl) {
       this.rl.close();
     }
-    this.saveHistory();
+    void this.saveHistory();
     this.config.onExit?.();
   }
 

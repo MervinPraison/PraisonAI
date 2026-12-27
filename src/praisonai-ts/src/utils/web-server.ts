@@ -62,6 +62,11 @@ export async function readJsonBody(request: Request, maxBytes = MAX_BODY_BYTES):
   if (!/^application\/([\w.-]+\+)?json\b/i.test(request.headers.get('content-type') ?? '')) {
     throw new HttpError(415, 'Send the request body as Content-Type: application/json.');
   }
+  return readAnyJsonBody(request, maxBytes);
+}
+
+/** {@link readJsonBody} for a server that has checked who sends the request: any content type will do. */
+export async function readAnyJsonBody(request: Request, maxBytes = MAX_BODY_BYTES): Promise<any> {
   const tooLong = () => new HttpError(413, `Request body exceeds ${maxBytes} bytes`);
   if (Number(request.headers.get('content-length')) > maxBytes) throw tooLong();
   const decoder = new TextDecoder();

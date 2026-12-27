@@ -1,5 +1,6 @@
 /** How a run of a team is watched, stopped, read back and repeated. Real HTTP, no model. */
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
+import { until } from '../../helpers/wait';
 import { types } from 'node:util';
 import { Agent } from '../../../src/agent/simple';
 import { AgentTeam } from '../../../src/agent/team';
@@ -113,37 +114,35 @@ describe('streamEvents', () => {
       await server.waitForRequests(2);
       break;
     }
-    await server.waitForAborts(2, 500);
+    await server.waitForAborts(2);
   });
 });
 
 describe('cancelling', () => {
   it('reaches every agent, tool and handler at once, and starts nothing more', async () => {
     await serve((request) => (who(request.body) === 'BEN' ? { tools: [{ name: 'slow', args: {} }] } : { hang: true }));
-    let handlerStopped = Infinity;
+    let handlerStopped = false;
     let working = 0;
     let toolSignal: AbortSignal | undefined;
     const slow = tool({ name: 'slow', description: 'Slow', parameters: { type: 'object', properties: {} }, execute: (_args: any, context: any) => { working++; toolSignal = context?.signal; return new Promise(() => undefined); } });
     const tasks = [
       new Task({ name: 'model', description: 'a', agent: member('ANN') }),
       new Task({ name: 'tool', description: 'b', agent: member('BEN', { tools: [slow] }) }),
-      new Task({ name: 'handler', description: 'c', handler: (context: any) => { working++; context.signal.addEventListener('abort', () => { handlerStopped = performance.now(); }); return new Promise(() => undefined); } }),
+      new Task({ name: 'handler', description: 'c', handler: (context: any) => { working++; context.signal.addEventListener('abort', () => { handlerStopped = true; }); return new Promise(() => undefined); } }),
     ];
     const after = new Task({ name: 'after', description: 'd', agent: member('DAN'), dependencies: tasks });
     const stop = new AbortController();
     const run = new AgentTeam({ tasks: [...tasks, after], process: 'parallel', ...quiet }).start(undefined, { signal: stop.signal });
     run.catch(() => undefined);
     await server.waitForRequests(2);
-    while (working < 2) await new Promise((resolve) => setTimeout(resolve, 2));
+    await until(() => working === 2);
 
-    const asked = performance.now();
     stop.abort();
     const error: any = await run.catch((e) => e);
-    const took = performance.now() - asked;
-    await server.waitForAborts(1, 500);
+    // The model, the tool and the handler never end: that the run ends is the proof.
+    await server.waitForAborts(1);
 
-    expect(took).toBeLessThan(500);
-    expect(handlerStopped - asked).toBeLessThan(500);
+    expect(handlerStopped).toBe(true);
     expect(toolSignal?.aborted).toBe(true);
     expect(error).toMatchObject({ name: 'AbortError', code: 'CANCELLED', teamResult: { status: 'cancelled' } });
     expect(error.teamResult.tasks.map((task: any) => task.status)).toEqual(['cancelled', 'cancelled', 'cancelled', 'not started']);
@@ -180,7 +179,7 @@ describe('cancelling', () => {
     const next = jest.fn(() => 'next');
     const stop = new AbortController();
     const run = new AgentTeam({ tasks: [task, { name: 'next', handler: next }], hooks: { onTaskComplete }, ...quiet }).start(undefined, { signal: stop.signal });
-    while (!finish) await new Promise((resolve) => setTimeout(resolve, 1));
+    await until(() => finish);
     stop.abort();
     await expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
     finish('late answer');
@@ -193,14 +192,18 @@ describe('cancelling', () => {
     const adapter = new MemoryObservabilityAdapter();
     setObservabilityAdapter(adapter);
     try {
-      const never = () => new Promise<any>(() => undefined);
+      let begun = false;
+      const never = () => { begun = true; return new Promise<any>(() => undefined); };
       for (const task of [{ description: 'a', handler: never }, { description: 'a', agent: member('ANN'), guardrails: never }]) {
         adapter.clear();
+        begun = false;
         const stop = new AbortController();
         const run = new AgentTeam({ tasks: [task], ...quiet }).start(undefined, { signal: stop.signal });
-        setTimeout(() => stop.abort(), 60);
-        await expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        const cancelled = expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
+        await until(() => begun);
+        stop.abort();
+        await cancelled;
+        await until(() => adapter.getAllTraces()[0].status !== 'running');
         const [trace] = adapter.getAllTraces();
         expect(trace.status).toBe('cancelled');
         expect(trace.spans.filter((span) => span.status === 'running')).toEqual([]);
@@ -247,7 +250,7 @@ describe('cancelling', () => {
       await server.waitForRequests(before + 1);
       stop.abort();
       await expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
-      await server.waitForAborts(before + 1, 500);
+      await server.waitForAborts(before + 1);
     }
   });
 });

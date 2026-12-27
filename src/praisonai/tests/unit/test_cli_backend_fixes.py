@@ -133,14 +133,14 @@ def test_yaml_backend_resolution_failure_fails_closed(monkeypatch):
     assert "could not be" in source and "raise ValueError" in source
 
 
-def test_workflow_yaml_cli_backend_rejected():
-    """A workflow YAML that declares cli_backend must fail fast: the workflow
-    engine builds agents natively and would silently drop the field."""
+def test_workflow_yaml_cli_backend_is_wired_not_dropped(monkeypatch, tmp_path):
+    """A workflow YAML that declares cli_backend must not silently drop the
+    field: the shipped id resolves and reaches the agent the step runs."""
     from praisonai.agents_generator import AgentsGenerator
 
-    gen = AgentsGenerator.__new__(AgentsGenerator)
-    gen.framework = "praisonai"
-    gen.config_list = []
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
     config = {
         "framework": "praisonai",
         "process": "workflow",
@@ -150,8 +150,10 @@ def test_workflow_yaml_cli_backend_rejected():
         },
         "steps": [{"agent": "coder", "action": "do the thing"}],
     }
-    with pytest.raises(ValueError, match="cli_backend"):
-        gen._build_yaml_workflow(config)
+    gen = AgentsGenerator(agent_file=None, framework="praisonai", config_list=[])
+    workflow, _ = gen._build_yaml_workflow(config)
+    (agent,) = workflow._collect_agents()
+    assert isinstance(agent._cli_backend, ClaudeCodeBackend)
 
 
 class _SucceedingBackend:

@@ -53,13 +53,14 @@ class OutboundResilienceMixin:
             reply_to=reply_to,
         )
 
-    The wrapper retries transient failures with bounded exponential backoff
+    The wrapper stores the reply in the adapter's outbound DLQ before the first
+    attempt and removes it after success, so a process killed meanwhile can
+    replay it. It retries transient failures with bounded exponential backoff
     (honouring any server ``Retry-After``). When retries are exhausted or the
-    error is permanent, the reply is enqueued in the adapter's outbound DLQ so
-    it can be replayed, and the original exception is re-raised so callers keep
-    their existing error semantics. The DLQ is on by default at a canonical
-    per-platform path (Issue #3446); ``outbound_resilience.enabled = false``
-    opts out.
+    error is permanent, the reply stays in the DLQ, and the original exception
+    is re-raised so callers keep their existing error semantics. The DLQ is on
+    by default at a canonical per-platform path (Issue #3446);
+    ``outbound_resilience.enabled = false`` opts out.
 
     Resilience state is initialised lazily from ``self.config.outbound_resilience``
     so existing adapter constructors need no changes.

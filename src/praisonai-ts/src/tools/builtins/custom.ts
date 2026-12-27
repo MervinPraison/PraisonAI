@@ -7,7 +7,7 @@
 import type { ToolMetadata, PraisonTool, ToolExecutionContext, ToolParameterSchema } from '../registry/types';
 import { getToolsRegistry } from '../registry/registry';
 import { toToolParameters } from '../../schema/to-json-schema';
-import { nodeRequire } from '../../utils/node-require';
+import { importable, nodeRequire } from '../../utils/node-require';
 import { functionTool } from '../agent-tools';
 
 export interface CustomToolConfig<TInput = unknown, TOutput = unknown> {
@@ -201,7 +201,7 @@ export async function registerLocalTool(
   try {
     // Resolve the path
     const resolvedPath = nodeRequire().resolve(filePath, { paths: [process.cwd()] });
-    const tool = exportedTool(await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ resolvedPath), filePath, toolName);
+    const tool = exportedTool(await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ importable(resolvedPath)), filePath, toolName);
 
     const metadata: ToolMetadata = {
       id: `local:${filePath}${toolName ? `:${toolName}` : ''}`,

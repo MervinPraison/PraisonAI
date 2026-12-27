@@ -9,7 +9,7 @@
 import { createInterface } from 'node:readline';
 
 /** What App.js has to run. Its own count cannot show a check that is gone. */
-const CHECKS = ['answer', 'memory', 'stream-whole', 'tool', 'typed', 'cancel', 'time-limit', 'knowledge', 'claude', 'gemini', 'uuid'];
+const CHECKS = ['answer', 'memory', 'stream-whole', 'tool', 'plain-function-tool', 'typed', 'cancel', 'time-limit', 'knowledge', 'claude', 'gemini', 'uuid'];
 
 const seconds = Number(process.argv[2] ?? 300);
 const result = new Map();

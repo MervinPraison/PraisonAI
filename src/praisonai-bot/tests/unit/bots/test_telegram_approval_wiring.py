@@ -18,6 +18,17 @@ from praisonai_bot.bots._presentation_approval_backend import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _own_home(monkeypatch, tmp_path):
+    from praisonai_bot.bots import telegram as module
+    from praisonai_bot.gateway.pairing import PairingStore
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(module, "PairingStore", lambda: PairingStore(
+        store_dir=str(tmp_path / "pairing"), secret="synthetic-test-secret"))
+
+
 def _make_bot() -> TelegramBot:
     config = BotConfig(token="test_token")
     return TelegramBot(token="test_token", config=config)
@@ -186,6 +197,96 @@ def test_unauthorized_actor_tap_does_not_resolve():
 
     decision, handled = asyncio.run(run())
     assert decision.approved is False
+
+
+async def _ask_and_tap(taps, timeout=5.0, text="Tool Approval Required", edit_error=None):
+    """Ask on a bot with a fake Telegram API and tap as each user in turn."""
+    bot, shown = _make_bot(), asyncio.Event()
+
+    async def render(target, presentation):
+        shown.set()
+        return "42"
+
+    bot.render_presentation = render
+    bot.send_message = AsyncMock()
+    api = MagicMock(edit_message_text=AsyncMock(), notes=bot.send_message)
+    bot._application = MagicMock(bot=api)
+    backend = PresentationApprovalBackend(allowed_actors={"owner"}, timeout=timeout)
+    bot.register_approval_backend(backend, target="7")
+    asking = asyncio.ensure_future(backend.request_approval(_make_request(approval_id="card-id")))
+    await shown.wait()
+    queries = []
+    for user, decision in taps:
+        query = _make_query(text)
+        query.from_user.username = user
+        query.edit_message_text.side_effect = edit_error
+        query.edit_message_reply_markup = AsyncMock()
+        await bot._interactive_registry.dispatch(
+            _make_ctx(bot, f"cmd:/approve card-id {decision}", user, query))
+        queries.append(query)
+    decision = await asking
+    await asyncio.gather(*backend.handler._background)
+    return decision, queries, api
+
+
+def test_a_timed_out_card_is_edited_without_buttons():
+    decision, _, api = asyncio.run(_ask_and_tap([], timeout=0.05))
+    assert decision.approved is False
+    api.edit_message_text.assert_awaited_once()
+    sent = api.edit_message_text.await_args.kwargs
+    assert (sent["chat_id"], sent["message_id"]) == (7, 42)
+    assert "Timed out" in sent["text"]
+    assert "reply_markup" not in sent  # Telegram then removes the buttons
+
+
+def test_a_tap_shows_who_answered_and_a_second_tap_keeps_that():
+    decision, (first, second), api = asyncio.run(
+        _ask_and_tap([("owner", "allow"), ("owner", "deny")]))
+    assert decision.approved is True
+    first.edit_message_text.assert_awaited_once_with(
+        text="Tool Approval Required\n\n✅ Approved by @owner")
+    second.edit_message_text.assert_not_awaited()
+    second.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+    api.edit_message_text.assert_not_awaited()
+
+
+def test_a_strangers_tap_leaves_the_buttons_for_the_owner():
+    decision, (stranger, owner), _ = asyncio.run(
+        _ask_and_tap([("stranger", "allow"), ("owner", "deny")]))
+    assert decision.approved is False
+    stranger.edit_message_text.assert_not_awaited()
+    stranger.edit_message_reply_markup.assert_not_awaited()
+    assert "Denied by @owner" in owner.edit_message_text.await_args.kwargs["text"]
+
+
+def test_the_answer_is_sent_as_a_note_when_the_card_cannot_be_edited():
+    _, _, api = asyncio.run(
+        _ask_and_tap([("owner", "allow")], edit_error=RuntimeError("no such message")))
+    api.notes.assert_awaited_once_with("chat-1", "✅ Approved by @owner")
+
+
+def test_a_card_from_before_a_restart_loses_its_buttons_on_a_tap():
+    async def run():
+        bot, query = _make_bot(), _make_query("a_card with *markup")
+        bot.register_approval_backend(PresentationApprovalBackend(allowed_actors={"owner"}))
+        await bot._interactive_registry.dispatch(
+            _make_ctx(bot, "cmd:/approve old-id allow", "owner", query))
+        return query
+
+    query = asyncio.run(run())
+    query.edit_message_text.assert_awaited_once()
+    sent = query.edit_message_text.await_args.kwargs
+    assert "could not be processed" in sent["text"]
+    assert "parse_mode" not in sent
+
+
+@pytest.mark.parametrize(
+    "text", ["x" * 4096, "🔒" * 2048, "🔒" * 1300 + "x" * 1496], ids=["ascii", "emoji", "mixed"])
+def test_the_answer_fits_on_a_full_card(text):
+    _, (query,), _ = asyncio.run(_ask_and_tap([("owner", "deny")], text=text))
+    shown = query.edit_message_text.await_args.kwargs["text"]
+    assert shown.endswith("❌ Denied by @owner")
+    assert len(shown.encode("utf-16-le")) // 2 <= 4096
 
 
 def test_approve_callback_ignored_without_backend():

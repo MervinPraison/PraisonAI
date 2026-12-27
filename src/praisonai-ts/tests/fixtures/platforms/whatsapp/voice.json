@@ -1,0 +1,46 @@
+{
+  "$source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/audio",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100000000000900",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550100001",
+              "phone_number_id": "100000000000001"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Ann Example"
+                },
+                "wa_id": "15550100123",
+                "user_id": "US.10000000000000000123"
+              }
+            ],
+            "messages": [
+              {
+                "from": "15550100123",
+                "from_user_id": "US.10000000000000000123",
+                "id": "wamid.MADEUP0006==",
+                "timestamp": "1793610006",
+                "type": "audio",
+                "audio": {
+                  "mime_type": "audio/ogg; codecs=opus",
+                  "sha256": "bWFkZS11cC1oYXNoLW9mLWEtcGljdHVyZS0wMDAwMDE=",
+                  "id": "100000000000502",
+                  "url": "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=100000000000502",
+                  "voice": true
+                }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

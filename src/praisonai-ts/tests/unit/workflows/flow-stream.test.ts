@@ -1,5 +1,6 @@
 /** Watching a flow: `streamEvents`, `hooks`, `getHistory`, cancelling. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { alarm } from '../../helpers/wait';
 import { Agent, AgentFlow, Include, Parallel, Repeat, Task, type FlowEvent, type WorkflowHooksConfig } from '../../../src';
 import { toUIMessageStreamResponse } from '../../../src/ai/ui-message';
 
@@ -177,7 +178,12 @@ it('the time limit of a step stops the request at work, and not the run', async 
   const slow = agent('Slow');
   const step = new Task({ name: 'slow', timeout: 100, onError: 'skip', execute: (input, context) => new AgentFlow({ steps: [slow] }).run(input, { signal: context.signal }) });
   const named = new AgentFlow({ steps: [step, (_input: string) => 'go', agent('W')] });
-  const { output, results } = await named.run('x');
+  const time = alarm(100);
+  const run = named.run('x');
+  await server.waitForRequests(1);
+  await time.ring();
+  time.restore();
+  const { output, results } = await run;
   await server.waitForAborts(1);
   expect(results.map(({ status }) => status)).toEqual(['skipped', 'completed', 'completed']);
   expect(results[0].error?.message).toBe('Step slow timed out after 100ms');

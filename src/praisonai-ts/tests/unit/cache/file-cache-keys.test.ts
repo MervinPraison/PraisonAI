@@ -84,5 +84,5 @@ describe('similar keys stay separate', () => {
     expect(out).toContain('"key":"a:b","found":false');
     expect(out).toContain('"count":2');
     expect(out.match(/"key":"a\/b"/g)).toHaveLength(3);
-  }, 15000);
+  });
 });

@@ -62,6 +62,13 @@ describe('MemoryCache', () => {
   });
 
   describe('TTL (time to live)', () => {
+    let now: number;
+    beforeEach(() => {
+      now = 1000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+    afterEach(() => { jest.restoreAllMocks(); });
+
     it('should expire values after TTL', async () => {
       const shortCache = new MemoryCache({ ttl: 50 });
       await shortCache.set('key1', 'value1');
@@ -69,8 +76,7 @@ describe('MemoryCache', () => {
       // Should exist immediately
       expect(await shortCache.get('key1')).toBe('value1');
       
-      // Wait for expiration
-      await new Promise(r => setTimeout(r, 60));
+      now += 60;
       expect(await shortCache.get('key1')).toBeUndefined();
     });
 
@@ -78,7 +84,7 @@ describe('MemoryCache', () => {
       await cache.set('key1', 'value1', 50);
       expect(await cache.get('key1')).toBe('value1');
       
-      await new Promise(r => setTimeout(r, 60));
+      now += 60;
       expect(await cache.get('key1')).toBeUndefined();
     });
   });

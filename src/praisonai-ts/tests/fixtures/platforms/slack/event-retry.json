@@ -1,0 +1,57 @@
+{
+  "$source": [
+    "https://docs.slack.dev/apis/events-api/#error-handling",
+    "https://docs.slack.dev/reference/events/message.im"
+  ],
+  "$headers": {
+    "x-slack-retry-num": "1",
+    "x-slack-retry-reason": "http_timeout"
+  },
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "user": "U123ABC456",
+    "ts": "1766700012.000005",
+    "client_msg_id": "00000000-0000-4000-8000-000000000012",
+    "text": "Are you there?",
+    "team": "T123ABC456",
+    "blocks": [
+      {
+        "type": "rich_text",
+        "block_id": "b11",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "text",
+                "text": "Are you there?"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "channel": "D024BE91L",
+    "event_ts": "1766700012.000005",
+    "channel_type": "im"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC012",
+  "event_time": 1766700012,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC012"
+}
