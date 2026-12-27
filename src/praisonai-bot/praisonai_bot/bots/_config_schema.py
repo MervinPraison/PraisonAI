@@ -1593,10 +1593,9 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers a ``routing.default`` that exists; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
         default = self.routing.default if self.routing else ""
         declared_room = (
@@ -1606,7 +1605,7 @@ class GatewayConfigSchema(BaseModel):
         if default and (not self.agents or default in self.agents or declared_room):
             return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"

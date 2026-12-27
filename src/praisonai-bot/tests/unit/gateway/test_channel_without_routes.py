@@ -17,8 +17,8 @@ def _isolated_home(monkeypatch, tmp_path, model_catalogue_cache):
     monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")
 
 
-def _answering(agents, channel="", top="", then=None, registered=None):
-    """Name of the agent that a direct message on Telegram reaches; None if it did not start.
+def _answering(agents, channel="", top="", then=None, registered=None, *, inspect_channel="telegram"):
+    """Name of the agent that a direct message reaches, or None if the channel did not start.
 
     ``then`` is a reload with other agents, ``registered`` an agent added in Python.
     """
@@ -41,9 +41,9 @@ def _answering(agents, channel="", top="", then=None, registered=None):
         if then:
             write(then)
             await gateway.reload_config("gateway.yaml")
-        if bot := gateway._channel_bots.get("telegram"):
-            agent = gateway._resolve_agent_for_message("telegram", "dm")
-            # The channel's own copy of the agent adds a hint about Telegram.
+        if bot := gateway._channel_bots.get(inspect_channel):
+            agent = gateway._resolve_agent_for_message(inspect_channel, "dm")
+            # The channel's private agent copy may add a platform hint.
             assert bot._agent.instructions.startswith(agent.instructions)
             found.append(agent.instructions.removeprefix("I am "))
 
@@ -88,7 +88,20 @@ def test_a_channel_with_bindings_needs_a_written_default(caplog):
 @pytest.mark.parametrize("target", ["nobody", "room:nobody"])
 def test_an_unknown_file_default_does_not_stop_a_channel_from_the_environment(monkeypatch, target):
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "t")
-    assert _answering(["helper"], top=f"routing: {{default: {target}}}\n") == "helper"
+    assert _answering(
+        ["helper"], top=f"routing: {{default: {target}}}\n", inspect_channel="discord",
+    ) == "helper"
+
+
+@pytest.mark.parametrize("target, expected", [
+    (None, "default"),
+    ("nobody", "default"),
+    ("helper", "helper"),
+])
+def test_an_auto_enabled_channel_prefers_named_default_before_first(monkeypatch, target, expected):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "t")
+    top = f"routing: {{default: {target}}}\n" if target else ""
+    assert _answering(["helper", "default"], top=top, inspect_channel="discord") == expected
 
 
 def test_an_auto_enabled_channel_keeps_a_declared_room_default(monkeypatch):
