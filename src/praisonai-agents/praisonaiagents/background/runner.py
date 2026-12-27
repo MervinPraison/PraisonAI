@@ -49,23 +49,55 @@ def _signal_stop(task: "BackgroundTask") -> None:
         stop.set()
 
 
-def _completion_future(future: asyncio.Future) -> asyncio.Future:
-    """Observe work from submit_sync() without moving it off its own loop."""
+async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> bool:
+    """Wait for the batch, returning False if a pending task's loop stopped."""
     loop = asyncio.get_running_loop()
-    owner = future.get_loop()
-    if owner is loop:
-        return future
-    if not owner.is_running():
-        raise ValueError("Pending tasks must belong to a running event loop")
-
-    done = loop.create_future()
+    local, remote = [], []
+    changed = asyncio.Event()
 
     def notify(_):
         if not loop.is_closed():
-            loop.call_soon_threadsafe(done.set_result, None)
+            loop.call_soon_threadsafe(changed.set)
 
-    owner.call_soon_threadsafe(future.add_done_callback, notify)
-    return done
+    for task in tasks:
+        future = task._future
+        if future is None or (future.done() and task.is_completed):
+            continue
+        owner = future.get_loop()
+        if owner is loop:
+            if cancel:
+                future.cancel()
+            local.append(future)
+            continue
+        remote.append(task)
+        if owner.is_running():
+            try:
+                owner.call_soon_threadsafe(future.add_done_callback, notify)
+                if cancel:
+                    owner.call_soon_threadsafe(future.cancel)
+            except RuntimeError:
+                if not owner.is_closed():
+                    raise
+
+    # Completion wakes us immediately. A stopped loop cannot send that signal.
+    stopped = False
+    while remote:
+        pending = [t for t in remote if not t._future.done() or not t.is_completed]
+        remote = [t for t in pending if t._future.get_loop().is_running()]
+        if len(remote) != len(pending):
+            if not cancel:
+                return False
+            stopped = True
+        if remote:
+            changed.clear()
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=0.1)
+            except asyncio.TimeoutError:
+                pass
+    if local:
+        # A pre-start cancellation publishes its status in a done callback.
+        await asyncio.wait(local)
+    return not stopped
 
 
 class BackgroundRunner:
@@ -386,31 +418,18 @@ class BackgroundRunner:
         Returns:
             List of completed tasks
         """
-        futures = [
-            task._future for task in self.tasks
-            if task._future is not None and (not task._future.done() or not task.is_completed)
-        ]
-        waiters = [_completion_future(future) for future in futures]
-        if waiters:
-            try:
-                if timeout is None or timeout > 0:
-                    await asyncio.wait(waiters, timeout=timeout)
-            finally:
-                # Unlike wait_tasks(), wait_all() cancels unfinished work on
-                # timeout or cancellation and waits for its cleanup to finish.
-                pending = []
-                for future, waiter in zip(futures, waiters):
-                    if not waiter.done():
-                        owner = future.get_loop()
-                        if not owner.is_running():
-                            raise ValueError("Background task event loop stopped while waiting")
-                        if owner is asyncio.get_running_loop():
-                            future.cancel()
-                        else:
-                            owner.call_soon_threadsafe(future.cancel)
-                        pending.append(waiter)
-                if pending:
-                    await asyncio.wait(pending)
+        tasks = self.tasks
+        finished = False
+        try:
+            if timeout is None or timeout > 0:
+                finished = await asyncio.wait_for(_join_tasks(tasks), timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if not finished:
+                finished = await _join_tasks(tasks, cancel=True)
+        if not finished:
+            raise ValueError("Background task event loop stopped while waiting")
         return self.tasks
     
     def clear_completed(self):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from threading import Thread
 
 import pytest
 
@@ -66,6 +67,54 @@ async def test_wait_all_timeout_cancels_submit_sync_task():
         assert not started.is_set()
     finally:
         runner.cancel_task_sync(task.id)
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_waiters_both_see_pre_start_cancellation():
+    runner = BackgroundRunner()
+    started = asyncio.Event()
+
+    async def snapshot():
+        task, = await runner.wait_all(timeout=0)
+        return task.status
+
+    first = asyncio.create_task(snapshot())
+    await runner.submit(started.set)
+    second = asyncio.create_task(snapshot())
+    assert await asyncio.gather(first, second) == [TaskStatus.CANCELLED] * 2
+    assert not started.is_set()
+
+
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+def test_wait_all_drains_live_tasks_when_an_owner_stops(cancel_waiter):
+    runner = BackgroundRunner()
+    owner = asyncio.new_event_loop()
+    thread = Thread(target=owner.run_forever)
+
+    async def batch():
+        live = await runner.submit(asyncio.Event().wait)
+        waiter = asyncio.create_task(runner.wait_all())
+        await asyncio.sleep(0)
+        owner.call_soon_threadsafe(owner.stop)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        if cancel_waiter:
+            waiter.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel_waiter else ValueError):
+            await asyncio.wait_for(waiter, timeout=2)
+        assert live.status == TaskStatus.CANCELLED
+
+    thread.start()
+    try:
+        submit = runner.submit(asyncio.Event().wait)
+        asyncio.run_coroutine_threadsafe(submit, owner).result(timeout=5)
+        asyncio.run(batch())
+    finally:
+        if thread.is_alive():
+            owner.call_soon_threadsafe(owner.stop)
+            thread.join(timeout=5)
+        owner.run_until_complete(runner.cancel_all())
+        owner.close()
 
 
 def test_evict_expired_drops_stale_completed_tasks():
