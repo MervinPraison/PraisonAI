@@ -866,7 +866,10 @@ class PraisonAI:
 
             self.agent_file = "test.yaml"
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             AgentsGenerator = _get_agents_generator()
             # Extract CLI configuration for YAML CLI parity
@@ -894,7 +897,10 @@ class PraisonAI:
                 return preflight
 
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             print(f"File {self.agent_file} created successfully")
             return f"File {self.agent_file} created successfully"
@@ -2003,6 +2009,17 @@ class PraisonAI:
             )
             sys.exit(1)
 
+    def _auto_generator_config_list(self):
+        """Config for the AutoGenerator that writes the YAML.
+
+        Same endpoint and ``--model`` as the agents that run it, without the
+        ``api_type`` key that AutoGenerator leaves out of its own default.
+        """
+        return [
+            {k: v for k, v in cfg.items() if k != "api_type"}
+            for cfg in self.config_list
+        ]
+
     def _extract_cli_config_for_yaml(self):
         """
         Extract CLI configuration that should be passed to YAML processing.
@@ -2500,7 +2517,10 @@ class PraisonAI:
                 self.framework = framework
                 self.agent_file = "test.yaml"
                 AutoGenerator = _get_auto_generator()
-                generator = AutoGenerator(topic=auto_args, framework=self.framework)
+                generator = AutoGenerator(
+                    topic=auto_args, framework=self.framework,
+                    config_list=self._auto_generator_config_list(),
+                )
                 self.agent_file = generator.generate()
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity
