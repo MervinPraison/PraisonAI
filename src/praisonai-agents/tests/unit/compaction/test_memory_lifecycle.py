@@ -31,11 +31,12 @@ def _history():
     ] + [{"role": "user", "content": "latest question"}]
 
 
-def _agent():
+def _agent(max_execution_time=None):
     return Agent(
         model="gpt-4o-mini", instructions="test", output="silent",
         execution=ExecutionConfig(context_compaction=True, max_context_tokens=100,
-                                  compaction_strategy=CompactionStrategy.TRUNCATE),
+                                  compaction_strategy=CompactionStrategy.TRUNCATE,
+                                  max_execution_time=max_execution_time),
     )
 
 
@@ -226,3 +227,77 @@ def test_failed_hook_can_retry_same_raw_occurrence_and_distinct_turns_are_not_co
     agent._memory_instance = new_provider
     agent._notify_memory_pre_compress([first, second], [])
     assert new_provider.calls == [("sync", [first, second])]
+
+
+def test_inherited_async_noop_does_not_hide_sync_override():
+    from praisonaiagents.memory.protocols import AgentMemoryLifecycleProtocol
+
+    class Provider(AgentMemoryLifecycleProtocol):
+        def __init__(self):
+            self.seen = []
+
+        def on_pre_compress(self, messages):
+            self.seen.extend(messages)
+            return ""
+
+    agent = _agent()
+    provider = Provider()
+    agent._memory_instance = provider
+    messages = _history()
+    assert asyncio.run(agent._apply_context_compaction_async(messages, HookEvent))
+    assert provider.seen
+
+
+def test_live_history_append_survives_awaited_compaction_notification():
+    agent = _agent()
+    agent.chat_history.extend(_history())
+    late = {"role": "assistant", "content": "late deferred result"}
+    notified = []
+
+    async def notify(messages):
+        notified.extend(messages)
+        await asyncio.sleep(0)
+        agent._append_to_chat_history(late)
+
+    agent._memory_instance = SimpleNamespace(aon_pre_compress=notify)
+    assert asyncio.run(agent._apply_context_compaction_async(agent.chat_history, HookEvent))
+    assert notified and late not in notified
+    assert any(message is late for message in agent.chat_history)
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry):
+    import time
+    from threading import Event
+
+    agent = _agent(max_execution_time=1)
+    agent.chat_history.extend(_history())
+    entered, release = Event(), Event()
+
+    def slow(messages):
+        entered.set()
+        release.wait(3)
+
+    async def aslow(messages):
+        entered.set()
+        await asyncio.sleep(3)
+
+    agent._memory_instance = SimpleNamespace(on_pre_compress=slow, aon_pre_compress=aslow)
+    create = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="done", tool_calls=None), finish_reason="stop",
+    )], usage=None))
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    start = time.monotonic()
+    try:
+        with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+              patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
+            with pytest.raises(InterruptedError, match="timeout"):
+                if entry == "chat":
+                    agent.chat("continue", stream=False)
+                else:
+                    asyncio.run(agent.achat("continue", stream=False))
+        assert entered.is_set()
+        assert time.monotonic() - start < 2.5
+        create.assert_not_awaited()
+    finally:
+        release.set()
