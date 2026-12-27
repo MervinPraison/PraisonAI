@@ -796,6 +796,21 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         self, msg: dict, contact: dict, value: dict
     ) -> None:
         """Handle a single incoming WhatsApp message."""
+        attachments: List[str] = []
+        try:
+            await self._dispatch_incoming_message(msg, contact, attachments)
+        finally:
+            # Cached inbound media belongs to one message, including commands
+            # and messages interrupted before the agent starts.
+            for path in attachments:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def _dispatch_incoming_message(
+        self, msg: dict, contact: dict, attachments: List[str]
+    ) -> None:
         arrival = next(self._arrivals)
         msg_type = msg.get("type", "text")
         sender_id = msg.get("from", "")
@@ -825,9 +840,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # Extract message content
         content = ""
         bot_message_type = MessageType.TEXT
-        # Inbound media paths threaded to the agent's vision capability (Issue #2350).
-        attachments: List[str] = []
-
         if msg_type == "text":
             content = msg.get("text", {}).get("body", "")
         elif msg_type == "image":
@@ -842,6 +854,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             content = ""
             bot_message_type = MessageType.AUDIO
             path = await self._cache_inbound_media(msg.get("audio", {}).get("id"), "audio")
+            if path:
+                attachments.append(path)
             # Issue #2721: transcribe inbound voice notes and feed the transcript
             # to the agent. On failure/disable, fall back to a visible placeholder
             # (and still forward the cached audio) rather than dropping the turn.
@@ -859,8 +873,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     transcript = f"[Voice message]: {transcript}"
             if transcript:
                 content = transcript
-            if path:
-                attachments.append(path)
             if not content:
                 from ._stt import DEFAULT_VOICE_PLACEHOLDER
                 content = DEFAULT_VOICE_PLACEHOLDER
@@ -920,13 +932,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 author="user" if context.get("from") == sender_id else "bot",
             )
 
-        decision = {"drop": True}
-        try:
-            decision = await self.afire_message_received(bot_message)
-        finally:
-            if decision.get("drop"):  # also when a shutdown ends the wait for the hook
-                for path in attachments:
-                    Path(path).unlink(missing_ok=True)
+        decision = await self.afire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
@@ -1037,14 +1043,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 for held_id in held:
                     self._held_ids.pop(held_id, None)
                 await self.send_message(sender_id, failure_reply_text(e))
-            finally:
-                # Inbound media is cached to temp files for this turn only;
-                # remove them so media-heavy bots don't fill the temp volume.
-                for _path in attachments:
-                    try:
-                        os.remove(_path)
-                    except OSError:
-                        pass
 
     # ── Sending messages ────────────────────────────────────────────
 

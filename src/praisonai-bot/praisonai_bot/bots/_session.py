@@ -503,6 +503,7 @@ class BotSessionManager:
         self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
         self._queued_turns = 0  # accepted turns that wait for a free run slot
         self._sends = 0  # messages that are on their way to the platform
+        self._receiving_hooks = 0
         self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
@@ -3184,7 +3185,18 @@ class BotSessionManager:
 
     def running_turns(self) -> int:
         """How many accepted turns have not ended: they wait for a run slot, run or reply."""
-        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+        turns = sum(self._in_flight.values()) + self._queued_turns
+        return (turns or self._sends) + self._receiving_hooks
+
+    @contextmanager
+    def receiving_hook(self):
+        """Count a distinct inbound message waiting for its received hook."""
+        self._receiving_hooks += 1
+        try:
+            yield
+        finally:
+            self._receiving_hooks -= 1
+            self._last_work = time.monotonic()
 
     @contextmanager
     def sending(self):

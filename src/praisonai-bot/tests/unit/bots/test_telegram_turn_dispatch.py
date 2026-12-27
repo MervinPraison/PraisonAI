@@ -488,7 +488,7 @@ async def test_a_shutdown_tells_the_sender_of_a_message_whose_hook_still_runs(st
         api.say("a stranger", user=7, chat=7)
         api.say("a group", chat=-77)
         api.say("hello")
-        await api.until(lambda: api.bot._session._sends == 4)
+        await api.until(lambda: api.bot._session.running_turns() == 4)
         assert await BotOS(bots=[api.bot]).drain(0.2)
         assert api.sent == [RESTART_NOTICE] * 2 and sorted(api.chats) == [5, 6]
     finally:

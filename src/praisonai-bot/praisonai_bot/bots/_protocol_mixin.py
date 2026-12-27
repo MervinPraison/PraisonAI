@@ -526,7 +526,10 @@ class MessageHookMixin:
         context = contextvars.copy_context()
         context.run(_IN_MESSAGE_HOOK.set, True)
         session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
-        with getattr(session, "sending", nullcontext)():  # a shutdown waits for it
+        track_work = getattr(session, "sending", nullcontext)
+        if event == "message_received":
+            track_work = getattr(session, "receiving_hook", track_work)
+        with track_work():  # a shutdown waits for it
             # In a loop of its own: there, a time limit also ends the wait for a hook that blocks.
             return await loop.run_in_executor(
                 thread, lambda: context.run(asyncio.run, self._fire_off_loop(event, *args, **kwargs)))
@@ -549,13 +552,13 @@ class MessageHookMixin:
             return await self._fire_off_loop("message_received", message)
         # Reuse the text debouncer's maximum window for accepting later hooks.
         # Earlier hooks can finish independently of a new batch of arrivals.
-        max_wait = getattr(debouncer, "_max_wait_s", 0)
+        max_wait = getattr(debouncer, "_max_wait_s", 0) or window
         now = asyncio.get_running_loop().time()
         burst = bursts.get(key)
-        if burst is None or (burst.deadline is not None and now >= burst.deadline):
+        if burst is None or now >= burst.deadline:
             burst = bursts[key] = SimpleNamespace(
                 hooks=0, joined=False, done=asyncio.Event(),
-                deadline=now + max_wait if max_wait else None,
+                deadline=now + max_wait,
             )
         burst.hooks += 1
         try:

@@ -153,9 +153,14 @@ def test_debounce_joins_a_message_that_comes_during_the_hook_of_an_earlier_one()
     assert asyncio.run(run()) == ["one\ntwo\nthree"]
 
 
+@pytest.mark.parametrize("album_only", [False, True])
 @pytest.mark.asyncio
-async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch):
-    bot = _whatsapp(lambda data: None, debounce_ms=5)
+async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch, album_only):
+    from types import SimpleNamespace
+
+    bot = _whatsapp(lambda data: None, debounce_ms=0 if album_only else 5)
+    if album_only:
+        bot._album = SimpleNamespace(_window_s=0.025)
     first_started, late_started = asyncio.Event(), asyncio.Event()
     finish_first, finish_late = asyncio.Event(), asyncio.Event()
 
@@ -177,7 +182,7 @@ async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch):
     monkeypatch.setattr(bot, "_fire_off_loop", hook)
     first = asyncio.create_task(receive("first"))
     await first_started.wait()
-    await asyncio.sleep(2 * bot._debouncer._max_wait_s)
+    await asyncio.sleep(0.05)
     late = asyncio.create_task(receive("late"))
     await late_started.wait()
     try:
@@ -310,6 +315,33 @@ def test_a_shutdown_waits_for_a_running_hook_and_tells_the_sender(monkeypatch, e
     assert asyncio.run(run()) == [first_reply, RESTART_NOTICE]
 
 
+@pytest.mark.asyncio
+async def test_drain_counts_received_hook_and_in_flight_turn_separately():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    entered, release = threading.Event(), threading.Event()
+
+    def hook(_data):
+        entered.set()
+        release.wait(5)
+
+    bot = _whatsapp(hook, 0)
+    session = BotSessionManager(platform="whatsapp", ingress_journal=None)
+    bot._session_mgr = session
+    session._in_flight["other chat"] = 1
+    turn = asyncio.create_task(bot.afire_message_received(BotMessage(
+        message_id="m", content="hello", sender=BotUser(user_id="1"),
+        channel=BotChannel(channel_id="group"),
+    )))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert await session.drain(0) == 2
+    finally:
+        release.set()
+        await turn
+    assert await session.drain(0) == 1
+
+
 def test_a_shutdown_during_a_hook_removes_the_files_of_the_message(tmp_path):
     entered, release, photo = threading.Event(), threading.Event(), tmp_path / "photo.jpg"
     photo.write_bytes(b"x")
@@ -329,6 +361,49 @@ def test_a_shutdown_during_a_hook_removes_the_files_of_the_message(tmp_path):
         release.set()
 
     asyncio.run(run())
+    assert not photo.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_path", ["command", "no-agent", "handler-cancelled"])
+async def test_whatsapp_cleans_media_after_an_allowing_hook(tmp_path, exit_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
+    bot = _whatsapp(lambda _data: None, 0)
+    bot._cache_inbound_media = AsyncMock(return_value=str(photo))
+    handled = AsyncMock(return_value="command received")
+    image = {"id": "i", "caption": "/test" if exit_path == "command" else "hello"}
+    if exit_path == "command":
+        bot._command_handlers["test"] = handled
+    elif exit_path == "no-agent":
+        bot._agent = None
+        bot.afire_message_received = AsyncMock(return_value={"drop": False})
+
+    if exit_path == "handler-cancelled":
+        entered = asyncio.Event()
+
+        async def handler(_message):
+            assert photo.exists()
+            entered.set()
+            await asyncio.Event().wait()
+
+        bot._message_handlers.append(handler)
+
+    turn = asyncio.create_task(bot._handle_incoming_message(
+        {"type": "image", "from": "1", "id": "m", "image": image}, {}, {},
+    ))
+    if exit_path == "handler-cancelled":
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+        finally:
+            turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+    else:
+        await turn
+    if exit_path == "command":
+        handled.assert_awaited_once()
+        assert bot.sent == ["command received"]
     assert not photo.exists()
 
 
