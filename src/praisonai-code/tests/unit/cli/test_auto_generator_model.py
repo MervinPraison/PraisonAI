@@ -1,10 +1,8 @@
-"""`praisonai --auto/--init "<topic>" --model X` generates the YAML with X.
+"""`praisonai --model X --auto/--init "<topic>"` generates the YAML with X.
 
 The --model flag is written into ``PraisonAI.config_list``, and the agents run
 with it, but the AutoGenerator that writes the YAML was built without a
-config_list, so it fell back to the default model from the environment. A user
-with only a non-default provider key (e.g. ``--model anthropic/...``) got an
-auth error before any agent ran.
+config_list, so it fell back to the default model from the environment.
 """
 
 from types import SimpleNamespace
@@ -14,12 +12,15 @@ import pytest
 
 from praisonai_code.cli.legacy import praison_ai as legacy
 
+CLI_MODEL = "anthropic/claude-haiku-4-5"
+FRESH = {"model": "gpt-5.5", "base_url": "https://example.invalid/v1", "api_key": "fresh"}
+
 
 def _args(**overrides):
     base = {
         "command": None,
         "framework": None,
-        "model": "anthropic/claude-haiku-4-5",
+        "model": CLI_MODEL,
         "prompt_flag": None,
         "file": None,
         "direct_prompt": None,
@@ -36,8 +37,9 @@ def _args(**overrides):
 def _instance():
     instance = legacy.PraisonAI.__new__(legacy.PraisonAI)
     instance.agent_file = "agents.yaml"
+    # Snapshot taken before .env was loaded; generation must not reuse it.
     instance.config_list = [
-        {"model": "gpt-4o-mini", "base_url": None, "api_key": "k", "api_type": "openai"}
+        {"model": "stale", "base_url": None, "api_key": "stale", "api_type": "openai"}
     ]
     instance.framework = None
     instance.auto = False
@@ -57,6 +59,8 @@ def _run(instance, args):
         instance, "read_file_if_provided", return_value=None
     ), patch(
         "praisonai_code.cli.main._provider_preflight_message", return_value=None
+    ), patch(
+        "praisonai_code.llm.config.build_config_list", side_effect=lambda **kw: [dict(FRESH)]
     ), patch.object(legacy, "_get_auto_generator", return_value=auto_cls), patch.object(
         legacy, "_get_agents_generator", return_value=agents_cls
     ), patch("builtins.print"):
@@ -71,15 +75,23 @@ def _run(instance, args):
 def test_auto_and_init_generate_with_cli_model(flags):
     kwargs = _run(_instance(), _args(**flags))
 
-    config_list = kwargs.get("config_list")
-    assert config_list, "AutoGenerator was built without the CLI config_list"
-    assert config_list[0]["model"] == "anthropic/claude-haiku-4-5"
-    assert config_list[0]["api_key"] == "k"
-    # AutoGenerator builds its own default without api_type; keep it that way.
-    assert "api_type" not in config_list[0]
+    assert kwargs.get("config_list") == [
+        {"model": CLI_MODEL, "base_url": FRESH["base_url"], "api_key": "fresh"}
+    ]
 
 
-def test_auto_without_model_keeps_resolved_endpoint():
+def test_auto_without_model_keeps_generator_default():
     kwargs = _run(_instance(), _args(model=None, auto=["write", "a", "poem"]))
 
-    assert kwargs["config_list"][0]["model"] == "gpt-4o-mini"
+    assert kwargs.get("config_list") is None
+
+
+def test_model_before_auto_is_parsed():
+    from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+
+    argv = ["praisonai", "--model", CLI_MODEL, "--auto", "write", "a", "poem"]
+    with patch("sys.argv", argv):
+        args, _, _ = build_argument_parser(False)
+
+    assert args.model == CLI_MODEL
+    assert args.auto == ["write", "a", "poem"]

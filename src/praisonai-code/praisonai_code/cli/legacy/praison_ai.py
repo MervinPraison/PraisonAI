@@ -2010,15 +2010,19 @@ class PraisonAI:
             sys.exit(1)
 
     def _auto_generator_config_list(self):
-        """Config for the AutoGenerator that writes the YAML.
+        """Config for the AutoGenerator that writes the YAML, or None.
 
-        Same endpoint and ``--model`` as the agents that run it, without the
-        ``api_type`` key that AutoGenerator leaves out of its own default.
+        None keeps AutoGenerator's own default. With ``--model``, resolve the
+        endpoint the same way AutoGenerator would, now that .env and saved
+        credentials are loaded, and use the requested model on it.
         """
-        return [
-            {k: v for k, v in cfg.items() if k != "api_type"}
-            for cfg in self.config_list
-        ]
+        model = getattr(getattr(self, 'args', None), 'model', None)
+        if not model:
+            return None
+        from praisonai_code.llm.config import build_config_list
+        config_list = build_config_list(include_api_type=False)
+        config_list[0]['model'] = model
+        return config_list
 
     def _extract_cli_config_for_yaml(self):
         """
