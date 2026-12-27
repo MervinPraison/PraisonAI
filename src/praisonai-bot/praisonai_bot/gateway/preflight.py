@@ -69,8 +69,10 @@ def resolve_env_token(value):
             return result.value or ""
         except Exception:  # pragma: no cover — defensive
             return ""
-    if isinstance(value, str) and value.startswith("${") and value.endswith("}"):
-        return os.environ.get(value[2:-1], "")
+    if isinstance(value, str) and "${" in value:
+        from praisonai_bot.gateway.server import WebSocketGateway
+
+        return WebSocketGateway._substitute_env_vars(value)
     return value
 
 

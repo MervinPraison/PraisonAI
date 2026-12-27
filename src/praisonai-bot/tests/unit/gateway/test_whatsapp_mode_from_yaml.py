@@ -142,6 +142,21 @@ def test_preflight_resolves_the_platform_and_mode_from_the_environment(write, mo
     assert result.ok and result.details == {"mode": "web"}
 
 
+@pytest.mark.parametrize("padded", [False, True])
+def test_whatsapp_preflight_uses_gateway_environment_substitution(write, monkeypatch, padded):
+    monkeypatch.setenv("WA_PLATFORM", "whatsapp")
+    monkeypatch.setenv("WA_PLATFORM_SUFFIX", "app")
+    monkeypatch.setenv("WA_MODE", "web")
+    platform = "whats${WA_PLATFORM_SUFFIX}" if padded else "${WA_PLATFORM}"
+    mode = " ${WA_MODE} " if padded else "${WA_MODE}"
+    path = write(team={"platform": platform, "mode": mode})
+    config = WebSocketGateway.load_gateway_config(path)
+    assert config["channels"]["team"]["mode"] == "web"
+
+    result = asyncio.run(probe_channels_from_config(path))["team"]
+    assert result.ok and result.details == {"mode": "web"}
+
+
 def _cloud_probe_session(status):
     response = MagicMock(status=status)
     response.json = AsyncMock(return_value={"verified_name": "fixture"})
