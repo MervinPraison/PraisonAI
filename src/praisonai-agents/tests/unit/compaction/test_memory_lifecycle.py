@@ -396,12 +396,13 @@ def test_compaction_does_not_restore_cleared_history(asynchronous, replace_list)
         clear(messages)
 
     agent._memory_instance = SimpleNamespace(on_pre_compress=clear, aon_pre_compress=aclear)
-    if asynchronous:
-        applied = asyncio.run(agent._apply_context_compaction_async(agent.chat_history, HookEvent))
-    else:
-        applied = agent._apply_context_compaction(agent.chat_history, HookEvent)
-    assert applied is False
+    with pytest.raises(InterruptedError, match="history changed"):
+        if asynchronous:
+            asyncio.run(agent._apply_context_compaction_async(agent.chat_history, HookEvent))
+        else:
+            agent._apply_context_compaction(agent.chat_history, HookEvent)
     assert agent.chat_history == [fresh]
+    assert not agent._history_lock._pre_compress_seen[2]
 
 
 def test_sync_fallback_deadline_covers_executor_queue(monkeypatch):
@@ -485,3 +486,92 @@ def test_cancelled_sync_fallback_releases_single_worker_executor():
             _active_turn_cancel.reset(token)
 
     asyncio.run(exercise())
+
+
+def test_custom_achat_reset_during_memory_hook_stops_before_provider(monkeypatch):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent = _agent()
+    agent._using_custom_llm = True
+    agent.chat_history.extend(_history())
+    fresh = {"role": "user", "content": "new conversation"}
+
+    async def route(*, messages, **kwargs):
+        return CompactionRoute.FITS, messages
+
+    async def clear(messages):
+        agent.clear_history()
+        # Represent an external conversation reset, not an append owned by
+        # the interrupted turn's rollback tracker.
+        agent.chat_history.append(fresh)
+
+    agent._memory_instance = SimpleNamespace(aon_pre_compress=clear)
+    complete = AsyncMock(return_value="must not send")
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", route)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", complete)
+    with pytest.raises(InterruptedError, match="history changed"):
+        asyncio.run(agent.achat("continue", stream=False))
+    complete.assert_not_awaited()
+    assert agent.chat_history == [fresh]
+
+
+def test_public_delete_history_prunes_notification_cache():
+    agent = _agent()
+    agent.chat_history.extend(_history())
+    agent._memory_instance = SimpleNamespace(on_pre_compress=lambda messages: None)
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(
+        return_value=SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="done", tool_calls=None), finish_reason="stop",
+        )], usage=None)))))
+    with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+          patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
+        assert agent.chat("continue", stream=False) == "done"
+    seen = agent._history_lock._pre_compress_seen[2]
+    assert seen
+    while agent.chat_history:
+        assert agent.delete_history(0)
+    assert not seen
+
+
+def test_reset_during_live_summarization_never_notifies_stale_messages(monkeypatch):
+    agent = _agent()
+    agent.execution.compaction_strategy = CompactionStrategy.LLM_SUMMARIZE
+    agent.chat_history.extend(_history())
+    fresh = {"role": "user", "content": "new conversation"}
+    notify = AsyncMock()
+    agent._memory_instance = SimpleNamespace(aon_pre_compress=notify)
+
+    async def summarize(compactor, messages):
+        agent.clear_history()
+        agent.chat_history.append(fresh)
+        return ContextCompactor(max_tokens=100).compact(messages)
+
+    monkeypatch.setattr(agent, "_create_llm_summarize_function", lambda **kwargs: AsyncMock())
+    monkeypatch.setattr(ContextCompactor, "compact_async", summarize)
+    with pytest.raises(InterruptedError, match="history changed"):
+        asyncio.run(agent._apply_context_compaction_async(agent.chat_history, HookEvent))
+    notify.assert_not_awaited()
+    assert agent.chat_history == [fresh]
+
+
+def test_custom_achat_reset_after_local_compaction_cannot_restore_history(monkeypatch):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent = _agent()
+    agent._using_custom_llm = True
+    agent.chat_history.extend(_history())
+    fresh = {"role": "user", "content": "replacement conversation"}
+
+    async def route(*, messages, **kwargs):
+        return CompactionRoute.COMPACT_NEEDED, list(messages[-3:])
+
+    async def complete(kwargs):
+        agent.clear_history()
+        agent.chat_history.append(fresh)
+        return "old response"
+
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", route)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", complete)
+    with pytest.raises(InterruptedError, match="history changed"):
+        asyncio.run(agent.achat("continue", stream=False))
+    assert agent.chat_history == [fresh]

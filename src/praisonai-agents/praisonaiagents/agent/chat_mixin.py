@@ -2886,19 +2886,6 @@ class ChatMixin:
         return fresh, (state, seen, claimed)
 
     @staticmethod
-    def _prune_pre_compress_seen(state, live=None):
-        """Drop discarded raw-history references (caller holds the state lock)."""
-        previous = getattr(state, "_pre_compress_seen", None)
-        if previous is None:
-            return
-        if live is None:
-            live = {id(message): message for message in state.value}
-        seen = previous[2]
-        for key in list(seen):
-            if live.get(key) is not seen[key]:
-                del seen[key]
-
-    @staticmethod
     def _retry_pre_compress(reservation):
         if reservation is not None:
             state, seen, claimed = reservation
@@ -6946,6 +6933,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 from ..context.policy import CompactionRoute, CompactionStrategy
 
                 history = self.chat_history
+                turn_history_ref = history
                 history_snapshot = list(history)
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
@@ -6972,13 +6960,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.debug(f"[proactive-context-async] fallback: {_ce}")
                     effective_history = self.chat_history
                     
-                # The fallback mutates history in place. Run it only when
-                # proactive handling did not already build the model's context.
+                # The fallback mutates history in place. A reset invalidates
+                # this turn rather than allowing an old transcript to escape.
+                if not self._history_snapshot_matches(turn_history_ref, history_snapshot):
+                    raise InterruptedError("Agent chat cancelled: history changed during compaction")
                 if effective_history is self.chat_history:
                     from ..hooks import HookEvent as _HE
                     fallback_history = list(effective_history) if source_view is not None else effective_history
                     if await self._apply_context_compaction_async(fallback_history, _HE):
                         effective_history = fallback_history
+                        if fallback_history is history:
+                            history_snapshot = list(history)
 
                 # Durable replay can extend unchanged history without covering a new prefix.
                 needs_checkpoint = source_view is not None and effective_history is not self.chat_history
@@ -7067,6 +7059,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             history = history[:-1]
                         llm_kwargs["chat_history"] = history
 
+                    if not self._history_snapshot_matches(turn_history_ref, history_snapshot):
+                        raise InterruptedError("Agent chat cancelled: history changed during compaction")
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
                     tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
@@ -7077,7 +7071,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if effective_history is not self.chat_history and (
                         not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
                     ):
-                        self._replace_chat_history(effective_history, previous_history=history_snapshot)
+                        if self._replace_chat_history(effective_history, previous_history=history_snapshot,
+                                                      expected_history=turn_history_ref) is False:
+                            raise InterruptedError("Agent chat cancelled: history changed during compaction")
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -7105,7 +7101,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError):
+                except (ToolExecutionError, BudgetExceededError, InterruptedError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -9338,12 +9334,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 else:
                     compacted_msgs, _cr = _compactor.compact(source)
+                if live_history and not self._history_snapshot_matches(messages, source):
+                    raise InterruptedError("Agent chat cancelled: history changed during compaction")
                 self._notify_memory_pre_compress(source, compacted_msgs)
             
             if live_history:
                 if self._replace_chat_history(compacted_msgs, previous_history=source,
                                               expected_history=messages) is False:
-                    return False
+                    raise InterruptedError("Agent chat cancelled: history changed during compaction")
             else:
                 messages[:] = compacted_msgs
             logger.info(
@@ -9428,6 +9426,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     compacted_msgs, _cr = await _compactor.compact_async(source)
                 else:
                     compacted_msgs, _cr = _compactor.compact(source)
+                if live_history and not self._history_snapshot_matches(messages, source):
+                    raise InterruptedError("Agent chat cancelled: history changed during compaction")
                 await self._anotify_memory_pre_compress(source, compacted_msgs)
             
             # If messages is the same object as chat_history, replace chat history
@@ -9435,7 +9435,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if live_history:
                 if self._replace_chat_history(compacted_msgs, previous_history=source,
                                               expected_history=messages) is False:
-                    return False
+                    raise InterruptedError("Agent chat cancelled: history changed during compaction")
             else:
                 messages[:] = compacted_msgs
             logger.info(

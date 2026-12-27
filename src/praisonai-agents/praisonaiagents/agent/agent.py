@@ -2942,18 +2942,32 @@ Your Role: {self.role}
             if owned is not None:
                 owned.extend(messages)
     
+    @staticmethod
+    def _is_append_only_history(history, expected_history, snapshot):
+        return (history is expected_history and snapshot is not None
+                and len(history) >= len(snapshot)
+                and all(old is live for old, live in zip(snapshot, history)))
+
+    def _history_snapshot_matches(self, expected_history, snapshot):
+        state = self._history_lock
+        with state.lock():
+            matches = self._is_append_only_history(state.value, expected_history, snapshot)
+            if not matches:
+                self._prune_pre_compress_seen(state)
+            return matches
+
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None, expected_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
-            if expected_history is not None and (
-                history is not expected_history or previous_history is None
-                or len(history) < len(previous_history)
-                or any(old is not live for old, live in zip(previous_history, history))
+            if expected_history is not None and not self._is_append_only_history(
+                history, expected_history, previous_history
             ):
-                # A reset or rewrite invalidated the snapshot; do not restore it.
+                # A reset or rewrite invalidated the snapshot; do not restore it
+                # or retain removed messages in the notification cache.
+                self._prune_pre_compress_seen(self._history_lock)
                 return False
             if previous_history is not None:
                 known = {id(message) for message in previous_history}
