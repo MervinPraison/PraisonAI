@@ -98,6 +98,7 @@ class TestAutoAgentsAgentCreation:
     @pytest.fixture
     def build(self, monkeypatch, tmp_path):
         from praisonaiagents.agents.autoagents import AutoAgents, AutoAgentsConfig
+        from praisonaiagents.config.loader import clear_config_cache
 
         monkeypatch.chdir(tmp_path)
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
@@ -117,7 +118,9 @@ class TestAutoAgentsAgentCreation:
         def create(**kwargs):
             return AutoAgents(instructions=plan.main_instruction, memory=False, llm="gpt-4o", **kwargs)
 
-        return create
+        clear_config_cache()
+        yield create
+        clear_config_cache()
 
     @pytest.mark.parametrize("options, expected", [
         ({}, (False, 1, 3, "gpt-4o")),
@@ -137,20 +140,14 @@ class TestAutoAgentsAgentCreation:
         ({"reflect_llm": "gpt-4o"}, (2, 5, "gpt-4o")),
     ])
     def test_self_reflect_keeps_unspecified_project_settings(self, build, tmp_path, options, expected):
-        from praisonaiagents.config.loader import clear_config_cache
-
         (tmp_path / "praisonai.toml").write_text(
             '[defaults.reflection]\nenabled = true\nllm = "gpt-4o-mini"\n'
             'prompt = "Check the sources"\nmin_iterations = 2\nmax_iterations = 5\n'
         )
-        clear_config_cache()
-        try:
-            for agent in build(self_reflect=True, **options).agents:
-                assert agent.self_reflect
-                assert (agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
-                assert agent.reflect_prompt == "Check the sources"
-        finally:
-            clear_config_cache()
+        for agent in build(self_reflect=True, **options).agents:
+            assert agent.self_reflect
+            assert (agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
+            assert agent.reflect_prompt == "Check the sources"
 
     def test_legacy_limits_apply_to_each_member(self, build):
         team = build(max_iter=3, max_rpm=5, max_execution_time=9)
@@ -168,18 +165,30 @@ class TestAutoAgentsAgentCreation:
         ({"execution": False, "reflection": False}, (20, None, None, False)),
     ])
     def test_member_file_defaults(self, build, tmp_path, options, expected):
-        from praisonaiagents.config.loader import clear_config_cache
-
         (tmp_path / "praisonai.toml").write_text(
             "[defaults.execution]\nenabled = true\nmax_iter = 3\nmax_rpm = 5\nmax_execution_time = 9\n"
             "[defaults.reflection]\nenabled = true\n"
         )
-        clear_config_cache()
-        try:
-            agent = build(**options).agents[0]
-            assert (agent.max_iter, agent.max_rpm, agent.max_execution_time, agent.self_reflect) == expected
-        finally:
-            clear_config_cache()
+        agent = build(**options).agents[0]
+        assert (agent.max_iter, agent.max_rpm, agent.max_execution_time, agent.self_reflect) == expected
+
+    def test_member_iteration_limit_overrides_file_step_budget(self, build, tmp_path):
+        (tmp_path / "praisonai.toml").write_text(
+            "[defaults.execution]\nenabled = true\nmax_steps = 12\nmax_rpm = 5\n"
+        )
+        agent = build(max_iter=3).agents[0]
+        assert agent.max_iter == 3
+        assert agent.execution.resolved_max_steps() == 3
+        assert agent.max_rpm == 5
+
+    def test_legacy_code_mode_does_not_opt_into_project_code_tools(self, build, tmp_path):
+        (tmp_path / "praisonai.toml").write_text(
+            '[defaults.execution]\nenabled = true\ncode_tools = true\ncode_tools_allow = ["lookup"]\n'
+        )
+        agent = build(allow_code_execution=True, code_execution_mode="isolated").agents[0]
+        assert agent.execution.code_execution
+        assert not agent.execution.code_tools
+        assert not agent.execution.code_tools_allow
 
     def test_defaults_are_unchanged(self, build):
         agent = build().agents[0]

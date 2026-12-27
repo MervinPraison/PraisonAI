@@ -507,13 +507,18 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             return self._execution
         overrides = {}
         if self.max_iter is not None:
-            overrides["max_iter"] = self.max_iter
+            # A file's max_steps would otherwise take precedence over this explicit limit.
+            overrides.update(max_iter=self.max_iter, max_steps=None)
         if self.max_rpm is not None:
             overrides["max_rpm"] = self.max_rpm
         if self.max_execution_time is not None:
             overrides["max_execution_time"] = self.max_execution_time
         if self.allow_code_execution or self.code_execution_mode != "safe":
-            overrides.update(code_execution=bool(self.allow_code_execution), code_mode=self.code_execution_mode)
+            # Legacy code execution never granted generated code access to member tools.
+            overrides.update(
+                code_execution=bool(self.allow_code_execution), code_mode=self.code_execution_mode,
+                code_tools=False, code_tools_allow=None,
+            )
         if not overrides:
             return None
 
