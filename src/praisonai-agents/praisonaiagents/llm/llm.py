@@ -46,6 +46,14 @@ from ._model_middleware import around_completion, around_responses, around_respo
 logger = get_logger(__name__)
 
 
+def _first_choice_message(response: Any) -> Any:
+    """Return the first choice's message from a completion response, or None."""
+    choices = _field(response, "choices")
+    if not choices:
+        return None
+    return _field(choices[0], "message")
+
+
 # Sentinel returned as the "arguments" value when a tool call's argument string
 # cannot be parsed (e.g. truncated by max_tokens or a dropped connection).
 # It is distinct from {} ("no arguments"): {} would silently execute the tool
@@ -4841,8 +4849,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                             )
                                             _final_llm_response = final_response  # Store for token usage extraction
                                             self._record_finish_reason(final_response)
-                                            # Handle None content from Gemini
-                                            response_content = final_response["choices"][0]["message"].get("content")
+                                            # Handle None content from Gemini or empty choices
+                                            response_content = _field(_first_choice_message(final_response), "content")
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
@@ -5037,8 +5045,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                     )
                                     _final_llm_response = final_response  # Store for token usage extraction
                                     self._record_finish_reason(final_response)
-                                # Handle None content from Gemini
-                                response_content = final_response["choices"][0]["message"].get("content")
+                                # Handle None content from Gemini or empty choices
+                                response_content = _field(_first_choice_message(final_response), "content")
                                 response_text = response_content if response_content is not None else ""
                                 
                             
@@ -5077,7 +5085,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 )
                                 callback_executed = True
                     
-                    tool_calls = final_response["choices"][0]["message"].get("tool_calls")
+                    tool_calls = _field(_first_choice_message(final_response), "tool_calls")
                     
                     
                     # Recover a tool call the provider emitted as response text
@@ -7187,10 +7195,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         self._record_finish_reason(tool_response)
                         _final_llm_response = tool_response
-                        # Handle None content from Gemini
-                        response_content = tool_response.choices[0].message.get("content")
+                        # Handle None content from Gemini or empty choices
+                        _tool_msg = _first_choice_message(tool_response)
+                        response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
-                        tool_calls = tool_response.choices[0].message.get("tool_calls", [])
+                        tool_calls = _field(_tool_msg, "tool_calls") or []
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
