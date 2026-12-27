@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .job_workflow import JobWorkflowExecutor
+from .job_workflow import JobWorkflowExecutor, _check_step_condition
 
 
 class HybridWorkflowExecutor:
@@ -74,6 +74,7 @@ class HybridWorkflowExecutor:
 
         console = Console()
         dry_run = "--dry-run" in args
+        _validate_job_workflow_steps(self._data, self._file_path, hybrid=self)
         flags = self._parse_flags(args)
 
         # Header
@@ -321,21 +322,25 @@ class HybridWorkflowExecutor:
     _safe_eval_ast = JobWorkflowExecutor._safe_eval_ast
 
 
-def _validate_job_workflow_steps(data: dict, file_path: str) -> None:
+def _validate_job_workflow_steps(
+    data: dict, file_path: str, *, hybrid: Optional[HybridWorkflowExecutor] = None
+) -> None:
     """Check job and hybrid step shapes using the same detectors as execution."""
     steps = data.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("Workflow has no steps to run. Add a non-empty steps list.")
 
-    hybrid = HybridWorkflowExecutor(data, file_path) if data.get("type") == "hybrid" else None
+    if hybrid is None and data.get("type") == "hybrid":
+        hybrid = HybridWorkflowExecutor(data, file_path)
     job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
 
     def validate_step(step: object, label: str, *, allow_parallel: bool) -> None:
         if not isinstance(step, dict):
             raise ValueError(f"{label} must be a mapping.")
-        condition = step.get("if")
-        if condition is not None and not isinstance(condition, str):
-            raise ValueError(f"{label} if condition must be a string.")
+        try:
+            _check_step_condition(step)
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
 
         kind, target = job._detect_step_type(step)
         if kind in ("agent", "judge", "approve"):

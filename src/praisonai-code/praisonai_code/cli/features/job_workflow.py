@@ -32,6 +32,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
+def _check_step_condition(step: Dict[str, Any]) -> None:
+    condition = step.get("if")
+    if condition is not None and not isinstance(condition, str):
+        raise ValueError("if condition must be a string.")
+
+
 class JobWorkflowExecutor:
     """
     Execute a `type: job` workflow — ordered steps with optional AI integration.
@@ -94,6 +100,11 @@ class JobWorkflowExecutor:
             ))
             return {"ok": False, "error": "Job workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true or use --dry-run"}
         
+        # Check all conditions before dispatch, including steps reached after a
+        # successful command. Malformed conditions must never allow a partial run.
+        for step in self._steps:
+            _check_step_condition(step)
+
         flags = self._parse_flags(args)
 
         # Header

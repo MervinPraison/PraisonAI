@@ -152,3 +152,26 @@ def test_hybrid_parallel_children_respect_conditions(workflow, monkeypatch):
     code, out = workflow(text)
     assert code == 0, out
     assert checked == ["keep this"]
+
+
+@pytest.mark.parametrize("kind", ["job", "hybrid"])
+@pytest.mark.parametrize("condition", ["false", "true"])
+def test_run_checks_the_whole_definition_before_dispatch(workflow, monkeypatch, kind, condition):
+    from praisonai.cli.features.hybrid_workflow import HybridWorkflowExecutor
+    from praisonai.cli.features.job_workflow import JobWorkflowExecutor
+
+    called = []
+
+    def executed(*args):
+        called.append(args)
+        return {"ok": True, "output": "done"}
+
+    monkeypatch.setattr(JobWorkflowExecutor, "_execute_step", executed)
+    monkeypatch.setattr(HybridWorkflowExecutor, "_execute_job_step", executed)
+    if kind == "hybrid":
+        invalid_step = f"  - parallel:\n      - {{run: second, if: {condition}}}\n"
+    else:
+        invalid_step = f"  - {{run: second, if: {condition}}}\n"
+    code, out = workflow(f"type: {kind}\nsteps:\n  - run: first\n" + invalid_step)
+    assert not called
+    assert code == 1 and "if condition must be a string" in out
