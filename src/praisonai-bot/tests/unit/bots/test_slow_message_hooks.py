@@ -197,6 +197,50 @@ async def test_a_late_hook_does_not_extend_an_earlier_burst(monkeypatch, album_o
         await asyncio.gather(first, late)
 
 
+@pytest.mark.asyncio
+async def test_album_hook_enrollment_has_a_total_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from praisonai_bot.bots import _protocol_mixin
+
+    now = 0.0
+    monkeypatch.setattr(_protocol_mixin, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+        Event=asyncio.Event, sleep=asyncio.sleep,
+    ))
+    bot = _whatsapp(lambda data: None, debounce_ms=0)
+    bot._album = SimpleNamespace(_window_s=1.0, _max_items=2)
+    entered = [asyncio.Event() for _ in range(4)]
+    release_first, release_last = asyncio.Event(), asyncio.Event()
+
+    async def hook(_event, message):
+        index = int(message.content)
+        entered[index].set()
+        await (release_last if index == 3 else release_first).wait()
+        return {}
+
+    monkeypatch.setattr(bot, "_fire_off_loop", hook)
+    tasks = []
+    try:
+        for index in range(4):
+            now = index * 0.75
+            message = BotMessage(
+                message_id=str(index), content=str(index), sender=BotUser(user_id="1"),
+                channel=BotChannel(channel_id="group"),
+            )
+            message._inbound_media_group_id = "album"
+            tasks.append(asyncio.create_task(bot.afire_message_received(message)))
+            await asyncio.wait_for(entered[index].wait(), timeout=1)
+
+        release_first.set()
+        await asyncio.wait_for(asyncio.shield(asyncio.gather(*tasks[:3])), timeout=1)
+        assert not tasks[-1].done()
+    finally:
+        release_first.set()
+        release_last.set()
+        await asyncio.gather(*tasks)
+    assert not bot._inbound_hooks
+
+
 @pytest.mark.parametrize("debounce_ms, first, sender", [(0, "one", "1"), (50, "one", "2"), (50, "stop", "1")])
 def test_an_answer_does_not_wait_for_the_hook_of_a_later_message(debounce_ms, first, sender):
     async def run():

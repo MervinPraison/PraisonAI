@@ -540,14 +540,16 @@ async def test_an_album_stays_one_turn_when_a_hook_takes_longer_than_its_window(
 
 
 @pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.parametrize("starts_with_text", [True, False], ids=["mixed", "album-only"])
 @pytest.mark.asyncio
-async def test_plain_text_does_not_split_a_later_album(start, monkeypatch):
+async def test_slow_hooks_preserve_album_grouping(start, monkeypatch, starts_with_text):
     api, agent, stop = await start(
         metadata={"media_group_window_ms": 400, "max_inbound_media_bytes": 0}
     )
+    first = "plain text" if starts_with_text else "first photo"
     entered = {
         label: asyncio.Event()
-        for label in ("plain text", "two photos", "[Media received]")
+        for label in (first, "photo album", "[Media received]")
     }
     release_first = asyncio.Event()
     release_last = asyncio.Event()
@@ -565,11 +567,14 @@ async def test_plain_text_does_not_split_a_later_album(start, monkeypatch):
     agent.release.set()
     try:
         photo = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
-        api.say("plain text")
-        await asyncio.wait_for(entered["plain text"].wait(), timeout=2)
+        if starts_with_text:
+            api.say(first)
+        else:
+            api.say("", photo=photo, caption=first, media_group_id="album")
+        await asyncio.wait_for(entered[first].wait(), timeout=2)
         await asyncio.sleep(0.24)
-        api.say("", photo=photo, caption="two photos", media_group_id="album")
-        await asyncio.wait_for(entered["two photos"].wait(), timeout=2)
+        api.say("", photo=photo, caption="photo album", media_group_id="album")
+        await asyncio.wait_for(entered["photo album"].wait(), timeout=2)
         await asyncio.sleep(0.24)
         api.say("", photo=photo, media_group_id="album")
         await asyncio.wait_for(entered["[Media received]"].wait(), timeout=2)
@@ -577,9 +582,10 @@ async def test_plain_text_does_not_split_a_later_album(start, monkeypatch):
         release_first.set()
         await asyncio.sleep(0.5)
         release_last.set()
-        await api.until(lambda: len(api.sent) >= 2)
+        expected = [first, "photo album"] if starts_with_text else [first]
+        await api.until(lambda: len(api.sent) >= len(expected))
         await asyncio.sleep(0.5)
-        assert agent.calls == ["plain text", "two photos"]
+        assert agent.calls == expected
     finally:
         release_first.set()
         release_last.set()

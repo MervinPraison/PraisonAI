@@ -546,8 +546,9 @@ class MessageHookMixin:
             window = getattr(debouncer, "_debounce_s", 0)
             max_wait = getattr(debouncer, "_max_wait_s", 0) or window
         else:
-            window = getattr(getattr(self, "_album", None), "_window_s", 0)
-            max_wait = window
+            album = getattr(self, "_album", None)
+            window = getattr(album, "_window_s", 0)
+            max_wait = window * getattr(album, "_max_items", 1)
         # Album siblings and text bursts have independent deadlines.
         key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
                getattr(message, "thread_id", None), album_id)
@@ -560,8 +561,12 @@ class MessageHookMixin:
         if burst is None or now >= burst.deadline:
             burst = bursts[key] = SimpleNamespace(
                 hooks=0, joined=False, done=asyncio.Event(),
-                deadline=now + max_wait,
+                deadline=now + max_wait, max_deadline=now + max_wait,
             )
+        if album_id is not None:
+            # Follow the collector's silence window, with a finite total span
+            # even if more parts keep arriving while the hooks are pending.
+            burst.deadline = min(now + window, burst.max_deadline)
         burst.hooks += 1
         try:
             result = await self._fire_off_loop("message_received", message)
