@@ -660,7 +660,8 @@ def test_compaction_keeps_late_tool_result_in_its_recorded_exchange(call_retaine
     agent.chat_history.append(late)
     compacted = [call, note, peer, prompt] if call_retained else [prompt]
     assert agent._replace_chat_history(compacted, previous_history=snapshot)
-    assert agent.chat_history == [call, late, peer, prompt]
+    assert agent.chat_history[:-1] == compacted
+    assert agent.chat_history[-1] == {"role": "assistant", "content": "[deferred-result:deferred-1] completed value"}
 
 
 def test_public_custom_achat_compaction_pairs_late_deferred_tool_result(monkeypatch):
@@ -688,7 +689,36 @@ def test_public_custom_achat_compaction_pairs_late_deferred_tool_result(monkeypa
     monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", complete)
     assert asyncio.run(agent.achat("continue", stream=False)) == "done"
     submitted = complete.await_args.args[0]["chat_history"]
-    i = next(i for i,m in enumerate(submitted) if m is late)
-    assert submitted[i-1] is call
-    assert note not in submitted
-    assert sum(m.get("tool_call_id") == "deferred-1" for m in submitted) == 1
+    assert {"role": "assistant", "content": "[deferred-result:deferred-1] completed value"} in submitted
+    assert call not in submitted and note not in submitted
+    assert not any(m.get("tool_call_id") == "deferred-1" for m in submitted)
+    assert not any(m.get("role") == "user" and m.get("content") == "continue" for m in submitted)
+
+
+@pytest.mark.parametrize("call_retained", [False, True])
+def test_late_compaction_notice_preserves_auto_save_prefix(tmp_path, call_retained):
+    from praisonaiagents.config import MemoryConfig
+    from praisonaiagents.session import DefaultSessionStore
+
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    agent = Agent(model="gpt-4o-mini", instructions="test", output="silent",
+                  memory=MemoryConfig(history=True, auto_save="late-compaction"))
+    agent._session_store = store
+    agent._init_session_store()
+    call = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": "late-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+    }, {"id": "peer-2", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+    note = {"role": "tool", "tool_call_id": "late-1", "content": "pending"}
+    peer = {"role": "tool", "tool_call_id": "peer-2", "content": "saved peer"}
+    prompt = {"role": "user", "content": "saved prompt"}
+    agent.chat_history.extend([call, note, peer, prompt])
+    agent._auto_save_session()
+    snapshot = list(agent.chat_history)
+    agent.chat_history.append({"role": "tool", "tool_call_id": "late-1", "content": "resolved"})
+    compacted = [call, note, peer, prompt] if call_retained else [prompt]
+    assert agent._replace_chat_history(compacted, previous_history=snapshot)
+    agent._auto_save_session()
+    saved = store.get_chat_history("late-compaction")
+    contents = [m.get("content") for m in saved]
+    assert contents.count("saved peer") == contents.count("saved prompt") == 1
+    assert contents.count("[deferred-result:late-1] resolved") == 1

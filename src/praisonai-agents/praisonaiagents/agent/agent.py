@@ -2958,43 +2958,28 @@ Your Role: {self.role}
 
     @staticmethod
     def _merge_compaction_appends(new_history, previous_history, appended):
-        """Retain late appends without orphaning a deferred tool's exchange."""
-        from .memory_mixin import _exchange_spans
-
-        result = list(new_history)
-
-        def find_call(messages, call_id):
-            for start, end in _exchange_spans(messages):
-                for call in messages[start].get("tool_calls") or ():
-                    identifier = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
-                    if identifier == call_id:
-                        return start, end
-            return None
-
+        """Represent old deferred completions as independent history notices."""
+        old_calls = {
+            call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+            for message in previous_history
+            for call in message.get("tool_calls") or ()
+        }
+        answered = {message.get("tool_call_id") for message in previous_history
+                    if message.get("role") == "tool"}
+        result, aliases = list(new_history), {}
         for message in appended:
             call_id = message.get("tool_call_id") if message.get("role") == "tool" else None
-            old_span = find_call(previous_history, call_id) if call_id else None
-            if old_span is None:
-                result.append(message)
-                continue
-            span = find_call(result, call_id)
-            if span is None:
-                # Restore the actual recorded exchange (not a fabricated call).
-                # Keep the current user's trailing prompt last when possible.
-                start, end = old_span
-                exchange = previous_history[start:end]
-                pos = len(result) - 1 if result and result[-1].get("role") == "user" else len(result)
-                result[pos:pos] = exchange
-                span = pos, pos + len(exchange)
-            start, end = span
-            for j in range(start + 1, end):
-                if result[j].get("tool_call_id") == call_id:
-                    # The resolved result replaces the provisional note.
-                    result[j] = message
-                    break
+            if call_id and call_id in old_calls and call_id in answered:
+                # The original call already received its provisional result.
+                # A late completion is a notification, not a second tool reply.
+                # Keep its content (including any external-content fence) and
+                # append position; relocating it breaks the auto-save cursor.
+                notice = {"role": "assistant", "content": f"[deferred-result:{call_id}] {message.get('content', '')}"}
+                aliases[id(notice)] = id(message)
+                result.append(notice)
             else:
-                result.insert(end, message)
-        return result
+                result.append(message)
+        return result, aliases
 
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None, expected_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
@@ -3009,17 +2994,19 @@ Your Role: {self.role}
                 # or retain removed messages in the notification cache.
                 self._prune_pre_compress_seen(self._history_lock)
                 return False
+            aliases = {}
             if previous_history is not None:
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
                 appended = [message for message in history if id(message) not in known]
-                new_history = self._merge_compaction_appends(new_history, previous_history, appended)
+                new_history, aliases = self._merge_compaction_appends(new_history, previous_history, appended)
             # Re-sync the positional auto-save cursor (#6217): resume at the
             # first unsaved survivor, or right after the last survivor so
             # appended messages (e.g. durable replays) are saved; summaries
             # placed before survivors are not re-persisted.
             last = getattr(self, '_auto_save_last_index', 0)
             old = {id(m): i >= last for i, m in enumerate(history)}
+            old.update({new_id: old[old_id] for new_id, old_id in aliases.items()})
             cursor = len(new_history)
             survivors = [i for i, m in enumerate(new_history) if id(m) in old]
             if survivors:

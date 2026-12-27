@@ -3397,9 +3397,17 @@ class ChatMixin:
         the turn keep their order.
         """
         if history:
-            last = history[-1]
-            if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
-                return list(history[:-1])
+            # Late completion notices may follow the stored prompt. The backend
+            # appends the prompt again; preserve the notices but omit its copy.
+            index = len(history) - 1
+            while (index >= 0 and isinstance(history[index], dict)
+                   and history[index].get("role") == "assistant"
+                   and str(history[index].get("content", "")).startswith("[deferred-result:")):
+                index -= 1
+            if index >= 0:
+                last = history[index]
+                if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
+                    return list(history[:index]) + list(history[index + 1:])
         return history
 
     def _custom_llm_hook_messages(self, llm_kwargs):
