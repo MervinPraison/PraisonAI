@@ -88,7 +88,8 @@ def test_auto_without_model_keeps_generator_default():
 
 def test_model_before_auto_is_parsed():
     # The legacy parser lives in the optional praisonai wrapper.
-    builder = pytest.importorskip("praisonai.cli.legacy.dispatch.argparse_builder")
+    pytest.importorskip("praisonai")
+    from praisonai.cli.legacy.dispatch import argparse_builder as builder
 
     argv = ["praisonai", "--model", CLI_MODEL, "--auto", "write", "a", "poem"]
     with patch("sys.argv", argv):
