@@ -136,8 +136,28 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
             """)
             
             await conn.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{sessions_table}_user
+                ON {sessions_table}(user_id)
+            """)
+            
+            await conn.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{sessions_table}_agent
+                ON {sessions_table}(agent_id)
+            """)
+            
+            await conn.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{sessions_table}_updated
+                ON {sessions_table}(updated_at DESC)
+            """)
+            
+            await conn.execute(f"""
                 CREATE INDEX IF NOT EXISTS idx_{messages_table}_session 
                 ON {messages_table}(session_id)
+            """)
+            
+            await conn.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{messages_table}_created
+                ON {messages_table}(created_at DESC)
             """)
     
     async def create_session(self, session: ConversationSession) -> ConversationSession:

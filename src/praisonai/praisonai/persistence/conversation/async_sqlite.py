@@ -106,8 +106,23 @@ class AsyncSQLiteConversationStore(AsyncConversationStore):
         """)
         
         await self._conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{sessions_table}_user
+            ON {sessions_table}(user_id)
+        """)
+        
+        await self._conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{sessions_table}_agent
+            ON {sessions_table}(agent_id)
+        """)
+        
+        await self._conn.execute(f"""
             CREATE INDEX IF NOT EXISTS idx_{messages_table}_session 
             ON {messages_table}(session_id)
+        """)
+        
+        await self._conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{messages_table}_created
+            ON {messages_table}(session_id, created_at)
         """)
         
         await self._conn.commit()
