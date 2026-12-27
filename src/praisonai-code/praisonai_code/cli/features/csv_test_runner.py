@@ -607,26 +607,21 @@ Be strict but fair. A score of 7+ means the response adequately meets the rubric
         """Parse score from judge response."""
         import re
         
-        # Try to find "SCORE: X" pattern
-        match = re.search(r"SCORE:\s*(\d+(?:\.\d+)?)", response, re.IGNORECASE)
-        if match:
-            try:
-                return float(match.group(1))
-            except ValueError:
-                pass
-        
-        # Try to find standalone number at start
-        match = re.search(r"^(\d+(?:\.\d+)?)", response.strip())
-        if match:
-            try:
-                score = float(match.group(1))
-                if 1 <= score <= 10:
-                    return score
-            except ValueError:
-                pass
-        
-        return None
-    
+        # A supplied label takes precedence over an unrelated leading number.
+        label = re.search(r"\bSCORE:\s*", response, re.IGNORECASE)
+        value = response[label.end():] if label else response.lstrip()
+        # Accept a complete decimal value, optionally written as "8 / 10".
+        match = re.match(
+            r"(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?(?![ \t]*/)"
+            r"(?=$|\s|[.,:;!?](?=\s|$))",
+            value,
+        )
+        if match is None:
+            return None
+
+        score = float(match.group(1))
+        return score if 1 <= score <= 10 else None
+
     def _create_summary(self, total_duration: float) -> TestSummary:
         """Create test summary."""
         summary = TestSummary(
