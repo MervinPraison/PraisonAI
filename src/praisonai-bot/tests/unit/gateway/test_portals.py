@@ -466,6 +466,8 @@ def operator_api(monkeypatch):
     (["--host", "::1"], ("::1", 8765, {}), "http://[::1]:8765/portal/p1/tok/"),
     (["--public-url", "https://bots.example.com/"], ("127.0.0.1", 8765, {}),
      "https://bots.example.com/portal/p1/tok/"),
+    (["--public-url", "https://bots.example.com/gateway/"], ("127.0.0.1", 8765, {}),
+     "https://bots.example.com/gateway/portal/p1/tok/"),
 ])
 def test_cli_open_prints_the_link(operator_api, options, address, link):
     result = CliRunner().invoke(cli, ["portal", "open", "5173", "--name", "dashboard", "--ttl", "600", *options])
@@ -486,8 +488,17 @@ def test_cli_uses_https_for_a_gateway_that_serves_it(monkeypatch, operator_api):
     assert operator_api.calls[0][0] == ("127.0.0.1", 8765, {"context": "ctx"})
 
 
-@pytest.mark.parametrize("url", ["bots.example.com", "http://bots.example.com", "https://", "https://[::1"])
-def test_cli_refuses_a_public_url_that_is_not_private(operator_api, url):
+@pytest.mark.parametrize("url", [
+    "bots.example.com",
+    "http://bots.example.com",
+    "https://",
+    "https://[::1",
+    "https://bots.example.com/?display=1",
+    "https://bots.example.com/#landing",
+    "https://bots.example.com/?",
+    "https://bots.example.com/#",
+])
+def test_cli_refuses_an_invalid_public_base_address(operator_api, url):
     result = CliRunner().invoke(cli, ["portal", "open", "5173", "--public-url", url])
     assert result.exit_code == 1 and operator_api.calls == []
 

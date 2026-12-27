@@ -2563,6 +2563,9 @@ def gateway_portal_open(
     if public_url:
         from urllib.parse import urlsplit
 
+        if "?" in public_url or "#" in public_url:
+            print("Error: --public-url cannot include a query or fragment")
+            raise typer.Exit(1)
         try:
             parts = urlsplit(public_url)
             scheme, hostname = parts.scheme, parts.hostname
