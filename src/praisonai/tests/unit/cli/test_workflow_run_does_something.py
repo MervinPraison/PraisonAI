@@ -84,6 +84,11 @@ def test_a_broken_job_file_is_an_error(workflow):
     ("hybrid", "  - parallel:\n      - agent: null", False),
     ("job", "  - run: [echo, hello]", False),
     ("hybrid", "  - workflow: null", False),
+    ("job", "  - run: '  '", False),
+    ("hybrid", "  - parallel:\n      - run: ''", False),
+    ("hybrid", "  - workflow: {}", False),
+    ("hybrid", "  - workflow: ' '", False),
+    ("hybrid", "  - parallel:\n      - workflow: missing", False),
 ])
 def test_job_validation_matches_both_entrypoints(tmp_path, monkeypatch, workflow, kind, steps, valid):
     from praisonai.cli.features.workflow import WorkflowHandler
@@ -126,3 +131,24 @@ def test_hybrid_workflow_accepts_agent_shorthand(workflow, tmp_path, monkeypatch
     run_code, run_out = workflow(text)
     assert run_code == 0, run_out
     agent.chat.assert_called_once_with("Summarize")
+
+
+def test_hybrid_parallel_children_respect_conditions(workflow, monkeypatch):
+    from praisonai.cli.features.hybrid_workflow import HybridWorkflowExecutor
+
+    checked = []
+
+    def fake_run(self, kind, step, flags):
+        checked.append(step["run"])
+        return {"ok": True, "output": "done"}
+
+    monkeypatch.setattr(HybridWorkflowExecutor, "_execute_job_step", fake_run)
+    text = (
+        "type: hybrid\nsteps:\n"
+        "  - parallel:\n"
+        "      - {run: skip this, if: 'False'}\n"
+        "      - {run: keep this, if: 'True'}\n"
+    )
+    code, out = workflow(text)
+    assert code == 0, out
+    assert checked == ["keep this"]
