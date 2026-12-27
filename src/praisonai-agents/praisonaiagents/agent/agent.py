@@ -2942,12 +2942,19 @@ Your Role: {self.role}
             if owned is not None:
                 owned.extend(messages)
     
-    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
+    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None, expected_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
+            if expected_history is not None and (
+                history is not expected_history or previous_history is None
+                or len(history) < len(previous_history)
+                or any(old is not live for old, live in zip(previous_history, history))
+            ):
+                # A reset or rewrite invalidated the snapshot; do not restore it.
+                return False
             if previous_history is not None:
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
@@ -2970,6 +2977,7 @@ Your Role: {self.role}
             history[:] = new_history
             self._prune_pre_compress_seen(self._history_lock)
             self._auto_save_last_index = cursor
+            return True
 
     @property
     def _cache_lock(self):

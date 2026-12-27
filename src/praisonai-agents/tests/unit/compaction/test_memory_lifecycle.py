@@ -375,3 +375,113 @@ def test_history_removal_releases_notified_message_reference(replace):
     else:
         agent.chat_history = [keep]
     assert list(seen.values()) == [keep]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("replace_list", [False, True])
+def test_compaction_does_not_restore_cleared_history(asynchronous, replace_list):
+    agent = _agent()
+    agent.chat_history.extend(_history())
+    fresh = {"role": "user", "content": "new conversation"}
+
+    def clear(messages):
+        if replace_list:
+            agent.clear_history()
+        else:
+            agent.chat_history.clear()
+        agent._append_to_chat_history(fresh)
+
+    async def aclear(messages):
+        await asyncio.sleep(0)
+        clear(messages)
+
+    agent._memory_instance = SimpleNamespace(on_pre_compress=clear, aon_pre_compress=aclear)
+    if asynchronous:
+        applied = asyncio.run(agent._apply_context_compaction_async(agent.chat_history, HookEvent))
+    else:
+        applied = agent._apply_context_compaction(agent.chat_history, HookEvent)
+    assert applied is False
+    assert agent.chat_history == [fresh]
+
+
+def test_sync_fallback_deadline_covers_executor_queue(monkeypatch):
+    from threading import Event
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = _agent()
+    msg = {"role": "user", "content": "retry after queue cancel"}
+    agent.chat_history.append(msg)
+    calls = []
+    agent._memory_instance = SimpleNamespace(on_pre_compress=lambda messages: calls.extend(messages))
+    cancel = Event()
+
+    async def exercise():
+        queued = asyncio.Event()
+        unblock = asyncio.Event()
+        original = asyncio.to_thread
+
+        async def queued_worker(fn, *args):
+            queued.set()
+            await unblock.wait()
+            return await original(fn, *args)
+
+        monkeypatch.setattr(asyncio, "to_thread", queued_worker)
+        token = _active_turn_cancel.set((agent, cancel))
+        task = asyncio.create_task(agent._anotify_memory_pre_compress([msg], []))
+        try:
+            await asyncio.wait_for(queued.wait(), 5)
+            cancel.set()
+            done, _ = await asyncio.wait({task}, timeout=3)
+            assert task in done
+            with pytest.raises(InterruptedError):
+                task.result()
+            assert calls == []
+        finally:
+            unblock.set()
+            _active_turn_cancel.reset(token)
+            await asyncio.gather(task, return_exceptions=True)
+        monkeypatch.setattr(asyncio, "to_thread", original)
+        await agent._anotify_memory_pre_compress([msg], [])
+        assert calls == [msg]
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_sync_fallback_releases_single_worker_executor():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = _agent()
+    msg = {"role": "user", "content": "blocked callback"}
+    agent.chat_history.append(msg)
+    entered, release = Event(), Event()
+
+    def callback(messages):
+        entered.set()
+        release.wait(10)
+
+    agent._memory_instance = SimpleNamespace(on_pre_compress=callback)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        token = _active_turn_cancel.set((agent, Event()))
+        task = asyncio.create_task(agent._anotify_memory_pre_compress([msg], []))
+        try:
+            async def wait_for_entry():
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait_for_entry(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # The caller's cancellation does not set the turn token. The
+            # noncooperative callback is still running; the pool must be free.
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: 42), 3) == 42
+            assert not release.is_set()
+        finally:
+            release.set()
+            _active_turn_cancel.reset(token)
+
+    asyncio.run(exercise())

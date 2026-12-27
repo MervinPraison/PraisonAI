@@ -270,6 +270,12 @@ class _PreCompressAttempt:
         if not started:
             self._retry()
 
+    def check_waiter(self, check):
+        check()
+        with self._lock:
+            if self._abandoned:
+                raise InterruptedError("Memory notification waiter was cancelled")
+
     def invoke(self, callback, messages):
         if self._start():
             try:
@@ -2949,10 +2955,13 @@ class ChatMixin:
             attempt = _PreCompressAttempt(partial(self._retry_pre_compress, reservation))
             if callback is not None:
                 await arun_limited(check, attempt.ainvoke(callback, discarded))
-            elif token is not None:
-                await asyncio.to_thread(run_limited, check, attempt.invoke, sync, discarded)
             else:
-                await asyncio.to_thread(attempt.invoke, sync, discarded)
+                # A bounded outer wait covers executor queue delay. The inner
+                # daemon worker lets cancellation release the shared executor
+                # even if the synchronous provider does not cooperate.
+                wait_check = partial(attempt.check_waiter, check)
+                await arun_limited(check, asyncio.to_thread(run_limited, wait_check,
+                                                          attempt.invoke, sync, discarded))
         except asyncio.CancelledError:
             if attempt is not None:
                 attempt.abandon()
@@ -9332,7 +9341,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._notify_memory_pre_compress(source, compacted_msgs)
             
             if live_history:
-                self._replace_chat_history(compacted_msgs, previous_history=source)
+                if self._replace_chat_history(compacted_msgs, previous_history=source,
+                                              expected_history=messages) is False:
+                    return False
             else:
                 messages[:] = compacted_msgs
             logger.info(
@@ -9422,7 +9433,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
             if live_history:
-                self._replace_chat_history(compacted_msgs, previous_history=source)
+                if self._replace_chat_history(compacted_msgs, previous_history=source,
+                                              expected_history=messages) is False:
+                    return False
             else:
                 messages[:] = compacted_msgs
             logger.info(
