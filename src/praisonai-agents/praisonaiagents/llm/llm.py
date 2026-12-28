@@ -4586,13 +4586,11 @@ Respond with ONLY a valid JSON tool call in this format:
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        reasoning_content = (
-                            resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                        ).get("reasoning_content")
-                        response_text = resp["choices"][0]["message"]["content"]
+                        message = self._first_choice_message(resp)
+                        reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                        response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
-                        self._record_finish_reason(resp)
                         
                         # Emit StreamEvent for reasoning content if callback provided
                         if _emit and reasoning_content:
@@ -4842,9 +4840,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 )
                                             )
                                             _final_llm_response = final_response  # Store for token usage extraction
-                                            self._record_finish_reason(final_response)
                                             # Handle None content from Gemini
-                                            response_content = final_response["choices"][0]["message"].get("content")
+                                            response_content = _field(self._first_choice_message(final_response), "content")
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
@@ -5038,9 +5035,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                         )
                                     )
                                     _final_llm_response = final_response  # Store for token usage extraction
-                                    self._record_finish_reason(final_response)
                                 # Handle None content from Gemini
-                                response_content = final_response["choices"][0]["message"].get("content")
+                                response_content = _field(self._first_choice_message(final_response), "content")
                                 response_text = response_content if response_content is not None else ""
                                 
                             
@@ -5079,7 +5075,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 )
                                 callback_executed = True
                     
-                    tool_calls = final_response["choices"][0]["message"].get("tool_calls")
+                    tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
                     
                     
                     # Recover a tool call the provider emitted as response text
@@ -7075,12 +7071,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                         )
                     )
-                    self._record_finish_reason(resp)
                     _final_llm_response = resp
-                    reasoning_content = (
-                        resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                    ).get("reasoning_content")
-                    response_text = resp["choices"][0]["message"]["content"]
+                    message = self._first_choice_message(resp)
+                    reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                    response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
@@ -7191,12 +7185,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        self._record_finish_reason(tool_response)
                         _final_llm_response = tool_response
                         # Handle None content from Gemini
-                        response_content = tool_response.choices[0].message.get("content")
+                        _tool_msg = self._first_choice_message(tool_response)
+                        response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
-                        tool_calls = tool_response.choices[0].message.get("tool_calls", [])
+                        tool_calls = _field(_tool_msg, "tool_calls") or []
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
@@ -7861,7 +7855,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.warning(f"Failed to track token usage: {e}")
             return None
     
-    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> None:
+    def _first_choice_message(self, response: Any) -> Any:
+        """Read a completion, preserving recognized provider terminal outcomes."""
+        stop_reason = self._record_finish_reason(response)
+        choices = _field(response, "choices")
+        if not choices and stop_reason is None:
+            raise LLMResponseError("The model server returned no choices.")
+        message = _field(choices[0], "message") if choices else None
+        if message is None and stop_reason is None:
+            raise LLMResponseError("The model server returned a choice without a message.")
+        return message
+
+    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> Optional[str]:
         """Classify the provider ``finish_reason``/refusal and record it.
 
         Sets ``self._last_stop_reason`` to a distinct provider block/refusal/
@@ -7888,7 +7893,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
             if finish_reason is None and not refusal:
-                return
+                return None
             from ..agent.run_outcome import classify_finish_reason
             responses_incomplete = not choices and finish_reason is not None
             reason = classify_finish_reason(finish_reason, None if responses_incomplete else refusal)
@@ -7897,9 +7902,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 or (responses_incomplete and self._last_stop_reason == "refused")
             ):
                 self._last_stop_reason = reason
+            return reason
         except Exception:
             # Never let outcome classification break the response path.
-            return
+            return None
 
     def _record_stream_finish(self, chunk: Any) -> None:
         """Record a streamed chunk's ``finish_reason`` (e.g. ``length``) if present."""
