@@ -325,12 +325,10 @@ Improved version:"""
         except json.JSONDecodeError:
             pass
         
-        # Try to extract a JSON array of strings from surrounding text (prose,
-        # a Markdown fence). Decode from each "[" rather than matching up to
-        # the first "]", which may sit inside a string such as "list[int]".
-        # Skip brackets that index a name (arr[0]) and lists that are not
-        # query strings ([0], []), so plain numbered lists still reach the
-        # line fallback below.
+        # Try to extract a JSON array of queries from prose or a Markdown
+        # fence. Decode from each "[" so a "]" inside a query stays intact.
+        # Require at least one string to distinguish queries from incidental
+        # numeric lists, then coerce mixed entries as with a bare JSON array.
         decoder = json.JSONDecoder()
         empty_array = False
         start = text.find('[')
@@ -345,8 +343,8 @@ Improved version:"""
                     if result == []:
                         empty_array = True
                     elif (isinstance(result, list)
-                            and all(isinstance(item, str) for item in result)):
-                        return result
+                            and any(isinstance(item, str) for item in result)):
+                        return [str(item) for item in result]
             start = text.find('[', start + 1)
         if empty_array:
             return []

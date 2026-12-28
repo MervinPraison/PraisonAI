@@ -88,3 +88,16 @@ def test_fenced_empty_array_keeps_original_query():
 
     assert result.rewritten_queries == ["numpy indexing"]
 
+
+
+@pytest.mark.parametrize("reply", [
+    '```json\n["find item[0]", 17]\n```',
+    'See note [1] and [] below:\n["find item[0]", 17]',
+    '["find item[0]", 17]',
+])
+def test_query_array_with_non_string_entries_retains_coercion(reply):
+    rewriter = QueryRewriterAgent()
+    with patch.object(rewriter, "_call_agent", return_value=reply):
+        result = rewriter.rewrite("q", strategy=RewriteStrategy.SUB_QUERIES)
+
+    assert result.rewritten_queries == ["find item[0]", "17"]
