@@ -203,3 +203,33 @@ def test_stale_replay_cannot_hide_a_missing_live_message():
     projection.apply(first)
     next_event = GatewayEvent(type="message", sequence=12, data={"cursor": 4})
     assert projection.apply(next_event).has_transport_gap
+
+
+def test_snapshot_cursor_reports_a_missing_first_live_frame():
+    projection = SessionProjection()
+    projection.apply_snapshot({"messages": [], "cursor": 4})
+
+    live = GatewayEvent(type=EventType.MESSAGE, data={"seq": 7, "cursor": 7})
+    assert projection.apply(live).has_transport_gap
+    replay = GatewayEvent(type=EventType.MESSAGE, sequence=8, data={"cursor": 8})
+    assert projection.apply(replay).has_transport_gap
+
+
+def test_snapshot_cursor_ignores_a_stale_first_live_frame():
+    projection = SessionProjection()
+    projection.apply_snapshot({"messages": [], "cursor": 10})
+
+    live = GatewayEvent(type=EventType.MESSAGE, data={"seq": 8, "cursor": 8})
+    assert not projection.apply(live).has_transport_gap
+    replay = GatewayEvent(type=EventType.MESSAGE, sequence=11, data={"cursor": 11})
+    assert not projection.apply(replay).has_transport_gap
+
+
+def test_snapshot_cursor_is_independent_of_explicit_replay_sequence():
+    projection = SessionProjection()
+    projection.apply_snapshot({"messages": [], "sequence": 99, "cursor": 4})
+
+    live = GatewayEvent(type=EventType.MESSAGE, data={"seq": 5, "cursor": 5})
+    assert not projection.apply(live).has_transport_gap
+    replay = GatewayEvent(type=EventType.MESSAGE, sequence=101, data={"cursor": 6})
+    assert not projection.apply(replay).has_transport_gap

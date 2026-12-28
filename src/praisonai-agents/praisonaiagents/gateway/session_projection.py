@@ -147,7 +147,8 @@ class SessionProjection:
         self._by_request_id = {}
         self._runs = OrderedDict()
         self._has_gap = False
-        self._last_cursor = None
+        cursor = snapshot.get("cursor") if isinstance(snapshot, dict) else getattr(snapshot, "cursor", None)
+        self._last_cursor = cursor if type(cursor) is int else None
         self._live_since_replay = False
         self._expected_sequence = None
 
