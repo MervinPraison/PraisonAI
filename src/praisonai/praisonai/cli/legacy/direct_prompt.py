@@ -537,6 +537,9 @@ def handle_direct_prompt(self, prompt):
             agent_config["output"] = "verbose"  # SDK debug-level detail
         elif v >= 1:
             agent_config["output"] = "verbose"
+        elif hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output():
+            # Quiet / JSON / JSONL: agent must not print; CLI owns stdout.
+            agent_config["output"] = "silent"
         else:
             agent_config["output"] = "minimal"
         
@@ -705,13 +708,15 @@ def handle_direct_prompt(self, prompt):
                     memory_kwargs["user_id"] = self.args.user_id
                 if getattr(self.args, 'auto_save', None):
                     memory_kwargs["auto_save"] = self.args.auto_save
-                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                    if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                        print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
                 if memory_kwargs:
                     from praisonaiagents import MemoryConfig
                     agent_config["memory"] = MemoryConfig(**memory_kwargs)
                 else:
                     agent_config["memory"] = True
-                print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
             elif getattr(self.args, 'cli_project_sessions', False) and (
                 getattr(self.args, 'resume_session', None) or getattr(self.args, 'auto_save', None)
             ):
@@ -721,11 +726,13 @@ def handle_direct_prompt(self, prompt):
                     getattr(self.args, 'auto_save', None),
                 )
                 session_label = agent_config['memory'].auto_save or agent_config['memory'].session_id
-                print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
             elif getattr(self.args, 'auto_save', None):
                 from praisonaiagents import MemoryConfig
                 agent_config["memory"] = MemoryConfig(auto_save=self.args.auto_save)
-                print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
             
             if getattr(self.args, 'history', None):
                 if agent_config.get("memory") is None:
@@ -1100,17 +1107,21 @@ def handle_direct_prompt(self, prompt):
             
             if display_mode == 'silent':
                 # -qq: No output at all, exit code only
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
+                if hasattr(agent, 'run'):
+                    result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
+                elif hasattr(agent, 'chat'):
                     result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                else:
+                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
             
             elif display_mode == 'quiet':
-                # -q: Result only, no spinners or status
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
+                # -q: Result only, no spinners or status (.run avoids .start TTY echo)
+                if hasattr(agent, 'run'):
+                    result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
+                elif hasattr(agent, 'chat'):
                     result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                else:
+                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
                 if result is not None:
                     output = getattr(result, 'output', None) or (str(result) if result else None)
                     if output:
@@ -1185,16 +1196,32 @@ def handle_direct_prompt(self, prompt):
                     sys.stdout.write(result + "\n")
             
             elif display_mode == 'json':
-                # --output json: JSON envelope output
+                # --output json: JSON envelope output (align with modern ``run -o json``)
+                import json as json_mod
+                from praisonaiagents.main import suppress_agent_display_errors
+
                 start_time = time.time()
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                with suppress_agent_display_errors(True):
+                    if hasattr(agent, 'run'):
+                        result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
+                    elif hasattr(agent, 'chat'):
+                        result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                    else:
+                        result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+
+                if result is None:
+                    output_text = None
+                    status = "failed"
+                elif hasattr(result, 'output'):
+                    output_text = result.output
+                    status = "ok" if output_text else "failed"
                 else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                
-                output = result.output if hasattr(result, 'output') else str(result)
+                    output_text = str(result) if result is not None else None
+                    status = "ok" if output_text else "failed"
+
                 envelope = {
-                    'result': output,
+                    'result': output_text,
+                    'status': status,
                     'model': agent_config.get('llm'),
                     'duration_ms': round((time.time() - start_time) * 1000),
                 }
@@ -1202,7 +1229,7 @@ def handle_direct_prompt(self, prompt):
                     envelope['completion_reason'] = result.completion_reason
                 if hasattr(result, 'iterations'):
                     envelope['iterations'] = result.iterations
-                sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
+                print(json_mod.dumps(envelope, separators=(',', ':')))
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart

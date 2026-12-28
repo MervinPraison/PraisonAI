@@ -3218,7 +3218,10 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = _start_agent(agent, prompt)
+                from praisonaiagents.main import suppress_agent_display_errors
+
+                with suppress_agent_display_errors(_json_stdout):
+                    result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 

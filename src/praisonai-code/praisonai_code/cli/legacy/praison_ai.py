@@ -2245,6 +2245,14 @@ class PraisonAI:
         # Return the actual result for any downstream processing
         return result.output
 
+    def _wants_minimal_cli_output(self) -> bool:
+        """True when CLI info banners and Rich errors should stay off stdout."""
+        try:
+            mode = self._resolve_display_mode()
+        except Exception:
+            return False
+        return mode in ("quiet", "silent", "json", "jsonl")
+
     def _resolve_display_mode(self):
         """Map CLI flags to a display mode string.
         
