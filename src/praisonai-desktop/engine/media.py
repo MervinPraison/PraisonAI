@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import Future
+from datetime import datetime
 
 OUTPUT_ROOT = "media-output"
 
@@ -36,6 +37,7 @@ YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
 
 LOOPLING_VIDEO_API = "https://loopling.ai/v1/video/generations"
+LOOPLING_FALLBACK_WAIT_SECONDS = 30 * 60
 # Both by (key, model, prompt): the request making that clip now, and the Idempotency-Key of a clip whose outcome is open.
 LOOPLING_RUNNING: dict[tuple[str, str, str], Future] = {}
 LOOPLING_PENDING: dict[tuple[str, str, str], str] = {}
@@ -527,10 +529,28 @@ class MediaSupervisor:
                 raise
             raise RuntimeError(f"{exc}. The clip may still render and be charged. {again}") from exc
         job_id, misses = job["id"], 0
+        provider_deadline = None
+        fallback_deadline = time.monotonic() + LOOPLING_FALLBACK_WAIT_SECONDS
         while job.get("status") not in ("succeeded", "failed", "cancelled"):
-            if time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)) > (job.get("deadline_at") or "~"):
+            deadline = job.get("deadline_at")
+            if isinstance(deadline, str):
+                with contextlib.suppress(ValueError):
+                    parsed = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+                    if parsed.tzinfo is not None:
+                        provider_deadline = parsed.timestamp()
+            estimate = job.get("estimated_seconds")
+            delay = max(5, min(estimate, 600) / 10) if type(estimate) in (int, float) and estimate > 0 else 5
+            if provider_deadline is None:
+                remaining = fallback_deadline - time.monotonic()
+                if remaining <= delay:
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    raise RuntimeError(
+                        f"loopling clip {job_id} has no deadline and Desktop stopped waiting. {again}"
+                    )
+            elif time.time() - 60 > provider_deadline:
                 raise RuntimeError(f"loopling clip {job_id} is past its deadline. {again}")
-            time.sleep(max(5, (job.get("estimated_seconds") or 0) / 10))
+            time.sleep(delay)
             try:
                 job, misses = _loopling_call(api_key, f"/{job_id}"), 0
             except (ValueError, RuntimeError) as exc:
@@ -539,7 +559,11 @@ class MediaSupervisor:
                     raise RuntimeError(f"{exc}. Clip {job_id} may still finish and be charged. {again}") from exc
         if job["status"] != "succeeded":
             LOOPLING_PENDING.pop(clip, None)
-            reason = (job.get("error") or {}).get("message") or "no reason given"
+            reason = job.get("error")
+            if isinstance(reason, dict):
+                reason = reason.get("message")
+            if not isinstance(reason, str) or not reason:
+                reason = "no reason given"
             raise RuntimeError(f"loopling clip {job['status']}, not charged: {reason[:400]}")
         try:
             with safe_stream(str((job.get("video") or {}).get("url")), timeout=300, allow_local=False) as response:

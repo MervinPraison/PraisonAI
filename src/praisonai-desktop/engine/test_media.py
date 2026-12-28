@@ -820,6 +820,32 @@ class LooplingMediaTests(unittest.TestCase):
                 self.assertNotEqual(self._key(first), self._key(second))
         self.assertEqual(self.stream.call_count, 2)
 
+    def test_missing_deadline_stops_polling_and_keeps_the_idempotency_key(self):
+        no_deadline = {**self.QUEUED, "deadline_at": None}
+        with patch("media.time.monotonic", side_effect=lambda: self.clock), \
+             patch("media.LOOPLING_FALLBACK_WAIT_SECONDS", 15):
+            outcome, (first, *polls) = self._generate(no_deadline, *[no_deadline] * 5)
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertRegex(str(outcome), "vgen_1.*stopped waiting.*same model, prompt and API key")
+        self.assertEqual(len(polls), 1)
+        result, (retry,) = self._generate(self.DONE)
+        self.assertEqual(result["provider_job_id"], "vgen_1")
+        self.assertEqual(self._key(first), self._key(retry))
+
+    def test_non_numeric_estimate_uses_the_normal_poll_interval(self):
+        queued = {**self.QUEUED, "estimated_seconds": "unknown"}
+        outcome, requests = self._generate(queued, self.DONE)
+        self.assertEqual(outcome["provider_job_id"], "vgen_1")
+        self.assertEqual(self.clock - self.NOW, 5)
+        self.assertEqual(len(requests), 2)
+
+    def test_string_shaped_failure_is_reported_as_a_failed_clip(self):
+        failed = {"id": "vgen_1", "status": "failed", "error": "The render stopped."}
+        outcome, requests = self._generate(self.QUEUED, failed)
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertRegex(str(outcome), "failed, not charged: The render stopped")
+        self.assertEqual(len(requests), 2)
+
     def test_polling_outlasts_errors_and_follows_a_later_deadline(self):
         later = {**self.QUEUED, "status": "running", "deadline_at": "2026-12-23T10:00:00.000Z"}
         hiccup = media.urllib.error.URLError("offline")
