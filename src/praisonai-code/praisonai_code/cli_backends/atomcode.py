@@ -1,0 +1,116 @@
+"""AtomCode CLI backend."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+import subprocess
+from typing import AsyncIterator, Dict, List, Optional
+
+from praisonaiagents.cli_backend.protocols import (
+    CliBackendConfig,
+    CliBackendDelta,
+    CliBackendResult,
+    CliSessionBinding,
+)
+
+from ._errors import called_process_error_message
+from ._process import communicate
+
+# ``atomcode -p`` runs shell commands without asking, and refuses other calls that need approval.
+DEFAULT_CONFIG = CliBackendConfig(command="atomcode", args=["--output-format", "jsonl"], output="jsonl")
+
+
+class AtomCodeBackend:
+    """AtomCode CLI backend — delegates agent turns to ``atomcode -p``."""
+
+    def __init__(self, config: Optional[CliBackendConfig] = None):
+        self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        # AtomCode names its own sessions: our session id -> the one to resume.
+        self._sessions: Dict[str, str] = {}
+
+    def capabilities(self):
+        from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
+
+        return RuntimeCapabilityMatrix(
+            basic_chat=True, async_execution=True, multi_modal=True, session_persistence=True)
+
+    async def execute(self, prompt: str, *, session: Optional[CliSessionBinding] = None, **kwargs) -> CliBackendResult:
+        cmd = self._build_command(prompt, session=session, **kwargs)
+        failure = None
+        try:
+            stdout = await self._execute_subprocess(cmd, cwd=kwargs.get("cwd"))
+        except subprocess.CalledProcessError as exc:
+            stdout, failure = exc.output or "", exc
+        except TimeoutError as exc:
+            return CliBackendResult(content="", error=f"AtomCode CLI failed: {exc}",
+                                    metadata={"command": cmd, "timeout_ms": self.config.timeout_ms})
+        content, native_id, error, stop_reason = self._parse(stdout)
+        # A rate-limited turn exits with 0 too, and a finished one in which a call was refused with 2.
+        if stop_reason != "Stopped" or (failure and failure.returncode != 2):
+            if not error and failure and stop_reason in (None, "Stopped"):
+                error = called_process_error_message(failure)
+            error = error or f"stop reason {stop_reason}"  # stderr only has hints then
+            return CliBackendResult(
+                content="", error=f"AtomCode CLI failed: {error}",
+                metadata={"command": cmd, "return_code": failure.returncode if failure else 0})
+        if session and session.session_id and native_id:
+            self._sessions[session.session_id] = native_id
+        return CliBackendResult(content=content, session_id=session.session_id if session else native_id,
+                                metadata={"command": cmd})
+
+    async def stream(self, prompt: str, **kwargs) -> AsyncIterator[CliBackendDelta]:
+        result = await self.execute(prompt, **kwargs)
+        yield CliBackendDelta(type="error" if result.error else "text", content=result.error or result.content)
+
+    def _build_command(self, prompt: str, *, session: Optional[CliSessionBinding] = None,
+                       images: Optional[List[str]] = None, system_prompt: Optional[str] = None, **kwargs) -> List[str]:
+        cmd = [self.config.command, *self.config.args]
+        if kwargs.get("model"):
+            cmd.append(f"--model={kwargs['model']}")
+        if session and session.session_id and session.is_resume:
+            cmd.append(f"--resume={self._sessions.get(session.session_id, session.session_id)}")
+        if system_prompt:
+            cmd.append(f"--append-system-prompt={system_prompt}")
+        cmd.extend(f"--image={image}" for image in images or [])
+        # ``=`` keeps a prompt that starts with a dash from being read as an option.
+        return [*cmd, f"--prompt={prompt}"]
+
+    @staticmethod
+    def _parse(stdout: str) -> tuple[str, Optional[str], str, Optional[str]]:
+        """Return the last message, AtomCode's session id, the last error and why the turn ended."""
+        messages, session_id, error, stop_reason = [""], None, "", None
+        for line in stdout.split("\n"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            kind = event.get("type") if isinstance(event, dict) else None
+            if kind == "run.started":
+                session_id = event.get("session_id")
+            elif kind == "message.delta":
+                messages[-1] += event.get("text", "")
+            elif kind == "tool.started" and messages[-1]:
+                messages.append("")
+            elif kind in ("error", "run.failed"):
+                error = event.get("message", "")
+            elif kind == "turn.completed":
+                stop_reason = event.get("stop_reason")
+        return next((m.strip() for m in reversed(messages) if m.strip()), ""), session_id, error, stop_reason
+
+    async def _execute_subprocess(self, cmd: List[str], cwd: Optional[str] = None) -> str:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=cwd or None, env=self._get_env(), start_new_session=True)
+        try:
+            stdout, stderr = await communicate(process, timeout=self.config.timeout_ms / 1000)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"AtomCode CLI timed out after {self.config.timeout_ms}ms") from exc
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, cmd, stdout.decode(errors="replace"), stderr)
+        return stdout.decode(errors="replace")
+
+    def _get_env(self) -> Dict[str, str]:
+        return {**{k: v for k, v in os.environ.items() if k not in self.config.clear_env}, **self.config.env}
