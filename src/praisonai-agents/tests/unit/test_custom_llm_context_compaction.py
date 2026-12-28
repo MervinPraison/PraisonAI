@@ -1,11 +1,12 @@
 """ExecutionConfig.context_compaction on a provider/model agent: chat() and achat() agree."""
 import asyncio
 
-import litellm
 import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.config import ExecutionConfig
+
+litellm = pytest.importorskip("litellm", reason="optional LLM provider dependency")
 
 
 @pytest.fixture
