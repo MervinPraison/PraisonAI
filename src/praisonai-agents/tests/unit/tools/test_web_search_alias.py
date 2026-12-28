@@ -5,6 +5,7 @@ import praisonaiagents.tools.clarify as clarify_module
 import praisonaiagents.tools.web_search as search_module
 from praisonaiagents import Agent
 from praisonaiagents.mcp import mcp_server
+from praisonaiagents.tools import registry
 from praisonaiagents.tools.resolver import resolve_tool_name
 from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
@@ -13,6 +14,9 @@ search_web = search_module.search_web
 
 @pytest.fixture(autouse=True)
 def _own_home(monkeypatch, tmp_path):
+    # These tests exercise built-in fallback. Explicitly registered tools
+    # from other tests win lookup precedence by design.
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry(discovery_enabled=False))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
