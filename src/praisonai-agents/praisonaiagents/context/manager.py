@@ -41,37 +41,29 @@ from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
 
 
-def _fit_tool_output(content: str, budget: int) -> str:
+def _fit_tool_output(content: str, budget: int, render: Optional[Callable[[str], str]] = None) -> str:
     """Keep head, truncation marker, and tail within ``budget`` heuristic tokens."""
-    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
-    if estimate_tokens_heuristic(marker) <= budget:
-        # Both head and tail grow monotonically with ``keep``, and
-        # ``keep <= len(content) - 1`` prevents head/tail overlap.
+    if budget <= 0:
+        return ""
+    full = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+    for signal in (full, "..."):
+        marker = render(signal) if render else signal
+        if estimate_tokens_heuristic(marker) > budget:
+            continue
         low, high = 0, len(content) - 1
-        best = None
+        best = marker
         while low <= high:
             keep = (low + high) // 2
-            tail_size = min(keep // 5, 1000)
-            head = content[: keep - tail_size]
-            tail = content[-tail_size:] if tail_size > 0 else ""
-            candidate = f"{head}{marker}{tail}"
+            tail = min(1000, max(1, keep // 5)) if keep >= 2 else 0
+            candidate = content[:keep - tail] + marker + (content[-tail:] if tail else "")
             if estimate_tokens_heuristic(candidate) <= budget:
-                best = (keep, candidate)
+                best = candidate
                 low = keep + 1
             else:
                 high = keep - 1
-        if best is not None and best[0] > 0:
-            return best[1]
-
-    # Marker alone exhausts budget or leaves no room for any content.
-    low, high = 0, len(content)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if estimate_tokens_heuristic(content[:mid]) <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    return content[:low]
+        if high >= 2 or signal != full:
+            return best
+    return ""
 
 
 def _fit_user_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
@@ -869,27 +861,26 @@ class ContextManager:
         if current_tokens <= max_tokens:
             return output
 
-        if max_tokens <= 0:
-            self._add_history_event(
-                OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=current_tokens,
-                tokens_after=0,
-                details={"tool_name": tool_name, "original_length": len(output)},
-            )
-            return ""
-
-        truncated = _fit_tool_output(output, max_tokens)
+        truncated = ""
 
         # Store full output for later retrieval
         try:
             from ..runtime.tool_output_store import get_tool_output_store
             store = get_tool_output_store(run_id)
             metadata = store.store(tool_name, output, call_id=tool_call_id)
-            if metadata:
-                truncated = store.format_reference(metadata, truncated)
-                logger.debug(f"Stored full {tool_name} output ({len(output)} bytes) at {metadata.get('path')}")
+            if metadata and max_tokens > 0:
+                # Budget the complete marker, including its retrieval path.
+                # If even the reference cannot fit, keep the marked preview.
+                def render(marker: str) -> str:
+                    return store.format_reference(metadata, marker)
+
+                truncated = _fit_tool_output(output, max_tokens, render)
+                logger.debug(f"Stored full {tool_name} output ({len(output)} chars) at {metadata.get('path')}")
         except Exception as e:
             logger.debug(f"Failed to store tool output: {e}")
+
+        if not truncated:
+            truncated = _fit_tool_output(output, max_tokens)
 
         self._add_history_event(
             OptimizationEventType.CAP_OUTPUTS,

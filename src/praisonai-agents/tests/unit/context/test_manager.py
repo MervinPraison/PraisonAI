@@ -679,3 +679,35 @@ class TestSnapshotHookData:
         )
         
         assert hook1.message_hash != hook2.message_hash
+
+
+def test_store_output_even_without_space_for_preview():
+    manager = ContextManager(model="gpt-4o-mini")
+    with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store") as factory:
+        for budget in (0, -1):
+            manager.set_tool_budget("log", budget)
+            assert manager.truncate_tool_output("log", "payload", tool_call_id="id") == ""
+        assert factory.return_value.store.call_count == 2
+        factory.return_value.store.assert_called_with("log", "payload", call_id="id")
+        factory.return_value.format_reference.assert_not_called()
+
+
+def test_final_budget_includes_reference_and_survives_storage_failure():
+    from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+    manager = ContextManager(model="gpt-4o-mini")
+    with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store") as factory:
+        store = factory.return_value
+        store.store.return_value = {"path": "/tmp/log"}
+        store.format_reference.side_effect = lambda meta, text: text + " [stored at /tmp/log]"
+        manager.set_tool_budget("log", 60)
+        result = manager.truncate_tool_output("log", "中" * 500)
+        assert "/tmp/log" in result and estimate_tokens_heuristic(result) <= 60
+        manager.set_tool_budget("log", 3)
+        for failure in (None, OSError("offline")):
+            store.store.side_effect = failure
+            result = manager.truncate_tool_output("log", "a" * 500)
+            assert "..." in result and estimate_tokens_heuristic(result) <= 3
+        store.store.side_effect = None
+        store.store.return_value = {}
+        assert "..." in manager.truncate_tool_output("log", "a" * 500)
