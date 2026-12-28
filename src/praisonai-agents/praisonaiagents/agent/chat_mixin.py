@@ -5999,10 +5999,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # path: run it only when proactive handling left history as is.
                     if working_history is self.chat_history:
                         from ..hooks import HookEvent as _HE
-                        fallback_history = list(working_history)
+                        history_snapshot = list(working_history)
+                        fallback_history = list(history_snapshot)
                         if self._apply_context_compaction(fallback_history, _HE):
                             if getattr(self, "_compaction_view", None) is None:
-                                self._replace_chat_history(fallback_history)
+                                # Keep messages appended meanwhile (e.g. deferred results).
+                                self._replace_chat_history(
+                                    fallback_history, previous_history=history_snapshot
+                                )
                             working_history = fallback_history
                     
                     # Apply legacy context management on the (possibly compacted) history

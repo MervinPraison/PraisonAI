@@ -54,3 +54,19 @@ def test_chat_and_achat_send_same_history(sent):
     asyncio.run(_agent().achat("hello"))
     assert len(sent) == 2
     assert sent[0] == sent[1]
+
+
+def test_chat_compaction_keeps_messages_appended_meanwhile(sent):
+    agent = _agent()
+    late = {"role": "user", "content": "deferred result"}
+    real = agent._apply_context_compaction
+
+    def compact_after_append(messages, hook_event_class):
+        agent.chat_history.append(late)
+        return real(messages, hook_event_class)
+
+    agent._apply_context_compaction = compact_after_append
+    agent.chat("hello")
+
+    assert sent and sent[0] < 42
+    assert any(message is late for message in agent.chat_history)
