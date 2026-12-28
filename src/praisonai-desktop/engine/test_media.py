@@ -621,6 +621,128 @@ class YirMediaTests(unittest.TestCase):
             request.assert_not_called()
 
 
+class HaryAIMediaTests(unittest.TestCase):
+    MODEL = "haryai/doubao-seedance-2-6-flash-261215"
+    CREATED = {"id": "task_1"}
+    RUNNING = {"id": "task_1", "status": "running"}
+    DONE = {"id": "task_1", "status": "succeeded", "content": {"video_url": "https://api.haryai.com/files/task_1.mp4"}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="desktop-haryai-")
+        self.addCleanup(self.tmp.cleanup)
+        self.http_error = type("HTTPError", (Exception,), {})
+        self.stream = Mock(side_effect=lambda *_, **__: _artifact(b"mp4-bytes"))
+        self.clock = 0
+        for patcher in (
+            patch.dict(sys.modules, {
+                "httpx": SimpleNamespace(HTTPError=self.http_error),
+                "praisonaiagents.tools.url_safety": SimpleNamespace(safe_stream=self.stream),
+            }),
+            patch.dict(os.environ, {"HARYAI_API_KEY": "haryai-key"}, clear=True),
+            patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
+            patch("media.time.monotonic", side_effect=lambda: self.clock),
+            patch("media.time.sleep", side_effect=self._sleep),
+            patch.dict(media.HARYAI_PENDING, clear=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sup = media.MediaSupervisor(Path(self.tmp.name))
+
+    def _sleep(self, seconds):
+        self.clock += seconds
+
+    def _generate(self, *answers):
+        """Run one generation against these answers. Return its result or error, and the requests it sent."""
+        answers = [_json_response(a) if isinstance(a, dict) else a for a in answers]
+        with patch("media.urllib.request.urlopen", side_effect=answers) as request:
+            try:
+                outcome = self.sup.generate_video("a drone shot", settings={}, model=self.MODEL)
+            except (ValueError, RuntimeError) as exc:
+                outcome = exc
+        return outcome, [call.args[0] for call in request.call_args_list]
+
+    @staticmethod
+    def _refusal(code, message="Say no"):
+        body = json.dumps({"error": {"code": "some_code", "message": message}}).encode()
+        return media.urllib.error.HTTPError("https://api.haryai.com", code, "Error", {}, io.BytesIO(body))
+
+    def test_clip_is_submitted_polled_and_saved(self):
+        result, (submit, *polls) = self._generate(self.CREATED, self.RUNNING, self.DONE)
+        self.assertEqual((submit.get_method(), submit.full_url),
+                         ("POST", "https://api.haryai.com/api/v3/contents/generations/tasks"))
+        self.assertEqual(json.loads(submit.data), {
+            "model": "doubao-seedance-2-6-flash-261215", "content": [{"type": "text", "text": "a drone shot"}],
+            "resolution": "720p", "ratio": "16:9", "duration": 5,
+        })
+        self.assertEqual([(p.get_method(), p.full_url) for p in polls], [("GET", submit.full_url + "/task_1")] * 2)
+        for request in (submit, *polls):
+            # urllib copies request.headers to a redirect's target, never these.
+            self.assertEqual(request.unredirected_hdrs["Authorization"], "Bearer haryai-key")
+            self.assertNotIn("Authorization", request.headers)
+        self.stream.assert_called_once_with(self.DONE["content"]["video_url"], timeout=300, allow_local=False)
+        self.assertEqual(result["provider_job_id"], "task_1")
+        self.assertEqual(Path(result["path"]).read_bytes(), b"mp4-bytes")
+        self.assertEqual(media.HARYAI_PENDING, {})
+        self.assertEqual(media.LOOPLING_RUNNING, {})
+
+    def test_models_read_the_current_key(self):
+        def configured():
+            return {m["configured"] for m in self.sup.list_video_models() if m["provider"] == "haryai"}
+
+        self.assertEqual(configured(), {True})
+        env_file = Path(self.tmp.name) / ".praisonai" / ".env"
+        env_file.parent.mkdir()
+        env_file.write_text("HARYAI_API_KEY=from-dotenv\n", encoding="utf-8")
+        self.sup = media.MediaSupervisor(Path(self.tmp.name), inherited_haryai_key="")
+        self.assertEqual(configured(), {True})
+        env_file.write_text("", encoding="utf-8")
+        self.assertEqual(configured(), {False})
+        error, requests = self._generate()
+        self.assertRegex(str(error), "HARYAI_API_KEY")
+        self.assertEqual(requests, [])
+
+    def test_refusal_is_final_and_unknown_outcome_warns_about_a_charge(self):
+        for code in (400, 401, 402, 403, 429):
+            with self.subTest(code=code):
+                error, requests = self._generate(self._refusal(code))
+                self.assertEqual((str(error), len(requests)), ("HaryAI: Say no", 1))
+        for answer in (self._refusal(502), TimeoutError("timed out"), io.BytesIO(b"<html>")):
+            with self.subTest(answer=answer):
+                error, requests = self._generate(answer)
+                self.assertRegex(str(error), "may have started and may be charged")
+                self.assertEqual(len(requests), 1)
+        self.assertEqual(media.HARYAI_PENDING, {})
+
+    def test_unsaved_clip_is_collected_without_a_new_order(self):
+        with patch("media.HARYAI_WAIT_SECONDS", 15):
+            late, _ = self._generate(self.CREATED, *[self.RUNNING] * 10)
+        self.assertRegex(str(late), "task_1 is not finished.*same model, prompt and API key")
+        offline, requests = self._generate(*[media.urllib.error.URLError("offline")] * 6)
+        self.assertRegex(str(offline), "task_1 may still finish.*same model, prompt and API key")
+        self.assertEqual({r.get_method() for r in requests}, {"GET"})
+        self.stream.side_effect = self.http_error("503 for " + self.DONE["content"]["video_url"])
+        unsaved, _ = self._generate(self.DONE)
+        self.assertRegex(str(unsaved), "task_1 is ready but was not saved")
+        self.assertNotIn("files/", str(unsaved))
+        self.stream.side_effect = [_artifact(b"mp4-bytes")]
+        result, (poll,) = self._generate(self.DONE)
+        self.assertEqual((poll.get_method(), result["provider_job_id"]), ("GET", "task_1"))
+
+    def test_failed_task_is_not_charged_and_not_repeated(self):
+        for error, reason in (({"code": "x", "message": "The render stopped."}, "The render stopped"), (None, "no reason given")):
+            with self.subTest(error=error):
+                failed = {"id": "task_1", "status": "failed", "error": error}
+                outcome, _ = self._generate(self.CREATED, failed)
+                self.assertRegex(str(outcome), f"failed, not charged: {reason}")
+                self.assertEqual(media.HARYAI_PENDING, {})
+
+    def test_missing_package_is_named_before_any_order(self):
+        with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": None}):
+            error, requests = self._generate()
+        self.assertRegex(str(error), "Update the Desktop engine")
+        self.assertEqual(requests, [])
+
+
 class LooplingMediaTests(unittest.TestCase):
     MODEL = "loopling/seedance-2.6-flash"
     QUEUED = {

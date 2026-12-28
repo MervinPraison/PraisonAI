@@ -139,6 +139,7 @@ _STUDIO = None
 # The Channels supervisor can load dotenv credentials into os.environ later.
 _INHERITED_YIR_KEY = os.environ.get("YIR_API_KEY", "")
 _INHERITED_LOOPLING_KEY = os.environ.get("LOOPLING_API_KEY", "")
+_INHERITED_HARYAI_KEY = os.environ.get("HARYAI_API_KEY", "")
 LOCK_FORMAT_VERSION = 2
 
 
@@ -3601,7 +3602,8 @@ class Handler(BaseHTTPRequestHandler):
         global _MEDIA
         if _MEDIA is None:
             from media import MediaSupervisor
-            _MEDIA = MediaSupervisor(DATA_DIR, inherited_yir_key=_INHERITED_YIR_KEY, inherited_loopling_key=_INHERITED_LOOPLING_KEY)
+            _MEDIA = MediaSupervisor(DATA_DIR, inherited_yir_key=_INHERITED_YIR_KEY, inherited_loopling_key=_INHERITED_LOOPLING_KEY,
+                                     inherited_haryai_key=_INHERITED_HARYAI_KEY)
         return _MEDIA
 
     def _studio(self):

@@ -36,6 +36,11 @@ YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 # Yir image models take an aspect ratio rather than exact pixels.
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
 
+HARYAI_VIDEO_API = "https://api.haryai.com/api/v3/contents/generations/tasks"
+HARYAI_WAIT_SECONDS = 45 * 60
+# By (key, model, prompt): the task of a clip that was started and is not saved yet.
+HARYAI_PENDING: dict[tuple[str, str, str], str] = {}
+
 LOOPLING_VIDEO_API = "https://loopling.ai/v1/video/generations"
 LOOPLING_FALLBACK_WAIT_SECONDS = 30 * 60
 # Both by (key, model, prompt): the request making that clip now, and the Idempotency-Key of a clip whose outcome is open.
@@ -78,6 +83,10 @@ VIDEO_MODELS = [
         "env": ("YIR_API_KEY",),
     },
     *(
+        {"id": f"haryai/{model}", "display_name": f"{name} (HaryAI)", "provider": "haryai", "env": ("HARYAI_API_KEY",)}
+        for model, name in (("doubao-seedance-2-6-261215", "Seedance 2.6"), ("doubao-seedance-2-6-flash-261215", "Seedance 2.6 Flash"))
+    ),
+    *(
         {"id": f"loopling/{model}", "display_name": f"{name} (loopling)", "provider": "loopling", "env": ("LOOPLING_API_KEY",)}
         for model, name in (("seedance-2.6-flash", "Seedance 2.6 Flash"), ("kling-4.0", "Kling 4.0"), ("happywan", "HappyWan"))
     ),
@@ -87,7 +96,8 @@ VIDEO_MODELS = [
 class MediaSupervisor:
     """Generate images and optional video from settings/env keys."""
 
-    def __init__(self, home: pathlib.Path, *, inherited_yir_key: str | None = None, inherited_loopling_key: str | None = None):
+    def __init__(self, home: pathlib.Path, *, inherited_yir_key: str | None = None, inherited_loopling_key: str | None = None,
+                 inherited_haryai_key: str | None = None):
         self.home = home
         if inherited_yir_key is None:
             inherited_yir_key = os.environ.get("YIR_API_KEY", "")
@@ -95,6 +105,9 @@ class MediaSupervisor:
         if inherited_loopling_key is None:
             inherited_loopling_key = os.environ.get("LOOPLING_API_KEY", "")
         self._inherited_loopling_key = inherited_loopling_key.strip()
+        if inherited_haryai_key is None:
+            inherited_haryai_key = os.environ.get("HARYAI_API_KEY", "")
+        self._inherited_haryai_key = inherited_haryai_key.strip()
         self.out = home / OUTPUT_ROOT
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / "images").mkdir(exist_ok=True)
@@ -114,6 +127,7 @@ class MediaSupervisor:
                     "configured": (
                         bool(self._yir_key()) if m["provider"] == "yir"
                         else bool(self._loopling_key()) if m["provider"] == "loopling"
+                        else bool(self._haryai_key()) if m["provider"] == "haryai"
                         else any(os.environ.get(k) for k in m["env"])
                     ),
                 }
@@ -131,7 +145,8 @@ class MediaSupervisor:
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
                 "(REPLICATE_API_TOKEN for MiniMax, OPENAI_API_KEY for Sora, "
-                "GEMINI_API_KEY for Veo, YIR_API_KEY for Seedance, LOOPLING_API_KEY for loopling)."
+                "GEMINI_API_KEY for Veo, YIR_API_KEY for Seedance, LOOPLING_API_KEY for loopling, "
+                "HARYAI_API_KEY for HaryAI)."
             ),
         }
 
@@ -148,6 +163,9 @@ class MediaSupervisor:
 
     def _loopling_key(self) -> str:
         return self._inherited_loopling_key or _dotenv_key("LOOPLING_API_KEY")
+
+    def _haryai_key(self) -> str:
+        return self._inherited_haryai_key or _dotenv_key("HARYAI_API_KEY")
 
     def generate_image(
         self,
@@ -433,6 +451,8 @@ class MediaSupervisor:
             return self._generate_video_yir(prompt, model=model)
         if model.startswith("loopling/"):
             return self._generate_video_loopling(prompt, model=model)
+        if model.startswith("haryai/"):
+            return self._generate_video_haryai(prompt, model=model)
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
@@ -494,17 +514,69 @@ class MediaSupervisor:
         api_key = self._loopling_key()
         if not api_key:
             raise ValueError("loopling API key required (LOOPLING_API_KEY)")
+        return self._one_order((api_key, model, prompt), self._loopling_clip)
+
+    def _generate_video_haryai(self, prompt: str, *, model: str) -> dict:
+        api_key = self._haryai_key()
+        if not api_key:
+            raise ValueError("HaryAI API key required (HARYAI_API_KEY)")
+        return self._one_order((api_key, model, prompt), self._haryai_clip)
+
+    @staticmethod
+    def _one_order(clip: tuple[str, str, str], make) -> dict:
         # The same request while its clip is being made, say after a reload, waits for that clip and orders none.
-        clip, mine = (api_key, model, prompt), Future()
+        mine = Future()
         running = LOOPLING_RUNNING.setdefault(clip, mine)
         if running is mine:
             try:
-                mine.set_result(self._loopling_clip(*clip))
+                mine.set_result(make(*clip))
             except BaseException as exc:
                 mine.set_exception(exc)
             finally:
                 del LOOPLING_RUNNING[clip]
         return running.result()
+
+    def _haryai_clip(self, api_key: str, model: str, prompt: str) -> dict:
+        try:  # before the submission, so a missing package cannot cost a clip
+            import httpx
+            from praisonaiagents.tools.url_safety import safe_stream
+        except ImportError:
+            raise RuntimeError("HaryAI requires praisonaiagents 1.8.8 or later with httpx. Update the Desktop engine.") from None
+        clip = (api_key, model, prompt)
+        again = "To collect it without a second charge, generate again with the same model, prompt and API key before quitting the app."
+        if clip not in HARYAI_PENDING:
+            body = {"model": model.split("/", 1)[1], "content": [{"type": "text", "text": prompt}],
+                    "resolution": "720p", "ratio": "16:9", "duration": 5}
+            HARYAI_PENDING[clip] = _haryai_call(api_key, body=body)["id"]
+        task_id, misses, job = HARYAI_PENDING[clip], 0, {}
+        deadline = time.monotonic() + HARYAI_WAIT_SECONDS
+        while True:
+            try:
+                job, misses = _haryai_call(api_key, f"/{task_id}"), 0
+            except (ValueError, RuntimeError) as exc:
+                misses += 1
+                if misses > 5:
+                    raise RuntimeError(f"{exc}. Task {task_id} may still finish and be charged. {again}") from exc
+            if job.get("status") in ("succeeded", "failed"):
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"HaryAI task {task_id} is not finished and Desktop stopped waiting. {again}")
+            time.sleep(10)
+        if job["status"] == "failed":
+            del HARYAI_PENDING[clip]
+            error = job.get("error") if isinstance(job.get("error"), dict) else {}
+            raise RuntimeError(f"HaryAI task failed, not charged: {str(error.get('message') or 'no reason given')[:400]}")
+        try:
+            with safe_stream(str((job.get("content") or {}).get("video_url")), timeout=300, allow_local=False) as response:
+                response.raise_for_status()
+                raw = b"".join(itertools.islice(response.iter_bytes(chunk_size=65536), YIR_ARTIFACT_LIMIT // 65536 + 1))
+            if not 0 < len(raw) <= YIR_ARTIFACT_LIMIT:
+                raise ValueError("empty or over the size limit")
+            saved = self._save_video(raw, model=model, prompt=prompt, job_id=task_id)
+        except (httpx.HTTPError, OSError, ValueError):  # their text can hold the download link
+            raise RuntimeError(f"HaryAI task {task_id} is ready but was not saved. {again}") from None
+        del HARYAI_PENDING[clip]
+        return saved
 
     def _loopling_clip(self, api_key: str, model: str, prompt: str) -> dict:
         try:  # before the submission, so a missing package cannot cost a clip
@@ -695,6 +767,28 @@ def _yir_call(
     if not isinstance(job, dict):
         raise RuntimeError(f"Malformed Yir job response{uncertain}")
     return job
+
+
+def _haryai_call(api_key: str, path: str = "", *, body: dict | None = None) -> dict:
+    """Send one HaryAI request. ValueError: refused, nothing charged. RuntimeError: outcome unknown."""
+    headers = {"User-Agent": "praisonai-desktop", "Content-Type": "application/json"}
+    req = urllib.request.Request(HARYAI_VIDEO_API + path, json.dumps(body).encode() if body else None, headers)
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    unknown = ". The clip may have started and may be charged; check the HaryAI dashboard before generating again" if body else ""
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            job = json.loads(resp.read())
+            return {**job, "id": str(job["id"])}
+    except urllib.error.HTTPError as exc:
+        try:
+            message = str(json.loads(exc.read())["error"]["message"])[:400]
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            message = str(exc)
+        if exc.code < 500:
+            raise ValueError(f"HaryAI: {message}") from exc
+        raise RuntimeError(f"HaryAI: {message}{unknown}") from exc
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"HaryAI request failed: {exc!r}{unknown}") from exc
 
 
 def _loopling_call(api_key: str, path: str = "", *, body: dict | None = None, headers: dict | None = None) -> dict:
