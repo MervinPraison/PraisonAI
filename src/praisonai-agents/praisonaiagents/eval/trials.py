@@ -30,7 +30,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from praisonaiagents._logging import get_logger
 from praisonaiagents.errors import ValidationError
@@ -293,13 +293,15 @@ def _extract_output(response: Any) -> str:
 
 
 def _extract_tool_calls(
-    agent: Any, response: Any, prior_history: Optional[list] = None,
+    agent: Any, response: Any, prior_history: Optional[Sequence[Any]] = (),
 ) -> List[str]:
     """Reuse ReliabilityEvaluator's extraction logic for the attempt trajectory."""
     try:
         from .reliability import ReliabilityEvaluator
         evaluator = ReliabilityEvaluator(agent=agent, input_text="")
-        return sorted(evaluator._extract_tool_calls(response, prior_history=prior_history))
+        return sorted(evaluator._extract_tool_calls(
+            response, prior_history=prior_history, include_history=prior_history is not None,
+        ))
     except Exception:
         return []
 
@@ -314,7 +316,7 @@ def _run_agent_once(agent: Any, input_text: str) -> Any:
 
 
 def _score_attempt(
-    case: EvalCase, output: str, agent: Any, response: Any, prior_history: Optional[list] = None,
+    case: EvalCase, output: str, agent: Any, response: Any, prior_history: Optional[Sequence[Any]] = (),
 ) -> TrialScore:
     """Resolve the single scorer contract for a completed attempt.
 
@@ -389,7 +391,8 @@ async def _run_single_attempt(
             prior_history = list(getattr(isolated, "chat_history", None) or [])
         except Exception:
             logger.debug("Could not snapshot the attempt copy's chat history", exc_info=True)
-            prior_history = []
+            # Without a baseline, any later history could still contain inherited calls.
+            prior_history = None
         response = await asyncio.wait_for(
             loop.run_in_executor(executor, _run_agent_once, isolated, case.input),
             timeout=case.timeout_seconds,

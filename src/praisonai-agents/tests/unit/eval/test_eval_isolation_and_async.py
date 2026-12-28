@@ -119,6 +119,33 @@ def test_trials_complete_when_optional_history_cannot_be_read(capture_record):
         assert attempt.record is None
 
 
+def test_trials_only_credit_response_tools_when_prior_history_is_unavailable():
+    class RecoveringHistoryAgent:
+        history_ready = False
+
+        @property
+        def chat_history(self):
+            if not self.history_ready:
+                raise RuntimeError("history unavailable before chat")
+            return [{"role": "tool", "name": "cached", "content": "old result"}]
+
+        def chat(self, prompt):
+            self.history_ready = True
+            return SimpleNamespace(tool_calls=[SimpleNamespace(name="lookup")])
+
+    package = EvalPackage(name="unreadable-history", cases=[
+        EvalCase(name=tool, input="question", metadata={"expected_tools": [tool]})
+        for tool in ("cached", "lookup")
+    ])
+
+    report = run_trials(RecoveringHistoryAgent(), package)
+
+    assert report.pass_rates() == {"cached": 0.0, "lookup": 1.0}
+    for attempts in report.attempts.values():
+        assert attempts[0].stop_reason == "completed"
+        assert attempts[0].record["tool_calls"] == ["lookup"]
+
+
 def test_run_until_async_runs_sync_chat_off_loop():
     loop_thread = threading.get_ident()
     threads = []
