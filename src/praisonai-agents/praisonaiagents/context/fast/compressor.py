@@ -78,13 +78,12 @@ class TruncateCompressor:
         Returns:
             Compressed text
         """
-        current_tokens = self.estimate_tokens(text)
-        
-        if current_tokens <= max_tokens:
+        if max_tokens <= 0:
+            return ""
+        max_chars = int(max_tokens * self.config.chars_per_token)
+        if len(text) <= max_chars:
             return text
         
-        # Calculate how much to keep
-        max_chars = int(max_tokens * self.config.chars_per_token)
         marker_len = len(self.config.truncation_marker)
         available_chars = max_chars - marker_len
         
@@ -115,9 +114,6 @@ class TruncateCompressor:
         middle_lines = lines[self.config.preserve_start_lines:-self.config.preserve_end_lines] if self.config.preserve_end_lines > 0 else lines[self.config.preserve_start_lines:]
         middle_text = '\n'.join(middle_lines)
         
-        if len(middle_text) <= middle_budget:
-            return text  # Actually fits
-        
         # Truncate middle
         middle_truncated = middle_text[:middle_budget // 2]
         
@@ -138,7 +134,7 @@ class SmartCompressor:
     
     def __init__(self, config: Optional[CompressionConfig] = None):
         self.config = config or CompressionConfig()
-        self._fallback = TruncateCompressor(config)
+        self._fallback = TruncateCompressor(self.config)
     
     def estimate_tokens(self, text: str) -> int:
         """Estimate token count."""
@@ -169,9 +165,10 @@ class SmartCompressor:
         Returns:
             Compressed text
         """
-        current_tokens = self.estimate_tokens(text)
-        
-        if current_tokens <= max_tokens:
+        if max_tokens <= 0:
+            return ""
+        max_chars = int(max_tokens * self.config.chars_per_token)
+        if len(text) <= max_chars:
             return text
         
         lines = text.split('\n')
@@ -187,7 +184,6 @@ class SmartCompressor:
         sorted_by_score = sorted(scored_lines, key=lambda x: x[2], reverse=True)
         
         # Select lines until we hit token budget
-        max_chars = int(max_tokens * self.config.chars_per_token)
         selected_indices = set()
         current_chars = 0
         gap = "..."
@@ -202,6 +198,15 @@ class SmartCompressor:
                 selected_indices.add(idx)
                 current_chars += line_chars
         
+        # Long records may leave room only for blank lines. Keep a bounded
+        # excerpt instead of returning an empty search result.
+        if not any(lines[i].strip() for i in selected_indices):
+            excerpt = self._fallback.compress(text, max_tokens)
+            if not excerpt.replace(self.config.truncation_marker, "", 1).strip():
+                # Blank padding can consume the entire excerpt.
+                excerpt = self._fallback.compress(text.strip(), max_tokens)
+            return excerpt
+
         # Rebuild text in original order
         result_lines = []
         last_included = -1

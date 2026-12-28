@@ -146,6 +146,26 @@ def test_keep_alive_reuses_one_connection(server):
     assert len(srv.peers) == 2 and len(srv.requests) == 6
 
 
+def test_idle_socket_above_select_limit_can_be_reused():
+    import select
+    from types import SimpleNamespace
+
+    fcntl = pytest.importorskip("fcntl")
+    if not hasattr(select, "poll"):
+        pytest.skip("poll is unavailable")
+    local, peer = socket.socketpair()
+    with local, peer:
+        try:
+            fd = fcntl.fcntl(local, fcntl.F_DUPFD, 1024)
+        except OSError:
+            pytest.skip("process descriptor limit is too low")
+        with socket.socket(fileno=fd) as high:
+            conn = SimpleNamespace(sock=high)
+            assert _fast_transport._reusable(conn)
+            peer.close()
+            assert not _fast_transport._reusable(conn)
+
+
 def test_a_connection_the_server_closed_is_not_reused(server):
     srv = server(lambda r: ok(extra=b"connection: close\r\n") if len(srv.requests) == 1 else ok())
     t = FastTransport()

@@ -1,10 +1,4 @@
-"""Non-streaming responses with empty choices must not raise IndexError.
-
-Providers (e.g. Gemini safety filters or OpenAI-compatible gateways) can
-return a completion whose ``choices`` list is empty (or ``None``). Both
-``LLM.get_response`` and ``LLM.get_response_async`` should treat that as an
-empty reply with no tool calls instead of crashing with ``IndexError``.
-"""
+"""Non-streaming LiteLLM responses distinguish empty choices from empty text."""
 
 import asyncio
 import sys
@@ -12,7 +6,9 @@ import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
 from praisonaiagents.llm import LLM
+from praisonaiagents.llm.llm import LLMResponseError
 
 
 def _dummy_tool() -> str:
@@ -22,48 +18,114 @@ def _dummy_tool() -> str:
 
 @pytest.fixture
 def _stub_litellm(monkeypatch):
-    if "litellm" not in sys.modules:
-        fake = types.ModuleType("litellm")
-        fake.suppress_debug_info = False
-        fake.drop_params = False
-        fake.set_verbose = False
-        fake.completion = MagicMock()
-        fake.acompletion = AsyncMock()
-        monkeypatch.setitem(sys.modules, "litellm", fake)
+    fake = types.ModuleType("litellm")
+    fake.suppress_debug_info = False
+    fake.drop_params = False
+    fake.set_verbose = False
+    fake.completion = MagicMock()
+    fake.acompletion = AsyncMock()
+    monkeypatch.setitem(sys.modules, "litellm", fake)
+    monkeypatch.setattr(LLM, "_litellm_module", fake)
+    monkeypatch.setattr(LLM, "_litellm_configured", False)
+    monkeypatch.setattr(LLM, "_logging_configured", True)
 
 
 @pytest.mark.parametrize("verbose", [False, True])
 @pytest.mark.parametrize("choices", [[], None])
-def test_get_response_empty_choices_returns_empty_string(
-    _stub_litellm, verbose, choices
+@pytest.mark.parametrize("reasoning_steps", [False, True])
+def test_get_response_empty_choices_raises(
+    _stub_litellm, verbose, choices, reasoning_steps
 ):
     llm = LLM(model="gemini/gemini-2.0-flash", verbose=verbose)
     llm._completion_with_retry = MagicMock(return_value={"choices": choices})
 
-    result = llm.get_response(
-        prompt="hello",
-        tools=[_dummy_tool],
-        stream=False,
-        verbose=verbose,
-    )
-
-    assert result == ""
+    with pytest.raises(LLMResponseError, match="returned no choices"):
+        llm.get_response(
+            prompt="hello",
+            tools=[_dummy_tool],
+            stream=False,
+            verbose=verbose,
+            reasoning_steps=reasoning_steps,
+        )
 
 
 @pytest.mark.parametrize("choices", [[], None])
-def test_get_response_async_empty_choices_returns_empty_string(_stub_litellm, choices):
+@pytest.mark.parametrize("reasoning_steps", [False, True])
+def test_get_response_async_empty_choices_raises(_stub_litellm, choices, reasoning_steps):
     llm = LLM(model="gemini/gemini-2.0-flash", verbose=False)
     llm._acompletion_with_retry = AsyncMock(
         return_value=types.SimpleNamespace(choices=choices)
     )
 
-    result = asyncio.run(
-        llm.get_response_async(
-            prompt="hello",
-            tools=[_dummy_tool],
-            stream=False,
-            verbose=False,
+    with pytest.raises(LLMResponseError, match="returned no choices"):
+        asyncio.run(
+            llm.get_response_async(
+                prompt="hello",
+                tools=[_dummy_tool],
+                stream=False,
+                verbose=False,
+                reasoning_steps=reasoning_steps,
+            )
         )
-    )
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("message", "finish_reason", "expected_text", "expected_stop"),
+    [
+        ({"content": "hello"}, "stop", "hello", "completed"),
+        ({"content": ""}, "stop", "", "completed"),
+        ({"content": None, "refusal": "declined"}, "stop", "", "refused"),
+        ({"content": None}, "content_filter", "", "content_filtered"),
+    ],
+)
+def test_get_response_preserves_text_and_blocked_outcomes(
+    _stub_litellm, use_async, message, finish_reason, expected_text, expected_stop
+):
+    llm = LLM(model="gemini/gemini-2.0-flash", verbose=False)
+    response = {"choices": [{"message": message, "finish_reason": finish_reason}]}
+    options = {"prompt": "hello", "tools": [_dummy_tool], "stream": False, "verbose": False}
+    if use_async:
+        llm._acompletion_with_retry = AsyncMock(return_value=response)
+        result = asyncio.run(llm.get_response_async(**options))
+    else:
+        llm._completion_with_retry = MagicMock(return_value=response)
+        result = llm.get_response(**options)
+
+    assert result == expected_text
+    assert llm._last_stop_reason == expected_stop
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_recognized_provider_block_can_omit_choices(_stub_litellm, use_async):
+    llm = LLM(model="gemini/gemini-2.0-flash", verbose=False)
+    response = {
+        "choices": [],
+        "status": "incomplete",
+        "incomplete_details": {"reason": "content_filter"},
+    }
+    options = {"prompt": "hello", "tools": [_dummy_tool], "stream": False, "verbose": False}
+    if use_async:
+        llm._acompletion_with_retry = AsyncMock(return_value=response)
+        result = asyncio.run(llm.get_response_async(**options))
+    else:
+        llm._completion_with_retry = MagicMock(return_value=response)
+        result = llm.get_response(**options)
 
     assert result == ""
+    assert llm._last_stop_reason == "content_filtered"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("choice", [{"finish_reason": "stop"}, {"message": None}])
+def test_malformed_choice_without_message_raises(_stub_litellm, use_async, choice):
+    llm = LLM(model="gemini/gemini-2.0-flash", verbose=False)
+    response = {"choices": [choice]}
+    options = {"prompt": "hello", "tools": [_dummy_tool], "stream": False, "verbose": False}
+    with pytest.raises(LLMResponseError, match="choice without a message"):
+        if use_async:
+            llm._acompletion_with_retry = AsyncMock(return_value=response)
+            asyncio.run(llm.get_response_async(**options))
+        else:
+            llm._completion_with_retry = MagicMock(return_value=response)
+            llm.get_response(**options)
