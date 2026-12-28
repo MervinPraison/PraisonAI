@@ -387,7 +387,8 @@ async def _run_single_attempt(
         # A shallow snapshot preserves identity even if chat trims the history.
         try:
             prior_history = list(getattr(isolated, "chat_history", None) or [])
-        except TypeError:
+        except Exception:
+            logger.debug("Could not snapshot the attempt copy's chat history", exc_info=True)
             prior_history = []
         response = await asyncio.wait_for(
             loop.run_in_executor(executor, _run_agent_once, isolated, case.input),

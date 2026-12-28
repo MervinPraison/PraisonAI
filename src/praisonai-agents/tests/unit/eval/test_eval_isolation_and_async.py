@@ -90,6 +90,35 @@ def test_trials_only_credit_tools_called_in_this_attempt(monkeypatch, tmp_path, 
     assert agent.chat_history == [previous]
 
 
+@pytest.mark.parametrize("capture_record", [True, False])
+def test_trials_complete_when_optional_history_cannot_be_read(capture_record):
+    class CustomAgent:
+        @property
+        def chat_history(self):
+            raise RuntimeError("history unavailable")
+
+        def chat(self, prompt):
+            return f"answered {prompt}"
+
+    package = EvalPackage(name="custom", cases=[
+        EvalCase(
+            name="verify", input="question", expected="answered question",
+            verify=lambda output, expected: output == expected,
+        ),
+    ])
+
+    report = run_trials(CustomAgent(), package, capture_record=capture_record)
+
+    attempt = report.attempts["verify"][0]
+    assert attempt.stop_reason == "completed"
+    assert attempt.output == "answered question"
+    assert report.pass_rates() == {"verify": 1.0}
+    if capture_record:
+        assert attempt.record["tool_calls"] == []
+    else:
+        assert attempt.record is None
+
+
 def test_run_until_async_runs_sync_chat_off_loop():
     loop_thread = threading.get_ident()
     threads = []
