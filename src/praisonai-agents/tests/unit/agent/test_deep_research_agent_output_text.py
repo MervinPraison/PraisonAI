@@ -3,8 +3,9 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from openai import APIConnectionError, APIError, APITimeoutError
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from openai.types.responses import (
     Response,
     ResponseError,
@@ -340,3 +341,46 @@ def test_error_opening_a_research_stream_uses_the_failure_contract(research_agen
     assert "example provider detail" not in str(caught.value)
     assert "example provider detail" not in caplog.text
     research_agent.openai_client.responses.create.assert_called_once()
+
+
+@pytest.mark.parametrize("open_stream", [True, False])
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"),
+    [
+        (503, None, True),
+        (429, None, True),
+        (429, "insufficient_quota", False),
+        (403, None, False),
+        (400, None, False),
+    ],
+)
+def test_research_stream_http_error_keeps_retry_policy(
+    research_agent, caplog, open_stream, status, code, retryable,
+):
+    request = httpx.Request("POST", "https://provider.example/v1/responses")
+    failure = APIStatusError(
+        "private provider message",
+        response=httpx.Response(status, request=request),
+        body={"code": code},
+    )
+    create = research_agent.openai_client.responses.create
+    if open_stream:
+        create.side_effect = failure
+    else:
+        def stream():
+            yield SimpleNamespace(
+                type="response.created", response=SimpleNamespace(id="resp_1"),
+            )
+            raise failure
+
+        create.return_value = stream()
+
+    with pytest.raises(LLMError) as caught:
+        research_agent.research("question", stream=True)
+
+    assert caught.value.is_retryable is retryable
+    if not open_stream:
+        assert caught.value.run_id == "resp_1"
+    assert "private provider message" not in str(caught.value)
+    assert "private provider message" not in caplog.text
+    create.assert_called_once()

@@ -416,6 +416,7 @@ You are a professional research analyst. When conducting research:
     
     def _raise_openai_failure(
         self, status: str, response: Any, *, run_id: Optional[str] = None, partial_text: str = "",
+        retryable: Optional[bool] = None,
     ) -> None:
         from ..errors import LLMError
 
@@ -430,9 +431,10 @@ You are a professional research analyst. When conducting research:
         message = f"OpenAI Deep Research {status}"
         if reason:
             message += f" ({reason})"
-        retryable = status == "connection lost" or (
-            status in ("failed", "error") and code in ("server_error", "rate_limit_exceeded", "vector_store_timeout")
-        )
+        if retryable is None:
+            retryable = status == "connection lost" or (
+                status in ("failed", "error") and code in ("server_error", "rate_limit_exceeded", "vector_store_timeout")
+            )
         context = {}
         if status == "incomplete":
             text = getattr(response, "output_text", None) or partial_text
@@ -675,7 +677,7 @@ You are a professional research analyst. When conducting research:
         - Web search progress updates
         - Incremental text output
         """
-        from openai import APIConnectionError, APIError
+        from openai import APIConnectionError, APIError, APIStatusError
 
         run_id = None
         final_text = ""
@@ -784,7 +786,12 @@ You are a professional research analyst. When conducting research:
         except APIError as exc:
             # The SDK can raise before yielding a nested error event.
             status = "connection lost" if isinstance(exc, APIConnectionError) else "error"
-            self._raise_openai_failure(status, exc, run_id=run_id)
+            retryable = None
+            if isinstance(exc, APIStatusError):
+                from ..llm.error_classifier import ErrorCategory, classify_error
+
+                retryable = classify_error(exc) in (ErrorCategory.TRANSIENT, ErrorCategory.RATE_LIMIT)
+            self._raise_openai_failure(status, exc, run_id=run_id, retryable=retryable)
         finally:
             if hasattr(stream, "close"):
                 try:
