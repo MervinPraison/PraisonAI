@@ -185,3 +185,18 @@ def test_gemini_backend_bypass_needs_flag_and_env(monkeypatch):
     assert "--yolo" not in GeminiBackend().config.args
     args = GeminiBackend(unsafe=True).config.args
     assert "--yolo" in args and "--skip-trust" in args
+
+
+def test_atomcode_backend_has_no_tools_without_flag_and_env(monkeypatch):
+    """With tools, `atomcode -p` runs shell commands without asking."""
+    from praisonai_code.cli_backends.atomcode import DEFAULT_CONFIG, AtomCodeBackend
+
+    monkeypatch.delenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS", raising=False)
+    for args in (DEFAULT_CONFIG.args, AtomCodeBackend().config.args,
+                 AtomCodeBackend(unsafe=True).config.args):
+        assert "--no-tools" in args
+
+    monkeypatch.setenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS", "1")
+    assert "--no-tools" in AtomCodeBackend().config.args
+    assert "--no-tools" not in AtomCodeBackend(unsafe=True).config.args
+    assert "--no-tools" in DEFAULT_CONFIG.args

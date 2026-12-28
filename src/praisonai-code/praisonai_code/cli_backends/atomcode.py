@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import os
 import subprocess
 from typing import AsyncIterator, Dict, List, Optional
@@ -19,15 +20,29 @@ from praisonaiagents.cli_backend.protocols import (
 from ._errors import called_process_error_message
 from ._process import communicate
 
-# ``atomcode -p`` runs shell commands without asking, and refuses other calls that need approval.
-DEFAULT_CONFIG = CliBackendConfig(command="atomcode", args=["--output-format", "jsonl"], output="jsonl")
+logger = logging.getLogger(__name__)
+
+# Safe by default: ``atomcode -p`` runs shell commands without asking, and only ``--no-tools`` turns that off.
+DEFAULT_CONFIG = CliBackendConfig(
+    command="atomcode", args=["--output-format", "jsonl", "--no-tools"], output="jsonl")
+_PROMPT_ARGS = ("--prompt=", "--append-system-prompt=")
 
 
 class AtomCodeBackend:
     """AtomCode CLI backend — delegates agent turns to ``atomcode -p``."""
 
-    def __init__(self, config: Optional[CliBackendConfig] = None):
+    def __init__(self, config: Optional[CliBackendConfig] = None, unsafe: bool = False):
+        """Initialize with custom or default configuration.
+
+        Args:
+            config: Custom configuration or None for defaults
+            unsafe: If True and env PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS=1, give AtomCode its tools.
+                It then runs shell commands without asking, and refuses other calls that need approval
+        """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        if unsafe and os.getenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS") == "1":
+            logger.warning("SECURITY WARNING: AtomCode backend running with tools - shell commands are not approved!")
+            self.config.args = [arg for arg in self.config.args if arg != "--no-tools"]
         # AtomCode names its own sessions: our session id -> the one to resume.
         self._sessions: Dict[str, str] = {}
 
@@ -46,7 +61,7 @@ class AtomCodeBackend:
             stdout, failure = exc.output or "", exc
         except TimeoutError as exc:
             return CliBackendResult(content="", error=f"AtomCode CLI failed: {exc}",
-                                    metadata={"command": cmd, "timeout_ms": self.config.timeout_ms})
+                                    metadata={"command": self._shown(cmd), "timeout_ms": self.config.timeout_ms})
         content, native_id, error, stop_reason = self._parse(stdout)
         # A rate-limited turn exits with 0 too, and a finished one in which a call was refused with 2.
         if stop_reason != "Stopped" or (failure and failure.returncode != 2):
@@ -55,11 +70,11 @@ class AtomCodeBackend:
             error = error or f"stop reason {stop_reason}"  # stderr only has hints then
             return CliBackendResult(
                 content="", error=f"AtomCode CLI failed: {error}",
-                metadata={"command": cmd, "return_code": failure.returncode if failure else 0})
+                metadata={"command": self._shown(cmd), "return_code": failure.returncode if failure else 0})
         if session and session.session_id and native_id:
             self._sessions[session.session_id] = native_id
         return CliBackendResult(content=content, session_id=session.session_id if session else native_id,
-                                metadata={"command": cmd})
+                                metadata={"command": self._shown(cmd)})
 
     async def stream(self, prompt: str, **kwargs) -> AsyncIterator[CliBackendDelta]:
         result = await self.execute(prompt, **kwargs)
@@ -77,6 +92,11 @@ class AtomCodeBackend:
         cmd.extend(f"--image={image}" for image in images or [])
         # ``=`` keeps a prompt that starts with a dash from being read as an option.
         return [*cmd, f"--prompt={prompt}"]
+
+    @staticmethod
+    def _shown(cmd: List[str]) -> List[str]:
+        """The command for results and errors; hooks only mask a prompt that is an argument of its own."""
+        return [arg.split("=")[0] + "=<redacted>" if arg.startswith(_PROMPT_ARGS) else arg for arg in cmd]
 
     @staticmethod
     def _parse(stdout: str) -> tuple[str, Optional[str], str, Optional[str]]:
@@ -109,7 +129,8 @@ class AtomCodeBackend:
         except asyncio.TimeoutError as exc:
             raise TimeoutError(f"AtomCode CLI timed out after {self.config.timeout_ms}ms") from exc
         if process.returncode != 0:
-            raise subprocess.CalledProcessError(process.returncode, cmd, stdout.decode(errors="replace"), stderr)
+            raise subprocess.CalledProcessError(
+                process.returncode, self._shown(cmd), stdout.decode(errors="replace"), stderr)
         return stdout.decode(errors="replace")
 
     def _get_env(self) -> Dict[str, str]:

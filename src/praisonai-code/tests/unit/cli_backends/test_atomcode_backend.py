@@ -1,5 +1,6 @@
 """AtomCode backend, run against a stand-in ``atomcode`` that prints the events of a real one."""
 
+import asyncio
 import json
 import os
 import shlex
@@ -98,5 +99,22 @@ async def test_options_and_folder(cli, tmp_path):
     folder = os.path.realpath(tmp_path)
     await backend.execute("-v is a flag", cwd=folder, model="m1", system_prompt="Be brief.", images=["a.png", "b.png"])
     assert cli.calls() == [[folder, [
-        "--output-format", "jsonl", "--model=m1", "--append-system-prompt=Be brief.",
+        "--output-format", "jsonl", "--no-tools", "--model=m1", "--append-system-prompt=Be brief.",
         "--image=a.png", "--image=b.png", "--prompt=-v is a flag"]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("behaviour", ["answer", "silent failure", "timeout"])
+async def test_results_do_not_show_the_prompts(cli, monkeypatch, behaviour):
+    """Results reach hooks, which only mask a prompt that is an argument of its own."""
+    backend = cli(STARTED, text("ok"), COMPLETED) if behaviour == "answer" else cli(exit_code=1)
+    if behaviour == "timeout":
+        async def expire(process, timeout):
+            process.kill()
+            await process.wait()
+            raise asyncio.TimeoutError
+        monkeypatch.setattr("praisonai_code.cli_backends.atomcode.communicate", expire)
+    result = await backend.execute("my-secret=1\nmore-secret", system_prompt="a-secret", model="m1")
+    assert bool(result.error) == (behaviour != "answer")
+    assert "secret" not in repr(result)
+    assert result.metadata["command"][-3:] == ["--model=m1", "--append-system-prompt=<redacted>", "--prompt=<redacted>"]
