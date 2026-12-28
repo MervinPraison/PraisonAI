@@ -80,6 +80,9 @@ def test_a_broken_job_file_is_an_error(workflow):
     ("job", "  - run: mkdir made\n    if: true", False),
     ("hybrid", "  - run: mkdir made\n    if: false", False),
     ("job", "  - run: mkdir made\n    if: 'True'", True),
+    ("job", "  - run: mkdir made\n    if: 'True +'", False),
+    ("hybrid", "  - run: mkdir made\n    if: 'len(flags)'", False),
+    ("hybrid", "  - run: mkdir made\n    if: '{{ flags.major and 1 < 2 }}'", True),
     ("job", "  - agent: null", False),
     ("hybrid", "  - parallel:\n      - agent: null", False),
     ("job", "  - run: [echo, hello]", False),
@@ -155,8 +158,13 @@ def test_hybrid_parallel_children_respect_conditions(workflow, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["job", "hybrid"])
-@pytest.mark.parametrize("condition", ["false", "true"])
-def test_run_checks_the_whole_definition_before_dispatch(workflow, monkeypatch, kind, condition):
+@pytest.mark.parametrize(("condition", "message"), [
+    ("false", "if condition must be a string"),
+    ("true", "if condition must be a string"),
+    ("'True +'", "invalid if condition syntax"),
+    ("'len(flags)'", "unsupported if condition expression"),
+])
+def test_run_checks_the_whole_definition_before_dispatch(workflow, monkeypatch, kind, condition, message):
     from praisonai.cli.features.hybrid_workflow import HybridWorkflowExecutor
     from praisonai.cli.features.job_workflow import JobWorkflowExecutor
 
@@ -174,4 +182,30 @@ def test_run_checks_the_whole_definition_before_dispatch(workflow, monkeypatch, 
         invalid_step = f"  - {{run: second, if: {condition}}}\n"
     code, out = workflow(f"type: {kind}\nsteps:\n  - run: first\n" + invalid_step)
     assert not called
-    assert code == 1 and "if condition must be a string" in out
+    assert code == 1 and message in out
+
+
+@pytest.mark.parametrize("options", [(), ("--dry-run",)])
+def test_job_rejects_blank_later_command_before_dispatch(workflow, monkeypatch, options):
+    from praisonai.cli.features.job_workflow import JobWorkflowExecutor
+
+    called = []
+    monkeypatch.setattr(JobWorkflowExecutor, "_execute_step", lambda *args: called.append(args))
+    code, out = workflow("type: job\nsteps:\n  - run: first\n  - run: '  '\n", *options)
+    assert code == 1 and "Step 2 run command must not be blank" in out
+    assert not called
+
+
+def test_hybrid_parallel_reports_condition_evaluation_error(workflow, monkeypatch):
+    from praisonai.cli.features.hybrid_workflow import HybridWorkflowExecutor
+
+    called = []
+    monkeypatch.setattr(HybridWorkflowExecutor, "_execute_job_step", lambda *args: called.append(args))
+    text = (
+        "type: hybrid\nsteps:\n"
+        "  - parallel:\n"
+        "      - {run: echo first, if: '1 / 0'}\n"
+    )
+    code, out = workflow(text)
+    assert code == 1, out
+    assert not called

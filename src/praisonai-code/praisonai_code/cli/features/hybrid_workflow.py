@@ -293,8 +293,13 @@ class HybridWorkflowExecutor:
         executed = 0
         for sub_step in parallel_steps:
             condition = sub_step.get("if")
-            if condition and not self._eval_condition(condition, flags):
-                results.append({"ok": True, "status": "skipped"})
+            try:
+                if condition and not self._eval_condition(condition, flags, strict=True):
+                    results.append({"ok": True, "status": "skipped"})
+                    continue
+            except ValueError as exc:
+                results.append({"ok": False, "error": str(exc)})
+                all_ok = False
                 continue
             step_type = self._detect_step_type(sub_step)
             executed += 1
@@ -323,16 +328,19 @@ class HybridWorkflowExecutor:
 
 
 def _validate_job_workflow_steps(
-    data: dict, file_path: str, *, hybrid: Optional[HybridWorkflowExecutor] = None
+    data: dict, file_path: str, *,
+    hybrid: Optional[HybridWorkflowExecutor] = None,
+    job: Optional[JobWorkflowExecutor] = None,
 ) -> None:
     """Check job and hybrid step shapes using the same detectors as execution."""
     steps = data.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("Workflow has no steps to run. Add a non-empty steps list.")
 
-    if hybrid is None and data.get("type") == "hybrid":
-        hybrid = HybridWorkflowExecutor(data, file_path)
-    job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
+    if job is None:
+        if hybrid is None and data.get("type") == "hybrid":
+            hybrid = HybridWorkflowExecutor(data, file_path)
+        job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
 
     def validate_step(step: object, label: str, *, allow_parallel: bool) -> None:
         if not isinstance(step, dict):
