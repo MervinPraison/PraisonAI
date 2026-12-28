@@ -10,7 +10,10 @@ litellm = pytest.importorskip("litellm", reason="optional LLM provider dependenc
 
 
 @pytest.fixture
-def sent(monkeypatch):
+def sent(monkeypatch, tmp_path):
+    # Keep the agent away from the developer's rules and config files.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     calls = []
     real, areal = litellm.completion, litellm.acompletion
 
