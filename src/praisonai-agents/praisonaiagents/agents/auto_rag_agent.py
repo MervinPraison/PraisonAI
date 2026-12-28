@@ -19,7 +19,8 @@ Usage:
 
 from praisonaiagents._logging import get_logger
 import time
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
 
@@ -293,6 +294,8 @@ class AutoRagAgent:
         context_pack: Optional["ContextPack"],
     ) -> str:
         """Format response with citations based on config."""
+        if not isinstance(response, str):
+            return response
         if context_pack is None or not context_pack.has_citations:
             return response
         
@@ -308,6 +311,51 @@ class AutoRagAgent:
             for citation in context_pack.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
             return response + sources
+
+    def _fit_context_budget(self, pack: "ContextPack") -> "ContextPack":
+        budget = self.config.max_context_tokens
+        if budget is None:
+            return pack
+        from praisonaiagents.rag.context import _TRUNCATION_MARKER, truncate_context
+
+        trimmed = truncate_context(pack.context, budget)
+        if trimmed == pack.context and (budget > 0 or not pack.citations):
+            return pack
+
+        citations = []
+        kept_spans = []
+        metadata = getattr(pack, "metadata", None)
+        updates: Dict[str, Any] = {"context": trimmed, "citations": citations}
+        if isinstance(metadata, dict):
+            metadata = dict(metadata)
+            spans = metadata.pop("chunk_spans", None)
+            cutoff = len(trimmed.removesuffix(_TRUNCATION_MARKER))
+            if isinstance(spans, (list, tuple)) and len(spans) == len(pack.citations):
+                for span, citation in zip(spans, pack.citations):
+                    if (
+                        not isinstance(span, (list, tuple)) or len(span) != 2
+                        or not all(type(offset) is int for offset in span)
+                        or not 0 <= span[0] < span[1] <= len(pack.context)
+                    ):
+                        citations.clear()
+                        kept_spans.clear()
+                        break
+                    if span[0] < cutoff:
+                        citations.append(citation)
+                        kept_spans.append((span[0], min(span[1], cutoff)))
+            if kept_spans:
+                metadata["chunk_spans"] = kept_spans
+            if "num_citations" in metadata:
+                metadata["num_citations"] = len(citations)
+            updates["metadata"] = metadata
+
+        try:
+            return replace(pack, **updates)
+        except TypeError:
+            cloned = copy(pack)
+            for key, value in updates.items():
+                setattr(cloned, key, value)
+            return cloned
     
     def chat(
         self,
@@ -362,6 +410,7 @@ class AutoRagAgent:
                 rerank=rerank if rerank is not None else self.config.rerank,
                 user_id=user_id,
             )
+            context_pack = self._fit_context_budget(context_pack)
             
             # Use agent's chat_with_context if available
             if hasattr(self.agent, 'chat_with_context'):

@@ -1,5 +1,6 @@
 """Tests for RAG pipeline."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -90,6 +91,37 @@ class TestDefaultCitationFormatter:
 
 class TestRAGPipeline:
     """Tests for RAG pipeline class."""
+
+    @pytest.mark.parametrize("formatter_kind", ["default", "instance", "overridden_default"])
+    def test_retrieve_tracks_spans_only_for_default_citation_order(self, formatter_kind):
+        from praisonaiagents.rag.models import Citation
+        from praisonaiagents.rag.pipeline import DefaultCitationFormatter, RAG
+
+        def reverse(results):
+            return [
+                Citation(id=str(i + 1), source=f"s{i}", text=results[i]["text"])
+                for i in reversed(range(len(results)))
+            ]
+
+        formatter = DefaultCitationFormatter()
+        if formatter_kind == "instance":
+            formatter = SimpleNamespace(format=reverse)
+        elif formatter_kind == "overridden_default":
+            formatter.format = reverse
+        knowledge = MagicMock()
+        knowledge.search.return_value = [
+            {"text": "A", "metadata": {"filename": "a"}, "score": 1.0},
+            {"text": "B", "metadata": {"filename": "b"}, "score": 1.0},
+        ]
+        pack = RAG(knowledge=knowledge, citation_formatter=formatter).retrieve("q")
+
+        if formatter_kind == "default":
+            assert [pack.context[start:end] for start, end in pack.metadata["chunk_spans"]] == [
+                "[a]\nA", "[b]\nB"
+            ]
+        else:
+            assert [citation.source for citation in pack.citations] == ["s1", "s0"]
+            assert "chunk_spans" not in pack.metadata
     
     def test_rag_init_defaults(self):
         """Test RAG initialization with defaults."""

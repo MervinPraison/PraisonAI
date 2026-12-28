@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ResultItem = Union[Dict[str, Any], "SearchResultItem"]
+_TRUNCATION_MARKER = "\n\n[Context truncated...]"
 
 
 def _estimate_tokens(text: str) -> int:
@@ -139,7 +140,7 @@ def deduplicate_chunks(
 def truncate_context(
     text: str,
     max_tokens: int,
-    suffix: str = "\n\n[Context truncated...]",
+    suffix: str = _TRUNCATION_MARKER,
 ) -> str:
     """
     Truncate context to fit within token budget.
@@ -152,23 +153,19 @@ def truncate_context(
     Returns:
         Truncated text
     """
-    estimated_tokens = _estimate_tokens(text)
-    
-    if estimated_tokens <= max_tokens:
+    if max_tokens <= 0:
+        return ""
+    if _estimate_tokens(text) <= max_tokens:
         return text
-    
-    # Calculate target character count
-    suffix_tokens = _estimate_tokens(suffix)
-    target_tokens = max_tokens - suffix_tokens
-    truncated = _truncate_to_tokens(text, target_tokens, _estimate_tokens)
-    target_chars = len(truncated)
-    
-    # Truncate at word boundary
+
+    marker = suffix if suffix and _estimate_tokens(suffix) < max_tokens else ""
+    truncated = _truncate_to_tokens(text, max_tokens, lambda prefix: _estimate_tokens(prefix + marker))
     last_space = truncated.rfind(" ")
-    if last_space > target_chars * 0.8:
-        truncated = truncated[:last_space]
-    
-    return truncated + suffix
+    if last_space > len(truncated) * 0.8:
+        boundary = truncated[:last_space]
+        if _estimate_tokens(boundary + marker) <= max_tokens:
+            truncated = boundary
+    return truncated + marker
 
 
 _warned_searches: Set[type] = set()
@@ -266,6 +263,7 @@ def build_context(
     deduplicate: bool = True,
     separator: str = "\n\n---\n\n",
     include_source: bool = True,
+    spans: Optional[List[Tuple[int, int]]] = None,
 ) -> Tuple[str, List[ResultItem]]:
     """
     Build context string from retrieval results.
@@ -278,6 +276,7 @@ def build_context(
         deduplicate: Whether to deduplicate chunks
         separator: Separator between chunks
         include_source: Whether to include source info
+        spans: Optional output list for the character offsets of retained chunks
         
     Returns:
         Tuple of (context_string, used_results)
@@ -293,6 +292,7 @@ def build_context(
     used_results: List[ResultItem] = []
     current_tokens = 0
     separator_tokens = _estimate_tokens(separator)
+    position = 0
     
     for i, result in enumerate(results):
         # Skip None results
@@ -318,21 +318,24 @@ def build_context(
         else:
             chunk_text = text
         
-        chunk_tokens = _estimate_tokens(chunk_text)
+        total_tokens = current_tokens + _estimate_tokens(chunk_text) + separator_tokens
+        truncated = total_tokens > max_tokens
         
         # Check if we can fit this chunk
-        if current_tokens + chunk_tokens + separator_tokens > max_tokens:
+        if truncated:
             # Try to fit partial chunk
             remaining_tokens = max_tokens - current_tokens - separator_tokens
-            if remaining_tokens > 100:  # Only include if meaningful
-                truncated = truncate_context(chunk_text, remaining_tokens, "...")
-                context_parts.append(truncated)
-                used_results.append(result)
-            break
-        
+            if remaining_tokens <= 100:  # Only include if meaningful
+                break
+            chunk_text = truncate_context(chunk_text, remaining_tokens, "...")
         context_parts.append(chunk_text)
         used_results.append(result)
-        current_tokens += chunk_tokens + separator_tokens
+        if spans is not None:
+            spans.append((position, position + len(chunk_text)))
+        position += len(chunk_text) + len(separator)
+        if truncated:
+            break
+        current_tokens = total_tokens
     
     context = separator.join(context_parts)
     return context, used_results

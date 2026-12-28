@@ -289,6 +289,8 @@ class RAG:
     def _build_context(
         self,
         results: List[Dict[str, Any]],
+        *,
+        spans: Optional[list] = None,
     ) -> tuple:
         """
         Build context from results.
@@ -300,6 +302,7 @@ class RAG:
             results=results,
             max_tokens=self.config.max_context_tokens,
             deduplicate=True,
+            spans=spans,
         )
     
     def _format_citations(
@@ -449,26 +452,36 @@ class RAG:
         )
         
         # 3. Build context
-        context, used_results = self._build_context(results)
+        build_context_for_results = self._build_context
+        spans: Optional[list] = None
+        if getattr(build_context_for_results, "__func__", None) is RAG._build_context:
+            spans = []
+            context, used_results = build_context_for_results(results, spans=spans)
+        else:
+            context, used_results = build_context_for_results(results)
         
         # 4. Format citations
         citations = self._format_citations(used_results)
         
         elapsed = time.time() - start_time
         
-        return ContextPack(
-            context=context,
-            citations=citations,
-            query=query,
-            metadata={
-                "elapsed_seconds": elapsed,
-                "num_results": len(results),
-                "num_citations": len(citations),
-                "retrieval_strategy": self._strategy_name(hybrid),
-                "reranked": self._reranked(rerank),
-                "top_k": eff_top_k,
-            },
-        )
+        metadata = {
+            "elapsed_seconds": elapsed,
+            "num_results": len(results),
+            "num_citations": len(citations),
+            "retrieval_strategy": self._strategy_name(hybrid),
+            "reranked": self._reranked(rerank),
+            "top_k": eff_top_k,
+        }
+        if (
+            spans
+            and len(citations) == len(spans)
+            and getattr(self._format_citations, "__func__", None) is RAG._format_citations
+            and isinstance(self.citation_formatter, DefaultCitationFormatter)
+            and getattr(self.citation_formatter.format, "__func__", None) is DefaultCitationFormatter.format
+        ):
+            metadata["chunk_spans"] = spans
+        return ContextPack(context=context, citations=citations, query=query, metadata=metadata)
     
     async def aretrieve(
         self,

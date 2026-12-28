@@ -120,6 +120,15 @@ class TestTruncateContext:
         result = truncate_context(text, max_tokens=100, suffix="...")
         assert result.endswith("...")
 
+    def test_truncation_marker_fits_token_budget(self):
+        from praisonaiagents.rag.budget import estimate_tokens
+        from praisonaiagents.rag.context import truncate_context
+
+        text = "[doc.pdf]\ncontext from search"
+        for budget in (0, 1, 2, 5):
+            assert estimate_tokens(truncate_context(text, budget)) <= budget
+        assert "[Context truncated...]" not in truncate_context(text, 1)
+
 
 class TestBuildContext:
     """Tests for context building."""
