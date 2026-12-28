@@ -506,7 +506,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
         self, session: ExtendedSessionData, *, apply_retention: bool = True
     ) -> bool:
         """Save extended session to disk."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Match the inherited retention policy, including non-destructive

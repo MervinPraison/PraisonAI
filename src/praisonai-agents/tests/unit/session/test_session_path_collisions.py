@@ -142,3 +142,87 @@ def test_unknown_current_path_is_not_treated_as_a_missing_session(tmp_path, monk
         assert store.get_session("safe_id").metadata["goal_state"]["turns_used"] == 7
         assert not store.update_session_metadata("safe_id", goal_state={"turns_used": 0})
     assert store.get_session_strict("safe_id").metadata["goal_state"]["turns_used"] == 7
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_impossible_legacy_filename_does_not_block_valid_hashed_session(tmp_path, monkeypatch, hierarchical):
+    import errno
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+    from praisonaiagents.session.store import _legacy_session_filename
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    store_type = HierarchicalSessionStore if hierarchical else DefaultSessionStore
+    store = store_type(session_dir=str(tmp_path / "sessions"))
+    session_id = "x" * 254 + ":"
+    legacy = os.path.join(store.session_dir, _legacy_session_filename(session_id) + ".json")
+    assert legacy != store._session_file_path(session_id)
+    real_stat = os.stat
+
+    def too_long(file, *args, **kwargs):
+        if str(file) == legacy:
+            raise OSError(errno.ENAMETOOLONG, "legacy filename exceeds component limit")
+        return real_stat(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", too_long)
+    assert store.update_session_metadata(session_id, goal_state={"turns_used": 7})
+    assert store.get_session_strict(session_id).metadata["goal_state"]["turns_used"] == 7
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_append_spills_turn_when_legacy_migration_cannot_read_file(tmp_path, monkeypatch, hierarchical):
+    import builtins
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    store_type = HierarchicalSessionStore if hierarchical else DefaultSessionStore
+    store = store_type(session_dir=str(tmp_path / "sessions"))
+    session_id = "alice.smith"
+    legacy = _write_legacy(store, "alice_smith", session_id, "original")
+    current = store._session_file_path(session_id)
+    real_open = builtins.open
+
+    def unreadable(file, mode="r", *args, **kwargs):
+        if str(file) == legacy and mode.startswith("r"):
+            raise OSError("legacy file temporarily unavailable")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(builtins, "open", unreadable)
+        assert not store.add_user_message(session_id, "new turn")
+        assert not os.path.exists(current)
+    assert [m["content"] for m in store.get_chat_history(session_id)] == ["original", "new turn"]
+    assert not os.path.exists(legacy)
+
+
+@pytest.mark.parametrize("writer", ["save", "extended", "import", "delete"])
+def test_other_session_writers_cannot_shadow_an_unreadable_legacy_file(tmp_path, monkeypatch, writer):
+    import builtins
+    from praisonaiagents.session.hierarchy import ExtendedSessionData, HierarchicalSessionStore
+    from praisonaiagents.session.store import SessionData
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    store_type = HierarchicalSessionStore if writer == "extended" else DefaultSessionStore
+    store = store_type(session_dir=str(tmp_path / "sessions"))
+    session_id = "alice.smith"
+    legacy = _write_legacy(store, "alice_smith", session_id, "original")
+    current = store._session_file_path(session_id)
+    real_open = builtins.open
+    session = SessionData(session_id=session_id)
+
+    def unreadable(file, mode="r", *args, **kwargs):
+        if str(file) == legacy and mode.startswith("r"):
+            raise OSError("legacy file temporarily unavailable")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(builtins, "open", unreadable)
+        if writer == "save":
+            assert not store._save_session(session)
+        elif writer == "extended":
+            assert not store._save_extended_session(ExtendedSessionData.from_session_data(session))
+        elif writer == "import":
+            assert not store._save_imported_session(session, overwrite=False)
+        else:
+            assert not store.delete_session(session_id)
+        assert not os.path.exists(current)
+    assert [m["content"] for m in store.get_chat_history(session_id)] == ["original"]

@@ -6,6 +6,7 @@ Zero dependencies beyond stdlib.
 """
 
 import copy
+import errno
 import hashlib
 import itertools
 import json
@@ -1033,19 +1034,28 @@ class DefaultSessionStore:
         # Recheck under the destination lock so a racing worker that already
         # migrated and wrote here is never clobbered by a stale move.
         exists = _session_file_exists if strict else os.path.exists
-        if legacy != path and not exists(path) and exists(legacy):
-            try:
-                with FileLock(path, self.lock_timeout):
-                    if not exists(path):
-                        with open(legacy, "r", encoding="utf-8") as f:
-                            owner = json.load(f).get("session_id")
-                        if owner == session_id:
-                            os.replace(legacy, path)
-            except OSError:
-                if strict:
-                    raise
-            except (ValueError, AttributeError):
-                pass
+        if legacy == path or exists(path):
+            return path
+        try:
+            if not exists(legacy):
+                return path
+        except OSError as exc:
+            # An unrepresentable legacy filename cannot hold a checkpoint.
+            if exc.errno == errno.ENAMETOOLONG:
+                return path
+            raise
+        try:
+            with FileLock(path, self.lock_timeout):
+                if not exists(path):
+                    with open(legacy, "r", encoding="utf-8") as f:
+                        owner = json.load(f).get("session_id")
+                    if owner == session_id:
+                        os.replace(legacy, path)
+        except OSError:
+            if strict:
+                raise
+        except (ValueError, AttributeError):
+            pass
         return path
 
     def _session_file_path(self, session_id: str) -> str:
@@ -1752,7 +1762,11 @@ class DefaultSessionStore:
 
     def _save_session(self, session: SessionData) -> bool:
         """Save session to disk with atomic write."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Apply retention policy to the active window (Issue #2709)
@@ -1789,8 +1803,6 @@ class DefaultSessionStore:
         Returns:
             True if saved successfully.
         """
-        filepath = self._get_session_path(session_id)
-        
         message = SessionMessage(
             role=role,
             content=content,
@@ -1800,6 +1812,13 @@ class DefaultSessionStore:
             tool_call_id=tool_call_id,
         )
         
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session_id}: {exc}")
+            self._on_write_failure(session_id, [message], str(exc))
+            return False
+
         # Use file lock for atomic read-modify-write
         with FileLock(filepath, self.lock_timeout):
             # Always reload from disk inside lock to avoid race conditions.
@@ -2458,9 +2477,14 @@ class DefaultSessionStore:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session completely."""
-        filepath = self._get_session_path(session_id)
-        
-        if not os.path.exists(filepath):
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+            exists = _session_file_exists(filepath)
+        except OSError as exc:
+            logger.error(f"Failed to delete session {session_id}: {exc}")
+            return False
+
+        if not exists:
             self._discard_spill(self._collect_spill(session_id))
             with self._lock:
                 self._cache.pop(session_id, None)
@@ -3103,12 +3127,16 @@ class DefaultSessionStore:
         export is not truncated/compacted by the destination's own retention
         settings before it lands on disk.
         """
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save imported session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         with FileLock(filepath, self.lock_timeout):
             # The initial import check can race with a peer creating this file.
             # Check again inside the same lock that protects the replacement.
-            if not overwrite and os.path.exists(filepath):
+            if not overwrite and _session_file_exists(filepath):
                 raise FileExistsError(filepath)
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to save imported session {session.session_id}")
