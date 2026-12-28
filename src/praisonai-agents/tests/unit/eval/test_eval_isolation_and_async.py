@@ -61,6 +61,35 @@ def test_run_trials_attempts_do_not_see_each_other(monkeypatch, tmp_path):
     assert agent.chat_history == []
 
 
+@pytest.mark.parametrize("capture_record", [True, False])
+def test_trials_only_credit_tools_called_in_this_attempt(monkeypatch, tmp_path, capture_record):
+    agent = _agent(monkeypatch, tmp_path)
+    previous = {"role": "tool", "name": "search", "content": "result"}
+    agent.chat_history.append(previous)
+
+    def fake_chat(self, prompt, **kwargs):
+        assert self.chat_history == [previous]
+        if prompt == "repeat":
+            # A new call can produce the same message after history is trimmed.
+            self.chat_history[:] = [dict(previous)]
+        return "answer"
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    package = EvalPackage(name="tools", cases=[
+        EvalCase(name=name, input=name, metadata={"expected_tools": ["search"]})
+        for name in ("skip", "repeat")
+    ])
+    report = run_trials(agent, package, k=2, concurrency=2, capture_record=capture_record)
+
+    assert report.pass_rates() == {"skip": 0.0, "repeat": 1.0}
+    for name, expected in (("skip", []), ("repeat", ["search"])):
+        for attempt in report.attempts[name]:
+            assert attempt.stop_reason == "completed"
+            if capture_record:
+                assert attempt.record["tool_calls"] == expected
+    assert agent.chat_history == [previous]
+
+
 def test_run_until_async_runs_sync_chat_off_loop():
     loop_thread = threading.get_ident()
     threads = []
