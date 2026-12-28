@@ -316,6 +316,8 @@ class RAG:
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        *,
+        _metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> str:
         """
@@ -328,9 +330,12 @@ class RAG:
         Returns:
             Generated answer
         """
+        if _metadata is not None:
+            _metadata["generation_failed"] = self.llm is None
         if self.llm is None:
             return "LLM not available. Please configure an LLM."
         
+        coerce_answer = True
         try:
             # Try different LLM interfaces
             if hasattr(self.llm, 'get_response'):
@@ -350,21 +355,31 @@ class RAG:
                         stream=False,
                         **kwargs
                     )
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'chat'):
                 messages = []
                 if system_prompt:
                     messages.append({"role": "system", "content": system_prompt})
                 messages.append({"role": "user", "content": prompt})
                 response = self.llm.chat(messages=messages, **kwargs)
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'generate'):
-                return self.llm.generate(prompt, **kwargs)
+                response = self.llm.generate(prompt, **kwargs)
+                coerce_answer = False
             elif callable(self.llm):
-                return self.llm(prompt, **kwargs)
+                response = self.llm(prompt, **kwargs)
+                coerce_answer = False
             else:
+                if _metadata is not None:
+                    _metadata["generation_failed"] = True
                 return str(self.llm)
+
+            if _metadata is not None:
+                _metadata["generation_failed"] = response is None
+            if coerce_answer and not isinstance(response, str):
+                return str(response)
+            return response
         except Exception as e:
+            if _metadata is not None:
+                _metadata["generation_failed"] = True
             logger.error(f"LLM generation failed: {e}")
             return f"Error generating response: {e}"
     
@@ -507,7 +522,9 @@ class RAG:
             **kwargs: ``temperature`` goes to the model, the rest to the search
             
         Returns:
-            RAGResult with answer and citations
+            RAGResult with answer and citations. Metadata key generation_failed
+            indicates a missing or unsupported LLM, an exception, or a None
+            response. An empty string is a generated answer.
         """
         start_time = time.time()
         
@@ -525,7 +542,9 @@ class RAG:
         
         # 4. Generate answer
         prompt = self._build_prompt(question, context)
+        generation_metadata = {}
         answer = self._generate(
+            _metadata=generation_metadata,
             prompt=prompt,
             system_prompt=self.config.system_prompt,
             **_model_options(kwargs),
@@ -543,6 +562,7 @@ class RAG:
             context_used=context,
             query=question,
             metadata={
+                **generation_metadata,
                 "elapsed_seconds": elapsed,
                 "num_results": len(results),
                 "num_citations": len(citations),
