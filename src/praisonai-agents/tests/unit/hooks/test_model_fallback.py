@@ -428,3 +428,42 @@ def test_custom_llm_ordinary_bad_request_does_not_walk_chain():
     assert calls == ["primary-model"]
     assert seen == []
 
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("message", "status", "code", "body", "fallback"),
+    [
+        ("No such model: primary-model", None, None, None, True),
+        ("Model primary-model has been retired", None, None, None, True),
+        ("Access denied", 403, "model_not_found", None, True),
+        ("Access denied", 403, None, {"error": {"code": "DeploymentNotFound"}}, True),
+        ("For this model, parameter 'max_tokens' is deprecated", 400, None, None, False),
+        ("Invalid request: model foo parameter temperature is not available", 400, None, None, False),
+        ("Your key does not have access to this account for model foo", 403, "invalid_api_key", None, False),
+        ("Budget limit reached, model foo is not available", 429, "insufficient_quota", None, False),
+    ],
+)
+def test_custom_fallback_distinguishes_model_availability(
+    use_async, message, status, code, body, fallback,
+):
+    error = Exception(message)
+    if status is not None:
+        error.status_code = status
+    if code is not None:
+        error.code = code
+    if body is not None:
+        error.body = body
+    agent, primary, calls, seen = _custom_agent(error, ["backup"])
+
+    reply = asyncio.run(agent.achat("hello")) if use_async else agent.chat("hello")
+
+    if fallback:
+        assert reply == "answer from backup"
+        assert calls == ["primary-model", "backup"]
+        assert [event.reason_category for event in seen] == ["model_error"]
+        assert agent.llm_instance is primary
+    else:
+        assert reply is None
+        assert calls == ["primary-model"]
+        assert not seen
