@@ -48,3 +48,15 @@ def test_truncate_tool_output_does_not_overlap_head_and_tail():
     # Under-budget content stays untouched.
     short_msg = {"role": "tool", "content": content}
     assert composer._truncate_tool_output(short_msg) is short_msg
+
+
+@pytest.mark.parametrize("budget", [1, 5, 14])
+def test_small_budgets_signal_truncation_and_keep_both_ends(budget):
+    content = "中" * 19 + "終"
+    result = ContextComposer(max_tool_output_tokens=budget)._truncate_tool_output(
+        {"role": "tool", "content": content}
+    )["content"]
+    assert "..." in result
+    assert estimate_tokens_heuristic(result) <= budget
+    if budget > 1:
+        assert result.startswith("中") and result.endswith("終")

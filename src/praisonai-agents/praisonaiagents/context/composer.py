@@ -194,36 +194,27 @@ class ContextComposer:
     @staticmethod
     def _fit_tool_output(content: str, budget: int) -> str:
         """Fit head, truncation marker, and tail within ``budget`` heuristic tokens."""
-        marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
-        if estimate_tokens_heuristic(marker) <= budget:
-            # Both head and tail grow monotonically with ``keep``, and
-            # ``keep <= len(content) - 1`` prevents head/tail overlap.
+        if budget <= 0:
+            return ""
+        full = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+        for marker in (full, "..."):
+            if estimate_tokens_heuristic(marker) > budget:
+                continue
             low, high = 0, len(content) - 1
-            best = None
+            best = marker
             while low <= high:
                 keep = (low + high) // 2
-                tail_chars = min(keep // 5, 1000)
-                head = content[: keep - tail_chars]
-                tail = content[-tail_chars:] if tail_chars > 0 else ""
-                candidate = f"{head}{marker}{tail}"
+                tail = min(1000, max(1, keep // 5)) if keep >= 2 else 0
+                candidate = content[:keep - tail] + marker + (content[-tail:] if tail else "")
                 if estimate_tokens_heuristic(candidate) <= budget:
-                    best = (keep, candidate)
+                    best = candidate
                     low = keep + 1
                 else:
                     high = keep - 1
-            if best is not None and best[0] > 0:
-                return best[1]
+            if high >= 2 or marker == "...":
+                return best
+        return ""
 
-        # Marker alone exhausts budget or leaves no room for any content.
-        low, high = 0, len(content)
-        while low < high:
-            mid = (low + high + 1) // 2
-            if estimate_tokens_heuristic(content[:mid]) <= budget:
-                low = mid
-            else:
-                high = mid - 1
-        return content[:low]
-    
     def _apply_sliding_window(
         self,
         history: List[Dict[str, Any]],
