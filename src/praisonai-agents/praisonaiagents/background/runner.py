@@ -50,6 +50,14 @@ def _signal_stop(task: "BackgroundTask") -> None:
         stop.set()
 
 
+def _post_to_loop(loop, callback, *args):
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
 async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> bool:
     """Wait for the batch, returning False if a pending task's loop stopped."""
     loop = asyncio.get_running_loop()
@@ -58,53 +66,50 @@ async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> b
     changed = asyncio.Event()
 
     def notify(_):
-        if not loop.is_closed():
-            loop.call_soon_threadsafe(changed.set)
+        _post_to_loop(loop, changed.set)
 
-    for task in tasks:
-        future = task._future
-        if future is None or (future.done() and task.is_completed):
-            continue
-        owner = future.get_loop()
-        if owner is loop:
-            if cancel:
-                future.cancel()
-            local.append(future)
-            continue
-        remote.append(task)
-        if owner.is_running():
-            try:
-                owner.call_soon_threadsafe(future.add_done_callback, notify)
-                if cancel:
-                    owner.call_soon_threadsafe(future.cancel)
-            except RuntimeError:
-                if not owner.is_closed():
-                    raise
-
-    # Completion wakes us immediately. A stopped loop cannot send that signal.
     stopped = False
-    while remote:
-        pending = [t for t in remote if not t._future.done() or not t.is_completed]
-        remote = [t for t in pending if t._future.get_loop().is_running()]
-        if len(remote) != len(pending):
-            if not cancel:
+    try:
+        for task in tasks:
+            future = task._future
+            if future is None or (future.done() and task.is_completed):
+                continue
+            owner = future.get_loop()
+            if owner is loop:
+                if cancel:
+                    task._cancel_execution_once()
+                local.append(future)
+                continue
+            remote.append(task)
+            if owner.is_running():
+                _post_to_loop(owner, future.add_done_callback, notify)
+                if cancel:
+                    _post_to_loop(owner, task._cancel_execution_once)
+
+        # Completion wakes us immediately. A stopped loop cannot send that signal.
+        waiting = remote
+        while waiting:
+            pending = [t for t in waiting if not t._future.done() or not t.is_completed]
+            waiting = [t for t in pending if t._future.get_loop().is_running()]
+            stopped = stopped or len(waiting) != len(pending)
+            if stopped and not cancel:
                 return False
-            stopped = True
-        if remote:
-            interval = 0.1
-            if deadline is not None:
-                interval = min(interval, deadline - loop.time())
-                if interval <= 0:
-                    break
+            interval = 0.1 if deadline is None else min(0.1, deadline - loop.time())
+            if not waiting or interval <= 0:
+                break
             changed.clear()
             try:
                 await asyncio.wait_for(changed.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
+    finally:
+        for task in remote:
+            future = task._future
+            if not future.done():
+                _post_to_loop(future.get_loop(), future.remove_done_callback, notify)
     if local:
         # A pre-start cancellation publishes its status in a done callback.
-        remaining = None if deadline is None else max(0, deadline - loop.time())
-        await asyncio.wait(local, timeout=remaining)
+        await asyncio.wait(local, timeout=None if deadline is None else max(0, deadline - loop.time()))
     return not stopped
 
 
@@ -420,9 +425,8 @@ class BackgroundRunner:
         """
         Wait for all tasks to complete.
 
-        On timeout, request cancellation and allow up to one extra second for
-        the whole batch to clean up. Tasks that suppress cancellation may
-        still be running when this returns.
+        On timeout the batch gets one extra second to clean up. Tasks that
+        suppress cancellation may still be running when this returns.
         
         Args:
             timeout: Maximum time to wait

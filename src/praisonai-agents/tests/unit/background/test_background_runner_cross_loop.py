@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
+import weakref
 from threading import Thread
 
 import pytest
@@ -71,8 +73,9 @@ async def test_wait_all_timeout_cancels_submit_sync_task():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True])
-async def test_wait_all_bounds_cleanup_when_a_task_suppresses_cancellation(remote):
-    runner = BackgroundRunner()
+@pytest.mark.parametrize("timeout", [None, 60])
+async def test_wait_all_bounds_cleanup_when_a_task_suppresses_cancellation(remote, timeout):
+    runner = BackgroundRunner(BackgroundConfig(default_timeout=timeout))
     caller = asyncio.get_running_loop()
     started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -91,9 +94,38 @@ async def test_wait_all_bounds_cleanup_when_a_task_suppresses_cancellation(remot
         assert tasks == [task]
         assert cancelled.is_set()
         assert task.is_running
+        await runner.wait_all(timeout=0)
+        assert task.is_running
     finally:
         task._future.get_loop().call_soon_threadsafe(release.set)
         await runner.wait_all(timeout=5)
+
+
+def test_timed_out_waiter_releases_its_loop_before_remote_task_finishes():
+    runner = BackgroundRunner()
+    release = asyncio.Event()
+
+    async def worker():
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def observe():
+        await runner.wait_all(timeout=0)
+        return weakref.ref(asyncio.get_running_loop())
+
+    task = runner.submit_sync(worker)
+    owner = task._future.get_loop()
+    try:
+        observer = asyncio.run(observe())
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), owner).result(timeout=5)
+        gc.collect()
+        assert task.is_running
+        assert observer() is None
+    finally:
+        owner.call_soon_threadsafe(release.set)
+        asyncio.run(runner.wait_all(timeout=5))
 
 
 @pytest.mark.asyncio

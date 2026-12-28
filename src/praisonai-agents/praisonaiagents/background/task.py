@@ -58,6 +58,12 @@ class BackgroundTask:
         self._cancel_event = None
         # Simple flag for sync cancellation check (doesn't require event loop)
         self._cancelled = False
+        self._execution_cancel_requested = False
+
+    def _cancel_execution_once(self) -> None:
+        """Run on the owning loop so repeated waits cannot interrupt cleanup."""
+        if not self._execution_cancel_requested and self._future is not None:
+            self._execution_cancel_requested = self._future.cancel()
     
     def __getstate__(self) -> Dict[str, Any]:
         # The lock coordinates live readers and writers and is not task data.
