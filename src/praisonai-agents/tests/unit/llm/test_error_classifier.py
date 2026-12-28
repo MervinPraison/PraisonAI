@@ -855,3 +855,23 @@ class TestFallbackModelClassification:
             assert res.is_retryable is False
             assert res.should_fallback_model is False, f"Unexpected fallback for {err!r}"
 
+
+
+class TestModelUnavailableWrappedCause:
+    """Follow-up for #8386: wrapped LiteLLM errors and rate-limit boundaries."""
+
+    def test_wrapped_provider_error_reaches_fallback(self):
+        class _NotFound(Exception):
+            status_code = 404
+
+        inner = _NotFound("The model `openai/gpt-4o-mini` does not exist")
+        inner.code = "model_not_found"  # type: ignore[attr-defined]
+        try:
+            try:
+                raise inner
+            except Exception as cause:
+                raise RuntimeError("LLM call failed") from cause
+        except RuntimeError as outer:
+            res = classify_llm_error(outer, provider="openai", model="gpt-4o-mini")
+        assert res.should_fallback_model is True
+        assert res.error_category == "model_error"

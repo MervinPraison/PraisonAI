@@ -467,3 +467,47 @@ def test_custom_fallback_distinguishes_model_availability(
         assert reply is None
         assert calls == ["primary-model"]
         assert not seen
+
+
+@pytest.mark.parametrize("category,waits", [("rate_limit", False), ("overloaded", True)])
+def test_async_fallback_skips_primary_cooldown_only_for_rate_limit(monkeypatch, category, waits):
+    """A 429 is per model, so the backup must not wait out the primary's 30-90s cooldown."""
+    from praisonaiagents import Agent
+    from praisonaiagents import llm as _llm
+    from praisonaiagents.agent import chat_mixin as _cm
+    from praisonaiagents.llm import error_classifier as _ec
+
+    waited = []
+
+    async def fake_backoff(agent, seconds, cancel_token):
+        waited.append(seconds)
+        return True
+
+    monkeypatch.setattr(_cm, "_abackoff", fake_backoff)
+    agent = Agent(name="t", instructions="x", llm="gpt-4o-mini", fallback_models=["gpt-4o"])
+    agent._unified_dispatcher = object()
+    agent._Agent__openai_client = object()
+    monkeypatch.setattr(_llm, "create_llm_dispatcher", lambda **kw: SimpleNamespace(model=kw.get("model")))
+    classification = SimpleNamespace(
+        should_compress_context=False, should_rotate_credential=False,
+        should_fallback_model=True, is_retryable=False,
+        backoff_seconds=30, error_category=category, user_message="fallback",
+    )
+    monkeypatch.setattr(_ec, "classify_llm_error", lambda *a, **k: classification)
+
+    async def _noop_emit(*a, **k):
+        return None
+
+    async def fake_execute(*args, **kwargs):
+        return "ok-from-fallback"
+
+    agent._aemit_model_fallback = _noop_emit  # type: ignore[assignment]
+    agent._execute_unified_achat_completion = fake_execute  # type: ignore[assignment]
+
+    result = asyncio.run(agent._handle_async_llm_error(
+        RuntimeError("boom"),
+        [{"role": "user", "content": "hi"}], None, None, True,
+        False, None, None, None, None, None, True, 0, 0,
+    ))
+    assert result == "ok-from-fallback"
+    assert bool(waited) is waits

@@ -268,8 +268,19 @@ _MODEL_UNAVAILABLE_PATTERNS = (
 )
 
 
-def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
-    """Prefer provider error codes and accept only specific availability wording."""
+_MAX_CAUSE_DEPTH = 5
+
+
+def _exception_chain(exc: BaseException):
+    """Yield ``exc`` and wrapped causes (``__cause__`` / ``__context__``)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen and len(seen) < _MAX_CAUSE_DEPTH:
+        seen.add(id(exc))
+        yield exc
+        exc = exc.__cause__ or exc.__context__
+
+
+def _model_unavailable_code(exc: BaseException):
     code = getattr(exc, "code", None)
     if not code:
         body = getattr(exc, "body", None)
@@ -279,9 +290,26 @@ def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
                 code = err_obj.get("code")
             if not code:
                 code = body.get("code")
-    if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
-        return True
-    return allow_text and any(pattern.search(str(exc)) for pattern in _MODEL_UNAVAILABLE_PATTERNS)
+    return code
+
+
+def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
+    """Prefer provider error codes and accept only specific availability wording.
+
+    Follows wrapped causes because the LiteLLM route wraps provider errors
+    (e.g. inside ``LLMResponseError``) before reaching the classifier.
+    """
+    for err in _exception_chain(exc):
+        code = _model_unavailable_code(err)
+        if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
+            return True
+    if not allow_text:
+        return False
+    return any(
+        pattern.search(str(err))
+        for err in _exception_chain(exc)
+        for pattern in _MODEL_UNAVAILABLE_PATTERNS
+    )
 
 
 def classify_llm_error(

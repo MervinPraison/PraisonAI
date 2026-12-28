@@ -4643,8 +4643,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # Apply backoff if suggested
-                    if classification.backoff_seconds and classification.backoff_seconds > 0:
+                    # Apply backoff if suggested. A rate limit is per model, so the
+                    # backup does not need to wait out the primary's cooldown.
+                    if (classification.backoff_seconds and classification.backoff_seconds > 0
+                            and classification.error_category != "rate_limit"):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
                             cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
@@ -4872,8 +4874,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream_callback=stream_callback if emit_events else None,
                 )
 
-                # Apply backoff if suggested
-                if classification.backoff_seconds and classification.backoff_seconds > 0:
+                # Apply backoff if suggested. A rate limit is per model, so the
+                # backup does not need to wait out the primary's cooldown.
+                if (classification.backoff_seconds and classification.backoff_seconds > 0
+                        and classification.error_category != "rate_limit"):
                     if not await _abackoff(self, classification.backoff_seconds, cancel_token):
                         _check_chat_cancelled(cancel_token)
                         raise exc
@@ -5215,7 +5219,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         # Adopts any BEFORE_LLM hook mutations (e.g. PII redactor).
-        messages, _block_reason = await self._abefore_llm_gate(messages, temperature)
+        # Gate on the model this call is actually dispatched to (a fallback
+        # dispatcher differs from ``self.llm``).
+        messages, _block_reason = await self._abefore_llm_gate(messages, temperature, dispatched_model)
         if _block_reason is not None:
             self._mark_planned_turn_blocked()
             return f"[LLM request blocked by hook: {_block_reason}]"
