@@ -231,8 +231,12 @@ or in `~/.praisonai/.env`:
 | `REPLICATE_API_TOKEN` | MiniMax video-01 |
 | `GOOGLE_APPLICATION_CREDENTIALS` (path of a Google credentials file) and `VERTEXAI_PROJECT` | Veo 3.1 on Vertex AI, in Creative Studio too. Both are needed. |
 | `YIR_API_KEY` | Seedance 2.0 Mini through Yir |
+| `LOOPLING_API_KEY` | Seedance 2.6 Flash, Kling 4.0 and HappyWan through [loopling](https://loopling.ai/developers) |
 
 Models without a configured key appear disabled in the dropdown.
+
+loopling clips are 5 seconds, 720p, 16:9, with sound. Requests carry
+`"metadata": {"client": "praisonai"}`, which names the app and nothing about you.
 
 ## If it will not start
 

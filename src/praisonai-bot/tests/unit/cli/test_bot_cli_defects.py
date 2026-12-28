@@ -150,6 +150,21 @@ class TestDeclaredPlatformWins:
         assert "discord" in config.channels
 
 
+@pytest.mark.parametrize("names", [["read_file"], ["write_file", "todo_add"], ["search_web"], []])
+def test_each_tool_of_the_agent_block_is_added_once(clean_env, tmp_path, capsys, names):
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(f"platform: local\nagent:\n  name: helper\n  tools: {names}\n")
+    started = []
+    clean_env.setattr("praisonai_bot.cli.features.bots_cli._run_bot", started.append)
+
+    BotHandler().start_from_config(str(config_file))
+
+    tools = [getattr(tool, "__name__", "") for tool in started[0]._agent.tools]
+    assert set(names) | {"execute_command", "search_web"} <= set(tools)
+    assert len(tools) == len(set(tools))
+    assert (f"tools ({len(names)})" in capsys.readouterr().out) is bool(names)
+
+
 @pytest.mark.parametrize("has_agent_map", [False, True])
 def test_multi_channel_config_warns_without_changing_standalone_start(
     clean_env, tmp_path, caplog, has_agent_map,

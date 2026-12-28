@@ -8,6 +8,7 @@ command handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import tempfile
@@ -75,6 +76,7 @@ from ._streaming import (
     append_footer,
 )
 from ._rate_limit import RateLimiter
+from ._outbound_resilience import OutboundResilienceMixin
 from ._resilience import deliver_with_retry, BackoffPolicy, TELEGRAM_BACKOFF
 from ._dlq import OutboundDLQ
 from ._media import sticker_label_part
@@ -84,7 +86,7 @@ from ..gateway.pairing import PairingStore
 logger = logging.getLogger(__name__)
 
 
-class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
+class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Telegram bot runtime for PraisonAI agents.
     
     Connects an agent to Telegram, handling messages, commands,
@@ -110,6 +112,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     #: (ConnectionMonitor-based polling in ``start``), so the single-``Bot``
     #: supervision wrapper opts out here to avoid double reconnect layers.
     supervised_inbound: bool = False
+
+    _outbound_platform = "telegram"
 
     def __init__(
         self,
@@ -222,9 +226,13 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._monitor = None  # Lazy: ConnectionMonitor
         self._stop_event: Optional[asyncio.Event] = None
         
-        # Outbound resilience configuration
+        # Outbound resilience configuration. The store opens on first use, see
+        # _ensure_outbound_resilience; ``enabled: false`` leaves it closed.
         outbound_resilience = getattr(self.config, 'outbound_resilience', None)
-        if outbound_resilience and getattr(outbound_resilience, 'enabled', True):
+        enabled = not outbound_resilience or getattr(outbound_resilience, 'enabled', True)
+        self._outbound_dlq: Optional[OutboundDLQ] = None
+        self._outbound_resilience_ready = not enabled
+        if outbound_resilience and enabled:
             # Use configured values
             self._outbound_backoff: BackoffPolicy = BackoffPolicy(
                 initial_ms=getattr(outbound_resilience, 'initial_ms', 1000),
@@ -233,21 +241,33 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 max_attempts=getattr(outbound_resilience, 'max_attempts', 3),
                 jitter=getattr(outbound_resilience, 'jitter', 0.25)
             )
-            # Initialize outbound DLQ if path is configured
-            outbound_dlq_path = getattr(outbound_resilience, 'dlq_path', None)
-            self._outbound_dlq: Optional[OutboundDLQ] = None
-            if outbound_dlq_path:
-                try:
-                    self._outbound_dlq = OutboundDLQ(path=outbound_dlq_path)
-                    logger.info(f"Outbound DLQ initialized at {outbound_dlq_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to initialize outbound DLQ: {e}")
         else:
             # Default resilience settings
             self._outbound_backoff = BackoffPolicy(initial_ms=1000, max_ms=10000, factor=1.5, max_attempts=3)
-            self._outbound_dlq = None
-    
-    
+
+    def _ensure_outbound_resilience(self) -> None:
+        """Open the outbound store once, keeping the retry settings of ``__init__``."""
+        if getattr(self, "_outbound_resilience_ready", True) or self._outbound_dlq is not None:
+            return
+        backoff = self._outbound_backoff
+        super()._ensure_outbound_resilience()
+        self._outbound_backoff = backoff
+
+    def _default_outbound_dlq_path(self) -> Optional[str]:
+        """The default store of this bot account, beside its callback store.
+
+        One store for all Telegram bots would let one bot send another's reply.
+        """
+        path = super()._default_outbound_dlq_path()
+        if path is None:
+            return None
+        account_id = self._token.partition(":")[0]
+        return os.path.join(
+            os.path.dirname(path),
+            hashlib.sha256(account_id.encode("utf-8")).hexdigest(),
+            os.path.basename(path),
+        )
+
     def configure_streaming(self, config: StreamingConfig) -> None:
         """Configure streaming reply mode.
         
@@ -1864,6 +1884,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             kwargs["message_thread_id"] = int(thread_id)
         
         # Use retry wrapper for reliable delivery
+        self._ensure_outbound_resilience()
         send_kwargs = dict(kwargs)  # Copy to avoid closure issues
         sent = await deliver_with_retry(
             lambda: self._application.bot.send_message(**send_kwargs),
@@ -1895,6 +1916,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         """Send a long message, splitting with markdown-aware chunking."""
         from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 
+        self._ensure_outbound_resilience()
         max_len = self.config.max_message_length
         # Telegram measures message length in UTF-16 code units, not Python
         # codepoints — a single emoji is 2 UTF-16 units. Measuring in

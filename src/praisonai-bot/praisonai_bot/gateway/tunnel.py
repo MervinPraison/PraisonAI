@@ -7,7 +7,8 @@ import os
 import re
 import shutil
 import signal
-from typing import Dict, Optional
+import threading
+from typing import Any, Dict, Iterator, Optional
 
 from praisonaiagents.gateway.config import GatewayConfig
 
@@ -76,6 +77,27 @@ def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
             f"A tunnel connects to 127.0.0.1, where a gateway bound to {config.bind_host} "
             "does not listen. Bind to 127.0.0.1."
         )
+
+
+@contextlib.contextmanager
+def stop_on_hangup(server: Any) -> Iterator[None]:
+    """Let a closed terminal stop ``server`` in order, so that the program ends too.
+
+    Leaves a handler (``SIGHUP`` reloads a config file) or ``nohup`` in place.
+    """
+    hangup = getattr(signal, "SIGHUP", None)
+    if (
+        hangup is None
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(hangup) is not signal.SIG_DFL
+    ):
+        yield
+        return
+    signal.signal(hangup, lambda *_: setattr(server, "should_exit", True))
+    try:
+        yield
+    finally:
+        signal.signal(hangup, signal.SIG_DFL)
 
 
 class GatewayTunnel:

@@ -54,6 +54,8 @@ class A2UProvider(BaseProvider):
         
         endpoints = []
         for stream in streams:
+            if isinstance(stream, str):  # the A2U server lists plain names
+                stream = {"name": stream}
             endpoints.append(EndpointInfo(
                 name=stream.get("name", "events"),
                 description=stream.get("description", "Event stream"),

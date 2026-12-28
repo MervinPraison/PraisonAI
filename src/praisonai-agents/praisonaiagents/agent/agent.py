@@ -2518,8 +2518,8 @@ Your Role: {self.role}
             elif k in ("_db_run_context", "_db_session_init_lock"):
                 # A clone starts outside the source agent's active DB turn.
                 continue
-            elif k == "_tool_executor":
-                # Thread pools can't be copied; the clone lazily builds its own.
+            elif k in ("_tool_executor", "_cli_backend_session_locks"):
+                # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
             elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
                 # Per-agent lazy locks and turn records. The clone builds its own if needed.
@@ -7036,7 +7036,7 @@ Answer:"""
     
     def _cli_backend_session_state(
         self, session_id: Optional[str],
-    ) -> tuple[str, set[str], dict[str, asyncio.Lock]]:
+    ) -> tuple[str, set[str], dict[str, threading.Lock]]:
         """Get the runtime session state shared by this agent's delegated turns."""
         started_sessions = getattr(self, "_cli_backend_sessions_started", None)
         if started_sessions is None:
@@ -7081,17 +7081,12 @@ Answer:"""
             # Serialise session establishment per session id: without the
             # lock, concurrent turns could both observe "not started" and
             # spawn two fresh CLI conversations for one session.
-            session_lock = session_locks.setdefault(session_id, asyncio.Lock())
-            try:
-                await session_lock.acquire()
-            except RuntimeError:
-                # The stored lock is bound to a previous (closed) event loop —
-                # common when sync callers wrap each turn in its own loop.
-                # Re-key a fresh lock for this loop; cross-loop turns are
-                # serial by construction, so mutual exclusion is preserved.
-                session_lock = asyncio.Lock()
-                session_locks[session_id] = session_lock
-                await session_lock.acquire()
+            # Not an asyncio.Lock: parallel workflow branches share a session on
+            # different event loops, and that lock never wakes a waiter on
+            # another loop.
+            session_lock = session_locks.setdefault(session_id, threading.Lock())
+            while not session_lock.acquire(blocking=False):
+                await asyncio.sleep(0.05)
             lock_held = True
             session_binding = CliSessionBinding(
                 session_id=session_id,
@@ -7208,8 +7203,9 @@ Answer:"""
 
             return self._coerce_structured_output(content, kwargs.get("output_pydantic"))
 
-        except (asyncio.CancelledError, InterruptedError):
-            # Release the session lock on either form of cancellation.
+        except (asyncio.CancelledError, InterruptedError, GeneratorExit):
+            # Release the session lock on any form of cancellation, also when the
+            # loop was closed with this turn still pending.
             # ``lock_held`` guards against releasing a lock a concurrent turn
             # has since acquired; names may be unbound if cancellation preceded
             # their assignment.

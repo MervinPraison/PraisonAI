@@ -64,3 +64,25 @@ class TestContextVariables:
         out = render_skill_body(body, raw_args="")
         # Unset -> empty
         assert out == "x="
+
+
+class TestSubstitutedValuesAreNotExpandedAgain:
+    def test_dollar_amount_in_indexed_argument_is_kept(self):
+        body = "Budget: $ARGUMENTS[0] for $ARGUMENTS[1]"
+        assert render_skill_body(body, raw_args="'$100' ads") == "Budget: $100 for ads"
+
+    def test_placeholder_text_in_shorthand_argument_is_kept(self):
+        out = render_skill_body(
+            "Explain $0 and $1",
+            raw_args="'${CLAUDE_SKILL_DIR}' '$ARGUMENTS'",
+            skill_dir="/opt/skill",
+        )
+        assert out == "Explain ${CLAUDE_SKILL_DIR} and $ARGUMENTS"
+
+    def test_placeholder_text_in_skill_dir_is_kept(self):
+        out = render_skill_body(
+            "Run ${PRAISON_SKILL_DIR}/run.sh $ARGUMENTS",
+            raw_args="now",
+            skill_dir="/opt/$ARGUMENTS",
+        )
+        assert out == "Run /opt/$ARGUMENTS/run.sh now"

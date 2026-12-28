@@ -1,7 +1,9 @@
 """A handoff that times out after its target began is reported once: the target may have run tools."""
 import asyncio
 import concurrent.futures
+import contextvars
 import gc
+import sys
 import threading
 import weakref
 from types import SimpleNamespace
@@ -543,3 +545,28 @@ def test_a_second_cancel_does_not_reach_the_targets_cleanup(monkeypatch):
     cleaning, finish = asyncio.Event(), asyncio.Event()
     asyncio.run(main())
     assert cleaned == [1]
+
+
+@pytest.mark.parametrize("version", [(3, 11), (3, 12)])
+@pytest.mark.parametrize("ends", ["answer", "error", "limit"])
+def test_what_a_handoff_sets_in_the_context_reaches_its_caller(monkeypatch, version, ends):
+    """Such as the answers to approvals: before Python 3.12 the wait runs the handoff in a task of its own."""
+    if version > sys.version_info:
+        pytest.skip("needs a newer Python")
+    monkeypatch.setattr("praisonaiagents.agent.handoff.sys", SimpleNamespace(version_info=version))
+    answers = contextvars.ContextVar("answers", default=None)
+
+    async def handoff():
+        answers.set("yes")
+        if ends == "error":
+            raise ValueError("failed")
+        await asyncio.sleep(30 if ends == "limit" else 0)
+
+    async def run():
+        try:
+            await _wait_for_handoff(handoff(), 0.1 if ends == "limit" else 30)
+        except (ValueError, asyncio.TimeoutError) as error:
+            assert isinstance(error, ValueError) == (ends == "error")
+        return answers.get()
+
+    assert asyncio.run(run()) == "yes"

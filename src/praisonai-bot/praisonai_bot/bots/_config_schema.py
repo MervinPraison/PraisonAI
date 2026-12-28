@@ -985,6 +985,26 @@ class OperatorGrantSchema(BaseModel):
     agents: Optional[List[str]] = None
 
 
+class GatewayExecutorLimitsSchema(BaseModel):
+    """Limits of one turn in its own process (``gateway.executor.limits``)."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    wall_seconds: Optional[float] = Field(
+        None, gt=0, description="End the process of a turn after this time.",
+    )
+    memory_mb: Optional[int] = Field(
+        None, gt=0, description="Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+    )
+
+
+class GatewayExecutorSchema(BaseModel):
+    """Where the turns of WebSocket sessions run (``gateway.executor``)."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["in_process", "subprocess"]
+    limits: Optional[GatewayExecutorLimitsSchema] = None
+
+
 class GatewayServerSchema(BaseModel):
     """Typed schema for the ``gateway:`` server block (issue #3050).
 
@@ -1021,6 +1041,10 @@ class GatewayServerSchema(BaseModel):
     reconnect_timeout: Optional[int] = Field(None, ge=0)
     # Per-turn wall-clock ceiling (#3467). 0 = disabled (default).
     per_turn_timeout: Optional[float] = Field(None, ge=0)
+    # Process isolation of a turn (#8580). Unset = in_process.
+    executor: Optional[GatewayExecutorSchema] = Field(
+        None, description="With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts.",
+    )
     ssl_cert: Optional[str] = None
     ssl_key: Optional[str] = None
     max_buffered_bytes: Optional[int] = Field(None, ge=0)
@@ -1074,6 +1098,9 @@ class GatewayServerSchema(BaseModel):
     watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
     lifecycle: Optional[Dict[str, Any]] = None
     logging: Optional[Dict[str, Any]] = None
+    # Publish trace events of each WebSocket and channel turn on the default
+    # EventBus (#8577). Read at start: a change needs a restart.
+    tracing: Optional[bool] = None
     hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
     max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
     revoke_on_secret_rotation: Optional[bool] = None
@@ -1566,15 +1593,19 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers an explicit ``routing.default``; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
-        if self.routing and self.routing.default:
-            return self.routing.default
+        default = self.routing.default if self.routing else ""
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
+            return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"

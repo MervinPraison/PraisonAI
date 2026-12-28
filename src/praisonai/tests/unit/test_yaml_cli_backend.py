@@ -273,6 +273,39 @@ def test_workflow_unknown_cli_backend_raises(workflow_env):
         _build_agents(yaml_text)
 
 
+@pytest.mark.parametrize("value", ['""', "{}"])
+def test_workflow_empty_cli_backend_raises(value, workflow_env):
+    """An empty value is an error, as in a sequential file, not the model."""
+    yaml_text = ROLES_WORKFLOW.replace("cli_backend: claude-code", f"cli_backend: {value}")
+    with pytest.raises(ValueError, match="'coder' requests cli_backend"):
+        _build_agents(yaml_text)
+
+
+@pytest.mark.timeout(60)
+def test_workflow_parallel_branches_after_a_step_share_the_backend(workflow_env):
+    """Branches of one agent wait for each other on different event loops."""
+    from praisonai import _entrypoint
+
+    backend = _FakeBackend()
+    answer = backend.execute
+
+    async def slow(prompt, **kwargs):
+        await asyncio.sleep(0.1)
+        return await answer(prompt, **kwargs)
+
+    backend.execute = slow
+    yaml_text = AGENTS_WORKFLOW + """  - parallel:
+      - {agent: coder, action: Branch one}
+      - {agent: coder, action: Branch two}
+      - {agent: coder, action: Branch three}
+"""
+    with patch("praisonai.agents_generator._resolve_yaml_cli_backend", return_value=backend):
+        result = _entrypoint.run("agents.yaml", framework="praisonai", agent_yaml=yaml_text)
+
+    assert result.count("from-backend") == 3
+    assert len(backend.prompts) == 4
+
+
 def test_workflow_cli_backend_on_specialised_agent_raises(fake_backend):
     yaml_text = AGENTS_WORKFLOW.replace("  coder:\n", "  coder:\n    agent: ImageAgent\n")
     with pytest.raises(ValueError, match="'coder' sets both cli_backend and agent: ImageAgent"):

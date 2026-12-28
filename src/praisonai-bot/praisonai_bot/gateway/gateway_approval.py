@@ -263,8 +263,11 @@ class GatewayApprovalBackend:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     self._notify_url, json=payload, timeout=aiohttp.ClientTimeout(total=10),
+                    # The request goes to the configured host only. A followed 301
+                    # or 302 would also turn into a GET without the notice.
+                    allow_redirects=False,
                 ) as resp:
-                    if resp.status >= 400:
+                    if resp.status >= 300:
                         logger.warning("Notify webhook returned %d", resp.status)
         except ImportError:
             logger.debug("aiohttp not installed — skipping notify webhook")

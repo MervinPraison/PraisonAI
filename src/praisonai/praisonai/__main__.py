@@ -667,8 +667,6 @@ def _run_typer(argv):
         print("Error: Unable to display help due to terminal encoding limitations.", file=sys.stderr)
         print("Try setting: $env:PYTHONIOENCODING='utf-8' (PowerShell) or set PYTHONIOENCODING=utf-8 (cmd)", file=sys.stderr)
         sys.exit(0)
-    except SystemExit as e:
-        sys.exit(e.code if isinstance(e.code, int) else 0)
     finally:
         sys.argv = original
 
@@ -689,8 +687,6 @@ def _run_legacy(argv):
         result = praison.main()
         code = 0 if result is None else (1 if result is False else 0)
         sys.exit(code)
-    except SystemExit as e:
-        sys.exit(e.code if isinstance(e.code, int) else 0)
     finally:
         sys.argv = original
 

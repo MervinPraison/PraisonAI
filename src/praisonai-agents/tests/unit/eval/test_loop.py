@@ -526,3 +526,33 @@ class TestLazyLoading:
         
         assert IterationResult is not None
         assert EvaluationLoopResult is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["achat", "chat_async"])
+async def test_evaluation_loop_uses_the_selected_async_method(method_name):
+    """Dynamic agent methods must be resolved once per evaluation turn."""
+    from praisonaiagents.eval.loop import EvaluationLoop
+
+    class AgentWithDescriptor:
+        lookups = 0
+
+    def select(agent):
+        agent.lookups += 1
+        result = f"answer {agent.lookups}"
+
+        async def respond(_prompt):
+            return result
+
+        return respond
+
+    setattr(AgentWithDescriptor, method_name, property(select))
+    agent = AgentWithDescriptor()
+    scored = []
+    loop = EvaluationLoop(agent=agent, criteria="Be helpful", metric=lambda output: scored.append(output) or 10)
+
+    result = await loop.run_async("Test prompt")
+
+    assert result.success
+    assert agent.lookups == 1
+    assert scored == ["answer 1"]

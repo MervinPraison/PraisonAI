@@ -168,12 +168,17 @@ def test_without_a_policy_nothing_changes(monkeypatch):
     assert get_operator_rules() == {}
 
 
-@pytest.mark.parametrize("folder", ["missing", "empty", "a file"])
+@pytest.mark.parametrize("folder", [
+    "missing", "empty", "a file",
+    pytest.param("a link", marks=pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows"))])
 def test_without_a_policy_no_manager_is_attached(tmp_path, monkeypatch, folder):
     if folder == "empty":
         (tmp_path / "etc").mkdir()
     elif folder == "a file":
         (tmp_path / "etc").write_text("")
+    elif folder == "a link":
+        (tmp_path / "real").mkdir()
+        (tmp_path / "etc").symlink_to(tmp_path / "real")
     monkeypatch.setattr(user_rules, "OPERATOR_POLICY_PATH", str(tmp_path / "etc" / "policy.yml"))
     assert _agent()._permission_manager is None
 
@@ -212,8 +217,37 @@ def test_a_named_policy_that_cannot_be_read_stops_the_build(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
-def test_a_system_policy_that_links_to_nothing_stops_the_build(tmp_path):
-    (tmp_path / "system.yml").symlink_to(tmp_path / "gone.yml")
+@pytest.mark.parametrize("link", ["file", "folder"])
+def test_a_link_whose_target_appears_after_the_read_is_not_an_absent_policy(tmp_path, monkeypatch, link):
+    target, path = tmp_path / "later", tmp_path / "etc"
+    path.symlink_to(target)
+    if link == "folder":  # such as a volume that is mounted just then
+        path = path / "policy.yml"
+    monkeypatch.setattr(user_rules, "OPERATOR_POLICY_PATH", str(path))
+
+    def too_early(*args, **kwargs):
+        try:
+            return open(*args, **kwargs)
+        finally:
+            if link == "folder":
+                target.mkdir()
+            (target / "policy.yml" if link == "folder" else target).write_text("permissions: {lookup: deny}")
+
+    monkeypatch.setattr(user_rules, "open", too_early, raising=False)
+    with pytest.raises(ValueError, match="cannot be read"):
+        get_operator_rules()
+    monkeypatch.delattr(user_rules, "open")
+    assert get_operator_rules() == {"lookup": "deny"}  # the failure was not kept
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
+@pytest.mark.parametrize("link", ["file", "folder"])
+def test_a_system_policy_that_links_to_nothing_stops_the_build(tmp_path, monkeypatch, link):
+    if link == "file":
+        (tmp_path / "system.yml").symlink_to(tmp_path / "gone.yml")
+    else:  # such as a volume that is not mounted
+        (tmp_path / "etc").symlink_to(tmp_path / "gone")
+        monkeypatch.setattr(user_rules, "OPERATOR_POLICY_PATH", str(tmp_path / "etc" / "policy.yml"))
     with pytest.raises(ValueError, match="cannot be read"):
         _agent()
 

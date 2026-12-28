@@ -198,6 +198,10 @@ class RedisTurnLock:
         """Ask the replica that runs ``scope`` to stop it (kept for 10 seconds)."""
         await self._client.set(self._stop_key(scope), chat_id, px=10000)
 
+    async def peek_stop(self, scope: str) -> Optional[str]:
+        """Return what :meth:`take_stop` would, and leave the request in place."""
+        return await self._client.get(self._stop_key(scope))
+
     async def take_stop(self, scope: str) -> Optional[str]:
         """Remove a stop request and return its chat id, or ``None`` without one.
 

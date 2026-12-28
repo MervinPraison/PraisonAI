@@ -328,7 +328,9 @@ class BotHandler:
             knowledge_sources=agent_config_dict.get("knowledge", []) if isinstance(agent_config_dict.get("knowledge"), list) else [],
             web_search=agent_config_dict.get("web_search", False),
             web_search_provider=agent_config_dict.get("web_search_provider", "duckduckgo"),
-            tools=agent_config_dict.get("tools", []) or [],
+            # Taken out of the block: ``_load_agent`` adds the tools of both. A file
+            # tool is a new object each time, so the agent refused the second one.
+            tools=agent_config_dict.pop("tools", None) or [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
             auto_approve=agent_config_dict.get("auto_approve", False),
             stream=channel.streaming.mode != "off" if channel.streaming else False,
@@ -1226,6 +1228,7 @@ class BotHandler:
     def _read_agent_file(file_path: str) -> Dict[str, Any]:
         """Return the settings of the first agent in ``file_path``, or exit with a message."""
         from ...bots._config_compose import load_composed_yaml
+        from praisonaiagents.config.trust import check_file_model_addresses
 
         if not os.path.exists(file_path):
             _fail(f"Error: Agent file not found: {file_path}")
@@ -1233,6 +1236,10 @@ class BotHandler:
             config = load_composed_yaml(file_path)
         except Exception as e:
             _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            _fail(f"Error: {file_path}: {e}")
         nested = isinstance(config, dict) and "agents" in config
         agent = config["agents"] if nested else config
         if nested and isinstance(agent, dict):

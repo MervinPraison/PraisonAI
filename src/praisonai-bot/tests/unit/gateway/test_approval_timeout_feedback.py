@@ -128,6 +128,31 @@ async def test_channel_notify_url_announces_a_queued_approval(mode, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [302, 307])
+async def test_notify_does_not_follow_a_redirect(status, caplog):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    reached = []
+
+    async def moved(request):
+        return web.Response(status=status, headers={"Location": "/elsewhere"})
+
+    async def elsewhere(request):
+        reached.append(request.method)
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_post("/push", moved)
+    app.router.add_route("*", "/elsewhere", elsewhere)
+    async with TestServer(app) as server:
+        backend = GatewayApprovalBackend(notify_url=str(server.make_url("/push")))
+        await backend._notify("1", ApprovalRequest(tool_name="rm", arguments={}, risk_level="high"))
+    assert reached == []
+    assert f"Notify webhook returned {status}" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_a_failed_notify_does_not_log_the_url(caplog):
     backend = GatewayApprovalBackend(notify_url="push.example/s3cr3t-topic")  # no scheme
     await backend._notify("1", ApprovalRequest(tool_name="rm", arguments={}, risk_level="high"))

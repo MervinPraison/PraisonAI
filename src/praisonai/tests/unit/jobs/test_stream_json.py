@@ -23,6 +23,8 @@ def test_job_stream_encodes_text_as_json(status, event, field, text):
         status=status,
         progress_percentage=100,
         progress_step=text,
+        steps_completed=1,
+        steps_total=2,
         is_terminal=True,
         **{field: text},
     )
@@ -41,7 +43,9 @@ def test_job_stream_encodes_text_as_json(status, event, field, text):
         data = "\n".join(line.removeprefix("data: ") for line in lines if line.startswith("data: "))
         events[name] = json.loads(data)
     assert events["status"] == {"status": status.value, "job_id": "report"}
-    assert events["progress"] == {"percentage": 100, "step": text}
+    assert events["progress"] == {
+        "percentage": 100, "step": text, "steps_completed": 1, "steps_total": 2,
+    }
     assert events[event] == {field: text[:1000] if event == "result" else text}
     executor.unregister_progress_callback.assert_called_once_with(
         *executor.register_progress_callback.call_args.args,
