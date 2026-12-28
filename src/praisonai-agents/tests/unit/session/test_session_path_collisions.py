@@ -117,3 +117,28 @@ def test_spill_recovery_does_not_wait_on_own_lock(store, monkeypatch, tmp_path):
     start = time.monotonic()
     assert [m["content"] for m in store.get_chat_history("alice.smith")] == ["spilled"]
     assert time.monotonic() - start < store.lock_timeout
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_unknown_current_path_is_not_treated_as_a_missing_session(tmp_path, monkeypatch, hierarchical):
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    store_type = HierarchicalSessionStore if hierarchical else DefaultSessionStore
+    store = store_type(session_dir=str(tmp_path / "sessions"))
+    assert store.update_session_metadata("safe_id", goal_state={"turns_used": 7})
+    current = store._session_file_path("safe_id")
+    real_stat = os.stat
+
+    def failing_stat(file, *args, **kwargs):
+        if str(file) == current:
+            raise OSError("temporary stat failure")
+        return real_stat(file, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(os, "stat", failing_stat)
+        with pytest.raises(OSError, match="temporary stat failure"):
+            store.get_session_strict("safe_id")
+        assert store.get_session("safe_id").metadata["goal_state"]["turns_used"] == 7
+        assert not store.update_session_metadata("safe_id", goal_state={"turns_used": 0})
+    assert store.get_session_strict("safe_id").metadata["goal_state"]["turns_used"] == 7

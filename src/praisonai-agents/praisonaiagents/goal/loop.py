@@ -127,9 +127,14 @@ class GoalLoopMixin:
             return None
         session_id = self._goal_state_key().split(":", 1)[1]
         try:
-            import sqlite3
             from ..session.protocols import StrictSessionReadProtocol
 
+            try:
+                from sqlite3 import OperationalError
+            except ImportError:
+                retry_errors: tuple[type[Exception], ...] = (OSError,)
+            else:
+                retry_errors = (OSError, OperationalError)
             read = (
                 store.get_session_strict if isinstance(store, StrictSessionReadProtocol)
                 else getattr(store, "get_session", None)
@@ -138,7 +143,7 @@ class GoalLoopMixin:
                 return None
             try:
                 session = read(session_id)
-            except (OSError, sqlite3.OperationalError):
+            except retry_errors:
                 session = read(session_id)
             data = getattr(session, "metadata", {}).get("goal_state")
             if not data:

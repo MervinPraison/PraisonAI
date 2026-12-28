@@ -36,6 +36,15 @@ logger = get_logger(__name__)
 
 
 
+def _session_file_exists(filepath: str) -> bool:
+    """Treat only FileNotFoundError as absence, not arbitrary stat failures."""
+    try:
+        os.stat(filepath)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _legacy_session_filename(session_id: str) -> str:
     """Pre-#6024 lossy filename (many ids -> one name); kept only for migration."""
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
@@ -1016,22 +1025,26 @@ class DefaultSessionStore:
             0, session.last_compaction.message_index - dropped
         )
 
-    def _get_session_path(self, session_id: str) -> str:
+    def _get_session_path(self, session_id: str, *, strict: bool = False) -> str:
         """Get the file path for a session (injective mapping, Issue #6024)."""
         path = self._session_file_path(session_id)
         legacy = os.path.join(self.session_dir, f"{_legacy_session_filename(session_id)}.json")
         # Migrate a pre-#6024 file only when it is provably this id's own.
         # Recheck under the destination lock so a racing worker that already
         # migrated and wrote here is never clobbered by a stale move.
-        if legacy != path and not os.path.exists(path) and os.path.exists(legacy):
+        exists = _session_file_exists if strict else os.path.exists
+        if legacy != path and not exists(path) and exists(legacy):
             try:
                 with FileLock(path, self.lock_timeout):
-                    if not os.path.exists(path):
+                    if not exists(path):
                         with open(legacy, "r", encoding="utf-8") as f:
                             owner = json.load(f).get("session_id")
                         if owner == session_id:
                             os.replace(legacy, path)
-            except (OSError, ValueError, AttributeError):
+            except OSError:
+                if strict:
+                    raise
+            except (ValueError, AttributeError):
                 pass
         return path
 
@@ -1126,7 +1139,7 @@ class DefaultSessionStore:
           session. ``json.JSONDecodeError`` is a subclass of ``ValueError``,
           not ``OSError``, so genuine corruption is handled separately.
         """
-        if not os.path.exists(filepath):
+        if not _session_file_exists(filepath):
             return SessionData(session_id=session_id)
         try:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -1166,7 +1179,13 @@ class DefaultSessionStore:
 
     def _read_session_fresh(self, session_id: str, *, strict: bool = False) -> SessionData:
         """Reload session from disk and refresh the in-process cache."""
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            if strict:
+                raise
+            with self._lock:
+                return self._cache.get(session_id) or SessionData(session_id=session_id)
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
@@ -1694,7 +1713,11 @@ class DefaultSessionStore:
         ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
         not make the session look like the last one used.
         """
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            logger.error(f"Failed to {error_label} {session_id}: could not migrate existing session")
+            return False
 
         with FileLock(filepath, self.lock_timeout):
             try:

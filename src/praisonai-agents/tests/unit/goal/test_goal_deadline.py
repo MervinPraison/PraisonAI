@@ -33,14 +33,14 @@ def _isolated_home(tmp_path, monkeypatch):
     )
 
 
-def _make_agent(script=None):
+def _make_agent(script=None, *, session_id=SESSION_ID):
     """Return a fresh Agent (a simulated new process) and its scripted model."""
     model = ScriptedModel(script or [f"Working, step {i}." for i in range(20)])
     agent = Agent(
         name="worker",
         instructions="Fix the tests.",
         llm=model,
-        memory={"session_id": SESSION_ID, "history": True},
+        memory={"session_id": session_id, "history": True},
         output="silent",
     )
     return agent, model
@@ -414,3 +414,94 @@ def test_failed_session_store_initialization_never_starts_a_new_goal(mode, monke
     result = _run(agent, mode, max_turns=1)
     assert result.completion_reason == "error"
     assert result.iterations == 0 and model.request_count == 0
+
+
+@both_modes
+@pytest.mark.parametrize("has_checkpoint", [False, True])
+def test_json_goal_resume_does_not_require_sqlite(mode, has_checkpoint, monkeypatch):
+    import builtins
+
+    if has_checkpoint:
+        _seed(max_turns=20, turns_used=7, status="paused", deadline=_from_now(hours=-1))
+    agent, model = _make_agent()
+    agent._init_session_store()
+    real_import = builtins.__import__
+
+    def without_sqlite(name, *args, **kwargs):
+        if name in ("sqlite3", "_sqlite3"):
+            raise ImportError("SQLite unavailable")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(builtins, "__import__", without_sqlite)
+        result = _run(agent, mode, max_turns=1)
+    if has_checkpoint:
+        assert result.completion_reason == "timeout"
+        assert result.iterations == 0 and model.request_count == 0
+        assert _persisted(agent)["turns_used"] == 7
+    else:
+        assert result.completion_reason == "budget_paused"
+        assert result.iterations == 1 and model.request_count > 0
+
+
+@both_modes
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("persistent_error", [False, True])
+@pytest.mark.parametrize("failure_point", ["open", "stat"])
+def test_legacy_checkpoint_io_failure_preserves_goal_on_first_resume(mode, hierarchical, persistent_error, failure_point, tmp_path, monkeypatch):
+    import builtins
+    import json
+    import os
+    from pathlib import Path
+    from praisonaiagents.session.store import DefaultSessionStore, SessionData, _legacy_session_filename
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+    session_id = "goal.resume@example.com"
+    deadline = _from_now(hours=-1)
+    saved = GoalState(goal=GOAL, max_turns=20, turns_used=7, status="paused", deadline=deadline)
+    store_type = HierarchicalSessionStore if hierarchical else DefaultSessionStore
+    store = store_type(session_dir=str(tmp_path / "legacy"))
+    legacy = Path(store.session_dir) / f"{_legacy_session_filename(session_id)}.json"
+    current = Path(store._session_file_path(session_id))
+    legacy.write_text(json.dumps(SessionData(session_id=session_id, metadata={"goal_state": saved.to_dict()}).to_dict()))
+    original = legacy.read_bytes()
+    assert current != legacy and not current.exists()
+    agent, model = _make_agent(session_id=session_id)
+    agent._session_store = store
+    real_open = builtins.open
+    real_stat = os.stat
+    failures = []
+
+    def flaky_open(file, mode="r", *args, **kwargs):
+        if str(file) == str(legacy) and mode.startswith("r") and (persistent_error or not failures):
+            failures.append(mode)
+            raise OSError("legacy checkpoint temporarily unavailable")
+        return real_open(file, mode, *args, **kwargs)
+
+    def flaky_stat(file, *args, **kwargs):
+        if str(file) == str(legacy) and (persistent_error or not failures):
+            failures.append("stat")
+            raise OSError("legacy checkpoint temporarily unavailable")
+        return real_stat(file, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        if failure_point == "open":
+            isolated.setattr(builtins, "open", flaky_open)
+        else:
+            isolated.setattr(os, "stat", flaky_stat)
+        result = _run(agent, mode, max_turns=1)
+        if persistent_error:
+            assert store.get_session(session_id).metadata.get("goal_state") is None
+            assert not current.exists()
+            with pytest.raises(OSError, match="legacy checkpoint temporarily unavailable"):
+                store.get_session_strict(session_id)
+    assert failures
+    assert result.iterations == 0 and model.request_count == 0
+    if persistent_error:
+        assert result.completion_reason == "error"
+        assert legacy.read_bytes() == original and not current.exists()
+    else:
+        assert result.completion_reason == "timeout"
+        assert current.exists() and not legacy.exists()
+    restored = store.get_session(session_id).metadata["goal_state"]
+    assert restored["turns_used"] == 7 and restored["deadline"] == deadline
