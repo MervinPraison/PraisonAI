@@ -115,7 +115,8 @@ class SessionProjection:
         self._by_request_id: Dict[str, int] = {}
         # run_id -> RunView, ordered for LRU eviction.
         self._runs: "OrderedDict[str, RunView]" = OrderedDict()
-        self._last_live_cursor: Optional[int] = None
+        self._last_cursor: Optional[int] = None
+        self._live_since_replay = False
         self._expected_sequence: Optional[int] = None
         self._has_gap: bool = False
 
@@ -146,7 +147,8 @@ class SessionProjection:
         self._by_request_id = {}
         self._runs = OrderedDict()
         self._has_gap = False
-        self._last_live_cursor = None
+        self._last_cursor = None
+        self._live_since_replay = False
         self._expected_sequence = None
 
         rows = _snapshot_rows(snapshot)
@@ -185,19 +187,28 @@ class SessionProjection:
 
     def _track_sequence(self, event: GatewayEvent) -> None:
         seq = event.sequence
-        cursor = event.data.get("cursor")
-        # Recorded live frames have matching seq/cursor stamps but no replay
-        # sequence. Compare cursors across the handoff, never cursor vs sequence.
+        data = event.data or {}
+        cursor = data.get("cursor")
+        # Live and replay sequence numbers are separate. Compare cursors
+        # across a live interval, then resume replay sequence tracking.
+        live = seq is None and type(cursor) is int and data.get("seq") == cursor
+        if type(cursor) is int and (live or seq is not None):
+            if self._last_cursor is not None and cursor <= self._last_cursor:
+                if live or self._live_since_replay:
+                    return  # stale frames cannot end a live interval
+            else:
+                if self._last_cursor is not None and (live or self._live_since_replay):
+                    if cursor > self._last_cursor + 1:
+                        self._has_gap = True
+                if self._live_since_replay and not live:
+                    self._expected_sequence = None
+                self._last_cursor = cursor
+                self._live_since_replay = live
+        elif seq is not None:
+            self._last_cursor = None
+            self._live_since_replay = False
         if seq is None:
-            if type(cursor) is int and event.data.get("seq") == cursor:
-                if self._last_live_cursor is None or cursor > self._last_live_cursor:
-                    self._last_live_cursor = cursor
             return
-        if self._last_live_cursor is not None and type(cursor) is int:
-            if cursor > self._last_live_cursor + 1:
-                self._has_gap = True
-            if cursor > self._last_live_cursor:
-                self._last_live_cursor = None
         if self._expected_sequence is not None and seq > self._expected_sequence:
             # A hole in the monotonic sequence: mark the view as gapped until a
             # snapshot/resync reconciles it.

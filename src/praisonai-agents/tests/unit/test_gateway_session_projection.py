@@ -180,3 +180,26 @@ def test_live_to_replay_compares_cursors_not_replay_sequence():
     projection.apply_snapshot({"messages": []})
     later = GatewayEvent(type=EventType.MESSAGE, sequence=102, data={"cursor": 20})
     assert not projection.apply(later).has_transport_gap
+
+
+def test_projection_accepts_an_event_without_data():
+    projection = SessionProjection()
+    assert not projection.apply(GatewayEvent(type="health", data=None)).has_transport_gap
+
+
+def test_live_message_bridges_two_replay_sequences():
+    projection = SessionProjection()
+    projection.apply(GatewayEvent(type="message", sequence=11, data={"cursor": 1}))
+    projection.apply(GatewayEvent(type="message", data={"seq": 2, "cursor": 2}))
+    next_event = GatewayEvent(type="message", sequence=13, data={"cursor": 3})
+    assert not projection.apply(next_event).has_transport_gap
+
+
+def test_stale_replay_cannot_hide_a_missing_live_message():
+    projection = SessionProjection()
+    first = GatewayEvent(type="message", sequence=11, data={"cursor": 1})
+    projection.apply(first)
+    projection.apply(GatewayEvent(type="message", data={"seq": 2, "cursor": 2}))
+    projection.apply(first)
+    next_event = GatewayEvent(type="message", sequence=12, data={"cursor": 4})
+    assert projection.apply(next_event).has_transport_gap
