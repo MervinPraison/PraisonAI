@@ -137,6 +137,17 @@ class TestMockStoreConformance:
         
         mock = MockSessionStore()
         assert isinstance(mock, SessionStoreProtocol)
+
+    def test_strict_read_is_an_optional_capability(self, tmp_path):
+        from praisonaiagents.session.protocols import SessionStoreProtocol, StrictSessionReadProtocol
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        legacy = MockSessionStore()
+        fresh = DefaultSessionStore(session_dir=str(tmp_path))
+        assert isinstance(legacy, SessionStoreProtocol)
+        assert not isinstance(legacy, StrictSessionReadProtocol)
+        assert isinstance(fresh, SessionStoreProtocol)
+        assert isinstance(fresh, StrictSessionReadProtocol)
     
     def test_mock_add_and_get(self):
         """Mock store must support add_message and get_chat_history."""

@@ -319,3 +319,98 @@ def test_failed_goal_checkpoint_read_never_restarts_saved_deadline(
     actual = writer.get_session(SESSION_ID).metadata["goal_state"]
     assert actual["turns_used"] == 7
     assert actual["deadline"] == deadline
+
+
+@both_modes
+@pytest.mark.parametrize("persistent_error", [False, True])
+def test_sqlite_checkpoint_read_retries_without_resetting_saved_goal(mode, persistent_error, tmp_path, monkeypatch):
+    import sqlite3
+    from praisonaiagents.session import SqliteTranscriptStore
+
+    store = SqliteTranscriptStore(session_dir=str(tmp_path / "sqlite"))
+    deadline = _from_now(hours=-1)
+    saved = GoalState(goal=GOAL, max_turns=20, turns_used=7, status="paused", deadline=deadline)
+    assert store.update_session_metadata(SESSION_ID, goal_state=saved.to_dict())
+    agent, model = _make_agent()
+    agent._session_store = store
+    agent._init_session_store()
+    original_read = store._read_row
+    failures = []
+
+    def flaky_read(session_id, *args, **kwargs):
+        if session_id == SESSION_ID and (persistent_error or not failures):
+            failures.append(session_id)
+            raise sqlite3.OperationalError("database is locked")
+        return original_read(session_id, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(store, "_read_row", flaky_read)
+        result = _run(agent, mode, max_turns=1)
+    assert len(failures) == (2 if persistent_error else 1)
+    assert result.completion_reason == ("error" if persistent_error else "timeout")
+    assert result.iterations == 0 and model.request_count == 0
+    actual = store.get_session(SESSION_ID).metadata["goal_state"]
+    assert actual["turns_used"] == 7 and actual["deadline"] == deadline
+    if persistent_error:
+        assert actual == saved.to_dict()
+
+
+def test_async_checkpoint_retry_does_not_block_or_mutate_after_cancellation(monkeypatch):
+    import threading
+
+    _seed(max_turns=20, turns_used=7, status="paused", deadline=_from_now(hours=-1))
+    agent, model = _make_agent()
+    agent._init_session_store()
+    store = agent._session_store
+    original_read = store.get_session_strict
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    def flaky_read(session_id):
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            raise OSError("temporary checkpoint read failure")
+        started.set()
+        try:
+            assert release.wait(2), "checkpoint read blocked the event loop"
+            return original_read(session_id)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(store, "get_session_strict", flaky_read)
+
+    async def run():
+        loop_thread = threading.get_ident()
+        task = asyncio.create_task(agent.run_goal_async("Fix the failing tests", goal=GOAL, max_turns=1))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            assert calls[-1] != loop_thread
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+        finally:
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 3)
+        assert agent._goal_state is None
+        assert model.request_count == 0
+        assert store.get_session(SESSION_ID).metadata["goal_state"]["turns_used"] == 7
+
+    asyncio.run(run())
+
+
+@both_modes
+def test_failed_session_store_initialization_never_starts_a_new_goal(mode, monkeypatch):
+    import praisonaiagents.session as session_module
+
+    agent, model = _make_agent()
+
+    def unavailable():
+        raise OSError("session directory unavailable")
+
+    monkeypatch.setattr(session_module, "get_default_session_store", unavailable)
+    result = _run(agent, mode, max_turns=1)
+    assert result.completion_reason == "error"
+    assert result.iterations == 0 and model.request_count == 0

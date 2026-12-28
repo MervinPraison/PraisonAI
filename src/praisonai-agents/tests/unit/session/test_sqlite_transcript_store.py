@@ -19,6 +19,7 @@ from praisonaiagents.session import SqliteTranscriptStore
 from praisonaiagents.session.protocols import (
     SessionStoreProtocol,
     SearchableSessionStoreProtocol,
+    StrictSessionReadProtocol,
 )
 
 
@@ -34,6 +35,7 @@ class TestSqliteTranscriptStore:
         assert isinstance(store, DefaultSessionStore)
         assert isinstance(store, SessionStoreProtocol)
         assert isinstance(store, SearchableSessionStoreProtocol)
+        assert isinstance(store, StrictSessionReadProtocol)
 
     def test_add_and_get_history(self, tmp_dir):
         store = SqliteTranscriptStore(session_dir=tmp_dir)
@@ -47,6 +49,8 @@ class TestSqliteTranscriptStore:
 
     def test_strict_session_read_propagates_database_error(self, tmp_dir, monkeypatch):
         import sqlite3
+
+        monkeypatch.setenv("PRAISONAI_HOME", os.path.join(tmp_dir, ".praisonai"))
 
         store = SqliteTranscriptStore(session_dir=tmp_dir, db_path=":memory:")
         assert store.update_session_metadata("s1", goal_state={"turns_used": 7})

@@ -182,9 +182,10 @@ class TestAgainstTheRealStore:
         assert back["tool_calls"] == tool_calls
 
     @pytest.mark.parametrize("strict", [False, True])
-    def test_get_session_returns_decrypted_messages(self, key, tmp_path, strict):
+    def test_get_session_returns_decrypted_messages(self, key, tmp_path, strict, monkeypatch):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
 
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
         store = EncryptedSessionStore(SqliteSessionStore(str(tmp_path)), key=key)
         store.add_message("s1", "user", SECRET)
         session = (store.get_session_strict("s1") if strict else store.get_session("s1"))
@@ -193,6 +194,7 @@ class TestAgainstTheRealStore:
     def test_strict_read_propagates_wrapped_store_failure(self, key, tmp_path, monkeypatch):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
 
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
         inner = SqliteSessionStore(str(tmp_path))
         store = EncryptedSessionStore(inner, key=key)
         assert store.add_message("s1", "user", SECRET)

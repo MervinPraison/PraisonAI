@@ -122,23 +122,30 @@ class GoalLoopMixin:
             self, "session_store", None
         )
         if store is None:
+            if getattr(self, "_session_id", None) is not None and getattr(self, "_db", None) is None:
+                raise _GoalResumeError("Saved goal checkpoint is unreadable")
             return None
         session_id = self._goal_state_key().split(":", 1)[1]
         try:
-            read = getattr(store, "get_session_strict", None) or getattr(store, "get_session", None)
+            import sqlite3
+            from ..session.protocols import StrictSessionReadProtocol
+
+            read = (
+                store.get_session_strict if isinstance(store, StrictSessionReadProtocol)
+                else getattr(store, "get_session", None)
+            )
             if not callable(read):
                 return None
             try:
                 session = read(session_id)
-            except OSError:
+            except (OSError, sqlite3.OperationalError):
                 session = read(session_id)
             data = getattr(session, "metadata", {}).get("goal_state")
             if not data:
                 return None
             from .models import GoalState
 
-            self._goal_state = GoalState.from_dict(data)
-            return self._goal_state
+            return GoalState.from_dict(data)
         except Exception as exc:
             raise _GoalResumeError("Saved goal checkpoint is unreadable") from exc
 
@@ -314,28 +321,30 @@ class GoalLoopMixin:
         it is resumed like a ``paused`` one. A saved deadline is kept unless a
         new one is given.
         """
+        deadline_utc = None if deadline is None else _parse_deadline(deadline).isoformat()
+        saved = self._load_goal_state() if resume else None
+        return self._activate_goal_state(goal, criteria, max_turns, deadline_utc, saved)
+
+    def _activate_goal_state(
+        self,
+        goal: str,
+        criteria: Optional["GoalCriteria"],
+        max_turns: int,
+        deadline_utc: Optional[str],
+        saved: Optional["GoalState"],
+    ) -> "GoalState":
         from .models import GoalState
 
-        deadline_utc = (
-            None if deadline is None else _parse_deadline(deadline).isoformat()
-        )
-        if resume:
-            saved = self._load_goal_state()
-            if (
-                saved is not None
-                and saved.status in ("paused", "active")
-                and saved.goal == goal
-            ):
-                # Resume the paused run in place (keep turns_used/verdict).
-                saved.status = "active"
-                if criteria is not None:
-                    saved.criteria = criteria
-                if deadline_utc is not None:
-                    saved.deadline = deadline_utc
-                saved.max_turns = max_turns
-                saved.consecutive_parse_failures = 0
-                self._goal_state = saved
-                return saved
+        if saved is not None and saved.status in ("paused", "active") and saved.goal == goal:
+            saved.status = "active"
+            if criteria is not None:
+                saved.criteria = criteria
+            if deadline_utc is not None:
+                saved.deadline = deadline_utc
+            saved.max_turns = max_turns
+            saved.consecutive_parse_failures = 0
+            self._goal_state = saved
+            return saved
         state = GoalState(
             goal=goal, criteria=criteria, max_turns=max_turns, deadline=deadline_utc
         )
@@ -469,15 +478,17 @@ class GoalLoopMixin:
         ``deadline`` works the same: it is saved with the goal and kept on
         resume, while ``timeout_seconds`` alone still counts from each call.
         """
-        if deadline is not None:
-            import asyncio
+        import asyncio
 
-            deadline = _parse_deadline(deadline)
-            # Opening the store is blocking file I/O; achat() offloads it too.
+        deadline_utc = None if deadline is None else _parse_deadline(deadline).isoformat()
+        if not resume and deadline is not None:
             await asyncio.to_thread(self._ensure_goal_session_store)
         self._ensure_goal_autonomy()
         try:
-            self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+            # The worker only returns the saved state; cancellation cannot cause
+            # a late activation or write to _goal_state on this agent.
+            saved = await asyncio.to_thread(self._load_goal_state) if resume else None
+            self._activate_goal_state(goal, criteria, max_turns, deadline_utc, saved)
         except _GoalResumeError as exc:
             return _goal_resume_failure(exc)
         self._goal_judge_model = judge_model
