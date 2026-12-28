@@ -234,6 +234,18 @@ def test_a_heartbeat_reports_the_error(server):
     assert results == [] and REASON in str(errors[0])
 
 
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_comparison_stops_before_grading_a_failed_turn(server, monkeypatch, side):
+    from praisonaiagents.eval.comparison import ComparisonEval
+
+    evaluation = ComparisonEval(input_text="q", agent_a=_agent(), agent_b=_agent())
+    if side == "b":
+        evaluation.output_a = "existing answer"
+    monkeypatch.setattr(evaluation.grader, "compare_outputs", lambda **kw: pytest.fail("graded a failed turn"))
+    with pytest.raises(Exception, match=REASON):
+        evaluation.run(print_summary=False)
+
+
 def test_a_trial_is_an_error_and_not_scored(server):
     from praisonaiagents.eval.package import EvalCase, EvalPackage
     from praisonaiagents.eval.trials import run_trials
