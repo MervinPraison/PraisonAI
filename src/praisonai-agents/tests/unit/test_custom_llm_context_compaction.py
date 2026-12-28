@@ -1,0 +1,55 @@
+"""ExecutionConfig.context_compaction on a provider/model agent: chat() and achat() agree."""
+import asyncio
+
+import litellm
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.config import ExecutionConfig
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    calls = []
+    real, areal = litellm.completion, litellm.acompletion
+
+    def fake(*args, **kwargs):
+        calls.append(len(kwargs["messages"]))
+        kwargs["mock_response"] = "ok"
+        return real(*args, **kwargs)
+
+    async def afake(*args, **kwargs):
+        calls.append(len(kwargs["messages"]))
+        kwargs["mock_response"] = "ok"
+        return await areal(*args, **kwargs)
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "completion", fake)
+    monkeypatch.setattr(litellm, "acompletion", afake)
+    return calls
+
+
+def _agent():
+    agent = Agent(
+        name="a",
+        instructions="Be brief.",
+        llm="groq/llama-3.1-8b-instant",
+        execution=ExecutionConfig(context_compaction=True, max_context_tokens=300),
+        output="silent",
+    )
+    for i in range(20):
+        agent.chat_history.append({"role": "user", "content": f"question {i} " + "word " * 40})
+        agent.chat_history.append({"role": "assistant", "content": f"answer {i} " + "word " * 40})
+    return agent
+
+
+def test_chat_compacts_history_for_custom_llm(sent):
+    _agent().chat("hello")
+    assert sent and sent[0] < 42
+
+
+def test_chat_and_achat_send_same_history(sent):
+    _agent().chat("hello")
+    asyncio.run(_agent().achat("hello"))
+    assert len(sent) == 2
+    assert sent[0] == sent[1]

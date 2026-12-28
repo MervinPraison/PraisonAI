@@ -5994,6 +5994,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             raise
                         logger.debug(f"[proactive-context-sync] fallback to original history: {_ce}")
                         working_history = self.chat_history
+
+                    # ExecutionConfig.context_compaction fallback, as on the async
+                    # path: run it only when proactive handling left history as is.
+                    if working_history is self.chat_history:
+                        from ..hooks import HookEvent as _HE
+                        fallback_history = list(working_history)
+                        if self._apply_context_compaction(fallback_history, _HE):
+                            if getattr(self, "_compaction_view", None) is None:
+                                self._replace_chat_history(fallback_history)
+                            working_history = fallback_history
                     
                     # Apply legacy context management on the (possibly compacted) history
                     # Zero overhead when context=False
