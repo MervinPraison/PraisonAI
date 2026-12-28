@@ -122,3 +122,19 @@ def test_native_rag_formats_only_retained_passages_with_custom_formatter():
     assert "[c.pdf]" not in sent.context and "over capacity" not in sent.context
     assert estimate_tokens(sent.context) <= budget
     assert [citation.source for citation in sent.citations] == ["b.pdf", "a.pdf"]
+
+
+def test_native_rag_budget_dispatch_honors_subclass_retrieval():
+    pack = ContextPack(context="external result " * 100)
+
+    class CustomRag(RAG):
+        def retrieve(self, *, query, top_k, hybrid, rerank, user_id):
+            assert query == "What is X?"
+            return pack
+
+    knowledge = Mock()
+    sent = _send_rag(CustomRag(knowledge=knowledge), 40)
+
+    knowledge.search.assert_not_called()
+    assert sent.context.startswith("external result ")
+    assert estimate_tokens(sent.context) <= 40 < estimate_tokens(pack.context)

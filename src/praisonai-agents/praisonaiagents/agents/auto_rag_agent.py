@@ -274,17 +274,13 @@ class AutoRagAgent:
         the caller's choice.
         """
         from ..agent.agent import Agent, _knowledge_scope
-        from ..rag.pipeline import RAG
 
         rag = self.rag
         retrieve = rag.retrieve
         budget = self.config.max_context_tokens
-        if (
-            budget is not None
-            and getattr(retrieve, "__func__", None) is RAG.retrieve
-            and getattr(rag._build_context, "__func__", None) is RAG._build_context
-        ):
-            retrieve = partial(rag._retrieve_pack, budget)
+        budgeted_retrieve = getattr(type(rag), "_retrieve_with_budget", None)
+        if budget is not None and callable(budgeted_retrieve):
+            retrieve = partial(budgeted_retrieve, rag, budget)
         scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
         if not self._agents_own_rag or not isinstance(self.agent, Agent):
             return retrieve(**options, **scope)

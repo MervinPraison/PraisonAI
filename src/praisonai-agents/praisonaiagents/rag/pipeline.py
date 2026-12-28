@@ -484,7 +484,7 @@ class RAG:
         # 3. Build context
         build_context_for_results = self._build_context
         spans: Optional[list] = None
-        if getattr(build_context_for_results, "__func__", None) is RAG._build_context:
+        if getattr(build_context_for_results, "__func__", None) is __class__._build_context:
             spans = []
             context, used_results = build_context_for_results(results, spans=spans)
             if context_budget is not None:
@@ -521,12 +521,23 @@ class RAG:
         if (
             spans
             and len(citations) == len(spans)
-            and getattr(self._format_citations, "__func__", None) is RAG._format_citations
+            and getattr(self._format_citations, "__func__", None) is __class__._format_citations
             and isinstance(self.citation_formatter, DefaultCitationFormatter)
             and getattr(self.citation_formatter.format, "__func__", None) is DefaultCitationFormatter.format
         ):
             metadata["chunk_spans"] = spans
         return ContextPack(context=context, citations=citations, query=query, metadata=metadata)
+
+    def _retrieve_with_budget(self, budget: int, /, **options) -> ContextPack:
+        """Apply an AutoRag budget early when retrieval uses the native builder."""
+        # Compare with this method's defining class so another import of the
+        # module cannot hide an existing instance's native methods.
+        if (
+            getattr(self.retrieve, "__func__", None) is __class__.retrieve
+            and getattr(self._build_context, "__func__", None) is __class__._build_context
+        ):
+            return self._retrieve_pack(budget, **options)
+        return self.retrieve(**options)
     
     async def aretrieve(
         self,

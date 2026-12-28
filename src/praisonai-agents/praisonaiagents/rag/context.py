@@ -153,17 +153,22 @@ def truncate_context(
     Returns:
         Truncated text
     """
+    return _truncate_context(text, max_tokens, suffix)
+
+
+def _truncate_context(text: str, max_tokens: int, suffix: str, *, prefix: str = "") -> str:
+    """Fit text and its marker alongside any context already retained."""
     if max_tokens <= 0:
         return ""
-    if _estimate_tokens(text) <= max_tokens:
+    if _estimate_tokens(prefix + text) <= max_tokens:
         return text
 
-    marker = suffix if suffix and _estimate_tokens(suffix) < max_tokens else ""
-    truncated = _truncate_to_tokens(text, max_tokens, lambda prefix: _estimate_tokens(prefix + marker))
+    marker = suffix if suffix and _estimate_tokens(prefix + suffix) < max_tokens else ""
+    truncated = _truncate_to_tokens(text, max_tokens, lambda head: _estimate_tokens(prefix + head + marker))
     last_space = truncated.rfind(" ")
     if last_space > len(truncated) * 0.8:
         boundary = truncated[:last_space]
-        if _estimate_tokens(boundary + marker) <= max_tokens:
+        if _estimate_tokens(prefix + boundary + marker) <= max_tokens:
             truncated = boundary
     return truncated + marker
 
@@ -289,11 +294,8 @@ def build_context(
     if deduplicate:
         results = deduplicate_chunks(results)
     
-    context_parts: List[str] = []
+    context = ""
     used_results: List[ResultItem] = []
-    current_tokens = 0
-    separator_tokens = _estimate_tokens(separator)
-    position = 0
     
     for i, result in enumerate(results):
         # Skip None results
@@ -319,31 +321,30 @@ def build_context(
             label = f"[{source_label}]\n"
         chunk_text = f"{label}{text}"
 
-        total_tokens = current_tokens + _estimate_tokens(chunk_text) + separator_tokens
-        truncated = total_tokens > max_tokens
+        prefix = context + separator if context else ""
+        joined = prefix + chunk_text
+        truncated = _estimate_tokens(joined) > max_tokens
         
         # Check if we can fit this chunk
         if truncated:
             # Try to fit partial chunk
-            remaining_tokens = max_tokens - current_tokens - separator_tokens
+            remaining_tokens = max_tokens - _budget_estimate_tokens(prefix)
             if remaining_tokens <= 100:  # Only include if meaningful
                 break
-            chunk_text = truncate_context(chunk_text, remaining_tokens, "...")
+            chunk_text = _truncate_context(chunk_text, max_tokens, "...", prefix=prefix)
+            joined = prefix + chunk_text
         passage = chunk_text.removesuffix("...") if truncated else chunk_text
         if not passage[len(label):].strip():
             if truncated:
                 break
             continue
-        context_parts.append(chunk_text)
+        context = joined
         used_results.append(result)
         if spans is not None:
-            spans.append((position + len(label), position + len(passage)))
-        position += len(chunk_text) + len(separator)
+            spans.append((len(prefix) + len(label), len(prefix) + len(passage)))
         if truncated:
             break
-        current_tokens = total_tokens
-    
-    context = separator.join(context_parts)
+
     return context, used_results
 
 

@@ -132,6 +132,37 @@ class TestTruncateContext:
 
 class TestBuildContext:
     """Tests for context building."""
+
+    def test_partial_chunk_respects_joined_budget_and_passage_offsets(self):
+        from praisonaiagents.rag.budget import estimate_tokens
+        from praisonaiagents.rag.context import build_context
+
+        results = [
+            {"text": "AA", "metadata": {"filename": "a"}},
+            {"text": "B" * 32000, "metadata": {"filename": "b"}},
+        ]
+        spans = []
+        context, used = build_context(results, max_tokens=4000, spans=spans)
+
+        assert estimate_tokens(context) <= 4000
+        assert used == results
+        assert context[slice(*spans[0])] == "AA"
+        partial_passage = context[slice(*spans[1])]
+        assert partial_passage and results[1]["text"].startswith(partial_passage)
+        assert context.endswith("...")
+
+    def test_full_chunks_cannot_overshoot_budget_through_rounding(self):
+        from praisonaiagents.rag.budget import estimate_tokens
+        from praisonaiagents.rag.context import build_context
+
+        results = [
+            {"text": "AAA", "metadata": {"filename": "a"}},
+            {"text": "BBB", "metadata": {"filename": "b"}},
+        ]
+        context, used = build_context(results, max_tokens=4)
+
+        assert estimate_tokens(context) <= 4
+        assert used == results[:1]
     
     def test_build_context_empty(self):
         """Test building context from empty results."""

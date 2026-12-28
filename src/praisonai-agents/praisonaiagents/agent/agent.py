@@ -6069,7 +6069,7 @@ Answer:"""
         response = self.chat(augmented_prompt, **kwargs)
         
         # Add citations if configured
-        if citations_mode == "append" and context.has_citations:
+        if isinstance(response, str) and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
