@@ -23,6 +23,13 @@ praisonai deploy docker agents.yaml --tag v1
 praisonai deploy aws agents.yaml --region us-east-1
 ```
 
+Cloud launch shortcuts apply their options to that invocation's configuration.
+The console shows the configured target. A provider CLI may use its own
+configuration or linked service to select the deployment destination. `plan`, `status` and `destroy` read the target from `--file`.
+To manage a launch that used an override, supply a complete YAML deployment
+section with the same target. When a deploy section is present, it must pass
+validation before the launch applies its options.
+
 Standalone console script:
 
 ```bash
