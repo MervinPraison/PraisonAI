@@ -794,8 +794,9 @@ async def test_unrecoverable_trimmed_buffer_does_not_loop_forever(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live_first", [False, True])
 async def test_unrecoverable_partial_replay_without_snapshot_does_not_loop_forever(
-    monkeypatch,
+    monkeypatch, live_first,
 ):
     """Against an older server that sends only partial replay (no snapshot) when
     its buffer is trimmed, the client attempts resync once and advances instead
@@ -810,6 +811,10 @@ async def test_unrecoverable_partial_replay_without_snapshot_does_not_loop_forev
                 "cursor": 0,
             },
             {
+                "type": "message", "session_id": "sess-old",
+                "seq": 1, "cursor": 1, "message_id": "m1",
+                "sender_id": "agent-1", "content": "msg-1",
+            } if live_first else {
                 "type": "replay",
                 "event": {
                     "type": "message",

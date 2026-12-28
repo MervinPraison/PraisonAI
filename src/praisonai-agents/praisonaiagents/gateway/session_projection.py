@@ -115,6 +115,7 @@ class SessionProjection:
         self._by_request_id: Dict[str, int] = {}
         # run_id -> RunView, ordered for LRU eviction.
         self._runs: "OrderedDict[str, RunView]" = OrderedDict()
+        self._last_live_cursor: Optional[int] = None
         self._expected_sequence: Optional[int] = None
         self._has_gap: bool = False
 
@@ -145,6 +146,7 @@ class SessionProjection:
         self._by_request_id = {}
         self._runs = OrderedDict()
         self._has_gap = False
+        self._last_live_cursor = None
         self._expected_sequence = None
 
         rows = _snapshot_rows(snapshot)
@@ -183,8 +185,19 @@ class SessionProjection:
 
     def _track_sequence(self, event: GatewayEvent) -> None:
         seq = event.sequence
+        cursor = event.data.get("cursor")
+        # Recorded live frames have matching seq/cursor stamps but no replay
+        # sequence. Compare cursors across the handoff, never cursor vs sequence.
         if seq is None:
+            if type(cursor) is int and event.data.get("seq") == cursor:
+                if self._last_live_cursor is None or cursor > self._last_live_cursor:
+                    self._last_live_cursor = cursor
             return
+        if self._last_live_cursor is not None and type(cursor) is int:
+            if cursor > self._last_live_cursor + 1:
+                self._has_gap = True
+            if cursor > self._last_live_cursor:
+                self._last_live_cursor = None
         if self._expected_sequence is not None and seq > self._expected_sequence:
             # A hole in the monotonic sequence: mark the view as gapped until a
             # snapshot/resync reconciles it.

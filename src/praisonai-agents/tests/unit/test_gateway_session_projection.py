@@ -168,3 +168,15 @@ def test_invalid_max_tracked_runs_rejected():
 
     with pytest.raises(ValueError):
         SessionProjection(max_tracked_runs=0)
+
+
+def test_live_to_replay_compares_cursors_not_replay_sequence():
+    projection = SessionProjection()
+    projection.apply(GatewayEvent(type=EventType.MESSAGE, data={"seq": 7, "cursor": 7}))
+    replay = GatewayEvent(type=EventType.MESSAGE, sequence=101, data={"cursor": 8})
+    assert not projection.apply(replay).has_transport_gap
+
+    projection.apply(GatewayEvent(type=EventType.MESSAGE, data={"seq": 9, "cursor": 9}))
+    projection.apply_snapshot({"messages": []})
+    later = GatewayEvent(type=EventType.MESSAGE, sequence=102, data={"cursor": 20})
+    assert not projection.apply(later).has_transport_gap
