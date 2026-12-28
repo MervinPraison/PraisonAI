@@ -1863,9 +1863,9 @@ class ChatMixin:
         turns.append({"role": "assistant", "content": text})
         self._append_to_chat_history(turns[-1])
         if session_prompt is not None:
-            # A failed built-in write must spill the whole exchange for recovery.
+            # Write the approved exchange together, including a no-tool reflection reply.
             staged = {**prompt, "_staged_at": staged_at}
-            self._persist_messages([staged, *turns] if persist else [staged])
+            self._persist_messages([staged, *turns])
             return
         if not persist:
             return

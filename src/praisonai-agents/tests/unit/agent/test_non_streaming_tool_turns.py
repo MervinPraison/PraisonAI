@@ -921,3 +921,24 @@ async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path):
     history = DefaultSessionStore(session_dir=str(tmp_path)).get_chat_history("s")
     assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user", "assistant"]
     assert [m["tool_call_id"] for m in history[2:4]] == ["first", "second"]
+
+
+@pytest.mark.parametrize("satisfactory", ["yes", "no", None])
+def test_sync_reflection_persists_reply_without_tool_calls(tmp_path, satisfactory):
+    client = _ScriptedClient(_response("Found order 42."))
+    parsed = SimpleNamespace(reflection="Looks good", satisfactory=satisfactory) if satisfactory else None
+    reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed))])
+    client._sync_client = SimpleNamespace(
+        beta=SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(parse=lambda **kwargs: reply),
+        )),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "reflection-no-tools", store, reflection=ReflectionConfig(max_iterations=1))
+
+    assert agent.chat("Where is order 42?", stream=False) == "Found order 42."
+    history = store.get_chat_history("reflection-no-tools")
+    assert [(message["role"], message["content"]) for message in history] == [
+        ("user", "Where is order 42?"),
+        ("assistant", "Found order 42."),
+    ]
