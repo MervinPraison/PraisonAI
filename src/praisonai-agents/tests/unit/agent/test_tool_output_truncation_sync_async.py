@@ -181,3 +181,27 @@ def test_agent_keeps_structured_fields_that_fit_after_token_capping(monkeypatch)
     assert isinstance(result, dict)
     assert result["source"] == "local"
     assert manager.estimate_tokens(serialize_tool_result(result))[0] <= 500
+
+
+@pytest.mark.parametrize(
+    ("budget", "original", "expected"),
+    [
+        (0, {"error": "rate limit"}, "rate_limit"),
+        (100, {"details": "timeout " + "界" * 300, "error": "invalid input"}, "unknown"),
+    ],
+)
+def test_context_cap_keeps_the_tool_failure_and_retry_category(monkeypatch, budget, original, expected):
+    from unittest.mock import Mock
+
+    from praisonaiagents.context.manager import ContextManager
+    from praisonaiagents.runtime import tool_output_store
+
+    monkeypatch.setattr(tool_output_store, "get_tool_output_store", Mock(side_effect=OSError))
+    agent = Agent(name="capped", model="gpt-4o-mini")
+    manager = ContextManager()
+    manager.set_tool_budget("tool", max_tokens=budget)
+    agent.context_manager = manager
+
+    actual = agent._truncate_tool_result("tool", original)
+    assert actual["error"]
+    assert agent._classify_error_type(actual, None) == expected

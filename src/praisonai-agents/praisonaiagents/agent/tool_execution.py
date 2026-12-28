@@ -883,15 +883,23 @@ def _with_additional_context(result: Any, context: str) -> Any:
     return {"value": result, "_additional_context": context}
 
 
-def _with_text(result: Any, text: str) -> Any:
-    """``text`` in place of a result that was too long.
+class _TruncatedToolError(dict):
+    """A bounded error dict whose preview is separate from its retry decision."""
 
-    An error dict stays one: retry, loop-guard and breaker checks key off ``error`` and the flags.
-    """
-    if isinstance(result, dict) and result.get("error"):
-        flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
-        return {**flags, "error": text}
-    return text
+    def __init__(self, flags: Dict[str, Any], preview: str, error_type: str):
+        super().__init__(flags, error=preview)
+        self.error_preview = preview
+        self.original_error_type = error_type
+
+
+def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
+    """Use a bounded preview while keeping tool failures recognizable."""
+    error = _tool_error(result)
+    if error is None:
+        return text
+    flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+    preview = error if error in text else (text or "Tool failed")
+    return _TruncatedToolError(flags, preview, classify_error(result, None))
 
 
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
@@ -2074,8 +2082,9 @@ class ToolExecutionMixin:
                     if context_capped and not (callable(estimate_tokens) and callable(get_tool_budget)):
                         # A custom manager's preview is authoritative when it
                         # doesn't expose the budget used to produce it.
-                        return _with_text(result, truncated)
+                        return _with_text(result, truncated, self._classify_error_type)
                     max_field_chars = limit if not manager else None
+                    uncapped_result = result
                     result = self._truncate_dict_fields(result, function_name, max_field_chars, tool_call_id)
                     if artifact_ref:
                         result["_artifact_ref"] = artifact_ref.to_dict()
@@ -2084,10 +2093,10 @@ class ToolExecutionMixin:
                         from ..tools.result_encoding import serialize_tool_result
                         tokens, _ = estimate_tokens(serialize_tool_result(result))
                         fits = tokens <= get_tool_budget(function_name)
-                    if not fits:
-                        result = _with_text(result, truncated)
+                    if not fits or _tool_error(result) != _tool_error(uncapped_result):
+                        result = _with_text(uncapped_result, truncated, self._classify_error_type)
                 else:
-                    result = _with_text(result, truncated)
+                    result = _with_text(result, truncated, self._classify_error_type)
         except Exception as e:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
@@ -6082,8 +6091,12 @@ class ToolExecutionMixin:
                 isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
             return "interrupted"
 
-        # Check error dict first
-        if error_dict and isinstance(error_dict, dict):
+        # A truncated preview can include text from non-error fields. Use the
+        # original category unless a hook has explicitly rewritten the error.
+        if isinstance(error_dict, _TruncatedToolError) and error_dict.get("error") == error_dict.error_preview:
+            if error_dict.original_error_type != "unknown":
+                return error_dict.original_error_type
+        elif isinstance(error_dict, dict):
             error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"
