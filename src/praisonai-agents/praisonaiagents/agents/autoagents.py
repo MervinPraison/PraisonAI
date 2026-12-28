@@ -534,8 +534,14 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             return None if self.self_reflect is None else False
         from ..config.feature_configs import ReflectionConfig
         from ..config.loader import get_default
-        settings = dict(get_default("reflection", {}))
-        settings.pop("enabled", None)
+        defaults = get_default("reflection")
+        settings = {}
+        if isinstance(defaults, dict):
+            keys = ("min_iterations", "max_iterations", "llm", "prompt")
+            settings = {key: defaults[key] for key in keys if key in defaults}
+            for legacy, canonical in (("min_reflect", "min_iterations"), ("max_reflect", "max_iterations")):
+                if legacy in defaults:
+                    settings.setdefault(canonical, defaults[legacy])
         if self.min_reflect is not None:
             settings["min_iterations"] = self.min_reflect
         if self.max_reflect is not None:

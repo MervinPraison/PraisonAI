@@ -153,6 +153,21 @@ class TestAutoAgentsAgentCreation:
             assert (agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
             assert agent.reflect_prompt == "Check the sources"
 
+    @pytest.mark.parametrize("value", ["true", "false"])
+    def test_explicit_reflection_accepts_boolean_file_defaults(self, build, tmp_path, value):
+        (tmp_path / "praisonai.toml").write_text(f"[defaults]\nreflection = {value}\n")
+        for agent in build(self_reflect=True, max_reflect=4).agents:
+            assert agent.self_reflect
+            assert (agent.min_reflect, agent.max_reflect) == (1, 4)
+
+    def test_explicit_reflection_respects_file_aliases(self, build, tmp_path):
+        (tmp_path / "praisonai.toml").write_text(
+            "[defaults.reflection]\nenabled = false\nmin_reflect = 2\nmax_reflect = 5\n"
+        )
+        for agent in build(self_reflect=True, max_reflect=4).agents:
+            assert agent.self_reflect
+            assert (agent.min_reflect, agent.max_reflect) == (2, 4)
+
     def test_legacy_limits_apply_to_each_member(self, build):
         team = build(max_iter=3, max_rpm=5, max_execution_time=9)
         assert len(team.agents) == 2
