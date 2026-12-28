@@ -176,6 +176,34 @@ def test_wait_all_drains_live_tasks_when_an_owner_stops(cancel_waiter):
         owner.close()
 
 
+def test_stopped_owner_does_not_receive_unregistered_waiter_cleanup(monkeypatch):
+    runner = BackgroundRunner()
+    owner = asyncio.new_event_loop()
+    posts = []
+
+    async def submit():
+        await runner.submit(asyncio.Event().wait)
+        await asyncio.sleep(0)
+
+    try:
+        owner.run_until_complete(submit())
+        with monkeypatch.context() as patch:
+            post = owner.call_soon_threadsafe
+
+            def record(callback, *args, **kwargs):
+                posts.append(callback)
+                return post(callback, *args, **kwargs)
+
+            patch.setattr(owner, "call_soon_threadsafe", record)
+            for _ in range(3):
+                with pytest.raises(ValueError, match="event loop stopped"):
+                    asyncio.run(runner.wait_all())
+        assert posts == []
+    finally:
+        owner.run_until_complete(runner.cancel_all())
+        owner.close()
+
+
 def test_evict_expired_drops_stale_completed_tasks():
     from datetime import datetime, timedelta
 

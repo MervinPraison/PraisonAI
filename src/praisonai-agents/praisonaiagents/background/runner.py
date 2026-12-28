@@ -6,6 +6,7 @@ Manages background task execution.
 
 import asyncio
 import threading
+from weakref import ref
 from contextlib import asynccontextmanager, nullcontext
 from functools import partial, wraps
 from praisonaiagents._logging import get_logger
@@ -62,11 +63,15 @@ async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> b
     """Wait for the batch, returning False if a pending task's loop stopped."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _CANCEL_GRACE_SECONDS if cancel else None
-    local, remote = [], []
+    local, remote, registered = [], [], []
     changed = asyncio.Event()
+    # The owner may stop before it can detach a waiter.
+    observer_ref, changed_ref = ref(loop), ref(changed)
 
     def notify(_):
-        _post_to_loop(loop, changed.set)
+        observer, event = observer_ref(), changed_ref()
+        if observer is not None and event is not None:
+            _post_to_loop(observer, event.set)
 
     stopped = False
     try:
@@ -83,6 +88,7 @@ async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> b
             remote.append(task)
             if owner.is_running():
                 _post_to_loop(owner, future.add_done_callback, notify)
+                registered.append(future)
                 if cancel:
                     _post_to_loop(owner, task._cancel_execution_once)
 
@@ -103,8 +109,7 @@ async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> b
             except asyncio.TimeoutError:
                 pass
     finally:
-        for task in remote:
-            future = task._future
+        for future in registered:
             if not future.done():
                 _post_to_loop(future.get_loop(), future.remove_done_callback, notify)
     if local:
@@ -425,8 +430,9 @@ class BackgroundRunner:
         """
         Wait for all tasks to complete.
 
-        On timeout the batch gets one extra second to clean up. Tasks that
-        suppress cancellation may still be running when this returns.
+        A timeout requests cancellation, including an immediate request for
+        a timeout of zero or less. Tasks get up to one second to clean up,
+        so tasks that suppress cancellation can still be running on return.
         
         Args:
             timeout: Maximum time to wait
