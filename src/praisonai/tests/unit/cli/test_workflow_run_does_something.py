@@ -238,3 +238,28 @@ def test_env_condition_requires_membership_syntax(workflow, monkeypatch, kind):
     valid = invalid.replace("env.PRAISONAI_REVIEW_MARKER", "\"'PRAISONAI_REVIEW_MARKER' in env\"")
     code, out = workflow(valid, "--dry-run")
     assert code == 0 and "1 steps planned" in out
+
+
+@pytest.mark.parametrize("kind", ["job", "hybrid"])
+@pytest.mark.parametrize("first_failure", ["condition", "execution"])
+def test_continue_on_error_keeps_running_later_successes(workflow, monkeypatch, kind, first_failure):
+    from praisonai.cli.features.job_workflow import JobWorkflowExecutor
+
+    dispatched = []
+
+    def execute(self, step_type, target, step, flags):
+        dispatched.append(target)
+        return {"ok": target != "first"}
+
+    monkeypatch.setattr(JobWorkflowExecutor, "_execute_step", execute)
+    condition = ", if: '1 / 0'" if first_failure == "condition" else ""
+    text = (
+        f"type: {kind}\nsteps:\n"
+        f"  - {{run: first, continue_on_error: true{condition}}}\n"
+        "  - run: second\n"
+        "  - run: third\n"
+    )
+    code, out = workflow(text)
+    assert code == 1 and "workflow failed" in out.lower()
+    expected = ["second", "third"] if first_failure == "condition" else ["first", "second", "third"]
+    assert dispatched == expected

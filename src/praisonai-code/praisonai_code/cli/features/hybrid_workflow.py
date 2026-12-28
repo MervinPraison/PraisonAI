@@ -158,7 +158,7 @@ class HybridWorkflowExecutor:
             })
 
             # Stop on failure unless continue_on_error
-            if failed and not step.get("continue_on_error", False):
+            if not result["ok"] and not step.get("continue_on_error", False):
                 break
 
         # Summary
