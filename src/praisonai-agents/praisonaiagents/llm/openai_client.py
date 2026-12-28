@@ -2919,6 +2919,12 @@ class OpenAIClient:
                     raise error from usage_error
             raise error
 
+        async def _await_tool_result(awaitable):
+            try:
+                return await awaitable
+            except asyncio.CancelledError as cancelled:
+                _raise_with_pending_usage(cancelled)
+
         def _raise_if_cancelled() -> None:
             if _is_cancelled():
                 _set_stop_reason("cancelled")
@@ -3269,7 +3275,9 @@ class OpenAIClient:
                                 return exc
 
                     from ..agent.turn_lock import awaited
-                    _results = iter(await asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs)))
+                    _results = iter(await _await_tool_result(
+                        asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
+                    ))
                 else:
                     # Sequential: run each call in the loop below so it registers
                     # any deferred result before the next one starts.
@@ -3290,7 +3298,7 @@ class OpenAIClient:
                     display_tool_call_fn = _get_display_tool_call()
                     _raw_outcome = (
                         next(_results) if _results is not None
-                        else await _arun_tool(function_name, arguments, _tool_call_id)
+                        else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
                     )
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome

@@ -86,3 +86,50 @@ def test_a_cancel_over_budget_stays_a_cancel_and_is_paid_once(monkeypatch, entry
     agent, create, error = _run(monkeypatch, entry, "tool_calls", COST, work=cancel.set, cancel_token=cancel)
     assert isinstance(error, InterruptedError) and isinstance(error.__cause__, BudgetExceededError)
     assert create.await_count == agent.cost_summary["llm_calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_task_cancel_while_tool_is_pending_keeps_billed_completion(monkeypatch, stream, parallel):
+    """Cancellation during a tool await still accounts for the completed model request."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    tools_started = asyncio.Event()
+    started = 0
+    response = _reply("tool_calls")
+    if parallel:
+        response.choices[0].message.tool_calls.append(
+            SimpleNamespace(id="c2", type="function", function=SimpleNamespace(name="work", arguments="{}"))
+        )
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    async def work():
+        """Wait until the surrounding turn is cancelled."""
+        nonlocal started
+        started += 1
+        if started == (2 if parallel else 1):
+            tools_started.set()
+        await asyncio.Future()
+
+    agent = Agent(name="budget", instructions="Test", model="gpt-4o-mini", output="silent",
+                  tools=[work], execution=ExecutionConfig(max_budget=COST, parallel_tool_calls=parallel))
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *_, response=None, **__: COST if response else 0.0)
+
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=client),
+        patch.object(OpenAIClient, "process_stream_response_async", create),
+    ):
+        turn = asyncio.create_task(agent.achat("go", stream=stream))
+        try:
+            await asyncio.wait_for(tools_started.wait(), timeout=2)
+        finally:
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError) as stopped:
+                await turn
+
+    assert isinstance(stopped.value.__cause__, BudgetExceededError)
+    create.assert_awaited_once()
+    assert agent.cost_summary["llm_calls"] == 1
+    assert agent.total_cost == pytest.approx(COST)
