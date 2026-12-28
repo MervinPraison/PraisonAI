@@ -82,3 +82,43 @@ def test_entity_is_selected_before_sqlite_candidate_limit(tmp_path, user_id):
     hits = memory.search_entity("Acme widget", limit=1, user_id=user_id)
 
     assert [hit["id"] for hit in hits] == [entity_id]
+
+
+@pytest.mark.parametrize("user_id", [None, "alice"])
+def test_entity_search_reuses_a_legacy_sqlite_connection(tmp_path, user_id):
+    memory = _memory(tmp_path)
+    entity_id = memory.store_long_term(
+        "Entity Acme(company): makes widgets",
+        metadata={"category": "entity", "user_id": "alice"},
+    )
+    memory.close_connections()
+
+    # Older direct-SQLite methods can populate the shared thread-local connection.
+    memory._get_ltm_conn()
+
+    hits = memory.search_entity("Acme", user_id=user_id)
+
+    assert [hit["id"] for hit in hits] == [entity_id]
+
+
+def test_non_entity_unicode_category_does_not_disable_entity_recall(tmp_path):
+    memory = _memory(tmp_path)
+    memory.store_long_term("Acme note", metadata={"category": "\ud800"})
+    entity_id = memory.store_long_term(
+        "Entity Acme(company): makes widgets",
+        metadata={"category": "entity"},
+    )
+
+    hits = memory.search_entity("Acme")
+
+    assert [hit["id"] for hit in hits] == [entity_id]
+
+
+def test_sqlite_can_filter_an_admitted_unicode_category(tmp_path):
+    memory = _memory(tmp_path)
+    category = "custom-\ud800"
+    note_id = memory.store_long_term("Acme note", metadata={"category": category})
+
+    hits = memory.search_long_term("Acme", metadata_filter={"category": category})
+
+    assert [hit["id"] for hit in hits] == [note_id]

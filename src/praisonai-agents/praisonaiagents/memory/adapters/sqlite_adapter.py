@@ -43,7 +43,7 @@ def _execute_search(conn, table, query, limit, user_id=None, category=None):
     if user_id is not None:
         params.append(str(user_id))
     if category is not None:
-        params.append(category)
+        params.append(json.dumps(category, ensure_ascii=True))
     params.extend(patterns)
     params.append(limit)
     return conn.execute(
@@ -64,13 +64,19 @@ def _metadata_user_id(raw):
 
 
 def _metadata_category(raw):
-    """Read the category using the same JSON semantics as returned metadata."""
+    """Encode category strings as ASCII so SQLite can compare lone surrogates."""
     try:
         metadata = json.loads(raw) if raw else {}
     except (TypeError, ValueError):
         return None
     category = metadata.get("category") if isinstance(metadata, dict) else None
-    return category if isinstance(category, str) else None
+    return json.dumps(category, ensure_ascii=True) if isinstance(category, str) else None
+
+
+def _register_ltm_search_functions(conn):
+    # Legacy Memory methods may open the same thread-local connection first.
+    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+    conn.create_function("memory_category", 1, _metadata_category, deterministic=True)
 
 
 class SqliteMemoryAdapter:
@@ -177,8 +183,7 @@ class SqliteMemoryAdapter:
                     check_same_thread=False,
                     timeout=10.0
                 )
-                self._local.ltm_conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
-                self._local.ltm_conn.create_function("memory_category", 1, _metadata_category, deterministic=True)
+                _register_ltm_search_functions(self._local.ltm_conn)
                 self._local.ltm_conn.execute("""
                     CREATE TABLE IF NOT EXISTS long_term_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
