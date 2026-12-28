@@ -53,6 +53,11 @@ Generated API servers and Docker images install **`praisonai`** (full wrapper) a
 | Azure | Container Apps create/update |
 | GCP | Cloud Run create-or-update |
 
+Azure accepts explicit memory units such as `512Mi` and `2Gi`. Bare numbers
+below 256 retain the existing GiB interpretation. Bare numbers of 256 or more,
+including the SDK default, are interpreted in MiB. Use a suffix to give a small
+MiB size or a large GiB size unambiguously.
+
 Host CLIs required: `docker`, `aws`, `az`, `gcloud` (no boto3/Azure SDK in this package).
 
 ## Monorepo development
