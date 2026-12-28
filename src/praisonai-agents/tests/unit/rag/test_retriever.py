@@ -76,8 +76,10 @@ class TestSmartRetriever:
         for key in ("source", "filename"):
             item = {"text": "guide", key: "docs/guide.md", "metadata": {key: None}}
             store.search.return_value = [item]
-            included = retriever.retrieve("guide", include_glob=["*.md"])
-            assert [chunk["text"] for chunk in included.chunks] == ["guide"]
+            included = retriever.retrieve("guide", include_glob=["*.md"], metadata_filters={key: None})
+            expected = {"text": "guide", "metadata": {key: None}, "score": 0.0}
+            assert included.chunks == [expected]
+            assert retriever.retrieve("guide").chunks == [expected]
             assert retriever.retrieve("guide", exclude_glob=["*.md"]).chunks == []
             assert item["metadata"][key] is None
 

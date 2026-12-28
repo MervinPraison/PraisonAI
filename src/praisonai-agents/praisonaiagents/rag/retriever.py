@@ -163,7 +163,10 @@ class SmartRetriever:
                 metadata_filters=metadata_filters,
             )
             result.filtered = True
-        
+
+        for chunk in chunks:
+            chunk.pop('_path_fallbacks', None)
+
         # Apply reranking if strategy requires it
         if strategy in ("reranked", "compressed", "hierarchical") and self._reranker:
             chunks = self._reranker.rerank(query, chunks, top_k=rerank_top_k or top_k)
@@ -239,14 +242,19 @@ class SmartRetriever:
                 text = item.get('text') or item.get('memory', '')
                 metadata = item.get('metadata') or {}
                 metadata = dict(metadata) if isinstance(metadata, dict) else {}
-                for key in ('source', 'filename'):  # typed items have them outside the metadata
-                    if item.get(key) and metadata.get(key) is None:
-                        metadata[key] = item[key]
-                normalized.append({
+                chunk = {
                     'text': str(text),
                     'metadata': metadata,
                     'score': float(item.get('score', 0.0) or 0.0),
-                })
+                }
+                for key in ('source', 'filename'):
+                    value = item.get(key)
+                    if value:
+                        metadata.setdefault(key, value)
+                        if metadata[key] is None:
+                            # Top-level provenance still works for path matching.
+                            chunk.setdefault('_path_fallbacks', {})[key] = value
+                normalized.append(chunk)
         
         return normalized
     
@@ -266,8 +274,9 @@ class SmartRetriever:
         
         for chunk in chunks:
             metadata = chunk.get('metadata', {})
-            filename = metadata.get('filename') or ''
-            filepath = metadata.get('filepath') or metadata.get('source') or ''
+            fallbacks = chunk.get('_path_fallbacks', {})
+            filename = metadata.get('filename') or fallbacks.get('filename') or ''
+            filepath = metadata.get('filepath') or metadata.get('source') or fallbacks.get('source') or ''
             
             # Check include patterns
             if include_glob:
