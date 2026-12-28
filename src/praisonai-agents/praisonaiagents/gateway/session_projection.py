@@ -31,7 +31,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple, Union
-from uuid import uuid4
 
 from .protocols import EventType, GatewayEvent, GatewayMessage
 
@@ -250,17 +249,31 @@ class SessionProjection:
         # make them disappear on the next snapshot/resync.
         if not explicit_id and isinstance(outcome, dict) and outcome.get("status") == "error":
             return
-        request_id = data.get("request_id")
+        message_id = _final_response_message_id(event)
+        existing = self._by_message_id.get(message_id)
+        previous = self._entries[existing] if existing is not None else GatewayMessage(
+            content=data["content"],
+            sender_id="agent",
+            session_id="default",
+            message_id=message_id,
+            timestamp=event.timestamp,
+        )
+        metadata = dict(previous.metadata) if isinstance(previous.metadata, dict) else {}
         raw_metadata = data.get("metadata")
-        metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+        if isinstance(raw_metadata, dict):
+            metadata.update(raw_metadata)
+        request_id = data.get("request_id")
         if request_id is not None:
             metadata.setdefault("request_id", request_id)
-        message = GatewayMessage(
+        timestamp = data.get("timestamp")
+        message = replace(
+            previous,
             content=data["content"],
-            sender_id=str(data.get("sender_id") or "agent"),
-            session_id=str(data.get("session_id") or "default"),
-            message_id=_final_response_message_id(data),
+            sender_id=str(data.get("sender_id") or previous.sender_id),
+            session_id=str(data.get("session_id") or previous.session_id),
+            timestamp=timestamp if type(timestamp) in (int, float) else previous.timestamp,
             metadata=metadata,
+            reply_to=data.get("reply_to", previous.reply_to),
         )
         # Never resolve a final response through ``_by_request_id``: the user's
         # prompt or optimistic echo can hold the same ``request_id``, so echo
@@ -371,23 +384,19 @@ _MESSAGE_TYPES = frozenset(
 _FINAL_RESPONSE_TYPE = "response"
 
 
-def _final_response_message_id(data: Dict[str, Any]) -> str:
-    """Return a stable identity for a final response frame (#8677).
-
-    Prefer the stored transcript row's ``message_id`` when the server sends it.
-    Otherwise derive one from ``request_id`` or the live ``cursor`` so a replay
-    or snapshot reconciles without inventing a second identity.
-    """
+def _final_response_message_id(event: GatewayEvent) -> str:
+    """Use the stored message identity or a stable identity for legacy frames."""
+    data = event.data
     explicit = data.get("message_id") or data.get("final_message_id")
     if explicit:
         return str(explicit)
     request_id = data.get("request_id")
     if request_id:
-        return f"final-response:{request_id}"
+        return f"final-response:request:{request_id}"
     cursor = data.get("cursor")
     if type(cursor) is int:
-        return f"final-response:{data.get('session_id', 'default')}:{cursor}"
-    return f"final-response:{uuid4()}"
+        return f"final-response:cursor:{data.get('session_id', 'default')}:{cursor}"
+    return f"final-response:event:{event.event_id}"
 
 
 def _delta_text_of(event: GatewayEvent) -> str:

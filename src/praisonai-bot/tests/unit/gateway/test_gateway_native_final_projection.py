@@ -9,55 +9,9 @@ from live delivery, replay and a subsequent snapshot.
 
 import asyncio
 import json
-import sys
-import types
-from pathlib import Path
-
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[5]
-sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
-sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
-sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
-
 from praisonai_bot.gateway.server import WebSocketGateway
-
-
-def _load_client_module(monkeypatch, request):
-    """Import GatewayClient, stubbing only the optional websockets transport."""
-    prior_client = sys.modules.get("praisonai_bot.gateway.client")
-    try:
-        import websockets  # noqa: F401
-        stubbed = False
-    except ImportError:
-        stubbed = True
-        stub = types.ModuleType("websockets")
-
-        class ConnectionClosed(Exception):
-            pass
-
-        stub.ConnectionClosed = ConnectionClosed
-        stub.connect = None
-        stub.__version__ = "15.0"
-        stub.__path__ = []
-        client_stub = types.ModuleType("websockets.client")
-        client_stub.WebSocketClientProtocol = object
-        stub.client = client_stub
-        monkeypatch.setitem(sys.modules, "websockets", stub)
-        monkeypatch.setitem(sys.modules, "websockets.client", client_stub)
-    monkeypatch.delitem(sys.modules, "praisonai_bot.gateway.client", raising=False)
-    if stubbed:
-        # Do not leak the stub-backed client into other tests in the same run.
-        def _restore_client():
-            if prior_client is None:
-                sys.modules.pop("praisonai_bot.gateway.client", None)
-            else:
-                sys.modules["praisonai_bot.gateway.client"] = prior_client
-
-        request.addfinalizer(_restore_client)
-    import praisonai_bot.gateway.client as client_mod
-
-    return client_mod
 
 
 @pytest.fixture(autouse=True)
@@ -127,12 +81,12 @@ async def test_final_frame_carries_stored_message_id_and_request_id():
     assert final["content"] == response_row.content == "answer"
     assert final["request_id"] == response_row.metadata.get("request_id") == "q-8677"
     assert final["sender_id"] == response_row.sender_id
+    assert final["timestamp"] == response_row.timestamp
 
 
 @pytest.mark.asyncio
-async def test_gateway_client_project_renders_final_then_snapshot_once(monkeypatch, request):
-    client_mod = _load_client_module(monkeypatch, request)
-    GatewayClient = client_mod.GatewayClient
+async def test_gateway_client_project_renders_final_then_snapshot_once():
+    from praisonai_bot.gateway.client import GatewayClient
     _gw, session, sent = await _make_server_turn()
     final = next(p for p in sent if p.get("status") == "final")
     snapshot = session.get_snapshot()
@@ -154,12 +108,16 @@ async def test_gateway_client_project_renders_final_then_snapshot_once(monkeypat
     client._ws = ws
 
     receive_task = asyncio.create_task(client._receive_loop())
-    states = []
-    try:
+    async def collect_states():
+        states = []
         async for state in client.project():
             states.append(state)
             if len(states) == 3:
                 break
+        return states
+
+    try:
+        states = await asyncio.wait_for(collect_states(), timeout=2.0)
     finally:
         client._running = False
         receive_task.cancel()

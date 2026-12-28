@@ -487,3 +487,38 @@ def test_native_final_skips_ephemeral_errors_and_keeps_stored_failures():
     )
     assert [m.content for m in state.entries] == ["Error: boom"]
     assert [m.message_id for m in state.entries] == ["final-error"]
+
+
+def test_replayed_native_final_preserves_stored_fields():
+    projection = SessionProjection()
+    projection.apply_snapshot({
+        "messages": [{
+            "message_id": "reply-1",
+            "content": "answer",
+            "sender_id": "assistant-1",
+            "session_id": "s",
+            "timestamp": 100.0,
+            "reply_to": "prompt-1",
+            "metadata": {"stored": True},
+        }],
+    })
+    state = projection.apply(GatewayEvent(type="response", data={
+        "status": "final",
+        "content": "answer",
+        "message_id": "reply-1",
+        "request_id": "request-1",
+    }))
+    message, = state.entries
+    assert message.timestamp == 100.0
+    assert message.reply_to == "prompt-1"
+    assert message.sender_id == "assistant-1"
+    assert message.session_id == "s"
+    assert message.metadata == {"stored": True, "request_id": "request-1"}
+
+
+def test_native_final_replay_uses_event_identity_when_unkeyed():
+    projection = SessionProjection()
+    event = GatewayEvent(type="response", data={"status": "final", "content": "answer"})
+    projection.apply(event)
+    state = projection.apply(GatewayEvent.from_dict(event.to_dict()))
+    assert [message.content for message in state.entries] == ["answer"]

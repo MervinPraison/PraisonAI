@@ -6769,6 +6769,7 @@ class WebSocketGateway:
                     "content": response,
                     "message_id": response_message.message_id,
                     "sender_id": response_message.sender_id,
+                    "timestamp": response_message.timestamp,
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
