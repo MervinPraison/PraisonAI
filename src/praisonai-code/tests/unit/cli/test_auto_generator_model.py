@@ -53,19 +53,21 @@ def _run(instance, args):
     auto_cls.return_value.generate.return_value = "agents.yaml"
     agents_cls = MagicMock()
     agents_cls.return_value.__enter__.return_value.generate_crew_and_kickoff.return_value = "ok"
-    with patch.object(instance, "parse_args", return_value=(args, [])), patch(
-        "praisonai_code.cli.legacy.env_security._load_env_once"
-    ), patch.object(instance, "read_stdin_if_available", return_value=None), patch.object(
+    with patch.object(instance, "parse_args", return_value=(args, [])), patch.object(legacy, "_load_env_once"), patch.object(instance, "read_stdin_if_available", return_value=None), patch.object(
         instance, "read_file_if_provided", return_value=None
     ), patch(
         "praisonai_code.cli.main._provider_preflight_message", return_value=None
     ), patch(
-        "praisonai_code.llm.config.build_config_list", side_effect=lambda **kw: [dict(FRESH)]
-    ), patch.object(legacy, "_get_auto_generator", return_value=auto_cls), patch.object(
+        "praisonai_code.llm.config.build_config_list", return_value=[{**FRESH, "model": CLI_MODEL}]
+    ) as build_config_list, patch.object(legacy, "_get_auto_generator", return_value=auto_cls), patch.object(
         legacy, "_get_agents_generator", return_value=agents_cls
     ), patch("builtins.print"):
         instance.main()
     auto_cls.assert_called_once()
+    if args.model:
+        build_config_list.assert_called_once_with(include_api_type=False, model_override=args.model)
+    else:
+        build_config_list.assert_not_called()
     return auto_cls.call_args.kwargs
 
 
@@ -97,3 +99,30 @@ def test_model_before_auto_is_parsed():
 
     assert args.model == CLI_MODEL
     assert args.auto == ["write", "a", "poem"]
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_model_override_resolves_matching_provider_endpoint(monkeypatch, tmp_path, stored):
+    from praisonai_code.llm import credentials, env
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    for name in (*env._MODEL_VARS, *env._BASE_URL_VARS, "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MODEL_NAME", "gpt-5.5")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-example")
+    provider_base = "https://api.anthropic.com/v1"
+    if stored:
+        provider_base = "https://anthropic.example.invalid/v1"
+        credential = {"model": "anthropic/saved-model", "api_key": "anthropic-example", "base_url": provider_base}
+        monkeypatch.setattr(credentials, "_credential_lookup", lambda name: credential if name == "anthropic" else None)
+    else:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-example")
+        monkeypatch.setattr(credentials, "_credential_lookup", lambda name: None)
+    monkeypatch.setattr(credentials, "_other_server_keys", set())
+
+    instance = _instance()
+    instance.args = _args()
+    assert instance._auto_generator_config_list() == [
+        {"model": CLI_MODEL, "base_url": provider_base, "api_key": "anthropic-example"}
+    ]

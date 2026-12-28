@@ -91,13 +91,15 @@ def _credential_lookup(provider: str) -> Optional[Dict[str, Any]]:
 def resolve_llm_endpoint_with_credentials(
     *,
     default_base: str = "https://api.openai.com/v1",
-    validate_model: bool = False
+    validate_model: bool = False,
+    model_override: Optional[str] = None,
 ) -> LLMEndpoint:
     """Resolve LLM configuration with credential store fallback."""
     endpoint = resolve_llm_endpoint(
         default_base=default_base,
         fallback_lookup=_credential_lookup,
-        validate_model=validate_model
+        validate_model=validate_model,
+        model_override=model_override,
     )
     return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
 

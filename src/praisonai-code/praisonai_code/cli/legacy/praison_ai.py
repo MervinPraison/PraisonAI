@@ -2012,17 +2012,14 @@ class PraisonAI:
     def _auto_generator_config_list(self):
         """Config for the AutoGenerator that writes the YAML, or None.
 
-        None keeps AutoGenerator's own default. With ``--model``, resolve the
-        endpoint the same way AutoGenerator would, now that .env and saved
-        credentials are loaded, and use the requested model on it.
+        None keeps AutoGenerator's default. With ``--model``, resolve that
+        model's endpoint after .env and saved credentials are loaded.
         """
         model = getattr(getattr(self, 'args', None), 'model', None)
         if not model:
             return None
         from praisonai_code.llm.config import build_config_list
-        config_list = build_config_list(include_api_type=False)
-        config_list[0]['model'] = model
-        return config_list
+        return build_config_list(include_api_type=False, model_override=model)
 
     def _extract_cli_config_for_yaml(self):
         """
