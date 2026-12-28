@@ -397,6 +397,67 @@ def test_cloud_config_can_be_reloaded_for_deploy_status_and_destroy(tmp_path):
     assert destroy.call_args.kwargs["force"] is False
 
 
+
+@pytest.mark.parametrize("command", ["plan", "status", "destroy"])
+@pytest.mark.parametrize("flag, value", [("--provider", "fly"), ("-r", "lhr"),
+                                         ("--project", "other"), ("--service-name", "other")])
+def test_management_rejects_launch_target_flags_before_dispatch(capsys, command, flag, value):
+    from praisonai_deploy.cli.features.deploy import DeployHandler, handle_deploy_command
+
+    with patch.object(DeployHandler, f"handle_{command}") as manage:
+        assert handle_deploy_command([command, flag, value]) == 1
+
+    manage.assert_not_called()
+    assert f"{command} uses the target from --file" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("front_door", ["handler", "typer"])
+@pytest.mark.parametrize("provider, yaml_region, launch_region", [
+    ("fly", "ams", "lhr"), ("aws", "us-east-1", "us-west-2"),
+])
+def test_launch_reports_overridden_target_and_management_uses_yaml(
+    tmp_path, capsys, front_door, provider, yaml_region, launch_region,
+):
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.commands.deploy import app
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult, DeployStatus, DestroyResult, ServiceState
+    from typer.testing import CliRunner
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        f"deploy: {{type: cloud, cloud: {{provider: {provider}, region: {yaml_region}, "
+        "service_name: shop, image: 'shop:v3'}}\n", encoding="utf-8",
+    )
+
+    def invoke(command):
+        if front_door == "typer":
+            result = CliRunner().invoke(app, command)
+            return result.exit_code, result.output
+        code = handle_deploy_command(command)
+        return code, capsys.readouterr().out
+
+    with (
+        patch.object(Deploy, "deploy", autospec=True,
+                     return_value=DeployResult(success=True, message="Deployed")) as run,
+        patch.object(Deploy, "status", autospec=True,
+                     return_value=DeployStatus(state=ServiceState.RUNNING)) as status,
+        patch.object(Deploy, "destroy", autospec=True,
+                     return_value=DestroyResult(success=True, message="Destroyed")) as destroy,
+    ):
+        code, output = invoke([provider, str(path), "--region", launch_region])
+        assert code == 0
+        assert f"Target: {provider}/{launch_region}/shop" in output
+        for manage in (["status"], ["destroy", "--yes"]):
+            assert invoke([*manage, "--file", str(path), "--json"])[0] == 0
+        assert invoke(["status", "--file", str(path), "--region", launch_region])[0] != 0
+
+    assert run.call_args.args[0].config.cloud.region == launch_region
+    assert status.call_args.args[0].config.cloud.region == yaml_region
+    assert destroy.call_args.args[0].config.cloud.region == yaml_region
+    assert status.call_count == 1
+
+
 def test_build_deploy_config_from_args_api_yaml_wins_when_cli_unset():
     """API shortcut must honor deploy.api YAML when CLI flags are unset (None)."""
     from types import SimpleNamespace

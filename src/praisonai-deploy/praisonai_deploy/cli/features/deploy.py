@@ -13,6 +13,7 @@ from praisonai_deploy.__main__ import _configure_stdio
 
 
 console = Console()
+_CLOUD_TARGET_OVERRIDES = ('region', 'service_name', 'project_id', 'resource_group', 'subscription_id')
 
 
 def _build_deploy_config_from_args(args):
@@ -72,7 +73,7 @@ def _build_deploy_config_from_args(args):
         service_name=getattr(args, 'service_name', None) or 'praisonai-service',
     )
     updates = {"provider": provider}
-    for attr in ('region', 'service_name', 'project_id', 'resource_group', 'subscription_id'):
+    for attr in _CLOUD_TARGET_OVERRIDES:
         value = getattr(args, attr, None)
         if value is not None:
             updates[attr] = value
@@ -92,6 +93,8 @@ class DeployHandler:
         """
         try:
             from praisonai_deploy import Deploy
+            from praisonai_deploy.models import DeployType
+
             if args.type:
                 config = _build_deploy_config_from_args(args)
                 deploy = Deploy(config, args.file)
@@ -101,6 +104,17 @@ class DeployHandler:
             
             # Execute deployment
             console.print(f"\n[bold blue]🚀 Starting deployment...[/bold blue]\n")
+            if not args.json and deploy.config.type == DeployType.CLOUD:
+                cloud = deploy.config.cloud
+                provider = getattr(cloud.provider, 'value', cloud.provider)
+                scope = ', '.join(f"{label}={value}" for label, value in (
+                    ('project', cloud.project_id), ('resource group', cloud.resource_group),
+                    ('subscription', cloud.subscription_id), ('cluster', cloud.cluster_name),
+                ) if value)
+                target = f"{provider}/{cloud.region}/{cloud.service_name}"
+                if scope:
+                    target = f"{target} ({scope})"
+                console.print(f"Target: {escape(target)}")
             
             background = getattr(args, 'background', False)
             result = deploy.deploy(background=background)
@@ -728,11 +742,14 @@ def handle_deploy_command(args):
     while i < len(sub_args):
         arg = sub_args[i]
         if arg in value_flags:
+            attr = value_flags[arg]
+            if subcommand in ('plan', 'status', 'destroy') and attr in ('type', 'provider', *_CLOUD_TARGET_OVERRIDES):
+                print(f"Error: {subcommand} uses the target from --file and does not accept {arg}")
+                return 1
             if i + 1 >= len(sub_args):
                 print(f"Error: option '{arg}' requires a value")
                 return 1
             value = sub_args[i + 1]
-            attr = value_flags[arg]
             if attr in ('port', 'workers'):
                 setattr(deploy_args, attr, int(value))
             else:
