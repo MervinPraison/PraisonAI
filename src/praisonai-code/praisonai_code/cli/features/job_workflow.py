@@ -71,8 +71,11 @@ def _check_step_condition(step: Dict[str, Any]) -> None:
             raise ValueError("unsupported if condition expression.")
         if isinstance(node, ast.Name) and node.id not in ("flags", "env"):
             raise ValueError(f"unknown if condition name {node.id!r}.")
-        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            raise ValueError("unsupported if condition attribute.")
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                raise ValueError("unsupported if condition attribute.")
+            if isinstance(node.value, ast.Name) and node.value.id == "env":
+                raise ValueError("use membership to check if an environment variable is set.")
 
 
 class JobWorkflowExecutor:
@@ -164,9 +167,17 @@ class JobWorkflowExecutor:
 
             # Conditional: if
             condition = step.get("if")
-            if condition and not self._eval_condition(condition, flags):
-                console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
-                results.append({"name": step_name, "status": "skipped"})
+            try:
+                if condition and not self._eval_condition(condition, flags, strict=True):
+                    console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
+                    results.append({"name": step_name, "status": "skipped"})
+                    continue
+            except ValueError as exc:
+                console.print(f"  [red]✗ {step_name}: {exc}[/red]")
+                results.append({"name": step_name, "status": "error", "error": str(exc)})
+                failed = True
+                if not step.get("continue_on_error", False):
+                    break
                 continue
 
             # Detect step type
@@ -230,7 +241,7 @@ class JobWorkflowExecutor:
 
         # Summary
         console.print()
-        if dry_run:
+        if dry_run and not failed:
             console.print(f"[yellow]⚡ Dry run complete — {len(results)} steps planned[/yellow]")
         elif failed:
             console.print("[red]✗ Workflow failed[/red]")

@@ -209,3 +209,32 @@ def test_hybrid_parallel_reports_condition_evaluation_error(workflow, monkeypatc
     code, out = workflow(text)
     assert code == 1, out
     assert not called
+
+
+@pytest.mark.parametrize("kind", ["job", "hybrid"])
+def test_top_level_condition_error_is_not_a_skip(workflow, monkeypatch, kind):
+    from praisonai.cli.features.job_workflow import JobWorkflowExecutor
+
+    called = []
+    monkeypatch.setattr(JobWorkflowExecutor, "_execute_step", lambda *args: called.append(args))
+    text = (
+        f"type: {kind}\nsteps:\n"
+        "  - {run: skip, if: 'False'}\n"
+        "  - {run: invalid, if: '1 / 0'}\n"
+    )
+    code, out = workflow(text)
+    assert code == 1 and "if condition could not be evaluated" in out
+    assert "skipped (condition false)" in out
+    assert not called
+
+
+@pytest.mark.parametrize("kind", ["job", "hybrid"])
+def test_env_condition_requires_membership_syntax(workflow, monkeypatch, kind):
+    monkeypatch.setenv("PRAISONAI_REVIEW_MARKER", "set")
+    invalid = f"type: {kind}\nsteps:\n  - run: check\n    if: env.PRAISONAI_REVIEW_MARKER\n"
+    code, out = workflow(invalid, verb="validate")
+    assert code == 1 and "use membership to check if an environment variable is set" in out
+
+    valid = invalid.replace("env.PRAISONAI_REVIEW_MARKER", "\"'PRAISONAI_REVIEW_MARKER' in env\"")
+    code, out = workflow(valid, "--dry-run")
+    assert code == 0 and "1 steps planned" in out
