@@ -693,14 +693,15 @@ You are a professional research analyst. When conducting research:
             print("🔍 OPENAI DEEP RESEARCH (Streaming)")
             print("=" * 60 + "\n")
         
-        stream = self.openai_client.responses.create(
-            model=model,
-            input=input_messages,
-            reasoning={"summary": summary_mode},
-            tools=tools if tools else None,
-            stream=True
-        )
+        stream = None
         try:
+            stream = self.openai_client.responses.create(
+                model=model,
+                input=input_messages,
+                reasoning={"summary": summary_mode},
+                tools=tools if tools else None,
+                stream=True,
+            )
             for event in stream:
                 # Older OpenAI clients wrap named SSE errors in event/data.
                 event_type = getattr(event, "type", None) or getattr(event, "event", None)

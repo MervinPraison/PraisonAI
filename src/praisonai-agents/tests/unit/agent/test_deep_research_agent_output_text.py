@@ -324,3 +324,19 @@ def test_explicit_completion_without_response_keeps_streamed_text(research_agent
     ])
 
     assert research_agent.research("question").report == "whole report"
+
+
+@pytest.mark.parametrize("failure, retryable", [
+    (APIConnectionError(request=MagicMock()), True),
+    (APIError("example provider detail", request=MagicMock(), body={"code": "invalid_request"}), False),
+])
+def test_error_opening_a_research_stream_uses_the_failure_contract(research_agent, failure, retryable, caplog):
+    research_agent.openai_client.responses.create.side_effect = failure
+
+    with pytest.raises(LLMError) as caught:
+        research_agent.research("question", stream=True)
+
+    assert caught.value.is_retryable is retryable
+    assert "example provider detail" not in str(caught.value)
+    assert "example provider detail" not in caplog.text
+    research_agent.openai_client.responses.create.assert_called_once()
