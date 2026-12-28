@@ -5,6 +5,7 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -22,12 +23,16 @@ class _Model(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         results = [str(m["content"]) for m in body["messages"] if m["role"] == "tool"]
-        path = re.search(r"/\S+\.artifact", results[0]) if results else None
         calls = []
         if not results:
             calls = [("big", {})]
         elif len(results) == 1:
-            calls = [("artifact_tail", {"artifact_path": path.group(0), "lines": 1}), ("artifact_list", {})]
+            output = json.loads(results[0]) if results[0].startswith('"') else results[0]
+            match = re.search(r"^\[Artifact from big: (.+\.artifact) \(", output, re.MULTILINE)
+            if match is None:
+                self.send_error(400, "Tool response did not include an artifact reference")
+                return
+            calls = [("artifact_tail", {"artifact_path": match.group(1), "lines": 1}), ("artifact_list", {})]
         message = {"role": "assistant", "content": None if calls else "\n".join(results[1:])}
         if calls:
             message["tool_calls"] = [
@@ -53,7 +58,15 @@ class _Model(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def make_agent(monkeypatch, tmp_path):
+def artifact_root(tmp_path):
+    return tmp_path / "artifact stores"
+
+
+@pytest.fixture
+def make_agent(monkeypatch, tmp_path, artifact_root):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.chdir(tmp_path)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
@@ -67,17 +80,20 @@ def make_agent(monkeypatch, tmp_path):
         # All agents share one name: the name must not decide which store is read.
         return Agent(name="same", instructions="x", model="gpt-4o-mini", tools=[big], output="silent",
                      tool_config=ToolConfig(enable_artifacts=True, **tool_config,
-                                            artifact_store=FileSystemArtifactStore(base_dir=str(tmp_path / tag))))
+                                            artifact_store=FileSystemArtifactStore(base_dir=str(artifact_root / tag))))
 
     yield make
     server.shutdown()
     server.server_close()
 
 
-def _check(answer, tag, tmp_path):
+def _check(answer, directory):
     answer = str(answer)
-    assert f"{tag} line 3999" in answer
-    assert re.findall(r'"path": "([^"]+)/same/', answer) == [str(tmp_path / tag)]
+    assert f"{directory.name} line 3999" in answer
+    encoded_paths = re.findall(r'"path": ("(?:[^"\\]|\\.)+")', answer)
+    assert len(encoded_paths) == 1
+    path = Path(json.loads(encoded_paths[0]))
+    assert path.is_relative_to(directory / "same")
 
 
 @pytest.mark.parametrize("tool_config", [{}, {"timeout": 20}, {"parallel": True}],
@@ -87,22 +103,22 @@ def _check(answer, tag, tmp_path):
     lambda agent: asyncio.run(agent.achat("go")),
     lambda agent: asyncio.run(agent.astart("go")),
 ], ids=["chat", "achat", "astart"])
-def test_an_agent_reads_its_own_artifacts(make_agent, tmp_path, run, tool_config):
-    _check(run(make_agent("one", **tool_config)), "one", tmp_path)
+def test_an_agent_reads_its_own_artifacts(make_agent, artifact_root, run, tool_config):
+    _check(run(make_agent("one", **tool_config)), artifact_root / "one")
 
 
-def test_two_agents_side_by_side_keep_their_stores_apart(make_agent, tmp_path):
+def test_two_agents_side_by_side_keep_their_stores_apart(make_agent, artifact_root):
     one, two = make_agent("one"), make_agent("two")
 
     async def both():
         return await asyncio.gather(one.achat("go"), two.achat("go"))
 
     for answer, tag in zip(asyncio.run(both()), ("one", "two")):
-        _check(answer, tag, tmp_path)
+        _check(answer, artifact_root / tag)
     # The tools are registered now; a second round in one thread, one after the other.
     for agent, tag in ((one, "one"), (two, "two")):
         listed = agent.execute_tool("artifact_list", {})
-        assert listed and all(str(tmp_path / tag) in item["path"] for item in listed)
+        assert listed and all(Path(item["path"]).is_relative_to(artifact_root / tag) for item in listed)
 
 
 def test_an_agent_without_a_store_does_not_get_the_one_of_another_agent(make_agent):
