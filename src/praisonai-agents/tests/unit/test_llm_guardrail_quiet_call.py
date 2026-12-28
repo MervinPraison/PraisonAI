@@ -87,3 +87,20 @@ def test_call_passes_only_supported_display_options():
     assert is_valid is False
     assert result == "Guardrail validation failed: rude"
     assert calls == [{"temperature": 0.1, "verbose": False}]
+
+
+def test_call_accepts_legacy_adapter_without_inspectable_signature():
+    class _OpaqueResponse:
+        @property
+        def __signature__(self):
+            raise ValueError("signature unavailable")
+
+        def __call__(self, prompt, temperature=0.1):
+            return "PASS"
+
+    class _OpaqueLLM:
+        get_response = _OpaqueResponse()
+
+    guardrail = LLMGuardrail(description="must be polite", llm=_OpaqueLLM())
+
+    assert guardrail("Hello there") == (True, "Hello there")

@@ -92,7 +92,8 @@ class LLMGuardrail:
         try:
             params = inspect.signature(self.llm.get_response).parameters
         except (TypeError, ValueError):
-            return options
+            # Preserve the adapter's existing call contract when it is opaque.
+            return {}
         if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
             return options
         return {
