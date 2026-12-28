@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from openai.types.responses import (
@@ -357,10 +356,10 @@ def test_error_opening_a_research_stream_uses_the_failure_contract(research_agen
 def test_research_stream_http_error_keeps_retry_policy(
     research_agent, caplog, open_stream, status, code, retryable,
 ):
-    request = httpx.Request("POST", "https://provider.example/v1/responses")
+    response = SimpleNamespace(request=MagicMock(), status_code=status, headers={})
     failure = APIStatusError(
         "private provider message",
-        response=httpx.Response(status, request=request),
+        response=response,
         body={"code": code},
     )
     create = research_agent.openai_client.responses.create
