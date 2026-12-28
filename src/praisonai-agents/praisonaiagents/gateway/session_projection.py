@@ -235,13 +235,20 @@ class SessionProjection:
 
         The gateway stores the answer as a transcript row and delivers this
         frame separately. Only terminal frames enter the transcript; interim
-        acknowledgements (``accepted``, ``duplicate``, ...) stay out. Frames
-        carrying the stored row's ``message_id`` de-duplicate with replay and
-        snapshots by identity; older frames derive a stable id from
-        ``request_id`` (or ``cursor``) and reconcile via ``request_id``.
+        acknowledgements (``accepted``, ``duplicate``, ...) and error notices
+        with no stored transcript row stay out. Frames carrying the stored
+        row's ``message_id`` de-duplicate with replay and snapshots by identity;
+        older frames derive a stable id from ``request_id`` (or ``cursor``).
         """
         data = event.data or {}
         if data.get("status") != "final" or data.get("content") is None:
+            return
+        explicit_id = data.get("message_id") or data.get("final_message_id")
+        outcome = data.get("outcome")
+        # Request-reservation failures and "Agent not available" emit final
+        # error frames without writing a transcript row; projecting them would
+        # make them disappear on the next snapshot/resync.
+        if not explicit_id and isinstance(outcome, dict) and outcome.get("status") == "error":
             return
         request_id = data.get("request_id")
         raw_metadata = data.get("metadata")
@@ -255,7 +262,11 @@ class SessionProjection:
             message_id=_final_response_message_id(data),
             metadata=metadata,
         )
-        self._upsert_message(message, request_id=_request_id_of(event, message))
+        # Never resolve a final response through ``_by_request_id``: the user's
+        # prompt or optimistic echo can hold the same ``request_id``, so echo
+        # reconciliation would replace the prompt with the answer (or vice
+        # versa). Final responses reconcile by message identity instead.
+        self._upsert_message(message)
 
     def _upsert_message(
         self, message: GatewayMessage, *, request_id: Optional[str] = None

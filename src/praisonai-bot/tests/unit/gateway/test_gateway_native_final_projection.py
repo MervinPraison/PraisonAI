@@ -23,11 +23,14 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 from praisonai_bot.gateway.server import WebSocketGateway
 
 
-def _load_client_module(monkeypatch):
+def _load_client_module(monkeypatch, request):
     """Import GatewayClient, stubbing only the optional websockets transport."""
+    prior_client = sys.modules.get("praisonai_bot.gateway.client")
     try:
         import websockets  # noqa: F401
+        stubbed = False
     except ImportError:
+        stubbed = True
         stub = types.ModuleType("websockets")
 
         class ConnectionClosed(Exception):
@@ -43,6 +46,15 @@ def _load_client_module(monkeypatch):
         monkeypatch.setitem(sys.modules, "websockets", stub)
         monkeypatch.setitem(sys.modules, "websockets.client", client_stub)
     monkeypatch.delitem(sys.modules, "praisonai_bot.gateway.client", raising=False)
+    if stubbed:
+        # Do not leak the stub-backed client into other tests in the same run.
+        def _restore_client():
+            if prior_client is None:
+                sys.modules.pop("praisonai_bot.gateway.client", None)
+            else:
+                sys.modules["praisonai_bot.gateway.client"] = prior_client
+
+        request.addfinalizer(_restore_client)
     import praisonai_bot.gateway.client as client_mod
 
     return client_mod
@@ -118,8 +130,8 @@ async def test_final_frame_carries_stored_message_id_and_request_id():
 
 
 @pytest.mark.asyncio
-async def test_gateway_client_project_renders_final_then_snapshot_once(monkeypatch):
-    client_mod = _load_client_module(monkeypatch)
+async def test_gateway_client_project_renders_final_then_snapshot_once(monkeypatch, request):
+    client_mod = _load_client_module(monkeypatch, request)
     GatewayClient = client_mod.GatewayClient
     _gw, session, sent = await _make_server_turn()
     final = next(p for p in sent if p.get("status") == "final")
