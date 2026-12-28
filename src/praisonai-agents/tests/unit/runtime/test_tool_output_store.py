@@ -59,7 +59,7 @@ def test_format_reference_appends_when_no_truncation_marker_matches(tmp_path, mo
     formatted = store.format_reference(metadata, preview)
 
     assert formatted == (
-        f"{preview}\n[Full output (250 bytes) available at: {path}]"
+        f"{preview}\n[Full output (250 chars) available at: {path}]"
     )
 
 
@@ -81,3 +81,12 @@ def test_format_reference_falls_back_to_last_structured_marker_without_size(tmp_
         f"\n...[9,000 chars, showing first/last portions | Full output stored at: {path}]...\n"
         in formatted
     )
+
+
+def test_ambiguous_marker_in_literal_tail_is_preserved(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch)
+    marker = "\n...[5,000 chars, showing first/last portions]...\n"
+    preview = "x" * 800 + marker + "z" * 100 + marker
+    result = store.format_reference({"size": 5000, "path": "/tmp/full"}, preview)
+    assert result.startswith(preview)
+    assert result.endswith("[Full output (5,000 chars) available at: /tmp/full]")

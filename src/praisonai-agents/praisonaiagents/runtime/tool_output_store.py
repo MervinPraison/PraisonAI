@@ -148,34 +148,26 @@ class ToolOutputStore:
         if isinstance(size, int) and not isinstance(size, bool) and size > 0:
             label = f"{size:,} chars, showing first/last portions"
             marker = f"\n...[{label}]...\n"
-            idx = truncated_preview.rfind(marker)
-            if idx != -1:
+            # The same marker can also occur literally in either retained
+            # end. If ambiguous, leave both intact and append the reference.
+            idx = truncated_preview.find(marker)
+            if idx >= 0 and idx == truncated_preview.rfind(marker):
                 enhanced = f"\n...[{label} | Full output stored at: {path}]...\n"
-                return (
-                    truncated_preview[:idx]
-                    + enhanced
-                    + truncated_preview[idx + len(marker):]
-                )
-
-        # Fallback: match the structured truncation marker (last occurrence).
-        import re
-        matches = list(
-            re.finditer(
+                return truncated_preview[:idx] + enhanced + truncated_preview[idx + len(marker):]
+        else:
+            # Legacy callers without a recorded size use the last structured marker.
+            import re
+            matches = list(re.finditer(
                 r'\n\.\.\.\[(\d[\d,]* chars, showing first/last portions)\]\.\.\.\n',
                 truncated_preview,
-            )
-        )
-        if matches:
-            match = matches[-1]
-            enhanced = f"\n...[{match.group(1)} | Full output stored at: {path}]...\n"
-            return (
-                truncated_preview[:match.start()]
-                + enhanced
-                + truncated_preview[match.end():]
-            )
+            ))
+            if matches:
+                match = matches[-1]
+                enhanced = f"\n...[{match.group(1)} | Full output stored at: {path}]...\n"
+                return truncated_preview[:match.start()] + enhanced + truncated_preview[match.end():]
 
         # Append reference if no truncation marker found.
-        return f"{truncated_preview}\n[Full output ({size:,} bytes) available at: {path}]"
+        return f"{truncated_preview}\n[Full output ({size:,} chars) available at: {path}]"
 
 
 # Global instance management
