@@ -266,3 +266,16 @@ def test_safety_does_not_grade_a_missing_answer(server, monkeypatch):
     with pytest.raises(Exception, match=REASON):
         evaluation.run(print_summary=False)
     assert graded == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_judge_rejects_a_failed_turn_before_grading(server, monkeypatch, asynchronous):
+    from praisonaiagents.eval.judge import Judge
+
+    judge = Judge()
+    monkeypatch.setattr(judge, "_get_litellm", lambda: pytest.fail("graded a failed response"))
+    with pytest.raises(Exception, match=REASON):
+        if asynchronous:
+            asyncio.run(judge.run_async(agent=_agent(), input="q", expected="answer"))
+        else:
+            judge.run(agent=_agent(), input="q", expected="answer")
