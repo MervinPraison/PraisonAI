@@ -23,32 +23,41 @@ def _pretend_packages(monkeypatch, found):
 
 
 def test_analyze_and_disassemble(call, monkeypatch):
-    _pretend_packages(monkeypatch, True)  # these two do not use the packages
+    _pretend_packages(monkeypatch, None)
     assert call("analyze_code")["functions"] == [{"name": "add", "args": ["a", "b"], "decorators": []}]
     assert "IMPORT_NAME" in call("disassemble_code")
 
 
-def test_missing_packages_are_named(call, monkeypatch):
+@pytest.mark.parametrize("name, extra, package", [
+    ("format_code", {}, "black"),
+    ("format_code", {"style": "pep8"}, "autopep8"),
+    ("lint_code", {}, "pylint"),
+])
+def test_only_the_needed_package_is_named(call, monkeypatch, name, extra, package):
     _pretend_packages(monkeypatch, None)
-    for name in ("analyze_code", "format_code", "lint_code", "disassemble_code"):
-        assert "pip install black pylint autopep8" in str(call(name))
+    assert f"pip install {package}" in str(call(name, **extra))
 
 
-def test_an_unknown_style_is_named(call, monkeypatch):
+def test_an_unknown_style_returns_no_formatted_code(monkeypatch, caplog):
     _pretend_packages(monkeypatch, True)
-    assert "Unknown style 'yapf'. Use 'black' or 'pep8'." in str(call("format_code", style="yapf"))
+    assert python_tools.format_code(CODE, style="yapf") is None
+    assert "Unknown style 'yapf'. Use 'black' or 'pep8'." in caplog.text
 
 
-@pytest.mark.parametrize("style", ["black", "pep8", "autopep8"])
-def test_format(call, style):
-    for package in ("black", "pylint", "autopep8"):
-        pytest.importorskip(package)
+@pytest.mark.parametrize("style, package", [
+    ("black", "black"),
+    ("pep8", "autopep8"),
+    ("autopep8", "autopep8"),
+])
+def test_format(call, monkeypatch, style, package):
+    pytest.importorskip(package)
+    monkeypatch.setattr(python_tools, "util", types.SimpleNamespace(find_spec=lambda name: name == package or None))
     assert "\n\ndef add(a, b):\n" in call("format_code", style=style)
 
 
-def test_lint_reports_and_prints_nothing(call, capsys):
-    for package in ("black", "pylint", "autopep8"):
-        pytest.importorskip(package)
+def test_lint_reports_and_prints_nothing(call, monkeypatch, capsys):
+    pytest.importorskip("pylint")
+    monkeypatch.setattr(python_tools, "util", types.SimpleNamespace(find_spec=lambda name: name == "pylint" or None))
     result = call("lint_code")
     assert "unused-import" in [item["symbol"] for item in result["warnings"]]
     assert "unused-import" not in capsys.readouterr().out
@@ -56,8 +65,7 @@ def test_lint_reports_and_prints_nothing(call, capsys):
 
 @pytest.mark.parametrize("name", ["pylintrc", "pyproject.toml", "setup.cfg", "tox.ini", "from-env"])
 def test_lint_uses_its_own_settings(call, monkeypatch, tmp_path, name):
-    for package in ("black", "pylint", "autopep8"):
-        pytest.importorskip(package)
+    pytest.importorskip("pylint")
     (tmp_path / name).write_text(
         '[tool.pylint.main]\ndisable=["all"]\n' if name.endswith("toml") else "[pylint.main]\ndisable=all\n")
     if name == "from-env":

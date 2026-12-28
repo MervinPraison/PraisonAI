@@ -738,34 +738,17 @@ def _execute_code_direct(
         }
 
 
-# ──────────────────────────────────────────────────────────────────────
-# PythonTools class — requires optional deps (black, pylint, autopep8)
-# Only instantiated when analyze_code/format_code/lint_code are needed.
-# ──────────────────────────────────────────────────────────────────────
+def _require_python_tool_dependency(package: str) -> None:
+    if util.find_spec(package) is None:
+        raise ImportError(f"{package} package is not available. Please install it using: pip install {package}")
+
 
 class PythonTools:
     """Tools for Python code analysis, formatting, and linting.
 
-    Requires: pip install black pylint autopep8
+    The formatter and linter load their optional dependencies on demand.
     For code execution only, use the standalone execute_code() function.
     """
-
-    def __init__(self):
-        """Initialize PythonTools — checks for required packages."""
-        self._check_dependencies()
-
-    def _check_dependencies(self):
-        """Check if required packages are installed."""
-        missing = []
-        for package in ['black', 'pylint', 'autopep8']:
-            if util.find_spec(package) is None:
-                missing.append(package)
-
-        if missing:
-            raise ImportError(
-                f"Required packages not available. Please install: {', '.join(missing)}\n"
-                f"Run: pip install {' '.join(missing)}"
-            )
 
     def analyze_code(
         self,
@@ -862,13 +845,10 @@ class PythonTools:
         """
         package = {'black': 'black', 'pep8': 'autopep8', 'autopep8': 'autopep8'}.get(style)
         if package is None:
-            raise ValueError(f"Unknown style {style!r}. Use 'black' or 'pep8'.")
+            logger.error("Unknown style %r. Use 'black' or 'pep8'.", style)
+            return None
+        _require_python_tool_dependency(package)
         try:
-            if util.find_spec(package) is None:
-                error_msg = f"{package} package is not available. Please install it using: pip install {package}"
-                logger.error(error_msg)
-                return None
-
             if style == 'black':
                 import black
                 return black.format_str(
@@ -904,12 +884,8 @@ class PythonTools:
         Returns:
             Dictionary with linting results
         """
+        _require_python_tool_dependency("pylint")
         try:
-            if util.find_spec('pylint') is None:
-                error_msg = "pylint package is not available. Please install it using: pip install pylint"
-                logger.error(error_msg)
-                return None
-
             # pylint runs in its own process and in a new folder, with an empty
             # settings file, so the result depends only on the given code and the installed packages.
             import site
@@ -984,7 +960,7 @@ class PythonTools:
             return None
 
 
-# Lazy accessors for optional-dep tools (PythonTools requires black/pylint/autopep8)
+# Lazy accessors for analysis and formatting tools
 # execute_code is already a standalone function above — always available.
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1153,7 +1129,7 @@ def build_code_execution_tools(
 
 
 def _get_python_tools():
-    """Lazy-init PythonTools (requires black/pylint/autopep8)."""
+    """Lazily initialize the shared PythonTools instance."""
     global _python_tools_instance
     if _python_tools_instance is None:
         _python_tools_instance = PythonTools()
@@ -1162,19 +1138,19 @@ def _get_python_tools():
 _python_tools_instance = None
 
 def analyze_code(code: str) -> Optional[Dict[str, Any]]:
-    """Analyze Python code structure and quality. Requires: pip install black pylint autopep8"""
+    """Analyze Python code structure and quality."""
     return _get_python_tools().analyze_code(code)
 
 def format_code(code: str, style: str = 'black', line_length: int = 88) -> Optional[str]:
-    """Format Python code. Requires: pip install black pylint autopep8"""
+    """Format Python code. Requires black or autopep8, depending on style."""
     return _get_python_tools().format_code(code, style, line_length)
 
 def lint_code(code: str) -> Optional[Dict[str, List[Dict[str, Any]]]]:
-    """Lint Python code. Uses its own settings, not the ones of the folder. Requires: pip install black pylint autopep8"""
+    """Lint Python code with isolated settings. Requires pylint."""
     return _get_python_tools().lint_code(code)
 
 def disassemble_code(code: str) -> Optional[str]:
-    """Disassemble Python code to bytecode. Requires: pip install black pylint autopep8"""
+    """Disassemble Python code to bytecode."""
     return _get_python_tools().disassemble_code(code)
 
 if __name__ == "__main__":
