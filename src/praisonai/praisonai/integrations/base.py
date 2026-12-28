@@ -201,10 +201,9 @@ class BaseCLIIntegration(ABC):
         """Run a command for both methods above, so a subclass can override either."""
         timeout = timeout or self.timeout
         
-        # Own process group plus the shared guard, so the coding CLI and every
-        # child it started end together on timeout, cancellation or program exit
-        # — the same lifecycle the CLI backends use
-        # (see ``praisonaiagents.utils.process``).
+        # Reuse the process lifecycle of the CLI backends. The process group
+        # and exit guard cover POSIX. Interrupted commands use the shared
+        # platform-specific cleanup in praisonaiagents.utils.process.
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -265,6 +264,7 @@ class BaseCLIIntegration(ABC):
         deadline = (time.monotonic() + timeout) if timeout else None
         stderr_buffer = []
         stderr_task = None
+        drained = False
         
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -307,6 +307,7 @@ class BaseCLIIntegration(ABC):
                 # bounded by the remaining budget so drain cannot hang either.
                 await asyncio.wait_for(stderr_task, timeout=_remaining())
                 await asyncio.wait_for(proc.wait(), timeout=_remaining())
+                drained = True
                 
                 # Check exit code and raise error if non-zero
                 if proc.returncode != 0:
@@ -318,9 +319,8 @@ class BaseCLIIntegration(ABC):
                 f"Stream timed out after {timeout}s: {' '.join(cmd)}"
             ) from e
         finally:
-            if proc.returncode is None:
-                # End the whole tree and close the pipes: a child that is still
-                # running may hold them and keep ``wait()`` from returning.
+            if not drained:
+                # The leader may have exited while descendants still hold the pipes.
                 await end_async_process(proc)
             # Always finish the concurrent stderr reader so it cannot outlive this
             # generator as a pending task or surface an uncollected exception on

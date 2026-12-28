@@ -121,3 +121,35 @@ async def test_closing_a_stream_ends_the_children(child, cli_ended):
     await asyncio.to_thread(child.wait_until_up)
     await stream.aclose()
     assert child.is_gone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["close", "timeout"])
+async def test_stream_cleans_pipes_after_leader_exit_without_guard(monkeypatch, finish):
+    """The fallback must clean up descendants even after the leader exits."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import praisonai.integrations.base as base
+
+    async def block_after_start():
+        yield b"started\n"
+        await asyncio.Future()
+
+    data = block_after_start()
+    proc = SimpleNamespace(
+        returncode=0,
+        stdout=SimpleNamespace(readline=data.__anext__),
+        stderr=SimpleNamespace(readline=AsyncMock(return_value=b"")),
+    )
+    terminate = AsyncMock()
+    monkeypatch.setattr(base.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(base, "ends_with_program", contextlib.nullcontext)
+    monkeypatch.setattr(base, "end_async_process", terminate)
+
+    async with contextlib.aclosing(_integration().stream_async(["demo"], timeout=0.05)) as stream:
+        assert await anext(stream) == "started"
+        if finish == "timeout":
+            with pytest.raises(TimeoutError):
+                await anext(stream)
+    terminate.assert_awaited_once_with(proc)
