@@ -139,10 +139,14 @@ class TestAutoAgentsAgentCreation:
         ({"min_reflect": 1, "max_reflect": 3}, (1, 3, "gpt-4o-mini")),
         ({"reflect_llm": "gpt-4o"}, (2, 5, "gpt-4o")),
     ])
-    def test_self_reflect_keeps_unspecified_project_settings(self, build, tmp_path, options, expected):
+    @pytest.mark.parametrize("activation", ["", "enabled = false\n", "enabled = true\n"])
+    def test_self_reflect_keeps_unspecified_project_settings(
+        self, build, tmp_path, options, expected, activation,
+    ):
         (tmp_path / "praisonai.toml").write_text(
-            '[defaults.reflection]\nenabled = true\nllm = "gpt-4o-mini"\n'
-            'prompt = "Check the sources"\nmin_iterations = 2\nmax_iterations = 5\n'
+            f"[defaults.reflection]\n{activation}"
+            'llm = "gpt-4o-mini"\nprompt = "Check the sources"\n'
+            "min_iterations = 2\nmax_iterations = 5\n"
         )
         for agent in build(self_reflect=True, **options).agents:
             assert agent.self_reflect
