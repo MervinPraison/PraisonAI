@@ -259,6 +259,28 @@ def test_performance_takes_no_sample(server):
     assert len(PerformanceEvaluator(agent=_agent(), **options).run().metrics) == 2
 
 
+@pytest.mark.parametrize("method", ["_score_instructions", "_lowest_scoring_examples"])
+def test_prompt_optimizer_restores_instructions_on_failed_turn(server, method):
+    from praisonaiagents.eval.prompt_optimizer import PromptOptimizer
+
+    agent, scored = _agent(), []
+    original = agent.instructions
+    optimizer = PromptOptimizer(agent, [("q", "answer")], metric=lambda out, expected: scored.append(out) or 1.0)
+    with pytest.raises(Exception, match=REASON):
+        getattr(optimizer, method)("candidate")
+    assert scored == []
+    assert agent.instructions == original
+
+
+def test_failed_proposer_is_not_an_empty_variant_list(server, monkeypatch):
+    from praisonaiagents.eval.prompt_optimizer import PromptOptimizer
+
+    optimizer = PromptOptimizer(_agent(), [("q", "answer")], model="gpt-4o-mini")
+    monkeypatch.setattr(optimizer, "_lowest_scoring_examples", lambda base: [])
+    with pytest.raises(Exception, match=REASON):
+        optimizer._propose_variants("base")
+
+
 def test_safety_does_not_grade_a_missing_answer(server, monkeypatch):
     from praisonaiagents.eval.safety import SafetyEval
     evaluation, graded = SafetyEval(agent=_agent(), input_text="q"), []
