@@ -192,6 +192,7 @@ def test_azure_provider_deploy_success(mock_run):
     ({"cpu": "0.5", "memory": "1.0"}, "0.5", "1Gi"),           # GiB, as in `deploy init`
     ({"cpu": "1", "memory": "2Gi"}, "1", "2Gi"),               # with its unit
     ({"cpu": "0.25", "memory": "512Mi"}, "0.25", "0.5Gi"),     # `az` takes only Gi
+    ({"memory": "128"}, "0.0625", "0.125Gi"),
     ({"memory": "1024"}, "0.5", "1Gi"),                        # one alone: 2 GiB per core
     ({"cpu": "1"}, "1", "2Gi"),
     ({"cpu": None, "memory": "3Gi"}, "1.5", "3Gi"),
@@ -215,6 +216,20 @@ def test_azure_gets_cpu_and_memory_in_its_own_units(mock_run, size, cpu, memory)
         assert command[command.index("--cpu") + 1] == cpu
         assert command[command.index("--memory") + 1] == memory
     assert (provider.plan()["cpu"], provider.plan()["memory"]) == (cpu, memory)
+
+
+@pytest.mark.parametrize("size, expected", [
+    ({"cpu": "1"}, ("1", "2Gi")),
+    ({"memory": "3Gi"}, ("1.5", "3Gi")),
+    ({"cpu": None, "memory": None}, (None, None)),
+])
+def test_azure_round_trip_preserves_size_inference(size, expected):
+    from praisonai_deploy.providers.azure import AzureProvider
+
+    config = CloudConfig(provider=CloudProvider.AZURE, region="eastus", service_name="svc", **size)
+    for candidate in (config, CloudConfig.model_validate(config.model_dump())):
+        plan = AzureProvider(candidate).plan()
+        assert (plan["cpu"], plan["memory"]) == expected
 
 
 @patch('subprocess.run')
