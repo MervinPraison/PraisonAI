@@ -83,12 +83,12 @@ VIDEO_MODELS = [
         "env": ("YIR_API_KEY",),
     },
     *(
-        {"id": f"haryai/{model}", "display_name": f"{name} (HaryAI)", "provider": "haryai", "env": ("HARYAI_API_KEY",)}
-        for model, name in (("doubao-seedance-2-6-261215", "Seedance 2.6"), ("doubao-seedance-2-6-flash-261215", "Seedance 2.6 Flash"))
-    ),
-    *(
         {"id": f"loopling/{model}", "display_name": f"{name} (loopling)", "provider": "loopling", "env": ("LOOPLING_API_KEY",)}
         for model, name in (("seedance-2.6-flash", "Seedance 2.6 Flash"), ("kling-4.0", "Kling 4.0"), ("happywan", "HappyWan"))
+    ),
+    *(
+        {"id": f"haryai/{model}", "display_name": f"{name} (HaryAI)", "provider": "haryai", "env": ("HARYAI_API_KEY",)}
+        for model, name in (("doubao-seedance-2-6-flash-261215", "Seedance 2.6 Flash"), ("doubao-seedance-2-6-261215", "Seedance 2.6"))
     ),
 ]
 
@@ -553,6 +553,9 @@ class MediaSupervisor:
         while True:
             try:
                 job, misses = _haryai_call(api_key, f"/{task_id}"), 0
+            except LookupError as exc:  # the task is gone, so the next press may start a new one
+                del HARYAI_PENDING[clip]
+                raise RuntimeError(f"{exc}. HaryAI no longer has task {task_id}; generating again starts a new clip") from exc
             except (ValueError, RuntimeError) as exc:
                 misses += 1
                 if misses > 5:
@@ -568,6 +571,9 @@ class MediaSupervisor:
             raise RuntimeError(f"HaryAI task failed, not charged: {str(error.get('message') or 'no reason given')[:400]}")
         try:
             with safe_stream(str((job.get("content") or {}).get("video_url")), timeout=300, allow_local=False) as response:
+                if response.status_code in (403, 404, 410):  # the link lasts 24 hours
+                    del HARYAI_PENDING[clip]
+                    raise RuntimeError(f"The download link of HaryAI task {task_id} has expired; generating again starts a new clip")
                 response.raise_for_status()
                 raw = b"".join(itertools.islice(response.iter_bytes(chunk_size=65536), YIR_ARTIFACT_LIMIT // 65536 + 1))
             if not 0 < len(raw) <= YIR_ARTIFACT_LIMIT:
@@ -770,7 +776,7 @@ def _yir_call(
 
 
 def _haryai_call(api_key: str, path: str = "", *, body: dict | None = None) -> dict:
-    """Send one HaryAI request. ValueError: refused, nothing charged. RuntimeError: outcome unknown."""
+    """Send one HaryAI request. ValueError: refused, nothing charged. LookupError: no such task. RuntimeError: outcome unknown."""
     headers = {"User-Agent": "praisonai-desktop", "Content-Type": "application/json"}
     req = urllib.request.Request(HARYAI_VIDEO_API + path, json.dumps(body).encode() if body else None, headers)
     req.add_unredirected_header("Authorization", f"Bearer {api_key}")
@@ -785,7 +791,7 @@ def _haryai_call(api_key: str, path: str = "", *, body: dict | None = None) -> d
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
             message = str(exc)
         if exc.code < 500:
-            raise ValueError(f"HaryAI: {message}") from exc
+            raise (LookupError if exc.code == 404 and not body else ValueError)(f"HaryAI: {message}") from exc
         raise RuntimeError(f"HaryAI: {message}{unknown}") from exc
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
         raise RuntimeError(f"HaryAI request failed: {exc!r}{unknown}") from exc

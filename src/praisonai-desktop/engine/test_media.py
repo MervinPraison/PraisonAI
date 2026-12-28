@@ -374,6 +374,7 @@ class MiniMaxImageTests(unittest.TestCase):
 
 def _artifact(content):
     return nullcontext(SimpleNamespace(
+        status_code=200,
         raise_for_status=Mock(),
         iter_bytes=Mock(return_value=iter((content,))),
     ))
@@ -689,6 +690,8 @@ class HaryAIMediaTests(unittest.TestCase):
         def configured():
             return {m["configured"] for m in self.sup.list_video_models() if m["provider"] == "haryai"}
 
+        # Last in the picker: the tab preselects the first configured model.
+        self.assertEqual([m["id"] for m in media.VIDEO_MODELS[-2:]], [self.MODEL, "haryai/doubao-seedance-2-6-261215"])
         self.assertEqual(configured(), {True})
         env_file = Path(self.tmp.name) / ".praisonai" / ".env"
         env_file.parent.mkdir()
@@ -727,6 +730,17 @@ class HaryAIMediaTests(unittest.TestCase):
         self.stream.side_effect = [_artifact(b"mp4-bytes")]
         result, (poll,) = self._generate(self.DONE)
         self.assertEqual((poll.get_method(), result["provider_job_id"]), ("GET", "task_1"))
+
+    def test_a_missing_task_or_expired_link_does_not_block_the_next_clip(self):
+        gone, _ = self._generate(self.CREATED, self._refusal(404, "Task not found"))
+        self.assertRegex(str(gone), "Task not found.*no longer has task task_1")
+        self.assertEqual(media.HARYAI_PENDING, {})
+        expired = _artifact(b"")
+        expired.enter_result.status_code = 404
+        self.stream.side_effect = [expired]
+        late, _ = self._generate(self.CREATED, self.DONE)
+        self.assertRegex(str(late), "link of HaryAI task task_1 has expired")
+        self.assertEqual(media.HARYAI_PENDING, {})
 
     def test_failed_task_is_not_charged_and_not_repeated(self):
         for error, reason in (({"code": "x", "message": "The render stopped."}, "The render stopped"), (None, "no reason given")):
@@ -823,7 +837,7 @@ class LooplingMediaTests(unittest.TestCase):
         def configured():
             return {m["configured"] for m in self.sup.list_video_models() if m["provider"] == "loopling"}
 
-        providers = [m["provider"] for m in media.VIDEO_MODELS]
+        providers = [m["provider"] for m in media.VIDEO_MODELS if m["provider"] != "haryai"]
         self.assertEqual(providers[-3:], ["loopling"] * 3)
         self.assertNotIn("loopling", providers[:-3])
         self.assertEqual(configured(), {True})
