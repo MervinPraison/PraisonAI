@@ -36,6 +36,7 @@ def test_check_context_requires_api_key(monkeypatch):
 
 def test_search_context_normalizes_results_and_disables_redirects(monkeypatch):
     monkeypatch.setenv("CONTEXT_DEV_API_KEY", "ctxt-test-key")
+    monkeypatch.delenv("CONTEXT_DEV_BASE_URL", raising=False)
     captured = {}
 
     def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
@@ -131,3 +132,21 @@ def test_search_web_uses_context_results(monkeypatch):
             "provider": "context",
         }
     ]
+
+
+def test_search_context_handles_empty_and_insecure_base_url(monkeypatch):
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY", "ctxt-test-key")
+    monkeypatch.setenv("CONTEXT_DEV_BASE_URL", "   ")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+        captured["url"] = url
+        return _FakeResponse({"results": []})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    assert web_search._search_context("q", max_results=1) == []
+    assert captured["url"] == "https://api.context.dev/v1/search"
+
+    monkeypatch.setenv("CONTEXT_DEV_BASE_URL", "http://insecure.example/v1/search")
+    with pytest.raises(ValueError, match="https://"):
+        web_search._search_context("q", max_results=1)

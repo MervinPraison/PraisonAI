@@ -238,10 +238,10 @@ def search_calls(monkeypatch):
     providers = [(name, lambda: (True, None), provider(name))
                  for name, _, _ in web_search.SELECTABLE_SEARCH_PROVIDERS]
     monkeypatch.setattr(web_search, "SELECTABLE_SEARCH_PROVIDERS", providers)
-    monkeypatch.setattr(web_search, "SEARCH_PROVIDERS", [p for p in providers if p[0] != "parallel"])
+    monkeypatch.setattr(web_search, "SEARCH_PROVIDERS", [p for p in providers if p[0] not in ("parallel", "context")])
     for name, _, search in providers:
         monkeypatch.setattr(web_search, f"_search_{name}", search)
-    for var in ("WEB_SEARCH_PROVIDER", "SEARXNG_URL", "EXA_BASE_URL"):
+    for var in ("WEB_SEARCH_PROVIDER", "SEARXNG_URL", "EXA_BASE_URL", "CONTEXT_DEV_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setitem(sys.modules, "ddgs", types.ModuleType("ddgs"))
     monkeypatch.setitem(sys.modules, "ddgs.engines",

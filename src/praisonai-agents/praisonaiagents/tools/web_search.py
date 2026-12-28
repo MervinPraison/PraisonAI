@@ -357,7 +357,13 @@ def _search_context(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
     if not api_key:
         raise ValueError("CONTEXT_DEV_API_KEY not set")
 
-    url = os.environ.get("CONTEXT_DEV_BASE_URL", "https://api.context.dev/v1/search").strip()
+    url = (
+        os.environ.get("CONTEXT_DEV_BASE_URL", "").strip()
+        or "https://api.context.dev/v1/search"
+    )
+    from urllib.parse import urlsplit
+    if urlsplit(url).scheme != "https":
+        raise ValueError("CONTEXT_DEV_BASE_URL must use https://")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -403,13 +409,13 @@ SEARCH_PROVIDERS = [
     ("brave", _check_brave, _search_brave),
     ("exa", _check_exa, _search_exa),
     ("youdotcom", _check_youdotcom, _search_youdotcom),
-    ("context", _check_context, _search_context),
     ("duckduckgo", _check_duckduckgo, _search_duckduckgo),
     ("searxng", _check_searxng, _search_searxng),
 ]
 
 SELECTABLE_SEARCH_PROVIDERS = SEARCH_PROVIDERS + [
     ("parallel", _check_parallel, _search_parallel),
+    ("context", _check_context, _search_context),
 ]
 
 # API host each provider sends the query to. SearxNG's comes from its URL.
