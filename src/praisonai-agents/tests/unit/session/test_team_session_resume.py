@@ -133,7 +133,8 @@ def test_a_resumed_team_runs_the_failed_task_again(temp_store, method):
 
 @pytest.mark.parametrize("process", ["sequential", "hierarchical", "workflow"])
 @pytest.mark.parametrize("status", ["failed", "in progress"])
-def test_an_unfinished_task_is_restored_as_not_started(temp_store, process, status):
+@pytest.mark.parametrize("reuse_team", [False, True])
+def test_an_unfinished_task_is_restored_as_not_started(temp_store, process, status, reuse_team):
     from praisonaiagents import Agent, Task
 
     def team():
@@ -145,6 +146,9 @@ def test_an_unfinished_task_is_restored_as_not_started(temp_store, process, stat
     saved.tasks[0].status, saved.tasks[0].result, saved.tasks[0].retry_count = status, "bad", 3
     assert saved.save_session_state("s")
     resumed = team()
+    if reuse_team:
+        resumed.tasks[0].status = "completed"
+        resumed.tasks[0].result = "old answer"
     assert resumed.restore_session_state("s")
     task = resumed.tasks[0]
     assert (task.status, task.result, task.retry_count) == ("not started", None, 0)

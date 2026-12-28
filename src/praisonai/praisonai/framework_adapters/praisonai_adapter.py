@@ -9,6 +9,7 @@ and direct integration with PraisonAI's features.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import os
@@ -999,13 +1000,26 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     def _save_after_each_task(cls, team, session_id) -> None:
         """Save each finished task at once, so a run that is killed keeps it."""
         lock = threading.Lock()  # parallel tasks: an older save must not come last
+        on_task_complete = team.on_task_complete
 
-        def save(task, task_output):
+        def save_checkpoint():
             with lock:
                 # The copy in shared memory costs an embedding call; the save after the run makes it.
                 cls._save_session(team, session_id, include_memory=False)
 
-        team.on_task_complete = save
+        if asyncio.iscoroutinefunction(on_task_complete):
+            async def save_and_notify(task, task_output):
+                await asyncio.to_thread(save_checkpoint)
+                await on_task_complete(task, task_output)
+
+            team.on_task_complete = save_and_notify
+        else:
+            def save_and_notify(task, task_output):
+                save_checkpoint()
+                if on_task_complete is not None:
+                    on_task_complete(task, task_output)
+
+            team.on_task_complete = save_and_notify
 
     @classmethod
     def _rehydrate_team_chat_history(cls, team) -> None:
@@ -1145,7 +1159,6 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         # test) must not take the sync path — blocking the loop for the full
         # agent run is the "async-safe" pathology this project forbids — so we
         # fail loudly and point them at the awaitable ``arun``.
-        import asyncio
 
         coro = self.arun(
             config, llm_config, topic,

@@ -211,3 +211,25 @@ def test_other_adapters_say_that_finished_tasks_may_be_skipped(caplog):
         assert not caplog.records
         generator._validate_adapter_cli_capabilities(Adapter.__new__(Adapter))
     assert "may be skipped" in caplog.text
+
+
+@pytest.mark.parametrize("async_hook", [False, True])
+def test_task_checkpoints_keep_the_existing_completion_hook(store, async_hook):
+    team = _team(1)
+    task = next(iter(team.tasks.values()))
+    task.status = "completed"
+    task.result = "done"
+    calls = []
+
+    def record(task, task_output):
+        saved = next(iter(_saved(store)["tasks"].values()))
+        calls.append((task.name, task_output, saved["status"]))
+
+    async def record_async(task, task_output):
+        record(task, task_output)
+
+    team.on_task_complete = record_async if async_hook else record
+    PraisonAIAdapter._save_after_each_task(team, "job")
+    asyncio.run(team._arun_task_complete_hook(task, "done"))
+
+    assert calls == [("t0", "done", "completed")]

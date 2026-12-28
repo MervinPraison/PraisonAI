@@ -3938,6 +3938,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 # string would raise AttributeError there, so rebuild a minimal
                 # TaskOutput carrying the text instead.
                 task.result = self._result_from_serialised(task, state["result"])
+            elif "result" in state:
+                task.result = None
             if state.get("retry_count") is not None:
                 task.retry_count = state["retry_count"]
             if state.get("variables"):
