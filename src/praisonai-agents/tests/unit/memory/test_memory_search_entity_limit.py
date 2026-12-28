@@ -60,3 +60,25 @@ def test_scoped_entity_search_stays_scoped(tmp_path):
     hits = m.search_entity("Acme", user_id="alice")
 
     assert [h["metadata"]["user_id"] for h in hits] == ["alice"]
+
+
+@pytest.mark.parametrize("user_id", [None, "alice"])
+def test_entity_is_selected_before_sqlite_candidate_limit(tmp_path, user_id):
+    memory = _memory(tmp_path)
+    for index in range(225):
+        memory.store_long_term(
+            f"Acme widget note {index}", metadata={"user_id": "alice"},
+        )
+    entity_id = memory.store_long_term(
+        "Entity Acme(company): makes widgets",
+        metadata={"category": "entity", "user_id": "alice"},
+    )
+    if user_id:
+        memory.store_long_term(
+            "Acme widget company",
+            metadata={"category": "entity", "user_id": "bob"},
+        )
+
+    hits = memory.search_entity("Acme widget", limit=1, user_id=user_id)
+
+    assert [hit["id"] for hit in hits] == [entity_id]

@@ -23,7 +23,7 @@ from ..protocols import MemoryProtocol
 logger = get_logger(__name__)
 
 
-def _execute_search(conn, table, query, limit, user_id=None):
+def _execute_search(conn, table, query, limit, user_id=None, category=None):
     """Match the whole query or any significant word, best matches first.
 
     A plain ``LIKE '%query%'`` misses natural-language queries such as
@@ -38,10 +38,17 @@ def _execute_search(conn, table, query, limit, user_id=None):
     if score:
         score += " DESC, "
     user_filter = " AND memory_user_id(metadata) = ?" if user_id is not None else ""
-    params = patterns + ([str(user_id)] if user_id is not None else []) + patterns + [limit]
+    category_filter = " AND memory_category(metadata) = ?" if category is not None else ""
+    params = list(patterns)
+    if user_id is not None:
+        params.append(str(user_id))
+    if category is not None:
+        params.append(category)
+    params.extend(patterns)
+    params.append(limit)
     return conn.execute(
         f"SELECT id, content, metadata, timestamp FROM {table} "
-        f"WHERE ({match}){user_filter} "
+        f"WHERE ({match}){user_filter}{category_filter} "
         f"ORDER BY (content LIKE ?) DESC, {score}timestamp DESC LIMIT ?",
         params,
     )
@@ -54,6 +61,16 @@ def _metadata_user_id(raw):
         return str(metadata["user_id"]) if isinstance(metadata, dict) and metadata.get("user_id") is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _metadata_category(raw):
+    """Read the category using the same JSON semantics as returned metadata."""
+    try:
+        metadata = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return None
+    category = metadata.get("category") if isinstance(metadata, dict) else None
+    return category if isinstance(category, str) else None
 
 
 class SqliteMemoryAdapter:
@@ -161,6 +178,7 @@ class SqliteMemoryAdapter:
                     timeout=10.0
                 )
                 self._local.ltm_conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                self._local.ltm_conn.create_function("memory_category", 1, _metadata_category, deterministic=True)
                 self._local.ltm_conn.execute("""
                     CREATE TABLE IF NOT EXISTS long_term_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,7 +285,9 @@ class SqliteMemoryAdapter:
         """Search long-term memory."""
         with self._write_lock if self.long_db == ":memory:" else nullcontext():
             conn = self._get_ltm_conn()
-            cursor = _execute_search(conn, "long_term_memory", query, limit, kwargs.get("user_id"))
+            cursor = _execute_search(
+                conn, "long_term_memory", query, limit, kwargs.get("user_id"), kwargs.get("_category")
+            )
         
             results = []
             for row in cursor.fetchall():

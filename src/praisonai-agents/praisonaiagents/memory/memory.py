@@ -1400,8 +1400,12 @@ class Memory(MemoryCoreMixin):
                 # can still return up to `limit` scoped results.
                 adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
-                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
-                    kwargs["user_id"] = user_id
+                if getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
+                    if user_id is not None:
+                        kwargs["user_id"] = user_id
+                    category = (metadata_filter or {}).get("category")
+                    if isinstance(category, str):
+                        kwargs["_category"] = category
                 adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
@@ -1833,10 +1837,8 @@ class Memory(MemoryCoreMixin):
         scope = {"user_id": user_id} if user_id else {}
         search = self.search_long_term
         if getattr(search, "__func__", None) is Memory.search_long_term:
-            # Filter by category inside the search so it over-fetches: other
-            # long-term rows must not use up the candidate window, and
-            # limit > 20 must not be capped at 20. Never search a smaller
-            # window than the old fixed 20 rows, even for a small limit.
+            # SQLite applies the category before limiting; other adapters
+            # may need to over-fetch so the wrapper can filter their results.
             hits = search(query, limit=max(limit, 20), metadata_filter={"category": "entity"}, **scope)
             return hits[:limit]
         # Preserve the call signature of legacy overrides.
