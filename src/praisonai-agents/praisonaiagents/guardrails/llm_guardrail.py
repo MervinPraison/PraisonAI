@@ -122,8 +122,15 @@ Your response:"""
                 # For Agent's LLM interface
                 response = self.llm.chat(validation_prompt, temperature=0.1)
             elif hasattr(self.llm, 'get_response'):
-                # For custom LLM instances
-                response = self._ask(validation_prompt, temperature=0.1)
+                # For custom LLM instances. The verdict is internal: keep it off
+                # the console, as _llm_validate does.
+                response = self._ask(
+                    validation_prompt,
+                    temperature=0.1,
+                    verbose=False,
+                    markdown=False,
+                    stream=False,
+                )
             elif callable(self.llm):
                 # For simple callable LLMs
                 response = self.llm(validation_prompt)
