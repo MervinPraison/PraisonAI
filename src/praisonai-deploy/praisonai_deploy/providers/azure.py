@@ -29,11 +29,11 @@ class AzureProvider(BaseProvider):
     def _size(self) -> Dict[str, Any]:
         """Return cpu and memory in the units of ``az``: cores, and GiB with ``Gi``.
 
-        Unitless whole memory values are MiB. Unitless decimal memory
-        values are GiB for compatibility with older generated Azure configs.
-        Prefer explicit Mi or Gi units for memory. CPU keeps the legacy
-        Azure convention: unitless values of 256 or more count in 1024ths.
-        If a size is absent, infer it at 2 GiB per core.
+        Unitless values below 256 use the native Azure units, preserving
+        older configurations such as 1 core and 2 GiB. Unitless values of
+        256 or more count in 1024ths, including the CloudConfig defaults.
+        Use an explicit Mi or Gi suffix for other memory values. If a size
+        is absent, infer it at 2 GiB per core.
         """
         sizes = {key: getattr(self.config, key) for key in ("cpu", "memory")}
         numbers = {}
@@ -42,10 +42,7 @@ class AzureProvider(BaseProvider):
             if match:
                 raw, unit = match.groups()
                 number = float(raw)
-                if key == "memory":
-                    in_1024ths = unit == "Mi" or (unit is None and "." not in raw)
-                else:
-                    in_1024ths = unit == "Mi" or (unit is None and number >= 256)
+                in_1024ths = unit == "Mi" or (unit is None and number >= 256)
                 numbers[key] = number / 1024 if in_1024ths else number
         if not sizes["memory"] and "cpu" in numbers:
             numbers["memory"] = numbers["cpu"] * 2

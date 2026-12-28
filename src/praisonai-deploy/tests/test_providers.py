@@ -192,7 +192,8 @@ def test_azure_provider_deploy_success(mock_run):
     ({"cpu": "0.5", "memory": "1.0"}, "0.5", "1Gi"),           # GiB, as in `deploy init`
     ({"cpu": "1", "memory": "2Gi"}, "1", "2Gi"),               # with its unit
     ({"cpu": "0.25", "memory": "512Mi"}, "0.25", "0.5Gi"),     # `az` takes only Gi
-    ({"memory": "128"}, "0.0625", "0.125Gi"),
+    ({"memory": "128Mi"}, "0.0625", "0.125Gi"),
+    ({"cpu": "1", "memory": "2"}, "1", "2Gi"),
     ({"memory": "1024"}, "0.5", "1Gi"),                        # one alone: 2 GiB per core
     ({"cpu": "1"}, "1", "2Gi"),
     ({"cpu": None, "memory": "3Gi"}, "1.5", "3Gi"),
@@ -221,6 +222,7 @@ def test_azure_gets_cpu_and_memory_in_its_own_units(mock_run, size, cpu, memory)
 @pytest.mark.parametrize("size, expected", [
     ({"cpu": "1"}, ("1", "2Gi")),
     ({"memory": "3Gi"}, ("1.5", "3Gi")),
+    ({"memory": "2"}, ("1", "2Gi")),
     ({"cpu": None, "memory": None}, (None, None)),
 ])
 def test_azure_round_trip_preserves_size_inference(size, expected):
