@@ -226,3 +226,37 @@ def test_other_session_writers_cannot_shadow_an_unreadable_legacy_file(tmp_path,
             assert not store.delete_session(session_id)
         assert not os.path.exists(current)
     assert [m["content"] for m in store.get_chat_history(session_id)] == ["original"]
+
+
+def test_delete_does_not_discard_spill_when_locked_path_recheck_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    session_id = "safe_id"
+    assert store.add_user_message(session_id, "original")
+    current = store._session_file_path(session_id)
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    monkeypatch.setattr(store, "_spill_dir", lambda: str(spill))
+    recovery = spill / "safe_id.1.json"
+    recovery.write_text(json.dumps({"session_id": session_id, "messages": [
+        {"role": "user", "content": "pending", "timestamp": 2.0}]}), encoding="utf-8")
+    real_stat = os.stat
+    checks = 0
+
+    def failing_recheck(path, *args, **kwargs):
+        nonlocal checks
+        if str(path) == current:
+            checks += 1
+            if checks > 1:
+                raise OSError("temporary stat failure under delete lock")
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(os, "stat", failing_recheck)
+        assert not store.delete_session(session_id)
+    assert checks == 2
+    assert os.path.exists(current)
+    assert recovery.exists()
+    assert store.delete_session(session_id)
+    assert not os.path.exists(current)
+    assert not recovery.exists()

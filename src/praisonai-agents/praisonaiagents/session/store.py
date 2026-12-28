@@ -2502,7 +2502,7 @@ class DefaultSessionStore:
 
         try:
             with lock:
-                if os.path.exists(filepath):
+                if _session_file_exists(filepath):
                     os.remove(filepath)
                 self._discard_spill(self._collect_spill(session_id))
                 with self._lock:
