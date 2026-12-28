@@ -2245,6 +2245,34 @@ class PraisonAI:
         # Return the actual result for any downstream processing
         return result.output
 
+    def _cli_autonomy_active(self) -> bool:
+        """True when iterative autonomy should run via ``start()``, not one-shot ``run()``."""
+        if not hasattr(self, "args") or self.args is None:
+            return False
+        autonomy_mode = getattr(self.args, "autonomy", None)
+        return bool(autonomy_mode and autonomy_mode not in ("disable", None))
+
+    def _execute_agent_minimal_output(self, agent, prompt: str, *, prefer_run: bool):
+        """Run the agent for quiet/silent/json modes without Rich errors on stdout."""
+        try:
+            from praisonaiagents.main import suppress_agent_display_errors
+        except ImportError:
+            suppress_agent_display_errors = None
+
+        if self._cli_autonomy_active() or not prefer_run:
+            method = "start" if hasattr(agent, "start") else "chat"
+        elif hasattr(agent, "run"):
+            method = "run"
+        elif hasattr(agent, "chat"):
+            method = "chat"
+        else:
+            method = "start"
+
+        if suppress_agent_display_errors is not None:
+            with suppress_agent_display_errors(True):
+                return self._execute_agent_with_budget_handling(agent, method, prompt)
+        return self._execute_agent_with_budget_handling(agent, method, prompt)
+
     def _wants_minimal_cli_output(self) -> bool:
         """True when CLI info banners and Rich errors should stay off stdout."""
         try:

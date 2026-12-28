@@ -752,10 +752,14 @@ def handle_direct_prompt(self, prompt):
                 )
                 if _session_cfg:
                     agent_config["memory"] = _session_cfg
-                    print(
-                        f"[bold cyan]Session continuity enabled - "
-                        f"session '{_session_cfg.session_id}'[/bold cyan]"
-                    )
+                    if not (
+                        hasattr(self, "_wants_minimal_cli_output")
+                        and self._wants_minimal_cli_output()
+                    ):
+                        print(
+                            f"[bold cyan]Session continuity enabled - "
+                            f"session '{_session_cfg.session_id}'[/bold cyan]"
+                        )
             
             # Claude Memory Tool (Anthropic only)
             if getattr(self.args, 'claude_memory', False):
@@ -1107,21 +1111,11 @@ def handle_direct_prompt(self, prompt):
             
             if display_mode == 'silent':
                 # -qq: No output at all, exit code only
-                if hasattr(agent, 'run'):
-                    result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
-                elif hasattr(agent, 'chat'):
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
             
             elif display_mode == 'quiet':
-                # -q: Result only, no spinners or status (.run avoids .start TTY echo)
-                if hasattr(agent, 'run'):
-                    result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
-                elif hasattr(agent, 'chat'):
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                # -q: Result only; ``run()`` avoids ``start()`` TTY echo unless autonomy needs ``start()``.
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
                 if result is not None:
                     output = getattr(result, 'output', None) or (str(result) if result else None)
                     if output:
@@ -1198,38 +1192,65 @@ def handle_direct_prompt(self, prompt):
             elif display_mode == 'json':
                 # --output json: JSON envelope output (align with modern ``run -o json``)
                 import json as json_mod
-                from praisonaiagents.main import suppress_agent_display_errors
+
+                def _json_terminal_status(output_text):
+                    if not output_text:
+                        return "failed"
+                    try:
+                        reason = getattr(agent, "last_stop_reason", None)
+                    except Exception:
+                        reason = None
+                    if reason == "max_steps":
+                        return "truncated"
+                    if reason in (
+                        "content_filtered",
+                        "refused",
+                        "length_truncated",
+                    ):
+                        return reason
+                    return "ok"
 
                 start_time = time.time()
-                with suppress_agent_display_errors(True):
-                    if hasattr(agent, 'run'):
-                        result = self._execute_agent_with_budget_handling(agent, 'run', prompt)
-                    elif hasattr(agent, 'chat'):
-                        result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                    else:
-                        result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                result = None
+                try:
+                    result = self._execute_agent_minimal_output(
+                        agent, prompt, prefer_run=False
+                    )
+                except Exception as exc:
+                    envelope = {
+                        "result": None,
+                        "status": "failed",
+                        "error": str(exc),
+                        "model": agent_config.get("llm"),
+                        "duration_ms": round((time.time() - start_time) * 1000),
+                    }
+                    print(json_mod.dumps(envelope, separators=(",", ":")))
+                    sys.exit(1)
 
                 if result is None:
                     output_text = None
-                    status = "failed"
-                elif hasattr(result, 'output'):
+                elif hasattr(result, "output"):
                     output_text = result.output
-                    status = "ok" if output_text else "failed"
                 else:
                     output_text = str(result) if result is not None else None
-                    status = "ok" if output_text else "failed"
+
+                status = _json_terminal_status(output_text)
 
                 envelope = {
-                    'result': output_text,
-                    'status': status,
-                    'model': agent_config.get('llm'),
-                    'duration_ms': round((time.time() - start_time) * 1000),
+                    "result": output_text,
+                    "status": status,
+                    "model": agent_config.get("llm"),
+                    "duration_ms": round((time.time() - start_time) * 1000),
                 }
-                if hasattr(result, 'completion_reason'):
-                    envelope['completion_reason'] = result.completion_reason
-                if hasattr(result, 'iterations'):
-                    envelope['iterations'] = result.iterations
-                print(json_mod.dumps(envelope, separators=(',', ':')))
+                if hasattr(result, "completion_reason"):
+                    envelope["completion_reason"] = result.completion_reason
+                if hasattr(result, "iterations"):
+                    envelope["iterations"] = result.iterations
+                print(json_mod.dumps(envelope, separators=(",", ":")))
+                if status == "failed":
+                    sys.exit(1)
+                if status != "ok":
+                    sys.exit(2)
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart

@@ -378,13 +378,11 @@ def test_try_attach_runtime_exits_nonzero_on_empty_runtime_result(monkeypatch):
 
 
 def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
-    """`--append-system-prompt` must run in-process, never via the warm runtime.
+    """``--append-system-prompt`` must not forward to the warm runtime (#3743).
 
-    Regression guard (issue #3743 / PR #3756 review): the warm runtime is a
-    separate process that never received the CLI's PRAISONAI_APPEND_SYSTEM_PROMPT
-    export and reuses a cached agent, so forwarding a run with an append suffix
-    would silently drop it. The in-process path applies the suffix, so the run
-    must stay in-process when the suffix is set.
+    The suffix is exported via ``PRAISONAI_APPEND_SYSTEM_PROMPT`` before the run;
+    the wrapper ``handle_direct_prompt`` path picks it up. The warm runtime cannot
+    carry a per-invocation append, so an eligible no-save run must not attach.
     """
     output = _RecordingOutput()
     monkeypatch.setattr(run_cmd, "get_output_controller", lambda: output)
@@ -403,7 +401,7 @@ def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
             self.args = None
 
         def handle_direct_prompt(self, prompt):
-            raise AssertionError("append-system-prompt must stay in-process")
+            return "done"
 
     import sys
     import types
@@ -411,23 +409,8 @@ def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
     fake_main = types.ModuleType("praisonai_code.cli.main")
     fake_main.PraisonAI = _FakePraisonAI
     monkeypatch.setitem(sys.modules, "praisonai_code.cli.main", fake_main)
-    # Pretend the wrapper is installed so a plain text run would delegate; with
-    # ``--append-system-prompt`` it must still render in-process (#3743).
     monkeypatch.setattr(
         "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
-    )
-
-    class _FakeAgent:
-        def __init__(self, *a, **k):
-            pass
-
-        def start(self, prompt):
-            return "done"
-
-    monkeypatch.setattr("praisonaiagents.Agent", _FakeAgent)
-    monkeypatch.setattr(
-        "praisonaiagents.agent.chat_mixin.chat_or_raise_if_cut",
-        lambda agent, prompt, _method="start": agent.start(prompt),
     )
 
     run_cmd._run_prompt(
