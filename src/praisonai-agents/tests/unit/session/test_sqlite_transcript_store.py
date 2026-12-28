@@ -45,6 +45,20 @@ class TestSqliteTranscriptStore:
             {"role": "assistant", "content": "Hi there!"},
         ]
 
+    def test_strict_session_read_propagates_database_error(self, tmp_dir, monkeypatch):
+        import sqlite3
+
+        store = SqliteTranscriptStore(session_dir=tmp_dir, db_path=":memory:")
+        assert store.update_session_metadata("s1", goal_state={"turns_used": 7})
+        assert store.get_session_strict("s1").metadata["goal_state"]["turns_used"] == 7
+
+        def broken_read(*args, **kwargs):
+            raise sqlite3.OperationalError("database read failed")
+
+        monkeypatch.setattr(store, "_read_row", broken_read)
+        with pytest.raises(sqlite3.OperationalError, match="database read failed"):
+            store.get_session_strict("s1")
+
     def test_no_json_files_written(self, tmp_dir):
         store = SqliteTranscriptStore(session_dir=tmp_dir)
         store.add_message("s1", "user", "no json please")

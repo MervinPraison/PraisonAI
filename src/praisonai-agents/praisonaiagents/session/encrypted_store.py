@@ -205,10 +205,19 @@ class EncryptedSessionStore:
         return [self._decrypt_row(row) for row in rows or []]
 
     def get_session(self, session_id: str) -> Any:
+        return self._decrypt_session(self._store.get_session(session_id))
+
+    def get_session_strict(self, session_id: str) -> Any:
+        """Use the underlying strict read when available, then decrypt it."""
+        read = getattr(self._store, "get_session_strict", None) or getattr(self._store, "get_session", None)
+        if not callable(read):
+            return None
+        return self._decrypt_session(read(session_id))
+
+    def _decrypt_session(self, session: Any) -> Any:
         # Session objects expose their turns as a list of message dicts/objects;
         # decrypt those in place so callers see plaintext without the wrapper
         # having to know the concrete session type.
-        session = self._store.get_session(session_id)
         messages = getattr(session, "messages", None)
         if isinstance(messages, list):
             for msg in messages:

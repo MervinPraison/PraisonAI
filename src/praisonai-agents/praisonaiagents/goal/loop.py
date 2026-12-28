@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple, Union, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 
 
 if TYPE_CHECKING:
@@ -21,6 +22,23 @@ if TYPE_CHECKING:
     from .models import GoalCriteria, GoalState
 
 logger = get_logger(__name__)
+
+
+class _GoalResumeError(RuntimeError, PraisonAIError):
+    """An existing goal checkpoint could not be read safely."""
+
+
+def _goal_resume_failure(exc: _GoalResumeError) -> "AutonomyResult":
+    from ..agent.autonomy import AutonomyResult
+
+    logger.warning("Goal resume stopped: %s", exc.__cause__ or exc)
+    return AutonomyResult(
+        success=False,
+        output="Could not read saved goal state. Retry the resume.",
+        completion_reason="error",
+        error=str(exc.__cause__ or exc),
+    )
+
 
 # Fail-open safety valve: after this many consecutive unparseable judge
 # responses, auto-pause so a weak judge cannot silently burn the whole budget.
@@ -105,19 +123,24 @@ class GoalLoopMixin:
         )
         if store is None:
             return None
+        session_id = self._goal_state_key().split(":", 1)[1]
         try:
-            session = store.get_session(
-                self._goal_state_key().split(":", 1)[1]
-            )
+            read = getattr(store, "get_session_strict", None) or getattr(store, "get_session", None)
+            if not callable(read):
+                return None
+            try:
+                session = read(session_id)
+            except OSError:
+                session = read(session_id)
             data = getattr(session, "metadata", {}).get("goal_state")
-        except Exception:  # pragma: no cover - persistence is best-effort
-            return None
-        if not data:
-            return None
-        from .models import GoalState
+            if not data:
+                return None
+            from .models import GoalState
 
-        self._goal_state = GoalState.from_dict(data)
-        return self._goal_state
+            self._goal_state = GoalState.from_dict(data)
+            return self._goal_state
+        except Exception as exc:
+            raise _GoalResumeError("Saved goal checkpoint is unreadable") from exc
 
     # -- judge gate ------------------------------------------------------------
 
@@ -402,7 +425,10 @@ class GoalLoopMixin:
         if deadline is not None:  # reject a bad value before changing the agent
             deadline = _parse_deadline(deadline)
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+        try:
+            self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+        except _GoalResumeError as exc:
+            return _goal_resume_failure(exc)
         self._goal_judge_model = judge_model
         try:
             expired = self._apply_goal_deadline(kwargs)
@@ -450,7 +476,10 @@ class GoalLoopMixin:
             # Opening the store is blocking file I/O; achat() offloads it too.
             await asyncio.to_thread(self._ensure_goal_session_store)
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+        try:
+            self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+        except _GoalResumeError as exc:
+            return _goal_resume_failure(exc)
         self._goal_judge_model = judge_model
         try:
             expired = self._apply_goal_deadline(kwargs)

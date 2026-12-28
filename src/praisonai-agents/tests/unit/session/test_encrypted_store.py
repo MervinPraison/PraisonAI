@@ -181,10 +181,26 @@ class TestAgainstTheRealStore:
         back = store.get_chat_history("s1")[0]
         assert back["tool_calls"] == tool_calls
 
-    def test_get_session_returns_decrypted_messages(self, key, tmp_path):
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_get_session_returns_decrypted_messages(self, key, tmp_path, strict):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
 
         store = EncryptedSessionStore(SqliteSessionStore(str(tmp_path)), key=key)
         store.add_message("s1", "user", SECRET)
-        session = store.get_session("s1")
+        session = (store.get_session_strict("s1") if strict else store.get_session("s1"))
         assert session.messages[0].content == SECRET
+
+    def test_strict_read_propagates_wrapped_store_failure(self, key, tmp_path, monkeypatch):
+        from praisonaiagents.session.sqlite_store import SqliteSessionStore
+
+        inner = SqliteSessionStore(str(tmp_path))
+        store = EncryptedSessionStore(inner, key=key)
+        assert store.add_message("s1", "user", SECRET)
+        assert store.get_session("s1").messages[0].content == SECRET
+
+        def unreadable(*args, **kwargs):
+            raise OSError("temporary session read error")
+
+        monkeypatch.setattr(inner, "_load_session_from_disk", unreadable)
+        with pytest.raises(OSError, match="temporary session read error"):
+            store.get_session_strict("s1")

@@ -1164,13 +1164,15 @@ class DefaultSessionStore:
             )
             raise
 
-    def _read_session_fresh(self, session_id: str) -> SessionData:
+    def _read_session_fresh(self, session_id: str, *, strict: bool = False) -> SessionData:
         """Reload session from disk and refresh the in-process cache."""
         filepath = self._get_session_path(session_id)
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
+                if strict:
+                    raise
                 # Read-only path: fall back to any cached copy on a transient
                 # failure rather than raising or caching an empty session.
                 with self._lock:
@@ -2100,6 +2102,10 @@ class DefaultSessionStore:
     def get_session(self, session_id: str) -> SessionData:
         """Get full session data."""
         return self._read_session_fresh(session_id)
+
+    def get_session_strict(self, session_id: str) -> SessionData:
+        """Read a fresh session or raise on I/O failure, without stale fallback."""
+        return self._read_session_fresh(session_id, strict=True)
 
     def get_session_model(self, session_id: str) -> Optional[str]:
         """Return the model a session was created / last run with (Issue #3685).

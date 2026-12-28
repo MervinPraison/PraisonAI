@@ -255,3 +255,67 @@ def test_unreadable_saved_deadline_is_ignored_with_a_warning(mode, saved):
     assert warning.call_count == 1
     assert result.iterations == 1
     assert _persisted(agent)["turns_used"] == 3
+
+
+@both_modes
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize("persistent_error", [False, True])
+@pytest.mark.parametrize("store_kind", ["json", "hierarchy"])
+def test_failed_goal_checkpoint_read_never_restarts_saved_deadline(
+    mode, warm_cache, persistent_error, store_kind, tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+    store_type = DefaultSessionStore if store_kind == "json" else HierarchicalSessionStore
+    session_dir = tmp_path / "goal-sessions"
+    store = store_type(session_dir=str(session_dir))
+    saved = GoalState(goal=GOAL, max_turns=20, turns_used=3, status="paused")
+    assert store.update_session_metadata(SESSION_ID, goal_state=saved.to_dict())
+    agent, model = _make_agent()
+    agent._session_id = SESSION_ID
+    agent._session_store = store
+    agent._ensure_goal_autonomy()
+    agent._init_session_store()
+    if warm_cache:
+        assert store.get_session(SESSION_ID).metadata["goal_state"]["turns_used"] == 3
+    else:
+        agent._session_store = store_type(session_dir=str(session_dir))
+
+    writer = store_type(session_dir=str(session_dir))
+    deadline = _from_now(hours=-1)
+    saved = GoalState(goal=GOAL, max_turns=20, turns_used=7, status="paused", deadline=deadline)
+    assert writer.update_session_metadata(SESSION_ID, goal_state=saved.to_dict())
+    path = Path(writer._get_session_path(SESSION_ID))
+    original = path.read_bytes()
+
+    import builtins
+    real_open = builtins.open
+    failures = []
+
+    def flaky_open(file, mode="r", *args, **kwargs):
+        if str(file) == str(path) and mode.startswith("r") and (persistent_error or not failures):
+            failures.append(mode)
+            raise OSError("temporary checkpoint read failure")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(builtins, "open", flaky_open)
+        result = _run(agent, mode, max_turns=1)
+        if persistent_error:
+            # Ordinary read-only callers still keep their cached or empty fallback.
+            fallback = agent._session_store.get_session(SESSION_ID).metadata.get("goal_state")
+            assert (fallback or {}).get("turns_used") == (3 if warm_cache else None)
+
+    assert failures
+    assert result.iterations == 0
+    assert model.request_count == 0
+    if persistent_error:
+        assert result.completion_reason == "error"
+        assert path.read_bytes() == original
+    else:
+        assert result.completion_reason == "timeout"
+    actual = writer.get_session(SESSION_ID).metadata["goal_state"]
+    assert actual["turns_used"] == 7
+    assert actual["deadline"] == deadline
