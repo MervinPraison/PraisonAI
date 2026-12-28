@@ -8,16 +8,15 @@ from praisonaiagents.llm.llm import LLM
 
 @pytest.fixture(autouse=True)
 def _stub_litellm(monkeypatch):
-    if "litellm" not in sys.modules:
-        monkeypatch.setitem(
-            sys.modules,
-            "litellm",
-            SimpleNamespace(
-                suppress_debug_info=False,
-                set_verbose=False,
-                drop_params=False,
-            ),
-        )
+    stub = SimpleNamespace(
+        suppress_debug_info=False,
+        set_verbose=False,
+        drop_params=False,
+    )
+    monkeypatch.setitem(sys.modules, "litellm", stub)
+    monkeypatch.setattr(LLM, "_litellm_module", stub)
+    monkeypatch.setattr(LLM, "_litellm_configured", False)
+    monkeypatch.setattr(LLM, "_logging_configured", True)
 
 
 def _make_response(content: str, provider_specific_fields=None, usage=None):
@@ -58,7 +57,8 @@ def test_get_response_self_reflect_reasoning_steps_handles_null_provider_fields(
     llm = LLM(model="deepseek/deepseek-reasoner", verbose=False, self_reflect=True)
     responses = iter(
         [
-            _make_response("draft answer", provider_specific_fields=None, usage=None),
+            # An empty initial answer reaches the synchronous reflection path.
+            _make_response("", provider_specific_fields=None, usage=None),
             _make_response(
                 json.dumps({"reflection": "looks good", "satisfactory": "yes"}),
                 provider_specific_fields=None,
@@ -66,7 +66,13 @@ def test_get_response_self_reflect_reasoning_steps_handles_null_provider_fields(
             ),
         ]
     )
-    monkeypatch.setattr(llm, "_completion_with_retry", lambda **kwargs: next(responses))
+    calls = []
+
+    def fake_completion(**kwargs):
+        calls.append(kwargs)
+        return next(responses)
+
+    monkeypatch.setattr(llm, "_completion_with_retry", fake_completion)
 
     result = llm.get_response(
         "hello",
@@ -76,7 +82,9 @@ def test_get_response_self_reflect_reasoning_steps_handles_null_provider_fields(
         min_reflect=1,
         verbose=False,
     )
-    assert result == "draft answer"
+    assert result == ""
+    assert len(calls) == 2
+    assert calls[1]["response_format"] == {"type": "json_object"}
 
 
 @pytest.mark.asyncio
@@ -110,7 +118,10 @@ async def test_get_response_async_self_reflect_reasoning_steps_handles_null_prov
         ]
     )
 
+    calls = []
+
     async def fake_acompletion(**kwargs):
+        calls.append(kwargs)
         return next(responses)
 
     monkeypatch.setattr(llm, "_acompletion_with_retry", fake_acompletion)
@@ -124,3 +135,5 @@ async def test_get_response_async_self_reflect_reasoning_steps_handles_null_prov
         verbose=False,
     )
     assert result == "async draft"
+    assert len(calls) == 2
+    assert calls[1]["response_format"] == {"type": "json_object"}
