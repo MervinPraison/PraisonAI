@@ -447,7 +447,7 @@ def test_launch_reports_overridden_target_and_management_uses_yaml(
     ):
         code, output = invoke([provider, str(path), "--region", launch_region])
         assert code == 0
-        assert f"Target: {provider}/{launch_region}/shop" in output
+        assert f"Configured target: {provider}/{launch_region}/shop" in output
         for manage in (["status"], ["destroy", "--yes"]):
             assert invoke([*manage, "--file", str(path), "--json"])[0] == 0
         assert invoke(["status", "--file", str(path), "--region", launch_region])[0] != 0
@@ -632,3 +632,17 @@ def test_handle_deploy_command_fly_provider():
         assert args.type == "cloud"
         assert args.provider == "fly"
         assert args.region == "lhr"
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_deploy_launch_json_output_contains_only_result(tmp_path, capsys, success):
+    import json
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("deploy: {type: docker, docker: {}}\n", encoding="utf-8")
+    with patch.object(Deploy, "deploy", return_value=DeployResult(success=success, message="Done")):
+        handle_deploy_command(["run", "--file", str(path), "--json"])
+    assert json.loads(capsys.readouterr().out)["success"] is success

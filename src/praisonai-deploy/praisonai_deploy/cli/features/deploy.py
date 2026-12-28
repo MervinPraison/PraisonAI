@@ -103,7 +103,8 @@ class DeployHandler:
                 deploy = Deploy.from_yaml(args.file)
             
             # Execute deployment
-            console.print(f"\n[bold blue]🚀 Starting deployment...[/bold blue]\n")
+            if not args.json:
+                console.print(f"\n[bold blue]🚀 Starting deployment...[/bold blue]\n")
             if not args.json and deploy.config.type == DeployType.CLOUD:
                 cloud = deploy.config.cloud
                 provider = getattr(cloud.provider, 'value', cloud.provider)
@@ -114,7 +115,7 @@ class DeployHandler:
                 target = f"{provider}/{cloud.region}/{cloud.service_name}"
                 if scope:
                     target = f"{target} ({scope})"
-                console.print(f"Target: {escape(target)}")
+                console.print(f"Configured target: {escape(target)}")
             
             background = getattr(args, 'background', False)
             result = deploy.deploy(background=background)
