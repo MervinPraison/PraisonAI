@@ -335,6 +335,7 @@ class RAG:
         if self.llm is None:
             return "LLM not available. Please configure an LLM."
         
+        coerce_answer = True
         try:
             # Try different LLM interfaces
             if hasattr(self.llm, 'get_response'):
@@ -354,20 +355,28 @@ class RAG:
                         stream=False,
                         **kwargs
                     )
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'chat'):
                 messages = []
                 if system_prompt:
                     messages.append({"role": "system", "content": system_prompt})
                 messages.append({"role": "user", "content": prompt})
                 response = self.llm.chat(messages=messages, **kwargs)
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'generate'):
-                return self.llm.generate(prompt, **kwargs)
+                response = self.llm.generate(prompt, **kwargs)
+                coerce_answer = False
             elif callable(self.llm):
-                return self.llm(prompt, **kwargs)
+                response = self.llm(prompt, **kwargs)
+                coerce_answer = False
             else:
+                if _metadata is not None:
+                    _metadata["generation_failed"] = True
                 return str(self.llm)
+
+            if _metadata is not None:
+                _metadata["generation_failed"] = response is None
+            if coerce_answer and not isinstance(response, str):
+                return str(response)
+            return response
         except Exception as e:
             if _metadata is not None:
                 _metadata["generation_failed"] = True
@@ -514,7 +523,8 @@ class RAG:
             
         Returns:
             RAGResult with answer and citations. Metadata key generation_failed
-            indicates a missing LLM or a generation exception.
+            indicates a missing or unsupported LLM, an exception, or a None
+            response. An empty string is a generated answer.
         """
         start_time = time.time()
         

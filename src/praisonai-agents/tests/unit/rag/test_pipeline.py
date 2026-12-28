@@ -609,3 +609,35 @@ def test_generation_failure_flag_distinguishes_identical_answers(asynchronous):
     assert failed.metadata["generation_failed"] is True
     assert recovered.metadata["generation_failed"] is False
     assert failed.citations and recovered.citations
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("interface", ["get_response", "chat", "generate", "callable", None])
+def test_generation_status_detects_missing_answers_and_preserves_empty_text(asynchronous, interface):
+    import asyncio
+    from types import SimpleNamespace
+    from praisonaiagents.rag.pipeline import RAG
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "evidence", "score": 0.9, "metadata": {"filename": "a.txt"}}]
+    respond = MagicMock(spec_set=lambda: None, side_effect=[None, ""])
+    llm = respond if interface == "callable" else SimpleNamespace()
+    if interface not in ("callable", None):
+        setattr(llm, interface, respond)
+    rag = RAG(knowledge=knowledge, llm=llm)
+
+    def ask():
+        return asyncio.run(rag.aquery("q")) if asynchronous else rag.query("q")
+
+    failed = ask()
+    assert failed.metadata["generation_failed"] is True
+    assert failed.citations
+    if interface is None:
+        assert failed.answer == str(llm)
+        respond.assert_not_called()
+    else:
+        assert failed.answer == ("None" if interface in ("chat", "get_response") else None)
+        empty = ask()
+        assert empty.metadata["generation_failed"] is False
+        assert empty.answer == ""
+        assert empty.citations
