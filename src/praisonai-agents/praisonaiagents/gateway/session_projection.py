@@ -10,7 +10,8 @@ reconciliation logic:
 
 - **Snapshot + fold**: apply a snapshot, then fold live events into ``entries``.
 - **Identity de-duplication**: a final assistant message that arrives both as a
-  streamed delta sequence *and* as a persisted transcript row renders once.
+  streamed delta sequence *and* as a persisted transcript row renders once,
+  including the native ``type="response", status="final"`` gateway frame.
 - **Optimistic reconciliation**: a locally-echoed outbound message is replaced
   (not duplicated) by its durable counterpart, keyed on ``request_id``.
 - **Gap handling**: a sequence gap flips ``has_transport_gap``; after a resync
@@ -179,6 +180,8 @@ class SessionProjection:
             self._apply_stream_end(event)
         elif etype in _MESSAGE_TYPES:
             self._apply_message(event)
+        elif etype == _FINAL_RESPONSE_TYPE:
+            self._apply_final_response(event)
         # Other event types (health, presence, typing, ...) carry no transcript
         # state; they are intentionally ignored by the projection.
         return self.state
@@ -225,6 +228,58 @@ class SessionProjection:
             return
         request_id = _request_id_of(event, message)
         self._upsert_message(message, request_id=request_id)
+
+    def _apply_final_response(self, event: GatewayEvent) -> None:
+        """Project a native ``type="response", status="final"`` frame (#8677).
+
+        The gateway stores the answer as a transcript row and delivers this
+        frame separately. Only terminal frames enter the transcript; interim
+        acknowledgements (``accepted``, ``duplicate``, ...) and error notices
+        with no stored transcript row stay out. Frames carrying the stored
+        row's ``message_id`` de-duplicate with replay and snapshots by identity;
+        older frames derive a stable id from ``request_id`` (or ``cursor``).
+        """
+        data = event.data or {}
+        if data.get("status") != "final" or data.get("content") is None:
+            return
+        explicit_id = data.get("message_id") or data.get("final_message_id")
+        outcome = data.get("outcome")
+        # Request-reservation failures and "Agent not available" emit final
+        # error frames without writing a transcript row; projecting them would
+        # make them disappear on the next snapshot/resync.
+        if not explicit_id and isinstance(outcome, dict) and outcome.get("status") == "error":
+            return
+        message_id = _final_response_message_id(event)
+        existing = self._by_message_id.get(message_id)
+        previous = self._entries[existing] if existing is not None else GatewayMessage(
+            content=data["content"],
+            sender_id="agent",
+            session_id="default",
+            message_id=message_id,
+            timestamp=event.timestamp,
+        )
+        metadata = dict(previous.metadata) if isinstance(previous.metadata, dict) else {}
+        raw_metadata = data.get("metadata")
+        if isinstance(raw_metadata, dict):
+            metadata.update(raw_metadata)
+        request_id = data.get("request_id")
+        if request_id is not None:
+            metadata.setdefault("request_id", request_id)
+        timestamp = data.get("timestamp")
+        message = replace(
+            previous,
+            content=data["content"],
+            sender_id=str(data.get("sender_id") or previous.sender_id),
+            session_id=str(data.get("session_id") or previous.session_id),
+            timestamp=timestamp if type(timestamp) in (int, float) else previous.timestamp,
+            metadata=metadata,
+            reply_to=data.get("reply_to", previous.reply_to),
+        )
+        # Never resolve a final response through ``_by_request_id``: the user's
+        # prompt or optimistic echo can hold the same ``request_id``, so echo
+        # reconciliation would replace the prompt with the answer (or vice
+        # versa). Final responses reconcile by message identity instead.
+        self._upsert_message(message)
 
     def _upsert_message(
         self, message: GatewayMessage, *, request_id: Optional[str] = None
@@ -324,6 +379,24 @@ _MESSAGE_TYPES = frozenset(
         "message_persisted",
     }
 )
+
+# Native terminal gateway response frame (separate from the transcript row).
+_FINAL_RESPONSE_TYPE = "response"
+
+
+def _final_response_message_id(event: GatewayEvent) -> str:
+    """Use the stored message identity or a stable identity for legacy frames."""
+    data = event.data
+    explicit = data.get("message_id") or data.get("final_message_id")
+    if explicit:
+        return str(explicit)
+    request_id = data.get("request_id")
+    if request_id:
+        return f"final-response:request:{request_id}"
+    cursor = data.get("cursor")
+    if type(cursor) is int:
+        return f"final-response:cursor:{data.get('session_id', 'default')}:{cursor}"
+    return f"final-response:event:{event.event_id}"
 
 
 def _delta_text_of(event: GatewayEvent) -> str:
