@@ -3,6 +3,7 @@ CLI handler for deploy commands.
 """
 import json
 import sys
+from contextlib import nullcontext, redirect_stdout
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -118,7 +119,9 @@ class DeployHandler:
                 console.print(f"Configured target: {escape(target)}")
             
             background = getattr(args, 'background', False)
-            result = deploy.deploy(background=background)
+            progress = redirect_stdout(sys.stderr) if args.json else nullcontext()
+            with progress:
+                result = deploy.deploy(background=background)
             
             if args.json:
                 self._print_json({

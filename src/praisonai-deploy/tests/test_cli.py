@@ -643,6 +643,12 @@ def test_deploy_launch_json_output_contains_only_result(tmp_path, capsys, succes
 
     path = tmp_path / "agents.yaml"
     path.write_text("deploy: {type: docker, docker: {}}\n", encoding="utf-8")
-    with patch.object(Deploy, "deploy", return_value=DeployResult(success=success, message="Done")):
+    def deploy(*args, **kwargs):
+        print("[docker] Building image")
+        return DeployResult(success=success, message="Done")
+
+    with patch.object(Deploy, "deploy", side_effect=deploy):
         handle_deploy_command(["run", "--file", str(path), "--json"])
-    assert json.loads(capsys.readouterr().out)["success"] is success
+    output = capsys.readouterr()
+    assert json.loads(output.out)["success"] is success
+    assert "[docker] Building image" in output.err
