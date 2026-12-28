@@ -62,8 +62,7 @@ def test_initial_request_does_not_retry_a_stalled_post(dropped_stream):
 
 
 @pytest.mark.parametrize("retry_after", ["3", "30"])
-@pytest.mark.parametrize("status", [429, 503])
-def test_rejected_create_uses_the_remaining_budget(dropped_stream, retry_after, status):
+def test_rate_limited_create_uses_the_remaining_budget(dropped_stream, retry_after):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
     import httpx
@@ -76,7 +75,7 @@ def test_rejected_create_uses_the_remaining_budget(dropped_stream, retry_after, 
         if len(timeouts) == 1:
             clock.sleep(1)
             return httpx.Response(
-                status, headers={"Retry-After": retry_after}, json={"error": {"message": "slow down"}},
+                429, headers={"Retry-After": retry_after}, json={"error": {"message": "slow down"}},
             )
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
 
@@ -89,7 +88,8 @@ def test_rejected_create_uses_the_remaining_budget(dropped_stream, retry_after, 
             assert clock.now == 8
             assert len(timeouts) == 1
         else:
-            agent.research("question")
+            with pytest.raises(RuntimeError, match="ended before completion"):
+                agent.research("question")
             assert clock.now == 4
             assert len(timeouts) == 2
             assert 0 < timeouts[1] <= 4
@@ -419,7 +419,56 @@ def test_unknown_sdk_layout_uses_the_original_resource(dropped_stream, module):
         __module__ = module
 
         def create(self, **kwargs):
-            return iter(())
+            return iter([SimpleNamespace(event_type="interaction.complete")])
 
     agent._gemini_client.interactions = Interactions()
     assert agent.research("question").report == ""
+
+
+def test_initial_eof_resumes_instead_of_returning_partial_text(dropped_stream):
+    agent, interactions, _ = dropped_stream
+
+    def initial(**kwargs):
+        try:
+            yield from original(**kwargs)
+        except ConnectionError:
+            return
+
+    original = interactions.create
+    interactions.create = initial
+    interactions.get.side_effect = [
+        [SimpleNamespace(event_type="interaction.complete")],
+        SimpleNamespace(id="i1", status="completed", outputs=[SimpleNamespace(text="full report")]),
+    ]
+
+    assert agent.research("question").report == "full report"
+    assert interactions.get.call_args_list[0].kwargs["last_event_id"] == "e1"
+
+
+def test_initial_completion_polling_stays_within_the_deadline(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    agent.max_wait_time = 2
+    interactions.create = Mock(return_value=iter([
+        SimpleNamespace(event_type="interaction.start", interaction=SimpleNamespace(id="i1")),
+        SimpleNamespace(event_type="interaction.complete"),
+    ]))
+    interactions.get.return_value = SimpleNamespace(status="in_progress")
+
+    with pytest.raises(TimeoutError, match="2s.*i1"):
+        agent.research("question")
+
+    assert clock.now == 2
+    interactions.get.assert_called_once_with("i1", timeout=2)
+
+
+def test_initial_create_does_not_retry_an_ambiguous_service_failure(dropped_stream, monkeypatch):
+    agent, interactions, _ = dropped_stream
+    error = RuntimeError("service unavailable")
+    error.status_code = 503
+    interactions.create = Mock(side_effect=error)
+    monkeypatch.setattr(agent, "_gemini_stream_interactions", lambda: (interactions, 2, None))
+
+    with pytest.raises(RuntimeError, match="service unavailable"):
+        agent.research("question")
+
+    interactions.create.assert_called_once()
