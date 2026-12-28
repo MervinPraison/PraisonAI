@@ -589,3 +589,23 @@ class TestRAGImports:
         assert RAGConfig is not None
         assert RAGResult is not None
         assert Citation is not None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generation_failure_flag_distinguishes_identical_answers(asynchronous):
+    import asyncio
+    from praisonaiagents.rag.pipeline import RAG
+
+    knowledge, llm = MagicMock(), MagicMock()
+    knowledge.search.return_value = [{"text": "evidence", "score": 0.9, "metadata": {"filename": "a.txt"}}]
+    rag = RAG(knowledge=knowledge, llm=llm)
+    llm.get_response.side_effect = [RuntimeError("offline"), "Error generating response: offline"]
+
+    def ask():
+        return asyncio.run(rag.aquery("q")) if asynchronous else rag.query("q")
+
+    failed, recovered = ask(), ask()
+    assert failed.answer == recovered.answer == "Error generating response: offline"
+    assert failed.metadata["generation_failed"] is True
+    assert recovered.metadata["generation_failed"] is False
+    assert failed.citations and recovered.citations
