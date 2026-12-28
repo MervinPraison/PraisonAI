@@ -4433,10 +4433,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except (ToolExecutionError, InterruptedError):
+            except (ToolExecutionError, InterruptedError, BudgetExceededError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
-                # a second time by the non-streaming fallback below.
+                # a second time by the non-streaming fallback below. A spent
+                # budget pays for no fallback either.
                 raise
             except Exception as e:
                 from ..errors import LLMError
@@ -5058,7 +5059,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except InterruptedError:
+            except (InterruptedError, BudgetExceededError):
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
