@@ -138,17 +138,16 @@ class SessionProjection:
 
         A snapshot resets gap tracking and rebuilds the transcript from the
         persisted rows it carries, so a resync converges rather than appending
-        duplicates. Accepts a mapping (``{"messages"/"entries": [...],
-        "cursor"/"sequence": N}``) or any object exposing ``messages``/
-        ``entries`` and an optional ``sequence``/``cursor`` attribute.
+        duplicates. Accepts a mapping or an object with ``messages`` or
+        ``entries``, an optional transport ``event_cursor`` (or legacy
+        ``cursor``), and an optional replay ``sequence``.
         """
         self._entries = []
         self._by_message_id = {}
         self._by_request_id = {}
         self._runs = OrderedDict()
         self._has_gap = False
-        cursor = snapshot.get("cursor") if isinstance(snapshot, dict) else getattr(snapshot, "cursor", None)
-        self._last_cursor = cursor if type(cursor) is int else None
+        self._last_cursor = _snapshot_watermark(snapshot, "event_cursor", "cursor")
         self._live_since_replay = False
         self._expected_sequence = None
 
@@ -158,7 +157,7 @@ class SessionProjection:
             if message is not None:
                 self._upsert_message(message)
 
-        seq = _snapshot_sequence(snapshot)
+        seq = _snapshot_watermark(snapshot, "sequence", "cursor", "seq")
         if seq is not None:
             self._expected_sequence = seq + 1
         return self.state
@@ -376,15 +375,9 @@ def _snapshot_rows(snapshot: Any) -> List[Any]:
     return []
 
 
-def _snapshot_sequence(snapshot: Any) -> Optional[int]:
-    if isinstance(snapshot, dict):
-        for key in ("sequence", "cursor", "seq"):
-            value = snapshot.get(key)
-            if isinstance(value, int):
-                return value
-        return None
-    for attr in ("sequence", "cursor", "seq"):
-        value = getattr(snapshot, attr, None)
-        if isinstance(value, int):
+def _snapshot_watermark(snapshot: Any, *keys: str) -> Optional[int]:
+    for key in keys:
+        value = snapshot.get(key) if isinstance(snapshot, dict) else getattr(snapshot, key, None)
+        if type(value) is int:
             return value
     return None

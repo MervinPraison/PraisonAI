@@ -233,3 +233,11 @@ def test_snapshot_cursor_is_independent_of_explicit_replay_sequence():
     assert not projection.apply(live).has_transport_gap
     replay = GatewayEvent(type=EventType.MESSAGE, sequence=101, data={"cursor": 6})
     assert not projection.apply(replay).has_transport_gap
+
+
+def test_snapshot_prefers_the_native_cursor_when_both_are_present():
+    projection = SessionProjection()
+    projection.apply_snapshot({"messages": [], "sequence": 99, "event_cursor": 4, "cursor": 20})
+
+    live = GatewayEvent(type=EventType.MESSAGE, data={"seq": 7, "cursor": 7})
+    assert projection.apply(live).has_transport_gap
