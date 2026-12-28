@@ -356,12 +356,11 @@ def test_error_opening_a_research_stream_uses_the_failure_contract(research_agen
 def test_research_stream_http_error_keeps_retry_policy(
     research_agent, caplog, open_stream, status, code, retryable,
 ):
-    response = SimpleNamespace(request=MagicMock(), status_code=status, headers={})
-    failure = APIStatusError(
-        "private provider message",
-        response=response,
-        body={"code": code},
-    )
+    # The transport response API differs across OpenAI versions.
+    failure = APIStatusError.__new__(APIStatusError, "private provider message")
+    failure.message = "private provider message"
+    failure.status_code = status
+    failure.code = code
     create = research_agent.openai_client.responses.create
     if open_stream:
         create.side_effect = failure
