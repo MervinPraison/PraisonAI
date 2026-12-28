@@ -136,3 +136,48 @@ def test_deepcopy_keeps_assigned_context_manager(monkeypatch):
     agent.context_manager = _Mgr()
     clone = copy.deepcopy(agent)
     assert isinstance(clone.context_manager, _Mgr)
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_agent_honors_token_cap_when_preview_is_not_shorter(monkeypatch, structured):
+    from unittest.mock import Mock
+
+    from praisonaiagents.context.manager import ContextManager
+    from praisonaiagents.runtime import tool_output_store
+
+    monkeypatch.setattr(tool_output_store, "get_tool_output_store", Mock(side_effect=OSError))
+    agent = Agent(name="capped", model="gpt-4o-mini")
+    manager = ContextManager()
+    manager.set_tool_budget("tool", max_tokens=210)
+    agent.context_manager = manager
+    output = "界" * 200
+    original = {"text": output} if structured else output
+    preview = manager.truncate_tool_output("tool", str(original))
+    if not structured:
+        assert len(preview) >= len(original)
+
+    actual = agent._truncate_tool_result("tool", original)
+    assert actual == preview
+    assert manager.estimate_tokens(str(actual))[0] <= 210
+
+
+
+def test_agent_keeps_structured_fields_that_fit_after_token_capping(monkeypatch):
+    from unittest.mock import Mock
+
+    from praisonaiagents.context.manager import ContextManager
+    from praisonaiagents.runtime import tool_output_store
+    from praisonaiagents.tools.result_encoding import serialize_tool_result
+
+    monkeypatch.setattr(tool_output_store, "get_tool_output_store", Mock(side_effect=OSError))
+    agent = Agent(name="capped", model="gpt-4o-mini")
+    manager = ContextManager()
+    manager.set_tool_budget("tool", max_tokens=500)
+    agent.context_manager = manager
+    original = {"text": "a" * 2050, "source": "local"}
+
+    assert manager.estimate_tokens(serialize_tool_result(original))[0] > 500
+    result = agent._truncate_tool_result("tool", original)
+    assert isinstance(result, dict)
+    assert result["source"] == "local"
+    assert manager.estimate_tokens(serialize_tool_result(result))[0] <= 500

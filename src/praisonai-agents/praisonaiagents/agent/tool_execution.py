@@ -2048,44 +2048,44 @@ class ToolExecutionMixin:
             else:
                 truncated = result_str
             
+            context_capped = False
             if self.context_manager and hasattr(self, '_truncate_tool_output'):
-                # Use context-aware truncation if available, but preserve artifact reference
                 if artifact_ref:
-                    # Extract the artifact reference from the truncated string
+                    # Keep the original artifact reference outside the preview.
                     artifact_inline = artifact_ref.to_inline()
-                    # Remove the artifact reference before context truncation
-                    truncated_without_ref = truncated.replace(artifact_inline, "").rstrip()
-                    # Apply context truncation
-                    truncated_without_ref = self._truncate_tool_output(function_name, truncated_without_ref, tool_call_id)
-                    # Re-append the artifact reference
-                    truncated = f"{truncated_without_ref}\n\n{artifact_inline}"
+                    preview = truncated.replace(artifact_inline, "").rstrip()
+                    capped_preview = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = capped_preview != preview
+                    truncated = f"{capped_preview}\n\n{artifact_inline}"
                 else:
-                    truncated = self._truncate_tool_output(function_name, truncated, tool_call_id)
-            
-            # A triggered line cap applies even when its marker makes the
-            # preview no shorter than the original (many short lines).
+                    preview = truncated
+                    truncated = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = truncated != preview
+
+            # Line counts and token counts can fall even if marker text makes
+            # the resulting preview as long as the original.
             line_capped = capped_str is not result_str
-            if line_capped or len(truncated) < len(result_str):
+            if line_capped or context_capped or len(truncated) < len(result_str):
                 logger.debug(f"Truncated {function_name} output from {len(result_str)} to {len(truncated)} chars")
-                # For dicts, truncate large string fields (e.g., raw_content from search).
-                # Field truncation keeps both ends, so a line cap or a head/tail
-                # direction uses the string preview instead.
                 if isinstance(result, dict) and direction == "both" and not line_capped:
-                    max_field_chars = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT) if not self.context_manager else None
+                    manager = self.context_manager
+                    estimate_tokens = getattr(manager, "estimate_tokens", None)
+                    get_tool_budget = getattr(manager, "get_tool_budget", None)
+                    if context_capped and not (callable(estimate_tokens) and callable(get_tool_budget)):
+                        # A custom manager's preview is authoritative when it
+                        # doesn't expose the budget used to produce it.
+                        return _with_text(result, truncated)
+                    max_field_chars = limit if not manager else None
                     result = self._truncate_dict_fields(result, function_name, max_field_chars, tool_call_id)
-                    # Per-field truncation only shortens individual fields
-                    # that each exceed the field limit; a dict of many
-                    # medium-sized fields (e.g. 50 search snippets each
-                    # just under the limit) stays unbounded and can still
-                    # overflow the context. Enforce a total-size budget:
-                    # if the serialised dict is still over the limit, fall
-                    # back to the already-computed head/tail string (which
-                    # carries the artifact reference for full retrieval).
-                    if len(str(result)) > limit:
-                        result = _with_text(result, truncated)
-                    elif artifact_ref:
-                        # Add artifact reference to dict result if available
+                    if artifact_ref:
                         result["_artifact_ref"] = artifact_ref.to_dict()
+                    fits = len(str(result)) <= limit
+                    if fits and context_capped:
+                        from ..tools.result_encoding import serialize_tool_result
+                        tokens, _ = estimate_tokens(serialize_tool_result(result))
+                        fits = tokens <= get_tool_budget(function_name)
+                    if not fits:
+                        result = _with_text(result, truncated)
                 else:
                     result = _with_text(result, truncated)
         except Exception as e:
