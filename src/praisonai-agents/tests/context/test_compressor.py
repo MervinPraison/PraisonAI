@@ -160,3 +160,13 @@ def test_smart_compression_counts_gaps_between_definitions():
     assert len(result) <= 200
     assert result.startswith("def f0():\n...\ndef f1():")
     assert "xxxxx" not in result
+
+
+def test_blank_padding_retry_respects_fractional_token_remainder():
+    from praisonaiagents.context.fast.compressor import SmartCompressor
+
+    compressor = SmartCompressor()
+    text = "\n" * 1000 + "A" + "x" * 128 + "Z" + "\n" * 1000
+    result = compressor.compress(text, max_tokens=32)
+    assert result.startswith("A") and result.endswith("Z")
+    assert len(result) <= 128
