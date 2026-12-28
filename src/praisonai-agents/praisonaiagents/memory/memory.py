@@ -16,7 +16,7 @@ from .core import MemoryCoreMixin
 # Protocol-driven imports (AGENTS.md compliant)
 from .protocols import MemoryProtocol
 from .adapters import get_memory_adapter, get_first_available_memory_adapter
-from .adapters.sqlite_adapter import SqliteMemoryAdapter
+from .adapters.sqlite_adapter import SqliteMemoryAdapter, _register_ltm_search_functions
 from .adapters.factories import sanitize_chroma_metadata
 from ..llm.model_providers import default_auxiliary_model
 
@@ -552,6 +552,7 @@ class Memory(MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            _register_ltm_search_functions(self._local.ltm_conn)
             # The direct-SQLite paths read and write long_mem; create it so a
             # first search or fallback write cannot fail on a missing table (R-02).
             self._local.ltm_conn.execute(
@@ -1400,8 +1401,12 @@ class Memory(MemoryCoreMixin):
                 # can still return up to `limit` scoped results.
                 adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
-                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
-                    kwargs["user_id"] = user_id
+                if getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
+                    if user_id is not None:
+                        kwargs["user_id"] = user_id
+                    category = (metadata_filter or {}).get("category")
+                    if isinstance(category, str):
+                        kwargs["_category"] = category
                 adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
@@ -1831,7 +1836,14 @@ class Memory(MemoryCoreMixin):
         # (possibly overridden) search_long_term with its original signature.
         user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
-        all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
+        search = self.search_long_term
+        if getattr(search, "__func__", None) is Memory.search_long_term:
+            # SQLite applies the category before limiting; other adapters
+            # may need to over-fetch so the wrapper can filter their results.
+            hits = search(query, limit=max(limit, 20), metadata_filter={"category": "entity"}, **scope)
+            return hits[:limit]
+        # Preserve the call signature of legacy overrides.
+        all_hits = search(query, limit=max(20, limit * 10), **scope)
         ents = []
         for h in all_hits:
             meta = h.get("metadata") or {}
