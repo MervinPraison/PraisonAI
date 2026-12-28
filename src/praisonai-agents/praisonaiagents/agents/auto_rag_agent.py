@@ -22,6 +22,7 @@ import time
 from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import partial
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -273,20 +274,30 @@ class AutoRagAgent:
         the caller's choice.
         """
         from ..agent.agent import Agent, _knowledge_scope
+        from ..rag.pipeline import RAG
 
+        rag = self.rag
+        retrieve = rag.retrieve
+        budget = self.config.max_context_tokens
+        if (
+            budget is not None
+            and getattr(retrieve, "__func__", None) is RAG.retrieve
+            and getattr(rag._build_context, "__func__", None) is RAG._build_context
+        ):
+            retrieve = partial(rag._retrieve_pack, budget)
         scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
         if not self._agents_own_rag or not isinstance(self.agent, Agent):
-            return self.rag.retrieve(**options, **scope)
+            return retrieve(**options, **scope)
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
             agent_scope["user_id"] = user_id
         try:
-            return self.rag.retrieve(**options, **agent_scope)
+            return retrieve(**options, **agent_scope)
         except TypeError as e:
             # A custom store that knows no agents has no entries of other agents.
             if "unexpected keyword argument 'agent_id'" not in str(e):
                 raise
-            return self.rag.retrieve(**options, **scope)
+            return retrieve(**options, **scope)
 
     def _format_response_with_citations(
         self,
@@ -340,7 +351,7 @@ class AutoRagAgent:
                         citations.clear()
                         kept_spans.clear()
                         break
-                    if span[0] < cutoff:
+                    if span[0] < cutoff and pack.context[span[0]:min(span[1], cutoff)].strip():
                         citations.append(citation)
                         kept_spans.append((span[0], min(span[1], cutoff)))
             if kept_spans:

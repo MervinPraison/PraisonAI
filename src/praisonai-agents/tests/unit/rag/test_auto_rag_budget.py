@@ -12,6 +12,10 @@ from praisonaiagents.rag.budget import estimate_tokens
 def _send(pack, budget):
     rag = Mock(spec=RAG)
     rag.retrieve.return_value = pack
+    return _send_rag(rag, budget)
+
+
+def _send_rag(rag, budget):
     agent = Mock()
     agent.chat_with_context.return_value = "answer"
     auto_rag = AutoRagAgent(
@@ -27,7 +31,11 @@ def test_explicit_budget_keeps_only_citations_for_retained_chunks(has_spans):
     first = "[same.pdf]\nbody\n\n---\n\n[x]\nstill first chunk" + "A" * 120
     second = "[same.pdf]\n" + "B" * 120
     context = first + "\n\n---\n\n" + second
-    spans = [(0, len(first)), (len(context) - len(second), len(context))]
+    label_size = len("[same.pdf]\n")
+    spans = [
+        (label_size, len(first)),
+        (len(context) - len(second) + label_size, len(context)),
+    ]
     pack = ContextPack(
         context=context,
         citations=[
@@ -73,3 +81,44 @@ def test_default_budget_is_serializable_and_caps_retrieved_context():
     sent = _send(pack, config.max_context_tokens)
 
     assert 0 < estimate_tokens(sent.context) <= 4000 < estimate_tokens(pack.context)
+
+
+def test_native_rag_never_cites_a_partial_source_label():
+    knowledge = Mock()
+    knowledge.search.return_value = [
+        {"text": "This passage never fits", "metadata": {"filename": "long-" * 40}},
+    ]
+
+    sent = _send_rag(RAG(knowledge=knowledge), 10)
+
+    assert sent.context == ""
+    assert sent.citations == []
+
+
+def test_native_rag_formats_only_retained_passages_with_custom_formatter():
+    records = [
+        {"text": "First passage", "metadata": {"filename": "a.pdf"}},
+        {"text": "Second passage", "metadata": {"filename": "b.pdf"}},
+        {"text": "over capacity " * 60, "metadata": {"filename": "c.pdf"}},
+    ]
+
+    def format_citations(results):
+        return [
+            Citation(id=str(index), source=record["metadata"]["filename"], text=record["text"])
+            for index, record in enumerate(reversed(results), 1)
+        ]
+
+    knowledge = Mock()
+    knowledge.search.return_value = records
+    formatter = Mock()
+    formatter.format.side_effect = format_citations
+    rag = RAG(knowledge=knowledge, citation_formatter=formatter)
+    budget = estimate_tokens("[a.pdf]\nFirst passage\n\n---\n\n[b.pdf]\nSecond passage") + 7
+
+    sent = _send_rag(rag, budget)
+
+    formatter.format.assert_called_once_with(records[:2])
+    assert "First passage" in sent.context and "Second passage" in sent.context
+    assert "[c.pdf]" not in sent.context and "over capacity" not in sent.context
+    assert estimate_tokens(sent.context) <= budget
+    assert [citation.source for citation in sent.citations] == ["b.pdf", "a.pdf"]

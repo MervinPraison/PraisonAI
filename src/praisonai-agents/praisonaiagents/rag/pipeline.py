@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
 from .context import DefaultContextBuilder, _extract_metadata_value, _extract_value, build_context, deduplicate_chunks, search_knowledge
+from .context import _TRUNCATION_MARKER, truncate_context
 
 logger = get_logger(__name__)
 
@@ -430,6 +431,35 @@ class RAG:
         Returns:
             ContextPack with context string and citations (no LLM call)
         """
+        return self._retrieve_pack(
+            None,
+            query=query,
+            top_k=top_k,
+            hybrid=hybrid,
+            rerank=rerank,
+            filters=filters,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            **kwargs,
+        )
+
+    def _retrieve_pack(
+        self,
+        context_budget: Optional[int],
+        /,
+        query: str,
+        *,
+        top_k: Optional[int] = None,
+        hybrid: Optional[bool] = None,
+        rerank: Optional[bool] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        **kwargs,
+    ) -> ContextPack:
+        """Build a context pack, optionally fitting its budget before formatting citations."""
         start_time = time.time()
         
         # Resolve per-call overrides without mutating the shared config:
@@ -457,11 +487,26 @@ class RAG:
         if getattr(build_context_for_results, "__func__", None) is RAG._build_context:
             spans = []
             context, used_results = build_context_for_results(results, spans=spans)
+            if context_budget is not None:
+                trimmed = truncate_context(context, context_budget)
+                if trimmed != context:
+                    retained = len(trimmed.removesuffix(_TRUNCATION_MARKER))
+                    kept_entries = [
+                        (result, (start, min(end, retained)))
+                        for result, (start, end) in zip(used_results, spans)
+                        if start < retained and context[start:min(end, retained)].strip()
+                    ]
+                    used_results = [result for result, _ in kept_entries]
+                    spans = [span for _, span in kept_entries]
+                    context = trimmed[:spans[-1][1]] + trimmed[retained:] if spans else ""
         else:
             context, used_results = build_context_for_results(results)
         
         # 4. Format citations
-        citations = self._format_citations(used_results)
+        citations = (
+            [] if context_budget is not None and not used_results
+            else self._format_citations(used_results)
+        )
         
         elapsed = time.time() - start_time
         

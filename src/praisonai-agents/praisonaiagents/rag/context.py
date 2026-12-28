@@ -276,7 +276,8 @@ def build_context(
         deduplicate: Whether to deduplicate chunks
         separator: Separator between chunks
         include_source: Whether to include source info
-        spans: Optional output list for the character offsets of retained chunks
+        spans: Optional output list for the character offsets of passage text,
+            excluding the source label and truncation marker
         
     Returns:
         Tuple of (context_string, used_results)
@@ -305,6 +306,7 @@ def build_context(
             continue
         
         # Build chunk text with optional source
+        label = ""
         if include_source:
             # CRITICAL: Handle metadata=None from mem0 - ensure always dict
             metadata = _extract_value(result, "metadata") or {}
@@ -314,10 +316,9 @@ def build_context(
             source = _extract_metadata_value(result, metadata, "source", "")
             filename = _extract_metadata_value(result, metadata, "filename", "")
             source_label = filename or source or f"Source {i + 1}"
-            chunk_text = f"[{source_label}]\n{text}"
-        else:
-            chunk_text = text
-        
+            label = f"[{source_label}]\n"
+        chunk_text = f"{label}{text}"
+
         total_tokens = current_tokens + _estimate_tokens(chunk_text) + separator_tokens
         truncated = total_tokens > max_tokens
         
@@ -328,10 +329,15 @@ def build_context(
             if remaining_tokens <= 100:  # Only include if meaningful
                 break
             chunk_text = truncate_context(chunk_text, remaining_tokens, "...")
+        passage = chunk_text.removesuffix("...") if truncated else chunk_text
+        if not passage[len(label):].strip():
+            if truncated:
+                break
+            continue
         context_parts.append(chunk_text)
         used_results.append(result)
         if spans is not None:
-            spans.append((position, position + len(chunk_text)))
+            spans.append((position + len(label), position + len(passage)))
         position += len(chunk_text) + len(separator)
         if truncated:
             break

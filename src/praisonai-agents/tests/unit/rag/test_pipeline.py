@@ -117,7 +117,7 @@ class TestRAGPipeline:
 
         if formatter_kind == "default":
             assert [pack.context[start:end] for start, end in pack.metadata["chunk_spans"]] == [
-                "[a]\nA", "[b]\nB"
+                "A", "B"
             ]
         else:
             assert [citation.source for citation in pack.citations] == ["s1", "s0"]
