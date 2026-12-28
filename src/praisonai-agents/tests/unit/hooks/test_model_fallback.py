@@ -385,3 +385,85 @@ def test_custom_llm_does_not_fall_back_after_a_tool_ran():
     assert agent.chat("hello") is None  # existing error handling, no replay
     assert calls == ["primary-model"]
     assert sent == ["send_email"]
+
+
+def test_custom_llm_falls_back_on_rate_limit_429():
+    err = Exception("HTTP 429: Too many requests, rate limit exceeded")
+    err.status_code = 429  # type: ignore[attr-defined]
+    agent, primary, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") == "answer from backup"
+    assert calls == ["primary-model", "backup"]
+    assert len(seen) == 1 and seen[0].reason_category == "rate_limit"
+    assert agent.llm_instance is primary
+
+    agent_a, primary_a, calls_a, seen_a = _custom_agent(err, ["backup"])
+    assert asyncio.run(agent_a.achat("hello")) == "answer from backup"
+    assert calls_a == ["primary-model", "backup"]
+    assert len(seen_a) == 1 and seen_a[0].reason_category == "rate_limit"
+    assert agent_a.llm_instance is primary_a
+
+
+def test_custom_llm_falls_back_on_model_not_found_404():
+    err = Exception("The model `primary-model` does not exist or you do not have access to it.")
+    err.status_code = 404  # type: ignore[attr-defined]
+    err.code = "model_not_found"  # type: ignore[attr-defined]
+    agent, primary, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") == "answer from backup"
+    assert calls == ["primary-model", "backup"]
+    assert len(seen) == 1 and seen[0].reason_category == "model_error"
+    assert agent.llm_instance is primary
+
+    agent_a, primary_a, calls_a, seen_a = _custom_agent(err, ["backup"])
+    assert asyncio.run(agent_a.achat("hello")) == "answer from backup"
+    assert calls_a == ["primary-model", "backup"]
+    assert len(seen_a) == 1 and seen_a[0].reason_category == "model_error"
+    assert agent_a.llm_instance is primary_a
+
+
+def test_custom_llm_ordinary_bad_request_does_not_walk_chain():
+    err = Exception("400 Bad Request: invalid parameter temperature")
+    err.status_code = 400  # type: ignore[attr-defined]
+    agent, _, calls, seen = _custom_agent(err, ["backup"])
+    assert agent.chat("hello") is None
+    assert calls == ["primary-model"]
+    assert seen == []
+
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("message", "status", "code", "body", "fallback"),
+    [
+        ("No such model: primary-model", None, None, None, True),
+        ("Model primary-model has been retired", None, None, None, True),
+        ("Access denied", 403, "model_not_found", None, True),
+        ("Access denied", 403, None, {"error": {"code": "DeploymentNotFound"}}, True),
+        ("For this model, parameter 'max_tokens' is deprecated", 400, None, None, False),
+        ("Invalid request: model foo parameter temperature is not available", 400, None, None, False),
+        ("Your key does not have access to this account for model foo", 403, "invalid_api_key", None, False),
+        ("Budget limit reached, model foo is not available", 429, "insufficient_quota", None, False),
+    ],
+)
+def test_custom_fallback_distinguishes_model_availability(
+    use_async, message, status, code, body, fallback,
+):
+    error = Exception(message)
+    if status is not None:
+        error.status_code = status
+    if code is not None:
+        error.code = code
+    if body is not None:
+        error.body = body
+    agent, primary, calls, seen = _custom_agent(error, ["backup"])
+
+    reply = asyncio.run(agent.achat("hello")) if use_async else agent.chat("hello")
+
+    if fallback:
+        assert reply == "answer from backup"
+        assert calls == ["primary-model", "backup"]
+        assert [event.reason_category for event in seen] == ["model_error"]
+        assert agent.llm_instance is primary
+    else:
+        assert reply is None
+        assert calls == ["primary-model"]
+        assert not seen
