@@ -10,7 +10,8 @@ reconciliation logic:
 
 - **Snapshot + fold**: apply a snapshot, then fold live events into ``entries``.
 - **Identity de-duplication**: a final assistant message that arrives both as a
-  streamed delta sequence *and* as a persisted transcript row renders once.
+  streamed delta sequence *and* as a persisted transcript row renders once,
+  including the native ``type="response", status="final"`` gateway frame.
 - **Optimistic reconciliation**: a locally-echoed outbound message is replaced
   (not duplicated) by its durable counterpart, keyed on ``request_id``.
 - **Gap handling**: a sequence gap flips ``has_transport_gap``; after a resync
@@ -30,6 +31,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple, Union
+from uuid import uuid4
 
 from .protocols import EventType, GatewayEvent, GatewayMessage
 
@@ -179,6 +181,8 @@ class SessionProjection:
             self._apply_stream_end(event)
         elif etype in _MESSAGE_TYPES:
             self._apply_message(event)
+        elif etype == _FINAL_RESPONSE_TYPE:
+            self._apply_final_response(event)
         # Other event types (health, presence, typing, ...) carry no transcript
         # state; they are intentionally ignored by the projection.
         return self.state
@@ -225,6 +229,33 @@ class SessionProjection:
             return
         request_id = _request_id_of(event, message)
         self._upsert_message(message, request_id=request_id)
+
+    def _apply_final_response(self, event: GatewayEvent) -> None:
+        """Project a native ``type="response", status="final"`` frame (#8677).
+
+        The gateway stores the answer as a transcript row and delivers this
+        frame separately. Only terminal frames enter the transcript; interim
+        acknowledgements (``accepted``, ``duplicate``, ...) stay out. Frames
+        carrying the stored row's ``message_id`` de-duplicate with replay and
+        snapshots by identity; older frames derive a stable id from
+        ``request_id`` (or ``cursor``) and reconcile via ``request_id``.
+        """
+        data = event.data or {}
+        if data.get("status") != "final" or data.get("content") is None:
+            return
+        request_id = data.get("request_id")
+        raw_metadata = data.get("metadata")
+        metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+        if request_id is not None:
+            metadata.setdefault("request_id", request_id)
+        message = GatewayMessage(
+            content=data["content"],
+            sender_id=str(data.get("sender_id") or "agent"),
+            session_id=str(data.get("session_id") or "default"),
+            message_id=_final_response_message_id(data),
+            metadata=metadata,
+        )
+        self._upsert_message(message, request_id=_request_id_of(event, message))
 
     def _upsert_message(
         self, message: GatewayMessage, *, request_id: Optional[str] = None
@@ -324,6 +355,28 @@ _MESSAGE_TYPES = frozenset(
         "message_persisted",
     }
 )
+
+# Native terminal gateway response frame (separate from the transcript row).
+_FINAL_RESPONSE_TYPE = "response"
+
+
+def _final_response_message_id(data: Dict[str, Any]) -> str:
+    """Return a stable identity for a final response frame (#8677).
+
+    Prefer the stored transcript row's ``message_id`` when the server sends it.
+    Otherwise derive one from ``request_id`` or the live ``cursor`` so a replay
+    or snapshot reconciles without inventing a second identity.
+    """
+    explicit = data.get("message_id") or data.get("final_message_id")
+    if explicit:
+        return str(explicit)
+    request_id = data.get("request_id")
+    if request_id:
+        return f"final-response:{request_id}"
+    cursor = data.get("cursor")
+    if type(cursor) is int:
+        return f"final-response:{data.get('session_id', 'default')}:{cursor}"
+    return f"final-response:{uuid4()}"
 
 
 def _delta_text_of(event: GatewayEvent) -> str:
