@@ -458,7 +458,7 @@ def test_initial_completion_polling_stays_within_the_deadline(dropped_stream):
         agent.research("question")
 
     assert clock.now == 2
-    interactions.get.assert_called_once_with("i1", timeout=2)
+    assert [call.kwargs["timeout"] for call in interactions.get.call_args_list] == [2, 1]
 
 
 def test_initial_create_does_not_retry_an_ambiguous_service_failure(dropped_stream, monkeypatch):
@@ -472,3 +472,20 @@ def test_initial_create_does_not_retry_an_ambiguous_service_failure(dropped_stre
         agent.research("question")
 
     interactions.create.assert_called_once()
+
+
+def test_initial_completion_rechecks_a_stale_status_before_deadline(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    agent.max_wait_time = 5
+    interactions.create = Mock(return_value=iter([
+        SimpleNamespace(event_type="interaction.start", interaction=SimpleNamespace(id="i1")),
+        SimpleNamespace(event_type="interaction.complete"),
+    ]))
+    interactions.get.side_effect = [
+        SimpleNamespace(id="i1", status="in_progress"),
+        SimpleNamespace(id="i1", status="completed", outputs=[SimpleNamespace(text="full report")]),
+    ]
+
+    assert agent.research("question").report == "full report"
+    assert clock.now == 1
+    assert [call.kwargs["timeout"] for call in interactions.get.call_args_list] == [5, 4]

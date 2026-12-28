@@ -1208,6 +1208,8 @@ You are a professional research analyst. When conducting research:
                 raise self._gemini_timeout(interaction_id)
             return seconds
 
+        # Completion events can arrive before the result becomes readable.
+        poll_interval = min(self.poll_interval, 1) if saw_completion else self.poll_interval
         retries_left = retries
         while True:
             timeout = remaining()
@@ -1235,7 +1237,7 @@ You are a professional research analyst. When conducting research:
                 )
             elif interaction.status in ["failed", "cancelled"]:
                 raise RuntimeError(f"Research {interaction.status}")
-            time.sleep(min(self.poll_interval, remaining()))
+            time.sleep(min(poll_interval, remaining()))
     
     def research(
         self,
