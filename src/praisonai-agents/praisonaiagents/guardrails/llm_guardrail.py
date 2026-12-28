@@ -5,6 +5,8 @@ This module provides LLM-powered guardrails that can validate task outputs
 using natural language descriptions, similar to CrewAI's implementation.
 """
 
+import inspect
+
 from praisonaiagents._logging import get_logger
 from typing import Any, Tuple, Union, Optional, Dict
 from pydantic import BaseModel
@@ -78,6 +80,29 @@ class LLMGuardrail:
         with adopt(self.llm):
             return self.llm.get_response(*prompt, **options)
 
+    def _quiet_options(self) -> Dict[str, bool]:
+        """Display options that turn off console output, limited to the ones
+        ``self.llm.get_response`` accepts.
+
+        Custom LLM objects may implement an older, narrower signature such as
+        ``get_response(self, prompt, temperature=0.1)``; passing them unknown
+        keywords would raise ``TypeError`` and fail every validation.
+        """
+        options = {"verbose": False, "markdown": False, "stream": False}
+        try:
+            params = inspect.signature(self.llm.get_response).parameters
+        except (TypeError, ValueError):
+            return options
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return options
+        return {
+            name: value
+            for name, value in options.items()
+            if name in params
+            and params[name].kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+
     def __call__(self, task_output) -> Tuple[bool, Union[str, "TaskOutput"]]:
         """Validate the task output using the LLM.
         
@@ -127,9 +152,7 @@ Your response:"""
                 response = self._ask(
                     validation_prompt,
                     temperature=0.1,
-                    verbose=False,
-                    markdown=False,
-                    stream=False,
+                    **self._quiet_options(),
                 )
             elif callable(self.llm):
                 # For simple callable LLMs
