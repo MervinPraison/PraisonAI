@@ -340,8 +340,13 @@ class FakeInbox:
             for i, m in enumerate(self.messages, 1)
         ]
 
-    def _search(self, by_uid):
-        return "OK", [b" ".join(n for n, m in self._numbered(by_uid) if not m["seen"])]
+    def _search(self, by_uid, criteria="UNSEEN"):
+        return "OK", [
+            b" ".join(
+                n for n, m in self._numbered(by_uid)
+                if criteria == "ALL" or not m["seen"]
+            )
+        ]
 
     def _fetch(self, number, by_uid):
         for n, m in self._numbered(by_uid):
@@ -367,7 +372,7 @@ class FakeInbox:
 
     def uid(self, command, *args):
         if command == "SEARCH":
-            return self._search(by_uid=True)
+            return self._search(by_uid=True, criteria=args[-1])
         return self._fetch(args[0], by_uid=True)
 
     def logout(self):
@@ -382,13 +387,17 @@ class TestEmailBotPolling:
         return FakeInbox()
 
     @pytest.fixture
-    def poll(self, inbox):
-        """Poll the inbox once and return the subjects the bot handled."""
+    def bot(self):
         from praisonai_bot.bots import EmailBot
 
         bot = EmailBot(token="test", email_address="test@example.com")
         bot._is_running = True
         bot._handle_message = AsyncMock()
+        return bot
+
+    @pytest.fixture
+    def poll(self, inbox, bot):
+        """Poll the inbox once and return the subjects the bot handled."""
 
         async def _poll():
             bot._handle_message.reset_mock()
@@ -438,3 +447,56 @@ class TestEmailBotPolling:
         inbox.next_uid = 1
         inbox.deliver("second")
         assert await poll() == ["second"]
+
+    async def test_archived_uids_are_pruned_but_retained_mail_stays_deduplicated(
+        self, inbox, poll, bot,
+    ):
+        inbox.deliver("kept")
+        assert await poll() == ["kept"]
+
+        for i in range(256):
+            subject = f"archived-{i}"
+            inbox.deliver(subject)
+            assert await poll() == [subject]
+            inbox.remove(subject)
+
+        assert len(bot._processed_uids) < 256
+        inbox.messages[0]["seen"] = False
+        assert await poll() == []
+        inbox.deliver("new")
+        assert await poll() == ["new"]
+
+    async def test_uidvalidity_change_discards_prior_generation(self, inbox, poll, bot):
+        inbox.deliver("old")
+        assert await poll() == ["old"]
+
+        inbox.remove("old")
+        inbox.uid_validity = b"2"
+        inbox.next_uid = 1
+        inbox.deliver("new")
+        assert await poll() == ["new"]
+        assert len(bot._processed_uids) == 1
+
+    async def test_failed_prune_keeps_deduplication_and_still_polls(self, inbox, poll):
+        inbox.deliver("kept")
+        assert await poll() == ["kept"]
+        for subject in ("archived-one", "archived-two", "archived-three", "archived-four"):
+            inbox.deliver(subject)
+            assert await poll() == [subject]
+            inbox.remove(subject)
+
+        inbox.messages[0]["seen"] = False
+        inbox.deliver("new")
+        original_search = inbox._search
+
+        def search(by_uid, criteria="UNSEEN"):
+            if criteria == "ALL":
+                return "NO", [None]
+            return original_search(by_uid, criteria)
+
+        with (
+            patch("praisonai_bot.bots.email._MIN_UIDS_BEFORE_PRUNE", 1),
+            patch.object(inbox, "_search", side_effect=search) as search_mock,
+        ):
+            assert await poll() == ["new"]
+        search_mock.assert_any_call(by_uid=True, criteria="ALL")

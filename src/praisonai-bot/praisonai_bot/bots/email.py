@@ -43,6 +43,8 @@ from ._outbound_resilience import OutboundResilienceMixin
 
 logger = logging.getLogger(__name__)
 
+_MIN_UIDS_BEFORE_PRUNE = 128
+
 
 class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Email bot runtime for PraisonAI agents.
@@ -122,7 +124,8 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         self._message_handlers: List[Callable] = []
         self._command_handlers: Dict[str, Callable] = {}
         self._started_at: Optional[float] = None
-        self._processed_uids: set = set()  # (UIDVALIDITY, UID) of processed emails
+        self._processed_uid_validity: Optional[bytes] = None
+        self._processed_uids: set[bytes] = set()
         
         # Use helper to build session manager
         from ._session import build_session_manager
@@ -245,9 +248,25 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 None,
                 lambda: imap.login(self._email_address, self._token)
             )
-            await loop.run_in_executor(None, lambda: imap.select("INBOX"))
-            
+            status, message_count = await loop.run_in_executor(None, lambda: imap.select("INBOX"))
+            if status != "OK":
+                raise imaplib.IMAP4.error("Could not select INBOX")
+
             _, uid_validity = imap.response("UIDVALIDITY")
+            generation = uid_validity[0]
+            if generation is not None and generation != self._processed_uid_validity:
+                self._processed_uids.clear()
+                self._processed_uid_validity = generation
+
+            # Only expunged UIDs are safe to forget. Keep deduplication for
+            # retained mail that a user may mark unread after it was handled.
+            inbox_size = int(message_count[0] or 0)
+            if len(self._processed_uids) > max(_MIN_UIDS_BEFORE_PRUNE, 2 * inbox_size):
+                status, active_uids = await loop.run_in_executor(
+                    None, lambda: imap.uid("SEARCH", None, "ALL")
+                )
+                if status == "OK" and active_uids and active_uids[0] is not None:
+                    self._processed_uids.intersection_update(active_uids[0].split())
 
             # Search for unread emails. Use UIDs: sequence numbers shift down when
             # an older email leaves the inbox, so a new email could get the number
@@ -262,8 +281,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     break
                 
                 uid = num.decode()
-                processed_key = (uid_validity[0], uid)
-                if processed_key in self._processed_uids:
+                if num in self._processed_uids:
                     continue
                 
                 try:
@@ -281,7 +299,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     # Check for auto-reply headers
                     if self._is_auto_reply(email_message):
                         logger.debug(f"Skipping auto-reply email: {uid}")
-                        self._processed_uids.add(processed_key)
+                        self._processed_uids.add(num)
                         continue
                     
                     # Parse sender
@@ -291,7 +309,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     # Check for blocked senders
                     if self._is_blocked_sender(sender_email):
                         logger.debug(f"Skipping blocked sender: {sender_email}")
-                        self._processed_uids.add(processed_key)
+                        self._processed_uids.add(num)
                         continue
                     
                     # Extract body
@@ -326,7 +344,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         },
                     )
                     
-                    self._processed_uids.add(processed_key)
+                    self._processed_uids.add(num)
                     
                     # Process message
                     await self._handle_message(bot_message)
