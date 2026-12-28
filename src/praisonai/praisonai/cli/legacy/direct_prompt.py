@@ -36,6 +36,41 @@ def _sdk_default_model() -> str:
     return DEFAULT_MODEL
 
 
+_LEGACY_JSON_PROVIDER_BLOCKS = frozenset({
+    "content_filtered",
+    "refused",
+    "length_truncated",
+})
+
+
+def _legacy_json_terminal_status(agent, output_text, run_result) -> str:
+    """Map agent/run outcome to legacy ``--output json`` status (align with ``run -o json``)."""
+    if run_result is not None and getattr(run_result, "success", None) is False:
+        completion = getattr(run_result, "completion_reason", None) or ""
+        if completion in ("max_iterations", "max_iter"):
+            return "truncated"
+        return "failed"
+    try:
+        stop = getattr(agent, "last_stop_reason", None)
+    except Exception:
+        stop = None
+    if stop == "max_steps":
+        return "truncated"
+    if stop in _LEGACY_JSON_PROVIDER_BLOCKS:
+        return stop
+    if not output_text or not str(output_text).strip():
+        return "failed"
+    return "ok"
+
+
+def _legacy_json_error_text(exc: BaseException) -> str:
+    try:
+        from praisonaiagents.secrets import redact_outbound
+        return redact_outbound(str(exc))
+    except Exception:
+        return str(exc)
+
+
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
     """
     Rewrite query using QueryRewriterAgent.
@@ -1193,23 +1228,6 @@ def handle_direct_prompt(self, prompt):
                 # --output json: JSON envelope output (align with modern ``run -o json``)
                 import json as json_mod
 
-                def _json_terminal_status(output_text):
-                    if not output_text:
-                        return "failed"
-                    try:
-                        reason = getattr(agent, "last_stop_reason", None)
-                    except Exception:
-                        reason = None
-                    if reason == "max_steps":
-                        return "truncated"
-                    if reason in (
-                        "content_filtered",
-                        "refused",
-                        "length_truncated",
-                    ):
-                        return reason
-                    return "ok"
-
                 start_time = time.time()
                 result = None
                 try:
@@ -1220,7 +1238,7 @@ def handle_direct_prompt(self, prompt):
                     envelope = {
                         "result": None,
                         "status": "failed",
-                        "error": str(exc),
+                        "error": _legacy_json_error_text(exc),
                         "model": agent_config.get("llm"),
                         "duration_ms": round((time.time() - start_time) * 1000),
                     }
@@ -1234,7 +1252,7 @@ def handle_direct_prompt(self, prompt):
                 else:
                     output_text = str(result) if result is not None else None
 
-                status = _json_terminal_status(output_text)
+                status = _legacy_json_terminal_status(agent, output_text, result)
 
                 envelope = {
                     "result": output_text,
@@ -1246,6 +1264,12 @@ def handle_direct_prompt(self, prompt):
                     envelope["completion_reason"] = result.completion_reason
                 if hasattr(result, "iterations"):
                     envelope["iterations"] = result.iterations
+                try:
+                    stop = getattr(agent, "last_stop_reason", None)
+                    if stop:
+                        envelope["stop_reason"] = stop
+                except Exception:
+                    pass
                 print(json_mod.dumps(envelope, separators=(",", ":")))
                 if status == "failed":
                     sys.exit(1)
