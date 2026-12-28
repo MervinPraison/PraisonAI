@@ -334,7 +334,9 @@ def _save_output(self, prompt: str, result: str):
         f.write(f"# Prompt\n\n{prompt}\n\n")
         f.write(f"# Output\n\n{result}\n")
     
-    print(f"[green]✅ Output saved to: {filepath}[/green]")
+    mode = self._resolve_display_mode()
+    if mode != "jsonl":
+        print(f"[green]✅ Output saved to: {filepath}[/green]", file=sys.stderr if mode == "json" else None)
 
 def _run_direct_prompt_via_adapter(self, prompt):
     """Run a one-shot direct prompt through the FrameworkAdapterRegistry.
@@ -1176,15 +1178,14 @@ def handle_direct_prompt(self, prompt):
                 jsonl.on_complete(reason=reason or 'complete', iterations=iters,
                                  duration_ms=(time.time() - start_time) * 1000)
                 
-                # Print result to stdout
+                # Keep the literal answer on stdout and JSONL events on stderr.
                 if hasattr(result, 'output') and result.output:
-                    print(result.output)
+                    sys.stdout.write(f"{result.output}\n")
                 elif isinstance(result, str):
-                    print(result)
+                    sys.stdout.write(result + "\n")
             
             elif display_mode == 'json':
                 # --output json: JSON envelope output
-                import json as json_mod
                 start_time = time.time()
                 if hasattr(agent, 'start'):
                     result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
@@ -1201,7 +1202,7 @@ def handle_direct_prompt(self, prompt):
                     envelope['completion_reason'] = result.completion_reason
                 if hasattr(result, 'iterations'):
                     envelope['iterations'] = result.iterations
-                print(json_mod.dumps(envelope, indent=2))
+                sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart
