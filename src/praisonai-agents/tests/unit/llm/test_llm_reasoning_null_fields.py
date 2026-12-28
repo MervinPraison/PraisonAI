@@ -17,6 +17,11 @@ def _stub_litellm(monkeypatch):
     monkeypatch.setattr(LLM, "_litellm_module", stub)
     monkeypatch.setattr(LLM, "_litellm_configured", False)
     monkeypatch.setattr(LLM, "_logging_configured", True)
+    yield
+    # The stub isn't a module, so find_spec("litellm") fails while it is in
+    # sys.modules and the cached bundled model data is empty: drop it.
+    from praisonaiagents.context import budgeter
+    budgeter._bundled_model_cost.cache_clear()
 
 
 def _make_response(content: str, provider_specific_fields=None, usage=None):
