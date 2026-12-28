@@ -891,7 +891,7 @@ class PraisonAI:
             # non-OpenAI key for an OpenAI-default model) gets a raw stack trace
             # instead of clear, actionable guidance.
             import praisonai_code.cli.main as _cli_main
-            preflight = _cli_main._provider_preflight_message()
+            preflight = _cli_main._provider_preflight_message(model=getattr(args, "model", None))
             if preflight:
                 print(preflight)
                 return preflight
