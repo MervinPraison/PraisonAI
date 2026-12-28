@@ -97,14 +97,21 @@ def test_get_response_preserves_text_and_blocked_outcomes(
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_recognized_provider_block_can_omit_choices(_stub_litellm, use_async):
+@pytest.mark.parametrize("reasoning_steps", [False, True])
+@pytest.mark.parametrize("return_token_usage", [False, True])
+def test_recognized_provider_block_can_omit_choices(
+    _stub_litellm, use_async, reasoning_steps, return_token_usage,
+):
     llm = LLM(model="gemini/gemini-2.0-flash", verbose=False)
     response = {
         "choices": [],
         "status": "incomplete",
         "incomplete_details": {"reason": "content_filter"},
     }
-    options = {"prompt": "hello", "tools": [_dummy_tool], "stream": False, "verbose": False}
+    options = {
+        "prompt": "hello", "tools": [_dummy_tool], "stream": False, "verbose": False,
+        "reasoning_steps": reasoning_steps, "return_token_usage": return_token_usage,
+    }
     if use_async:
         llm._acompletion_with_retry = AsyncMock(return_value=response)
         result = asyncio.run(llm.get_response_async(**options))
@@ -112,7 +119,7 @@ def test_recognized_provider_block_can_omit_choices(_stub_litellm, use_async):
         llm._completion_with_retry = MagicMock(return_value=response)
         result = llm.get_response(**options)
 
-    assert result == ""
+    assert (result[0] if return_token_usage else result) == ""
     assert llm._last_stop_reason == "content_filtered"
 
 

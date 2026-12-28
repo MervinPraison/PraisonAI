@@ -4588,7 +4588,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         )
                         message = self._first_choice_message(resp)
                         reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
-                        response_text = _field(message, "content")
+                        response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
                         
@@ -7074,7 +7074,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _final_llm_response = resp
                     message = self._first_choice_message(resp)
                     reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
-                    response_text = _field(message, "content")
+                    response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
