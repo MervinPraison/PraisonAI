@@ -403,7 +403,7 @@ def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
             self.args = None
 
         def handle_direct_prompt(self, prompt):
-            return "done"
+            raise AssertionError("append-system-prompt must stay in-process")
 
     import sys
     import types
@@ -411,16 +411,12 @@ def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
     fake_main = types.ModuleType("praisonai_code.cli.main")
     fake_main.PraisonAI = _FakePraisonAI
     monkeypatch.setitem(sys.modules, "praisonai_code.cli.main", fake_main)
-    # This test asserts routing (no warm-runtime forwarding), not the standalone
-    # render path; pretend the wrapper is installed so the text run delegates to
-    # the fake handle_direct_prompt instead of the real in-process Agent.
+    # Pretend the wrapper is installed so a plain text run would delegate; with
+    # ``--append-system-prompt`` it must still render in-process (#3743).
     monkeypatch.setattr(
         "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
     )
 
-    # Since #5644 a standalone text run renders in-process, so the sink here is
-    # the real praisonaiagents Agent — stub it to keep the test hermetic. The
-    # subject stays the warm-runtime bypass, not the render path.
     class _FakeAgent:
         def __init__(self, *a, **k):
             pass
@@ -429,6 +425,10 @@ def test_append_system_prompt_bypasses_warm_runtime(monkeypatch):
             return "done"
 
     monkeypatch.setattr("praisonaiagents.Agent", _FakeAgent)
+    monkeypatch.setattr(
+        "praisonaiagents.agent.chat_mixin.chat_or_raise_if_cut",
+        lambda agent, prompt, _method="start": agent.start(prompt),
+    )
 
     run_cmd._run_prompt(
         "refactor this",

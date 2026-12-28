@@ -3149,6 +3149,7 @@ def _run_prompt(
         if (
             output_mode in _IN_PROCESS_OUTPUT_MODES
             or durable
+            or append_system_prompt
             or _text_run_renders_in_process(output_mode, image=image)
         ) and not image:
             from praisonaiagents import Agent
@@ -3383,17 +3384,34 @@ def _run_prompt(
         # existing users see no change.
         result = praison.handle_direct_prompt(prompt)
 
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name,
+            model,
+            output,
+            suppress_info=_json_stdout or getattr(output, "is_quiet", False),
+        )
         succeeded = _run_succeeded(result)
         if not succeeded:
-            _report_run_failure(output)
+            # ``handle_direct_prompt`` already prints a JSON envelope on failure
+            # when ``display_mode == 'json'``; don't add a second human/Rich layer.
+            try:
+                _wrapper_display = praison._resolve_display_mode()
+            except Exception:
+                _wrapper_display = None
+            if _wrapper_display == "json":
+                raise typer.Exit(1)
+            _suppress_failure_human = _json_stdout or getattr(
+                output, "is_quiet", False
+            ) or _wrapper_display in ("quiet", "silent", "jsonl")
+            _report_run_failure(output, suppress_human=_suppress_failure_human)
         output.emit_result(
             message="Prompt completed",
             data={"result": str(result) if result else None}
         )
 
-        if result and not output.is_json_mode:
-            print(result)
+        # ``handle_direct_prompt`` owns stdout for every display mode it handles
+        # (quiet, editor, status, json, …). Re-printing here duplicated answers
+        # on wrapper-installed ``praisonai run`` text paths (issue #5644).
     
     except typer.Exit:
         raise
