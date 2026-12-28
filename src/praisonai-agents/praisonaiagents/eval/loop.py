@@ -168,14 +168,12 @@ class EvaluationLoop:
         from ..agent.chat_mixin import _achat_or_raise, _chat_or_raise
 
         # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
-        name = "achat"
-        method = getattr(self.agent, name, None)
+        method = getattr(self.agent, "achat", None)
         declared = inspect.getattr_static(self.agent, "achat", None)
         if not callable(method) or (declared is None and not inspect.iscoroutinefunction(method)):
-            name = "chat_async"
-            method = getattr(self.agent, name, None)
+            method = getattr(self.agent, "chat_async", None)
         if callable(method):
-            return str(await _achat_or_raise(self.agent, prompt, _method=name))
+            return str(await _achat_or_raise(self.agent, prompt, _method=method))
         return str(await asyncio.to_thread(_chat_or_raise, self.agent, prompt))
     
     def _record(

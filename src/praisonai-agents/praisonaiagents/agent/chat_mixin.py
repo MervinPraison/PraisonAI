@@ -170,7 +170,8 @@ def _chat_or_raise(agent, *args, _method="chat", **kwargs):
 async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
     """Async twin of :func:`_chat_or_raise`."""
     with _record_turns() as turns:
-        return _raise_if_failed(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+        method = getattr(agent, _method) if isinstance(_method, str) else _method
+        return _raise_if_failed(turns, agent, await method(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
