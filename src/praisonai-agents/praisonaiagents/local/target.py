@@ -137,15 +137,14 @@ def parse_spec(spec):
     if "://" in text:
         url, _, fragment = text.partition("#")
         return None, url.rstrip("/"), (fragment or None)
-    if "/" in text:
-        head, _, tail = text.partition("/")
-        try:
-            return LocalEngine(head.lower()), None, (tail or None)
-        except ValueError:
-            pass
+    head, _, tail = text.partition("/")
+    try:
+        return LocalEngine(head.lower()), None, (tail or None)
+    except ValueError:
+        pass
     raise InvalidLocalSpecError(
         f"Cannot parse local spec {spec!r}. Expected None, 'local', "
-        f"'<engine>/<model>', a base URL, or '<url>#<model>'."
+        f"'<engine>', '<engine>/<model>', a base URL, or '<url>#<model>'."
     )
 
 
