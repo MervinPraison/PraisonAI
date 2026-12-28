@@ -86,6 +86,25 @@ def shared_port_transport(monkeypatch):
     return make_transport
 
 
+
+@pytest.mark.parametrize("spec", ["vllm", "vllm/tiny"])
+def test_named_non_ollama_engine_ignores_ollama_host(spec, shared_port_transport, monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+    responses = shared_port_transport(HttpReply(200, b'{"version": "0.12.0"}'))
+    requested_urls = []
+
+    def transport(method, url, body, timeout):
+        requested_urls.append(url)
+        return responses(method, url, body, timeout)
+
+    target = resolve(spec, refresh=True, transport=transport)
+
+    assert target.engine == LocalEngine.VLLM
+    assert target.model_id == "tiny"
+    assert requested_urls
+    assert all(url.startswith("http://127.0.0.1:8000/") for url in requested_urls)
+
+
 def test_automatic_discovery_rejects_a_different_engine_on_the_same_port(shared_port_transport):
     transport = shared_port_transport(HttpReply(200, b'{"version": "0.12.0"}'), health_status=200)
 

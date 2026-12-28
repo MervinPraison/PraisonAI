@@ -1,12 +1,12 @@
 """Resolution precedence and the process-local cache.
 
-Precedence: spec > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST >
-OPENAI_BASE_URL/OPENAI_API_BASE (only when local) > probe-table scan.
+Precedence: explicit URL > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST (when
+Ollama or no engine is requested) > local OpenAI base URL > probe-table scan.
 
-The first three are authoritative: if one names a server that does not answer
-this raises, rather than silently talking to a different one. Silently using a
-server the caller did not name is the failure mode this package exists to
-prevent.
+Explicit URLs, PRAISONAI_LOCAL_BASE_URL and applicable OLLAMA_HOST values are
+authoritative. If the named server does not answer, resolution raises. A probe
+that finds only a generic OpenAI-compatible server can resolve a model but may
+report UNKNOWN when it cannot establish the requested engine's identity.
 """
 
 from __future__ import annotations
@@ -141,11 +141,10 @@ _ERRORS = {c.__name__: c for c in (
 def resolve(spec=None, *, timeout=None, refresh=False, transport=None) -> LocalTarget:
     """Resolve the local model server and model this machine should use.
 
-    Precedence: spec > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST >
-    OPENAI_BASE_URL/OPENAI_API_BASE (only when local) > probe-table scan.
-
-    The first three are authoritative: if one names a server that does not
-    answer, this raises rather than silently talking to a different one.
+    An explicit URL, PRAISONAI_LOCAL_BASE_URL or an applicable OLLAMA_HOST
+    names an authoritative server. An engine request other than Ollama ignores
+    OLLAMA_HOST. A generic model listing can resolve to LocalEngine.UNKNOWN
+    when the probe cannot identify the engine.
     """
     total = _float_env(ENV_TIMEOUT, 1.5) if timeout is None else float(timeout)
     total = min(max(total, 0.05), 30.0)
@@ -269,10 +268,10 @@ def _resolve_uncached(spec, per_request, total, transport):
         return _finish(found, m, ev, per_request, transport, Evidence.ENV)
 
     ollama_host = os.environ.get("OLLAMA_HOST")
-    if ollama_host:
+    if ollama_host and engine in (None, LocalEngine.OLLAMA):
         url = parse_ollama_host(ollama_host)
         if url:
-            found, m, ev = _authoritative(url, engine or LocalEngine.OLLAMA, "OLLAMA_HOST",
+            found, m, ev = _authoritative(url, LocalEngine.OLLAMA, "OLLAMA_HOST",
                                           per_request, transport, spec_model, model_evidence)
             return _finish(found, m, ev, per_request, transport, Evidence.ENV)
 
