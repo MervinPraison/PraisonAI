@@ -143,10 +143,10 @@ class MediaSupervisor:
         return str(os.environ.get("OPENAI_API_KEY") or "").strip()
 
     def _yir_key(self) -> str:
-        return self._inherited_yir_key or _dotenv_key("YIR_API_KEY")
+        return self._inherited_yir_key or _dotenv().get("YIR_API_KEY", "")
 
     def _loopling_key(self) -> str:
-        return self._inherited_loopling_key or _dotenv_key("LOOPLING_API_KEY")
+        return self._inherited_loopling_key or _dotenv().get("LOOPLING_API_KEY", "")
 
     def generate_image(
         self,
@@ -445,8 +445,6 @@ class MediaSupervisor:
                 "Install with: pip install 'praisonaiagents[llm]'"
             ) from exc
 
-        file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        local_path = self.out / "videos" / f"{file_id}.mp4"
         sign_in = vertex_sign_in()
         try:
             agent = VideoAgent(llm=model, verbose=False)
@@ -454,36 +452,14 @@ class MediaSupervisor:
             # job can only be read with the sign-in that created it.
             video_id = agent.generate(prompt, **sign_in).id
             status = agent.wait_for_completion(video_id, **sign_in).status
-            clip = agent.content(video_id, **sign_in) if status == "completed" else b""
+            if status != "completed":
+                raise RuntimeError(f"Video generation did not complete (status: {status})")
+            clip = agent.content(video_id, **sign_in)
+            if not clip:
+                raise RuntimeError("Video generation reported success but sent no file")
+            return self._save_video(clip, model=model, prompt=prompt, job_id=video_id)
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(str(exc)) from exc
-
-        if status != "completed":
-            raise RuntimeError(
-                f"Video generation did not complete (status: {status})"
-            )
-        if not clip:
-            raise RuntimeError("Video generation reported success but sent no file")
-        local_path.write_bytes(clip)
-
-        # SDK providers return no hosted URL, so the file is the only artifact.
-        # Mirror generate_image()'s data_url so the Video tab can preview it in
-        # place -- without this the UI (which reveals the player only on a url)
-        # showed a "saved" toast and nothing to watch. Reusing the existing
-        # base64 pattern keeps this lightweight: no new route or job store.
-        data_url = (
-            "data:video/mp4;base64,"
-            + base64.b64encode(clip).decode()
-        )
-
-        return {
-            "id": file_id,
-            "path": str(local_path),
-            "url": None,
-            "data_url": data_url,
-            "model": model,
-            "prompt": prompt,
-        }
 
     def _generate_video_yir(self, prompt: str, *, model: str) -> dict:
         job_id, raw = self._yir_media("videos", model, prompt, {}, wait=900, timeout=300)
@@ -587,7 +563,7 @@ class MediaSupervisor:
             with contextlib.suppress(OSError):  # the write's own error counts
                 part.unlink(missing_ok=True)
             raise
-        # Like the SDK path: the app CSP blocks remote media, so preview from a data URL.
+        # The app CSP blocks remote media, so the tab previews the clip from a data URL.
         data_url = "data:video/mp4;base64," + base64.b64encode(raw).decode()
         return {"id": file_id, "path": str(local_path), "url": None, "data_url": data_url,
                 "model": model, "prompt": prompt, "provider_job_id": job_id}
@@ -655,26 +631,22 @@ class MediaSupervisor:
         return out
 
 
-def _dotenv_key(name: str) -> str:
-    """Read the current Desktop dotenv value without changing process state."""
+def _dotenv() -> dict[str, str]:
+    """Read the current Desktop dotenv file without changing process state."""
     try:
         lines = (pathlib.Path.home() / ".praisonai" / ".env").read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError, RuntimeError):  # RuntimeError: no home directory
-        return ""
-    key = ""
-    for line in lines:
-        k, sep, value = line.strip().partition("=")
-        if sep and k.strip() == name:
-            key = value.strip().strip('"').strip("'")
-    return key
+        return {}
+    pairs = (line.strip().partition("=") for line in lines)
+    return {key.strip(): value.strip().strip('"').strip("'") for key, sep, value in pairs if sep}
 
 
-def _first_key(*names: str) -> str:
+def _first_key(*names: str, dotenv: dict[str, str] | None = None) -> str:
     """The first of these keys set in ~/.praisonai/.env, else in the engine
     environment. The file wins, as it does in bots.load_dotenv_file()."""
-    for read in (_dotenv_key, os.environ.get):
+    for source in (_dotenv() if dotenv is None else dotenv, os.environ):
         for name in names:
-            if value := read(name):
+            if value := source.get(name):
                 return value
     return ""
 
@@ -682,7 +654,8 @@ def _first_key(*names: str) -> str:
 def vertex_sign_in() -> dict[str, str]:
     """Vertex AI's variables as LiteLLM's request options, for every call of a
     job. The process environment would be shared by all running jobs."""
-    credentials, project = map(_first_key, VERTEX_ENV)
+    dotenv = _dotenv()  # one reading, so that both values belong together
+    credentials, project = (_first_key(name, dotenv=dotenv) for name in VERTEX_ENV)
     options = {"vertex_credentials": credentials, "vertex_project": project}
     return {name: value for name, value in options.items() if value}
 

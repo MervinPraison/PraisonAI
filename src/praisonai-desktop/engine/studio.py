@@ -117,6 +117,7 @@ class StudioJob:
     asset_ids: List[str] = field(default_factory=list)
     image_quality: Optional[str] = None
     image_size: Optional[str] = None
+    sign_in: Dict[str, str] = field(default_factory=dict)
     created_at: float = field(default_factory=_now)
     finished_at: Optional[float] = None
 
@@ -209,6 +210,7 @@ def _generate_video_litellm(
     prompt: str,
     seconds: str,
     ref_path: Optional[str] = None,
+    sign_in: Optional[Dict[str, str]] = None,
     poll_interval: int = 10,
     max_wait: int = 600,
 ) -> bytes:
@@ -218,7 +220,7 @@ def _generate_video_litellm(
     except ImportError as exc:
         raise RuntimeError("litellm video support is required for studio video") from exc
 
-    sign_in = vertex_sign_in() if model.startswith("vertex_ai/") else {}
+    sign_in = sign_in or {}
     params: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,
@@ -408,6 +410,8 @@ class StudioManager:
             raise ValueError("model and prompt are required")
         n_variants = max(1, min(int(n_variants), 4))
         self._load_project(project_id)  # validate exists
+        # Read here: a job can wait for a slot while the settings change.
+        sign_in = vertex_sign_in() if model.strip().startswith("vertex_ai/") else {}
 
         jobs: List[StudioJob] = []
         for _ in range(n_variants):
@@ -420,6 +424,7 @@ class StudioManager:
                 prompt=prompt.strip(),
                 image_quality=image_quality,
                 image_size=image_size,
+                sign_in=sign_in,
             )
             with self._lock:
                 self._jobs[jid] = job
@@ -480,6 +485,7 @@ class StudioManager:
             job.prompt,
             str(seconds),
             ref_path=ref_path,
+            sign_in=job.sign_in,
         )
 
         aid = _new_id("asset")

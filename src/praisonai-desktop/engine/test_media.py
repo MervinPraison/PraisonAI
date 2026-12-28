@@ -27,7 +27,7 @@ class MediaSupervisorTests(unittest.TestCase):
         home = patch("pathlib.Path.home", return_value=self.home)
         home.start()
         self.addCleanup(home.stop)
-        self.sup = media.MediaSupervisor(self.home)
+        self.sup = media.MediaSupervisor(self.home, inherited_yir_key="", inherited_loopling_key="")
 
     def _write_praison_env(self, *lines):
         env_file = self.home / ".praisonai" / ".env"
@@ -170,6 +170,32 @@ class MediaSupervisorTests(unittest.TestCase):
         )
         self.assertEqual(seen, [first] * 3 + [second] * 3)
 
+    def test_vertex_sign_in_takes_both_values_from_one_reading(self):
+        versions = [
+            f"# Google\nGOOGLE_APPLICATION_CREDENTIALS=\"/keys/{name}.json\"\nVERTEXAI_PROJECT = '{name}'\n"
+            for name in ("first", "second")
+        ]
+        with patch("pathlib.Path.read_text", side_effect=versions):
+            self.assertEqual(
+                media.vertex_sign_in(),
+                {"vertex_credentials": "/keys/first.json", "vertex_project": "first"},
+            )
+
+    def test_vertex_clip_that_is_empty_or_cannot_be_saved_is_reported(self):
+        full = OSError(28, "No space left on device")
+        for clip, write, message in ((b"", None, "sent no file"), (b"mp4", full, "No space left on device")):
+            agent = SimpleNamespace(
+                generate=lambda prompt, **options: SimpleNamespace(id="video_1"),
+                wait_for_completion=lambda video_id, **options: SimpleNamespace(status="completed"),
+                content=lambda video_id, clip=clip, **options: clip,
+            )
+            fake_sdk = SimpleNamespace(VideoAgent=lambda agent=agent, **options: agent)
+            with self.subTest(message), patch.dict(sys.modules, {"praisonaiagents": fake_sdk}), \
+                    patch("pathlib.Path.write_bytes", side_effect=write), \
+                    self.assertRaisesRegex(RuntimeError, message):
+                self.sup.generate_video("a cat", settings={}, model="vertex_ai/veo-3.1-generate-001")
+        self.assertEqual(self.sup.list_recent("video"), [])
+
     def test_vertex_sign_in_falls_back_to_the_engine_environment(self):
         with patch.dict(os.environ, {"VERTEXAI_PROJECT": "from-the-shell"}, clear=True):
             self.assertEqual(media.vertex_sign_in(), {"vertex_project": "from-the-shell"})
@@ -263,7 +289,7 @@ class MediaSupervisorTests(unittest.TestCase):
         saved = sys.modules.get("praisonaiagents")
         sys.modules["praisonaiagents"] = fake_mod
         try:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "status: failed"):
                 self.sup.generate_video(
                     "a cat", settings={}, model="vertex_ai/veo-3.1-fast-generate-001"
                 )

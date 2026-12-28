@@ -41,7 +41,8 @@ class BuildImageKwargsTests(unittest.TestCase):
 
 
 class VertexSetupTests(unittest.TestCase):
-    def test_vertex_video_uses_praison_env(self):
+    def test_vertex_job_keeps_the_sign_in_it_was_asked_for_with(self):
+        """Read from ~/.praisonai/.env at the request, also when it waits for a slot."""
         seen = []
 
         def call(answer):
@@ -59,18 +60,26 @@ class VertexSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".praisonai" / ".env"
             env_file.parent.mkdir()
-            env_file.write_text(
-                "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json\nVERTEXAI_PROJECT=demo\n",
-                encoding="utf-8",
-            )
+            line = "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json\nVERTEXAI_PROJECT={}\n"
+            env_file.write_text(line.format("first"), encoding="utf-8")
+            mgr = studio.StudioManager(Path(tmp))
+            mgr._active = studio.MAX_CONCURRENT_JOBS
             with mock.patch.dict(sys.modules, fakes), \
                     mock.patch.dict(os.environ, {}, clear=True), \
                     mock.patch("pathlib.Path.home", return_value=Path(tmp)):
-                clip = studio._generate_video_litellm(
-                    "vertex_ai/veo-3.1-generate-001", "a cat", "8"
+                (job,) = mgr.start_generate(
+                    mgr.create_project("Veo")["id"],
+                    kind="video", model="vertex_ai/veo-3.1-generate-001", prompt="a cat",
                 )
-        self.assertEqual(clip, b"mp4")
-        self.assertEqual(seen, [["/keys/google.json", "demo"]] * 3)
+                env_file.write_text(line.format("second"), encoding="utf-8")
+                self.assertEqual((job.status, seen), ("queued", []))
+                mgr._release_slot()
+                deadline = time.monotonic() + 10
+                while job.finished_at is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+        self.assertEqual((job.status, job.error), ("completed", None))
+        self.assertEqual(seen, [["/keys/google.json", "first"]] * 3)
+        self.assertNotIn("/keys/google.json", json.dumps(job.summary()))
 
 
 class StudioProjectTests(unittest.TestCase):
