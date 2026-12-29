@@ -241,3 +241,284 @@ def test_snapshot_prefers_the_native_cursor_when_both_are_present():
 
     live = GatewayEvent(type=EventType.MESSAGE, data={"seq": 7, "cursor": 7})
     assert projection.apply(live).has_transport_gap
+
+
+# --- Native final response frames (Issue #8677) ---------------------------
+
+
+def test_native_final_reaches_projected_entries():
+    """Issue #8677 repro: a native final response with contiguous cursors."""
+    projection = SessionProjection()
+    frame = {
+        "type": "response",
+        "status": "final",
+        "content": "answer",
+        "session_id": "s",
+        "request_id": "q",
+        "cursor": 1,
+        "seq": 1,
+        "outcome": {"status": "ok"},
+    }
+    state = projection.apply(GatewayEvent(type="response", data=frame))
+    assert not state.has_transport_gap
+    assert [m.content for m in state.entries] == ["answer"]
+
+
+def test_native_final_ignores_intermediate_acknowledgements():
+    projection = SessionProjection()
+    projection.apply(
+        GatewayEvent(
+            type="response",
+            data={"type": "response", "status": "accepted", "cursor": 1, "seq": 1},
+        )
+    )
+    projection.apply(
+        GatewayEvent(
+            type="response",
+            data={"type": "response", "status": "duplicate", "cursor": 2, "seq": 2},
+        )
+    )
+    state = projection.apply(
+        GatewayEvent(
+            type="response",
+            data={
+                "type": "response",
+                "status": "final",
+                "content": "answer",
+                "session_id": "s",
+                "cursor": 3,
+                "seq": 3,
+            },
+        )
+    )
+    assert not state.has_transport_gap
+    assert [m.content for m in state.entries] == ["answer"]
+
+
+def test_native_final_replay_and_snapshot_stay_single_entry():
+    """A live final response, its replay and the stored row render once."""
+    projection = SessionProjection()
+    frame = {
+        "type": "response",
+        "status": "final",
+        "content": "answer",
+        "sender_id": "a1",
+        "session_id": "s",
+        "request_id": "q",
+        "message_id": "final-1",
+        "cursor": 1,
+        "seq": 11,
+        "outcome": {"status": "ok"},
+    }
+    projection.apply(GatewayEvent(type="response", data=frame))
+    replay = projection.apply(GatewayEvent(type="response", data=frame, sequence=12))
+    assert not replay.has_transport_gap
+    assert [m.message_id for m in replay.entries] == ["final-1"]
+
+    snapshot = projection.apply_snapshot(
+        {
+            "messages": [
+                {
+                    "content": "answer",
+                    "sender_id": "a1",
+                    "session_id": "s",
+                    "message_id": "final-1",
+                    "metadata": {"request_id": "q"},
+                }
+            ],
+            "event_cursor": 1,
+            "sequence": 12,
+        }
+    )
+    assert not snapshot.has_transport_gap
+    assert [m.content for m in snapshot.entries] == ["answer"]
+    assert [m.message_id for m in snapshot.entries] == ["final-1"]
+
+
+def test_native_final_without_message_id_converges_on_snapshot():
+    """Legacy final frames without message_id converge on the stored row."""
+    projection = SessionProjection()
+    projection.apply(
+        GatewayEvent(
+            type="response",
+            data={
+                "type": "response",
+                "status": "final",
+                "content": "answer",
+                "session_id": "s",
+                "request_id": "q",
+                "cursor": 1,
+                "seq": 1,
+            },
+        )
+    )
+    state = projection.apply_snapshot(
+        {
+            "messages": [
+                {
+                    "content": "answer",
+                    "sender_id": "a1",
+                    "session_id": "s",
+                    "message_id": "stored-1",
+                    "metadata": {"request_id": "q"},
+                }
+            ],
+            "event_cursor": 1,
+            "seq": 1,
+        }
+    )
+    assert [m.content for m in state.entries] == ["answer"]
+    assert [m.message_id for m in state.entries] == ["stored-1"]
+
+
+def test_native_final_dedups_with_message_event_carrying_same_id():
+    projection = SessionProjection()
+    projection.apply(
+        GatewayEvent(
+            type="response",
+            data={
+                "type": "response",
+                "status": "final",
+                "content": "answer",
+                "session_id": "s",
+                "message_id": "final-1",
+                "cursor": 1,
+                "seq": 1,
+            },
+        )
+    )
+    state = projection.apply(_message_event(_msg("final-1", content="answer")))
+    assert [m.content for m in state.entries] == ["answer"]
+
+
+def test_native_final_does_not_replace_user_message_sharing_request_id():
+    """A user prompt and an assistant final share one request_id (#8677)."""
+    user = _msg("user-1", content="question", request_id="q", sender="client")
+    final = GatewayEvent(
+        type="response",
+        data={
+            "type": "response",
+            "status": "final",
+            "content": "answer",
+            "session_id": "s1",
+            "sender_id": "a1",
+            "request_id": "q",
+            "message_id": "final-1",
+            "cursor": 2,
+            "seq": 2,
+        },
+    )
+
+    projection = SessionProjection()
+    projection.apply(_message_event(user, request_id="q"))
+    state = projection.apply(final)
+    assert [(m.message_id, m.content) for m in state.entries] == [
+        ("user-1", "question"),
+        ("final-1", "answer"),
+    ]
+
+    # Reverse arrival order: a later user event must not erase the answer.
+    projection = SessionProjection()
+    projection.apply(final)
+    state = projection.apply(_message_event(user, request_id="q"))
+    assert [(m.message_id, m.content) for m in state.entries] == [
+        ("final-1", "answer"),
+        ("user-1", "question"),
+    ]
+
+    # Legacy final frames (no message_id) must also leave the prompt intact,
+    # whether they arrive before or after the user message.
+    legacy_final = GatewayEvent(
+        type="response",
+        data={
+            "status": "final",
+            "content": "answer",
+            "session_id": "s1",
+            "sender_id": "a1",
+            "request_id": "q",
+            "cursor": 2,
+            "seq": 2,
+        },
+    )
+    projection = SessionProjection()
+    projection.apply(_message_event(user, request_id="q"))
+    state = projection.apply(legacy_final)
+    assert [m.content for m in state.entries] == ["question", "answer"]
+
+    projection = SessionProjection()
+    projection.apply(legacy_final)
+    state = projection.apply(_message_event(user, request_id="q"))
+    assert [m.content for m in state.entries] == ["answer", "question"]
+
+
+def test_native_final_skips_ephemeral_errors_and_keeps_stored_failures():
+    projection = SessionProjection()
+    # No stored transcript row for a reservation failure or missing agent.
+    projection.apply(
+        GatewayEvent(
+            type="response",
+            data={
+                "status": "final",
+                "content": "Agent not available",
+                "outcome": {"status": "error"},
+                "session_id": "s",
+                "request_id": "q",
+                "cursor": 1,
+                "seq": 1,
+            },
+        )
+    )
+    assert projection.state.entries == ()
+    # A failed turn that did store a row carries its message_id.
+    state = projection.apply(
+        GatewayEvent(
+            type="response",
+            data={
+                "status": "final",
+                "content": "Error: boom",
+                "outcome": {"status": "error"},
+                "session_id": "s",
+                "request_id": "q",
+                "message_id": "final-error",
+                "cursor": 2,
+                "seq": 2,
+            },
+        )
+    )
+    assert [m.content for m in state.entries] == ["Error: boom"]
+    assert [m.message_id for m in state.entries] == ["final-error"]
+
+
+def test_replayed_native_final_preserves_stored_fields():
+    projection = SessionProjection()
+    projection.apply_snapshot({
+        "messages": [{
+            "message_id": "reply-1",
+            "content": "answer",
+            "sender_id": "assistant-1",
+            "session_id": "s",
+            "timestamp": 100.0,
+            "reply_to": "prompt-1",
+            "metadata": {"stored": True},
+        }],
+    })
+    state = projection.apply(GatewayEvent(type="response", data={
+        "status": "final",
+        "content": "answer",
+        "message_id": "reply-1",
+        "request_id": "request-1",
+    }))
+    message, = state.entries
+    assert message.timestamp == 100.0
+    assert message.reply_to == "prompt-1"
+    assert message.sender_id == "assistant-1"
+    assert message.session_id == "s"
+    assert message.metadata == {"stored": True, "request_id": "request-1"}
+
+
+def test_native_final_replay_uses_event_identity_when_unkeyed():
+    projection = SessionProjection()
+    event = GatewayEvent(type="response", data={"status": "final", "content": "answer"})
+    projection.apply(event)
+    state = projection.apply(GatewayEvent.from_dict(event.to_dict()))
+    assert [message.content for message in state.entries] == ["answer"]

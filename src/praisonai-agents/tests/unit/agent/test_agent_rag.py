@@ -8,6 +8,21 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 
+@pytest.mark.parametrize("non_text_response", [None, {"error": "could not answer"}])
+def test_chat_with_context_preserves_non_text_response(non_text_response):
+    from praisonaiagents import Agent
+    from praisonaiagents.rag import Citation, ContextPack
+
+    agent = Agent(name="RAG agent", model="gpt-4o-mini", output="silent")
+    pack = ContextPack(
+        context="A passage",
+        citations=[Citation(id="1", source="guide", text="A passage")],
+    )
+
+    with patch.object(agent, "chat", return_value=non_text_response):
+        assert agent.chat_with_context("question", pack) is non_text_response
+
+
 class TestAgentRAGConfig:
     """Tests for Agent rag_config parameter."""
     

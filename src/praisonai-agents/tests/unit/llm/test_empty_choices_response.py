@@ -28,6 +28,11 @@ def _stub_litellm(monkeypatch):
     monkeypatch.setattr(LLM, "_litellm_module", fake)
     monkeypatch.setattr(LLM, "_litellm_configured", False)
     monkeypatch.setattr(LLM, "_logging_configured", True)
+    yield
+    # The stub has no __spec__, so find_spec("litellm") fails while it is in
+    # sys.modules and the cached bundled model data is empty: drop it.
+    from praisonaiagents.context import budgeter
+    budgeter._bundled_model_cost.cache_clear()
 
 
 @pytest.mark.parametrize("verbose", [False, True])

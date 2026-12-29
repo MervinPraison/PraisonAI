@@ -6741,11 +6741,18 @@ class WebSocketGateway:
                     session._inflight_unstarted = False
                     continue
 
+                # Issue #8677: carry the stored row's identity and request_id
+                # so live delivery, replay and snapshots reconcile as one row.
                 response_message = GatewayMessage(
                     content=response,
                     sender_id=session.agent_id,
                     session_id=session.session_id,
                     reply_to=session._turn_message_id,
+                    metadata=(
+                        {"request_id": turn_request_id}
+                        if turn_request_id is not None
+                        else {}
+                    ),
                 )
                 session.add_message(response_message)
                 
@@ -6760,6 +6767,9 @@ class WebSocketGateway:
                     "type": "response",
                     "status": "final",
                     "content": response,
+                    "message_id": response_message.message_id,
+                    "sender_id": response_message.sender_id,
+                    "timestamp": response_message.timestamp,
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
