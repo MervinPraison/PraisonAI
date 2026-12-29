@@ -39,7 +39,7 @@ logger = get_logger("mcp-http-stream")
 
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
-from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, get_running_loop_or_none
+from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, get_running_loop_or_none, rebind_remote_tools
 from .mcp_session import parse_sse_event
 from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
@@ -490,7 +490,9 @@ class HTTPStreamTransport:
 
 class HTTPStreamMCPClient:
     """A client for connecting to an MCP server over HTTP Stream transport."""
-    
+
+    _MAX_RECONNECT_ATTEMPTS = 3
+
     def __init__(self, server_url: str, debug: bool = False, timeout: int = 60, options: Optional[Dict[str, Any]] = None):
         """
         Initialize an HTTP Stream MCP client.
@@ -539,6 +541,9 @@ class HTTPStreamMCPClient:
         self.tools = []
         self.transport = None
         self._closed = False
+        self.generation = 0
+        self._reconnect_lock = threading.Lock()
+        self._consecutive_reconnect_failures = 0
         
         # Set up logging
         if debug:
@@ -553,11 +558,9 @@ class HTTPStreamMCPClient:
 
         self._initialize()
         
-    def _initialize(self):
-        """Initialize the connection and tools."""
-        loop = get_event_loop()
-        self._loop = loop
-        self.loop_thread = None
+    def _start_lifecycle(self, *, reconnecting: bool = False):
+        """Launch a lifecycle task on ``self._loop`` and wait for initialization."""
+        loop = self._loop
         if not loop.is_running():
             def run_event_loop():
                 asyncio.set_event_loop(loop)
@@ -567,23 +570,80 @@ class HTTPStreamMCPClient:
             self.loop_thread.start()
 
         ready = Future()
-        self._close_event = asyncio.Event()
-        self._lifecycle = asyncio.run_coroutine_threadsafe(
-            self._run_lifecycle(ready, self._close_event), loop
+        close_event = asyncio.Event()
+        self._close_event = close_event
+        lifecycle = asyncio.run_coroutine_threadsafe(
+            self._run_lifecycle(ready, close_event, reconnecting=reconnecting), loop
         )
+        self._lifecycle = lifecycle
         try:
-            self.tools = wait_for_mcp_startup(ready, self.timeout)
+            return wait_for_mcp_startup(ready, self.timeout)
         except BaseException:
             if not ready.done() or ready.cancelled():
-                self._lifecycle.cancel()
+                lifecycle.cancel()
             else:
-                self._force_cleanup()
+                self._stop_current_lifecycle(wait=False)
             raise
 
-    async def _run_lifecycle(self, ready, close_event):
+    def _stop_current_lifecycle(self, *, wait: bool = True) -> None:
+        """Tear down the active lifecycle task without marking the client closed."""
+        loop = getattr(self, "_loop", None)
+        lifecycle = getattr(self, "_lifecycle", None)
+        close_event = getattr(self, "_close_event", None)
+        if lifecycle is None or lifecycle.done() or loop is None or loop.is_closed() or sys.is_finalizing():
+            return
+        try:
+            if close_event is not None:
+                loop.call_soon_threadsafe(close_event.set)
+        except RuntimeError:
+            return
+        if wait and get_running_loop_or_none() is None and loop.is_running():
+            try:
+                lifecycle.result(timeout=min(5, self.timeout))
+            except (CancelledError, FutureTimeoutError):
+                pass
+
+    def _initialize(self):
+        """Initialize the connection and tools."""
+        self._loop = get_event_loop()
+        self.loop_thread = None
+        self.tools = self._start_lifecycle(reconnecting=False)
+
+    def reconnect(self, generation: int) -> bool:
+        """Replace a dead session and update existing tool wrappers in place.
+
+        Serialized per client; returns True if this call or another thread
+        advanced ``self.generation`` past *generation*.
+        """
+        with self._reconnect_lock:
+            if self._closed:
+                return False
+            if self.generation != generation:
+                return True
+            if self._consecutive_reconnect_failures >= self._MAX_RECONNECT_ATTEMPTS:
+                return False
+            logger.warning(
+                "HTTP-stream MCP session lost (%s); reconnecting (attempt %d/%d)",
+                redact_string(self.base_url),
+                self._consecutive_reconnect_failures + 1,
+                self._MAX_RECONNECT_ATTEMPTS,
+            )
+            self._stop_current_lifecycle(wait=True)
+            try:
+                tools_data = self._start_lifecycle(reconnecting=True)
+            except Exception as exc:
+                self._consecutive_reconnect_failures += 1
+                logger.error("HTTP-stream MCP reconnect failed: %s", exc)
+                return False
+            rebind_remote_tools(self.tools, self.session, self._loop, tools_data)
+            self.generation += 1
+            self._consecutive_reconnect_failures = 0
+            return True
+
+    async def _run_lifecycle(self, ready, close_event, *, reconnecting: bool = False):
         """Enter and exit MCP's AnyIO contexts in the same task."""
         try:
-            tools = await self._async_initialize()
+            result = await self._async_initialize(reconnecting=reconnecting)
         except BaseException as error:
             await self._cleanup_contexts()
             if ready.set_running_or_notify_cancel():
@@ -595,8 +655,8 @@ class HTTPStreamMCPClient:
         del self  # The task must not keep the client alive until signalled.
         try:
             if ready.set_running_or_notify_cancel():
-                ready.set_result(tools)
-                del ready, tools  # The tools lead back to the client.
+                ready.set_result(result)
+                del ready, result  # The tools lead back to the client.
                 await close_event.wait()
         finally:
             client = client_ref()
@@ -605,7 +665,7 @@ class HTTPStreamMCPClient:
             else:
                 await client._cleanup_contexts()
     
-    async def _async_initialize(self):
+    async def _async_initialize(self, *, reconnecting: bool = False):
         """Asynchronously initialize the connection and tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.base_url)}")
 
@@ -646,11 +706,13 @@ class HTTPStreamMCPClient:
         logger.debug("Listing tools...")
         tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
-        
+        if reconnecting:
+            return tools_data
+
         return [
             HTTPStreamMCPTool.from_listed(
                 tool, self.session, self.timeout, server_url=self.base_url,
-                annotations=getattr(tool, 'annotations', None)
+                client=self, annotations=getattr(tool, 'annotations', None)
             )
             for tool in tools_data
         ]

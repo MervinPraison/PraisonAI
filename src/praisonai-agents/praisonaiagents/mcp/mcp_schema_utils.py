@@ -13,6 +13,7 @@ import inspect
 import json
 import keyword
 import threading
+import weakref
 from typing import Any, Dict, Optional
 
 
@@ -302,6 +303,133 @@ def tool_result_output(tool_name: str, result: Any) -> Any:
     return text
 
 
+def _iter_exception_causes(exc: BaseException):
+    """Yield ``exc`` and any wrapped causes/sub-exceptions without cycling."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        yield current
+        sub_exceptions = getattr(current, "exceptions", None)
+        if isinstance(sub_exceptions, (tuple, list)):
+            for sub in reversed(sub_exceptions):
+                if isinstance(sub, BaseException):
+                    stack.append(sub)
+        for next_exc in (current.__cause__, current.__context__):
+            if isinstance(next_exc, BaseException):
+                stack.append(next_exc)
+
+
+def _is_mcp_session_terminated(exc: BaseException) -> bool:
+    """True when ``exc`` is an MCP 404 / 'Session terminated' rejection."""
+    try:
+        from mcp.shared.exceptions import McpError
+        if isinstance(exc, McpError):
+            msg = getattr(getattr(exc, "error", None), "message", None) or str(exc)
+            if isinstance(msg, str) and "session terminated" in msg.lower():
+                return True
+    except ImportError:
+        pass
+    try:
+        import httpx
+        if isinstance(exc, httpx.HTTPStatusError):
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) == 404:
+                return True
+    except ImportError:
+        pass
+    return False
+
+
+def is_session_lost(exc: BaseException) -> bool:
+    """True when ``exc`` indicates the MCP transport/session is gone."""
+    anyio_types: tuple[type[BaseException], ...] = ()
+    try:
+        import anyio
+        anyio_types = (
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+            anyio.EndOfStream,
+        )
+    except ImportError:
+        pass
+
+    mcp_error_cls = None
+    connection_closed_code = None
+    try:
+        from mcp.shared.exceptions import McpError
+        from mcp.types import CONNECTION_CLOSED
+        mcp_error_cls = McpError
+        connection_closed_code = CONNECTION_CLOSED
+    except ImportError:
+        pass
+
+    for candidate in _iter_exception_causes(exc):
+        if anyio_types and isinstance(candidate, anyio_types):
+            return True
+        if isinstance(candidate, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, ConnectionError)):
+            return True
+        if _is_mcp_session_terminated(candidate):
+            return True
+        if (
+            mcp_error_cls is not None
+            and isinstance(candidate, mcp_error_cls)
+            and getattr(getattr(candidate, "error", None), "code", None) == connection_closed_code
+        ):
+            return True
+    return False
+
+
+def was_never_accepted(exc: BaseException) -> bool:
+    """True only when ``exc`` proves the server never accepted/executed the call.
+
+    - HTTP 404 / ``McpError('Session terminated')``: rejected before dispatch.
+    - ``anyio.ClosedResourceError``: client transport stream was already closed
+      before the request could be sent.
+
+    Mid-flight drops (``BrokenResourceError``, ``EndOfStream``,
+    ``ConnectionResetError``, ``McpError(CONNECTION_CLOSED)``) return False so
+    the client still reconnects for later calls without replaying a call that
+    may already have run on the server.
+    """
+    closed_resource_cls = None
+    try:
+        import anyio
+        closed_resource_cls = anyio.ClosedResourceError
+    except ImportError:
+        pass
+
+    for candidate in _iter_exception_causes(exc):
+        if _is_mcp_session_terminated(candidate):
+            return True
+        if closed_resource_cls is not None and isinstance(candidate, closed_resource_cls):
+            return True
+    return False
+
+
+def rebind_remote_tools(tools: Any, new_session: Any, new_loop: Any, tools_data: Any = None) -> None:
+    """Update ``session`` and ``_loop`` in-place on existing RemoteMCPTool wrappers by name."""
+    fresh_by_name = {getattr(t, "name", None): t for t in (tools_data or ())}
+    for tool in tools or ():
+        tool.session = new_session
+        tool._loop = new_loop
+        fresh = fresh_by_name.get(getattr(tool, "name", None))
+        if fresh is not None:
+            if getattr(fresh, "description", None):
+                tool.description = fresh.description
+                tool.__doc__ = fresh.description
+            schema = getattr(fresh, "inputSchema", None)
+            if schema is not None:
+                tool.input_schema = schema
+                tool.__signature__ = build_tool_signature(schema)
+            if hasattr(fresh, "annotations"):
+                tool.annotations = getattr(fresh, "annotations", None)
+
+
 class RemoteMCPTool:
     """
     Callable wrapper for one tool of a remote MCP server.
@@ -315,7 +443,7 @@ class RemoteMCPTool:
     # Not annotated: get_type_hints() of a tool would give the type to an argument of this name.
     server_url = None  # type: Optional[str]
 
-    def __init__(self, name: str, description: str, session: Any, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60):
+    def __init__(self, name: str, description: str, session: Any, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60, client: Any = None):
         """Store the tool metadata, build its call signature, and remember the session's event loop."""
         self.name = name
         self.__name__ = name  # Required for Agent to recognize it as a tool
@@ -328,9 +456,11 @@ class RemoteMCPTool:
         self.__signature__ = build_tool_signature(input_schema)
         # The client creates this wrapper on the loop that owns ``session``
         self._loop = get_running_loop_or_none()
+        # Weak reference so the client can be garbage-collected when unreferenced.
+        self._client_ref = weakref.ref(client) if client is not None else None
 
     @classmethod
-    def from_listed(cls, tool: Any, session: Any, timeout: int, *, server_url: Optional[str] = None, **extra: Any):
+    def from_listed(cls, tool: Any, session: Any, timeout: int, *, server_url: Optional[str] = None, client: Any = None, **extra: Any):
         """Wrap one entry of the tool list of the server at *server_url*, with the hints the server gave for it."""
         wrapped = cls(
             name=tool.name,
@@ -342,7 +472,38 @@ class RemoteMCPTool:
         )
         wrapped.annotations = getattr(tool, 'annotations', None)
         wrapped.server_url = server_url
+        if client is not None:
+            wrapped._client_ref = weakref.ref(client)
         return wrapped
+
+    def _call_on_session(self, kwargs: Dict[str, Any]) -> Any:
+        """Dispatch ``_call_session`` onto the session's running event loop."""
+        import asyncio
+
+        # Run on the session's loop; the caller's thread-local loop is not running
+        loop = self._loop or self._fallback_loop()
+        # Waiting on our own loop would time out and leave the tool queued
+        # to run after the caller has already received a failure.
+        if loop is get_running_loop_or_none():
+            raise RuntimeError("Cannot block the MCP session loop; call this tool via asyncio.to_thread")
+        if not loop.is_running():
+            raise RuntimeError("MCP session loop is not running")
+
+        abandoned = threading.Event()
+        call = self._call_session(kwargs, abandoned)
+        try:
+            future = asyncio.run_coroutine_threadsafe(call, loop)
+        except RuntimeError:
+            # The loop can close between the check and submission.
+            call.close()
+            raise
+        try:
+            return future.result(timeout=self.timeout)
+        except Exception:
+            # The scheduled work may start before asyncio handles future.cancel().
+            abandoned.set()
+            future.cancel()
+            raise
 
     def __call__(self, **kwargs):
         """Synchronous wrapper for the async call.
@@ -350,8 +511,6 @@ class RemoteMCPTool:
         Raises ``EgressBlockedError`` if the calling agent's network egress
         policy refuses the server's host.
         """
-        import asyncio
-
         if self.server_url:
             # Checked here: the session's loop runs in another thread, without the policy
             from urllib.parse import urlsplit
@@ -368,32 +527,24 @@ class RemoteMCPTool:
 
         self._logger.debug(f"Tool {self.name} called with args: {kwargs}")
 
-        # Run on the session's loop; the caller's thread-local loop is not running
-        loop = self._loop or self._fallback_loop()
-        # Waiting on our own loop would time out and leave the tool queued
-        # to run after the caller has already received a failure.
-        if loop is get_running_loop_or_none():
-            error = RuntimeError("Cannot block the MCP session loop; call this tool via asyncio.to_thread")
-            return remote_tool_error(self.name, error, self.timeout)
-        if not loop.is_running():
-            return remote_tool_error(self.name, RuntimeError("MCP session loop is not running"), self.timeout)
-
-        abandoned = threading.Event()
-        call = self._call_session(kwargs, abandoned)
+        client = self._client_ref() if self._client_ref is not None else None
+        generation = getattr(client, "generation", 0) if client is not None else 0
         try:
-            future = asyncio.run_coroutine_threadsafe(call, loop)
-        except RuntimeError as exc:
-            # The loop can close between the check and submission.
-            call.close()
-            return remote_tool_error(self.name, exc, self.timeout)
-        try:
-            return future.result(timeout=self.timeout)
+            return self._call_on_session(kwargs)
         except Exception as e:
-            # The scheduled work may start before asyncio handles future.cancel().
-            abandoned.set()
-            future.cancel()
-            self._logger.error(f"Error calling tool {self.name}: {e!r}")
-            return remote_tool_error(self.name, e, self.timeout)
+            if not isinstance(e, RuntimeError) or "MCP session loop" not in str(e):
+                self._logger.error(f"Error calling tool {self.name}: {e!r}")
+            if client is None or not hasattr(client, "reconnect") or not is_session_lost(e):
+                return remote_tool_error(self.name, e, self.timeout)
+            if not client.reconnect(generation):
+                return remote_tool_error(self.name, e, self.timeout)
+            if not was_never_accepted(e):
+                return remote_tool_error(self.name, e, self.timeout)
+            try:
+                return self._call_on_session(kwargs)
+            except Exception as retry_err:
+                self._logger.error(f"Error calling tool {self.name} after reconnect: {retry_err!r}")
+                return remote_tool_error(self.name, retry_err, self.timeout)
 
     async def _async_call(self, **kwargs):
         """Call the tool with the provided arguments."""

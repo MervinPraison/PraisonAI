@@ -20,6 +20,7 @@ FINALIZER_PATHS = {
     ("mcp.py", "stop"),
     ("mcp_http_stream.py", "__del__"), ("mcp_http_stream.py", "_force_cleanup"),
     ("mcp_http_stream.py", "_cleanup_callback"), ("mcp_http_stream.py", "_cleanup_all_clients"),
+    ("mcp_sse.py", "__del__"),
     ("mcp_websocket.py", "__del__"),
     ("mcp_schema_utils.py", "cleanup"),
 }
