@@ -9,6 +9,19 @@ from praisonaiagents.checkpoints.service import CheckpointService
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_git_config(tmp_path, monkeypatch):
+    # The shadow repo still honors global excludes and Git config overrides.
+    global_config = tmp_path / "gitconfig"
+    global_config.touch()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+
 async def _service(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
