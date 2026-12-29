@@ -178,10 +178,18 @@ class DurableRunContext:
             if event.kind != KIND_TOOL_CALL:
                 continue
             call_id = str(event.payload.get("tool_call_id") or "")
-            if not call_id or call_id in self._results_by_tool_call_id:
+            if not call_id:
                 continue
             name = str(event.payload.get("name") or "")
             args = event.payload.get("args") or {}
+            if call_id in self._results_by_tool_call_id:
+                result = self._results_by_tool_call_id[call_id]
+                if isinstance(result, dict) and result.get("not_safely_resumable"):
+                    # An earlier resume could not confirm it either: keep the gate.
+                    self._inflight_names_by_fingerprint[
+                        self._fingerprint(name, args)
+                    ] = name
+                continue
             key = str(
                 event.payload.get("idempotency_key")
                 or f"{self.run_id}:{event.seq}:{name}"
@@ -241,10 +249,42 @@ class DurableRunContext:
             "restart_safe": False,
         }
 
-    def restore_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Append completed decision/result pairs once, before the next model call."""
+    def _settle_unsafe_inflight_calls(self, execute_tool_fn: Optional[Callable]) -> None:
+        """Give each call the crash cut off an outcome, unless it is safe to repeat.
+
+        The model writes its arguments anew on resume, so matching them later is
+        not enough: a reworded ``send_email`` would go out again. With the outcome
+        in the history the model knows that the call was made.
+        """
+        with self._lock:
+            for call_id, pending in list(self._pending_by_call_id.items()):
+                seq, _call_id, args, _key = pending
+                name = self._inflight_names_by_call_id[call_id]
+                if _is_restart_safe(name, execute_tool_fn):
+                    continue
+                result = self._not_safely_resumable_result(name)
+                payload = {"tool_call_id": call_id, "result": result}
+                self.journal.append(
+                    JournalEvent(self.run_id, seq, KIND_TOOL_RESULT, payload)
+                )
+                self._results_by_tool_call_id[call_id] = result
+                self._replay[(seq, KIND_TOOL_RESULT)] = payload
+                del self._pending_by_call_id[call_id]
+                self._pending_by_fingerprint.pop(self._fingerprint(name, args), None)
+
+    def restore_messages(
+        self,
+        messages: List[Dict[str, Any]],
+        execute_tool_fn: Optional[Callable] = None,
+    ) -> List[Dict[str, Any]]:
+        """Append decision/result pairs once, before the next model call.
+
+        ``execute_tool_fn`` is the agent's executor, which knows the agent's own
+        ``restart_safe`` declarations.
+        """
         if not self.replaying or self._restored:
             return messages
+        self._settle_unsafe_inflight_calls(execute_tool_fn)
 
         existing_ids = set()
         for message in messages:
@@ -533,9 +573,11 @@ class DurableRunContext:
         self.journal.close()
 
     async def arestore_messages(
-        self, messages: List[Dict[str, Any]]
+        self,
+        messages: List[Dict[str, Any]],
+        execute_tool_fn: Optional[Callable] = None,
     ) -> List[Dict[str, Any]]:
-        return await asyncio.to_thread(self.restore_messages, messages)
+        return await asyncio.to_thread(self.restore_messages, messages, execute_tool_fn)
 
     async def afinalize(self, outcome: str = "succeeded") -> None:
         await asyncio.to_thread(self.finalize, outcome)
