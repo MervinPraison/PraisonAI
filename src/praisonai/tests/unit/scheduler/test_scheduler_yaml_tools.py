@@ -1,9 +1,13 @@
 """A scheduled agent gets only the tools its YAML lists."""
 
+from types import SimpleNamespace
+
 import pytest
+import yaml
 
 pytest.importorskip("praisonai_code")
 
+from praisonai.scheduler import AgentScheduler, AsyncAgentScheduler
 from praisonai.scheduler.yaml_loader import (
     create_agent_from_config,
     load_agent_yaml_with_schedule,
@@ -81,3 +85,50 @@ agents:
     agent = create_agent_from_config(agent_config)
 
     assert [_tool_name(t) for t in agent.tools] == ["search_notes", "summarize_notes"]
+
+
+@pytest.mark.parametrize("scheduler_class", [AgentScheduler, AsyncAgentScheduler])
+@pytest.mark.parametrize(
+    ("explicit_task", "agent_tools", "expected_tools"),
+    [
+        (False, ["lookup"], ["lookup", "summarize"]),
+        (True, [], []),
+        (True, ["lookup"], ["lookup"]),
+        (True, ["lookup", "summarize"], ["lookup", "summarize"]),
+    ],
+)
+def test_only_a_selected_fallback_contributes_task_tools(
+    tmp_path, monkeypatch, scheduler_class, explicit_task, agent_tools, expected_tools,
+):
+    from praisonai import tool_resolver
+    import praisonaiagents
+
+    def lookup(value):
+        return value
+
+    def summarize(value):
+        return value
+
+    def resolve_tools(_):
+        return {"lookup": lookup, "summarize": summarize}
+
+    monkeypatch.setattr(tool_resolver, "_get_default_resolver", lambda: SimpleNamespace(
+        resolve_all_from_yaml=resolve_tools,
+    ))
+    monkeypatch.setattr(praisonaiagents, "Agent", SimpleNamespace)
+
+    description = "Check the notes"
+    config = {"framework": "praisonai", "agents": [{
+        "name": "Monitor",
+        "tools": agent_tools,
+        "tasks": {"check": {"description": description, "tools": ["summarize"]}},
+    }]}
+    if explicit_task:
+        config["task"] = description
+    path = tmp_path / "agents.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    scheduler = scheduler_class.from_yaml(str(path))
+
+    assert scheduler.task == description
+    assert [_tool_name(tool) for tool in scheduler.agent.tools] == expected_tools

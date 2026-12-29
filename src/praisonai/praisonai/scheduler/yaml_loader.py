@@ -88,6 +88,13 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         if 'tasks' in agent_config and agent_config['tasks']:
             first_task = list(agent_config['tasks'].values())[0]
             task = first_task.get('description', '')
+            task_tools = first_task.get('tools')
+            if task and task_tools:
+                # Only the fallback task selected here contributes its tools.
+                agent_tools = list(agent_config.get('tools') or [])
+                agent_config['tools'] = agent_tools + [
+                    name for name in task_tools if name not in agent_tools
+                ]
     
     agent_config['task'] = task
     if config.get('permissions') is not None:
@@ -196,13 +203,6 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     # of silently dropping everything but a hardcoded name.
     tools = []
     tool_names = list(agent_config.get('tools') or [])
-    # The scheduler runs the first task's description when there is no
-    # top-level task, so that task's tools belong to the run too.
-    tasks = agent_config.get('tasks')
-    task_list = list(tasks.values()) if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else []
-    first_task = task_list[0] if task_list and isinstance(task_list[0], dict) else None
-    if first_task and first_task.get('description') == agent_config.get('task'):
-        tool_names += [t for t in first_task.get('tools') or [] if t not in tool_names]
     if tool_names:
         try:
             from praisonai.tool_resolver import _get_default_resolver
