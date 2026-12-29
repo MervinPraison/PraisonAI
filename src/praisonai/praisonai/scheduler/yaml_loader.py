@@ -88,6 +88,13 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         if 'tasks' in agent_config and agent_config['tasks']:
             first_task = list(agent_config['tasks'].values())[0]
             task = first_task.get('description', '')
+            task_tools = first_task.get('tools')
+            if task and task_tools:
+                # Only the fallback task selected here contributes its tools.
+                agent_tools = list(agent_config.get('tools') or [])
+                agent_config['tools'] = agent_tools + [
+                    name for name in task_tools if name not in agent_tools
+                ]
     
     agent_config['task'] = task
     if config.get('permissions') is not None:
@@ -200,7 +207,8 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     # resolves its tools identically to running the same file directly, instead
     # of silently dropping everything but a hardcoded name.
     tools = []
-    if agent_config.get('tools'):
+    tool_names = list(agent_config.get('tools') or [])
+    if tool_names:
         try:
             from praisonai.tool_resolver import _get_default_resolver
         except ImportError:
@@ -214,7 +222,11 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
                 resolved = resolver.resolve_all_from_yaml(
                     {"roles": {name: agent_config}}
                 )
-                tools = list(resolved.values())
+                # resolve_all_from_yaml also returns every local tool it
+                # discovered; keep only the ones this agent and the task it
+                # runs list, as `praisonai run` does.
+                from ..framework_adapters._config_builder import _resolve_tools
+                tools = _resolve_tools(tool_names, resolved)
             except Exception as e:
                 logger.warning(f"Tool resolution failed for scheduled agent: {e}")
         else:
