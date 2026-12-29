@@ -281,6 +281,11 @@ def validate_schedule_config(schedule_config: Dict[str, Any]) -> None:
                 f"Use 'hourly', 'daily', 'cron:0 8 * * *', '*/30m', "
                 f"'*/6h', or seconds as number"
             )
+        else:
+            from .shared import ScheduleParser
+
+            if ScheduleParser.parse(interval) <= 0:
+                raise ValueError("Schedule interval must be at least 1 second")
 
     tz = schedule_config.get('tz')
     if tz:
