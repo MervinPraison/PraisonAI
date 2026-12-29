@@ -29,11 +29,16 @@ def _get_builtin_cli_backend_loaders() -> Dict[str, Callable[[], Any]]:
         from .gemini import GeminiBackend
         return GeminiBackend
 
+    def atomcode_loader():
+        from .atomcode import AtomCodeBackend
+        return AtomCodeBackend
+
     return {
         "claude-code": claude_loader,
         "codex-cli": codex_loader,
         "grok-cli": grok_loader,
         "gemini-cli": gemini_loader,
+        "atomcode": atomcode_loader,
     }
 
 # Global CLI backend registry instance

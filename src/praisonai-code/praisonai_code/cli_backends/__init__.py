@@ -100,6 +100,9 @@ def __getattr__(name: str):
     elif name == "GeminiBackend":
         from .gemini import GeminiBackend
         return GeminiBackend
+    elif name == "AtomCodeBackend":
+        from .atomcode import AtomCodeBackend
+        return AtomCodeBackend
     elif name == "list_cli_backends":
         from .registry import list_cli_backends
         return list_cli_backends
@@ -115,5 +118,6 @@ __all__ = [
     "CodexBackend",
     "GrokBackend",
     "GeminiBackend",
+    "AtomCodeBackend",
     "list_cli_backends"
 ]
