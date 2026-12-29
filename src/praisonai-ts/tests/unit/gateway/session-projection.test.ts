@@ -34,6 +34,25 @@ describe('SessionProjection request IDs', () => {
     expect(state.entries.map(row => row.messageId)).toEqual(['prompt', 'answer']);
   });
 
+  it('reconciles a prompt echo even if the answer arrived first', () => {
+    const projection = new SessionProjection();
+    for (const data of [answer, { ...prompt, messageId: 'local' }, prompt]) {
+      projection.apply({ type: 'message', timestamp: new Date(), data });
+    }
+    expect(projection.state.entries.map(row => row.messageId)).toEqual(['answer', 'prompt']);
+  });
+
+  it('keeps the echo when a repeated answer omits its sender', () => {
+    const projection = new SessionProjection();
+    const replay = { ...answer, senderId: undefined, content: 'updated reply' };
+    for (const data of [{ ...prompt, messageId: 'local' }, answer, replay, prompt]) {
+      projection.apply({ type: 'message', timestamp: new Date(), data });
+    }
+    expect(projection.state.entries.map(row => [row.messageId, row.content])).toEqual([
+      ['prompt', 'question'], ['answer', 'updated reply'],
+    ]);
+  });
+
   it('keeps an explicit reply that arrives before its prompt without sender IDs', () => {
     const projection = new SessionProjection();
     projection.apply({

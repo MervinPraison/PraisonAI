@@ -348,7 +348,7 @@ export class SessionProjection {
   private readonly maxTrackedRuns: number;
   private entries: ProjectionEntry[] = [];
   private byMessageId: Map<string, number> = new Map();
-  private byRequestId: Map<string, number> = new Map();
+  private readonly echoesByRequest = new Map<string, Map<string | undefined, number>>();
   private runs: Map<string, RunView> = new Map();
   private expectedSequence: number | null = null;
   private hasGap = false;
@@ -372,7 +372,7 @@ export class SessionProjection {
   applySnapshot(snapshot: SessionSnapshot): SessionProjectionState {
     this.entries = [];
     this.byMessageId = new Map();
-    this.byRequestId = new Map();
+    this.echoesByRequest.clear();
     this.runs = new Map();
     this.hasGap = false;
     this.expectedSequence = null;
@@ -430,49 +430,35 @@ export class SessionProjection {
     const requestId =
       data.requestId ?? data.request_id ?? entry.requestId;
     entry.requestId = requestId;
-    // A reply belongs to the same request as the prompt, but cannot
-    // replace the sender's optimistic echo.
-    const echoIndex = this.byRequestId.get(requestId);
-    const echoSender = echoIndex === undefined ? undefined : this.entries[echoIndex].senderId;
-    const differentSender = echoSender && entry.senderId && echoSender !== entry.senderId;
     const replyTo = raw.reply_to ?? raw.replyTo;
-    this.upsertMessage(entry, replyTo || differentSender ? undefined : requestId);
+    this.upsertMessage(entry, replyTo ? undefined : requestId);
   }
 
   private upsertMessage(entry: ProjectionEntry, requestId?: string): void {
     const existing = this.byMessageId.get(entry.messageId);
     if (existing !== undefined) {
+      // Replays can omit the sender. Refresh the row without moving its echo index.
       this.entries[existing] = entry;
-      this.reindex(existing, entry, requestId);
       return;
     }
+    let index = this.entries.length;
     if (requestId !== undefined) {
-      const echoed = this.byRequestId.get(requestId);
+      // A prompt and its answer can arrive in either order under the same request.
+      let senders = this.echoesByRequest.get(requestId);
+      if (!senders) {
+        senders = new Map();
+        this.echoesByRequest.set(requestId, senders);
+      }
+      const echoed = senders.get(entry.senderId);
       if (echoed !== undefined) {
-        const staleId = this.entries[echoed].messageId;
-        this.entries[echoed] = entry;
-        // Drop the echo's provisional messageId so a re-delivered echo cannot
-        // later overwrite the durable row via identity lookup.
-        if (staleId !== entry.messageId) {
-          this.byMessageId.delete(staleId);
-        }
-        this.reindex(echoed, entry, requestId);
-        return;
+        index = echoed;
+        this.byMessageId.delete(this.entries[index].messageId);
+      } else {
+        senders.set(entry.senderId, index);
       }
     }
-    this.entries.push(entry);
-    const idx = this.entries.length - 1;
-    this.byMessageId.set(entry.messageId, idx);
-    if (requestId !== undefined) {
-      this.byRequestId.set(requestId, idx);
-    }
-  }
-
-  private reindex(idx: number, entry: ProjectionEntry, requestId?: string): void {
-    this.byMessageId.set(entry.messageId, idx);
-    if (requestId !== undefined) {
-      this.byRequestId.set(requestId, idx);
-    }
+    this.entries[index] = entry;
+    this.byMessageId.set(entry.messageId, index);
   }
 
   private runIdOf(event: GatewayEvent): string | undefined {
