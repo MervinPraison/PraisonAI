@@ -370,7 +370,21 @@ class RemoteMCPTool:
 
         # Run on the session's loop; the caller's thread-local loop is not running
         loop = self._loop or self._fallback_loop()
-        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
+        # Waiting on our own loop would time out and leave the tool queued
+        # to run after the caller has already received a failure.
+        if loop is get_running_loop_or_none():
+            error = RuntimeError("Cannot block the MCP session loop; call this tool via asyncio.to_thread")
+            return remote_tool_error(self.name, error, self.timeout)
+        if not loop.is_running():
+            return remote_tool_error(self.name, RuntimeError("MCP session loop is not running"), self.timeout)
+
+        call = self._async_call(**kwargs)
+        try:
+            future = asyncio.run_coroutine_threadsafe(call, loop)
+        except RuntimeError as exc:
+            # The loop can close between the check and submission.
+            call.close()
+            return remote_tool_error(self.name, exc, self.timeout)
         try:
             return future.result(timeout=self.timeout)
         except Exception as e:

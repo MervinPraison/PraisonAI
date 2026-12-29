@@ -24,11 +24,16 @@ REMOTE_TOOLS = [
 def loop():
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
+    ready = threading.Event()
+    loop.call_soon(ready.set)
     thread.start()
-    yield loop
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(timeout=2)
-    loop.close()
+    try:
+        assert ready.wait(5)
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()
 
 
 def _make_tool(module_name, class_name, loop, call_tool, timeout=5):
@@ -115,3 +120,55 @@ def test_agent_retries_httpx_style_connect_error(monkeypatch, loop):
     assert agent._classify_error_type(remote_tool_error("lookup", ConnectError(), 5), None) == "connection_error"
     assert agent._execute_tool_with_circuit_breaker("lookup", {}) == "ok"
     assert call_tool.await_count == 2
+
+
+@pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
+def test_sync_call_on_session_loop_never_dispatches(module_name, class_name):
+    """Blocking the session loop would time out before it can start the call."""
+    call_tool = AsyncMock()
+
+    async def invoke():
+        tool = _make_tool(module_name, class_name, asyncio.get_running_loop(), call_tool, timeout=0.05)
+        result = tool()
+        # Let any mistakenly queued callback and its task run before checking.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return result
+
+    result = asyncio.run(invoke())
+    call_tool.assert_not_awaited()
+    assert result["mcp_error"] is True and "timeout" not in result
+    assert "session loop" in result["error"]
+
+
+@pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
+def test_unavailable_session_loop_returns_structured_failure(module_name, class_name):
+    session_loop = asyncio.new_event_loop()
+    call_tool = AsyncMock()
+    tool = _make_tool(module_name, class_name, session_loop, call_tool, timeout=0.05)
+    try:
+        stopped = tool()
+        session_loop.run_until_complete(asyncio.sleep(0))
+    finally:
+        session_loop.close()
+    closed = tool()
+    call_tool.assert_not_awaited()
+    for result in (stopped, closed):
+        assert result["mcp_error"] is True and "timeout" not in result
+        assert "session loop" in result["error"]
+
+
+def test_submission_race_closes_unscheduled_coroutine(monkeypatch, loop):
+    import inspect
+
+    tool = _make_tool(*REMOTE_TOOLS[0], loop, AsyncMock())
+    rejected = []
+
+    def reject(call, target_loop):
+        rejected.append(call)
+        raise RuntimeError("Event loop is closed")
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", reject)
+    result = tool()
+    assert result["mcp_error"] is True
+    assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
