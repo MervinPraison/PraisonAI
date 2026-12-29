@@ -479,19 +479,24 @@ class HybridRetriever(_ThreadedRetriever):
         
         # 3. Fuse results using RRF
         if dense_results and sparse_results:
-            # Apply weights by duplicating results based on weight
-            # Higher weight = more influence in RRF
+            # Higher weight = more influence in RRF. Weights are scaled so
+            # that equal weights give the plain RRF scores.
             result_lists = []
+            weights = []
             
             # Add dense results (weighted)
             if self.dense_weight > 0:
                 result_lists.append(dense_results)
+                weights.append(self.dense_weight)
             
             # Add sparse results (weighted)
             if self.sparse_weight > 0:
                 result_lists.append(sparse_results)
+                weights.append(self.sparse_weight)
             
-            fused = reciprocal_rank_fusion(result_lists, k=self.rrf_k)
+            total = sum(weights)
+            weights = [w * len(weights) / total for w in weights] if total else weights
+            fused = reciprocal_rank_fusion(result_lists, k=self.rrf_k, weights=weights)
             return fused[:k]
         elif dense_results:
             return dense_results[:k]
