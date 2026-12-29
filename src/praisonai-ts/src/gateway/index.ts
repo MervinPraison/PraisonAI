@@ -381,7 +381,9 @@ export class SessionProjection {
     for (const row of rows) {
       const normalized = normalizeEntry(row);
       if (normalized) {
-        this.upsertMessage(normalized, normalized.requestId);
+        // Snapshot rows are already durable. A prompt and its reply share
+        // a request ID, but each has its own message ID.
+        this.upsertMessage(normalized);
       }
     }
     const seq = snapshot.sequence ?? snapshot.cursor;
@@ -428,7 +430,13 @@ export class SessionProjection {
     const requestId =
       data.requestId ?? data.request_id ?? entry.requestId;
     entry.requestId = requestId;
-    this.upsertMessage(entry, requestId);
+    // A reply belongs to the same request as the prompt, but cannot
+    // replace the sender's optimistic echo.
+    const echoIndex = this.byRequestId.get(requestId);
+    const echoSender = echoIndex === undefined ? undefined : this.entries[echoIndex].senderId;
+    const differentSender = echoSender && entry.senderId && echoSender !== entry.senderId;
+    const replyTo = raw.reply_to ?? raw.replyTo;
+    this.upsertMessage(entry, replyTo || differentSender ? undefined : requestId);
   }
 
   private upsertMessage(entry: ProjectionEntry, requestId?: string): void {

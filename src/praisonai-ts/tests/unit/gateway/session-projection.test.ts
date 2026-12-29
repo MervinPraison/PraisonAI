@@ -1,0 +1,49 @@
+import { describe, expect, it } from '@jest/globals';
+import { SessionProjection } from '../../../src/gateway';
+
+describe('SessionProjection request IDs', () => {
+  const prompt = {
+    messageId: 'prompt', senderId: 'client', content: 'question', metadata: { request_id: 'q' },
+  };
+  const answer = {
+    messageId: 'answer', senderId: 'agent', content: 'reply', metadata: { request_id: 'q' },
+  };
+
+  it('restores both stored rows of a turn and de-duplicates repeated message IDs', () => {
+    const projection = new SessionProjection();
+    const state = projection.applySnapshot({ messages: [prompt, answer, answer] });
+    expect(state.entries.map(row => [row.messageId, row.requestId])).toEqual([
+      ['prompt', 'q'], ['answer', 'q'],
+    ]);
+    const reversed = projection.applySnapshot({ entries: [answer, prompt] });
+    expect(reversed.entries.map(row => row.messageId)).toEqual(['answer', 'prompt']);
+  });
+
+  it('reconciles a live echo with its saved prompt even when the reply arrives between them', () => {
+    const projection = new SessionProjection();
+    projection.apply({
+      type: 'message', timestamp: new Date(), data: { ...prompt, messageId: 'local' },
+    });
+    projection.apply({
+      type: 'message_persisted', timestamp: new Date(),
+      data: { message_id: 'answer', sender_id: 'agent', content: 'reply', request_id: 'q' },
+    });
+    const state = projection.apply({
+      type: 'message', timestamp: new Date(), data: { message: prompt },
+    });
+    expect(state.entries.map(row => row.messageId)).toEqual(['prompt', 'answer']);
+  });
+
+  it('keeps an explicit reply that arrives before its prompt without sender IDs', () => {
+    const projection = new SessionProjection();
+    projection.apply({
+      type: 'message', timestamp: new Date(),
+      data: { message_id: 'answer', content: 'reply', reply_to: 'prompt', request_id: 'q' },
+    });
+    const state = projection.apply({
+      type: 'message', timestamp: new Date(),
+      data: { message_id: 'prompt', content: 'question', request_id: 'q' },
+    });
+    expect(state.entries.map(row => row.messageId)).toEqual(['answer', 'prompt']);
+  });
+});
