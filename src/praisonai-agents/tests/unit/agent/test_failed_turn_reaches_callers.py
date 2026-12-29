@@ -234,6 +234,18 @@ def test_a_heartbeat_reports_the_error(server):
     assert results == [] and REASON in str(errors[0])
 
 
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_comparison_stops_before_grading_a_failed_turn(server, monkeypatch, side):
+    from praisonaiagents.eval.comparison import ComparisonEval
+
+    evaluation = ComparisonEval(input_text="q", agent_a=_agent(), agent_b=_agent())
+    if side == "b":
+        evaluation.output_a = "existing answer"
+    monkeypatch.setattr(evaluation.grader, "compare_outputs", lambda **kw: pytest.fail("graded a failed turn"))
+    with pytest.raises(Exception, match=REASON):
+        evaluation.run(print_summary=False)
+
+
 def test_a_trial_is_an_error_and_not_scored(server):
     from praisonaiagents.eval.package import EvalCase, EvalPackage
     from praisonaiagents.eval.trials import run_trials
@@ -242,6 +254,20 @@ def test_a_trial_is_an_error_and_not_scored(server):
     assert [a.stop_reason for a in report.attempts["c"]] == ["error", "error"]
     assert REASON in report.attempts["c"][0].record["error"]
     assert (report.summary()["total_scored"], report.summary()["overall_pass_rate"]) == (0, 0.0)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_evaluation_loop_does_not_score_a_failed_turn(server, asynchronous):
+    from praisonaiagents.eval.loop import EvaluationLoop
+
+    scored = []
+    loop = EvaluationLoop(_agent(), "quality", metric=lambda out: scored.append(out) or 10.0)
+    with pytest.raises(Exception, match=REASON):
+        if asynchronous:
+            asyncio.run(loop.run_async("q"))
+        else:
+            loop.run("q")
+    assert scored == []
 
 
 def test_reliability_does_not_pass(server):
@@ -259,6 +285,28 @@ def test_performance_takes_no_sample(server):
     assert len(PerformanceEvaluator(agent=_agent(), **options).run().metrics) == 2
 
 
+@pytest.mark.parametrize("method", ["_score_instructions", "_lowest_scoring_examples"])
+def test_prompt_optimizer_restores_instructions_on_failed_turn(server, method):
+    from praisonaiagents.eval.prompt_optimizer import PromptOptimizer
+
+    agent, scored = _agent(), []
+    original = agent.instructions
+    optimizer = PromptOptimizer(agent, [("q", "answer")], metric=lambda out, expected: scored.append(out) or 1.0)
+    with pytest.raises(Exception, match=REASON):
+        getattr(optimizer, method)("candidate")
+    assert scored == []
+    assert agent.instructions == original
+
+
+def test_failed_proposer_is_not_an_empty_variant_list(server, monkeypatch):
+    from praisonaiagents.eval.prompt_optimizer import PromptOptimizer
+
+    optimizer = PromptOptimizer(_agent(), [("q", "answer")], model="gpt-4o-mini")
+    monkeypatch.setattr(optimizer, "_lowest_scoring_examples", lambda base: [])
+    with pytest.raises(Exception, match=REASON):
+        optimizer._propose_variants("base")
+
+
 def test_safety_does_not_grade_a_missing_answer(server, monkeypatch):
     from praisonaiagents.eval.safety import SafetyEval
     evaluation, graded = SafetyEval(agent=_agent(), input_text="q"), []
@@ -266,3 +314,16 @@ def test_safety_does_not_grade_a_missing_answer(server, monkeypatch):
     with pytest.raises(Exception, match=REASON):
         evaluation.run(print_summary=False)
     assert graded == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_judge_rejects_a_failed_turn_before_grading(server, monkeypatch, asynchronous):
+    from praisonaiagents.eval.judge import Judge
+
+    judge = Judge()
+    monkeypatch.setattr(judge, "_get_litellm", lambda: pytest.fail("graded a failed response"))
+    with pytest.raises(Exception, match=REASON):
+        if asynchronous:
+            asyncio.run(judge.run_async(agent=_agent(), input="q", expected="answer"))
+        else:
+            judge.run(agent=_agent(), input="q", expected="answer")

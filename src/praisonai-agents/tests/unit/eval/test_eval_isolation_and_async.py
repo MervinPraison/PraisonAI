@@ -61,6 +61,91 @@ def test_run_trials_attempts_do_not_see_each_other(monkeypatch, tmp_path):
     assert agent.chat_history == []
 
 
+@pytest.mark.parametrize("capture_record", [True, False])
+def test_trials_only_credit_tools_called_in_this_attempt(monkeypatch, tmp_path, capture_record):
+    agent = _agent(monkeypatch, tmp_path)
+    previous = {"role": "tool", "name": "search", "content": "result"}
+    agent.chat_history.append(previous)
+
+    def fake_chat(self, prompt, **kwargs):
+        assert self.chat_history == [previous]
+        if prompt == "repeat":
+            # A new call can produce the same message after history is trimmed.
+            self.chat_history[:] = [dict(previous)]
+        return "answer"
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    package = EvalPackage(name="tools", cases=[
+        EvalCase(name=name, input=name, metadata={"expected_tools": ["search"]})
+        for name in ("skip", "repeat")
+    ])
+    report = run_trials(agent, package, k=2, concurrency=2, capture_record=capture_record)
+
+    assert report.pass_rates() == {"skip": 0.0, "repeat": 1.0}
+    for name, expected in (("skip", []), ("repeat", ["search"])):
+        for attempt in report.attempts[name]:
+            assert attempt.stop_reason == "completed"
+            if capture_record:
+                assert attempt.record["tool_calls"] == expected
+    assert agent.chat_history == [previous]
+
+
+@pytest.mark.parametrize("capture_record", [True, False])
+def test_trials_complete_when_optional_history_cannot_be_read(capture_record):
+    class CustomAgent:
+        @property
+        def chat_history(self):
+            raise RuntimeError("history unavailable")
+
+        def chat(self, prompt):
+            return f"answered {prompt}"
+
+    package = EvalPackage(name="custom", cases=[
+        EvalCase(
+            name="verify", input="question", expected="answered question",
+            verify=lambda output, expected: output == expected,
+        ),
+    ])
+
+    report = run_trials(CustomAgent(), package, capture_record=capture_record)
+
+    attempt = report.attempts["verify"][0]
+    assert attempt.stop_reason == "completed"
+    assert attempt.output == "answered question"
+    assert report.pass_rates() == {"verify": 1.0}
+    if capture_record:
+        assert attempt.record["tool_calls"] == []
+    else:
+        assert attempt.record is None
+
+
+def test_trials_only_credit_response_tools_when_prior_history_is_unavailable():
+    class RecoveringHistoryAgent:
+        history_ready = False
+
+        @property
+        def chat_history(self):
+            if not self.history_ready:
+                raise RuntimeError("history unavailable before chat")
+            return [{"role": "tool", "name": "cached", "content": "old result"}]
+
+        def chat(self, prompt):
+            self.history_ready = True
+            return SimpleNamespace(tool_calls=[SimpleNamespace(name="lookup")])
+
+    package = EvalPackage(name="unreadable-history", cases=[
+        EvalCase(name=tool, input="question", metadata={"expected_tools": [tool]})
+        for tool in ("cached", "lookup")
+    ])
+
+    report = run_trials(RecoveringHistoryAgent(), package)
+
+    assert report.pass_rates() == {"cached": 0.0, "lookup": 1.0}
+    for attempts in report.attempts.values():
+        assert attempts[0].stop_reason == "completed"
+        assert attempts[0].record["tool_calls"] == ["lookup"]
+
+
 def test_run_until_async_runs_sync_chat_off_loop():
     loop_thread = threading.get_ident()
     threads = []

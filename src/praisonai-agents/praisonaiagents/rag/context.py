@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ResultItem = Union[Dict[str, Any], "SearchResultItem"]
+_TRUNCATION_MARKER = "\n\n[Context truncated...]"
 
 
 def _estimate_tokens(text: str) -> int:
@@ -139,7 +140,7 @@ def deduplicate_chunks(
 def truncate_context(
     text: str,
     max_tokens: int,
-    suffix: str = "\n\n[Context truncated...]",
+    suffix: str = _TRUNCATION_MARKER,
 ) -> str:
     """
     Truncate context to fit within token budget.
@@ -152,29 +153,24 @@ def truncate_context(
     Returns:
         Truncated text
     """
-    estimated_tokens = _estimate_tokens(text)
+    return _truncate_context(text, max_tokens, suffix)
 
-    if estimated_tokens <= max_tokens:
-        return text
+
+def _truncate_context(text: str, max_tokens: int, suffix: str, *, prefix: str = "") -> str:
+    """Fit text and its marker alongside any context already retained."""
     if max_tokens <= 0:
         return ""
+    if _estimate_tokens(prefix + text) <= max_tokens:
+        return text
 
-    # Only include the marker when the budget can hold it alongside some text.
-    suffix_tokens = _estimate_tokens(suffix) if suffix else 0
-    marker = suffix if suffix and suffix_tokens < max_tokens else ""
-    target_tokens = max_tokens - (_estimate_tokens(marker) if marker else 0)
-    truncated = _truncate_to_tokens(text, target_tokens, _estimate_tokens)
-
-    # Truncate at word boundary
+    marker = suffix if suffix and _estimate_tokens(prefix + suffix) < max_tokens else ""
+    truncated = _truncate_to_tokens(text, max_tokens, lambda head: _estimate_tokens(prefix + head + marker))
     last_space = truncated.rfind(" ")
     if last_space > len(truncated) * 0.8:
-        truncated = truncated[:last_space]
-
-    result = truncated + marker
-    while result and _estimate_tokens(result) > max_tokens:
-        truncated = truncated[:-1]
-        result = truncated + marker
-    return result
+        boundary = truncated[:last_space]
+        if _estimate_tokens(prefix + boundary + marker) <= max_tokens:
+            truncated = boundary
+    return truncated + marker
 
 
 _warned_searches: Set[type] = set()
@@ -285,7 +281,8 @@ def build_context(
         deduplicate: Whether to deduplicate chunks
         separator: Separator between chunks
         include_source: Whether to include source info
-        spans: Optional list receiving each chunk's (start, end) offset in the context
+        spans: Optional output list for the character offsets of passage text,
+            excluding the source label and truncation marker
         
     Returns:
         Tuple of (context_string, used_results)
@@ -297,11 +294,8 @@ def build_context(
     if deduplicate:
         results = deduplicate_chunks(results)
     
-    context_parts: List[str] = []
+    context = ""
     used_results: List[ResultItem] = []
-    current_tokens = 0
-    separator_tokens = _estimate_tokens(separator)
-    offset = 0
     
     for i, result in enumerate(results):
         # Skip None results
@@ -314,6 +308,7 @@ def build_context(
             continue
         
         # Build chunk text with optional source
+        label = ""
         if include_source:
             # CRITICAL: Handle metadata=None from mem0 - ensure always dict
             metadata = _extract_value(result, "metadata") or {}
@@ -323,32 +318,33 @@ def build_context(
             source = _extract_metadata_value(result, metadata, "source", "")
             filename = _extract_metadata_value(result, metadata, "filename", "")
             source_label = filename or source or f"Source {i + 1}"
-            chunk_text = f"[{source_label}]\n{text}"
-        else:
-            chunk_text = text
-        
-        chunk_tokens = _estimate_tokens(chunk_text)
+            label = f"[{source_label}]\n"
+        chunk_text = f"{label}{text}"
+
+        prefix = context + separator if context else ""
+        joined = prefix + chunk_text
+        truncated = _estimate_tokens(joined) > max_tokens
         
         # Check if we can fit this chunk
-        if current_tokens + chunk_tokens + separator_tokens > max_tokens:
+        if truncated:
             # Try to fit partial chunk
-            remaining_tokens = max_tokens - current_tokens - separator_tokens
-            if remaining_tokens > 100:  # Only include if meaningful
-                truncated = truncate_context(chunk_text, remaining_tokens, "...")
-                context_parts.append(truncated)
-                used_results.append(result)
-                if spans is not None:
-                    spans.append((offset, offset + len(truncated)))
-            break
-        
-        context_parts.append(chunk_text)
+            remaining_tokens = max_tokens - _budget_estimate_tokens(prefix)
+            if remaining_tokens <= 100:  # Only include if meaningful
+                break
+            chunk_text = _truncate_context(chunk_text, max_tokens, "...", prefix=prefix)
+            joined = prefix + chunk_text
+        passage = chunk_text.removesuffix("...") if truncated else chunk_text
+        if not passage[len(label):].strip():
+            if truncated:
+                break
+            continue
+        context = joined
         used_results.append(result)
         if spans is not None:
-            spans.append((offset, offset + len(chunk_text)))
-        offset += len(chunk_text) + len(separator)
-        current_tokens += chunk_tokens + separator_tokens
-    
-    context = separator.join(context_parts)
+            spans.append((len(prefix) + len(label), len(prefix) + len(passage)))
+        if truncated:
+            break
+
     return context, used_results
 
 

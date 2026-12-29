@@ -794,8 +794,9 @@ async def test_unrecoverable_trimmed_buffer_does_not_loop_forever(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live_first", [False, True])
 async def test_unrecoverable_partial_replay_without_snapshot_does_not_loop_forever(
-    monkeypatch,
+    monkeypatch, live_first,
 ):
     """Against an older server that sends only partial replay (no snapshot) when
     its buffer is trimmed, the client attempts resync once and advances instead
@@ -810,6 +811,10 @@ async def test_unrecoverable_partial_replay_without_snapshot_does_not_loop_forev
                 "cursor": 0,
             },
             {
+                "type": "message", "session_id": "sess-old",
+                "seq": 1, "cursor": 1, "message_id": "m1",
+                "sender_id": "agent-1", "content": "msg-1",
+            } if live_first else {
                 "type": "replay",
                 "event": {
                     "type": "message",
@@ -1613,3 +1618,25 @@ async def test_live_turn_auto_resync_recovers_final_and_next_queued_turn_with_pe
         for br in created_bridges:
             if br._tasks:
                 await asyncio.gather(*br._tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("live_cursor", "replay_cursor", "has_gap"), [(7, 8, True), (2, 5, False)])
+async def test_project_anchors_live_transport_at_the_server_snapshot(monkeypatch, live_cursor, replay_cursor, has_gap):
+    from praisonai_bot.gateway.server import GatewaySession
+
+    session = GatewaySession("session", "agent", _sequence=106)
+    for _ in range(4):
+        session.add_event(GatewayEvent(type=EventType.MESSAGE))
+
+    async def events():
+        yield GatewayEvent(type="snapshot", data={"state": session.get_snapshot()})
+        yield GatewayEvent(type=EventType.MESSAGE, data={"seq": live_cursor, "cursor": live_cursor})
+        yield GatewayEvent(
+            type=EventType.MESSAGE, sequence=106 + replay_cursor, data={"cursor": replay_cursor}
+        )
+
+    client = GatewayClient("ws://127.0.0.1", agent_id="agent")
+    monkeypatch.setattr(client, "events", events)
+    projected = [state.has_transport_gap async for state in client.project()]
+    assert projected == [False, has_gap, has_gap]

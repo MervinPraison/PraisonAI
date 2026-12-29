@@ -19,9 +19,10 @@ Usage:
 
 from praisonaiagents._logging import get_logger
 import time
-from copy import copy as _copy
+from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import partial
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ class AutoRagConfig:
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
     
-    max_context_tokens: Optional[int] = None
+    max_context_tokens: Optional[int] = 4000
     
     auto_keywords: Set[str] = field(default_factory=lambda: {
         "what", "how", "why", "when", "where", "who", "which",
@@ -92,7 +93,7 @@ class AutoRagConfig:
             "hybrid": data.get("hybrid"),
             "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
-            "max_context_tokens": data.get("max_context_tokens"),
+            "max_context_tokens": data.get("max_context_tokens", 4000),
             "auto_min_length": data.get("auto_min_length", 10),
             "citations_mode": data.get("citations_mode", "append"),
         }
@@ -311,82 +312,25 @@ class AutoRagAgent:
         """
         from ..agent.agent import Agent, _knowledge_scope
 
+        rag = self.rag
+        retrieve = rag.retrieve
+        budget = self.config.max_context_tokens
+        budgeted_retrieve = getattr(type(rag), "_retrieve_with_budget", None)
+        if budget is not None and callable(budgeted_retrieve):
+            retrieve = partial(budgeted_retrieve, rag, budget)
         scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
         if not self._agents_own_rag or not isinstance(self.agent, Agent):
-            return self.rag.retrieve(**options, **scope)
+            return retrieve(**options, **scope)
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
             agent_scope["user_id"] = user_id
         try:
-            return self.rag.retrieve(**options, **agent_scope)
+            return retrieve(**options, **agent_scope)
         except TypeError as e:
             # A custom store that knows no agents has no entries of other agents.
             if "unexpected keyword argument 'agent_id'" not in str(e):
                 raise
-            return self.rag.retrieve(**options, **scope)
-
-    @staticmethod
-    def _chunk_spans(context_pack: "ContextPack") -> Optional[list]:
-        """Read structural chunk offsets recorded by build_context."""
-        metadata = getattr(context_pack, "metadata", None)
-        if not isinstance(metadata, dict):
-            return None
-        spans = metadata.get("chunk_spans")
-        if not isinstance(spans, (list, tuple)):
-            return None
-        parsed = []
-        for span in spans:
-            if not isinstance(span, (list, tuple)) or len(span) != 2:
-                return None
-            start, end = span
-            if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end < start:
-                return None
-            parsed.append((start, end))
-        return parsed
-
-    @classmethod
-    def _citations_for_context(cls, context_pack: "ContextPack", trimmed: str, original: str) -> list:
-        """Keep citations whose structural chunk overlaps the retained context."""
-        citations = getattr(context_pack, "citations", None)
-        if not isinstance(citations, list):
-            return citations
-        spans = cls._chunk_spans(context_pack)
-        if spans is None or any(end > len(original) for _, end in spans):
-            return []
-        retained = len(trimmed)
-        marker = "\n\n[Context truncated...]"
-        if trimmed.endswith(marker):
-            retained = max(0, retained - len(marker))
-        return [
-            citation for index, citation in enumerate(citations)
-            if index < len(spans) and spans[index][0] < retained
-        ]
-
-    def _fit_context_budget(self, context_pack: "ContextPack") -> "ContextPack":
-        """Trim retrieved context to ``max_context_tokens`` and keep citations aligned."""
-        context = getattr(context_pack, "context", None)
-        budget = self.config.max_context_tokens
-        if not isinstance(context, str) or budget is None:
-            return context_pack
-        from praisonaiagents.rag.context import truncate_context
-        trimmed = truncate_context(context, budget)
-        if trimmed == context and not (budget == 0 and getattr(context_pack, "citations", None)):
-            return context_pack
-        updates = {
-            "context": trimmed,
-            "citations": (
-                self._citations_for_context(context_pack, trimmed, context)
-                if trimmed.strip() else []
-            ),
-        }
-        try:
-            return replace(context_pack, **updates)
-        except TypeError:
-            copied = _copy(context_pack)
-            for key, value in updates.items():
-                setattr(copied, key, value)
-            return copied
-
+            return retrieve(**options, **scope)
 
     def _format_response_with_citations(
         self,
@@ -411,6 +355,51 @@ class AutoRagAgent:
             for citation in context_pack.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
             return response + sources
+
+    def _fit_context_budget(self, pack: "ContextPack") -> "ContextPack":
+        budget = self.config.max_context_tokens
+        if budget is None:
+            return pack
+        from praisonaiagents.rag.context import _TRUNCATION_MARKER, truncate_context
+
+        trimmed = truncate_context(pack.context, budget)
+        if trimmed == pack.context and (budget > 0 or not pack.citations):
+            return pack
+
+        citations = []
+        kept_spans = []
+        metadata = getattr(pack, "metadata", None)
+        updates: Dict[str, Any] = {"context": trimmed, "citations": citations}
+        if isinstance(metadata, dict):
+            metadata = dict(metadata)
+            spans = metadata.pop("chunk_spans", None)
+            cutoff = len(trimmed.removesuffix(_TRUNCATION_MARKER))
+            if isinstance(spans, (list, tuple)) and len(spans) == len(pack.citations):
+                for span, citation in zip(spans, pack.citations):
+                    if (
+                        not isinstance(span, (list, tuple)) or len(span) != 2
+                        or not all(type(offset) is int for offset in span)
+                        or not 0 <= span[0] < span[1] <= len(pack.context)
+                    ):
+                        citations.clear()
+                        kept_spans.clear()
+                        break
+                    if span[0] < cutoff and pack.context[span[0]:min(span[1], cutoff)].strip():
+                        citations.append(citation)
+                        kept_spans.append((span[0], min(span[1], cutoff)))
+            if kept_spans:
+                metadata["chunk_spans"] = kept_spans
+            if "num_citations" in metadata:
+                metadata["num_citations"] = len(citations)
+            updates["metadata"] = metadata
+
+        try:
+            return replace(pack, **updates)
+        except TypeError:
+            cloned = copy(pack)
+            for key, value in updates.items():
+                setattr(cloned, key, value)
+            return cloned
     
     def chat(
         self,
@@ -465,6 +454,7 @@ class AutoRagAgent:
                 rerank=rerank,
                 user_id=user_id,
             )
+            context_pack = self._fit_context_budget(context_pack)
             
             # Use agent's chat_with_context if available
             if hasattr(self.agent, 'chat_with_context'):

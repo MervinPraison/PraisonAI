@@ -937,12 +937,13 @@ def test_skill_grant_tool_names_expands_nested_tool_lists(tmp_path):
         registry._agent_tool_auto_approve.update(saved)
 
 
-def test_auto_rag_default_budget_defers_to_rag():
+def test_auto_rag_explicit_none_budget_defers_to_rag():
     from praisonaiagents import AutoRagAgent
     from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
 
-    assert AutoRagConfig().max_context_tokens is None
-    assert AutoRagConfig.from_dict({}).max_context_tokens is None
+    assert AutoRagConfig().max_context_tokens == 4000
+    assert AutoRagConfig.from_dict({}).max_context_tokens == 4000
+    assert AutoRagConfig.from_dict({"max_context_tokens": None}).max_context_tokens is None
     assert AutoRagConfig.from_dict({"max_context_tokens": 120}).max_context_tokens == 120
 
     large = ContextPack(context="token " * 400, query="q")
@@ -951,7 +952,7 @@ def test_auto_rag_default_budget_defers_to_rag():
     agent = MagicMock(rag=rag, user_id="u")
     agent.chat_with_context.return_value = "ok"
 
-    auto_rag = AutoRagAgent(agent=agent, rag=rag)
+    auto_rag = AutoRagAgent(agent=agent, rag=rag, config=AutoRagConfig(max_context_tokens=None))
     assert auto_rag.chat("What is X?") == "ok"
     sent = agent.chat_with_context.call_args.kwargs["context"]
     assert sent.context == large.context

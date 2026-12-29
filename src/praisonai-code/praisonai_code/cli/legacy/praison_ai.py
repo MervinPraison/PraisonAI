@@ -866,7 +866,10 @@ class PraisonAI:
 
             self.agent_file = "test.yaml"
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             AgentsGenerator = _get_agents_generator()
             # Extract CLI configuration for YAML CLI parity
@@ -888,13 +891,16 @@ class PraisonAI:
             # non-OpenAI key for an OpenAI-default model) gets a raw stack trace
             # instead of clear, actionable guidance.
             import praisonai_code.cli.main as _cli_main
-            preflight = _cli_main._provider_preflight_message()
+            preflight = _cli_main._provider_preflight_message(model=getattr(args, "model", None))
             if preflight:
                 print(preflight)
                 return preflight
 
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             print(f"File {self.agent_file} created successfully")
             return f"File {self.agent_file} created successfully"
@@ -2003,6 +2009,18 @@ class PraisonAI:
             )
             sys.exit(1)
 
+    def _auto_generator_config_list(self):
+        """Config for the AutoGenerator that writes the YAML, or None.
+
+        None keeps AutoGenerator's default. With ``--model``, resolve that
+        model's endpoint after .env and saved credentials are loaded.
+        """
+        model = getattr(getattr(self, 'args', None), 'model', None)
+        if not model:
+            return None
+        from praisonai_code.llm.config import build_config_list
+        return build_config_list(include_api_type=False, model_override=model)
+
     def _extract_cli_config_for_yaml(self):
         """
         Extract CLI configuration that should be passed to YAML processing.
@@ -2500,7 +2518,10 @@ class PraisonAI:
                 self.framework = framework
                 self.agent_file = "test.yaml"
                 AutoGenerator = _get_auto_generator()
-                generator = AutoGenerator(topic=auto_args, framework=self.framework)
+                generator = AutoGenerator(
+                    topic=auto_args, framework=self.framework,
+                    config_list=self._auto_generator_config_list(),
+                )
                 self.agent_file = generator.generate()
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity
