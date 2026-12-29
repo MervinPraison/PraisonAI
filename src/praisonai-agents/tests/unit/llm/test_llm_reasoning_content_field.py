@@ -6,9 +6,10 @@ copied into ``provider_specific_fields``.
 import json
 
 import pytest
-from litellm import ModelResponse
 
 from praisonaiagents.llm.llm import LLM
+
+ModelResponse = pytest.importorskip("litellm").ModelResponse
 
 
 def _response(content, reasoning="Count the apples first."):
