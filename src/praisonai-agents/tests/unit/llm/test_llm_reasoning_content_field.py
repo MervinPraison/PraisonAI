@@ -3,6 +3,7 @@
 LiteLLM keeps ``reasoning_content`` as a field of the message itself; it is not
 copied into ``provider_specific_fields``.
 """
+import io
 import json
 
 import pytest
@@ -86,3 +87,56 @@ def test_self_reflection_reads_reasoning(monkeypatch):
     )
 
     assert any("Check the count." in text for text in shown)
+
+
+
+@pytest.fixture
+def status_jsonl(monkeypatch):
+    from praisonaiagents.output import status
+
+    monkeypatch.setattr(status, "_status_output_enabled", False)
+    monkeypatch.setattr(status, "_status_output", None)
+    monkeypatch.setattr(status, "_ai_call_count", 0)
+    output = io.StringIO()
+    status.enable_status_output(file=output, format="jsonl")
+    return output
+
+
+def _status_responses(output):
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    return [event["content"] for event in events if event["event"] == "output"]
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+@pytest.mark.parametrize("reasoning", ["Count the apples first.", "Count the apples first. " * 40])
+def test_reasoning_display_preserves_sync_jsonl_answer(monkeypatch, status_jsonl, verbose, reasoning):
+    from rich.console import Console
+
+    answer = '{"count":3}'
+    terminal = io.StringIO()
+    llm = LLM(model="deepseek/deepseek-reasoner", verbose=False)
+    monkeypatch.setattr(llm, "_console", Console(file=terminal, width=100))
+    monkeypatch.setattr(llm, "_completion_with_retry", lambda **kwargs: _response(answer, reasoning))
+
+    assert llm.get_response("Return JSON", reasoning_steps=True, stream=False, verbose=verbose) == answer
+    assert _status_responses(status_jsonl) == [answer]
+    assert ("Count the apples first." in terminal.getvalue()) == verbose
+
+
+@pytest.mark.asyncio
+async def test_reasoning_display_preserves_async_jsonl_answer(monkeypatch, status_jsonl):
+    from rich.console import Console
+
+    answer = '{"count":3}'
+    terminal = io.StringIO()
+    llm = LLM(model="deepseek/deepseek-reasoner", verbose=False)
+
+    async def fake_acompletion(**kwargs):
+        return _response(answer, "Count the apples first. " * 40)
+
+    monkeypatch.setattr(llm, "_console", Console(file=terminal, width=100))
+    monkeypatch.setattr(llm, "_acompletion_with_retry", fake_acompletion)
+
+    assert await llm.get_response_async("Return JSON", reasoning_steps=True, stream=False, verbose=True) == answer
+    assert _status_responses(status_jsonl) == [answer]
+    assert "Count the apples first." in terminal.getvalue()

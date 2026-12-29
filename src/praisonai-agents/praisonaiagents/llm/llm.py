@@ -4656,13 +4656,13 @@ Respond with ONLY a valid JSON tool call in this format:
                         
                         # Execute callbacks and display based on verbose setting
                         generation_time_val = time.time() - current_time
-                        response_content = f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}" if reasoning_content else response_text
                         
                         # Optionally display reasoning if present
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
                                 f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4696,7 +4696,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _get_display_functions()['execute_sync_callback'](
                                 'interaction',
                                 message=original_prompt,
-                                response=response_content,
+                                response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 agent_name=agent_name,
@@ -5614,6 +5614,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
                             f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                            _callback_response=reflection_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7088,6 +7089,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
                             f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7568,6 +7570,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
                         f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                        _callback_response=reflection_text,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,

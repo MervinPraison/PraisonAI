@@ -326,7 +326,11 @@ def _safe_console_print(console, *renderables, **kwargs):
             # redirected file), not the process-wide sys.stdout.
             print(plain, file=stream if stream is not None else None)
 
-def display_interaction(message, response, markdown=True, generation_time=None, console=None, agent_name=None, agent_role=None, agent_tools=None, task_name=None, task_description=None, task_id=None, metrics=None):
+def display_interaction(
+    message, response, markdown=True, generation_time=None, console=None,
+    agent_name=None, agent_role=None, agent_tools=None, task_name=None,
+    task_description=None, task_id=None, metrics=None, *, _callback_response=None,
+):
     """Synchronous version of display_interaction.
     
     Displays the task/message and response in clean panels with semantic colors
@@ -350,11 +354,11 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
     if not response or not response.strip():
         return
 
-    # Execute synchronous callbacks
+    # Rendered reasoning belongs in the terminal. Callbacks receive the answer.
     execute_sync_callback(
         'interaction',
         message=message,
-        response=response,
+        response=response if _callback_response is None else _callback_response,
         markdown=markdown,
         generation_time=generation_time,
         agent_name=agent_name,
