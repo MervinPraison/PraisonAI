@@ -59,7 +59,7 @@ async def test_get_response_async_reasoning_steps_shows_reasoning(monkeypatch):
     shown = []
     from praisonaiagents.llm import llm as llm_module
     real = llm_module._get_display_functions()
-    fake = dict(real, display_interaction=lambda prompt, text, **kw: shown.append(text))
+    fake = dict(real, display_interaction=lambda prompt, text, **kw: shown.append(kw.get("_display_prefix", "") + text))
     monkeypatch.setattr(llm_module, "_get_display_functions", lambda: fake)
 
     result = await llm.get_response_async("How many apples?", reasoning_steps=True, verbose=True)
@@ -78,7 +78,7 @@ def test_self_reflection_reads_reasoning(monkeypatch):
     shown = []
     from praisonaiagents.llm import llm as llm_module
     real = llm_module._get_display_functions()
-    fake = dict(real, display_interaction=lambda prompt, text, **kw: shown.append(text))
+    fake = dict(real, display_interaction=lambda prompt, text, **kw: shown.append(kw.get("_display_prefix", "") + text))
     monkeypatch.setattr(llm_module, "_get_display_functions", lambda: fake)
 
     llm.get_response(
@@ -108,7 +108,11 @@ def _status_responses(output):
 
 
 @pytest.mark.parametrize("verbose", [False, True])
-@pytest.mark.parametrize("reasoning", ["Count the apples first.", "Count the apples first. " * 40])
+@pytest.mark.parametrize(
+    "reasoning",
+    ["Count the apples first.", "Count the apples first. " * 40, "Count the apples first. " * 1000],
+    ids=["short", "long", "over-display-limit"],
+)
 def test_reasoning_display_preserves_sync_jsonl_answer(monkeypatch, status_jsonl, verbose, reasoning):
     from rich.console import Console
 
@@ -121,6 +125,7 @@ def test_reasoning_display_preserves_sync_jsonl_answer(monkeypatch, status_jsonl
     assert llm.get_response("Return JSON", reasoning_steps=True, stream=False, verbose=verbose) == answer
     assert _status_responses(status_jsonl) == [answer]
     assert ("Count the apples first." in terminal.getvalue()) == verbose
+    assert (answer in terminal.getvalue()) == verbose
 
 
 @pytest.mark.asyncio
@@ -132,7 +137,7 @@ async def test_reasoning_display_preserves_async_jsonl_answer(monkeypatch, statu
     llm = LLM(model="deepseek/deepseek-reasoner", verbose=False)
 
     async def fake_acompletion(**kwargs):
-        return _response(answer, "Count the apples first. " * 40)
+        return _response(answer, "Count the apples first. " * 1000)
 
     monkeypatch.setattr(llm, "_console", Console(file=terminal, width=100))
     monkeypatch.setattr(llm, "_acompletion_with_retry", fake_acompletion)
@@ -140,3 +145,40 @@ async def test_reasoning_display_preserves_async_jsonl_answer(monkeypatch, statu
     assert await llm.get_response_async("Return JSON", reasoning_steps=True, stream=False, verbose=True) == answer
     assert _status_responses(status_jsonl) == [answer]
     assert "Count the apples first." in terminal.getvalue()
+    assert answer in terminal.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reasoning", ["Check the count.", None], ids=["reasoning", "no-reasoning"])
+async def test_intermediate_reflection_does_not_replace_jsonl_answer(
+    monkeypatch, status_jsonl, asynchronous, reasoning
+):
+    from rich.console import Console
+
+    # The sync tool loop returns directly for a nonempty first answer.
+    answer = '{"count":3}' if asynchronous else ""
+    terminal = io.StringIO()
+    llm = LLM(model="deepseek/deepseek-reasoner", verbose=False)
+    monkeypatch.setattr(llm, "_console", Console(file=terminal, width=100))
+    responses = iter([
+        _response(answer),
+        _response(json.dumps({"reflection": "Looks good.", "satisfactory": "yes"}), reasoning),
+    ])
+
+    async def fake_acompletion(**kwargs):
+        return next(responses)
+
+    options = {"reasoning_steps": True, "stream": False, "verbose": True,
+               "self_reflect": True, "max_reflect": 1, "min_reflect": 1}
+    if asynchronous:
+        monkeypatch.setattr(llm, "_acompletion_with_retry", fake_acompletion)
+        result = await llm.get_response_async("Return JSON", **options)
+    else:
+        monkeypatch.setattr(llm, "_completion_with_retry", lambda **kwargs: next(responses))
+        result = llm.get_response("Return JSON", **options)
+
+    assert result == answer
+    assert _status_responses(status_jsonl) == ([answer] if answer else [])
+    heading = "Reflection reasoning:" if reasoning else "Self-reflection (non-streaming):"
+    assert heading in terminal.getvalue()

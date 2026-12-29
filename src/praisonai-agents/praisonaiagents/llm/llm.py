@@ -4661,7 +4661,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                f"Answer:\n{response_text}",
+                                _display_prefix=f"Reasoning:\n{reasoning_content}",
                                 _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
@@ -5613,8 +5614,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if verbose and reasoning_content:
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
-                            f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
-                            _callback_response=reflection_text,
+                            f"Reflection result:\n{reflection_text}",
+                            _display_prefix=reasoning_content,
+                            _notify=False,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -5629,6 +5631,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Self-reflection (non-streaming):",
                             reflection_text,
+                            _notify=False,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7088,7 +7091,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
-                            f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            f"Answer:\n{response_text}",
+                            _display_prefix=f"Reasoning:\n{reasoning_content}",
                             _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
@@ -7569,8 +7573,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if verbose and reasoning_content:
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
-                        f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
-                        _callback_response=reflection_text,
+                        f"Reflection result:\n{reflection_text}",
+                        _display_prefix=reasoning_content,
+                        _notify=False,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7585,6 +7590,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Self-reflection (non-streaming):",
                         reflection_text,
+                        _notify=False,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,

@@ -330,6 +330,7 @@ def display_interaction(
     message, response, markdown=True, generation_time=None, console=None,
     agent_name=None, agent_role=None, agent_tools=None, task_name=None,
     task_description=None, task_id=None, metrics=None, *, _callback_response=None,
+    _display_prefix=None, _notify=True,
 ):
     """Synchronous version of display_interaction.
     
@@ -354,21 +355,22 @@ def display_interaction(
     if not response or not response.strip():
         return
 
-    # Rendered reasoning belongs in the terminal. Callbacks receive the answer.
-    execute_sync_callback(
-        'interaction',
-        message=message,
-        response=response if _callback_response is None else _callback_response,
-        markdown=markdown,
-        generation_time=generation_time,
-        agent_name=agent_name,
-        agent_role=agent_role,
-        agent_tools=agent_tools,
-        task_name=task_name,
-        task_description=task_description,
-        task_id=task_id,
-        metrics=metrics
-    )
+    # Intermediate displays are not final interaction outputs.
+    if _notify:
+        execute_sync_callback(
+            'interaction',
+            message=message,
+            response=response if _callback_response is None else _callback_response,
+            markdown=markdown,
+            generation_time=generation_time,
+            agent_name=agent_name,
+            agent_role=agent_role,
+            agent_tools=agent_tools,
+            task_name=task_name,
+            task_description=task_description,
+            task_id=task_id,
+            metrics=metrics
+        )
 
     # Build response title with time
     response_title = "Response"
@@ -390,6 +392,11 @@ def display_interaction(
         if model:
             metrics_line += f" · {model}"
         response_content = response + metrics_line
+
+    # Limit reasoning separately so it cannot use the answer's display budget.
+    if _display_prefix:
+        prefix = _clean_display_content(str(_display_prefix))
+        response_content = f"{prefix}\n\n{response_content}"
 
     message = _shown_task(task_description, message)
     # Task is inline (less visual weight), Response keeps panel (it's the main content)
