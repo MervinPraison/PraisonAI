@@ -1,5 +1,6 @@
 """Per-request retrieved context and AutoRagAgent context budgets (#8214 section 2)."""
 
+import html
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -1024,3 +1025,63 @@ def test_guardrail_wrap_and_redaction_does_not_restore_removed_text(stub):
     assert sent.count("<retrieved_context>") == 1
     assert "SECRET" not in str(agent.chat_history)
     assert "retrieved_context" not in str(agent.chat_history).lower()
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [html.escape, lambda text: text.replace("<", "&lt;").replace(">", "&gt;")],
+    ids=["html_escape", "angle_brackets"],
+)
+def test_guardrail_html_escaped_context_tags_stay_out_of_history(stub, escape):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    context = "RETRIEVED-HTML-ALPHA"
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, escape(content)
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack(context, citation=True))
+
+    assert "Sources:" in result and "doc.pdf" in result
+    assert context in str(REQUESTS[0][1])
+    history = str(agent.chat_history)
+    assert context not in history
+    assert "&lt;" not in history and "retrieved_context" not in history.lower()
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+    REQUESTS.clear()
+    agent.chat("follow up")
+    assert all(context not in str(req) for _, req in REQUESTS)
+    assert all("&lt;" not in str(req) for _, req in REQUESTS)
+
+
+def test_guardrail_escaped_context_without_close_tag_fails_closed(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    context = "RETRIEVED-TRUNCATED-BETA"
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            escaped = html.escape(content)
+            return True, escaped.split("&lt;/retrieved_context&gt;", 1)[0]
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack(context, citation=True))
+
+    assert "Sources:" not in result
+    assert all(context not in str(req) for _, req in REQUESTS)
+    assert all("&lt;" not in str(req) for _, req in REQUESTS)
+    history = str(agent.chat_history)
+    assert context not in history
+    assert "&lt;" not in history and "retrieved_context" not in history.lower()
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+    REQUESTS.clear()
+    agent.chat("follow up")
+    assert all(context not in str(req) for _, req in REQUESTS)

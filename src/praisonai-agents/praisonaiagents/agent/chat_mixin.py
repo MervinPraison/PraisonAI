@@ -8,6 +8,7 @@ and response processing. Extracted from agent.py for maintainability.
 import asyncio
 import contextlib
 import contextvars
+import html
 from functools import partial, wraps
 import os
 import re
@@ -1343,6 +1344,40 @@ class ChatMixin:
             return "", ""
         return block[:position], block[position + len(context):]
 
+    @staticmethod
+    def _escaped_literal_variants(literal: str, *, include_raw: bool = True) -> tuple:
+        """Return HTML-escaped spellings of a context template literal."""
+        variants = {literal} if include_raw else set()
+        variants.update((html.escape(literal, quote=False), html.escape(literal)))
+        for open_entity in ("&lt;", "&#60;", "&#x3c;"):
+            for close_entity in ("&gt;", "&#62;", "&#x3e;"):
+                variants.add(
+                    literal.replace("<", open_entity).replace(">", close_entity)
+                )
+        return tuple(v for v in variants if v)
+
+    def _locate_escaped_context_block(self, text: str, prefix: str, postfix: str) -> str:
+        """Return the part of ``text`` starting at an HTML-escaped context header.
+
+        Both markers must be present in escaped form; a truncated rewrite that
+        lost the closing marker returns "" so the caller fails closed.
+        """
+        low = text.lower()
+        open_positions = (
+            [low.find(v.lower()) for v in self._escaped_literal_variants(prefix) if v.lower() in low]
+            if prefix
+            else [0]
+        )
+        if not open_positions:
+            return ""
+        position = min(open_positions)
+        tail = low[position:]
+        if postfix and not any(
+            v.lower() in tail for v in self._escaped_literal_variants(postfix)
+        ):
+            return ""
+        return text[position:]
+
     def _run_input_guardrail(self, text: str):
         """Run the configured input guardrail on a single text part."""
         fn = getattr(self, "_guardrail_fn", None)
@@ -1375,7 +1410,11 @@ class ChatMixin:
             return guarded_prompt
         candidate = self._apply_turn_context(prompt, entry)
         if not isinstance(guarded_prompt, str) or not isinstance(prompt, str):
-            return prompt if not isinstance(guarded_prompt, str) else guarded_prompt
+            if not isinstance(guarded_prompt, str):
+                return prompt
+            self._consume_turn_context()
+            _turn_context_suppressed.set((self, True))
+            return prompt
         if guarded_prompt == candidate:
             return prompt
         self._consume_turn_context()
@@ -1418,21 +1457,43 @@ class ChatMixin:
             suffix = ""
 
         has_context = bool(suffix.strip()) and bool(c_sanitized.strip()) and c_sanitized != history_prompt
+        escaped_context = False
         if has_context and not entry[2] and (prefix or postfix):
             low = suffix.lower()
-            has_context = (not prefix or prefix.lower() in low) and (
-                not postfix or postfix.lower() in low
-            )
-            if not has_context and prefix:
+            raw_open = not prefix or prefix.lower() in low
+            raw_close = not postfix or postfix.lower() in low
+            if raw_open and raw_close:
+                pass
+            elif prefix and prefix.lower() in low:
                 # A shortening guardrail may have cut off the closing marker.
-                has_context = prefix.lower() in low
+                pass
+            else:
+                # HTML-escaped tags no longer match the raw template literals.
+                # Reuse the escaped block for this turn's model request when both
+                # markers can be located, and fail closed when they cannot.
+                escaped_context = any(
+                    v.lower() in low
+                    for v in (
+                        self._escaped_literal_variants(prefix, include_raw=False)
+                        + self._escaped_literal_variants(postfix, include_raw=False)
+                    )
+                )
+                escaped_block = self._locate_escaped_context_block(
+                    suffix, prefix, postfix
+                )
+                if escaped_block:
+                    suffix = escaped_block
+                else:
+                    has_context = False
         if has_context:
             # The guardrail already formatted/redacted the context block; reuse
             # its suffix verbatim for this turn only, hidden from reentrant calls.
             _turn_context_pack.set((self, suffix, True, _active_turn_call.get()))
             return history_prompt
         _turn_context_suppressed.set((self, True))
-        return guarded_prompt
+        # Escaped context may never be returned as the history prompt, since
+        # chat_history would resend retrieved text on every subsequent turn.
+        return history_prompt if escaped_context else guarded_prompt
 
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
