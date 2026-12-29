@@ -1484,7 +1484,9 @@ class ChatMixin:
 
         has_context = bool(suffix.strip()) and bool(c_sanitized.strip()) and c_sanitized != history_prompt
         escaped_context = False
-        if has_context and not entry[2] and (prefix or postfix):
+        # Formatting-only rewrites keep the whole block. Use the actual
+        # guardrail output, even when its template whitespace has changed.
+        if has_context and not entry[2] and (prefix or postfix) and suffix.split() != block.split():
             low = suffix.lower()
             raw_open = not prefix or prefix.lower() in low
             raw_close = not postfix or postfix.lower() in low

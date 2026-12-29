@@ -284,7 +284,7 @@ class AutoRagAgent:
         rerank: Optional[bool],
         user_id: Optional[str],
     ) -> "ContextPack":
-        """Retrieve context, honouring Agent scope, config overrides and context budget."""
+        """Retrieve context, honouring Agent scope and explicit configuration overrides."""
         options: Dict[str, Any] = {
             "top_k": self.config.top_k if top_k is None else top_k,
             "hybrid": self.config.hybrid if hybrid is None else hybrid,
@@ -302,7 +302,7 @@ class AutoRagAgent:
                 context_pack = self._retrieve(query=message, user_id=user_id, **options)
         else:
             context_pack = self._retrieve(query=message, user_id=user_id, **options)
-        return self._fit_context_budget(context_pack)
+        return context_pack
 
     def _retrieve(self, *, user_id: Optional[str] = None, **options) -> "ContextPack":
         """Search within the scope of the agent, as ``agent.retrieve()`` does.

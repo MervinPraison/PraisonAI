@@ -156,7 +156,7 @@ def test_auto_rag_formats_none_response_without_type_error():
     assert auto_rag._format_response_with_citations(None, _pack(citation=True)) is None
 
 
-def test_auto_rag_fits_retrieved_context_to_its_token_budget():
+def test_auto_rag_fits_retrieved_context_to_its_token_budget(monkeypatch):
     from praisonaiagents import AutoRagAgent
     from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
 
@@ -169,7 +169,10 @@ def test_auto_rag_fits_retrieved_context_to_its_token_budget():
     auto_rag = AutoRagAgent(
         agent=agent, rag=rag, config=AutoRagConfig(max_context_tokens=50)
     )
+    fit = Mock(wraps=auto_rag._fit_context_budget)
+    monkeypatch.setattr(auto_rag, "_fit_context_budget", fit)
     assert auto_rag.chat("What is X?") == "ok"
+    fit.assert_called_once_with(large)
 
     sent = agent.chat_with_context.call_args.kwargs["context"]
     assert len(sent.context) < len(large.context)
@@ -1007,6 +1010,39 @@ def test_guardrail_rewrites_keep_history_clean_and_citations(stub, mode):
     assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
         expected_history
     ]
+
+
+
+@pytest.mark.parametrize("template", [
+    "<retrieved_context>\n{context}\n</retrieved_context>",
+    "Retrieved   notes:\n{context}\nEnd of   notes.",
+])
+def test_whitespace_normalization_keeps_context_and_citations_for_one_request(stub, template):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class NormalizeSpacing:
+        def validate_input(self, content, **kwargs):
+            return True, " ".join(content.split())
+
+    agent = _agent(
+        "openai_client",
+        stub,
+        guardrails=NormalizeSpacing(),
+        retrieval_config={"context_template": template},
+    )
+    context = "ordinary retrieved passage"
+    answer = agent.chat_with_context("What is   X?", _pack(context, citation=True))
+
+    assert "doc.pdf" in answer
+    assert any(context in str(request) for _, request in REQUESTS)
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "What is X?"
+    ]
+    assert context not in str(agent.chat_history)
+
+    REQUESTS.clear()
+    agent.chat("Follow up")
+    assert all(context not in str(request) for _, request in REQUESTS)
 
 
 def test_guardrail_wrap_and_redaction_does_not_restore_removed_text(stub):
