@@ -195,7 +195,15 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     # resolves its tools identically to running the same file directly, instead
     # of silently dropping everything but a hardcoded name.
     tools = []
-    if agent_config.get('tools'):
+    tool_names = list(agent_config.get('tools') or [])
+    # The scheduler runs the first task's description when there is no
+    # top-level task, so that task's tools belong to the run too.
+    tasks = agent_config.get('tasks')
+    task_list = list(tasks.values()) if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else []
+    first_task = task_list[0] if task_list and isinstance(task_list[0], dict) else None
+    if first_task and first_task.get('description') == agent_config.get('task'):
+        tool_names += [t for t in first_task.get('tools') or [] if t not in tool_names]
+    if tool_names:
         try:
             from praisonai.tool_resolver import _get_default_resolver
         except ImportError:
@@ -210,10 +218,10 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
                     {"roles": {name: agent_config}}
                 )
                 # resolve_all_from_yaml also returns every local tool it
-                # discovered; keep only the ones this agent lists, as
-                # `praisonai run` does.
+                # discovered; keep only the ones this agent and the task it
+                # runs list, as `praisonai run` does.
                 from ..framework_adapters._config_builder import _resolve_tools
-                tools = _resolve_tools(agent_config['tools'], resolved)
+                tools = _resolve_tools(tool_names, resolved)
             except Exception as e:
                 logger.warning(f"Tool resolution failed for scheduled agent: {e}")
         else:
