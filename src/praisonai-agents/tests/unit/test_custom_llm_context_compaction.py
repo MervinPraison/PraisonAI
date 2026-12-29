@@ -73,3 +73,56 @@ def test_chat_compaction_keeps_messages_appended_meanwhile(sent):
 
     assert sent and sent[0] < 42
     assert any(message is late for message in agent.chat_history)
+
+
+
+@pytest.mark.parametrize("failure", ["provider", "guardrail"])
+def test_rejected_chat_keeps_original_and_late_history(sent, monkeypatch, failure):
+    agent = _agent()
+    original = list(agent.chat_history)
+    late = {"role": "assistant", "content": "concurrent answer"}
+    observed = []
+
+    def respond(kwargs):
+        observed.append(len(kwargs["chat_history"]))
+        agent.chat_history.append(late)
+        if failure == "provider":
+            raise RuntimeError("provider failed")
+        return "rejected answer"
+
+    def reject(*args, **kwargs):
+        raise ValueError("guardrail rejected response")
+
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery", respond)
+    if failure == "guardrail":
+        monkeypatch.setattr(agent, "_apply_guardrail_with_retry", reject)
+
+    response = agent.chat("hello")
+
+    assert observed and observed[0] < len(original)
+    if failure == "provider":
+        assert response is None
+    else:
+        assert "safety guardrail" in response
+    assert agent.chat_history == original + [late]
+
+
+def test_accepted_chat_never_reinstates_a_removed_history_message(sent, monkeypatch):
+    agent = _agent()
+    original = list(agent.chat_history)
+    removed = original[-2]
+
+    def respond(kwargs):
+        agent.chat_history.remove(removed)
+        return "approved answer"
+
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery", respond)
+
+    assert agent.chat("hello") == "approved answer"
+
+    expected = [message for message in original if message is not removed]
+    assert agent.chat_history == [
+        *expected,
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "approved answer"},
+    ]
