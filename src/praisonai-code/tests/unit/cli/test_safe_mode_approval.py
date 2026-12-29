@@ -200,3 +200,28 @@ def test_atomcode_backend_has_no_tools_without_flag_and_env(monkeypatch):
     assert "--no-tools" in AtomCodeBackend().config.args
     assert "--no-tools" not in AtomCodeBackend(unsafe=True).config.args
     assert "--no-tools" in DEFAULT_CONFIG.args
+
+
+def test_atomcode_replaced_arguments_do_not_enable_tools(monkeypatch):
+    """Arguments from a config or a registry override are not one of the two opt-ins."""
+    from praisonai_code.cli_backends.atomcode import AtomCodeBackend
+    from praisonai_code.cli_backends.registry import resolve_cli_backend
+    from praisonaiagents.cli_backend.protocols import CliBackendConfig
+
+    replaced = ["--output-format", "jsonl"]
+
+    def backends(**options):
+        overridden = AtomCodeBackend(**options)
+        overridden.config.args = list(replaced)
+        return [AtomCodeBackend(CliBackendConfig(command="atomcode", args=list(replaced)), **options), overridden]
+
+    def tools_off(backend):
+        return backend._build_command("hi").count("--no-tools") == 1
+
+    monkeypatch.delenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS", raising=False)
+    closed = [*backends(), *backends(unsafe=True), resolve_cli_backend("atomcode"),
+              resolve_cli_backend("atomcode", overrides={"args": list(replaced)})]
+    monkeypatch.setenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS", "1")
+    closed += backends()
+    assert all(tools_off(backend) for backend in closed)
+    assert not any(tools_off(backend) for backend in [AtomCodeBackend(unsafe=True), *backends(unsafe=True)])

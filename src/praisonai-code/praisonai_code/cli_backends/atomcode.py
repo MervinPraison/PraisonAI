@@ -40,7 +40,8 @@ class AtomCodeBackend:
                 It then runs shell commands without asking, and refuses other calls that need approval
         """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
-        if unsafe and os.getenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS") == "1":
+        self._allow_tools = unsafe and os.getenv("PRAISONAI_ATOMCODE_BYPASS_PERMISSIONS") == "1"
+        if self._allow_tools:
             logger.warning("SECURITY WARNING: AtomCode backend running with tools - shell commands are not approved!")
             self.config.args = [arg for arg in self.config.args if arg != "--no-tools"]
         # AtomCode names its own sessions: our session id -> the one to resume.
@@ -83,6 +84,8 @@ class AtomCodeBackend:
     def _build_command(self, prompt: str, *, session: Optional[CliSessionBinding] = None,
                        images: Optional[List[str]] = None, system_prompt: Optional[str] = None, **kwargs) -> List[str]:
         cmd = [self.config.command, *self.config.args]
+        if not self._allow_tools and "--no-tools" not in cmd:
+            cmd.append("--no-tools")  # a config or a registry override may have replaced the default arguments
         if kwargs.get("model"):
             cmd.append(f"--model={kwargs['model']}")
         if session and session.session_id and session.is_resume:
