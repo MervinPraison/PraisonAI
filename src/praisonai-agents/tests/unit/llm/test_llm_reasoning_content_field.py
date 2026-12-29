@@ -92,8 +92,10 @@ def test_self_reflection_reads_reasoning(monkeypatch):
 
 @pytest.fixture
 def status_jsonl(monkeypatch):
+    from praisonaiagents import main
     from praisonaiagents.output import status
 
+    monkeypatch.setattr(main, "sync_display_callbacks", main.sync_display_callbacks.copy())
     monkeypatch.setattr(status, "_status_output_enabled", False)
     monkeypatch.setattr(status, "_status_output", None)
     monkeypatch.setattr(status, "_ai_call_count", 0)
@@ -151,20 +153,28 @@ async def test_reasoning_display_preserves_async_jsonl_answer(monkeypatch, statu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("reasoning", ["Check the count.", None], ids=["reasoning", "no-reasoning"])
-async def test_intermediate_reflection_does_not_replace_jsonl_answer(
-    monkeypatch, status_jsonl, asynchronous, reasoning
+@pytest.mark.parametrize("observer", ["jsonl", "callback"])
+async def test_intermediate_reflection_display_and_callbacks(
+    monkeypatch, status_jsonl, asynchronous, reasoning, observer
 ):
+    from praisonaiagents import register_display_callback
     from rich.console import Console
+
+    interactions = []
+
+    def on_interaction(message, response):
+        interactions.append((message, response))
+
+    if observer == "callback":
+        register_display_callback("interaction", on_interaction)
 
     # The sync tool loop returns directly for a nonempty first answer.
     answer = '{"count":3}' if asynchronous else ""
     terminal = io.StringIO()
     llm = LLM(model="deepseek/deepseek-reasoner", verbose=False)
     monkeypatch.setattr(llm, "_console", Console(file=terminal, width=100))
-    responses = iter([
-        _response(answer),
-        _response(json.dumps({"reflection": "Looks good.", "satisfactory": "yes"}), reasoning),
-    ])
+    reflection = json.dumps({"reflection": "Looks good.", "satisfactory": "yes"})
+    responses = iter([_response(answer), _response(reflection, reasoning)])
 
     async def fake_acompletion(**kwargs):
         return next(responses)
@@ -179,6 +189,10 @@ async def test_intermediate_reflection_does_not_replace_jsonl_answer(
         result = llm.get_response("Return JSON", **options)
 
     assert result == answer
-    assert _status_responses(status_jsonl) == ([answer] if answer else [])
     heading = "Reflection reasoning:" if reasoning else "Self-reflection (non-streaming):"
+    if observer == "jsonl":
+        assert _status_responses(status_jsonl) == ([answer] if answer else [])
+    else:
+        expected = f"{reasoning}\n\nReflection result:\n{reflection}" if reasoning else reflection
+        assert (heading, expected) in interactions
     assert heading in terminal.getvalue()
