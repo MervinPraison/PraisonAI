@@ -147,7 +147,10 @@ raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
 def _raise_if_failed(turns, agent, reply):
     """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
     reply = _raise_if_cut(turns, agent, reply)
-    reason = getattr(reply, "completion_reason", None)  # an autonomous run says so in its result
+    from .autonomy import AutonomyResult
+
+    # An adapter may use completion_reason for its own application data.
+    reason = reply.completion_reason if isinstance(reply, AutonomyResult) else None
     if reason in ("timeout", "interrupted"):
         raise InterruptedError(reply.output)
     if reason == "error":
