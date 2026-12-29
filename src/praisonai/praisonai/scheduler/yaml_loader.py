@@ -209,7 +209,11 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
                 resolved = resolver.resolve_all_from_yaml(
                     {"roles": {name: agent_config}}
                 )
-                tools = list(resolved.values())
+                # resolve_all_from_yaml also returns every local tool it
+                # discovered; keep only the ones this agent lists, as
+                # `praisonai run` does.
+                from ..framework_adapters._config_builder import _resolve_tools
+                tools = _resolve_tools(agent_config['tools'], resolved)
             except Exception as e:
                 logger.warning(f"Tool resolution failed for scheduled agent: {e}")
         else:
