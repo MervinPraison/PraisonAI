@@ -37,12 +37,30 @@ class ModelPricing:
     output_price_per_1m: float  # Price per 1M output tokens
     context_window: int = 128000
     priced: bool = True  # False when no real price is known for the model
+    cached_input_price_per_1m: Optional[float] = None  # None: use the agent's cache rate
 
-    def calculate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        """Calculate cost for given token counts."""
-        input_cost = (input_tokens / 1_000_000) * self.input_price_per_1m
+    def calculate_cost(self, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
+        """Calculate cost for given token counts.
+
+        ``cached_tokens`` are the part of ``input_tokens`` read from the
+        provider's prompt cache. They cost the full input price when no cache
+        rate is known.
+        """
+        cached = max(0, min(int(cached_tokens or 0), input_tokens))
+        input_cost = ((input_tokens - cached) / 1_000_000) * self.input_price_per_1m
+        if cached:
+            input_cost += (cached / 1_000_000) * self._cached_input_price()
         output_cost = (output_tokens / 1_000_000) * self.output_price_per_1m
         return input_cost + output_cost
+
+    def _cached_input_price(self) -> float:
+        """Price per 1M cached input tokens, from the agent's table unless set here."""
+        if self.cached_input_price_per_1m is not None:
+            return self.cached_input_price_per_1m
+        from praisonaiagents.utils.cost_utils import _FALLBACK_PRICING
+
+        agent_rates = _FALLBACK_PRICING.get(self.model_name, {})
+        return self.input_price_per_1m * agent_rates.get("cache_read", 1.0)
 
 
 # Default pricing for common models (as of late 2024)
@@ -119,11 +137,13 @@ def _litellm_pricing(name: str) -> Optional[ModelPricing]:
         out_cost = entry.get("output_cost_per_token")
         if in_cost is None or out_cost is None:
             continue
+        cache_cost = entry.get("cache_read_input_token_cost")
         return ModelPricing(
             name,
             round(in_cost * 1_000_000, 6),
             round(out_cost * 1_000_000, 6),
             entry.get("max_input_tokens") or 128000,
+            cached_input_price_per_1m=round(cache_cost * 1_000_000, 6) if cache_cost else None,
         )
     return None
 
@@ -165,9 +185,9 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
     """Return ``{in, out, cost}`` for usage in the global token collector.
 
     Shared by headless ``code -p`` and the interactive ``/cost`` command so the
-    two can't drift. Each collector model key is priced separately; ``cost`` is
-    ``None`` when tokens were spent on a model with no known price rather than
-    a made-up figure.
+    two can't drift. Each collector model key is priced separately, cached input
+    at the model's cache rate; ``cost`` is ``None`` when tokens were spent on a
+    model with no known price rather than a made-up figure.
     """
     usage: Dict[str, Any] = {"in": 0, "out": 0, "cost": 0.0}
     try:
@@ -183,7 +203,7 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
 
     by_model = summary.get("by_model") or {}
     if not by_model:
-        by_model = {model or "": {"input_tokens": usage["in"], "output_tokens": usage["out"]}}
+        by_model = {model or "": totals}
     try:
         cost = 0.0
         for model_name, metrics in by_model.items():
@@ -195,7 +215,8 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
             if not pricing.priced:
                 usage["cost"] = None
                 return usage
-            cost += pricing.calculate_cost(in_tok, out_tok)
+            cached_tok = int((metrics or {}).get("cached_tokens", 0) or 0)
+            cost += pricing.calculate_cost(in_tok, out_tok, cached_tok)
         usage["cost"] = cost
     except Exception:
         usage["cost"] = 0.0
@@ -391,7 +412,7 @@ class CostTracker:
         
         # Calculate cost
         pricing = get_pricing(model)
-        cost = pricing.calculate_cost(input_tokens, output_tokens)
+        cost = pricing.calculate_cost(input_tokens, output_tokens, cached_tokens)
         
         # Create request stats
         stats = RequestStats(

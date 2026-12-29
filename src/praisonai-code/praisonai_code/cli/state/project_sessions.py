@@ -575,10 +575,11 @@ def accumulate_session_usage(
                 delta_cost += pricing.calculate_cost(
                     int((metrics or {}).get("input_tokens", 0) or 0),
                     int((metrics or {}).get("output_tokens", 0) or 0),
+                    int((metrics or {}).get("cached_tokens", 0) or 0),
                 )
         else:
             pricing = get_pricing(model or "default")
-            delta_cost = pricing.calculate_cost(delta_in, delta_out)
+            delta_cost = pricing.calculate_cost(delta_in, delta_out, delta_cached)
     except Exception:
         delta_cost = 0.0
 
