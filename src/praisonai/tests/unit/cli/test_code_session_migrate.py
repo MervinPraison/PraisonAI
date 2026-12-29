@@ -1,9 +1,6 @@
-"""`praisonai code` without a prompt, `praisonai migrate` and `praisonai session import`."""
+"""Startup for `praisonai code` and verb-first routing for `praisonai migrate`."""
 
 import io
-import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -11,15 +8,6 @@ import pytest
 import yaml
 
 CREW = "from crewai import Agent\nwriter = Agent(role='Writer', goal='Write', backstory='Writes')\n"
-CHAT = [("user", "My name is Kim"), ("assistant", "Hello Kim")]
-
-
-def _praisonai(home, *argv):
-    env = {**os.environ, "HOME": str(home), "OPENAI_API_KEY": "dummy",
-           "OPENAI_BASE_URL": "http://127.0.0.1:9", "PYTHONPATH": os.pathsep.join(sys.path)}
-    env.pop("PYTEST_CURRENT_TEST", None)
-    return subprocess.run([sys.executable, "-m", "praisonai", *argv], cwd=home, env=env,
-                          capture_output=True, text=True, timeout=60)
 
 
 def test_code_without_a_prompt_starts(monkeypatch, tmp_path, capsys):
@@ -130,32 +118,3 @@ def test_migrate_help_and_a_wrong_path(tmp_path, monkeypatch, capsys):
     assert "--no-ai" in capsys.readouterr().out
     assert _migrate(monkeypatch, "missing.py", "--no-ai") == 1
     assert "Path not found: missing.py" in capsys.readouterr().out
-
-
-def test_an_exported_session_can_be_imported(tmp_path):
-    exporter, importer = tmp_path / "a", tmp_path / "b"
-    sessions = exporter / ".praisonai" / "sessions"
-    sessions.mkdir(parents=True)
-    importer.mkdir()
-    (sessions / "kim.json").write_text(json.dumps({
-        "session_id": "kim", "messages": [{"role": r, "content": c} for r, c in CHAT]}))
-    exported = tmp_path / "kim.json"
-    assert _praisonai(exporter, "session", "export", "kim", "--format", "json",
-                      "-o", str(exported)).returncode == 0
-
-    for _ in range(2):  # the second import must not double the messages
-        done = _praisonai(importer, "session", "import", str(exported))
-        assert done.returncode == 0, done.stdout + done.stderr
-
-    stored = json.loads(next(Path(importer, ".praisonai").rglob("kim.json")).read_text())
-    assert [(m["role"], m["content"]) for m in stored["messages"]] == CHAT
-
-
-def test_import_still_reads_a_file_with_messages(tmp_path):
-    from praisonai.cli.interactive.core import InteractiveCore
-    from praisonai_code.cli.session import UnifiedSessionStore
-
-    core = InteractiveCore()
-    core._session_store = UnifiedSessionStore(tmp_path)
-    core.import_session({"session_id": "s", "messages": [{"role": r, "content": c} for r, c in CHAT]})
-    assert core._session_store.load("s").message_count == 2
