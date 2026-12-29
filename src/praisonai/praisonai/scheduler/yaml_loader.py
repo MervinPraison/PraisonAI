@@ -105,13 +105,18 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     # Set defaults for schedule if not provided. ``every`` is accepted as an
     # alias for ``interval`` so the terser scheduler-block form validates too.
     cron_expr = schedule_section.get('cron')
-    schedule_config = {
-        'interval': schedule_section.get(
-            'interval',
-            schedule_section.get(
-                'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
-            ),
+    interval = schedule_section.get(
+        'interval',
+        schedule_section.get(
+            'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
         ),
+    )
+    # YAML reads ``interval: 3600`` as an int; the schedule parsers expect
+    # the string form of raw seconds ("3600").
+    if isinstance(interval, int) and not isinstance(interval, bool):
+        interval = str(interval)
+    schedule_config = {
+        'interval': interval,
         'tz': schedule_section.get('tz', schedule_section.get('timezone')),
         'max_retries': schedule_section.get('max_retries', 3),
         'run_immediately': schedule_section.get('run_immediately', False),
@@ -266,16 +271,21 @@ def validate_schedule_config(schedule_config: Dict[str, Any]) -> None:
     valid_intervals = ['hourly', 'daily']
     
     if interval not in valid_intervals:
-        if interval.startswith('cron:'):
+        if isinstance(interval, str) and interval.startswith('cron:'):
             if not interval[len('cron:'):].strip():
                 raise ValueError("Cron expression must not be empty")
         # Check if it's a custom format (*/Nm, */Nh, */Ns, or plain number)
-        elif not (interval.startswith('*/') or interval.isdigit()):
+        elif not (isinstance(interval, str) and (interval.startswith('*/') or interval.isdigit())):
             raise ValueError(
                 f"Invalid interval format: {interval}. "
                 f"Use 'hourly', 'daily', 'cron:0 8 * * *', '*/30m', "
                 f"'*/6h', or seconds as number"
             )
+        else:
+            from .shared import ScheduleParser
+
+            if ScheduleParser.parse(interval) <= 0:
+                raise ValueError("Schedule interval must be at least 1 second")
 
     tz = schedule_config.get('tz')
     if tz:
