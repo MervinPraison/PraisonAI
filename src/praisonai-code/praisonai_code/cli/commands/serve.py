@@ -648,6 +648,7 @@ def serve_a2a(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(8001, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start Agent-to-Agent protocol server.
     
@@ -658,6 +659,8 @@ def serve_a2a(
         praisonai serve a2a --port 8001
     """
     args = ["a2a", "--host", host, "--port", str(port), "--file", file]
+    if api_key:
+        args.extend(["--api-key", api_key])
     _serve(args, "A2A serve")
 
 
@@ -708,6 +711,7 @@ def serve_unified(
     port: int = typer.Option(8765, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start unified server with all providers.
     
@@ -720,6 +724,8 @@ def serve_unified(
     args = ["unified", "--host", host, "--port", str(port), "--file", file]
     if reload:
         args.append("--reload")
+    if api_key:
+        args.extend(["--api-key", api_key])
     _serve(args, "Unified serve")
 
 
