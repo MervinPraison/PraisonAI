@@ -118,3 +118,14 @@ async def test_results_do_not_show_the_prompts(cli, monkeypatch, behaviour):
     assert bool(result.error) == (behaviour != "answer")
     assert "secret" not in repr(result)
     assert result.metadata["command"][-3:] == ["--model=m1", "--append-system-prompt=<redacted>", "--prompt=<redacted>"]
+
+
+@pytest.mark.asyncio
+async def test_prompts_in_replaced_arguments_are_not_shown_either(cli):
+    backend = cli(STARTED, text("ok"), COMPLETED)
+    backend.config.args = ["--append-system-prompt", "a-secret", "--system-prompt=b-secret", "--output-format", "jsonl"]
+    result = await backend.execute("c-secret")
+    assert result.metadata["command"][1:] == [
+        "--append-system-prompt", "<redacted>", "--system-prompt=<redacted>", "--output-format", "jsonl", "--no-tools",
+        "--prompt=<redacted>"]
+    assert "a-secret" in cli.calls()[0][1]

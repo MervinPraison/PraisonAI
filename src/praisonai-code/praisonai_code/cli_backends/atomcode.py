@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Safe by default: ``atomcode -p`` runs shell commands without asking, and only ``--no-tools`` turns that off.
 DEFAULT_CONFIG = CliBackendConfig(
     command="atomcode", args=["--output-format", "jsonl", "--no-tools"], output="jsonl")
-_PROMPT_ARGS = ("--prompt=", "--append-system-prompt=")
+_PROMPT_OPTIONS = ("-p", "--prompt", "--system-prompt", "--append-system-prompt")
 
 
 class AtomCodeBackend:
@@ -99,7 +99,15 @@ class AtomCodeBackend:
     @staticmethod
     def _shown(cmd: List[str]) -> List[str]:
         """The command for results and errors; hooks only mask a prompt that is an argument of its own."""
-        return [arg.split("=")[0] + "=<redacted>" if arg.startswith(_PROMPT_ARGS) else arg for arg in cmd]
+        shown: List[str] = []
+        for arg in cmd:
+            option, equals, _ = arg.partition("=")
+            if shown and shown[-1] in _PROMPT_OPTIONS:
+                arg = "<redacted>"
+            elif equals and option in _PROMPT_OPTIONS:
+                arg = f"{option}=<redacted>"
+            shown.append(arg)
+        return shown
 
     @staticmethod
     def _parse(stdout: str) -> tuple[str, Optional[str], str, Optional[str]]:
