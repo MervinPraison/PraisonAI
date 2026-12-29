@@ -4560,7 +4560,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             
             # Use structured error classification for all error types (replaces legacy heuristic checks)
-            from ..llm.error_classifier import classify_llm_error
+            from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
             
             model_name = self.llm if isinstance(self.llm, str) else "unknown"
             session_id = getattr(self, '_session_id', 'unknown')
@@ -4643,10 +4643,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # Apply backoff if suggested. A rate limit is per model, so the
-                    # backup does not need to wait out the primary's cooldown.
-                    if (classification.backoff_seconds and classification.backoff_seconds > 0
-                            and classification.error_category != "rate_limit"):
+                    # A fallback to a different model can skip the rate-limit delay.
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or next_model == current_model)
+                    ):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
                             cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
@@ -4656,7 +4658,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # for this call. Serialise the mutate/restore window so a
                     # concurrent turn on a shared Agent can't observe the wrong
                     # model; only fallback turns contend on this lock.
-                    with self._get_model_fallback_lock().sync():
+                    with self._get_model_fallback_lock().sync(), _model_fallback_attempt(e):
                         original_llm = self.llm
                         original_dispatcher = getattr(self, '_unified_dispatcher', None)
                         try:
@@ -4790,11 +4792,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         Mirrors the sync error handling logic but with async-compatible primitives.
         """
         import asyncio
-        from ..llm.error_classifier import classify_llm_error
+        from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
         from ..errors import LLMError
         
         # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
-        failed_model = getattr(_dispatcher, "model", None) or self.llm
+        failed_dispatcher = _dispatcher if _dispatcher is not None else getattr(self, "_unified_dispatcher", None)
+        failed_model = getattr(failed_dispatcher, "model", None) or self.llm
         model_name = failed_model if isinstance(failed_model, str) else "unknown"
         session_id = getattr(self, '_session_id', 'unknown')
         
@@ -4874,32 +4877,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream_callback=stream_callback if emit_events else None,
                 )
 
-                # Apply backoff if suggested. A rate limit is per model, so the
-                # backup does not need to wait out the primary's cooldown.
-                if (classification.backoff_seconds and classification.backoff_seconds > 0
-                        and classification.error_category != "rate_limit"):
-                    if not await _abackoff(self, classification.backoff_seconds, cancel_token):
-                        _check_chat_cancelled(cancel_token)
-                        raise exc
-                
-                # Run this single retry against a throwaway dispatcher bound to
-                # the fallback model, passed per-call. This never mutates the
-                # shared self.llm / self._unified_dispatcher, so a concurrent
-                # async turn on this shared Agent keeps dispatching on the
-                # original model (correct cost / observability attribution) even
-                # while this turn is suspended on the await — no lock needed on
-                # the async path. Custom-LLM agents get None here and fall back
-                # to the shared dispatcher, matching prior behaviour.
-                _fallback_dispatcher = self._build_fallback_dispatcher(next_model)
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream,
-                    reasoning_steps, task_name, task_description, task_id, response_format,
-                    stream_callback, emit_events,
-                    _dispatcher=_fallback_dispatcher,
-                    cancel_token=cancel_token,
-                    _sync_rate_limit=_sync_rate_limit,
-                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
-                )
+                # The throwaway dispatcher keeps the shared Agent on its usual model.
+                # A custom-LLM fallback can return None and reuse the shared dispatcher.
+                with _model_fallback_attempt(exc):
+                    fallback_dispatcher = self._build_fallback_dispatcher(next_model)
+                    fallback_target = (
+                        fallback_dispatcher if fallback_dispatcher is not None
+                        else self._unified_dispatcher
+                    )
+                    fallback_model = getattr(fallback_target, "model", None) or self.llm
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or fallback_model == failed_model)
+                    ):
+                        if not await _abackoff(self, classification.backoff_seconds, cancel_token):
+                            _check_chat_cancelled(cancel_token)
+                            raise exc
+
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        stream_callback, emit_events,
+                        _dispatcher=fallback_dispatcher,
+                        cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
+                    )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
                 # Continue to error handling without retry

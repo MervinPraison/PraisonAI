@@ -12,6 +12,8 @@ import errno as _errno
 import re
 import math
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
@@ -269,15 +271,37 @@ _MODEL_UNAVAILABLE_PATTERNS = (
 
 
 _MAX_CAUSE_DEPTH = 5
+_previous_model_error: ContextVar[Optional[BaseException]] = ContextVar(
+    "previous_model_error", default=None
+)
+
+
+@contextmanager
+def _model_fallback_attempt(previous_error: BaseException):
+    """Exclude the handled failure from a recursive fallback's cause chain."""
+    token = _previous_model_error.set(previous_error)
+    try:
+        yield
+    finally:
+        _previous_model_error.reset(token)
 
 
 def _exception_chain(exc: BaseException):
-    """Yield ``exc`` and wrapped causes (``__cause__`` / ``__context__``)."""
+    """Yield exception wrappers from the current model attempt."""
+    previous_error = _previous_model_error.get()
     seen = set()
     while exc is not None and id(exc) not in seen and len(seen) < _MAX_CAUSE_DEPTH:
         seen.add(id(exc))
         yield exc
-        exc = exc.__cause__ or exc.__context__
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+        elif exc.__suppress_context__ or _extract_status_code(exc) or _model_unavailable_code(exc):
+            # A provider response or an explicitly suppressed context ends the implicit chain.
+            break
+        else:
+            exc = exc.__context__
+        if exc is previous_error:
+            break
 
 
 def _model_unavailable_code(exc: BaseException):
