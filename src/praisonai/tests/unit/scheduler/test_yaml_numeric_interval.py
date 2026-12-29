@@ -30,3 +30,9 @@ def test_numeric_interval_is_seconds(tmp_path, key):
     assert schedule_config["interval"] == "3600"
     validate_schedule_config(schedule_config)
     assert ScheduleTicker(schedule_config["interval"]).seconds_until_next() == 3600
+
+
+@pytest.mark.parametrize("value", [3600.0, True])
+def test_non_string_interval_is_rejected_clearly(value):
+    with pytest.raises(ValueError, match="Invalid interval format"):
+        validate_schedule_config({"interval": value})

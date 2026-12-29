@@ -271,11 +271,11 @@ def validate_schedule_config(schedule_config: Dict[str, Any]) -> None:
     valid_intervals = ['hourly', 'daily']
     
     if interval not in valid_intervals:
-        if interval.startswith('cron:'):
+        if isinstance(interval, str) and interval.startswith('cron:'):
             if not interval[len('cron:'):].strip():
                 raise ValueError("Cron expression must not be empty")
         # Check if it's a custom format (*/Nm, */Nh, */Ns, or plain number)
-        elif not (interval.startswith('*/') or interval.isdigit()):
+        elif not (isinstance(interval, str) and (interval.startswith('*/') or interval.isdigit())):
             raise ValueError(
                 f"Invalid interval format: {interval}. "
                 f"Use 'hourly', 'daily', 'cron:0 8 * * *', '*/30m', "
