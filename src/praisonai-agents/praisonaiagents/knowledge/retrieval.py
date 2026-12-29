@@ -112,8 +112,7 @@ def get_retriever_registry() -> RetrieverRegistry:
 
 def reciprocal_rank_fusion(
     result_lists: List[List[RetrievalResult]],
-    k: int = 60,
-    weights: Optional[List[float]] = None
+    k: int = 60
 ) -> List[RetrievalResult]:
     """
     Reciprocal Rank Fusion (RRF) algorithm for combining multiple result lists.
@@ -123,8 +122,6 @@ def reciprocal_rank_fusion(
     Args:
         result_lists: List of result lists from different retrievers
         k: RRF constant (default 60)
-        weights: Optional weight per result list; each list's RRF scores
-            are multiplied by its weight (default 1.0 for every list)
         
     Returns:
         Fused and re-ranked list of results
@@ -148,8 +145,7 @@ def reciprocal_rank_fusion(
             return result.chunk_index
         return known_index.get((result.doc_id, result.text))
     
-    for list_index, results in enumerate(result_lists):
-        weight = 1.0 if weights is None else weights[list_index]
+    for results in result_lists:
         for rank, result in enumerate(results):
             # doc_id names the source document; chunks of one document only
             # differ by chunk_index, so both are needed to identify a hit.
@@ -161,7 +157,7 @@ def reciprocal_rank_fusion(
                 doc_key = result.text
             
             # RRF score: 1 / (k + rank)
-            rrf_score = weight / (k + rank + 1)
+            rrf_score = 1.0 / (k + rank + 1)
             
             if doc_key in fused_scores:
                 fused_scores[doc_key] += rrf_score

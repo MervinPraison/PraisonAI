@@ -10,6 +10,7 @@ Provides concrete implementations of RetrieverProtocol:
 
 import asyncio
 import logging
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,7 @@ class HybridRetriever(_ThreadedRetriever):
         Returns:
             List of RetrievalResult objects sorted by fused score
         """
-        from praisonaiagents.knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
+        from praisonaiagents.knowledge.retrieval import RetrievalResult
         
         k = top_k or self.top_k
         # Fetch more results for fusion
@@ -477,27 +478,29 @@ class HybridRetriever(_ThreadedRetriever):
         except Exception as e:
             logger.warning(f"Sparse retrieval failed: {e}")
         
-        # 3. Fuse results using RRF
+        # 3. Fuse ranked passages from the enabled sources.
         if dense_results and sparse_results:
-            # Higher weight = more influence in RRF. Weights are scaled so
-            # that equal weights give the plain RRF scores.
-            result_lists = []
-            weights = []
-            
-            # Add dense results (weighted)
-            if self.dense_weight > 0:
-                result_lists.append(dense_results)
-                weights.append(self.dense_weight)
-            
-            # Add sparse results (weighted)
-            if self.sparse_weight > 0:
-                result_lists.append(sparse_results)
-                weights.append(self.sparse_weight)
-            
-            total = sum(weights)
-            weights = [w * len(weights) / total for w in weights] if total else weights
-            fused = reciprocal_rank_fusion(result_lists, k=self.rrf_k, weights=weights)
-            return fused[:k]
+            sources = [
+                (results, weight)
+                for results, weight in (
+                    (dense_results, self.dense_weight),
+                    (sparse_results, self.sparse_weight),
+                )
+                if weight > 0
+            ]
+            total_weight = sum(weight for _, weight in sources)
+            scores = {}
+            passages = {}
+            for results, weight in sources:
+                # Keep the original RRF score scale when weights are equal.
+                weight = weight * len(sources) / total_weight
+                for rank, result in enumerate(results, start=1):
+                    # Both source adapters produce passages without chunk indices.
+                    key = (result.doc_id, result.text) if result.doc_id else result.text
+                    scores[key] = scores.get(key, 0.0) + weight / (self.rrf_k + rank)
+                    passages.setdefault(key, result)
+            ranked = sorted(scores, key=scores.__getitem__, reverse=True)
+            return [replace(passages[key], score=scores[key]) for key in ranked[:k]]
         elif dense_results:
             return dense_results[:k]
         elif sparse_results:
