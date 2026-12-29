@@ -247,6 +247,7 @@ class TestSessionExports:
 
 
 def test_inherited_strict_read_rejects_a_swallowed_io_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     from praisonaiagents.session.store import DefaultSessionStore, SessionData
 
     class LegacySessionStore(DefaultSessionStore):
