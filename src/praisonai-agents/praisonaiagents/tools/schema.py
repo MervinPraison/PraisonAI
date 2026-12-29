@@ -298,7 +298,9 @@ def fix_array_schemas(schema: Dict[str, Any]) -> Dict[str, Any]:
 def get_parameter_requirements(sig: inspect.Signature, param_name: str) -> bool:
     """Determine if a parameter is required based on its signature.
     
-    A parameter is required if it has no default value, unless it's Optional.
+    A parameter is required if it has no default value. ``Optional[T]``
+    only says the value may be ``None``; without a default the call still
+    fails when the argument is left out, so it stays required.
     
     Args:
         sig: Function signature
@@ -311,21 +313,7 @@ def get_parameter_requirements(sig: inspect.Signature, param_name: str) -> bool:
     if not param:
         return False
     
-    # Parameter with default is not required
-    if param.default is not inspect.Parameter.empty:
-        return False
-    
-    # Check if the type annotation indicates optional
-    if param.annotation is not inspect.Parameter.empty:
-        origin = get_origin(param.annotation)
-        if origin is Union:
-            args = get_args(param.annotation)
-            # Optional[T] is Union[T, None]
-            if type(None) in args:
-                return False
-    
-    # No default and not optional = required
-    return True
+    return param.default is inspect.Parameter.empty
 
 
 _DEFAULT_TYPES = (bool, int, float, str, list, dict)
