@@ -12,6 +12,8 @@ import errno as _errno
 import re
 import math
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
@@ -268,8 +270,41 @@ _MODEL_UNAVAILABLE_PATTERNS = (
 )
 
 
-def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
-    """Prefer provider error codes and accept only specific availability wording."""
+_MAX_CAUSE_DEPTH = 5
+_previous_model_error: ContextVar[Optional[BaseException]] = ContextVar(
+    "previous_model_error", default=None
+)
+
+
+@contextmanager
+def _model_fallback_attempt(previous_error: BaseException):
+    """Exclude the handled failure from a recursive fallback's cause chain."""
+    token = _previous_model_error.set(previous_error)
+    try:
+        yield
+    finally:
+        _previous_model_error.reset(token)
+
+
+def _exception_chain(exc: BaseException):
+    """Yield exception wrappers from the current model attempt."""
+    previous_error = _previous_model_error.get()
+    seen = set()
+    while exc is not None and id(exc) not in seen and len(seen) < _MAX_CAUSE_DEPTH:
+        seen.add(id(exc))
+        yield exc
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+        elif exc.__suppress_context__ or _extract_status_code(exc) or _model_unavailable_code(exc):
+            # A provider response or an explicitly suppressed context ends the implicit chain.
+            break
+        else:
+            exc = exc.__context__
+        if exc is previous_error:
+            break
+
+
+def _model_unavailable_code(exc: BaseException):
     code = getattr(exc, "code", None)
     if not code:
         body = getattr(exc, "body", None)
@@ -279,9 +314,26 @@ def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
                 code = err_obj.get("code")
             if not code:
                 code = body.get("code")
-    if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
-        return True
-    return allow_text and any(pattern.search(str(exc)) for pattern in _MODEL_UNAVAILABLE_PATTERNS)
+    return code
+
+
+def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
+    """Prefer provider error codes and accept only specific availability wording.
+
+    Follows wrapped causes because the LiteLLM route wraps provider errors
+    (e.g. inside ``LLMResponseError``) before reaching the classifier.
+    """
+    for err in _exception_chain(exc):
+        code = _model_unavailable_code(err)
+        if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
+            return True
+    if not allow_text:
+        return False
+    return any(
+        pattern.search(str(err))
+        for err in _exception_chain(exc)
+        for pattern in _MODEL_UNAVAILABLE_PATTERNS
+    )
 
 
 def classify_llm_error(

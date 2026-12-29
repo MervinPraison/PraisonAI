@@ -467,3 +467,201 @@ def test_custom_fallback_distinguishes_model_availability(
         assert reply is None
         assert calls == ["primary-model"]
         assert not seen
+
+
+@pytest.mark.parametrize("category,waits", [("rate_limit", False), ("overloaded", True)])
+def test_async_fallback_skips_primary_cooldown_only_for_rate_limit(monkeypatch, category, waits):
+    """A 429 is per model, so the backup must not wait out the primary's 30-90s cooldown."""
+    from praisonaiagents import Agent
+    from praisonaiagents import llm as _llm
+    from praisonaiagents.agent import chat_mixin as _cm
+    from praisonaiagents.llm import error_classifier as _ec
+
+    waited = []
+
+    async def fake_backoff(agent, seconds, cancel_token):
+        waited.append(seconds)
+        return True
+
+    monkeypatch.setattr(_cm, "_abackoff", fake_backoff)
+    agent = Agent(name="t", instructions="x", llm="gpt-4o-mini", fallback_models=["gpt-4o"])
+    agent._unified_dispatcher = object()
+    agent._Agent__openai_client = object()
+    monkeypatch.setattr(_llm, "create_llm_dispatcher", lambda **kw: SimpleNamespace(model=kw.get("model")))
+    classification = SimpleNamespace(
+        should_compress_context=False, should_rotate_credential=False,
+        should_fallback_model=True, is_retryable=False,
+        backoff_seconds=30, error_category=category, user_message="fallback",
+    )
+    monkeypatch.setattr(_ec, "classify_llm_error", lambda *a, **k: classification)
+
+    async def _noop_emit(*a, **k):
+        return None
+
+    async def fake_execute(*args, **kwargs):
+        return "ok-from-fallback"
+
+    agent._aemit_model_fallback = _noop_emit  # type: ignore[assignment]
+    agent._execute_unified_achat_completion = fake_execute  # type: ignore[assignment]
+
+    result = asyncio.run(agent._handle_async_llm_error(
+        RuntimeError("boom"),
+        [{"role": "user", "content": "hi"}], None, None, True,
+        False, None, None, None, None, None, True, 0, 0,
+    ))
+    assert result == "ok-from-fallback"
+    assert bool(waited) is waits
+
+
+@pytest.fixture
+def dispatch_agent(monkeypatch, tmp_path):
+    from praisonaiagents import Agent
+    from praisonaiagents import llm
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    def make_agent(respond, fallback_models):
+        class Dispatcher:
+            def __init__(self, model):
+                self.model = model
+
+            def chat_completion(self, **kwargs):
+                return respond(self.model)
+
+            async def achat_completion(self, **kwargs):
+                return respond(self.model)
+
+        monkeypatch.setattr(llm, "create_llm_dispatcher", lambda model, **kwargs: Dispatcher(model))
+        return Agent(
+            name="fallback-test", instructions="x", model="gpt-4o-mini",
+            fallback_models=fallback_models, output="silent",
+        )
+
+    return make_agent
+
+
+def _provider_error(status, code, message):
+    error = RuntimeError(message)
+    error.status_code = status
+    error.code = code
+    return error
+
+
+def _chat_without_streaming(agent, use_async):
+    if use_async:
+        return asyncio.run(agent.achat("hello", stream=False))
+    return agent.chat("hello", stream=False)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("structured_error", [False, True])
+def test_previous_availability_failure_does_not_classify_next_attempt(
+    dispatch_agent, use_async, structured_error,
+):
+    calls = []
+
+    def respond(model):
+        calls.append(model)
+        if len(calls) == 1:
+            raise _provider_error(404, "model_not_found", "Model not found")
+        if len(calls) == 2:
+            if structured_error:
+                raise _provider_error(400, "invalid_parameter", "Invalid parameter")
+            raise RuntimeError("Current LLM request failed")
+        return "unexpected third model"
+
+    agent = dispatch_agent(respond, ["gpt-4o", "gpt-4.1"])
+    assert _chat_without_streaming(agent, use_async) is None
+    assert calls == ["gpt-4o-mini", "gpt-4o"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("repeat_primary", [False, True])
+def test_rate_limited_model_has_cooldown_when_target_is_the_same(
+    dispatch_agent, monkeypatch, use_async, repeat_primary,
+):
+    from praisonaiagents.agent import chat_mixin
+
+    events = []
+
+    def respond(model):
+        events.append(model)
+        if events.count(model) == 1:
+            raise _provider_error(429, "rate_limit_exceeded", "Rate limit exceeded")
+        return "answer after cooldown"
+
+    async def wait_for_async_cooldown(agent, seconds, cancel_token):
+        assert seconds > 0
+        events.append("wait")
+        return True
+
+    def wait_for_sync_cooldown(seconds, cancel_token):
+        assert seconds > 0
+        events.append("wait")
+
+    monkeypatch.setattr(chat_mixin, "_abackoff", wait_for_async_cooldown)
+    monkeypatch.setattr(chat_mixin, "_sleep_unless_cancelled", wait_for_sync_cooldown)
+    repeated_model = "gpt-4o-mini" if repeat_primary else "gpt-4o"
+    fallbacks = [repeated_model] if repeat_primary else [repeated_model, repeated_model]
+
+    agent = dispatch_agent(respond, fallbacks)
+    assert _chat_without_streaming(agent, use_async) == "answer after cooldown"
+    prefix = [] if repeat_primary else ["gpt-4o-mini"]
+    assert events == [*prefix, repeated_model, "wait", repeated_model]
+
+
+def test_async_before_llm_hook_receives_fallback_destination(dispatch_agent):
+    def respond(model):
+        if model == "gpt-4o-mini":
+            raise _provider_error(404, "model_not_found", "Model not found")
+        return "fallback answer"
+
+    agent = dispatch_agent(respond, ["gpt-4o"])
+    seen = []
+
+    def record_model(event):
+        seen.append(event.model)
+        return HookResult.allow()
+
+    agent._hook_runner.registry.register_function(HookEvent.BEFORE_LLM, record_model)
+    assert _chat_without_streaming(agent, use_async=True) == "fallback answer"
+    assert seen == ["gpt-4o-mini", "gpt-4o"]
+
+
+@pytest.mark.parametrize("shared_custom_dispatcher", [False, True])
+def test_async_fallback_cooldown_follows_actual_dispatcher(
+    dispatch_agent, monkeypatch, shared_custom_dispatcher,
+):
+    from praisonaiagents.agent import chat_mixin
+
+    events = []
+
+    async def respond(**kwargs):
+        events.append("same-model")
+        if len(events) == 1:
+            raise _provider_error(429, "rate_limit_exceeded", "Rate limit exceeded")
+        return "answer after cooldown"
+
+    async def wait(agent, seconds, cancel_token):
+        assert seconds > 0
+        events.append("wait")
+        return True
+
+    monkeypatch.setattr(chat_mixin, "_abackoff", wait)
+    agent = dispatch_agent(lambda model: None, ["gpt-4o"])
+    dispatcher = SimpleNamespace(model="gpt-4o-mini", achat_completion=respond)
+    agent._unified_dispatcher = dispatcher
+    if shared_custom_dispatcher:
+        agent._using_custom_llm = True
+        agent.llm_instance = _StubLLM("gpt-4o-mini", None, [])
+    else:
+        monkeypatch.setattr(agent, "_build_fallback_dispatcher", lambda model: dispatcher)
+
+    assert asyncio.run(agent._execute_unified_achat_completion(
+        [{"role": "user", "content": "hello"}], stream=False,
+    )) == "answer after cooldown"
+    assert events == ["same-model", "wait", "same-model"]

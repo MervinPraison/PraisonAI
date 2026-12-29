@@ -855,3 +855,71 @@ class TestFallbackModelClassification:
             assert res.is_retryable is False
             assert res.should_fallback_model is False, f"Unexpected fallback for {err!r}"
 
+
+
+class TestModelUnavailableWrappedCause:
+    """Follow-up for #8386: wrapped LiteLLM errors and rate-limit boundaries."""
+
+    def test_wrapped_provider_error_reaches_fallback(self):
+        class _NotFound(Exception):
+            status_code = 404
+
+        inner = _NotFound("The model `openai/gpt-4o-mini` does not exist")
+        inner.code = "model_not_found"  # type: ignore[attr-defined]
+        try:
+            try:
+                raise inner
+            except Exception as cause:
+                raise RuntimeError("LLM call failed") from cause
+        except RuntimeError as outer:
+            res = classify_llm_error(outer, provider="openai", model="gpt-4o-mini")
+        assert res.should_fallback_model is True
+        assert res.error_category == "model_error"
+
+
+    def test_suppressed_availability_error_does_not_override_auth(self):
+        denied = RuntimeError("Invalid API key")
+        denied.status_code = 403
+        denied.code = "invalid_api_key"
+        unavailable = RuntimeError("Model not found")
+        unavailable.code = "model_not_found"
+        try:
+            raise unavailable
+        except RuntimeError:
+            try:
+                raise denied from None
+            except RuntimeError as error:
+                result = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
+        assert result.error_category == "auth"
+        assert result.should_rotate_credential
+        assert not result.should_fallback_model
+
+    def test_implicit_wrapper_preserves_availability(self):
+        unavailable = RuntimeError("Model not found")
+        unavailable.status_code = 404
+        unavailable.code = "model_not_found"
+        try:
+            raise unavailable
+        except RuntimeError:
+            try:
+                raise RuntimeError("LLM call failed")
+            except RuntimeError as error:
+                result = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
+        assert result.should_fallback_model
+
+    def test_current_provider_response_has_priority_over_implicit_context(self):
+        rejected = RuntimeError("Invalid parameter")
+        rejected.status_code = 400
+        rejected.code = "invalid_parameter"
+        unavailable = RuntimeError("Model not found")
+        unavailable.status_code = 404
+        unavailable.code = "model_not_found"
+        try:
+            raise unavailable
+        except RuntimeError:
+            try:
+                raise rejected
+            except RuntimeError as error:
+                result = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
+        assert result.error_category == "model_error"
+        assert not result.should_fallback_model
