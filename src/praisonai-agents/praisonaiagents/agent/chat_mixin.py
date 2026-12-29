@@ -1429,6 +1429,10 @@ class ChatMixin:
             if not isinstance(guarded_prompt, str):
                 return prompt
             self._consume_turn_context()
+            # The guardrail's string replaces the combined prompt, so the consumed
+            # context pack reaches neither the model nor a later injection: never
+            # append citations for it.
+            _turn_context_suppressed.set((self, True))
             if not self._guardrail_result_leaks_context(
                 guarded_prompt, entry, prefix, postfix
             ):
@@ -1436,7 +1440,6 @@ class ChatMixin:
             # The guardrail rewrote a multimodal prompt into a string. Revalidate
             # the question parts alone so redactions survive without resending
             # retrieved text or the original unredacted parts.
-            _turn_context_suppressed.set((self, True))
             _q_ok, redacted_question = self._run_input_guardrail(prompt)
             return redacted_question if isinstance(redacted_question, str) else prompt
         if guarded_prompt == candidate:

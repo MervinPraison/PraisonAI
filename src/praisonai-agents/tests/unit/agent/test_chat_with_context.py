@@ -1106,3 +1106,24 @@ def test_guardrail_redacted_multimodal_prompt_keeps_redaction_without_context(st
     assert "SECRET" not in str(agent.chat_history)
     assert "RETRIEVED-" not in str(agent.chat_history)
     assert "retrieved_context" not in str(agent.chat_history).lower()
+
+
+def test_guardrail_multimodal_question_only_rewrite_suppresses_sources(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, "question?"
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context(
+        [{"type": "text", "text": "question"}],
+        _pack("RETRIEVED-UNUSED-CONTEXT", citation=True),
+    )
+
+    assert "Sources:" not in result
+    assert "RETRIEVED-" not in str(REQUESTS[0][1])
+    assert "RETRIEVED-" not in str(agent.chat_history)
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question?"
+    ]
