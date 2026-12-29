@@ -440,31 +440,32 @@ class CostTracker:
         
         Handles various response formats from different providers.
         """
+        def read_field(value: Any, *names: str) -> Any:
+            for name in names:
+                field = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+                if field is not None:
+                    return field
+            return None
+
         try:
-            # Try to extract usage from response
-            usage = None
-            
-            # OpenAI format
-            if hasattr(response, 'usage'):
-                usage = response.usage
-                input_tokens = getattr(usage, 'prompt_tokens', 0)
-                output_tokens = getattr(usage, 'completion_tokens', 0)
-                cached_tokens = getattr(usage, 'cached_tokens', 0)
-            # Dict format
-            elif isinstance(response, dict) and 'usage' in response:
-                usage = response['usage']
-                input_tokens = usage.get('prompt_tokens', 0)
-                output_tokens = usage.get('completion_tokens', 0)
-                cached_tokens = usage.get('cached_tokens', 0)
-            else:
+            usage = read_field(response, "usage")
+            if usage is None:
                 logger.debug("Could not extract usage from response")
                 return None
-            
+
+            input_tokens = read_field(usage, "prompt_tokens", "input_tokens")
+            output_tokens = read_field(usage, "completion_tokens", "output_tokens")
+            cached_tokens = read_field(usage, "cached_tokens")
+            if cached_tokens is None:
+                for detail_name in ("prompt_tokens_details", "input_tokens_details"):
+                    cached_tokens = read_field(read_field(usage, detail_name), "cached_tokens")
+                    if cached_tokens is not None:
+                        break
             return self.track_request(
                 model=model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_tokens=cached_tokens,
+                input_tokens=input_tokens or 0,
+                output_tokens=output_tokens or 0,
+                cached_tokens=cached_tokens or 0,
                 duration_ms=duration_ms
             )
         except Exception as e:

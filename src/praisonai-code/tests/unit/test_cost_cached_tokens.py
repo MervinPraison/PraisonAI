@@ -8,6 +8,7 @@ gpt-4-turbo $10 in, $30 out and no cache rate.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -105,6 +106,42 @@ def test_cost_tracker_request():
     assert stats.cost == pytest.approx(1.475)
 
 
+@pytest.mark.parametrize("input_name, output_name", [
+    ("prompt_tokens", "completion_tokens"),
+    ("input_tokens", "output_tokens"),
+])
+@pytest.mark.parametrize("as_object", [False, True])
+def test_cost_tracker_reads_nested_cache_usage(input_name, output_name, as_object):
+    details = {"cached_tokens": 900_000}
+    usage = {
+        input_name: 1_000_000,
+        output_name: 10_000,
+        f"{input_name}_details": SimpleNamespace(**details) if as_object else details,
+    }
+    response = SimpleNamespace(usage=SimpleNamespace(**usage)) if as_object else {"usage": usage}
+
+    stats = CostTracker().track_from_response("gpt-4o", response)
+
+    assert stats.usage.cached_tokens == 900_000
+    assert stats.cost == pytest.approx(1.475)
+
+
+def test_cost_tracker_preserves_explicit_zero_counts():
+    usage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 1_000_000,
+        "output_tokens": 10_000,
+        "input_tokens_details": {"cached_tokens": 900_000},
+    }
+
+    stats = CostTracker().track_from_response("gpt-4o", {"usage": usage})
+
+    assert stats.usage.total_tokens == stats.usage.cached_tokens == 0
+    assert stats.cost == 0.0
+
+
 def test_saved_session_cost(collector, project):
     from praisonai_code.cli.state.project_sessions import accumulate_session_usage, get_project_session_store
 
@@ -112,6 +149,62 @@ def test_saved_session_cost(collector, project):
     _track(collector, "gpt-4o", 1_000_000, 900_000, 10_000)
     usage = accumulate_session_usage("s1", "gpt-4o")
     assert (usage["cached_tokens"], usage["cost"]) == (900_000, 1.475)
+
+
+@pytest.mark.parametrize("saved_tokens, saved_cost, expected", [
+    (2_020_000, 5.75, 2.195),
+    (2_020_000, 6.0, 6.0),
+    (2_019_000, 5.75, 5.75),
+])
+def test_saved_session_distinguishes_flat_estimate_from_higher_cost(
+    collector, project, saved_tokens, saved_cost, expected,
+):
+    from praisonai_code.cli.state.project_sessions import (
+        accumulate_session_usage, get_project_session_store, read_session_usage,
+    )
+
+    store = get_project_session_store()
+    store.add_message("s1", "user", "hi")
+    store.update_session_metadata("s1", total_tokens=saved_tokens, cost=saved_cost)
+    _track(collector, "gpt-4o", 1_000_000, 900_000, 10_000)
+    _track(collector, "claude-3-5-sonnet", 1_000_000, 900_000, 10_000)
+
+    usage = accumulate_session_usage("s1", "gpt-4o")
+
+    assert usage["total_tokens"] == 2_020_000
+    assert usage["requests"] == 2
+    assert usage["cost"] == pytest.approx(expected)
+    assert read_session_usage("s1") == usage
+
+
+def test_saved_session_preserves_free_cache_rate(collector, project, monkeypatch):
+    from praisonai_code.cli.state.project_sessions import (
+        accumulate_session_usage, get_project_session_store, read_session_usage,
+    )
+
+    entry = {
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.6e-06,
+        "cache_read_input_token_cost": 0,
+    }
+    monkeypatch.setattr(
+        cost_tracker, "_data_file_entry", lambda name: entry if name == "acme-1" else None,
+    )
+    store = get_project_session_store()
+    store.add_message("s1", "user", "hi")
+    store.update_session_metadata("s1", total_tokens=1_000_000, cost=0.4)
+    _track(collector, "acme-1", 1_000_000, 1_000_000, 0)
+
+    usage = accumulate_session_usage("s1", "acme-1")
+
+    assert usage["cost"] == 0.0
+    assert read_session_usage("s1") == usage
+
+    # The agent writes the latest run's flat totals before the CLI accumulates.
+    store.update_session_metadata("s1", total_tokens=1_000_000, cost=0.4)
+    _track(collector, "acme-1", 1_000_000, 0, 0)
+    assert read_session_usage("s1")["cost"] == 0.0
+    assert accumulate_session_usage("s1", "acme-1")["cost"] == 0.4
 
 
 # OpenAI counts cached tokens inside the input. Anthropic counts them beside it,
@@ -176,6 +269,9 @@ def test_provider_answer_to_cost_command(collector, provider, project, monkeypat
     from praisonaiagents import Agent
     from praisonai_code.cli.commands.code import _collect_print_usage
     from praisonai_code.cli.interactive.async_tui import AsyncTUI, AsyncTUIConfig
+    from praisonai_code.cli.state.project_sessions import (
+        accumulate_session_usage, apply_cli_session_continuity, read_session_usage,
+    )
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     options = {}
@@ -187,6 +283,7 @@ def test_provider_answer_to_cost_command(collector, provider, project, monkeypat
         base_url = provider.url if endpoint == "/v1/messages" else f"{provider.url}/v1"
         options = {"api_key": "test", "base_url": base_url}
     agent = Agent(name="a", instructions="Say hello.", llm=model, **options)
+    apply_cli_session_continuity(agent, "provider-session", auto_save="provider-session")
     assert agent.chat("hi", stream=False) == "hello"
     assert provider.paths == [endpoint]
 
@@ -199,3 +296,7 @@ def test_provider_answer_to_cost_command(collector, provider, project, monkeypat
     assert _collect_print_usage(model) == {"in": 1_000_000, "out": 10_000, "cost": pytest.approx(expected)}
     if endpoint != "/v1/responses":  # the agent does not read ``input_tokens_details`` yet
         assert agent._total_cost == pytest.approx(expected)
+
+    usage = accumulate_session_usage("provider-session", model)
+    assert usage["cost"] == pytest.approx(expected)
+    assert read_session_usage("provider-session") == usage

@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from datetime import datetime
+from math import isclose
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -504,7 +505,8 @@ def read_session_usage(
     # Back-compat with the flat fields surfaced by list_sessions/to_dict.
     if not usage["total_tokens"] and isinstance(metadata.get("total_tokens"), (int, float)):
         usage["total_tokens"] = metadata["total_tokens"]
-    if not usage["cost"] and isinstance(metadata.get("cost"), (int, float)):
+    stored_cost = stored.get("cost") if isinstance(stored, dict) else None
+    if not isinstance(stored_cost, (int, float)) and isinstance(metadata.get("cost"), (int, float)):
         usage["cost"] = metadata["cost"]
     return usage
 
@@ -562,31 +564,29 @@ def accumulate_session_usage(
         return current
 
     delta_cost = 0.0
+    full_rate_cost = 0.0
     try:
         from ..features.cost_tracker import get_pricing
 
         # Price per-model when the collector breaks usage down by model so
         # multi-model runs persist the correct cost; fall back to the
         # CLI-selected model otherwise (Issue #2421).
-        by_model = (summary or {}).get("by_model") or {}
-        if by_model:
-            for model_name, metrics in by_model.items():
-                pricing = get_pricing(model_name or model or "default")
-                delta_cost += pricing.calculate_cost(
-                    int((metrics or {}).get("input_tokens", 0) or 0),
-                    int((metrics or {}).get("output_tokens", 0) or 0),
-                    int((metrics or {}).get("cached_tokens", 0) or 0),
-                )
-        else:
-            pricing = get_pricing(model or "default")
-            delta_cost = pricing.calculate_cost(delta_in, delta_out, delta_cached)
+        by_model = (summary or {}).get("by_model") or {model: totals}
+        for model_name, metrics in by_model.items():
+            pricing = get_pricing(model_name or model or "default")
+            metrics = metrics or {}
+            input_tokens = int(metrics.get("input_tokens", 0) or 0)
+            output_tokens = int(metrics.get("output_tokens", 0) or 0)
+            cached_tokens = int(metrics.get("cached_tokens", 0) or 0)
+            delta_cost += pricing.calculate_cost(input_tokens, output_tokens, cached_tokens)
+            full_rate_cost += pricing.calculate_cost(input_tokens, output_tokens)
     except Exception:
         delta_cost = 0.0
+        full_rate_cost = 0.0
 
     # A session without a ``usage`` record only has the flat totals, which the
     # agent overwrites with its own spend after every turn. Totals no larger
-    # than this run's are this run, so adding them would count it twice. Its
-    # cost can be the provider's own figure, so an estimate never lowers it.
+    # than this run's are this run, so adding them would count it twice.
     run_total = delta_total or (delta_in + delta_out)
     has_usage_record = any(
         current[key] for key in ("input_tokens", "output_tokens", "requests")
@@ -596,7 +596,15 @@ def accumulate_session_usage(
         and not has_usage_record
         and current["total_tokens"] <= run_total
     ):
-        delta_cost = max(delta_cost, current["cost"])
+        # Replace a matching full-rate estimate when the collector has a
+        # discount. Other higher costs can be the provider's own figure.
+        matches_full_rate_estimate = (
+            current["total_tokens"] == run_total
+            and delta_cost < full_rate_cost
+            and isclose(current["cost"], full_rate_cost, rel_tol=0.0, abs_tol=5e-7)
+        )
+        if not matches_full_rate_estimate:
+            delta_cost = max(delta_cost, current["cost"])
         current = _empty_usage()
 
     updated = {
