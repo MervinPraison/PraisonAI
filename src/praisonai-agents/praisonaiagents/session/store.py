@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from contextlib import nullcontext
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..paths import get_sessions_dir
@@ -793,6 +794,18 @@ class _SessionMirrorWriter:
             )
 
 
+@dataclass
+class _StrictSessionRead:
+    store: "DefaultSessionStore"
+    session_id: str
+    completed: bool = False
+
+
+_STRICT_SESSION_READ: ContextVar[Optional[_StrictSessionRead]] = ContextVar(
+    "strict_session_read", default=None
+)
+
+
 class DefaultSessionStore:
     """
     JSON-based session persistence with file locking.
@@ -1187,12 +1200,19 @@ class DefaultSessionStore:
             )
             raise
 
-    def _read_session_fresh(self, session_id: str, *, strict: bool = False) -> SessionData:
+    def _strict_read_for(self, session_id: str) -> Optional[_StrictSessionRead]:
+        read = _STRICT_SESSION_READ.get()
+        if read is not None and read.store is self and read.session_id == session_id:
+            return read
+        return None
+
+    def _read_session_fresh(self, session_id: str) -> SessionData:
         """Reload session from disk and refresh the in-process cache."""
+        strict_read = self._strict_read_for(session_id)
         try:
             filepath = self._get_session_path(session_id, strict=True)
         except OSError:
-            if strict:
+            if strict_read is not None:
                 raise
             with self._lock:
                 return self._cache.get(session_id) or SessionData(session_id=session_id)
@@ -1200,7 +1220,7 @@ class DefaultSessionStore:
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
-                if strict:
+                if strict_read is not None:
                     raise
                 # Read-only path: fall back to any cached copy on a transient
                 # failure rather than raising or caching an empty session.
@@ -1212,6 +1232,8 @@ class DefaultSessionStore:
             self._reingest_spill(session_id, session)
         with self._lock:
             self._cache[session_id] = session
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _quarantine_corrupt(self, filepath: str) -> Optional[str]:
@@ -2147,7 +2169,20 @@ class DefaultSessionStore:
 
     def get_session_strict(self, session_id: str) -> SessionData:
         """Read a fresh session or raise on I/O failure, without stale fallback."""
-        return self._read_session_fresh(session_id, strict=True)
+        # Existing subclasses may override the one-argument reader. Carry the
+        # strict mode to the underlying read without changing that call contract.
+        request = _StrictSessionRead(self, session_id)
+        token = _STRICT_SESSION_READ.set(request)
+        try:
+            session = self._read_session_fresh(session_id)
+        finally:
+            _STRICT_SESSION_READ.reset(token)
+        if not request.completed:
+            raise RuntimeError(
+                "A custom session reader must implement get_session_strict() "
+                "and propagate I/O failures"
+            )
+        return session
 
     def get_session_model(self, session_id: str) -> Optional[str]:
         """Return the model a session was created / last run with (Issue #3685).

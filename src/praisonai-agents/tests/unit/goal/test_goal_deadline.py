@@ -260,7 +260,7 @@ def test_unreadable_saved_deadline_is_ignored_with_a_warning(mode, saved):
 @both_modes
 @pytest.mark.parametrize("warm_cache", [False, True])
 @pytest.mark.parametrize("persistent_error", [False, True])
-@pytest.mark.parametrize("store_kind", ["json", "hierarchy"])
+@pytest.mark.parametrize("store_kind", ["json", "hierarchy", "legacy"])
 def test_failed_goal_checkpoint_read_never_restarts_saved_deadline(
     mode, warm_cache, persistent_error, store_kind, tmp_path, monkeypatch
 ):
@@ -268,7 +268,15 @@ def test_failed_goal_checkpoint_read_never_restarts_saved_deadline(
     from praisonaiagents.session.store import DefaultSessionStore
     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
 
-    store_type = DefaultSessionStore if store_kind == "json" else HierarchicalSessionStore
+    class LegacySessionStore(DefaultSessionStore):
+        def _read_session_fresh(self, session_id):
+            return super()._read_session_fresh(session_id)
+
+    store_type = {
+        "json": DefaultSessionStore,
+        "hierarchy": HierarchicalSessionStore,
+        "legacy": LegacySessionStore,
+    }[store_kind]
     session_dir = tmp_path / "goal-sessions"
     store = store_type(session_dir=str(session_dir))
     saved = GoalState(goal=GOAL, max_turns=20, turns_used=3, status="paused")

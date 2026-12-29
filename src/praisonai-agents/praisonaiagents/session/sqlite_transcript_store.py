@@ -308,7 +308,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             session_id, lambda session: None, error_label="recover spilled messages"
         )
 
-    def _read_session_fresh(self, session_id: str, *, strict: bool = False) -> SessionData:
+    def _read_session_fresh(self, session_id: str) -> SessionData:
         # SQLite read errors already propagate; there is no stale fallback here.
         stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
@@ -317,6 +317,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
             self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
+        strict_read = self._strict_read_for(session_id)
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _load_session(self, session_id: str) -> SessionData:

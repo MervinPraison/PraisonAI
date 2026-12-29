@@ -443,10 +443,9 @@ class HierarchicalSessionStore(DefaultSessionStore):
         except OSError:
             return None
     
-    def _read_session_fresh(self, session_id: str, *, strict: bool = False) -> ExtendedSessionData:
+    def _read_session_fresh(self, session_id: str) -> ExtendedSessionData:
         """Reload from disk and keep _cache and _extended_cache in sync."""
-        session = (super()._read_session_fresh(session_id, strict=True) if strict
-                   else super()._read_session_fresh(session_id))
+        session = super()._read_session_fresh(session_id)
         if not isinstance(session, ExtendedSessionData):
             session = ExtendedSessionData.from_session_data(session)
             with self._lock:

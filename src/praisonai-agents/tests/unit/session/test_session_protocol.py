@@ -8,6 +8,8 @@ and a mock implementation to prove swappability.
 import tempfile
 from typing import Any, Dict, List, Optional
 
+import pytest
+
 
 class MockSessionStore:
     """Minimal mock that implements SessionStoreProtocol interface.
@@ -242,3 +244,25 @@ class TestSessionExports:
         """ExtendedSessionData must be importable from session package."""
         from praisonaiagents.session import ExtendedSessionData
         assert ExtendedSessionData is not None
+
+
+def test_inherited_strict_read_rejects_a_swallowed_io_error(tmp_path, monkeypatch):
+    from praisonaiagents.session.store import DefaultSessionStore, SessionData
+
+    class LegacySessionStore(DefaultSessionStore):
+        def _read_session_fresh(self, session_id):
+            try:
+                return super()._read_session_fresh(session_id)
+            except OSError:
+                return SessionData(session_id=session_id)
+
+    store = LegacySessionStore(session_dir=str(tmp_path))
+    assert store.update_session_metadata("s1", goal_state={"turns_used": 7})
+
+    def reject_read(*args):
+        raise OSError("temporarily unreadable")
+
+    monkeypatch.setattr(store, "_load_session_from_disk", reject_read)
+    with pytest.raises(RuntimeError, match="must implement get_session_strict"):
+        store.get_session_strict("s1")
+    assert store.get_session("s1").metadata["goal_state"] == {"turns_used": 7}
