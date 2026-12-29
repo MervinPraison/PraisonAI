@@ -315,6 +315,16 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 _CONFIGURE_LOCK = threading.Lock()
 
 
+def _message_reasoning(message):
+    """Reasoning text of a completion message.
+
+    LiteLLM keeps ``reasoning_content`` on the message itself; older versions
+    put it in ``provider_specific_fields``.
+    """
+    return _field(message, "reasoning_content") or _field(
+        _field(message, "provider_specific_fields"), "reasoning_content")
+
+
 def _stage_tool_turns(turns, messages, start, skipped_ids):
     if turns is None or not messages[start].get("tool_calls"):
         return
@@ -4587,7 +4597,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             )
                         )
                         message = self._first_choice_message(resp)
-                        reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                        reasoning_content = _message_reasoning(message)
                         response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
@@ -4646,13 +4656,14 @@ Respond with ONLY a valid JSON tool call in this format:
                         
                         # Execute callbacks and display based on verbose setting
                         generation_time_val = time.time() - current_time
-                        response_content = f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}" if reasoning_content else response_text
                         
                         # Optionally display reasoning if present
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                f"Answer:\n{response_text}",
+                                _display_prefix=f"Reasoning:\n{reasoning_content}",
+                                _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4686,7 +4697,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _get_display_functions()['execute_sync_callback'](
                                 'interaction',
                                 message=original_prompt,
-                                response=response_content,
+                                response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 agent_name=agent_name,
@@ -5596,16 +5607,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = (
-                        reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                    ).get("reasoning_content")
+                    reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
                     if verbose and reasoning_content:
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
-                            f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                            f"Reflection result:\n{reflection_text}",
+                            _display_prefix=reasoning_content,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -5620,6 +5631,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Self-reflection (non-streaming):",
                             reflection_text,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7073,13 +7085,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     _final_llm_response = resp
                     message = self._first_choice_message(resp)
-                    reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                    reasoning_content = _message_reasoning(message)
                     response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
-                            f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            f"Answer:\n{response_text}",
+                            _display_prefix=f"Reasoning:\n{reasoning_content}",
+                            _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7552,16 +7566,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = (
-                    reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                ).get("reasoning_content")
+                reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
                 if verbose and reasoning_content:
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
-                        f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                        f"Reflection result:\n{reflection_text}",
+                        _display_prefix=reasoning_content,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7576,6 +7590,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Self-reflection (non-streaming):",
                         reflection_text,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
