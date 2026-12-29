@@ -60,6 +60,7 @@ def test_cached_count_is_optional():
 
 @pytest.mark.parametrize("cache_price, expected", [
     ({"cache_read_input_token_cost": 1e-07}, 0.146),  # 0.04 + 0.09 + 0.016
+    ({"cache_read_input_token_cost": 0}, 0.056),  # cached input is free: 0.04 + 0.016
     ({}, 0.416),  # 0.40 + 0.016
 ])
 def test_model_priced_from_litellm_data(collector, monkeypatch, cache_price, expected):

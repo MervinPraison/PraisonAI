@@ -143,7 +143,7 @@ def _litellm_pricing(name: str) -> Optional[ModelPricing]:
             round(in_cost * 1_000_000, 6),
             round(out_cost * 1_000_000, 6),
             entry.get("max_input_tokens") or 128000,
-            cached_input_price_per_1m=round(cache_cost * 1_000_000, 6) if cache_cost else None,
+            cached_input_price_per_1m=None if cache_cost is None else round(cache_cost * 1_000_000, 6),
         )
     return None
 
