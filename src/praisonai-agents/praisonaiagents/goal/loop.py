@@ -262,12 +262,18 @@ class GoalLoopMixin:
         import asyncio
         task = asyncio.ensure_future(asyncio.to_thread(self._goal_gate, response))
         try:
-            return await task
+            # A cancelled task handle cannot be joined, even if its thread is still running.
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
             # Let the in-flight gate finish so its state mutations complete
             # before run_goal_async's finally clears _goal_state, then re-raise.
             try:
-                await asyncio.shield(task)
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue  # a second cancel must not skip the join
+                task.result()
             except Exception:
                 logger.debug(
                     "Goal gate failed while the run was being cancelled",
