@@ -5997,6 +5997,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             raise
                         logger.debug(f"[proactive-context-sync] fallback to original history: {_ce}")
                         working_history = self.chat_history
+
+                    # Compact the request now and replace shared history only
+                    # after this turn succeeds.
+                    pending_compaction = None
+                    if working_history is self.chat_history:
+                        from ..hooks import HookEvent as _HE
+                        history_snapshot = list(working_history)
+                        fallback_history = list(history_snapshot)
+                        if self._apply_context_compaction(fallback_history, _HE):
+                            if getattr(self, "_compaction_view", None) is None:
+                                pending_compaction = (fallback_history, history_snapshot)
+                            working_history = fallback_history
                     
                     # Apply legacy context management on the (possibly compacted) history
                     # Zero overhead when context=False
@@ -6097,7 +6109,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             )
                         # Execute callback and display after validation
                         self._execute_callback_and_display(prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
-                        return self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        reply = self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        if pending_compaction is not None and getattr(self, "_compaction_view", None) is None:
+                            compacted, snapshot = pending_compaction
+                            self._replace_chat_history(
+                                compacted, previous_history=snapshot, require_current_prefix=True
+                            )
+                        return reply
                     except Exception as e:
                         logger.error(f"Agent {self.name}: Guardrail validation failed for custom LLM: {e}")
                         # Rollback chat history on guardrail failure
