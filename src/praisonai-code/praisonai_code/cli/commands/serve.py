@@ -660,7 +660,7 @@ def serve_a2a(
     """
     args = ["a2a", "--host", host, "--port", str(port), "--file", file]
     if api_key:
-        args.extend(["--api-key", api_key])
+        args.append(f"--api-key={api_key}")
     _serve(args, "A2A serve")
 
 
@@ -725,7 +725,7 @@ def serve_unified(
     if reload:
         args.append("--reload")
     if api_key:
-        args.extend(["--api-key", api_key])
+        args.append(f"--api-key={api_key}")
     _serve(args, "Unified serve")
 
 

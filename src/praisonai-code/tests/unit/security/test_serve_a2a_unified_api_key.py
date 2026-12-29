@@ -41,3 +41,10 @@ def test_public_bind_without_api_key_still_refuses(command):
     res, run = _serve(command, "--host", "0.0.0.0")
     assert res.exit_code != 0
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["a2a", "unified"])
+def test_api_key_starting_with_dashes_is_forwarded_intact(command):
+    res, run = _serve(command, "--host", "0.0.0.0", "--api-key=--k")
+    assert res.exit_code == 0, res.output
+    run.assert_called_once()
