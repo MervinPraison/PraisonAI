@@ -65,6 +65,38 @@ async def test_the_answer_is_the_last_message(cli):
     assert [(delta.type, delta.content) async for delta in backend.stream("hi")] == [("text", answer)]
 
 
+
+@pytest.mark.asyncio
+async def test_empty_binding_returns_the_native_session_id(cli):
+    result = await cli(STARTED, text("ok"), COMPLETED).execute("hi", session=CliSessionBinding())
+    assert result.session_id == "native-1"
+
+
+@pytest.mark.asyncio
+async def test_non_text_deltas_leave_the_answer_intact(cli):
+    backend = cli(STARTED, text("alpha"), text(None), text(12), text("beta"), COMPLETED)
+    result = await backend.execute("hi")
+    assert (result.content, result.error) == ("alphabeta", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 2])
+@pytest.mark.parametrize("event_type", ["error", "run.failed"])
+async def test_explicit_failure_is_not_overridden_by_stopped(cli, exit_code, event_type):
+    event = {"type": event_type, "message": "provider failed"}
+    backend = cli(STARTED, text("partial"), event, COMPLETED, exit_code=exit_code)
+    result = await backend.execute("hi")
+    assert (result.content, result.error) == ("", "AtomCode CLI failed: provider failed")
+    assert result.metadata["return_code"] == exit_code
+
+
+@pytest.mark.asyncio
+async def test_failure_without_a_message_is_still_a_failure(cli):
+    backend = cli(STARTED, {"type": "run.failed", "message": None}, COMPLETED)
+    result = await backend.execute("hi")
+    assert (result.content, result.error) == ("", "AtomCode CLI failed: run.failed")
+
+
 @pytest.mark.asyncio
 async def test_a_failure_reports_the_error_event(cli):
     """With JSON output AtomCode reports a failure on stdout; stderr only has hints."""

@@ -64,17 +64,18 @@ class AtomCodeBackend:
             return CliBackendResult(content="", error=f"AtomCode CLI failed: {exc}",
                                     metadata={"command": self._shown(cmd), "timeout_ms": self.config.timeout_ms})
         content, native_id, error, stop_reason = self._parse(stdout)
-        # A rate-limited turn exits with 0 too, and a finished one in which a call was refused with 2.
-        if stop_reason != "Stopped" or (failure and failure.returncode != 2):
+        # A refusal can exit with 2 and still finish, but an explicit failure event takes precedence.
+        if error or stop_reason != "Stopped" or (failure and failure.returncode != 2):
             if not error and failure and stop_reason in (None, "Stopped"):
                 error = called_process_error_message(failure)
             error = error or f"stop reason {stop_reason}"  # stderr only has hints then
             return CliBackendResult(
                 content="", error=f"AtomCode CLI failed: {error}",
                 metadata={"command": self._shown(cmd), "return_code": failure.returncode if failure else 0})
-        if session and session.session_id and native_id:
-            self._sessions[session.session_id] = native_id
-        return CliBackendResult(content=content, session_id=session.session_id if session else native_id,
+        session_id = session.session_id if session else None
+        if session_id and native_id:
+            self._sessions[session_id] = native_id
+        return CliBackendResult(content=content, session_id=session_id or native_id,
                                 metadata={"command": self._shown(cmd)})
 
     async def stream(self, prompt: str, **kwargs) -> AsyncIterator[CliBackendDelta]:
@@ -120,13 +121,21 @@ class AtomCodeBackend:
                 continue
             kind = event.get("type") if isinstance(event, dict) else None
             if kind == "run.started":
-                session_id = event.get("session_id")
+                observed_id = event.get("session_id")
+                if isinstance(observed_id, str) and observed_id:
+                    session_id = observed_id
             elif kind == "message.delta":
-                messages[-1] += event.get("text", "")
+                text = event.get("text")
+                if isinstance(text, str):
+                    messages[-1] += text
             elif kind == "tool.started" and messages[-1]:
                 messages.append("")
             elif kind in ("error", "run.failed"):
-                error = event.get("message", "")
+                message = event.get("message")
+                if isinstance(message, str) and message.strip():
+                    error = message
+                elif not error:
+                    error = kind
             elif kind == "turn.completed":
                 stop_reason = event.get("stop_reason")
         return next((m.strip() for m in reversed(messages) if m.strip()), ""), session_id, error, stop_reason
