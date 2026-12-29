@@ -409,6 +409,15 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
+    @field_validator("channel_id", mode="before")
+    @classmethod
+    def coerce_channel_id(cls, value):
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) as an
+        # int; the schedule loader already stringifies it.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
 
 class ScheduleConfigSchema(BaseModel):
     """Schema for a declarative recurring agent→channel delivery (Issue #4913).
@@ -446,6 +455,15 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("every", mode="before")
+    @classmethod
+    def coerce_every(cls, value):
+        # ``every: 3600`` is read by YAML as an int; the schedule loader takes
+        # it as a raw number of seconds.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
 
     @field_validator("tz")
     @classmethod
