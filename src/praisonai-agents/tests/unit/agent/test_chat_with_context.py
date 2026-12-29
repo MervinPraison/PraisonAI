@@ -1085,3 +1085,24 @@ def test_guardrail_escaped_context_without_close_tag_fails_closed(stub):
     REQUESTS.clear()
     agent.chat("follow up")
     assert all(context not in str(req) for _, req in REQUESTS)
+
+
+def test_guardrail_redacted_multimodal_prompt_keeps_redaction_without_context(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, str(content).replace("SECRET", "[REDACTED]")
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    agent.chat_with_context(
+        [{"type": "text", "text": "my SECRET question"}],
+        _pack("RETRIEVED-SECRET-TAIL", citation=True),
+    )
+
+    sent = str(REQUESTS[0][1])
+    assert "SECRET" not in sent and "[REDACTED]" in sent
+    assert "RETRIEVED-" not in sent
+    assert "SECRET" not in str(agent.chat_history)
+    assert "RETRIEVED-" not in str(agent.chat_history)
+    assert "retrieved_context" not in str(agent.chat_history).lower()

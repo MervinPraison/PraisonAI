@@ -1378,6 +1378,21 @@ class ChatMixin:
             return ""
         return text[position:]
 
+    def _guardrail_result_leaks_context(
+        self, text: str, entry, prefix: str, postfix: str
+    ) -> bool:
+        """Tell whether guardrail output still carries supplied context text."""
+        low = text.lower()
+        open_tag, close_tag, context = prefix.strip(), postfix.strip(), entry[1].strip()
+        markers = (
+            open_tag,
+            close_tag,
+            context[:24],
+            *self._escaped_literal_variants(open_tag, include_raw=False),
+            *self._escaped_literal_variants(close_tag, include_raw=False),
+        )
+        return any(marker and marker.lower() in low for marker in markers)
+
     def _run_input_guardrail(self, text: str):
         """Run the configured input guardrail on a single text part."""
         fn = getattr(self, "_guardrail_fn", None)
@@ -1408,13 +1423,22 @@ class ChatMixin:
         entry = self._pending_turn_context()
         if entry is None:
             return guarded_prompt
+        prefix, postfix = ("", "") if entry[2] else self._context_block_literals(entry[1])
         candidate = self._apply_turn_context(prompt, entry)
         if not isinstance(guarded_prompt, str) or not isinstance(prompt, str):
             if not isinstance(guarded_prompt, str):
                 return prompt
             self._consume_turn_context()
+            if not self._guardrail_result_leaks_context(
+                guarded_prompt, entry, prefix, postfix
+            ):
+                return guarded_prompt
+            # The guardrail rewrote a multimodal prompt into a string. Revalidate
+            # the question parts alone so redactions survive without resending
+            # retrieved text or the original unredacted parts.
             _turn_context_suppressed.set((self, True))
-            return prompt
+            _q_ok, redacted_question = self._run_input_guardrail(prompt)
+            return redacted_question if isinstance(redacted_question, str) else prompt
         if guarded_prompt == candidate:
             return prompt
         self._consume_turn_context()
@@ -1423,7 +1447,6 @@ class ChatMixin:
             return prompt
 
         block = candidate[len(prompt):] if candidate.startswith(prompt) else ""
-        prefix, postfix = ("", "") if entry[2] else self._context_block_literals(entry[1])
 
         _q_ok, history_prompt = self._run_input_guardrail(prompt)
         # A truncating guardrail can let the question-only check spill into the
@@ -1491,9 +1514,13 @@ class ChatMixin:
             _turn_context_pack.set((self, suffix, True, _active_turn_call.get()))
             return history_prompt
         _turn_context_suppressed.set((self, True))
-        # Escaped context may never be returned as the history prompt, since
-        # chat_history would resend retrieved text on every subsequent turn.
-        return history_prompt if escaped_context else guarded_prompt
+        # Context-bearing output may never be returned as the history prompt,
+        # since chat_history would resend retrieved text on every later turn.
+        if escaped_context or self._guardrail_result_leaks_context(
+            suffix, entry, prefix, postfix
+        ):
+            return history_prompt
+        return guarded_prompt
 
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
