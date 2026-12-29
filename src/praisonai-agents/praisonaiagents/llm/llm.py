@@ -315,6 +315,16 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 _CONFIGURE_LOCK = threading.Lock()
 
 
+def _message_reasoning(message):
+    """Reasoning text of a completion message.
+
+    LiteLLM keeps ``reasoning_content`` on the message itself; older versions
+    put it in ``provider_specific_fields``.
+    """
+    return _field(message, "reasoning_content") or _field(
+        _field(message, "provider_specific_fields"), "reasoning_content")
+
+
 def _stage_tool_turns(turns, messages, start, skipped_ids):
     if turns is None or not messages[start].get("tool_calls"):
         return
@@ -4587,7 +4597,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             )
                         )
                         message = self._first_choice_message(resp)
-                        reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                        reasoning_content = _message_reasoning(message)
                         response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
@@ -5596,9 +5606,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = (
-                        reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                    ).get("reasoning_content")
+                    reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
@@ -7073,7 +7081,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     _final_llm_response = resp
                     message = self._first_choice_message(resp)
-                    reasoning_content = _field(_field(message, "provider_specific_fields"), "reasoning_content")
+                    reasoning_content = _message_reasoning(message)
                     response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
@@ -7552,9 +7560,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = (
-                    reflection_resp["choices"][0]["message"].get("provider_specific_fields") or {}
-                ).get("reasoning_content")
+                reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
