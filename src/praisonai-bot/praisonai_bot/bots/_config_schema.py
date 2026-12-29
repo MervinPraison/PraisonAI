@@ -462,6 +462,8 @@ class ScheduleConfigSchema(BaseModel):
         # ``every: 3600`` is read by YAML as an int; the schedule loader takes
         # it as a raw number of seconds.
         if isinstance(value, int) and not isinstance(value, bool):
+            if value < 1:
+                raise ValueError("every must be at least 1 second")
             return str(value)
         return value
 

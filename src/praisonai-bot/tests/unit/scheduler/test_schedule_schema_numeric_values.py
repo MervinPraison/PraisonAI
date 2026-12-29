@@ -55,3 +55,11 @@ def test_boolean_interval_is_still_rejected():
 
     with pytest.raises(ValidationError):
         ScheduleConfigSchema(agent="a", prompt="p", every=True)
+
+
+@pytest.mark.parametrize("every", [0, -1])
+def test_non_positive_interval_is_rejected(every):
+    from praisonai_bot.bots._config_schema import ScheduleConfigSchema
+
+    with pytest.raises(ValidationError):
+        ScheduleConfigSchema(agent="a", prompt="p", every=every)
