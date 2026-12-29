@@ -113,19 +113,46 @@ class GoalLoopMixin:
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.debug("Initialising session store failed: %s", exc)
 
-    def _load_goal_state(self) -> Optional["GoalState"]:
-        """Load a persisted GoalState from the session store, if any."""
-        # The store is created lazily on the first chat(); a fresh Agent in a
-        # new process would otherwise see no store and restart the goal.
-        self._ensure_goal_session_store()
+    async def _aensure_goal_session_store(self) -> None:
+        """Finish lazy history restoration before propagating cancellation."""
+        import asyncio
+
+        pending = asyncio.create_task(asyncio.to_thread(self._ensure_goal_session_store))
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # Initialization can restore chat_history and mutate the session
+            # store reference. A cancelled caller must not race those writes.
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+            pending.result()
+            raise
+
+    def _goal_checkpoint_source(self) -> Tuple[Any, str]:
         store = getattr(self, "_session_store", None) or getattr(
             self, "session_store", None
         )
+        if (
+            store is None
+            and getattr(self, "_session_id", None) is not None
+            and getattr(self, "_db", None) is None
+        ):
+            raise _GoalResumeError("Saved goal checkpoint is unreadable")
+        return store, self._goal_state_key().split(":", 1)[1]
+
+    def _load_goal_state(self) -> Optional["GoalState"]:
+        """Load a persisted GoalState, initializing the lazy session first."""
+        self._ensure_goal_session_store()
+        return self._read_goal_state(*self._goal_checkpoint_source())
+
+    @staticmethod
+    def _read_goal_state(store: Any, session_id: str) -> Optional["GoalState"]:
+        """Read a checkpoint using only the captured store and session ID."""
         if store is None:
-            if getattr(self, "_session_id", None) is not None and getattr(self, "_db", None) is None:
-                raise _GoalResumeError("Saved goal checkpoint is unreadable")
             return None
-        session_id = self._goal_state_key().split(":", 1)[1]
         try:
             from ..session.protocols import StrictSessionReadProtocol
 
@@ -487,12 +514,17 @@ class GoalLoopMixin:
 
         deadline_utc = None if deadline is None else _parse_deadline(deadline).isoformat()
         if not resume and deadline is not None:
-            await asyncio.to_thread(self._ensure_goal_session_store)
+            await self._aensure_goal_session_store()
         self._ensure_goal_autonomy()
         try:
-            # The worker only returns the saved state; cancellation cannot cause
-            # a late activation or write to _goal_state on this agent.
-            saved = await asyncio.to_thread(self._load_goal_state) if resume else None
+            saved = None
+            if resume:
+                await self._aensure_goal_session_store()
+                # This read no longer initializes the agent or restores its
+                # history, and its result is activated only on the loop thread.
+                saved = await asyncio.to_thread(
+                    self._read_goal_state, *self._goal_checkpoint_source()
+                )
             self._activate_goal_state(goal, criteria, max_turns, deadline_utc, saved)
         except _GoalResumeError as exc:
             return _goal_resume_failure(exc)

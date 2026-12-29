@@ -505,3 +505,62 @@ def test_legacy_checkpoint_io_failure_preserves_goal_on_first_resume(mode, hiera
         assert current.exists() and not legacy.exists()
     restored = store.get_session(session_id).metadata["goal_state"]
     assert restored["turns_used"] == 7 and restored["deadline"] == deadline
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_cold_goal_session_initialization_finishes_before_cancel_returns(resume, monkeypatch):
+    import threading
+
+    previous, _ = _make_agent()
+    previous._init_session_store()
+    assert previous._session_store.add_user_message(SESSION_ID, "saved history")
+    previous._goal_state = GoalState(goal=GOAL, max_turns=20, turns_used=7, status="paused")
+    previous._persist_goal_state()
+
+    agent, model = _make_agent()
+    assert not agent._session_store_initialized
+    original_init = agent._init_session_store
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def delayed_init():
+        started.set()
+        try:
+            assert release.wait(4), "session initialization blocked the event loop"
+            original_init()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(agent, "_init_session_store", delayed_init)
+
+    async def run():
+        kwargs = {} if resume else {"deadline": _from_now(hours=1)}
+        task = asyncio.create_task(agent.run_goal_async(
+            "Fix the failing tests", goal=GOAL, resume=resume, **kwargs,
+        ))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.05)
+            # Record whether cancellation returned before the mutating worker
+            # completed, then clear history exactly as a caller may do.
+            returned_early = bool(done)
+            if returned_early:
+                agent.clear_history()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(finished.wait, 3)
+        assert [msg["content"] for msg in agent.chat_history] == ["saved history"]
+        if not returned_early:
+            agent.clear_history()
+        assert not returned_early
+        assert agent.chat_history == []
+        assert agent._goal_state is None and model.request_count == 0
+        assert previous._session_store.get_session(SESSION_ID).metadata["goal_state"]["turns_used"] == 7
+
+    asyncio.run(run())
