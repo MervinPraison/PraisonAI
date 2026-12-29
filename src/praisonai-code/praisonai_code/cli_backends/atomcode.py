@@ -29,7 +29,7 @@ _PROMPT_OPTIONS = ("-p", "--prompt", "--system-prompt", "--append-system-prompt"
 
 
 class AtomCodeBackend:
-    """AtomCode CLI backend — delegates agent turns to ``atomcode -p``."""
+    """Delegate turns to AtomCode and resume logical sessions on this instance."""
 
     def __init__(self, config: Optional[CliBackendConfig] = None, unsafe: bool = False):
         """Initialize with custom or default configuration.
@@ -44,17 +44,26 @@ class AtomCodeBackend:
         if self._allow_tools:
             logger.warning("SECURITY WARNING: AtomCode backend running with tools - shell commands are not approved!")
             self.config.args = [arg for arg in self.config.args if arg != "--no-tools"]
-        # AtomCode names its own sessions: our session id -> the one to resume.
+        # Remember the native ID for whichever session ID the caller receives.
         self._sessions: Dict[str, str] = {}
 
     def capabilities(self):
         from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
 
         return RuntimeCapabilityMatrix(
-            basic_chat=True, async_execution=True, multi_modal=True, session_persistence=True)
+            basic_chat=True, async_execution=True, multi_modal=True, session_persistence=False)
 
     async def execute(self, prompt: str, *, session: Optional[CliSessionBinding] = None, **kwargs) -> CliBackendResult:
-        cmd = self._build_command(prompt, session=session, **kwargs)
+        session_id = session.session_id if session else None
+        is_resume = session is not None and session.is_resume
+        resume_id = None
+        if is_resume:
+            resume_id = self._sessions.get(session_id) if session_id else None
+            if resume_id is None:
+                return CliBackendResult(
+                    content="", error="AtomCode can only resume sessions bound on this backend instance.")
+
+        cmd = self._build_command(prompt, resume_id, **kwargs)
         failure = None
         try:
             stdout = await self._execute_subprocess(cmd, cwd=kwargs.get("cwd"))
@@ -72,9 +81,11 @@ class AtomCodeBackend:
             return CliBackendResult(
                 content="", error=f"AtomCode CLI failed: {error}",
                 metadata={"command": self._shown(cmd), "return_code": failure.returncode if failure else 0})
-        session_id = session.session_id if session else None
-        if session_id and native_id:
-            self._sessions[session_id] = native_id
+        if native_id:
+            self._sessions[session_id or native_id] = native_id
+        elif session_id and not is_resume:
+            # This turn started a new conversation and did not identify it.
+            self._sessions.pop(session_id, None)
         return CliBackendResult(content=content, session_id=session_id or native_id,
                                 metadata={"command": self._shown(cmd)})
 
@@ -82,15 +93,15 @@ class AtomCodeBackend:
         result = await self.execute(prompt, **kwargs)
         yield CliBackendDelta(type="error" if result.error else "text", content=result.error or result.content)
 
-    def _build_command(self, prompt: str, *, session: Optional[CliSessionBinding] = None,
+    def _build_command(self, prompt: str, resume_id: Optional[str] = None, /, *,
                        images: Optional[List[str]] = None, system_prompt: Optional[str] = None, **kwargs) -> List[str]:
         cmd = [self.config.command, *self.config.args]
         if not self._allow_tools and "--no-tools" not in cmd:
             cmd.append("--no-tools")  # a config or a registry override may have replaced the default arguments
         if kwargs.get("model"):
             cmd.append(f"--model={kwargs['model']}")
-        if session and session.session_id and session.is_resume:
-            cmd.append(f"--resume={self._sessions.get(session.session_id, session.session_id)}")
+        if resume_id is not None:
+            cmd.append(f"--resume={resume_id}")
         if system_prompt:
             cmd.append(f"--append-system-prompt={system_prompt}")
         cmd.extend(f"--image={image}" for image in images or [])
