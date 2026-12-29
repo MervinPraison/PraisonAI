@@ -37,7 +37,7 @@ class ModelPricing:
     output_price_per_1m: float  # Price per 1M output tokens
     context_window: int = 128000
     priced: bool = True  # False when no real price is known for the model
-    cached_input_price_per_1m: Optional[float] = None  # None: use the agent's cache rate
+    cached_input_price_per_1m: Optional[float] = None  # None: no cache rate known
 
     def calculate_cost(self, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
         """Calculate cost for given token counts.
@@ -47,46 +47,39 @@ class ModelPricing:
         rate is known.
         """
         cached = max(0, min(int(cached_tokens or 0), input_tokens))
+        cached_price = self.cached_input_price_per_1m
+        if cached_price is None:
+            cached_price = self.input_price_per_1m
         input_cost = ((input_tokens - cached) / 1_000_000) * self.input_price_per_1m
-        if cached:
-            input_cost += (cached / 1_000_000) * self._cached_input_price()
+        input_cost += (cached / 1_000_000) * cached_price
         output_cost = (output_tokens / 1_000_000) * self.output_price_per_1m
         return input_cost + output_cost
-
-    def _cached_input_price(self) -> float:
-        """Price per 1M cached input tokens, from the agent's table unless set here."""
-        if self.cached_input_price_per_1m is not None:
-            return self.cached_input_price_per_1m
-        from praisonaiagents.utils.cost_utils import _FALLBACK_PRICING
-
-        agent_rates = _FALLBACK_PRICING.get(self.model_name, {})
-        return self.input_price_per_1m * agent_rates.get("cache_read", 1.0)
 
 
 # Default pricing for common models (as of late 2024)
 DEFAULT_PRICING: Dict[str, ModelPricing] = {
     # OpenAI models
-    "gpt-4o": ModelPricing("gpt-4o", 2.50, 10.00, 128000),
-    "gpt-4o-mini": ModelPricing("gpt-4o-mini", 0.15, 0.60, 128000),
+    "gpt-4o": ModelPricing("gpt-4o", 2.50, 10.00, 128000, cached_input_price_per_1m=1.25),
+    "gpt-4o-mini": ModelPricing("gpt-4o-mini", 0.15, 0.60, 128000, cached_input_price_per_1m=0.075),
     "gpt-4-turbo": ModelPricing("gpt-4-turbo", 10.00, 30.00, 128000),
     "gpt-4": ModelPricing("gpt-4", 30.00, 60.00, 8192),
     "gpt-3.5-turbo": ModelPricing("gpt-3.5-turbo", 0.50, 1.50, 16385),
-    "o1": ModelPricing("o1", 15.00, 60.00, 200000),
-    "o1-mini": ModelPricing("o1-mini", 3.00, 12.00, 128000),
+    "o1": ModelPricing("o1", 15.00, 60.00, 200000, cached_input_price_per_1m=7.50),
+    "o1-mini": ModelPricing("o1-mini", 3.00, 12.00, 128000, cached_input_price_per_1m=1.50),
     "o1-preview": ModelPricing("o1-preview", 15.00, 60.00, 128000),
-    "o3-mini": ModelPricing("o3-mini", 1.10, 4.40, 200000),
+    "o3-mini": ModelPricing("o3-mini", 1.10, 4.40, 200000, cached_input_price_per_1m=0.55),
     
     # Anthropic models
-    "claude-3-5-sonnet-20241022": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000),
-    "claude-3-5-sonnet": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000),
-    "claude-3-opus": ModelPricing("claude-3-opus", 15.00, 75.00, 200000),
+    "claude-3-5-sonnet-20241022": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000, cached_input_price_per_1m=0.30),
+    "claude-3-5-sonnet": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000, cached_input_price_per_1m=0.30),
+    "claude-3-opus": ModelPricing("claude-3-opus", 15.00, 75.00, 200000, cached_input_price_per_1m=1.50),
     "claude-3-sonnet": ModelPricing("claude-3-sonnet", 3.00, 15.00, 200000),
-    "claude-3-haiku": ModelPricing("claude-3-haiku", 0.25, 1.25, 200000),
+    "claude-3-haiku": ModelPricing("claude-3-haiku", 0.25, 1.25, 200000, cached_input_price_per_1m=0.025),
     
     # Google models
-    "gemini-2.0-flash": ModelPricing("gemini-2.0-flash", 0.10, 0.40, 1000000),
-    "gemini-1.5-pro": ModelPricing("gemini-1.5-pro", 1.25, 5.00, 2000000),
-    "gemini-1.5-flash": ModelPricing("gemini-1.5-flash", 0.075, 0.30, 1000000),
+    "gemini-2.0-flash": ModelPricing("gemini-2.0-flash", 0.10, 0.40, 1000000, cached_input_price_per_1m=0.025),
+    "gemini-1.5-pro": ModelPricing("gemini-1.5-pro", 1.25, 5.00, 2000000, cached_input_price_per_1m=0.3125),
+    "gemini-1.5-flash": ModelPricing("gemini-1.5-flash", 0.075, 0.30, 1000000, cached_input_price_per_1m=0.01875),
     
     # Default fallback: a rough guess, flagged as unpriced so callers can tell.
     "default": ModelPricing("default", 1.00, 3.00, 128000, priced=False),

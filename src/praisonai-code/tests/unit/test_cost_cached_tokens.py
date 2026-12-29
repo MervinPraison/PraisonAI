@@ -12,7 +12,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from praisonai_code.cli.features import cost_tracker
-from praisonai_code.cli.features.cost_tracker import CostTracker, ModelPricing, get_pricing, price_collected_usage
+from praisonai_code.cli.features.cost_tracker import (
+    DEFAULT_PRICING, CostTracker, ModelPricing, get_pricing, price_collected_usage,
+)
 
 
 @pytest.fixture
@@ -73,6 +75,17 @@ def test_model_priced_from_litellm_data(collector, monkeypatch, cache_price, exp
 def test_unknown_model_stays_unpriced(collector):
     _track(collector, "my-local-model", 1_000_000, 900_000, 10_000)
     assert price_collected_usage()["cost"] is None
+
+
+@pytest.mark.parametrize("model", [m for m in DEFAULT_PRICING if m != "default"])
+def test_cache_rates_match_the_agent(model):
+    from praisonaiagents.utils.cost_utils import calculate_llm_cost
+
+    def cached_share(cost):
+        return cost(1_000_000, 0, 1_000_000) / cost(1_000_000, 0, 0)
+
+    agent = cached_share(lambda i, o, cached: calculate_llm_cost(i, o, model=model, cached_tokens=cached))
+    assert cached_share(get_pricing(model).calculate_cost) == pytest.approx(agent)
 
 
 def test_custom_price_without_cache_rate_is_flat():
