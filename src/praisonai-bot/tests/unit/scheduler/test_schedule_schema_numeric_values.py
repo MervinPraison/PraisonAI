@@ -63,3 +63,20 @@ def test_non_positive_interval_is_rejected(every):
 
     with pytest.raises(ValidationError):
         ScheduleConfigSchema(agent="a", prompt="p", every=every)
+
+
+@pytest.mark.parametrize("every", [0, "0"])
+def test_loader_rejects_a_zero_interval(every):
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    with pytest.raises(ValueError):
+        schedule_job_from_config("k", {"agent": "a", "prompt": "p", "every": every})
+
+
+@pytest.mark.parametrize("every", [1, 3600, "3600"])
+def test_loader_keeps_raw_seconds_as_an_interval(every):
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config("k", {"agent": "a", "prompt": "p", "every": every})
+    assert job.schedule.kind == "every"
+    assert job.schedule.every_seconds == int(every)
