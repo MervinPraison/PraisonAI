@@ -378,7 +378,8 @@ class RemoteMCPTool:
         if not loop.is_running():
             return remote_tool_error(self.name, RuntimeError("MCP session loop is not running"), self.timeout)
 
-        call = self._async_call(**kwargs)
+        abandoned = threading.Event()
+        call = self._call_session(kwargs, abandoned)
         try:
             future = asyncio.run_coroutine_threadsafe(call, loop)
         except RuntimeError as exc:
@@ -388,21 +389,29 @@ class RemoteMCPTool:
         try:
             return future.result(timeout=self.timeout)
         except Exception as e:
+            # The scheduled work may start before asyncio handles future.cancel().
+            abandoned.set()
             future.cancel()
             self._logger.error(f"Error calling tool {self.name}: {e!r}")
             return remote_tool_error(self.name, e, self.timeout)
 
     async def _async_call(self, **kwargs):
         """Call the tool with the provided arguments."""
-        self._logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
+        return await self._call_session(kwargs)
+
+    async def _call_session(self, arguments, abandoned=None):
+        self._logger.debug(f"Async calling tool {self.name} with args: {arguments}")
         try:
             from ..streaming.events import mcp_progress_callback
             progress_callback = mcp_progress_callback(self.name)
+            if abandoned is not None and abandoned.is_set():
+                from asyncio import CancelledError
+                raise CancelledError()
             if progress_callback is None:
-                result = await self.session.call_tool(self.name, kwargs)
+                result = await self.session.call_tool(self.name, arguments)
             else:
                 result = await self.session.call_tool(
-                    self.name, kwargs, progress_callback=progress_callback
+                    self.name, arguments, progress_callback=progress_callback
                 )
             return tool_result_output(self.name, result)
         except Exception as e:

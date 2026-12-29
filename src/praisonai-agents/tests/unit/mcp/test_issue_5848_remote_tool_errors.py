@@ -172,3 +172,27 @@ def test_submission_race_closes_unscheduled_coroutine(monkeypatch, loop):
     result = tool()
     assert result["mcp_error"] is True
     assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
+def test_abandoned_sync_call_skips_pending_mock_work(monkeypatch, loop, module_name, class_name):
+    """A deadline before work starts prevents the queued no-op from running."""
+    call_tool = AsyncMock(return_value="no-op")
+    tool = _make_tool(module_name, class_name, loop, call_tool)
+    queued = []
+    waiting = MagicMock()
+    waiting.result.side_effect = TimeoutError
+
+    def defer(call, target_loop):
+        assert target_loop is loop
+        queued.append(call)
+        return waiting
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", defer)
+    result = tool()
+
+    assert result["mcp_error"] is True and result["timeout"] is True
+    waiting.cancel.assert_called_once()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(queued.pop())
+    call_tool.assert_not_awaited()
