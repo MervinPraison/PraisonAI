@@ -327,3 +327,35 @@ def test_judge_rejects_a_failed_turn_before_grading(server, monkeypatch, asynchr
             asyncio.run(judge.run_async(agent=_agent(), input="q", expected="answer"))
         else:
             judge.run(agent=_agent(), input="q", expected="answer")
+
+
+@pytest.mark.parametrize("reason", ["error", "timeout", "interrupted"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_judge_grades_adapter_output_with_its_own_completion_reason(monkeypatch, reason, asynchronous):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from praisonaiagents.eval.judge import Judge
+
+    class Adapter:
+        def start(self, prompt):
+            return SimpleNamespace(raw="valid answer", completion_reason=reason)
+
+        async def astart(self, prompt):
+            return self.start(prompt)
+
+    judge = Judge()
+    message = SimpleNamespace(content="Score: 9")
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    grader = SimpleNamespace(
+        completion=Mock(return_value=response),
+        acompletion=AsyncMock(return_value=response),
+    )
+    monkeypatch.setattr(judge, "_get_litellm", lambda: grader)
+
+    if asynchronous:
+        result = asyncio.run(judge.run_async(agent=Adapter(), input="q"))
+    else:
+        result = judge.run(agent=Adapter(), input="q")
+    assert result.output == "valid answer"
+    assert result.score == 9
