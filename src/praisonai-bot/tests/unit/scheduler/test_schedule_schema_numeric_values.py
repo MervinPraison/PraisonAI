@@ -80,3 +80,27 @@ def test_loader_keeps_raw_seconds_as_an_interval(every):
     job = schedule_job_from_config("k", {"agent": "a", "prompt": "p", "every": every})
     assert job.schedule.kind == "every"
     assert job.schedule.every_seconds == int(every)
+
+
+def test_gateway_config_accepts_a_numeric_thread_id(caplog):
+    from praisonai_bot.bots._config_schema import GatewayConfigSchema
+
+    data = yaml.safe_load(GATEWAY_YAML)
+    data["schedules"]["heartbeat"]["deliver"]["thread_id"] = 42
+    with caplog.at_level(logging.WARNING):
+        GatewayConfigSchema(**data)
+
+    assert "Ignoring invalid schedule" not in caplog.text
+
+
+def test_loader_accepts_a_numeric_thread_id_with_session_id():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    spec = yaml.safe_load(GATEWAY_YAML)["schedules"]["heartbeat"]
+    spec["deliver"]["thread_id"] = 42
+    spec["session_target"] = "main"
+    spec["session_id"] = "chat-1"
+    job = schedule_job_from_config("heartbeat", spec)
+
+    assert job.session_id == "chat-1"
+    assert str(job.delivery.thread_id) == "42"
