@@ -188,6 +188,9 @@ impl Agent {
     pub async fn run(&self, task: &str) -> Result<String>;          // same as chat
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput>; // plus finish reason, usage, tool calls
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream; // the same, as it happens
+    // The same with images, which go with every model call of the run; the history keeps the text only.
+    pub async fn execute_with_images(&self, prompt: &str, images: impl IntoIterator<Item = ImageInput>) -> Result<RunOutput>;
+    pub fn execute_stream_with_images(&self, prompt: &str, images: impl IntoIterator<Item = ImageInput>) -> AgentEventStream;
     // The answer as a `T`, checked against a JSON schema.
     pub async fn execute_structured<T>(&self, prompt: &str, schema: &OutputSchema) -> Result<(T, RunOutput)>;
 
@@ -373,6 +376,7 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub reasoning_content: Option<String>,
+    pub images: Vec<ImageInput>,           // of a user message only
 }
 ```
 
@@ -993,7 +997,7 @@ What works is in the module table in section 3.1. Known gaps:
 |---------|-------|
 | Long-term memory | No backend. `build` refuses `with_long_term()` |
 | Structured output | JSON schemas of the keywords listed at `OutputSchema`; none are derived from Rust types |
-| Image input in messages | Not implemented; `VisionAgent` has its own calls |
+| Image input in messages | No `detail` setting, and a mixed order of texts and images is not kept: the text goes first. `VisionAgent` has its own calls, with `detail` |
 | Video, deep research, realtime voice, running code | `Error::Unsupported` |
 | Bots, gateway, sandbox | Traits only |
 | CLI tools | None; `tools` in a workflow file is an error |
@@ -1018,7 +1022,7 @@ What works is in the module table in section 3.1. Known gaps:
 | `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |
 | `RUST_LOG` | CLI log filter; logs go to stderr | `warn`, or debug for this project with `-v` |
 
-The model is set in code or with the CLI `--model` flag.
+The model is set in code. The CLI takes it from `--model`, from the agent in the workflow file, or from `[defaults]` in the PraisonAI config file, in this order. A `base_url` there comes before `OPENAI_BASE_URL` and is for every model, those of `--model` included. Only the CLI reads that file for models.
 
 ---
 
