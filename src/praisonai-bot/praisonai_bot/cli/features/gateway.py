@@ -396,8 +396,32 @@ class GatewayHandler:
             _root.setLevel(logging.INFO)
 
         # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
-        # substitution — daemons don't inherit shell env.
+        # substitution — daemons don't inherit shell env. Before the
+        # tunnel lookup too: it may supply the PATH the tunnel program
+        # is installed on.
         _load_praisonai_env_file()
+
+        # Validate --tunnel before anything is saved (#8519): an invalid
+        # or unavailable provider must not overwrite a running gateway's
+        # restart flags, and it is a fatal config error, not a transient
+        # failure a supervisor should retry.
+        if tunnel is not None:
+            import shutil
+
+            from praisonai_bot.gateway.tunnel import PROVIDERS
+
+            if tunnel not in PROVIDERS:
+                print(
+                    f"Error: Unknown tunnel provider {tunnel!r}; "
+                    f"use one of: {', '.join(PROVIDERS)}"
+                )
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
+            if shutil.which(tunnel) is None:
+                print(
+                    f"Error: Tunnel program {tunnel!r} is not installed "
+                    f"or not on PATH; install {tunnel} first"
+                )
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
 
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
@@ -545,6 +569,13 @@ class GatewayHandler:
                 print(f"Fatal config error: {e}")
                 return GATEWAY_FATAL_CONFIG_EXIT_CODE
             except Exception as e:
+                # A refused startup configuration (e.g. a tunnel with a
+                # weak token or TLS) will not fix itself on retry.
+                from praisonai_bot.gateway.auth import GatewayStartupError
+
+                if isinstance(e, GatewayStartupError):
+                    print(f"Fatal config error: {e}")
+                    return GATEWAY_FATAL_CONFIG_EXIT_CODE
                 print(f"Error starting gateway: {e}")
                 return classify_exit_reason(e)
             return GATEWAY_OK_EXIT_CODE
@@ -652,6 +683,13 @@ class GatewayHandler:
             print(f"Fatal config error: {e}")
             return GATEWAY_FATAL_CONFIG_EXIT_CODE
         except Exception as e:
+            # A refused startup configuration (e.g. a tunnel with a
+            # weak token or TLS) will not fix itself on retry.
+            from praisonai_bot.gateway.auth import GatewayStartupError
+
+            if isinstance(e, GatewayStartupError):
+                print(f"Fatal config error: {e}")
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
             print(f"Error starting gateway: {e}")
             return classify_exit_reason(e)
         return GATEWAY_OK_EXIT_CODE
