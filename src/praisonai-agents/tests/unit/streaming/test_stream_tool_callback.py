@@ -227,11 +227,9 @@ def test_notify_tool_call_reports_error_result_as_failure(tool_call_events):
 
 def _custom_llm_with_tool_round():
     """Bare ``LLM`` whose stream requests tool ``f`` then answers non-streamed."""
-    from praisonaiagents.llm.adapters import DefaultAdapter
     from praisonaiagents.llm.llm import LLM
 
     llm = LLM.__new__(LLM)
-    llm._provider_adapter = DefaultAdapter()
     llm.model = "gpt-4o"
     llm.tool_timeout_ms = None
     llm._build_messages = lambda **kwargs: ([{"role": "user", "content": kwargs["prompt"]}], kwargs["prompt"])

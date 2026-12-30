@@ -1380,7 +1380,8 @@ Respond with ONLY a valid JSON tool call in this format:
             return None
         from .adapters import _recover_tool_call_tags
 
-        calls = (self._provider_adapter.recover_tool_calls_from_text(response_text, formatted_tools)
+        adapter = getattr(self, "_provider_adapter", None)
+        calls = (adapter and adapter.recover_tool_calls_from_text(response_text, formatted_tools)
                  or _recover_tool_call_tags(response_text, formatted_tools))
         if calls:
             logger.debug(f"Recovered tool calls from response text: {calls}")
