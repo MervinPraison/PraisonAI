@@ -69,3 +69,41 @@ async def test_non_ascii_sender_name_is_decoded(received):
 
     assert message.sender.display_name == "Zoë Müller"
     assert message.sender.user_id == "user@example.com"
+
+
+@pytest.mark.parametrize('error', [UnicodeError('decode failed'), ValueError('invalid codec')])
+def test_decoder_keeps_original_header_when_codec_rejects_it(monkeypatch, error):
+    from praisonai_bot.bots import _email_utils
+
+    def fail_to_decode(_):
+        raise error
+
+    monkeypatch.setattr(_email_utils, 'make_header', fail_to_decode)
+    assert _email_utils.decode_header_value('Original header') == 'Original header'
+
+
+@pytest.mark.parametrize(('subject', 'is_command'), [('/', False), ('/ \t', False), ('/help\tme', True)])
+async def test_subject_dispatch_requires_a_command_token(subject, is_command):
+    from praisonai_bot.bots import EmailBot
+    from praisonaiagents.bots import BotConfig, BotMessage, BotUser
+
+    address = 'user@example.com'
+    bot = EmailBot(
+        token='test',
+        email_address='test@example.com',
+        config=BotConfig(token='test', allowed_users=[address]),
+    )
+    ordinary_handler = AsyncMock()
+    command_handler = AsyncMock()
+    bot.on_message(ordinary_handler)
+    bot.on_command('help')(command_handler)
+    message = BotMessage(sender=BotUser(user_id=address), metadata={'subject': subject})
+
+    await bot._handle_message(message)
+
+    if is_command:
+        command_handler.assert_awaited_once_with(message)
+        ordinary_handler.assert_not_awaited()
+    else:
+        ordinary_handler.assert_awaited_once_with(message)
+        command_handler.assert_not_awaited()

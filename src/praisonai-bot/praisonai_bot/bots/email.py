@@ -404,8 +404,9 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         # Check command prefix in subject
         subject = message.metadata.get("subject", "")
         if subject.startswith(self.config.command_prefix):
-            command = subject[len(self.config.command_prefix):].split()[0].lower()
-            if command in self._command_handlers:
+            parts = subject[len(self.config.command_prefix):].split(maxsplit=1)
+            command = parts[0].lower() if parts else ""
+            if command and command in self._command_handlers:
                 try:
                     if denial := self.command_denial(sender, command):
                         await self.send_message(

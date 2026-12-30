@@ -87,7 +87,7 @@ def decode_header_value(value: str) -> str:
         return value
     try:
         return str(make_header(decode_header(value)))
-    except (HeaderParseError, LookupError, UnicodeDecodeError):
+    except (HeaderParseError, LookupError, ValueError):
         return value
 
 
