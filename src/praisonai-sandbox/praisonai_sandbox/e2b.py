@@ -7,6 +7,7 @@ Provides isolated code execution using E2B cloud VMs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shlex
@@ -310,9 +311,14 @@ class E2BSandbox:
                     error=f"Could not upload {file_path} to sandbox",
                 )
             interpreter = "bash" if language == "bash" else "python3"
-            return await self.run_command(
-                [interpreter, remote_path, *args], limits=limits, env=env
-            )
+            try:
+                return await self.run_command(
+                    [interpreter, remote_path, *args], limits=limits, env=env
+                )
+            finally:
+                # Best effort: after a timeout the VM may be gone
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._sandbox.files.remove, remote_path)
                 
         except FileNotFoundError:
             return SandboxResult(

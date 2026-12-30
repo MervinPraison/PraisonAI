@@ -478,6 +478,17 @@ async def test_execute_file_passes_arguments(running, tmp_path, name, interprete
     call = running._sandbox.commands.run.call_args
     assert shlex.split(call.args[0]) == [interpreter, remote_path, "one two", "$X;id"]
     assert call.kwargs["envs"] == {"A": "1"}
+    running._sandbox.files.remove.assert_called_once_with(remote_path)
+
+
+@pytest.mark.asyncio
+async def test_a_script_that_cannot_be_removed_keeps_its_result(running, tmp_path):
+    script = tmp_path / "a.py"
+    script.write_text("code")
+    running._sandbox.commands.run.return_value = Mock(exit_code=0, stdout="done", stderr="")
+    running._sandbox.files.remove.side_effect = RuntimeError("the VM is gone")
+
+    assert (await running.execute_file(str(script), args=["x"])).stdout == "done"
 
 
 @pytest.mark.asyncio
