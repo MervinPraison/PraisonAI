@@ -363,6 +363,11 @@ class MongoDBKnowledgeAdapter:
             logger.error(f"Failed to delete document {document_id}: {e}")
             return False
     
+    def exists(self, item_id: str) -> bool:
+        """Whether the document is stored. Raises when the database cannot be asked."""
+        from bson import ObjectId
+        return self.collection.find_one({"_id": ObjectId(item_id)}, {"_id": 1}) is not None
+
     def get(self, item_id: str, **kwargs):
         """Get a specific document by ID from the knowledge store.
 

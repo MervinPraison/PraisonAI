@@ -1,0 +1,292 @@
+"""``Knowledge.index()`` keeps one current copy of each file, for each scope and store."""
+import json
+import os
+import shutil
+
+import pytest
+
+from praisonaiagents.knowledge import Knowledge
+from praisonaiagents.knowledge.indexing import _store_identity
+
+
+def states(docs):
+    return sorted((docs / ".praisonai").glob(".index_state-*.json"))
+
+
+class LineChunker:
+    """Stands in for the optional chonkie package: one chunk for each line."""
+
+    def chunk(self, text):
+        return [line for line in text.splitlines() if line.strip()]
+
+
+def open_store(path):
+    knowledge = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(path)}}})
+    knowledge.__dict__["chunker"] = LineChunker()
+    return knowledge
+
+
+def texts(knowledge, user="alice"):
+    return sorted(entry.text for entry in knowledge.get_all(user_id=user).results)
+
+
+BOTH = ["Refunds take 14 days.", "Shipping takes 3 days."]
+
+
+@pytest.fixture
+def docs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("Refunds take 14 days.\n")
+    (folder / "b.md").write_text("Shipping takes 3 days.\n")
+    return folder
+
+
+@pytest.fixture
+def knowledge(docs, tmp_path):
+    return open_store(tmp_path / "one.db")
+
+
+@pytest.mark.parametrize("options", [{"force": True}, {"incremental": False}])
+def test_a_full_run_replaces_the_old_chunks(knowledge, docs, options):
+    knowledge.index("docs", user_id="alice")
+    result = knowledge.index("docs", user_id="alice", **options)
+    assert result.files_indexed == 2
+    assert texts(knowledge) == BOTH
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+
+
+def test_each_scope_gets_the_files(knowledge, docs):
+    for scope in ({"user_id": "alice"}, {"user_id": "bob"}, {"agent_id": "helper"},
+                  {"user_id": "alice", "run_id": "r1"}):
+        assert knowledge.index("docs", **scope).files_indexed == 2, scope
+        assert knowledge.index("docs", **scope).files_skipped == 2, scope
+        assert len(knowledge.get_all(**scope).results) >= 2, scope
+    (docs / "a.md").write_text("Refunds take 30 days.\n")
+    knowledge.index("docs", user_id="bob")
+    assert texts(knowledge, "bob") == ["Refunds take 30 days.", "Shipping takes 3 days."]
+    assert "Refunds take 14 days." in texts(knowledge)  # not touched by bob's run
+
+
+def test_each_store_gets_the_files(knowledge, docs, tmp_path):
+    knowledge.index("docs", user_id="alice")
+    other = open_store(tmp_path / "two.db")
+    other.index("docs", user_id="alice")
+    assert texts(other) == BOTH
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+
+
+def test_a_store_that_lost_its_entries_is_filled_again(knowledge, docs):
+    knowledge.index("docs", user_id="alice")
+    knowledge.delete_all(user_id="alice")
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == BOTH
+
+
+def test_a_run_over_one_file_keeps_the_other_records(knowledge, docs):
+    knowledge.index("docs", user_id="alice")
+    knowledge.index("docs/a.md", user_id="alice", force=True)
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+    assert texts(knowledge) == BOTH
+
+
+def test_the_way_the_path_is_written_does_not_matter(knowledge, docs):
+    knowledge.index("docs", user_id="alice")
+    assert knowledge.index(str(docs), user_id="alice").files_skipped == 2
+    assert knowledge.index("./docs/", user_id="alice").files_skipped == 2
+
+
+def test_a_moved_project_is_not_indexed_again(tmp_path, docs, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    shutil.move(str(docs), str(project / "docs"))
+    monkeypatch.chdir(project)
+    open_store("store.db").index("docs", user_id="alice")
+
+    moved = tmp_path / "moved"
+    shutil.copytree(project, moved)
+    monkeypatch.chdir(moved)
+    knowledge = open_store("store.db")
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+    assert texts(knowledge) == BOTH
+
+
+def test_files_that_are_gone_or_ignored_are_removed(knowledge, docs):
+    (docs / "c.md").write_text("Returns are free.\n")
+    knowledge.index("docs", user_id="alice")
+    (docs / "b.md").unlink()
+    (docs / ".praisonignore").write_text("c.md\n.praisonignore\n")
+    knowledge.index("docs", user_id="alice", include_glob=["a.md"])
+    assert len(texts(knowledge)) == 3  # a run over a part of the folder removes nothing
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == ["Refunds take 14 days."]
+
+
+def test_a_failed_run_keeps_the_old_chunks(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").write_text("Refunds take 30 days.\n")
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise RuntimeError("no connection to the embedding service")
+        patch.setattr(knowledge.memory, "add", fail)
+        assert not knowledge.index("docs", user_id="alice", force=True).success
+        assert texts(knowledge) == BOTH
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == ["Refunds take 30 days.", "Shipping takes 3 days."]
+
+
+def test_a_file_without_text_leaves_nothing_behind(knowledge, docs):
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").write_text("")
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == ["Shipping takes 3 days."]
+
+
+def test_an_interrupted_run_is_remembered(knowledge, docs, monkeypatch):
+    add, calls = knowledge.add, []
+
+    def interrupted(path, **kwargs):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return add(path, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge, "add", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            knowledge.index("docs", user_id="alice")
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == BOTH
+
+
+def test_chunks_that_could_not_be_deleted_are_tried_again(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "delete", lambda *a, **k: False)
+        knowledge.index("docs", user_id="alice", force=True)
+        assert len(texts(knowledge)) == 4
+    knowledge.index("docs", user_id="alice", force=True)
+    assert texts(knowledge) == BOTH
+
+
+def test_a_store_that_merges_entries_loses_the_old_ones_first(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    monkeypatch.setattr(type(knowledge.memory), "merges_entries", True, raising=False)
+    order = []
+    for name in ("add", "delete"):
+        method = getattr(knowledge.memory, name)
+        monkeypatch.setattr(knowledge.memory, name,
+                            lambda *a, _m=method, _n=name, **k: (order.append(_n), _m(*a, **k))[1])
+    knowledge.index("docs/a.md", user_id="alice", force=True)
+    assert order.count("delete") == 1 and order[0] == "delete"
+    assert texts(knowledge) == BOTH
+
+
+def test_a_record_from_before_there_was_one_for_each_store(knowledge, docs, tmp_path):
+    knowledge.index("docs", user_id="alice")
+    (state,) = states(docs)
+    # It named each file as the caller wrote it, here in two ways
+    records = {}
+    for name, record in json.loads(state.read_text()).items():
+        records[os.path.join("docs", name)] = record
+    records[str(docs / "a.md")] = {**records["docs/a.md"], "memory_ids": []}
+    state.unlink()
+    state.with_name(state.name.rpartition("-")[0] + ".json").write_text(json.dumps(records))
+
+    other = open_store(tmp_path / "two.db")
+    assert other.index("docs", user_id="alice").files_indexed == 2
+    result = knowledge.index("docs", user_id="alice")
+    assert (result.files_indexed, result.files_skipped) == (1, 1)  # a.md had two records
+    assert texts(knowledge) == texts(other) == BOTH
+
+
+def test_a_store_that_cannot_list_keeps_its_older_record(docs):
+    knowledge = open_store("unused.db")
+    knowledge.index("docs", user_id="alice")
+    (state,) = states(docs)
+    state.rename(state.with_name(state.name.rpartition("-")[0] + ".json"))
+    knowledge.memory.get_all = None
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{", '{"a.md": null}', '{"a.md": {}}'])
+def test_a_damaged_state_file_does_not_stop_the_run(knowledge, docs, content):
+    knowledge.index("docs", user_id="alice")
+    knowledge.delete_all(user_id="alice")
+    (state,) = states(docs)
+    state.write_text(content)
+    assert knowledge.index("docs", user_id="alice").files_indexed == 2
+
+
+def test_a_store_that_cannot_list_its_entries(docs):
+    class Minimal:
+        def __init__(self):
+            self.rows = {}
+
+        def add(self, content, **kwargs):
+            key = f"id-{len(self.rows)}"
+            self.rows[key] = content
+            return {"results": [{"id": key}]}
+
+        def delete(self, memory_id):
+            raise NotImplementedError
+
+    knowledge = open_store("unused.db")
+    knowledge.__dict__["memory"] = store = Minimal()
+    assert knowledge.index("docs", user_id="alice").files_indexed == 2
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+    assert len(store.rows) == 2
+
+
+def test_the_password_of_a_store_is_not_part_of_its_name():
+    def identity(address, **settings):
+        config = {"vector_store": {"provider": "mongodb", "config": {"connection_string": address, **settings}}}
+        return _store_identity(Knowledge(config=config))
+
+    first = identity("mongodb://me:hunter2@host/db?authSource=x")
+    assert "hunter2" not in json.dumps(first)
+    assert first == identity("mongodb://me:changed@host/db")
+    assert first != identity("mongodb://me:hunter2@other/db")
+    assert first != identity("mongodb://me:hunter2@host/db", collection="second")
+
+
+def test_a_killed_run_leaves_its_record(knowledge, docs, monkeypatch):
+    """Nothing after the kill runs, so the record has to be written on the way."""
+    from praisonaiagents.knowledge import indexing
+    clock = iter(range(0, 1000, 2))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+    saved = []
+    save = indexing.FileTracker.save
+    monkeypatch.setattr(indexing.FileTracker, "save", lambda self: (saved.append(len(self.files())), save(self)))
+    knowledge.index("docs", user_id="alice")
+    assert saved == [0, 1, 2]
+
+
+def test_a_file_that_cannot_be_seen_is_not_taken_for_a_deleted_one(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    lstat = os.lstat
+
+    def refuse(path, *args, **kwargs):
+        if str(path).endswith("b.md"):
+            raise PermissionError(path)
+        return lstat(path, *args, **kwargs)
+    monkeypatch.setattr(os, "lstat", refuse)
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == BOTH
+
+
+def test_a_removed_file_is_kept_on_record_when_the_store_cannot_be_asked(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    (docs / "b.md").unlink()
+
+    def unreachable(self, item_id):
+        raise ConnectionError("the database is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(knowledge.memory), "exists", unreachable, raising=False)
+        patch.setattr(knowledge.memory, "delete", lambda *a, **k: False)
+        result = knowledge.index("docs", user_id="alice")
+    assert not result.success
+    assert any("b.md" in error and "could not be deleted" in error for error in result.errors)
+    assert knowledge.index("docs", user_id="alice").success
+    assert texts(knowledge) == ["Refunds take 14 days."]

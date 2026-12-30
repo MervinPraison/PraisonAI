@@ -19,6 +19,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from glob import escape, glob
 from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
@@ -380,16 +381,23 @@ class FileTracker:
     Persists state to a JSON file for cross-session tracking.
     """
     
-    def __init__(self, state_file: Optional[str] = None):
+    def __init__(self, state_file: Optional[str] = None, root: Optional[str] = None):
         """
         Initialize tracker.
         
         Args:
             state_file: Path to state file for persistence
+            root: Folder that the records name their files from, so that they
+                still count after a move or when the path is written differently.
+                Without it a file is known by its path as given.
         """
         self._state_file = state_file
+        self._root = root
         self._tracked: Dict[str, Dict[str, Any]] = {}
     
+    def _key(self, filepath: str) -> str:
+        return os.path.relpath(filepath, self._root) if self._root else filepath
+
     def get_file_info(self, filepath: str) -> Dict[str, Any]:
         """
         Get file information (hash, mtime, size).
@@ -430,14 +438,22 @@ class FileTracker:
         record = dict(info)
         if memory_ids is not None:
             record["memory_ids"] = list(memory_ids)
-        self._tracked[filepath] = record
+        self._tracked[self._key(filepath)] = record
+
+    def forget(self, filepath: str) -> None:
+        """Drop the record of a file."""
+        self._tracked.pop(self._key(filepath), None)
+
+    def files(self) -> List[str]:
+        """The path of every file that has a record."""
+        return [os.path.join(self._root, key) if self._root else key for key in self._tracked]
 
     def get_memory_ids(self, filepath: str, key: str = "memory_ids") -> List[str]:
         """Return the memory IDs previously stored for a file (empty if none).
 
         ``key="partial_ids"``: only those that an incomplete run left.
         """
-        tracked = self._tracked.get(filepath)
+        tracked = self._tracked.get(self._key(filepath))
         if not tracked:
             return []
         return list(tracked.get(key, []))
@@ -452,19 +468,19 @@ class FileTracker:
         Returns:
             True if file is new or changed
         """
-        if filepath not in self._tracked:
+        if self._key(filepath) not in self._tracked:
             return True
         
         try:
             current = self.get_file_info(filepath)
-            tracked = self._tracked[filepath]
+            tracked = self._tracked[self._key(filepath)]
             
             # Compare hash
-            if current["hash"] != tracked["hash"]:
+            if current["hash"] != tracked.get("hash"):
                 return True
             
             # Compare mtime as backup
-            if current["mtime"] != tracked["mtime"]:
+            if current["mtime"] != tracked.get("mtime"):
                 return True
             
             return False
@@ -490,8 +506,11 @@ class FileTracker:
         
         try:
             with open(self._state_file, "r", encoding="utf-8") as f:
-                self._tracked = json.load(f)
-        except (OSError, IOError, json.JSONDecodeError) as e:
+                tracked = json.load(f)
+            if not isinstance(tracked, dict) or not all(isinstance(r, dict) for r in tracked.values()):
+                raise ValueError("not a record of files")
+            self._tracked = tracked
+        except (OSError, ValueError) as e:
             # Surface this: an empty state forces a full (costly) re-index.
             logger.warning("Index state %s unreadable (%s); re-indexing", self._state_file, e)
             self._tracked = {}
@@ -538,40 +557,97 @@ def _find_stored_files(paths: List[str], entries: list) -> Set[str]:
     return found
 
 
-def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
-    """The state of the folder's files as indexed for one scope (user, agent, run).
+def _store_identity(knowledge: Any) -> Any:
+    """The settings of the knowledge store without its secrets."""
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(k): clean(v) for k, v in value.items()
+                    if not re.search("password|secret|token|key|credential", str(k), re.I)}
+        # An address can hold a user and password, also as parameters
+        return re.sub(r"(?<=://)[^/@]*@|[?].*", "", str(value)) if "://" in str(value) else value
+    return clean((getattr(knowledge, "config", None) or {}).get("vector_store"))
 
-    Older versions kept one state for all scopes. A file in it counts for this
-    scope only if the store holds its chunks here, and only those are taken over:
-    the chunks of a record are deleted when the file is indexed again. Chunks of a
-    record without ids therefore stay.
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _name_from_root(path: str, root: str) -> str:
+    """An older record names a file as the caller wrote it, maybe before the folder moved."""
+    try:
+        name = os.path.relpath(path, root)
+    except ValueError:  # another drive
+        name = os.pardir
+    if name.split(os.sep)[0] != os.pardir:
+        return name
+    parts = os.path.normpath(path).split(os.sep)
+    ends = (os.path.join(*parts[i:]) for i in range(1, len(parts)))
+    return next((end for end in ends if os.path.exists(os.path.join(root, end))), path)
+
+
+def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
+    """The state of the folder's files as indexed for one scope (user, agent, run) of one store.
+
+    Older versions kept one state for all stores or even all scopes, and the
+    address of a store changes when its project moves. A file in such a state
+    counts here only if this store holds its chunks in this scope, and only those
+    are taken over: the chunks of a record are deleted when the file is indexed
+    again. Chunks of a record without ids therefore stay.
     """
     scope = {key: value or None for key, value in scope.items()}
-    key = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
-    tracker = FileTracker(os.path.join(state_dir, f".index_state-{key}.json"))
+    root = os.path.dirname(os.path.abspath(state_dir))
+    of_scope = os.path.join(state_dir, f".index_state-{_digest(scope)}")
+    tracker = FileTracker(f"{of_scope}-{_digest(_store_identity(knowledge))}.json", root)
     if os.path.exists(tracker._state_file):
         tracker.load()
+        if any(record.get("memory_ids") for record in tracker._tracked.values()):
+            entries = _list_entries(knowledge, scope, limit=1)
+            if entries is not _CANNOT_LIST and entries == []:
+                logger.warning("The knowledge store no longer holds anything of %s; indexing it again", root)
+                for record in tracker._tracked.values():
+                    record["hash"] = None
         return tracker
-    shared = FileTracker(os.path.join(state_dir, ".index_state.json"))
-    shared.load()
-    if not shared._tracked:
-        return tracker
-    entries = _list_entries(knowledge, scope)
-    if entries is None:
-        raise RuntimeError("The stored knowledge could not be listed, so nothing is indexed now")
+    others = sorted(glob(f"{escape(of_scope)}-*.json"), key=os.path.getmtime, reverse=True)
+    entries = None
+    for state_file in [f"{of_scope}.json", *others, os.path.join(state_dir, ".index_state.json")]:
+        older = FileTracker(state_file, root)
+        older.load()
+        if not older._tracked:
+            continue
+        if entries is None:
+            entries = _list_entries(knowledge, scope)
+        if entries is None:
+            raise RuntimeError("The stored knowledge could not be listed, so nothing is indexed now")
+        if entries is not _CANNOT_LIST:
+            _take_over(tracker, older, entries, scope)
+        elif state_file == f"{of_scope}.json":  # Its only state until now: nothing better is known
+            tracker._tracked = {_name_from_root(p, root): record for p, record in older._tracked.items()}
+        if tracker._tracked:
+            break
+    return tracker
+
+
+def _take_over(tracker: FileTracker, older: FileTracker, entries: list, scope: Dict[str, Any]) -> None:
+    """Copy the records of ``older`` whose chunks are among ``entries``."""
     # A search for a user also finds what that user stored for one agent or run.
     own = [e for e in entries if not any(e.metadata.get(k) for k, value in scope.items() if value is None)]
     stored = {e.id for e in own}
-    ids = {path: [i for i in record.get("memory_ids") or [] if i] for path, record in shared._tracked.items()}
+    ids: Dict[str, List[str]] = {}
+    records: Dict[str, Dict[str, Any]] = {}
+    for path, record in older._tracked.items():
+        path = os.path.join(tracker._root, _name_from_root(path, tracker._root)
+                            if os.path.basename(older._state_file).count("-") < 2 else path)
+        recorded = [i for i in record.get("memory_ids") or [] if i]
+        if path in records:  # indexed once for each way to write its path: replace all of that
+            recorded, record = ids[path] + recorded, {**record, "hash": None}
+        ids[path], records[path] = recorded, record
     found = _find_stored_files([path for path in ids if not ids[path]], own)
-    for path, record in shared._tracked.items():
-        recorded = ids[path]
-        held = [i for i in recorded if i in stored]
-        if len(held) < len(recorded):
+    for path, record in records.items():
+        held = [i for i in ids[path] if i in stored]
+        if len(held) < len(ids[path]):
             record = {**record, "hash": None}  # not complete here: index it again
         if held or path in found:
-            tracker._tracked[path] = {**record, "memory_ids": held}
-    return tracker
+            tracker.mark_indexed(path, record, memory_ids=held)
 
 
 def _content_hash(path: str) -> str:
@@ -600,14 +676,17 @@ def partition_key(name: Optional[str], sources: List[Any]) -> str:
     return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
 
 
-def _list_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[list]:
-    """All entries in ``scope``; None when the store failed to list them."""
+_CANNOT_LIST: list = []  # what ``_list_entries`` returns for a store without a listing
+
+
+def _list_entries(knowledge: Any, scope: Dict[str, Any], limit: int = 1_000_000) -> Optional[list]:
+    """The entries in ``scope``; None when the store failed to list them."""
     from .models import SearchResult, normalize_search_result
     try:
-        found = knowledge.memory.get_all(**scope, limit=1_000_000)
+        found = knowledge.memory.get_all(**scope, limit=limit)
     except (AttributeError, TypeError, NotImplementedError) as e:
         logger.debug("The knowledge store cannot list its entries: %s", e)
-        return []
+        return _CANNOT_LIST
     except Exception as e:
         found = SearchResult(metadata={"error": str(e)})
     if not isinstance(found, SearchResult):
