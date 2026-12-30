@@ -5,6 +5,8 @@ them, so ``praisonai endpoints health`` ended with "No such command", and
 ``praisonai package install`` with "Unknown command: install".
 """
 
+import re
+
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -94,4 +96,5 @@ def test_a_wrong_option_is_refused(args):
 def test_help_lists_the_options():
     result = CliRunner().invoke(endpoints.app, ["invoke", "--help"], env={"COLUMNS": "400"})
     assert result.exit_code == 0
-    assert "--input-json JSON" in result.output
+    # GitHub Actions gets colours, which stand between the option and its value.
+    assert "--input-json JSON" in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
