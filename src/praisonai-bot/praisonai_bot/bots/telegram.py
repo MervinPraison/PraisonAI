@@ -253,6 +253,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         super()._ensure_outbound_resilience()
         self._outbound_backoff = backoff
 
+    def _outbound_account(self) -> str:
+        return self._token.partition(":")[0]  # the id of the bot, without the secret
+
     def _default_outbound_dlq_path(self) -> Optional[str]:
         """The default store of this bot account, beside its callback store.
 
@@ -261,10 +264,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         path = super()._default_outbound_dlq_path()
         if path is None:
             return None
-        account_id = self._token.partition(":")[0]
         return os.path.join(
             os.path.dirname(path),
-            hashlib.sha256(account_id.encode("utf-8")).hexdigest(),
+            hashlib.sha256(self._outbound_account().encode("utf-8")).hexdigest(),
             os.path.basename(path),
         )
 
@@ -988,6 +990,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             rate_limiter=self._rate_limiter,
                             platform="telegram",
                             send_message=topic_sender,
+                            thread_id=message.thread_id if topic_sender else "",
                         )
                         
                         # Start streaming (send placeholder unless deferred)
@@ -1409,7 +1412,12 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "recap"):
                 await update.message.reply_text("⛔ You are not permitted to run /recap")
                 return
-            response = handle_recap_command(self._session, user_id, self._agent)
+            response = handle_recap_command(
+                self._session, user_id, self._agent,
+                account=getattr(self.config, "account", "default"),
+                chat_id=str(update.message.chat_id or ""),
+                thread_id=getattr(message, "thread_id", None) or "",
+            )
             await update.message.reply_text(response)
 
         async def handle_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1495,7 +1503,12 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "retry"):
                 await update.message.reply_text("⛔ You are not permitted to run /retry")
                 return
-            last_user_msg = get_last_user_message(self._session, user_id)
+            route = {
+                "account": getattr(self.config, "account", "default"),
+                "chat_id": str(update.message.chat_id or ""),
+                "thread_id": getattr(message, "thread_id", None) or "",
+            }
+            last_user_msg = get_last_user_message(self._session, user_id, **route)
             if not last_user_msg:
                 await update.message.reply_text(
                     "ℹ️ Nothing to retry — no previous message found."
@@ -1508,11 +1521,10 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             try:
                 response = await self._session.chat(
                     self._agent, user_id, last_user_msg,
-                    chat_id=str(update.message.chat_id) if update.message.chat_id else "",
-                    thread_id=getattr(message, "thread_id", None) or "",
                     user_name=user_name,
                     message_id=str(update.message.message_id),
-                    account=getattr(self.config, "account", "default"),
+                    replay=True,
+                    **route,
                 )
                 await update.message.reply_text(response)
             except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -1956,25 +1968,28 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # fence would otherwise raise "Message is too long" and drop the
             # entire reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len, length_unit=length_unit)
-            for i, chunk in enumerate(chunks):
-                kwargs = {"chat_id": chat_id, "text": chunk}
-                if i == 0 and reply_to:
-                    kwargs["reply_to_message_id"] = reply_to
+            async with self.stored_parts(
+                chunks, channel_id=str(chat_id), reply_to=str(reply_to) if reply_to else "",
+            ):
+                for i, chunk in enumerate(chunks):
+                    kwargs = {"chat_id": chat_id, "text": chunk}
+                    if i == 0 and reply_to:
+                        kwargs["reply_to_message_id"] = reply_to
                 
-                # Use retry wrapper for each chunk
-                send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-                sent = await deliver_with_retry(
-                    lambda: self._application.bot.send_message(**send_kwargs),
-                    policy=self._outbound_backoff,
-                    platform="telegram",
-                    parked_store=self._outbound_dlq,
-                    reply_data={
-                        "channel_id": str(chat_id),
-                        "reply_text": chunk,
-                        "reply_to": str(reply_to) if reply_to and i == 0 else "",
-                    }
-                )
-                self._record_sent(chat_id, getattr(sent, "message_id", None), chunk)
+                    # Use retry wrapper for each chunk
+                    send_kwargs = dict(kwargs)  # Copy to avoid closure issues
+                    sent = await deliver_with_retry(
+                        lambda: self._application.bot.send_message(**send_kwargs),
+                        policy=self._outbound_backoff,
+                        platform="telegram",
+                        parked_store=self._outbound_dlq,
+                        reply_data={
+                            "channel_id": str(chat_id),
+                            "reply_text": chunk,
+                            "reply_to": str(reply_to) if reply_to and i == 0 else "",
+                        }
+                    )
+                    self._record_sent(chat_id, getattr(sent, "message_id", None), chunk)
 
     async def _record_delivery_source(self, channel_id: str, message_id: str, source: str) -> None:
         await asyncio.to_thread(

@@ -63,15 +63,31 @@ def _with_target(delivery: Any, head: str) -> Tuple[Any, str]:
     return delivery, ":".join(str(part) for part in (head, delivery.channel_id, delivery.thread_id) if part)
 
 
-def _payload(key: str, delivery: Any, text: str) -> dict:
+def conversation(delivery: Any, authored_by: str = "agent") -> Optional[dict]:
+    """What the gateway needs to let the user reply to a queued result, kept in its row."""
+    if not getattr(delivery, "continuable", True):
+        return None
+    from ..gateway.server import WebSocketGateway
+
     return {
-        "text": text, "idempotency_key": key, "category": "agent_finished",
-        "identity": delivery.session_id, "source": "scheduled",
+        "channel": WebSocketGateway._delivery_channel(delivery),
+        "channel_id": delivery.channel_id, "authored_by": authored_by,
     }
 
 
-def _route(delivery: Any) -> Tuple[Optional[str], str]:
-    """Return ``(route, "")`` if the live gateway can take it, else ``(None, reason)``."""
+def _payload(key: str, delivery: Any, text: str, authored_by: str) -> dict:
+    return {
+        "text": text, "idempotency_key": key, "category": "agent_finished",
+        "identity": delivery.session_id, "source": "scheduled",
+        "conversation": conversation(delivery, authored_by),
+    }
+
+
+def _route(delivery: Any) -> Tuple[Optional[str], Any]:
+    """Return ``(route, target)`` if the live gateway can take it, else ``(None, reason)``.
+
+    ``target`` is ``delivery`` with its chat id, which may come from the home chat.
+    """
     from ..gateway.port_utils import resolve_state_dir, state_lock
 
     lock = state_lock().get_lock_info() if resolve_state_dir().is_dir() else None
@@ -95,8 +111,8 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
     bot = _ChannelBotOS(channels).get_bot(head) if head else None
     if bot is None or not bot.running:
         return None, f"the gateway does not report channel {head!r} as running"
-    _, target = _with_target(delivery, head)
-    return (target, "") if target else (None, f"no chat id for channel {head!r}")
+    delivery, target = _with_target(delivery, head)
+    return (target, delivery) if target else (None, f"no chat id for channel {head!r}")
 
 
 def run_key(job: Any) -> Optional[str]:
@@ -125,7 +141,9 @@ async def handed_over_before(job: Any) -> bool:
     return status == "sent"
 
 
-async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
+async def hand_over(
+    delivery: Any, text: str, job: Any = None, authored_by: str = "agent",
+) -> bool:
     """Let the gateway send ``text``. ``False`` means that it was not given to the gateway.
 
     Returns ``True`` once the gateway confirms the send. Raises when the gateway
@@ -133,12 +151,12 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
     """
     key = _outbox_key(job)
     try:
-        route, reason = await asyncio.to_thread(_route, delivery)
+        route, target = await asyncio.to_thread(_route, delivery)
         if route is None:
-            logger.warning("Scheduled result not given to the gateway: %s", reason)
+            logger.warning("Scheduled result not given to the gateway: %s", target)
             return False
         outbox = await asyncio.to_thread(_open_outbox)
-        await outbox.enqueue(key, route, _payload(key, delivery, text))
+        await outbox.enqueue(key, route, _payload(key, target, text, authored_by))
     except Exception as e:  # no row was added, so the caller may still send it
         logger.warning("Scheduled result not given to the gateway: %s: %s", type(e).__name__, e)
         return False
@@ -158,6 +176,7 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
 
 async def keep_for_later(
     delivery: Any, text: str, job: Any, error: Optional[BaseException] = None,
+    authored_by: str = "agent",
 ) -> bool:
     """Store a result whose direct send failed for a temporary reason.
 
@@ -177,7 +196,8 @@ async def keep_for_later(
             return False
         outbox = await asyncio.to_thread(_open_outbox)
         payload = {
-            **_payload(key, delivery, f"{_KEPT_NOTE}\n\n{text}"), "deliver_to": delivery.to_dict(),
+            **_payload(key, delivery, f"{_KEPT_NOTE}\n\n{text}", authored_by),
+            "deliver_to": delivery.to_dict(),
         }
         wait = server_retry_after(error) if error else None
         await asyncio.to_thread(

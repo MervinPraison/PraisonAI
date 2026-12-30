@@ -497,6 +497,9 @@ class AgentScheduler(_BaseAgentScheduler):
             return None
         try:
             result = self._executor.execute(self.task)
+            run_cost = self._run_cost(result)[0]
+            with self._stats_lock:
+                self._total_cost += run_cost
             logger.debug(f"One-time execution successful: {result}")
 
             # Fold the delivery outcome in so a one-time run is not silently
@@ -524,6 +527,9 @@ class AgentScheduler(_BaseAgentScheduler):
 
             return result
         except Exception as e:
+            run_cost = self._run_cost()[0]  # Failed calls are billed too
+            with self._stats_lock:
+                self._total_cost += run_cost
             logger.error(f"One-time execution failed: {e}")
             raise
 

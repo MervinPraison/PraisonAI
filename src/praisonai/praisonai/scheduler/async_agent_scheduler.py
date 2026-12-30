@@ -370,15 +370,14 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             Dictionary with execution stats
         """
         if self._stats_lock is None:
-            # Not yet started: stats are all zero, no lock needed
-            execs, success, failed, total_cost = 0, 0, 0, 0.0
-        else:
-            # Take atomic snapshot of all counters
-            async with self._stats_lock:
-                execs = self._execution_count
-                success = self._success_count
-                failed = self._failure_count
-                total_cost = self._total_cost
+            # Never started: only execute_once() can have counted something
+            return self.get_stats_sync()
+        # Take atomic snapshot of all counters
+        async with self._stats_lock:
+            execs = self._execution_count
+            success = self._success_count
+            failed = self._failure_count
+            total_cost = self._total_cost
         
         return self._build_stats(
             execs=execs, success=success, failed=failed, total_cost=total_cost
@@ -559,6 +558,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             # since the shared delivery helper uses the sync bridge. Mirrors the
             # scheduled-loop success path so a one-time async run is not silently
             # undelivered.
+            self._total_cost += self._run_cost(result)[0]
             delivered_ok = True
             if self.deliver:
                 delivered_ok = await asyncio.to_thread(self._finalize_delivery, result)
@@ -574,6 +574,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
 
             return result
         except Exception as e:
+            self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"One-time async execution failed: {e}")
             raise
 

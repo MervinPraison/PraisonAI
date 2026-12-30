@@ -27,9 +27,8 @@ This directory contains examples demonstrating how to use Google Gemini's built-
    ```
 
 2. **Compatible Model**: Use Gemini models that support internal tools:
-   - `gemini/gemini-2.0-flash` (recommended)
-   - `gemini/gemini-2.0-flash-thinking-exp`
-   - Other Gemini 2.0+ models
+   - `gemini/gemini-3.8-flash` (recommended)
+   - Other current Gemini models
 
 3. **PraisonAI Installation**: Ensure you have the latest version
    ```bash
@@ -44,7 +43,7 @@ This directory contains examples demonstrating how to use Google Gemini's built-
    ```python
    agent = Agent(
        instructions="Research assistant with web search",
-       llm="gemini/gemini-2.0-flash",
+       llm="gemini/gemini-3.8-flash",
        tools=[{"googleSearch": {}}]
    )
    
@@ -55,7 +54,7 @@ This directory contains examples demonstrating how to use Google Gemini's built-
    ```python
    agent = Agent(
        instructions="Content analyzer",
-       llm="gemini/gemini-2.0-flash", 
+       llm="gemini/gemini-3.8-flash", 
        tools=[{"urlContext": {}}]
    )
    
@@ -66,7 +65,7 @@ This directory contains examples demonstrating how to use Google Gemini's built-
    ```python
    agent = Agent(
        instructions="Data analyst with code execution",
-       llm="gemini/gemini-2.0-flash",
+       llm="gemini/gemini-3.8-flash",
        tools=[{"codeExecution": {}}]
    )
    
@@ -79,7 +78,7 @@ This directory contains examples demonstrating how to use Google Gemini's built-
 ```python
 agent = Agent(
     instructions="Advanced research assistant",
-    llm="gemini/gemini-2.0-flash",
+    llm="gemini/gemini-3.8-flash",
     tools=[
         {"googleSearch": {}},
         {"urlContext": {}},

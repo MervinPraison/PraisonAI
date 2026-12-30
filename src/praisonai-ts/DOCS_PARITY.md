@@ -18,11 +18,11 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
-| ✅ AI SDK | 39 | 8 | 1141 |
-| ✅ Agent | 132 | 7 | 3360 |
+| ✅ AI SDK | 39 | 8 | 1143 |
+| ✅ Agent | 132 | 7 | 3379 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
-| ✅ Approval | 18 | 1 | 458 |
+| ✅ Approval | 18 | 1 | 459 |
 | ✅ Audio | 8 | 1 | 216 |
 | ✅ Auto Generation | 17 | 3 | 512 |
 | ✅ Autonomy | 7 | 1 | 341 |
@@ -31,7 +31,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ CLI | 14 | 1 | 274 |
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 192 |
-| ✅ Chat | 7 | 1 | 179 |
+| ✅ Chat | 7 | 1 | 196 |
 | ✅ Chunking | 3 | 2 | 322 |
 | ✅ Citations | 3 | 1 | 197 |
 | ✅ Code Execution | 11 | 4 | 704 |
@@ -44,13 +44,13 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Embeddings | 14 | 3 | 657 |
 | ✅ Evaluation | 11 | 4 | 836 |
 | ✅ Events | 4 | 1 | 171 |
-| ✅ Execution | 6 | 1 | 177 |
-| ✅ Failover | 5 | 1 | 138 |
+| ✅ Execution | 6 | 1 | 178 |
+| ✅ Failover | 5 | 1 | 141 |
 | ✅ Files | 17 | 1 | 156 |
 | ✅ Flow | 9 | 1 | 234 |
 | ✅ Gateway | 10 | 1 | 725 |
 | ✅ Guardrails | 19 | 3 | 671 |
-| ✅ Handoffs | 17 | 1 | 466 |
+| ✅ Handoffs | 17 | 1 | 490 |
 | ✅ Hooks | 8 | 1 | 315 |
 | ✅ Image | 4 | 2 | 361 |
 | ✅ Jobs | 20 | 1 | 238 |
@@ -63,17 +63,17 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ OCR | 7 | 1 | 199 |
 | ✅ Observability | 12 | 28 | 3485 |
 | ✅ Optimizer | 2 | 1 | 146 |
-| ✅ Output | 4 | 1 | 236 |
+| ✅ Output | 4 | 1 | 240 |
 | ✅ Parallel Execution | 12 | 2 | 223 |
 | ✅ Planning | 11 | 2 | 278 |
 | ✅ Plugins | 9 | 2 | 579 |
 | ✅ Prompts | 4 | 2 | 261 |
-| ✅ Providers | 26 | 116 | 9832 |
+| ✅ Providers | 26 | 116 | 9834 |
 | ✅ PubSub | 1 | 1 | 186 |
 | ✅ Query | 7 | 2 | 383 |
 | ✅ RAG | 19 | 2 | 364 |
 | ✅ Realtime | 5 | 1 | 274 |
-| ✅ Reflection | 3 | 1 | 144 |
+| ✅ Reflection | 3 | 1 | 146 |
 | ✅ Retrieval | 5 | 1 | 213 |
 | ✅ Routing | 1 | 1 | 306 |
 | ✅ Sandbox | 8 | 2 | 353 |
@@ -81,8 +81,8 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Security | 2 | 1 | 206 |
 | ✅ Sessions | 22 | 2 | 330 |
 | ✅ Skills | 10 | 2 | 332 |
-| ✅ Streaming | 2 | 4 | 743 |
-| ✅ Tasks | 10 | 1 | 470 |
+| ✅ Streaming | 2 | 4 | 745 |
+| ✅ Tasks | 10 | 1 | 490 |
 | ✅ Teams | 11 | 1 | 203 |
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |

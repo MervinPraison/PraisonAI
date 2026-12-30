@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from ..main import display_instruction, display_tool_call, display_interaction
 import json
 import sys
+import warnings
 
 logger = get_logger(__name__)
 
@@ -151,6 +152,12 @@ class AutoAgents(AgentManager):
         self._guardrails = guardrails
         self._web = web
         self._hooks = hooks
+        if allow_delegation:
+            warnings.warn(
+                "AutoAgents(allow_delegation=True) has no effect. "
+                "Use Agent(handoffs=[...]) for agents that pass work on.",
+                UserWarning, stacklevel=2,
+            )
         
         # Display initial instruction
         if self.verbose:
@@ -550,6 +557,25 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             settings["llm"] = self.reflect_llm
         return ReflectionConfig(**settings)
 
+    def _member_caching(self):
+        # cache=True is the default, so it leaves the project's own setting alone.
+        return False if self._caching is None and not self.cache else self._caching
+
+    def _member_hooks(self):
+        if self._hooks is not None or self.step_callback is None:
+            return self._hooks
+        from ..config.feature_configs import HooksConfig
+        return HooksConfig(on_step=self.step_callback)
+
+    def _member_templates(self):
+        if self.use_system_prompt and not (self.system_template or self.prompt_template or self.response_template):
+            return None
+        from ..config.feature_configs import TemplateConfig
+        return TemplateConfig(
+            system=self.system_template, prompt=self.prompt_template,
+            response=self.response_template, use_system_prompt=self.use_system_prompt,
+        )
+
     def _create_agents_and_tasks(self, config: AutoAgentsConfig) -> Tuple[List[Agent], List[Task]]:
         """Create agents and tasks from configuration"""
         agents = []
@@ -577,12 +603,13 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 # Consolidated params (new SDK contract)
                 output=self._output,  # Overrides verbose/markdown
                 reflection=self._reflection if self._reflection is not None else self._legacy_reflection_config(),
-                caching=self._caching,  # Overrides cache
+                caching=self._member_caching(),
                 knowledge=effective_knowledge,  # Overrides knowledge_sources/embedder_config
                 execution=self._member_execution(),
                 guardrails=self._guardrails,
                 web=self._web,
-                hooks=self._hooks,
+                hooks=self._member_hooks(),
+                templates=self._member_templates(),
                 autonomy=self.autonomy,
             )
             agents.append(agent)

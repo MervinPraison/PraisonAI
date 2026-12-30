@@ -106,4 +106,8 @@ describe('gpt-6-luna metadata', () => {
       original: 'gpt-6-luna',
     });
   });
+
+  it.each(['deepseek-r1', 'deepseek-v3'])('maps the alias %s to a model that DeepSeek still serves', (alias) => {
+    expect(parseModel(alias)).toEqual({ provider: 'deepseek', modelId: 'deepseek-flash', original: alias });
+  });
 });

@@ -1,8 +1,6 @@
-from praisonaiagents.agent.image_agent import ImageAgent
+from praisonaiagents import ImageAgent
 
-# Create an image agent with normal mode
-agent = ImageAgent(llm="dall-e-3")
+agent = ImageAgent(llm="openai/gpt-image-2.5-flare")
 
-# Generate an image
-result = agent.chat("A cute baby sea otter playing with a laptop")
-print("Image generation result:", result)
+agent.generate("A cute baby sea otter playing with a laptop").save("otter.png")
+print("Saved otter.png")

@@ -20,7 +20,7 @@ from praisonaiagents.tools import duckduckgo
 # Using different models for different complexity levels
 cheap_model = "gpt-6-luna"  # For simple tasks
 balanced_model = "gpt-6-luna"    # For moderate complexity  
-premium_model = "claude-3-5-sonnet-20241022"  # For complex tasks
+premium_model = "claude-sonnet-5-5"  # For complex tasks
 
 # Create RouterAgent with cost optimization strategy
 router = RouterAgent(
@@ -76,5 +76,5 @@ print("="*80)
 print("The RouterAgent automatically selected appropriate models based on task complexity:")
 print("- Simple factual questions → Cheaper model (gpt-6-luna)")  
 print("- Moderate analysis tasks → Balanced model (gpt-6-luna)")
-print("- Complex strategic analysis → Premium model (claude-3-5-sonnet)")
+print("- Complex strategic analysis → Premium model (claude-sonnet-5-5)")
 print("- This approach optimizes costs while maintaining quality for each task type")

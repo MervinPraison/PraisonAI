@@ -163,3 +163,14 @@ async def test_a_serving_gateway_reports_vitals_without_a_watchdog(gateway, monk
             await task
             await gateway.stop()
     assert gateway._vitals._timer is None
+
+
+def test_recent_delays_keeps_last_three_measured(cpu):
+    loop, sampler = FakeLoop(), RuntimeVitals()
+    sampler.start(loop)
+    assert sampler.recent_delays() == ()
+    for late in (0.6, 0.01, 0.61, 0.62):
+        loop.fire(late=late)
+    assert sampler.recent_delays() == pytest.approx((0.01, 0.61, 0.62))
+    sampler.stop()
+    assert sampler.recent_delays() == ()
