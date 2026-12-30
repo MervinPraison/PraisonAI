@@ -720,6 +720,36 @@ def build_tool_definition(
     }
 
 
+def first_of_each_name(definitions: list, owner: Any) -> list:
+    """Keep the first definition of each function name: a call can reach only that tool.
+
+    Logs one warning per ``owner`` and name, unless the later definition is the same.
+    """
+    first, kept = {}, []
+    for definition in definitions:
+        function = definition.get("function") if isinstance(definition, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if name not in first:
+            if name:
+                first[name] = function
+            kept.append(definition)
+            continue
+        warned = vars(owner).setdefault("_duplicate_tool_names", set())
+        if function != first[name] and name not in warned:
+            warned.add(name)
+            logger.warning(
+                "Two different tools are called %r. The model is offered the first one only: %r. "
+                "The other one is left out: %r. Rename one of them. For an MCP server, "
+                "MCP(...).with_tool_prefix('name') does it.",
+                name, _summary(first[name]), _summary(function))
+    return kept
+
+
+def _summary(function: Dict[str, Any]) -> str:
+    """The start of a tool's description, for a log line."""
+    return str(function.get("description") or "")[:80]
+
+
 def _tool_fingerprint(tool: Any) -> str:
     """Content-based fingerprint for one tool entry (see ``tools_cache_key``)."""
     if isinstance(tool, (dict, list)):

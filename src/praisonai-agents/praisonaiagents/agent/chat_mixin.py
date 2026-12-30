@@ -2236,7 +2236,10 @@ class ChatMixin:
                     logger.warning(f"Could not generate definition for tool: {fname}")
             else:
                 logger.warning(f"Tool {tool} not recognized")
-        
+
+        from ..tools.schema import first_of_each_name
+        formatted_tools = first_of_each_name(formatted_tools, self)
+
         # Validate JSON serialization before returning
         if formatted_tools:
             try:

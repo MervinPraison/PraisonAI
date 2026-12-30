@@ -3976,9 +3976,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 logger.debug(f"Skipping tool of unsupported type: {type(tool)}")
 
         # Our own markers, such as __praisonai_deferrable__, are not for the provider.
+        from ..tools.schema import first_of_each_name
         formatted_tools = [
             {key: value for key, value in tool.items() if not str(key).startswith("__praisonai_")}
-            for tool in formatted_tools
+            for tool in first_of_each_name(formatted_tools, self)
         ]
 
         # Validate JSON serialization before returning

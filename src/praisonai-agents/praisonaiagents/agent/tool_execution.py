@@ -5445,21 +5445,26 @@ class ToolExecutionMixin:
             run.__name__ = function_name
             return run
 
-        # Per-turn ``tools=`` take precedence (same order as _dispatch_tools):
-        # a same-named per-turn callable must win over the agent's MCP tool.
-        for tool in self._turn_scope_tools():
-            if isinstance(tool, MCP):
-                found = _find(tool)
-                if found is not None:
-                    return found
-            elif self._get_tool_display_name(tool) == function_name:
-                return None  # native dispatch runs the per-turn tool
+        def _first(tools):
+            """``(decided, tool)`` for the first of *tools* with this name; ``tool`` is None for a function."""
+            from ..tools.schema import _tool_availability
+            before = []
+            for tool in tools:
+                if isinstance(tool, MCP):
+                    found = _find(tool)
+                    if found is not None:
+                        # The model was offered the first one that is available.
+                        return True, None if any(_tool_availability(t)[0] for t in before) else found
+                elif self._get_tool_display_name(tool) == function_name and self._is_plugin_tool_active(tool):
+                    before.append(tool)
+            return bool(before), None  # native dispatch runs a function
 
-        for tool in self.tools if isinstance(self.tools, (list, tuple, set, frozenset)) else (self.tools,):
-            if isinstance(tool, MCP):
-                found = _find(tool)
-                if found is not None:
-                    return found
+        # Per-turn ``tools=`` take precedence (same order as _dispatch_tools).
+        own_tools = self.tools if isinstance(self.tools, (list, tuple, set, frozenset)) else (self.tools,)
+        for tools in (self._turn_scope_tools(), own_tools):
+            decided, found = _first(tools)
+            if decided:
+                return found
         return None
 
     def _self_repair_tool_name(self, function_name):
