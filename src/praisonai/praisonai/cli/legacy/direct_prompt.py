@@ -574,13 +574,13 @@ def handle_direct_prompt(self, prompt):
         # Set SDK output preset based on verbosity flags
         # The display dispatcher handles CLI rendering; this controls SDK-level behavior
         v = getattr(self.args, 'verbose', 0) if hasattr(self, 'args') else 0
-        if v >= 2:
+        if hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output():
+            # The CLI owns stdout in quiet and machine-output modes.
+            agent_config["output"] = "silent"
+        elif v >= 2:
             agent_config["output"] = "verbose"  # SDK debug-level detail
         elif v >= 1:
             agent_config["output"] = "verbose"
-        elif hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output():
-            # Quiet / JSON / JSONL: agent must not print; CLI owns stdout.
-            agent_config["output"] = "silent"
         else:
             agent_config["output"] = "minimal"
         
