@@ -6672,17 +6672,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _prepare_before_agent_prompt(self, prompt, tools=None):
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        allowed, prompt, _ = self._prepare_before_agent_prompt_with_reason(prompt, tools)
+        return allowed, prompt
+
+    def _prepare_before_agent_prompt_with_reason(self, prompt, tools=None):
+        """Prepare the sync prompt and retain the first denial reason for observers."""
         from ..hooks import HookEvent
 
         # Load skills before tools are snapshotted for this turn.
         if getattr(self, "_skills_pending", None) and self._skills_pending():
             self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            return True, prompt
+            return True, prompt, None
         results = self._hook_runner.execute_sync(
             HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
         )
-        return self._apply_before_agent_results(results, prompt)
+        allowed, prompt = self._apply_before_agent_results(results, prompt)
+        reason = None if allowed else self._hook_runner.get_blocking_reason(results)
+        return allowed, prompt, reason
 
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
@@ -7770,9 +7777,43 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return self._using_custom_llm and _uses_builtin_llm_request_limits(
             self.llm_instance, asynchronous=False, entry="get_response_stream")
 
+    def _emit_stream_refusal_hooks(self, prompt, response, start_time, reason):
+        """Emit ON_ERROR and AFTER_AGENT observers for a refused streamed turn."""
+        self._last_stop_reason = "error"
+        runner = getattr(self, "_hook_runner", None)
+        if runner is None:
+            return
+        from ..hooks import HookEvent
+        has_error = runner.registry.has_hooks(HookEvent.ON_ERROR)
+        has_after = (
+            not getattr(self, "_in_skill_review", False)
+            and runner.registry.has_hooks(HookEvent.AFTER_AGENT)
+        )
+        refusal_error = self._last_error
+        guardrail_error = self._last_guardrail_error
+        for event, registered in ((HookEvent.ON_ERROR, has_error), (HookEvent.AFTER_AGENT, has_after)):
+            if not registered:
+                continue
+            try:
+                if event is HookEvent.ON_ERROR:
+                    from ..plugins.plugin import GuardrailBlocked
+                    data = self._on_error_input(GuardrailBlocked(reason))
+                else:
+                    data = self._build_after_agent_input(prompt, response, start_time, tools_used=[])
+                if data is not None:
+                    runner.execute_sync(event, data)
+            except Exception:
+                logger.debug("%s hook dispatch failed", event.name, exc_info=True)
+            finally:
+                # A nested turn must not replace the outer refusal's outcome.
+                self._last_stop_reason = "error"
+                self._last_error = refusal_error
+                self._last_guardrail_error = guardrail_error
+
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
+        _turn_started = time.time()
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -7791,7 +7832,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not _in_ok:
                 logger.warning(f"Agent {getattr(self, 'name', '')}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
-                yield self._guardrail_blocked_message(_in_err)
+                blocked_msg = self._guardrail_blocked_message(_in_err)
+                self._emit_stream_refusal_hooks(prompt, blocked_msg, _turn_started, str(_in_err) if _in_err else blocked_msg)
+                yield blocked_msg
                 return "failed"
             prompt = _in_prompt
 
@@ -7802,8 +7845,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         tools = kwargs.get("tools")
         if isinstance(tools, list) and not tools:
             tools = self.tools  # Match the streaming tool selection below.
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, tools)
         if not allowed:
+            self._emit_stream_refusal_hooks(
+                prompt, "", _turn_started, reason or "Execution blocked by BEFORE_AGENT hook",
+            )
             return "failed"
 
         durable_context = None
