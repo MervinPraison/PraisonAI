@@ -229,12 +229,14 @@ describe('writing and reading', () => {
   it('brings back a large file that a failed patch had replaced', async () => {
     const large = Buffer.alloc(21 * 1024 * 1024, 7);
     put(there, 'big.bin', large);
+    fs.chmodSync(at('big.bin'), 0o750);
+    const mode = () => fs.statSync(at('big.bin')).mode & 0o777;
     put(there, 'block', 'a file');
     const replace = '*** Delete File: big.bin\n*** Add File: big.bin\nsmall';
     await expect(call('apply_patch', { patch: `${replace}\n*** Add File: block/x\nx` })).rejects.toThrow('No file was changed');
-    expect(fs.readFileSync(at('big.bin')).equals(large)).toBe(true);
+    expect([fs.readFileSync(at('big.bin')).equals(large), mode()]).toEqual([true, 0o750]);
     await call('apply_patch', { patch: replace });
-    expect([text('big.bin').trim(), fs.readdirSync(there).sort()]).toEqual(['small', ['big.bin', 'block']]);
+    expect([text('big.bin').trim(), mode(), fs.readdirSync(there).sort()]).toEqual(['small', 0o750, ['big.bin', 'block']]);
     put(there, 'big.bin', 'changed by somebody');
     await expect(call('write_file', { filepath: 'big.bin', content: 'x' })).rejects.toThrow('changed since it was read');
   });

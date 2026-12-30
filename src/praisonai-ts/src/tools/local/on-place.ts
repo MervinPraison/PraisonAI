@@ -441,13 +441,15 @@ rm -f -- "$real"; say "$real"
     return { ...there, exists: there.is !== '', ...read };
   }
 
-  /** For a file that a patch deletes: `take()` it away, and then bring it `back()` or `drop()` it for good. */
+  /** For a file that a patch deletes: `take()` it away, or a `copy()` of one that it replaces. Then bring it `back()` or `drop()` it for good. */
   aside(path: string) {
     const find = `${given(path)}entry "$given"\naside=\${real%/*}/.praisonai-${randomUUID()}\n`;
     const { workspace } = this;
     return {
       take: () => this.run(`${find}mv -f -- "$real" "$aside"\n`, [path], { change: true }),
-      back: () => this.regardless().run(`${find}[ ! -e "$aside" ] || mv -f -- "$aside" "$real"\n`, [path]),
+      // It has its name only when it is whole, so that `back()` never brings back a part.
+      copy: () => this.run(`${find}cp -p -- "$real" "$aside.part"\nmv -f -- "$aside.part" "$aside"\n`, [path], { change: true }),
+      back: () => this.regardless().run(`${find}rm -f -- "$aside.part"\n[ ! -e "$aside" ] || mv -f -- "$aside" "$real"\n`, [path]),
       drop: async () => {
         workspace.forget(this.key(path));
         await this.regardless().run(`${find}rm -f -- "$aside"\n`, [path]);

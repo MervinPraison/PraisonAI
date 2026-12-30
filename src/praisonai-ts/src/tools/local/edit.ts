@@ -257,11 +257,12 @@ export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, for
       if (exists && !(file && bytes)) {
         const aside = place.aside(target);
         undo.push(aside.back);
-        await aside.take();
+        await (file ? aside.copy() : aside.take());
         deleted.push(aside);
       }
       if (file) {
-        undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
+        if (bytes) undo.push(() => place.regardless().write(target, bytes));
+        else if (!exists) undo.push(() => place.regardless().remove(target, { force: true }));
         await place.write(target, file);
       }
     }
