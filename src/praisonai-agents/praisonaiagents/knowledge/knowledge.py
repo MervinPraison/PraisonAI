@@ -926,7 +926,7 @@ class Knowledge:
         """``ids`` without those another file's record holds too, as a merging store can give."""
         if not ids or not getattr(self.memory, "merges_entries", False):
             return ids
-        shared = tracker.other_memory_ids(filepath)
+        shared = tracker._other_memory_ids(filepath)
         return [i for i in ids if i not in shared]
 
     def _remove_gone_files(self, tracker, folder, ignore_matcher):

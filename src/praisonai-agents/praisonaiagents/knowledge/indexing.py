@@ -458,7 +458,7 @@ class FileTracker:
             return []
         return list(tracked.get(key, []))
     
-    def other_memory_ids(self, filepath: str) -> Set[str]:
+    def _other_memory_ids(self, filepath: str) -> Set[str]:
         """The memory IDs that the records of all other files hold."""
         own = self._key(filepath)
         return {i for key, record in self._tracked.items() if key != own for i in record.get("memory_ids") or ()}
