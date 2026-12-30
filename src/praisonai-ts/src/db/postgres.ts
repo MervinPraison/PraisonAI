@@ -354,12 +354,18 @@ export class PostgresSessionStorage {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<any[]> {
+    if (limit !== undefined && !(limit > 0)) return [];
     await this.init();
-    let sql = `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`;
-    if (limit) {
-      sql += ` LIMIT ${limit}`;
+    if (!limit) {
+      return this.db.query(
+        `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`, [sessionId]);
     }
-    return this.db.query(sql, [sessionId]);
+    // The last N, as the other adapters give them: newest first from the
+    // database, then back into the order they were said.
+    const rows = await this.db.query(
+      `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT ${Math.trunc(limit)}`,
+      [sessionId]);
+    return rows.reverse();
   }
 }
 

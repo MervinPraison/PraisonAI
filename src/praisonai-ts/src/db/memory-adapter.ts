@@ -56,7 +56,7 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
     const all = Array.from(this.sessions.values());
-    return all.slice(offset, offset + limit);
+    return limit > 0 ? all.slice(Math.max(0, offset), Math.max(0, offset) + limit) : [];
   }
 
   // Message operations
@@ -68,10 +68,8 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
     const messages = this.messages.get(sessionId) || [];
-    if (limit) {
-      return messages.slice(-limit);
-    }
-    return messages;
+    if (limit === undefined) return messages;
+    return limit > 0 ? messages.slice(-limit) : [];
   }
 
   /** Remove what was said: the messages, and the tool calls, which hold the same text. */
@@ -99,7 +97,7 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async listRuns(sessionId: string, limit = 100): Promise<DbRun[]> {
     const all = Array.from(this.runs.values()).filter(r => r.sessionId === sessionId);
-    return all.slice(-limit);
+    return limit > 0 ? all.slice(-limit) : [];
   }
 
   // Tool call operations
