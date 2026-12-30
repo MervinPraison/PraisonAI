@@ -333,7 +333,7 @@ class TemplateSecurity:
                 sanitized[key] = value
             elif key == "tools" and isinstance(value, dict):
                 # A recipe may forbid tools here. It can't lift a default limit.
-                if value.get("deny"):
+                if value.get("deny") is not None:
                     sanitized[key] = {"deny": value["deny"]}
                 ignored += [f"tools.{name}" for name in value if name != "deny"]
             else:

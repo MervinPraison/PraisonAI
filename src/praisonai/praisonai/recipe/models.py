@@ -188,7 +188,7 @@ class RecipeConfig:
         names = self.tools.get(key) if isinstance(self.tools, dict) else None
         if isinstance(names, str):
             return [names]
-        if names and not (isinstance(names, (list, tuple, set)) and all(isinstance(n, str) for n in names)):
+        if names is not None and not (isinstance(names, (list, tuple, set)) and all(isinstance(n, str) for n in names)):
             raise ValueError(f"tools.{key} of the recipe {self.name!r} must be a list of tool names")
         return list(names or [])
     

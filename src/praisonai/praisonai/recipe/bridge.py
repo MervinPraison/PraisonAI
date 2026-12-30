@@ -130,6 +130,8 @@ def resolve(
     if not session_id:
         session_id = f"session_{uuid.uuid4().hex[:8]}"
     
+    # A run puts its config over the input, so a default may not hide an input value.
+    given = input_data if isinstance(input_data, dict) else {"input": input_data} if input_data else {}
     return ResolvedRecipe(
         name=template_config.name,
         version=template_config.version,
@@ -138,9 +140,7 @@ def resolve(
         workflow_config=workflow_config,
         agents_config=agents_config,
         input_data=input_data,
-        # A run puts its config over the input, so a default may not hide an input value.
-        config={**{k: v for k, v in template_config.defaults.items()
-                   if not (isinstance(input_data, dict) and k in input_data)}, **config},
+        config={**{k: v for k, v in template_config.defaults.items() if k not in given}, **config},
         runtime_config=template_config.runtime,
         session_id=session_id,
         options=options,

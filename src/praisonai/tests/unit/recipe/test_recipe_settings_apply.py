@@ -56,7 +56,7 @@ def test_templates_run_checks_the_list_too(make, capsys, monkeypatch, workflow):
     assert "'internet_search' is explicitly denied" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("deny", ["{a: b}", "[1]", "5"])
+@pytest.mark.parametrize("deny", ["{a: b}", "[1]", "5", "false", "0", "{}"])
 def test_a_list_that_cannot_be_read_stops_the_run(make, executed, deny):
     result = recipe.run(make(f"tools: {{deny: {deny}}}\n"))
     assert not result.ok and "tools.deny" in result.error
@@ -89,6 +89,9 @@ def test_defaults_apply_below_the_input(make, executed):
     from praisonai.recipe.bridge import resolve
     assert resolve(path, input_data={"topic": "rain"}, config={"extra": 1}).config == {"tone": "calm", "extra": 1}
     assert resolve(path, input_data="rain", config={"topic": "sun"}).config == {"tone": "calm", "topic": "sun"}
+    path = make("defaults: {input: tea}\n")
+    assert resolve(path, input_data="rain").config == {}
+    assert resolve(path).config == {"input": "tea"}
 
 
 def _stored(tmp_path):
