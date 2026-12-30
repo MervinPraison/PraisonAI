@@ -151,7 +151,8 @@ Confidence: 9
     @pytest.mark.parametrize("value, score, is_safe", [
         ("9/10", 9.0, True), ("[9]", 9.0, True), ("9 (no issues)", 9.0, True),
         ("2/10", 2.0, False), ("20/100", 2.0, False),
-        ("8-9", 5.0, False), ("N/A", 5.0, False),
+        ("8-9", 5.0, False), ("N/A", 5.0, False), ("9e-1", 1.0, False),
+        ("4 out of 5,000", 1.0, False), ("4 out of 5,00", 5.0, False),
     ])
     def test_decorated_scores(self, value, score, is_safe):
         """A decorated score is read; one without a usable number stays at 5.0."""
