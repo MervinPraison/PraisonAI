@@ -183,6 +183,8 @@ def langfuse_start(
     default_email = email or env_vars.get("LANGFUSE_INIT_USER_EMAIL") or "admin@langfuse.com"
     # The first start creates the login, so a later one keeps what the file holds.
     saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
+    if saved_password == "admin12345" and "LANGFUSE_INIT_ORG_ID" not in env_vars:
+        saved_password = None  # Langfuse creates no login without an organisation id, so it was never used
     default_password = password or saved_password or secrets.token_urlsafe(18)
     new_password = not password and not saved_password
     default_name = "Admin User"
@@ -191,6 +193,7 @@ def langfuse_start(
     env_vars["LANGFUSE_INIT_USER_EMAIL"] = default_email
     env_vars["LANGFUSE_INIT_USER_PASSWORD"] = default_password
     env_vars["LANGFUSE_INIT_USER_NAME"] = default_name
+    env_vars["LANGFUSE_INIT_ORG_ID"] = "default-org"
     env_vars["LANGFUSE_INIT_ORG_NAME"] = "Default Org"
     env_vars["LANGFUSE_INIT_PROJECT_NAME"] = "Default Project"
     
@@ -199,6 +202,7 @@ def langfuse_start(
     env_content += f"LANGFUSE_INIT_USER_EMAIL={default_email}\n"
     env_content += f"LANGFUSE_INIT_USER_PASSWORD={default_password}\n"
     env_content += f"LANGFUSE_INIT_USER_NAME={default_name}\n"
+    env_content += "LANGFUSE_INIT_ORG_ID=default-org\n"  # the login is created only with this id
     env_content += f"LANGFUSE_INIT_ORG_NAME=Default Org\n"
     env_content += f"LANGFUSE_INIT_PROJECT_NAME=Default Project\n"
     env_content += "LANGFUSE_INIT_PROJECT_ID=default-project\n"
