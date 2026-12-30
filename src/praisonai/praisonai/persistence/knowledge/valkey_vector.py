@@ -14,6 +14,7 @@ from .base import (
     KnowledgeDocument,
     metadata_from_text,
     metadata_to_text,
+    refuse_filters,
     validate_dimension,
     validate_identifier,
 )
@@ -350,8 +351,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Delete documents by IDs. Filter-based deletion is not supported."""
-        if filters and not ids:
-            raise NotImplementedError("Filter-based deletion is not supported by the Valkey backend")
+        refuse_filters(filters, "Valkey", "delete")
         if not ids:
             return 0
 

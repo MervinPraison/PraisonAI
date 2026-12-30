@@ -15,6 +15,7 @@ from .base import (
     KnowledgeDocument,
     metadata_from_text,
     metadata_to_text,
+    refuse_filters,
     validate_dimension,
 )
 
@@ -203,6 +204,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
+        refuse_filters(filters, "Redis", "search")
         index_name = self._index_name(collection)
         query_bytes = _to_float32_bytes(query_embedding)
         
@@ -282,6 +284,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "Redis", "delete")
         if ids:
             pipe = self._client.pipeline()
             for doc_id in ids:

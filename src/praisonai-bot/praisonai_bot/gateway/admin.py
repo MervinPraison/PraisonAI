@@ -466,6 +466,7 @@ def edit_gateway_channel(
 def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
     from copy import deepcopy
 
+    from praisonai_bot.bots._channel_access import channel_platform
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
     before = deepcopy(cfg)
@@ -477,7 +478,8 @@ def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
         block: dict = {}
     else:
         block = dict(channels.get(name) or {})
-        block.setdefault("platform", name)
+        if not block.get("platform"):
+            block["platform"] = channel_platform(name, {**block, **(settings or {})}, _resolve_env_token)
         block.update(settings or {})
         channels[name] = block
     cfg["channels"] = channels

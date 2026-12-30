@@ -113,7 +113,18 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
         match message.role {
             Role::System if message.content.trim().is_empty() => {}
             Role::System => system.push(message.content.as_str()),
-            Role::User => input.push(json!({"role": "user", "content": message.content})),
+            Role::User if message.images.is_empty() => {
+                input.push(json!({"role": "user", "content": message.content}));
+            }
+            Role::User => {
+                let text = Some(&message.content).filter(|text| !text.trim().is_empty());
+                let text = text.map(|text| json!({"type": "input_text", "text": text}));
+                let images = message.images.iter();
+                let images =
+                    images.map(|i| json!({"type": "input_image", "image_url": i.as_url()}));
+                let content: Vec<_> = text.into_iter().chain(images).collect();
+                input.push(json!({"role": "user", "content": content}));
+            }
             Role::Assistant => {
                 let calls = message.tool_calls.iter().flatten().map(function_call);
                 input.extend(replay::<Items>(message, calls.collect()));

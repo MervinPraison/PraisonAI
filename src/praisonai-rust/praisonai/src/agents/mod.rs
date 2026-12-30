@@ -1478,7 +1478,7 @@ impl VisionAgent {
             config.timeout,
         )?;
         // The usual chat request, which knows the parameters of each model,
-        // with the images added: a `Message` holds text only. So this is always
+        // with the images added: a `Message` has no place for `detail`. So this is always
         // Chat Completions. What that API cannot do is reasoning beside tools,
         // and there are none here.
         let chat = LlmConfig::new(endpoint.model(&self.model)?).max_tokens(config.max_tokens);

@@ -43,6 +43,7 @@ def _saved_rules(tmp_path, monkeypatch):
 def built(tmp_path, monkeypatch):
     """Run in clean folders with a stubbed model; collect the agents that ran."""
     from praisonaiagents import Agent
+    from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.permissions.manager import set_user_permissions
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -76,6 +77,7 @@ def built(tmp_path, monkeypatch):
     monkeypatch.setattr(Agent, "achat", _aturn)
     monkeypatch.setattr(Agent, "astart", _aturn)
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", None)  # ``chat --approval`` sets it for good
     previous = set_user_permissions(None)
     yield agents
     set_user_permissions(previous)
@@ -1213,6 +1215,41 @@ def test_a_denial_by_tool_name_and_argument_holds(built, files, monkeypatch, arg
     monkeypatch.setattr("sys.stdin", io.StringIO())
     assert _allows(built[0], tool, **runs)
     assert built[0]._check_permission_manager_deny(tool, refused) or not _allows(built[0], tool, **refused)
+
+
+@pytest.mark.parametrize("rules", ['"*": ask', '"edit:*": ask', "default: ask"])
+@pytest.mark.parametrize("command", [["run"], ["run", "--approval", "none"], ["chat"], ["code", "-p"]], ids=" ".join)
+def test_an_ask_rule_counts_for_an_edit_in_every_command(built, files, monkeypatch, command, rules):
+    config = files / "home" / ".praisonai" / "config.yaml"
+    config.write_text(f"permissions:\n  {rules}\n")
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    result = _invoke(monkeypatch, [*command, "go"])
+    assert built, result.output
+    for agent in built:
+        agent.execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "hello"
+
+
+@pytest.mark.parametrize("rules, changed", [
+    ('"edit:a.txt": allow\n  "*": ask', True), ('"edit:b.txt": allow\n  "*": ask', False),
+    ('"edit:a.txt": ask\n  "*": allow', False), ('"apply_patch": ask\n  "edit:*": allow', False)])
+def test_a_rule_on_the_file_of_a_patch_comes_before_a_catch_all(built, files, monkeypatch, rules, changed):
+    (files / "home/.praisonai/config.yaml").write_text(f"permissions:\n  {rules}\n")
+    note = files / "work/a.txt"
+    note.write_text("hello\n")
+    _invoke(monkeypatch, ["run", "go"])
+    patch = "*** Begin Patch\n*** Update File: a.txt\n@@\nhello\n===\nbye\n*** End Patch"
+    out = built[0].execute_tool("apply_patch", {"patch": patch})
+    assert (note.read_text() == "bye\n") is changed, out
+
+
+def test_an_edit_in_run_still_needs_no_answer_without_a_rule(built, files, monkeypatch):
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    _invoke(monkeypatch, ["run", "go"])
+    built[0].execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "bye"
 
 
 CHANGES = {

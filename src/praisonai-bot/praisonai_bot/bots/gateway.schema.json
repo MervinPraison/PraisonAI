@@ -395,11 +395,22 @@
           "title": "User Allowed Commands"
         },
         "routes": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Routes",
-          "type": "object"
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Routes"
         },
         "routing": {
           "anyOf": [
@@ -2735,8 +2746,18 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "items": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
                 },
                 "type": "array"
               }

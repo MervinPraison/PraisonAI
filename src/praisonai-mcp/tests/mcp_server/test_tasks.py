@@ -271,8 +271,27 @@ class TestTaskManager:
         
         tasks = asyncio.run(test())
         
-        # TaskManager.list_tasks may return empty if tasks not stored properly
-        assert isinstance(tasks, list)
+        assert {task.method for task in tasks} == {"test1", "test2"}
+    
+    def test_list_tasks_filters(self):
+        """The limit was passed on as the status, so every list was empty."""
+        from praisonai_mcp.mcp_server.tasks import TaskManager, TaskStatus
+        
+        async def test():
+            manager = TaskManager()
+            first = await manager.create_task("a", {}, session_id="one", execute=False)
+            await manager.create_task("b", {}, session_id="two", execute=False)
+            await manager.create_task("c", {}, session_id="two", execute=False)
+            await manager.cancel_task(first.id)
+            return manager
+        
+        manager = asyncio.run(test())
+        
+        assert {task.method for task in manager.list_tasks("two")} == {"b", "c"}
+        assert [task.method for task in manager.list_tasks(status=TaskStatus.CANCELLED)] == ["a"]
+        assert [task.method for task in manager.list_tasks(None, TaskStatus.CANCELLED)] == ["a"]
+        assert len(manager.list_tasks(state=TaskStatus.PENDING)) == 2
+        assert len(manager.list_tasks(limit=1)) == 1
     
     def test_task_execution(self):
         """Test task execution with executor."""

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use praisonai::{Agent, Process};
+use praisonai::{Agent, LlmConfig, Process};
 use serde::Deserialize;
 
 use super::{ask, Show};
@@ -71,8 +71,8 @@ impl WorkflowYaml {
         Ok(workflow)
     }
 
-    /// Build the agents, by name.
-    fn agents(&self, default_model: &str) -> Result<HashMap<&str, Agent>> {
+    /// Build the agents, by name. `config` names the model of those that name none.
+    fn agents(&self, config: &LlmConfig) -> Result<HashMap<&str, Agent>> {
         let mut agents = HashMap::new();
         for (index, spec) in self.agents.iter().enumerate() {
             let name = spec.name.as_str();
@@ -86,7 +86,8 @@ impl WorkflowYaml {
             let agent = Agent::new()
                 .name(name)
                 .instructions(spec.system_prompt())
-                .model(spec.model.as_deref().unwrap_or(default_model))
+                .llm_config(config.clone())
+                .model(spec.model.as_ref().unwrap_or(&config.model))
                 .build()
                 .with_context(|| format!("agent {name:?}"))?;
             anyhow::ensure!(
@@ -150,15 +151,16 @@ impl AgentYaml {
     }
 }
 
-/// Run a workflow from a YAML file. `model` is for agents that name none.
-pub async fn run(file: String, model: String, verbose: bool) -> Result<()> {
+/// Run a workflow from a YAML file. The model of `config` is for agents that
+/// name none, its other settings are for all.
+pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
     let content = tokio::fs::read_to_string(&file)
         .await
         .with_context(|| format!("cannot read {file}"))?;
     let workflow =
         WorkflowYaml::parse(&content).with_context(|| format!("invalid workflow file {file}"))?;
     let agents = workflow
-        .agents(&model)
+        .agents(&config)
         .with_context(|| format!("invalid workflow file {file}"))?;
     let steps = workflow
         .plan(&agents)

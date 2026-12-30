@@ -31,8 +31,8 @@ use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput, IS_REASONING};
 use crate::llm::{
-    forget_context, without_fence, LlmEvent, LlmProvider, LlmRequest, LlmResponse, Message,
-    OutputSchema, ToolCall, Usage,
+    forget_context, without_fence, ImageInput, LlmEvent, LlmProvider, LlmRequest, LlmResponse,
+    Message, OutputSchema, ToolCall, Usage,
 };
 use crate::memory::Memory;
 use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
@@ -117,16 +117,19 @@ impl Engine {
     }
 
     /// Before each model call. Returns what to send; the stored turn is not
-    /// affected. An error ends the run.
+    /// affected. The last `turn` messages are those of this run. An error ends it.
     async fn before_model<'a>(
         &self,
         messages: &'a [Message],
         tools: &[ToolDefinition],
         schema: Option<&OutputSchema>,
+        turn: usize,
     ) -> Result<Cow<'a, [Message]>> {
         let about = || self.about(HookEvent::BeforeLlm);
         let controls = &self.controls;
-        controls.check_request(about, messages, tools, schema).await
+        controls
+            .check_request(about, messages, tools, schema, turn)
+            .await
     }
 
     /// After each model reply, before it is used. May change its text and its
@@ -306,6 +309,7 @@ impl Engine {
     pub(super) async fn run(
         self: Arc<Self>,
         prompt: String,
+        images: Vec<ImageInput>,
         schema: Option<Arc<OutputSchema>>,
         events: Emitter,
         output: Progress,
@@ -317,7 +321,7 @@ impl Engine {
 
         let engine = Arc::clone(&self);
         as_tool::within(&engine.id, async move {
-            let run = Arc::clone(&self).drive(prompt, schema, events, &output);
+            let run = Arc::clone(&self).drive(prompt, images, schema, events, &output);
             match run.await {
                 Ok(()) => Ok(output.take()),
                 Err(error) => {
@@ -333,6 +337,7 @@ impl Engine {
     async fn drive(
         self: Arc<Self>,
         prompt: String,
+        images: Vec<ImageInput>,
         schema: Option<Arc<OutputSchema>>,
         events: Emitter,
         output: &Progress,
@@ -353,7 +358,7 @@ impl Engine {
         messages.push(Message::system(self.instructions.clone()));
         messages.extend(complete_tool_turns(history));
         let turn = messages.len();
-        messages.push(Message::user(prompt));
+        messages.push(Message::user(prompt).with_images(images));
         let mut drafts = Vec::new();
         let mut retries = 0;
 
@@ -376,7 +381,8 @@ impl Engine {
                     messages[0].content = format!("{}\n\n{instruction}", self.instructions);
                 }
             }
-            let request = self.before_model(&messages, &definitions, native);
+            let in_turn = messages.len() - turn;
+            let request = self.before_model(&messages, &definitions, native, in_turn);
             let request = request.await?;
             let mut reply = {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);
@@ -422,6 +428,7 @@ impl Engine {
                         let stored = (messages.into_iter().enumerate().skip(turn))
                             .filter(|(index, _)| !drafts.contains(index))
                             .map(|(index, mut message)| {
+                                message.images.clear();
                                 if index > first_draft {
                                     forget_context(message.tool_calls.iter_mut().flatten());
                                 }

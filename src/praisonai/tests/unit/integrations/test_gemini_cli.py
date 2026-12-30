@@ -174,3 +174,19 @@ class TestGeminiCLIEnvironment:
             env = integration.get_env()
             # Should map GEMINI_API_KEY to GOOGLE_API_KEY
             assert "GOOGLE_API_KEY" in env or "GEMINI_API_KEY" in env
+
+
+@pytest.mark.parametrize("unsafe, variable, quiet", [(False, None, False), (True, None, False), (True, "1", True)])
+def test_a_run_says_that_yolo_will_not_be_the_default(monkeypatch, unsafe, variable, quiet):
+    import warnings
+
+    from praisonai.integrations.gemini_cli import GeminiCLIIntegration
+
+    monkeypatch.delenv("PRAISONAI_GEMINI_BYPASS_PERMISSIONS", raising=False)
+    if variable:
+        monkeypatch.setenv("PRAISONAI_GEMINI_BYPASS_PERMISSIONS", variable)
+    integration = GeminiCLIIntegration(unsafe=unsafe)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        assert "--yolo" in integration._build_command("hi")
+    assert (not [w for w in seen if w.category is FutureWarning]) is quiet
