@@ -138,18 +138,19 @@ def load_litellm_env() -> None:
 
 
 @lru_cache(maxsize=None)
-def load_env_beside_litellm() -> None:
-    """Load now, once, the ``.env`` that importing litellm would load.
+def load_env_beside_litellm() -> Optional[str]:
+    """Load now, once, the ``.env`` that importing litellm would load. Returns its path, if one was read.
 
     With the virtual environment inside the project, litellm finds the project's
     file. Call this where a faster path no longer imports litellm first, so that
     the endpoint and model named in that file still count.
     """
     if "litellm" in sys.modules:
-        return
+        return None
     spec = importlib.util.find_spec("litellm")
     if spec is not None and spec.origin:
-        _load_for_litellm(spec.origin, now=True)
+        return _load_for_litellm(spec.origin, now=True)
+    return None
 
 
 class _LitellmImport:
@@ -206,7 +207,7 @@ def _load_for_litellm(origin: str, now: bool = False) -> Optional[str]:
     file without them is left to litellm, unless it is wanted *now*. Mirrors
     ``dotenv.load_dotenv()`` as litellm calls it, which it does only in its
     default DEV mode. Returns the ``LITELLM_MODE`` to put back once litellm has
-    run, if the user or the file had set one.
+    run, if the user or the file had set one, or with *now* the path of the file.
     """
     if os.environ.get("LITELLM_MODE") not in (None, "DEV"):
         return None
@@ -233,8 +234,10 @@ def _load_for_litellm(origin: str, now: bool = False) -> Optional[str]:
     os.environ.update((n, v) for n, v in new.items() if n not in skipped)
     if skipped:
         _ignored(path, skipped)
-    if now or os.environ.get("LITELLM_MODE", "DEV") != "DEV":  # the latter: set by the file
-        return None  # litellm may read the file again: this rule applies again
+    if now:
+        return path  # litellm may read the file again: this rule applies again
+    if os.environ.get("LITELLM_MODE", "DEV") != "DEV":  # set by the file
+        return None
     mode = os.environ.get("LITELLM_MODE")  # exported, or "DEV" from the file
     os.environ["LITELLM_MODE"] = "PRODUCTION"  # litellm must not read the file again
     return mode

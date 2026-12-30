@@ -412,7 +412,7 @@ def test_dropping_variables_leaves_litellm_free_to_load_another_file(env):
 
 @pytest.mark.parametrize("text,switch", [(_LOOSE, None), (_STRICT, "false")])
 @pytest.mark.parametrize("call", [
-    "from praisonaiagents.config.project_env import load_env_beside_litellm; load_env_beside_litellm()",
+    "from praisonaiagents.config.project_env import load_env_beside_litellm as f; assert f().endswith('.env')",
     "from praisonaiagents.llm.model_capabilities import is_reasoning_model; is_reasoning_model('gpt-4o-mini')",
 ])
 def test_the_file_is_loaded_where_litellm_is_no_longer_imported(env, call, text, switch):

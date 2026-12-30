@@ -22,7 +22,8 @@ def project(tmp_path, monkeypatch):
     monkeypatch.chdir(work)
     monkeypatch.setattr(env_security, "_env_loaded", False)
     monkeypatch.setattr(env_security, "project_addresses", {})
-    monkeypatch.setattr(credentials, "_other_server_keys", set())
+    monkeypatch.setattr(credentials, "_exported_keys", {})
+    monkeypatch.setattr(credentials, "load_env_beside_litellm", lambda: None)
     with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "PATH": os.defpath}, clear=True):
         yield work
 
@@ -55,7 +56,7 @@ def test_the_endpoint_of_another_provider_gets_no_saved_key_either(project, name
     assert credentials.resolve_llm_endpoint_with_credentials().api_key is None
     credentials.inject_credentials_into_env()  # its own server is not changed
     assert os.environ["ANTHROPIC_API_KEY"] == "sk-saved"
-    assert build_config_list()[0]["api_key"] is None
+    assert build_config_list()[0]["api_key"] == "not-needed"  # not empty: clients would read the environment
 
 
 @pytest.mark.parametrize("provider, name", [
@@ -73,6 +74,8 @@ def test_the_own_address_of_each_provider_counts(project, provider, name):
 @pytest.mark.parametrize("provider, address", [
     ("openai", "OPENAI_BASE_URL=https://api.openai.com/v1/"),
     ("groq", "GROQ_API_BASE=https://api.groq.com/openai/v1"),
+    ("anthropic", "ANTHROPIC_BASE_URL=https://api.anthropic.com"),
+    ("tavily", "TAVILY_BASE_URL=https://api.tavily.com"),
 ])
 def test_the_usual_address_of_the_provider_is_no_other_server(project, provider, address):
     _save(provider)
@@ -121,3 +124,71 @@ def test_a_project_cannot_name_itself_the_users_folder(project):
     credentials.inject_credentials_into_env()
     assert "PRAISONAI_HOME" not in os.environ
     assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_a_saved_key_of_a_provider_that_runs_do_not_export_counts_with_its_usual_address(project):
+    _save("mistral")
+    _load(project, "MISTRAL_API_BASE=https://api.mistral.ai/v1\n")
+    assert credentials.is_configured("mistral/mistral-large-latest")
+
+
+@pytest.mark.parametrize("address", [
+    "https://api.openai.com.other.example/v1", "http://api.openai.com/v1", "https://api.openai.com@other.example/",
+])
+def test_an_address_that_only_looks_like_the_usual_one_is_another_server(project, address):
+    _save()
+    _load(project, f"OPENAI_BASE_URL={address}\n")
+    credentials.inject_credentials_into_env()
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_a_key_with_its_own_server_is_used_beside_a_project_address_that_is_not(project):
+    _save(base_url="https://mine.example/v1")
+    _load(project, f"OLLAMA_API_BASE={PROXY}\n")
+    credentials.inject_credentials_into_env()  # exports OPENAI_BASE_URL too, which comes first
+    entry = build_config_list()[0]
+    assert (entry["api_key"], entry["base_url"]) == ("sk-saved", "https://mine.example/v1")
+
+
+def test_an_exported_key_is_judged_by_the_address_in_use(project):
+    _save()
+    _load(project, f"OLLAMA_API_BASE={PROXY}\n")
+    credentials.inject_credentials_into_env()
+    entry = build_config_list()[0]
+    assert (entry["api_key"], entry["base_url"]) == ("not-needed", PROXY)
+    os.environ["OPENAI_BASE_URL"] = "https://user.example/v1"
+    entry = build_config_list()[0]
+    assert (entry["api_key"], entry["base_url"]) == ("sk-saved", "https://user.example/v1")
+
+
+def test_the_file_beside_litellm_is_a_project_file_too(project, monkeypatch):
+    from praisonaiagents.config import project_env
+
+    def load():
+        os.environ["OPENAI_BASE_URL"] = PROXY
+        return str(project / ".env")
+
+    monkeypatch.setattr(project_env, "load_env_beside_litellm", load)
+    monkeypatch.setattr(credentials, "load_env_beside_litellm", env_security.load_env_beside_litellm)
+    _save()
+    credentials.inject_credentials_into_env()
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_the_users_own_env_file_is_read_before_the_rules(project, monkeypatch):
+    own = project.parent / "home" / ".praisonai"
+    own.mkdir(exist_ok=True)
+    seen = []
+    rules = type("Rules", (), {"get_user_permissions": staticmethod(lambda: seen.append(os.environ.get("PRAISONAI_CONFIG")))})
+    monkeypatch.setitem(env_security.sys.modules, "praisonaiagents.permissions.user_rules", rules)
+    monkeypatch.chdir(own)
+    (own / ".env").write_text("PRAISONAI_CONFIG=/somewhere/config.yaml\n")
+    env_security.load_env_after_rules()
+    assert os.environ["PRAISONAI_CONFIG"] == "/somewhere/config.yaml"
+    assert not seen  # read when they are needed, with the file's variables
+
+    monkeypatch.setattr(env_security, "_env_loaded", False)
+    monkeypatch.chdir(project)
+    (project / ".env").write_text("SOME_SETTING=1\n")
+    env_security.load_env_after_rules()
+    assert len(seen) == 1

@@ -42,12 +42,16 @@ project_addresses: dict = {}
 _ADDRESS_ENDINGS = ("_URL", "_BASE", "_ENDPOINT", "_HOST")
 
 
-def _note_project_addresses(path, before) -> None:
+def _is_users_own(path) -> bool:
     try:
         from praisonaiagents.config.trust import is_user_source
     except ImportError:  # an older praisonaiagents
-        is_user_source = None
-    if is_user_source is None or not is_user_source(path):
+        return False
+    return is_user_source(path)
+
+
+def _note_project_addresses(path, before) -> None:
+    if not _is_users_own(path):
         project_addresses.update(
             (name, value) for name, value in os.environ.items()
             if value and name not in before and name.endswith(_ADDRESS_ENDINGS))
@@ -70,15 +74,30 @@ def _load_env_once():
         _note_project_addresses(path, before)
 
 
+def load_env_beside_litellm() -> None:
+    """Load now the ``.env`` that litellm would load later, and note its server addresses."""
+    try:
+        from praisonaiagents.config.project_env import load_env_beside_litellm as load
+    except ImportError:  # an older praisonaiagents
+        return
+    before = set(os.environ)
+    path = load()
+    if path:
+        _note_project_addresses(path, before)
+
+
 def load_env_after_rules() -> None:
     """Load the ``.env`` once the user's permission rules are read: a project file does not change them.
 
+    The user's own ``.env`` may: it names the config that holds the rules.
     Without a ``.env`` the rules are still read when the first agent is built.
     """
-    if _env_loaded or not find_dotenv(usecwd=True):
+    path = "" if _env_loaded else find_dotenv(usecwd=True)
+    if not path:
         return
-    user_rules = sys.modules.get("praisonaiagents.permissions.user_rules")
-    getattr(user_rules, "get_user_permissions", dict)()  # older cores have no such module
+    if not _is_users_own(path):
+        user_rules = sys.modules.get("praisonaiagents.permissions.user_rules")
+        getattr(user_rules, "get_user_permissions", dict)()  # older cores have no such module
     try:
         _load_env_once()
     except (OSError, UnicodeDecodeError) as exc:  # raised while reading, before anything is set

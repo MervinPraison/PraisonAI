@@ -123,7 +123,7 @@ def test_model_override_resolves_matching_provider_endpoint(monkeypatch, tmp_pat
     else:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-example")
         monkeypatch.setattr(credentials, "_credential_lookup", lambda name: None)
-    monkeypatch.setattr(credentials, "_other_server_keys", set())
+    monkeypatch.setattr(credentials, "_exported_keys", {})
 
     instance = _instance()
     instance.args = _args()
