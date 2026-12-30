@@ -320,6 +320,8 @@ What changed in each release of the `praisonai` npm package.
   each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
   each request, not the whole answer. For one request and the first part, use
   `outputContinuation: false`. An answer that has to fit a schema is never continued.
+- **With `toolsRunOn`, the SDK's own file and code tools work in that place**, no longer on this machine with a warning.
+  To let an agent change files here, leave `toolsRunOn` out, or give it a tool of your own.
 - **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
   and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
   server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.
