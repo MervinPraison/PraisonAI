@@ -51,7 +51,9 @@ def test_a_query_of_only_common_words_still_compares_them():
     assert _overlap("Who is it?", "It is Alice, who called.") == 3
 
 
-def test_rerank_keeps_the_passage_that_answers_the_question(tmp_path):
+def test_rerank_keeps_the_passage_that_answers_the_question(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     docs = tmp_path / "docs"
     docs.mkdir()
     passages = {
