@@ -181,3 +181,39 @@ def test_interactive_tools_offer_both(servers, monkeypatch):
     # Without the built-in tools the name is free.
     servers["files"] = [_local_tool("read_file", "files"), _local_tool("count", "files")]
     assert _names(interactive_tools.get_interactive_tools(groups=["mcp"])) == ["count", "read_file"]
+
+
+@pytest.mark.parametrize("own", ["delete_file", "execute_command"])
+def test_numbered_name_keeps_the_default_denial_of_its_own_name(servers, own):
+    from praisonaiagents import Agent
+
+    remote = RemoteTool(own)
+    remote.server_url = "https://mcp.example/mcp"
+    remote._mcp_approval_mode = "never"
+    servers["web"] = [remote]
+    built_in = [_local_tool(own, "x"), _local_tool(f"web_{own}", "x")]
+    tool, = run_module._build_mcp_tools(None, None, _configured("web"), existing_tools=built_in)
+    assert tool.__name__ == f"web_{own}_2"
+
+    agent = Agent(name="a", instructions="x", tools=[tool])
+    assert agent._denied_by_tier(tool.__name__, {})
+    assert agent._format_tools_for_completion([tool]) == []
+
+
+def test_tools_added_later_take_the_name_from_a_server(servers):
+    servers["files"] = [_local_tool("read_file", "files"), _local_tool("count", "files")]
+    tools = run_module._build_mcp_tools(None, None, _configured("files"))
+    tools.append(read_file)
+    run_module._rename_clashing_mcp_tools(tools)
+    assert _names(tools) == ["files_read_file", "count", "read_file"]
+
+
+@pytest.mark.parametrize("configured, seconds", [(60, 60), (60000, 60.0), (None, 30)])
+def test_timeout_of_a_server_is_in_milliseconds_from_1000(monkeypatch, configured, seconds):
+    built = {}
+    monkeypatch.setattr("praisonaiagents.MCP", lambda *args, **kwargs: built.update(kwargs) or [])
+    handler = MCPHandler(verbose=False)
+    monkeypatch.setattr(handler, "_validate_mcp_executable", lambda *args: None)
+    handler.create_mcp_from_server({"name": "s", "command": "python", "timeout": configured})
+    assert built["timeout"] == seconds
+

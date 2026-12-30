@@ -845,6 +845,21 @@ def _rename_mcp_tool(tool, server: str, taken: set):
     return tool
 
 
+def _rename_clashing_mcp_tools(tools: list) -> None:
+    """Rename, in place, each MCP tool in *tools* whose name a tool that is not from MCP has.
+
+    ``_build_mcp_tools`` does this for the tools it is given. This is for tools added after it ran.
+    """
+    taken = {_tool_name(tool) for tool in tools if not hasattr(tool, "_offered_by_server")}
+    for index, tool in enumerate(tools):
+        server = getattr(tool, "_offered_by_server", None)
+        if server is None:
+            continue
+        if _tool_name(tool) in taken:
+            tools[index] = tool = _rename_mcp_tool(tool, server, taken)
+        taken.add(_tool_name(tool))
+
+
 def _build_mcp_tools(
     mcp: Optional[str],
     mcp_env: Optional[str],
@@ -882,6 +897,10 @@ def _build_mcp_tools(
                     f"MCP tool {name} of server {server_name} is offered as {tool.__name__}, "
                     "because the name is in use", "info"
                 )
+            try:
+                tool._offered_by_server = server_name  # for _rename_clashing_mcp_tools
+            except AttributeError:
+                pass
             taken.add(_tool_name(tool))
             tools.append(tool)
 

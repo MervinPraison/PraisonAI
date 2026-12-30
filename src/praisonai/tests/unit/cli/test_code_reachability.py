@@ -259,6 +259,7 @@ def test_mcp_config_resolves_from_selected_workspace(monkeypatch, tmp_path):
     asked = []
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver.resolve_config",
                         lambda cwd=None, **kwargs: asked.append(cwd))
+    monkeypatch.delenv("PRAISONAI_MCP", raising=False)  # would start a server of whoever runs this
     monkeypatch.delenv("PRAISON_WORKSPACE", raising=False)
     monkeypatch.setenv("PRAISONAI_WORKSPACE", str(tmp_path))
     assert it._load_mcp_tools() == {}

@@ -48,3 +48,51 @@ def test_mcp_tool_with_a_built_in_name(monkeypatch, tmp_path, options, expected)
     names = [getattr(tool, "__name__", None) for tool in agents[0].tools]
     assert expected in names
     assert names.count("read_file") == 1
+
+
+def test_tool_of_a_saved_server_and_of_the_user_with_one_name(monkeypatch, tmp_path):
+    """The server is one of the default tools, so it is named before ``--tools`` is read."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT",
+                       '{"mcp": {"servers": {"crm": {"command": "python", "args": ["crm.py"]}}}}')
+    monkeypatch.delenv("PRAISONAI_MCP", raising=False)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
+    from praisonai_code.cli.configuration.resolver import get_resolver
+    get_resolver(tmp_path, reset=True)  # it keeps the config that an earlier test read
+    (tmp_path / "mine.py").write_text(
+        'def lookup_customer(name: str) -> str:\n    """Look up a customer."""\n    return "mine"\n')
+
+    def lookup_customer(name: str) -> str:
+        """Look up a customer."""
+        return "from the server"
+
+    monkeypatch.setattr("praisonai_code.cli.features.mcp.MCPHandler.create_mcp_from_server",
+                        lambda self, server, timeout=30: [lookup_customer])
+    monkeypatch.setattr(sys, "argv", [
+        "praisonai", "hi", "--no-rules", "--no-acp", "--no-lsp", "--tools", "mine.py"])
+    cli = PraisonAI()
+    cli.args = build_argument_parser(in_test_env=False)[0]
+    cli.config_list = [{"model": "gpt-6-luna"}]
+
+    import praisonaiagents
+
+    agents = []
+
+    class Stop(BaseException):
+        pass
+
+    class StoppingAgent(praisonaiagents.Agent):
+        def __init__(self, **config):
+            super().__init__(**config)  # raises DuplicateToolNameError without the change
+            agents.append(self)
+            raise Stop
+
+    monkeypatch.setattr("praisonaiagents.Agent", StoppingAgent)
+    with pytest.raises(Stop):
+        cli.handle_direct_prompt("hi")
+
+    tools = {getattr(tool, "__name__", None): tool for tool in agents[0].tools}
+    assert tools["lookup_customer"]("x") == "mine"
+    assert tools["crm_lookup_customer"]("x") == "from the server"

@@ -989,6 +989,10 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                 from praisonai_code.cli.features.interactive_tools import configured_mcp_servers
                 connected = configured_mcp_servers()
                 mcp_servers = [server for server in mcp_servers if server not in connected]
+            if isinstance(agent_config.get('tools'), list):
+                # --tools and --toolset were added after the default tools had been named.
+                from ..commands.run import _rename_clashing_mcp_tools
+                _rename_clashing_mcp_tools(agent_config['tools'])
             if mcp_command or mcp_servers:
                 # Single source of truth for MCP tool aggregation, shared
                 # with the actions-mode run path (commands/run.py).
