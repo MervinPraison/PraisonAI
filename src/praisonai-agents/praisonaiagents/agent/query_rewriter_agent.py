@@ -325,16 +325,29 @@ Improved version:"""
         except json.JSONDecodeError:
             pass
         
-        # Try to extract JSON array from text
-        import re
-        match = re.search(r'\[.*?\]', text, re.DOTALL)
-        if match:
-            try:
-                result = json.loads(match.group())
-                if isinstance(result, list):
-                    return [str(item) for item in result]
-            except json.JSONDecodeError:
-                pass
+        # Try to extract a JSON array of queries from prose or a Markdown
+        # fence. Decode from each "[" so a "]" inside a query stays intact.
+        # Require at least one string to distinguish queries from incidental
+        # numeric lists, then coerce mixed entries as with a bare JSON array.
+        decoder = json.JSONDecoder()
+        empty_array = False
+        start = text.find('[')
+        while start != -1:
+            prev = text[start - 1] if start else ''
+            if not (prev.isalnum() or prev == '_'):
+                try:
+                    result, _ = decoder.raw_decode(text, start)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    if result == []:
+                        empty_array = True
+                    elif (isinstance(result, list)
+                            and any(isinstance(item, str) for item in result)):
+                        return [str(item) for item in result]
+            start = text.find('[', start + 1)
+        if empty_array:
+            return []
         
         # Fallback: split by newlines and clean up
         lines = [line.strip() for line in text.split('\n') if line.strip()]

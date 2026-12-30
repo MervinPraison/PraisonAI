@@ -88,6 +88,13 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         if 'tasks' in agent_config and agent_config['tasks']:
             first_task = list(agent_config['tasks'].values())[0]
             task = first_task.get('description', '')
+            task_tools = first_task.get('tools')
+            if task and task_tools:
+                # Only the fallback task selected here contributes its tools.
+                agent_tools = list(agent_config.get('tools') or [])
+                agent_config['tools'] = agent_tools + [
+                    name for name in task_tools if name not in agent_tools
+                ]
     
     agent_config['task'] = task
     if config.get('permissions') is not None:
@@ -105,13 +112,18 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     # Set defaults for schedule if not provided. ``every`` is accepted as an
     # alias for ``interval`` so the terser scheduler-block form validates too.
     cron_expr = schedule_section.get('cron')
-    schedule_config = {
-        'interval': schedule_section.get(
-            'interval',
-            schedule_section.get(
-                'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
-            ),
+    interval = schedule_section.get(
+        'interval',
+        schedule_section.get(
+            'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
         ),
+    )
+    # YAML reads ``interval: 3600`` as an int; the schedule parsers expect
+    # the string form of raw seconds ("3600").
+    if isinstance(interval, int) and not isinstance(interval, bool):
+        interval = str(interval)
+    schedule_config = {
+        'interval': interval,
         'tz': schedule_section.get('tz', schedule_section.get('timezone')),
         'max_retries': schedule_section.get('max_retries', 3),
         'run_immediately': schedule_section.get('run_immediately', False),
@@ -195,7 +207,8 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     # resolves its tools identically to running the same file directly, instead
     # of silently dropping everything but a hardcoded name.
     tools = []
-    if agent_config.get('tools'):
+    tool_names = list(agent_config.get('tools') or [])
+    if tool_names:
         try:
             from praisonai.tool_resolver import _get_default_resolver
         except ImportError:
@@ -209,7 +222,11 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
                 resolved = resolver.resolve_all_from_yaml(
                     {"roles": {name: agent_config}}
                 )
-                tools = list(resolved.values())
+                # resolve_all_from_yaml also returns every local tool it
+                # discovered; keep only the ones this agent and the task it
+                # runs list, as `praisonai run` does.
+                from ..framework_adapters._config_builder import _resolve_tools
+                tools = _resolve_tools(tool_names, resolved)
             except Exception as e:
                 logger.warning(f"Tool resolution failed for scheduled agent: {e}")
         else:
@@ -266,16 +283,21 @@ def validate_schedule_config(schedule_config: Dict[str, Any]) -> None:
     valid_intervals = ['hourly', 'daily']
     
     if interval not in valid_intervals:
-        if interval.startswith('cron:'):
+        if isinstance(interval, str) and interval.startswith('cron:'):
             if not interval[len('cron:'):].strip():
                 raise ValueError("Cron expression must not be empty")
         # Check if it's a custom format (*/Nm, */Nh, */Ns, or plain number)
-        elif not (interval.startswith('*/') or interval.isdigit()):
+        elif not (isinstance(interval, str) and (interval.startswith('*/') or interval.isdigit())):
             raise ValueError(
                 f"Invalid interval format: {interval}. "
                 f"Use 'hourly', 'daily', 'cron:0 8 * * *', '*/30m', "
                 f"'*/6h', or seconds as number"
             )
+        else:
+            from .shared import ScheduleParser
+
+            if ScheduleParser.parse(interval) <= 0:
+                raise ValueError("Schedule interval must be at least 1 second")
 
     tz = schedule_config.get('tz')
     if tz:

@@ -171,28 +171,50 @@ class ContextComposer:
         """Truncate tool output if too large."""
         if msg.get("role") != "tool" and not msg.get("tool_call_id"):
             return msg
-        
+
         content = msg.get("content", "")
         if not isinstance(content, str):
             return msg
-        
+
+        budget = max(0, self.max_tool_output_tokens)
         tokens = estimate_tokens_heuristic(content)
-        if tokens <= self.max_tool_output_tokens:
+        if tokens <= budget:
             return msg
-        
-        # Truncate to max tokens (rough: 4 chars per token)
-        max_chars = self.max_tool_output_tokens * 4
-        # Use smart truncation format that judge recognizes as OK
-        tail_chars = min(max_chars // 5, 1000)  # Keep ~20% or 1000 chars from end
-        head = content[:max_chars - tail_chars]
-        tail = content[-tail_chars:] if tail_chars > 0 else ""
-        truncated = f"{head}\n...[{len(content):,} chars, showing first/last portions]...\n{tail}"
-        
+
+        if budget == 0:
+            truncated = ""
+        else:
+            truncated = self._fit_tool_output(content, budget)
+
         result = msg.copy()
         result["content"] = truncated
         result["_truncated"] = True
         return result
-    
+
+    @staticmethod
+    def _fit_tool_output(content: str, budget: int) -> str:
+        """Fit head, truncation marker, and tail within ``budget`` heuristic tokens."""
+        if budget <= 0:
+            return ""
+        full = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+        for marker in (full, "..."):
+            if estimate_tokens_heuristic(marker) > budget:
+                continue
+            low, high = 0, len(content) - 1
+            best = marker
+            while low <= high:
+                keep = (low + high) // 2
+                tail = min(1000, max(1, keep // 5)) if keep >= 2 else 0
+                candidate = content[:keep - tail] + marker + (content[-tail:] if tail else "")
+                if estimate_tokens_heuristic(candidate) <= budget:
+                    best = candidate
+                    low = keep + 1
+                else:
+                    high = keep - 1
+            if high >= 2 or marker == "...":
+                return best
+        return ""
+
     def _apply_sliding_window(
         self,
         history: List[Dict[str, Any]],

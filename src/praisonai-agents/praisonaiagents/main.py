@@ -326,7 +326,12 @@ def _safe_console_print(console, *renderables, **kwargs):
             # redirected file), not the process-wide sys.stdout.
             print(plain, file=stream if stream is not None else None)
 
-def display_interaction(message, response, markdown=True, generation_time=None, console=None, agent_name=None, agent_role=None, agent_tools=None, task_name=None, task_description=None, task_id=None, metrics=None):
+def display_interaction(
+    message, response, markdown=True, generation_time=None, console=None,
+    agent_name=None, agent_role=None, agent_tools=None, task_name=None,
+    task_description=None, task_id=None, metrics=None, *, _callback_response=None,
+    _display_prefix=None, _intermediate=False,
+):
     """Synchronous version of display_interaction.
     
     Displays the task/message and response in clean panels with semantic colors
@@ -344,17 +349,19 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
         message = text_content
 
     message = _clean_display_content(str(message))
+    if _display_prefix and _callback_response is None:
+        _callback_response = _clean_display_content(f"{_display_prefix}\n\n{response}")
     response = _clean_display_content(str(response))
 
     # Skip display if response is empty (common with Gemini tool calls)
     if not response or not response.strip():
         return
 
-    # Execute synchronous callbacks
+    # Status output can skip intermediate panels without hiding them from callbacks.
     execute_sync_callback(
         'interaction',
         message=message,
-        response=response,
+        response=response if _callback_response is None else _callback_response,
         markdown=markdown,
         generation_time=generation_time,
         agent_name=agent_name,
@@ -363,7 +370,8 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
         task_name=task_name,
         task_description=task_description,
         task_id=task_id,
-        metrics=metrics
+        metrics=metrics,
+        **({"_intermediate": True} if _intermediate else {}),
     )
 
     # Build response title with time
@@ -386,6 +394,11 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
         if model:
             metrics_line += f" · {model}"
         response_content = response + metrics_line
+
+    # Limit reasoning separately so it cannot use the answer's display budget.
+    if _display_prefix:
+        prefix = _clean_display_content(str(_display_prefix))
+        response_content = f"{prefix}\n\n{response_content}"
 
     message = _shown_task(task_description, message)
     # Task is inline (less visual weight), Response keeps panel (it's the main content)

@@ -197,3 +197,36 @@ def test_autonomy_budget_error_keeps_budget_exhausted(calls):
     result = asyncio.run(_agent(execution=ExecutionConfig(max_budget=0.001),
                                 autonomy={"max_budget_usd": 0.001}).run_autonomous_async("go", max_iterations=3))
     assert result.completion_reason == "budget_exhausted"
+
+
+@pytest.mark.parametrize("run", [
+    lambda a: a.chat("hi"),
+    lambda a: asyncio.run(a.achat("hi")),
+], ids=["chat", "achat"])
+def test_responses_route_counts_cached_input_at_the_cache_rate(monkeypatch, run):
+    """A budget above the real price must not stop a call whose input came from the cache."""
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def fake(**k):
+        return ResponsesAPIResponse(
+            id="resp_1", created_at=0, model="gpt-4o", object="response", status="completed",
+            parallel_tool_calls=True, tool_choice="auto", tools=[],
+            output=[{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+            usage={"input_tokens": 1_000_000, "input_tokens_details": {"cached_tokens": 900_000},
+                   "output_tokens": 10_000, "output_tokens_details": {"reasoning_tokens": 0},
+                   "total_tokens": 1_010_000},
+        )
+
+    async def afake(**k):
+        return fake(**k)
+
+    monkeypatch.setattr(_litellm(), "responses", fake)
+    monkeypatch.setattr(_litellm(), "aresponses", afake)
+    agent = Agent(name="p", instructions="x", llm="openai/gpt-4o", output="silent",
+                  execution=ExecutionConfig(max_budget=2.0))
+    assert run(agent) == "ok"
+    # 100k @ 2.50 + 900k @ 1.25 + 10k @ 10.00; at the full input rate it would be 2.60
+    assert agent.total_cost == pytest.approx(1.475)

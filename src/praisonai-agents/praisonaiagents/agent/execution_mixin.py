@@ -21,7 +21,7 @@ from uuid import uuid4
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import approver_edits_scope
+from .tool_execution import _answer_scope, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn
 from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -2180,18 +2180,18 @@ Write the complete compiled report:"""
         except BaseException as e:  # cancellation and other escapes still close the trace
             _duration_ms = (time.time() - _tool_start_time) * 1000
             _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
-            if _stream_active and isinstance(e, asyncio.CancelledError):
+            if _stream_active:
                 try:
                     await _stream_emitter.emit_async(self._tool_stream_event(
                         StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
-                        duration_ms=_duration_ms,
+                        duration_ms=_duration_ms, error="Tool execution failed",
                     ))
                 except asyncio.CancelledError:
                     # A second cancellation during notification must not replace the original.
                     logger.debug("Tool stream end delivery was cancelled")
             raise
         if _trace_emitter.enabled:
-            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)
+            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result is not None else None, _duration_ms)
         if _stream_active:
             await _stream_emitter.emit_async(self._tool_stream_event(
                 StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
@@ -2590,7 +2590,7 @@ Write the complete compiled report:"""
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)
 
                 from ..approval import get_approval_registry
-                _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+                _approval_scope = _answer_scope(self, function_name)
 
                 from ..tools.path_safety import read_filter_scope
                 _filter_for = getattr(self, "_read_filter_for", None)

@@ -667,8 +667,6 @@ def _run_typer(argv):
         print("Error: Unable to display help due to terminal encoding limitations.", file=sys.stderr)
         print("Try setting: $env:PYTHONIOENCODING='utf-8' (PowerShell) or set PYTHONIOENCODING=utf-8 (cmd)", file=sys.stderr)
         sys.exit(0)
-    except SystemExit as e:
-        sys.exit(e.code if isinstance(e.code, int) else 0)
     finally:
         sys.argv = original
 
@@ -689,8 +687,6 @@ def _run_legacy(argv):
         result = praison.main()
         code = 0 if result is None else (1 if result is False else 0)
         sys.exit(code)
-    except SystemExit as e:
-        sys.exit(e.code if isinstance(e.code, int) else 0)
     finally:
         sys.argv = original
 
@@ -733,10 +729,10 @@ def main():
         return
 
     # 2. Help flags → always Typer (global help or command help)
-    #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
-    #    print their own help.
+    #    ``migrate`` and the capability verbs (``videos``, ``audio`` ...) are not
+    #    Typer commands and print their own help.
     if "--help" in argv or "-h" in argv:
-        if _is_capability_command(argv):
+        if argv[0] == "migrate" or _is_capability_command(argv):
             _run_legacy(argv)
         else:
             _run_typer(argv)

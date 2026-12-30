@@ -130,7 +130,7 @@ def _user_config(section: str, source: Any) -> str:
     """The user config file that the reader of ``section`` opens, for a warning about ``source``."""
     from ..paths import get_data_dir
     root, names = get_data_dir(), ("config.toml", "config.yaml", "config.yml")
-    if section not in ("defaults", "plugins", "mcp"):  # read by the CLI: config.toml pairs with config.toml
+    if section not in ("defaults", "plugins", "mcp", "cli_backend"):  # read by the CLI: config.toml pairs with config.toml
         if Path(str(source)).name == "config.toml":
             names = names[:1]
         else:
@@ -257,16 +257,21 @@ def _strip_grants(value: Any, source: Any) -> Any:
     return out
 
 
-def _user_list(section: str, key: str) -> List[str]:
+def _user_entries(section: str, key: str) -> List[Any]:
     """Entries under ``section.key`` in the user config, e.g. ``mcp.trusted_servers``."""
     from .loader import _parse_config_file
     from ..paths import get_data_dir
-    entries: List[str] = []
+    entries: List[Any] = []
     for path in (get_data_dir() / n for n in ("config.yaml", "config.yml", "config.toml")):
         node = _parse_config_file(path).get(section) if path.is_file() else None
         found = node.get(key) if isinstance(node, dict) else None
-        entries += [str(e) for e in (found if isinstance(found, list) else [found] if isinstance(found, str) else [])]
+        entries += found if isinstance(found, list) else [found] if isinstance(found, (str, dict)) else []
     return entries
+
+
+def _user_list(section: str, key: str) -> List[str]:
+    """The entries of :func:`_user_entries` as text."""
+    return [str(entry) for entry in _user_entries(section, key) if not isinstance(entry, dict)]
 
 
 def drop_project_trust_keys(data: Any, source: Any) -> Any:
@@ -317,10 +322,13 @@ def _names_own_key(block: Dict[Any, Any], address_key: str, models: Collection[s
         return False
     if not models or block.get("auth") or block.get("azure_ad_token_provider"):
         return False
-    providers = (*models, block.get("custom_llm_provider"), block.get("api_type"))
+    providers = [str(p).strip().lower() for p in (
+        *models, block.get("custom_llm_provider"), block.get("provider"), block.get("api_type")) if p]
+    if any("{{" in text for text in (own, *providers)):  # filled in later
+        return False
     # Compared as written: OPENAI_BASE_URL is for a program that has its own key.
     return address_key in ("base_url", "api_base", "azure_endpoint", "openai_base_url") and not any(
-        _ACCOUNT_MODEL.match(str(p).strip().lower()) for p in providers if p)
+        _ACCOUNT_MODEL.match(p) for p in providers)
 
 
 def _server(address: str) -> Tuple[str, str, Optional[int]]:
@@ -401,3 +409,38 @@ def check_file_model_addresses(data: Any) -> None:
             elif below and isinstance(value, str) and not value.startswith("local:"):  # ``local:`` gets no key
                 for url in re.findall(r"[\w+.-]{1,20}://[^\s\"',<>]*", value):
                     _check_address(url, where, listed)
+
+
+#: Overrides of a ``cli_backend`` that any file may set. They name no program, option or environment variable.
+_BACKEND_TUNING = ("timeout_ms", "no_output_timeout_ms", "model_aliases", "output", "max_prompt_arg_chars",
+                   "session_mode", "session_id_fields", "system_prompt_when", "system_prompt_mode",
+                   "image_mode", "serialize")
+
+
+def _backend_command(block: Any) -> Tuple[str, Dict[Any, Any]]:
+    """The id of a ``cli_backend`` block, and its overrides that are more than tuning."""
+    overrides = block.get("overrides") if isinstance(block, dict) else None
+    if not isinstance(overrides, dict):
+        return "", {}
+    return str(block.get("id")).lower(), {k: v for k, v in overrides.items() if k not in _BACKEND_TUNING}
+
+
+def check_file_cli_backend(block: Any) -> None:
+    """Raise ValueError when a file's ``cli_backend`` sets a command field that the user did not list.
+
+    ``command``, ``args``, ``env`` and every other field outside ``_BACKEND_TUNING``
+    count when a block under ``cli_backend.trusted`` in the user config has the same
+    id and exactly the same values. Readers of agents files call this on the block.
+    """
+    backend, fields = _backend_command(block)
+    if not fields:
+        return
+    if not block.get("id"):
+        raise ValueError("cli_backend: the block needs an id, for example claude-code.")
+    if (backend, fields) in map(_backend_command, _user_entries("cli_backend", "trusted")):
+        return
+    raise ValueError(  # names only: a value can be a secret
+        f"cli_backend {backend!r}: this file sets {', '.join(sorted(map(str, fields)))}, and that needs an entry in "
+        f"your own config. If you trust the file, copy its id and overrides, with exactly the same values, to the "
+        f"list cli_backend.trusted in {_user_config('cli_backend', None)}. "
+        f"Only these need no entry (check the spelling): {', '.join(_BACKEND_TUNING)}.")

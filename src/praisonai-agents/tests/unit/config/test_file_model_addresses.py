@@ -171,6 +171,9 @@ def test_every_place_of_an_address_is_read(trust_hosts, data):
     {"model": "m", "api_key": "k", "azure_ad_token_provider": "x"},
     {"model": "m", "custom_llm_provider": "watsonx", "api_key": "k"},
     {"model": "m", "api_type": "watsonx", "api_key": "k"},
+    {"model": "m", "provider": "watsonx", "api_key": "k"},
+    {"model": "m", "api_key": "{{key}}"},
+    {"model": "{{model}}", "api_key": "k"},
     *({"model": name, "api_key": "k"} for name in (
         "medlm-large", "text-unicorn", "deep-research-pro", "sagemaker/x", "gigachat/x", "microsoft_365_copilot/x",
         "google/x", "oci/x", "sap/x", "gdc/x", "github_copilot/x", "chatgpt/x", " Vertex_AI/x", "multimodalembedding",

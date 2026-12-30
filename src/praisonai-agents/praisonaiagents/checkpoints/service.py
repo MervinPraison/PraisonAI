@@ -941,22 +941,30 @@ class CheckpointService:
                 except RuntimeError:
                     from_id = await self._run_git("rev-parse", "HEAD")
             
-            # Build diff command
-            if to_id:
-                diff_output = await self._run_git(
-                    "diff", "--stat", "--numstat", from_id, to_id
+            # Line counts come from --numstat; whether a file was added or
+            # deleted comes from --name-status (a file that only gained lines
+            # is still "modified"). Renames are split into delete + add so both
+            # commands report the same paths.
+            async def run_diffs(*range_args: str):
+                counts = await self._run_git(
+                    "diff", "--numstat", "--no-renames", "-z", *range_args
                 )
+                statuses = await self._run_git(
+                    "diff", "--name-status", "--no-renames", "-z", *range_args
+                )
+                return counts, statuses
+
+            if to_id:
+                diff_output, status_output = await run_diffs(from_id, to_id)
             else:
                 # Diff against working directory; staging mutates the index so
                 # it must not interleave with save()/restore().
                 async with self._get_op_lock():
                     await self._run_git("add", "-A")  # Stage to include untracked
-                    diff_output = await self._run_git(
-                        "diff", "--stat", "--numstat", "--cached", from_id
-                    )
+                    diff_output, status_output = await run_diffs("--cached", from_id)
             
             # Parse diff output
-            files = self._parse_diff_output(diff_output)
+            files = self._parse_diff_output(diff_output, status_output)
             
             return CheckpointDiff(
                 from_checkpoint=from_id[:8] if from_id else "",
@@ -968,28 +976,31 @@ class CheckpointService:
             logger.error(f"Failed to get diff: {e}")
             return CheckpointDiff(from_checkpoint="", to_checkpoint="", files=[])
     
-    def _parse_diff_output(self, output: str) -> List[FileDiff]:
-        """Parse git diff --numstat output."""
+    def _parse_diff_output(self, output: str, status_output: str = "") -> List[FileDiff]:
+        """Parse ``git diff --numstat -z`` output.
+
+        ``status_output`` is ``git diff --name-status -z`` for the same range;
+        it decides each file's status. Files it does not list are "modified".
+        """
+        status_fields = status_output.split("\0")
+        statuses = {
+            path: {"A": "added", "D": "deleted"}.get(code[:1], "modified")
+            for code, path in zip(status_fields[::2], status_fields[1::2])
+        }
+
         files = []
 
-        for line in output.strip().split("\n"):
+        for line in output.split("\0"):
             if not line or "\t" not in line:
                 continue
 
-            parts = line.split("\t")
+            parts = line.split("\t", 2)
             if len(parts) >= 3:
                 try:
                     additions = int(parts[0]) if parts[0] != "-" else 0
                     deletions = int(parts[1]) if parts[1] != "-" else 0
                     path = parts[2]
-
-                    # Determine status
-                    if additions > 0 and deletions == 0:
-                        status = "added"
-                    elif additions == 0 and deletions > 0:
-                        status = "deleted"
-                    else:
-                        status = "modified"
+                    status = statuses.get(path, "modified")
 
                     files.append(FileDiff(
                         path=path,

@@ -208,6 +208,12 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
     "handoff_chain", default=None
 )
 
+# ``(source, target)`` of each running handoff, one for each name in the chain (None if not given).
+# The approval backend of the source answers for a target that has none of its own.
+_handoff_sources_var: "contextvars.ContextVar[tuple[tuple, ...]]" = contextvars.ContextVar(
+    "handoff_sources", default=()
+)
+
 # Targets (by id) already running a sync handoff in this context.
 _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
     "handoff_targets", default={}
@@ -272,8 +278,8 @@ def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
             kept.append(msg)
     return kept
 
-def _push_handoff(agent_name: str) -> None:
-    """Push agent to handoff chain.
+def _push_handoff(agent_name: str, source: Optional['Agent'] = None, target: Optional['Agent'] = None) -> None:
+    """Push agent to handoff chain, and ``source``, the agent itself, with its ``target`` to the sources.
 
     Uses copy-on-write so a push made inside a child task does not leak back
     into the parent task's chain once the child completes.
@@ -281,17 +287,20 @@ def _push_handoff(agent_name: str) -> None:
     chain = list(_get_handoff_chain())
     chain.append(agent_name)
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set((*_handoff_sources_var.get(), (source, target)))
 
 def _pop_handoff() -> Optional[str]:
     """Pop agent from handoff chain."""
     chain = list(_get_handoff_chain())
     popped = chain.pop() if chain else None
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set(_handoff_sources_var.get()[:-1])
     return popped
 
 def _clear_handoff_chain() -> None:
     """Clear the handoff chain."""
     _handoff_chain_var.set([])
+    _handoff_sources_var.set(())
 
 
 # Serializes lazy creation of each target agent's ``_handoff_seed_lock`` so two
@@ -551,24 +560,38 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
                 raise _HandoffDeadlineExpired from err
             raise
 
-    task = asyncio.ensure_future(run)
-    try:
-        done, _ = await asyncio.wait((task,), timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
-        raise
-    if task in done:
-        return task.result()
+    # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
+    from ..hooks.middleware import _keep_changes
+    before, after = contextvars.copy_context(), []
 
-    task.cancel()
-    await asyncio.wait((task,))
-    if task.cancelled():
-        raise _HandoffDeadlineExpired
+    async def keep_context():
+        try:
+            return await run
+        finally:
+            after.append(contextvars.copy_context())
+
+    task = asyncio.ensure_future(keep_context())
     try:
-        return task.result()
-    except asyncio.TimeoutError as err:
-        raise _HandoffDeadlineExpired from err
+        try:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
+            raise
+        if task in done:
+            return task.result()
+
+        task.cancel()
+        await asyncio.wait((task,))
+        if task.cancelled():
+            raise _HandoffDeadlineExpired
+        try:
+            return task.result()
+        except asyncio.TimeoutError as err:
+            raise _HandoffDeadlineExpired from err
+    finally:
+        if after:
+            _keep_changes(after[0], before)
 
 
 def _remaining(deadline: Optional[float]) -> Optional[float]:
@@ -1270,7 +1293,7 @@ class Handoff:
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=prompt)
             
@@ -1382,7 +1405,7 @@ class Handoff:
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=prompt)
                 
@@ -1500,7 +1523,7 @@ class Handoff:
                 self._check_safety(source_agent)
                 
                 # Track handoff chain
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 
@@ -2123,7 +2146,7 @@ class TypedHandoff(Handoff, Generic[T]):
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=None)
             
@@ -2243,7 +2266,7 @@ class TypedHandoff(Handoff, Generic[T]):
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 

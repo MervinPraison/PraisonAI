@@ -3926,6 +3926,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                         break
             if task is None or getattr(task, "_synthetic_manager_task", False) is True:
                 continue
+            if state.get("status") in ("failed", "in progress"):
+                # Not finished: the resumed run starts this task again, with all its retries.
+                state = {**state, "status": "not started", "result": None, "retry_count": 0}
             task.status = state.get("status") or getattr(task, "status", "not started")
             if task.status == "failed" and self.process == "workflow":
                 task.status = "not started"  # a failed branch would block the task after the branches
@@ -3937,6 +3940,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 # string would raise AttributeError there, so rebuild a minimal
                 # TaskOutput carrying the text instead.
                 task.result = self._result_from_serialised(task, state["result"])
+            elif "result" in state:
+                task.result = None
             if state.get("retry_count") is not None:
                 task.retry_count = state["retry_count"]
             if state.get("variables"):

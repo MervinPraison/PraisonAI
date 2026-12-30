@@ -62,7 +62,7 @@ def _start_interactive_mode(self, args):
         # the conversation is also the one used for workspace binding below —
         # resolving it once avoids a second, independent last-session lookup that
         # could race a concurrent CLI process and bind tools to a different dir.
-        from .session import get_session_store
+        from ..session import get_session_store
         session_store = get_session_store()
 
         resume_session_id = getattr(args, 'resume_session', None)
@@ -702,10 +702,7 @@ def _bind_resume_workspace(args, console=None, session=None):
         return
     if session is None:
         try:
-            try:
-                from .session import get_session_store
-            except ImportError:
-                from praisonai.cli.session import get_session_store
+            from ..session import get_session_store
             store = get_session_store()
             if resume_session_id == 'last':
                 session = store.get_last_session()

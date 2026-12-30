@@ -1007,10 +1007,9 @@ class GatewayClient:
         re-implement (Issue #5324).
 
         Args:
-            snapshot: Optional initial snapshot (``{"messages": [...],
-                "cursor": N}``) to seed the projection before folding live
-                events. When omitted, the view starts empty and builds up from
-                the stream.
+            snapshot: Optional initial snapshot with messages and its
+                transport ``event_cursor`` (or ``cursor``) to seed the
+                projection. When omitted, the view starts empty.
             max_tracked_runs: Cap on tracked finished runs (LRU) for
                 long-lived sessions; active streams are never evicted.
 
