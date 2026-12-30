@@ -653,7 +653,11 @@ class ChunkedEvaluator:
         # a blank label, but it must not consume the next score field.
         lines = response_text.splitlines()
         for i, line in enumerate(lines):
-            field = re.match(r"^[\t >*_#`-]*SCORE[\t *_`]*:[\t *_`]*(.*)", line)
+            field = re.match(
+                r"^[\t >*_#`-]*(?:[0-9]+[.)][\t ]+[\t >*_#`-]*)?"
+                r"SCORE[\t *_`]*:[\t *_`]*(.*)",
+                line,
+            )
             if not field:
                 continue
             value = field.group(1)

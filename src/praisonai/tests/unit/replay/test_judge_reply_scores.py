@@ -105,6 +105,8 @@ def test_an_older_sdk_reads_plain_finite_numbers_only(value, tmp_path, monkeypat
     ("SCORE: N/A for 3 parts\nSCORE: 8", 8.0), ("I give it 7", 7.0), ("No idea", 5.0),
     ("REASONING: Evaluated 3 parts\nSCORE:\nSCORE: 8", 8.0),
     ("**SCORE**: 45/100", 4.5),
+    ("1. **SCORE:** 8", 8.0), ("2) SCORE: 45/100", 4.5),
+    ("> 3. SCORE:\n8.5", 8.5),
 ])
 def test_chunked_evaluator_score(reply, expected):
     with patch("praisonai.replay.judge._complete", return_value=reply):
