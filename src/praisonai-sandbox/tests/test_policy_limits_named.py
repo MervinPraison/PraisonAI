@@ -94,7 +94,7 @@ def _options(argv):
 def test_docker_gives_no_extra_rights(monkeypatch, tmp_path):
     for argv in _docker_commands(monkeypatch, tmp_path):
         options = " ".join(_options(argv))
-        assert "--cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt no-new-privileges" in options
+        assert "--cap-drop=ALL --cap-add=DAC_OVERRIDE --cap-add=FOWNER --cap-add=CHOWN --security-opt no-new-privileges" in options
         assert "--read-only" not in options
 
 

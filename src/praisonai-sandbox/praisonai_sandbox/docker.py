@@ -170,14 +170,16 @@ class DockerSandbox:
     def _privilege_args(self) -> List[str]:
         """No extra rights for the container's root user, and none gained later.
 
-        DAC_OVERRIDE stays: the mounted sandbox directory belongs to the host
-        user, and root in the container must read and write it. An image that
+        Three stay, because the mounted sandbox directory belongs to the host
+        user: root in the container must read and write its files (DAC_OVERRIDE),
+        ``chmod`` them (FOWNER) and unpack archives there (CHOWN). An image that
         needs more (``apt-get install``, switching users) can ask for Docker's
         usual rights with ``SandboxConfig(metadata={"docker_privileges": "default"})``.
         """
         if self.config.metadata.get("docker_privileges") == "default":
             return []
-        return ["--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--security-opt", "no-new-privileges"]
+        return ["--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--cap-add=CHOWN",
+                "--security-opt", "no-new-privileges"]
 
     def _mount_args(self) -> List[str]:
         """The shared sandbox directory; read-only, as all else, without file writes.

@@ -59,6 +59,7 @@ def require_remote_enforceable(backend: str, config) -> None:
     require_enforceable(
         backend, remote_problems(getattr(config, "security_policy", None)),
         "The code runs on the remote machine, where the policy is not applied. "
-        "Limit that machine itself, use a backend that applies the policy "
-        "(sandbox_type='docker' or 'sandlock'), or loosen these fields to accept it "
+        "Limit that machine itself, use a backend on this computer that applies them "
+        "(sandbox_type='docker' for the network, file writes, commands and paths, "
+        "'subprocess' for commands, paths and imports), or loosen these fields to accept it "
         "(SecurityPolicy.permissive() sets none of them).")
