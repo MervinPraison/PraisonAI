@@ -918,6 +918,9 @@ def test_named_agent_run_prints_only_events_on_stdout(ndjson_run, monkeypatch, m
     result = ndjson_run("--agent", "researcher", "--output", mode)
     assert result.exit_code == 0, result.output
     assert "noise" in result.stderr
-    events = [json.loads(line)["event"] for line in result.stdout.splitlines()]
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    events = [frame["event"] for frame in frames]
+    assert events[:2] == ["start", "run.start"]
+    assert frames[1]["data"]["target"] == "hi"
     assert "agent.message" in events
     assert "run.result" in events

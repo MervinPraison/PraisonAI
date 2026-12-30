@@ -2369,6 +2369,9 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
+        if output.mode == OutputMode.STREAM_JSON:
+            _emit_run_start(output, run_label or agent, model or custom_agent_model, framework)
+
         # Run with custom agent. Invocation-level permission flags override
         # its definition.
         _run_custom_agent(
@@ -2493,7 +2496,6 @@ def run_main(
     # neutral TEXT controller is upgraded, so an explicit global
     # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
     # switch in ``_run_yaml_with_output``.
-    from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
         and not (agent or command)
@@ -2502,16 +2504,7 @@ def run_main(
     if _frame_start_as_ndjson:
         output.mode = OutputMode.STREAM_JSON
     try:
-        # Emit start event
-        output.emit_start(
-            message=f"Starting run: {run_label[:50]}..." if len(run_label) > 50 else f"Starting run: {run_label}",
-            data={
-                "schema_version": SCHEMA_VERSION,
-                "target": run_label,
-                "model": model,
-                "framework": framework,
-            }
-        )
+        _emit_run_start(output, run_label, model, framework)
     finally:
         if _frame_start_as_ndjson:
             output.mode = OutputMode.TEXT
@@ -2717,6 +2710,21 @@ def _print_effective_config(output, output_mode: Optional[str], target, **option
 def _yaml_json_stdout(output_mode, output):
     return output_mode == "json" and output.mode not in (
         OutputMode.QUIET, OutputMode.STREAM_JSON,
+    )
+
+
+def _emit_run_start(output, target, model, framework):
+    from ..output.event_bridge import SCHEMA_VERSION
+
+    label = f"{target[:50]}..." if len(target) > 50 else target
+    output.emit_start(
+        message=f"Starting run: {label}",
+        data={
+            "schema_version": SCHEMA_VERSION,
+            "target": target,
+            "model": model,
+            "framework": framework,
+        },
     )
 
 
