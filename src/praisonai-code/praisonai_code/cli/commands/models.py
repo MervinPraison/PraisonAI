@@ -128,7 +128,7 @@ def list_models(
             {"provider": "OpenAI", "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-4o", "gpt-4o-mini"]},
             {"provider": "Anthropic", "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]},
             {"provider": "Google", "models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"]},
-            {"provider": "Groq", "models": ["llama-3.3-70b-versatile", "mixtral-8x7b-32768"]},
+            {"provider": "Groq", "models": ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]},
         ]
         
         if json_output:
