@@ -488,7 +488,7 @@ class CSVTestRunner:
                 judge_score = judge_result.get("score")
                 judge_passed = judge_result.get("passed")
                 judge_reasoning = judge_result.get("reasoning", "")
-                assertions["judge"] = judge_passed if judge_passed is not None else True
+                assertions["judge"] = bool(judge_passed)  # no score is not a pass
                 harness.artifacts.judge_result = judge_result
             
             # Determine overall status
@@ -575,15 +575,16 @@ REASONING: [Your detailed reasoning]
 
 Be strict but fair. A score of 7+ means the response adequately meets the rubric criteria.""",
                 llm=model,
-                verbose=False,
             )
             
             # Get evaluation
             eval_response = judge_agent.chat("Please evaluate the response based on the rubric.")
             
             # Parse score from response
-            score = self._parse_judge_score(eval_response)
-            passed = score >= threshold if score is not None else None
+            score = self._parse_judge_score(eval_response or "")
+            if score is None:
+                raise ValueError(f"no score in the answer of the judge: {eval_response!r}")
+            passed = score >= threshold
             
             return {
                 "score": score,
@@ -606,26 +607,41 @@ Be strict but fair. A score of 7+ means the response adequately meets the rubric
         """Parse score from judge response."""
         import re
         
-        # Try to find "SCORE: X" pattern
-        match = re.search(r"SCORE:\s*(\d+(?:\.\d+)?)", response, re.IGNORECASE)
-        if match:
-            try:
-                return float(match.group(1))
-            except ValueError:
-                pass
-        
-        # Try to find standalone number at start
-        match = re.search(r"^(\d+(?:\.\d+)?)", response.strip())
-        if match:
-            try:
-                score = float(match.group(1))
-                if 1 <= score <= 10:
-                    return score
-            except ValueError:
-                pass
-        
-        return None
-    
+        emphasis = r"(?:\*{1,2}|_{1,2})"
+        label = re.compile(
+            rf"^ {{0,3}}{emphasis}?SCORE{emphasis}?:(?:{emphasis}(?=[ \t]))?[ \t]*",
+            re.IGNORECASE,
+        )
+
+        # Only a standalone field outside a Markdown code block is a verdict.
+        fields = []
+        fence = None
+        for line in response.splitlines():
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+            if marker:
+                delimiter, suffix = marker.groups()
+                if fence is None:
+                    fence = delimiter
+                elif delimiter[0] == fence[0] and len(delimiter) >= len(fence) and not suffix.strip():
+                    fence = None
+                continue
+            if fence is None and (field := label.match(line)):
+                fields.append(line[field.end():])
+        if len(fields) > 1:
+            return None
+
+        # Keep bare numbers as a fallback only when they are the entire reply.
+        value = fields[0] if fields else response
+        match = re.fullmatch(
+            rf"{emphasis}?(\d+(?:\.\d+)?)(?:[ \t]*/[ \t]*10)?{emphasis}?[.,:;!?]?",
+            value.strip(),
+        )
+        if match is None:
+            return None
+
+        score = float(match.group(1))
+        return score if 1 <= score <= 10 else None
+
     def _create_summary(self, total_duration: float) -> TestSummary:
         """Create test summary."""
         summary = TestSummary(

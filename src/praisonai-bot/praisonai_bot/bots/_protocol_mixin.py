@@ -130,6 +130,7 @@ class ChatCommandMixin:
                 route = {
                     "account": getattr(self.config, "account", "default"),
                     "chat_id": msg.channel.channel_id if msg.channel else "",
+                    "chat_type": msg.channel.channel_type if msg.channel else "",
                 }
             getattr(self, session_attr).reset(_user(msg), **route)
             return "Session reset. Send a message to start a new conversation."
@@ -729,6 +730,12 @@ class MessageHookMixin:
             logger.debug("Message dropped: sender is on the channel blocklist")
             result["drop"] = True
             return result
+        # In a gateway a route can give its chats a history of their own. It is
+        # chosen here, because a command such as /new must act on that history.
+        profile_of = getattr(self, "_profile_of", None)
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        if profile_of is not None and session is not None:
+            session.use_profile(profile_of(message))
         if username := getattr(author, 'username', None):
             # Sender -> username, so a config reload can judge runs by ``@name`` entries.
             self.__dict__.setdefault('_usernames', {})[str(author.user_id)] = username

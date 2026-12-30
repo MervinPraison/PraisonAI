@@ -79,7 +79,7 @@ def test_builtin_commands(platform, monkeypatch):
     assert list(bot._command_handlers) == names
 
     def run(name, sender=SimpleNamespace(user_id="u1")):
-        message = SimpleNamespace(sender=sender, channel=SimpleNamespace(channel_id="c1"))
+        message = SimpleNamespace(sender=sender, channel=SimpleNamespace(channel_id="c1", channel_type="group"))
         return asyncio.run(bot._command_handlers[name](message))
 
     assert f"Platform: {platform}" in run("status")
@@ -91,7 +91,7 @@ def test_builtin_commands(platform, monkeypatch):
         user = nobody = "local-operator"
     route = {}
     if platform in ("signal", "whatsapp"):  # a shared group session is reset as a whole
-        route = {"account": "default", "chat_id": "c1"}
+        route = {"account": "default", "chat_id": "c1", "chat_type": "group"}
     assert calls == [("reset", user, route), ("reset", nobody, route)]
     if platform != "linear":
         assert run("stop").startswith("✅ Current task cancelled.")

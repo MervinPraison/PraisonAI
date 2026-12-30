@@ -27,6 +27,7 @@ class MediaEvaluationResult:
     file_path: Optional[str] = None
     file_size: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    error: Optional[str] = None  # why the model call failed, None when it answered
 
 class MediaEvaluator(BaseEvaluator):
     """
@@ -186,6 +187,9 @@ class MediaEvaluator(BaseEvaluator):
                 )
             except Exception as e:
                 logger.warning(f"Transcription failed: {e}")
+                return self._failed_call(
+                    "audio", e, file_path=audio_path, file_size=file_size
+                )
         
         # Basic file validation passed
         return MediaEvaluationResult(
@@ -226,6 +230,7 @@ class MediaEvaluator(BaseEvaluator):
         if self.criteria or self.expected_content:
             try:
                 import litellm
+                from ..llm.openai_client import OpenAIClient
                 
                 eval_prompt = self.criteria or f"Does this image match the description: {self.expected_content}"
                 
@@ -244,7 +249,9 @@ Score from 1-10 and explain your reasoning.
 Format:
 SCORE: [1-10]
 REASONING: [explanation]"""},
-                                    {"type": "image_url", "image_url": {"url": image_url}}
+                                    {"type": "image_url", "image_url": {
+                                        "url": OpenAIClient._normalise_responses_image_url(image_url)
+                                    }}
                                 ]
                             }
                         ],
@@ -264,6 +271,7 @@ REASONING: [explanation]"""},
                 )
             except Exception as e:
                 logger.warning(f"Image evaluation failed: {e}")
+                return self._failed_call("image", e)
         
         # Basic validation - image was generated
         return MediaEvaluationResult(
@@ -370,12 +378,20 @@ REASONING: [explanation]"""
             )
         except Exception as e:
             logger.warning(f"Text evaluation failed: {e}")
-            return MediaEvaluationResult(
-                media_type="text",
-                passed=bool(text),
-                score=5.0,
-                reasoning=f"Evaluation failed: {e}"
-            )
+            return self._failed_call("text", e)
+    
+    @staticmethod
+    def _failed_call(media_type: str, error: Exception, **details: Any) -> MediaEvaluationResult:
+        """Result of a check that could not run: not passed, and the reason."""
+        message = str(error) or type(error).__name__
+        return MediaEvaluationResult(
+            media_type=media_type,
+            passed=False,
+            score=0.0,
+            reasoning=f"Evaluation failed: {message}",
+            error=message,
+            **details,
+        )
     
     def _text_similarity(self, text1: str, text2: str) -> float:
         """Calculate simple text similarity (case-insensitive word overlap)."""

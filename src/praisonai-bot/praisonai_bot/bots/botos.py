@@ -2052,7 +2052,7 @@ class BotOS:
                 agent_kwargs["knowledge"] = agent_cfg["knowledge"]
 
             if "guardrail" in agent_cfg:
-                agent_kwargs["guardrail"] = agent_cfg["guardrail"]
+                agent_kwargs["guardrails"] = agent_cfg["guardrail"]
 
             agent = Agent(**agent_kwargs)
 
