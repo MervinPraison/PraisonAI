@@ -635,3 +635,44 @@ def test_files_with_credentials_are_private(start, tmp_path):
             assert runner.invoke(app, ["config", "--secret-key", key]).exit_code == 0
             assert _mode(config) == 0o600 and key in config.read_text()
             config.chmod(0o644)
+
+
+# -----------------------------------------------------------------------------
+# The first password of a local instance
+# -----------------------------------------------------------------------------
+
+def _start(data_dir, *options):
+    """Start without Docker; return the output and the password in the ``.env`` file."""
+    (data_dir / "langfuse").mkdir(parents=True, exist_ok=True)
+    with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=MagicMock(stdout="")), \
+            patch("requests.get", return_value=MagicMock(status_code=200)):
+        result = runner.invoke(app, ["--data-dir", str(data_dir), *options], env={"COLUMNS": "300"})
+    assert result.exit_code == 0, result.output
+    lines = (data_dir / "langfuse" / ".env").read_text().splitlines()
+    return result.output, next(l.split("=", 1)[1] for l in lines if l.startswith("LANGFUSE_INIT_USER_PASSWORD="))
+
+
+def test_each_new_instance_gets_its_own_password(tmp_path):
+    shown, first = _start(tmp_path / "a")
+    _, second = _start(tmp_path / "b")
+    assert first != second and min(len(first), len(second)) >= 20
+    assert shown.count(first) == 1
+
+
+def test_a_later_start_keeps_the_password_and_does_not_show_it(tmp_path):
+    _, first = _start(tmp_path)
+    shown, again = _start(tmp_path)
+    assert again == first and first not in shown
+
+
+def test_a_given_password_is_kept_and_not_shown(tmp_path):
+    given = "-".join(["my", "own", "words"])
+    shown, saved = _start(tmp_path, "--password", given)
+    assert saved == given and saved not in shown
+
+
+def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    (tmp_path / "langfuse" / ".env").write_text("LANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    shown, saved = _start(tmp_path)
+    assert saved == "admin12345" and "Change it" in shown

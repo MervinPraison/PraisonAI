@@ -7,6 +7,7 @@ Langfuse instances for observability and evaluation of agent workflows.
 import os
 import json
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -84,7 +85,7 @@ def langfuse_start(
         None, "--email", "-e", help="Initial admin email (default: admin@langfuse.com)"
     ),
     password: str = typer.Option(
-        None, "--password", "-pw", help="Initial admin password (default: admin12345)"
+        None, "--password", "-pw", help="Initial admin password (default: a random one, shown once)"
     ),
 ):
     """Start local Langfuse server (Docker).
@@ -179,8 +180,11 @@ def langfuse_start(
                 env_vars[key.strip()] = value.strip()
     
     # Set default or custom credentials
-    default_email = email or "admin@langfuse.com"
-    default_password = password or "admin12345"
+    default_email = email or env_vars.get("LANGFUSE_INIT_USER_EMAIL") or "admin@langfuse.com"
+    # The first start creates the login, so a later one keeps what the file holds.
+    saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
+    default_password = password or saved_password or secrets.token_urlsafe(18)
+    new_password = not password and not saved_password
     default_name = "Admin User"
     
     # Update with Langfuse init user environment variables
@@ -201,6 +205,10 @@ def langfuse_start(
     _write_private(env_file, env_content)
     
     console.print(f"[dim]📄 Initial user: {default_email}[/dim]")
+    if new_password:
+        console.print(f"[bold]🔑 Initial password: {default_password}[/bold] (shown once, saved in {env_file})")
+    elif default_password == "admin12345":
+        console.print("[yellow]⚠️  This login has the old default password. Change it in the web UI.[/yellow]")
     
     # Start Docker Compose
     console.print(f"[blue]🚀 Starting Langfuse on {host}:{port}[/blue]")
@@ -240,7 +248,7 @@ def langfuse_start(
             console.print()
             console.print("[bold green]🎉 Langfuse is ready![/bold green]")
             console.print(f"[blue]🌐 Web UI: http://{host}:{port}[/blue]")
-            console.print(f"[dim]Login: {default_email} / {default_password[:3]}***[/dim]")
+            console.print(f"[dim]Login: {default_email}, password in {env_file}[/dim]")
             console.print()
             console.print("[bold]Next steps:[/bold]")
             console.print("1. Open the web UI and login")
