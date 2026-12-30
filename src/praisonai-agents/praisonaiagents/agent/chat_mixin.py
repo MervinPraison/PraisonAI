@@ -3227,6 +3227,24 @@ class ChatMixin:
         messages.append({"role": "user", "content": llm_kwargs.get('prompt')})
         return messages
 
+    def _budget_custom_llm_request(self, llm_kwargs):
+        """Fit the custom-LLM request, prompt included, into the context window (``context=``).
+
+        The model object appends ``prompt`` to ``chat_history``, so the possibly
+        shortened prompt is split off again. Nothing happens with ``context=False``.
+        """
+        if not self.context_manager:
+            return
+        system_prompt = llm_kwargs.get('system_prompt')
+        request = self._custom_llm_hook_messages(llm_kwargs)
+        history, _ = self._apply_context_management(
+            request[1:] if system_prompt else request, system_prompt, llm_kwargs.get('tools'),
+        )
+        if history and history[-1].get("role") == "user":
+            llm_kwargs['prompt'] = history[-1]["content"]
+            history = history[:-1]
+        llm_kwargs['chat_history'] = history
+
     def _custom_llm_before_input(self, llm_kwargs):
         """BEFORE_LLM input for the custom-LLM path, or ``None`` when no hook is registered."""
         from ..hooks import HookEvent, BeforeLLMInput
@@ -6020,17 +6038,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                                 pending_compaction = (fallback_history, history_snapshot)
                             working_history = fallback_history
                     
-                    # Apply legacy context management on the (possibly compacted) history
-                    # Zero overhead when context=False
-                    processed_history, context_result = self._apply_context_management(
-                        messages=working_history,
-                        system_prompt=system_prompt_for_llm,
-                        tools=tool_param,
-                    )
                     durable_context = self._get_durable_run_context()
                     if durable_context is not None:
-                        processed_history = durable_context.restore_messages(
-                            list(processed_history), self.execute_tool
+                        working_history = durable_context.restore_messages(
+                            list(working_history), self.execute_tool
                         )
                     
                     # Pass everything to LLM class
@@ -6038,7 +6049,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     llm_kwargs = dict(
                         prompt=model_prompt,
                         system_prompt=system_prompt_for_llm,
-                        chat_history=self._history_before_turn(processed_history, normalized_content),
+                        chat_history=self._history_before_turn(working_history, normalized_content),
                         temperature=temperature,
                         tools=tool_param,
                         output_json=output_json,
@@ -6088,6 +6099,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # injected between tool iterations of an in-flight run
                     if hasattr(self, '_drain_steering_messages') and getattr(self, '_message_steering', None) is not None:
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
+
+                    self._budget_custom_llm_request(llm_kwargs)
 
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
@@ -6923,18 +6936,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
                     if self.context_manager:
-                        # Budget the actual request, then split off the possibly
-                        # shortened prompt before the backend appends it again.
-                        request = self._custom_llm_hook_messages(llm_kwargs)
-                        history, _ = await asyncio.to_thread(
-                            self._apply_context_management,
-                            request[1:] if _custom_system_prompt else request,
-                            _custom_system_prompt, tools,
-                        )
-                        if history and history[-1].get("role") == "user":
-                            llm_kwargs["prompt"] = history[-1]["content"]
-                            history = history[:-1]
-                        llm_kwargs["chat_history"] = history
+                        await asyncio.to_thread(self._budget_custom_llm_request, llm_kwargs)
 
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
