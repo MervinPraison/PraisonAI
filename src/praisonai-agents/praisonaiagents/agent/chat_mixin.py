@@ -8490,6 +8490,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self.name,
                         duration_ms=(time_module.perf_counter() - request_start_perf) * 1000,
                         response_content=response_text,
+                        prompt_tokens=_stream_prompt_tokens,
+                        completion_tokens=_stream_completion_tokens,
+                        cost_usd=_stream_cost or 0.0,
                     )
                     _open_llm_call = None
                     self._notify_llm(
@@ -8910,6 +8913,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 self.name,
                                 duration_ms=(time_module.perf_counter() - _followup_started) * 1000,
                                 response_content=followup_text,
+                                prompt_tokens=_followup_prompt_tokens,
+                                completion_tokens=_followup_completion_tokens,
+                                cost_usd=_followup_cost or 0.0,
                             )
                             _open_llm_call = None
                             self._notify_llm(
