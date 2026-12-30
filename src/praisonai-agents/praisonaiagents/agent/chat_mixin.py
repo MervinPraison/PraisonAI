@@ -7973,10 +7973,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
         if not self._llm_takes_stream_slots():
             _acquire_slot(getattr(self, '_rate_limiter', None), kwargs.get('cancel_token'))
-        tools = kwargs.get("tools")
-        if isinstance(tools, list) and not tools:
-            tools = self.tools  # Match the streaming tool selection below.
-        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, tools)
+        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, kwargs.get("tools"))
         if not allowed:
             self._emit_stream_refusal_hooks(
                 prompt, "", _turn_started, reason or "Execution blocked by BEFORE_AGENT hook",
@@ -8042,10 +8039,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _note_stopped_turn(self, _stream_cancel_token)
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
-        # An empty tools= list inherits the agent's tools.
+        # As in chat(): None means the agent's tools, an empty list no tools.
         tools = kwargs.get('tools')
-        if isinstance(tools, list) and not tools:
-            tools = None
         tool_param = self.tools if tools is None else tools
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
@@ -9222,8 +9217,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # turn must not be re-issued. Surface the original failure instead. A
         # tool-less turn (or a pre-dispatch failure) keeps falling back.
         request_tools = kwargs.get('tools')
-        instance_tools = getattr(self, 'tools', None)
-        side_effecting = bool(request_tools) or bool(instance_tools)
+        side_effecting = bool(request_tools if request_tools is not None else getattr(self, 'tools', None))
         if side_effecting:
             try:
                 from praisonaiagents.llm.error_classifier import is_replay_unsafe_chain

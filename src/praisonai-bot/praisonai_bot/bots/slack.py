@@ -762,7 +762,13 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         replay=True,
                         **route,
                     )
-                    await say(text=response, thread_ts=event.get("ts"))
+                    send_result = await self.afire_message_sending(route["chat_id"], str(response))
+                    if send_result["cancel"]:
+                        return
+                    await self._send_response_with_media(
+                        route["chat_id"], say, send_result["content"], thread_ts=event.get("ts")
+                    )
+                    await self.afire_message_sent(route["chat_id"], send_result["content"])
                 except Exception as e:  # noqa: BLE001 - surface a friendly message
                     logger.warning("retry failed: %s", e)
                     await say(text=failure_reply_text(e), thread_ts=event.get("ts"))

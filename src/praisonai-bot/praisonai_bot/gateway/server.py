@@ -11952,10 +11952,6 @@ class WebSocketGateway:
                 instructions = agent_def.get("system_prompt", "") or ""
 
             # Resolve tools from YAML config
-            # Track if tools key was explicitly set (even as empty list) vs omitted
-            tools_key_present = "tools" in agent_def
-            explicit_empty_tools = tools_key_present and not agent_def.get("tools")
-            
             agent_tools = []
             yaml_tool_names = agent_def.get("tools", [])
             if yaml_tool_names and (tool_resolver or mcp_servers_cfg):
@@ -12050,7 +12046,8 @@ class WebSocketGateway:
                 model=model_cfg,
                 memory=memory,
                 knowledge=knowledge,
-                tools=agent_tools if agent_tools else None,
+                # A tools key means what it lists, defaults are for an omitted one
+                tools=agent_tools if agent_tools or "tools" in agent_def else None,
                 reflection=reflection,
                 allow_delegation=allow_delegation,
                 role=role,
@@ -12073,7 +12070,7 @@ class WebSocketGateway:
                 agent._yaml_tool_choice = tool_choice
             
             # Store explicit empty tools flag to prevent smart defaults injection
-            if explicit_empty_tools:
+            if "tools" in agent_def and not agent_tools:
                 agent._explicit_empty_tools = True
 
             self.register_agent(agent, agent_id=agent_id)
@@ -13996,18 +13993,20 @@ class WebSocketGateway:
                     return
                 draft_failed = False
                 send_text = True
+                send_result = await bot.afire_message_sending(
+                    str(chat_id), str(response), reply_to=str(update.message.message_id)
+                )
+                if send_result["cancel"]:
+                    unanswered.pop(id(update), None)
+                    if streamer is not None:
+                        await streamer.abort()
+                    if ack_ctx:
+                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                    return
+                response = send_result["content"]
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
-                    send_result = await bot.afire_message_sending(
-                        str(chat_id), str(response), reply_to=str(update.message.message_id)
-                    )
-                    if send_result["cancel"]:
-                        await streamer.abort()
-                        if ack_ctx:
-                            await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
-                        return
-                    response = send_result["content"]
                     text = split_media_from_output(response)["text"]
                     if text:
                         draft_failed = not await streamer.finalize(text)
@@ -14038,8 +14037,7 @@ class WebSocketGateway:
                         await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     return
                 unanswered.pop(id(update), None)
-                if streamer is not None:
-                    await bot.afire_message_sent(str(chat_id), response)
+                await bot.afire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)

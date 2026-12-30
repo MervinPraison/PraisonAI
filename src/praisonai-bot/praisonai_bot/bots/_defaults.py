@@ -182,8 +182,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         logger.warning(f"Failed to setup workspace: {e}")
     
     # Add default tools if agent has none (unless explicitly set to empty)
-    # NOTE: Agent class always initializes tools=[], so we check for empty list
-    # Don't inject defaults if user explicitly specified tools: [] in YAML
+    # The agent notes when its tools were given as an empty list, which means no tools.
     current_tools = getattr(agent, 'tools', None) or []
     explicit_empty = getattr(agent, '_explicit_empty_tools', False)
     if not current_tools and not explicit_empty:

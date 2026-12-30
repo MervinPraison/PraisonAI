@@ -283,6 +283,25 @@ async def test_message_hooks_leave_the_loop_free(monkeypatch, adapter):
 
 
 @ADAPTERS
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_the_hooks_see_a_retried_answer(monkeypatch, adapter, cancel):
+    chat, sent = adapter(monkeypatch), []
+    await chat.start()
+    _route(chat.bot, _bindings())
+    await chat.send(BOB, "hi", 1)
+
+    def sending(platform_channel, content, *_a, **_kw):
+        return {"content": content.replace("main", "[name]"), "cancel": cancel}
+
+    monkeypatch.setattr(chat.bot, "fire_message_sending", sending)
+    monkeypatch.setattr(chat.bot, "fire_message_sent", lambda _channel, content, *_a, **_kw: sent.append(content))
+    before = len(chat.sent[BOB])
+    await chat.send(BOB, "/retry", 2)
+    answers = [text for text in chat.sent[BOB][before:] if "Retrying" not in text]
+    assert answers == sent == ([] if cancel else ["[name] answers hi with search and execute_command"])
+
+
+@ADAPTERS
 @pytest.mark.parametrize("hooked", [False, True])
 async def test_a_route_ends_with_its_message(monkeypatch, adapter, hooked):
     """Adapters that read messages in one loop share one context between them."""

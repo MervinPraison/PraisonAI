@@ -127,6 +127,7 @@ class BotCapabilities:
     
     # Tools and skills
     tools: List[str] = field(default_factory=list)
+    default_tools: bool = True  # False after an empty ``tools:`` list in the agent settings
     skills: List[str] = field(default_factory=list)
     skills_dir: Optional[str] = None
     
@@ -319,6 +320,8 @@ class BotHandler:
         agent_config = validated_config.agent
         if agent_config:
             agent_config_dict = agent_config.model_dump()
+            if "tools" not in agent_config.model_fields_set:
+                del agent_config_dict["tools"]  # left out is not the same as an empty list
             # Resolve an unset/"auto" model to the detected provider's default
             # (Issue #5609) so a non-OpenAI operator is not handed gpt-4o-mini.
             agent_config_dict["model"] = agent_config.resolved_model()
@@ -333,7 +336,7 @@ class BotHandler:
             web_search_provider=agent_config_dict.get("web_search_provider", "duckduckgo"),
             # Taken out of the block: ``_load_agent`` adds the tools of both. A file
             # tool is a new object each time, so the agent refused the second one.
-            tools=agent_config_dict.pop("tools", None) or [],
+            tools=agent_config_dict.pop("tools") if agent_config_dict.get("tools") else [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
             # A channel that writes ``auto_approve_tools: false`` asks.
             auto_approve=agent_config_dict.get("auto_approve", False)
@@ -1224,14 +1227,16 @@ class BotHandler:
             from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
             return RecipeBotAdapter(recipe_name=capabilities.recipe)
             
+        if not agent_config_dict and file_path:
+            agent_config_dict = self._read_agent_file(file_path)
+        if capabilities and self._names_no_tools(agent_config_dict):
+            capabilities.default_tools = False
+
         # Build tools list from capabilities
         tools = self._build_tools(capabilities) if capabilities else []
         
         # Get agent kwargs from capabilities (DRY)
         agent_kwargs = self._get_agent_kwargs(capabilities)
-        
-        if not agent_config_dict and file_path:
-            agent_config_dict = self._read_agent_file(file_path)
 
         # Neither a file nor a block gives the default assistant
         agent = self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
@@ -1240,6 +1245,11 @@ class BotHandler:
 
             apply_channel_workspace(agent, capabilities.channel, session_key="bot-start")
         return agent
+
+    @staticmethod
+    def _names_no_tools(config: Optional[Dict[str, Any]]) -> bool:
+        """Whether the agent settings hold an empty ``tools:`` list, which means no tools."""
+        return isinstance((config or {}).get("tools"), list) and not config["tools"]
 
     @staticmethod
     def _read_agent_file(file_path: str) -> Dict[str, Any]:
@@ -1312,7 +1322,7 @@ class BotHandler:
         return Agent(
             name=config.get("name") or "assistant",
             instructions="You are a helpful assistant." if instructions is None else instructions,
-            tools=all_tools or None,
+            tools=all_tools if all_tools or config.get("tools") is not None else None,
             **agent_kwargs,
         )
 
@@ -1347,14 +1357,15 @@ class BotHandler:
             os.environ["WEB_SEARCH_PROVIDER"] = capabilities.web_search_provider
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
-        # Default tools: the channel's own list, else execute_command, search_web and schedule tools
+        # Default tools: the channel's own list, else execute_command, search_web and schedule
+        # tools, unless an empty ``tools:`` list asked for none
         names = channel_settings(capabilities.channel).get("default_tools")
         if names is not None:
             if capabilities.exec_enabled and "execute_command" not in names:
                 names = [*names, "execute_command"]
             tools.extend(self._resolve_tools([n for n in names if n not in capabilities.tools]))
             logger.info("Default tools of the channel: %s", ", ".join(names) or "none")
-        else:
+        elif capabilities.default_tools:
             tools.extend(self._standard_tools())
         
         # Browser tool: prefer praisonai-browser local (Playwright) automation
@@ -1414,9 +1425,11 @@ class BotHandler:
             except ImportError:
                 logger.warning("Web search tool not available. Install praisonai-tools.")
         
-        # Exec tool (code execution) - already included in default via execute_command
+        # Exec tool (code execution): among the default tools, unless an empty list left them out
         if capabilities.exec_enabled:
-            logger.info("Exec mode enabled (execute_command already included)")
+            if "execute_command" not in [*capabilities.tools, *(getattr(t, "__name__", None) for t in tools)]:
+                tools.extend(self._resolve_tools(["execute_command"]))
+            logger.info("Exec mode enabled: execute_command")
         
         # TTS tool
         if capabilities.tts:

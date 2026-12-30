@@ -473,6 +473,32 @@ class TestAgentFile:
         path.write_text(data if isinstance(data, str) else yaml.safe_dump(data))
         return str(path)
 
+    @pytest.mark.parametrize("settings, has_tools", [({"tools": []}, False), ({}, True)])
+    @pytest.mark.parametrize("way", ["agent file", "bot file"])
+    def test_an_empty_tools_list_adds_no_default_tools(self, tmp_path, way, settings, has_tools):
+        from praisonai_bot.bots._defaults import apply_bot_smart_defaults
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        handler, block = BotHandler(), {"name": "helper", "instructions": "x", **settings}
+        if way == "agent file":
+            agent = handler._load_agent(self._write(tmp_path, block), BotCapabilities())
+        else:
+            path = self._write(tmp_path, {"platform": "telegram", "token": "t", "agent": block})
+            with patch.object(handler, "start_telegram") as start:
+                handler.start_from_config(path)
+            given = start.call_args.kwargs
+            agent = handler._load_agent(None, given["capabilities"], given["agent_config_dict"])
+        assert bool(agent.tools) is has_tools
+        assert bool(apply_bot_smart_defaults(agent).tools) is has_tools
+
+    @pytest.mark.parametrize("settings", [{"tools": []}, {}, {"tools": ["execute_command"]}])
+    def test_exec_adds_the_command_tool_once(self, tmp_path, settings):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        path = self._write(tmp_path, {"name": "helper", "instructions": "x", **settings})
+        agent = BotHandler()._load_agent(path, BotCapabilities(exec_enabled=True))
+        assert [getattr(t, "__name__", None) for t in agent.tools].count("execute_command") == 1
+
     def test_settings_that_a_file_cannot_give_are_named(self, tmp_path, caplog):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 

@@ -256,6 +256,38 @@ async def test_retry_and_recap_use_this_chat(start):
 
 
 @pytest.mark.asyncio
+async def test_the_hooks_see_a_retried_answer(start):
+    api, agent, stop = await start()
+    agent.release.set()
+    registry = HookRegistry()
+    seen = []
+    registry.register_function(HookEvent.MESSAGE_SENDING, lambda data: seen.append(data.content), name="seen")
+    agent._hook_runner = HookRunner(registry)
+    try:
+        api.say("one")
+        await api.until(lambda: seen == ["answer to one"])
+        await api.until(lambda: "answer to one" in api.sent)
+        api.say("/retry")
+        await api.until(lambda: api.sent.count("answer to one") == 2)
+        assert seen == ["answer to one"] * 2
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_an_answer_is_checked_for_secrets(start):
+    api, agent, stop = await start()
+    secret = "sk-proj-" + "a1B2" * 12
+    agent.chat = lambda prompt, **_kw: f"the key is {secret}"
+    try:
+        api.say("one")
+        await api.until(lambda: any("the key is" in text for text in api.sent))
+        assert not any(secret in text for text in api.sent)
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
 async def test_burst_runs_as_one_turn(start):
     api, agent, stop = await start(debounce_ms=100)
     agent.release.set()

@@ -3539,7 +3539,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             role=config.get("role", "Assistant"),
             goal=config.get("goal", "Complete the task"),
             llm=config.get("llm", model),
-            tools=step.tools or config.get("tools") or None,
+            tools=step.tools or ([] if step._no_tools else config.get("tools")),
             output=self.output,  # Propagate output config
             context=self.context,  # Propagate context management
             memory=self.memory,  # Propagate memory config
