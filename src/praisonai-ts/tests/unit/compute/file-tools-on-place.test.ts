@@ -1,0 +1,307 @@
+/**
+ * The file, coding and Python tools in the place of `toolsRunOn`. The place here is a real `sh` in a folder of its own,
+ * so that a command that a container could not run fails here too.
+ */
+import { spawn } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { Agent } from '../../../src/agent/simple';
+import { loadTools } from '../../../src/agent/features/toolsets';
+import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
+import { ComputeToolPlace } from '../../../src/compute/tool-place';
+import type { ComputeProvider } from '../../../src/compute/types';
+import { mockModel, toolCall } from '../../../src/testing';
+
+let base: string, host: string, there: string;
+let tools: Record<string, any>;
+let place: ComputeToolPlace;
+let commands: string[];
+let asked: string[];
+let approve: boolean;
+let previous: ApprovalManager;
+
+const HOSTILE = `it's "quoted" $HOME \`id\` \\n \\\\ %s\n\ttabbed\n\n🎉 ünï\n!0 outside\nlast//\n`;
+
+function shell(folder: () => string): ComputeProvider {
+  const instance = { id: 'one', provider: 'box', status: 'running' as const, createdAt: 0 };
+  return {
+    name: 'box',
+    isAvailable: async () => true,
+    provision: async () => instance,
+    shutdown: async () => undefined,
+    listInstances: async () => [instance],
+    getStatus: async () => instance,
+    execute: (_id, command, config) => new Promise((resolve, reject) => {
+      commands.push(command);
+      const child = spawn('sh', ['-c', command], {
+        cwd: folder(), env: { PATH: process.env.PATH, HOME: path.join(base, 'home') }, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const out: Buffer[] = [], err: Buffer[] = [];
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; process.kill(-child.pid!, 'SIGKILL'); }, (config?.timeoutSeconds ?? 60) * 1000);
+      child.stdout.on('data', (chunk) => out.push(chunk));
+      child.stderr.on('data', (chunk) => err.push(chunk));
+      child.on('error', reject);
+      child.on('close', (exitCode) => {
+        clearTimeout(timer);
+        resolve({ stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString(), exitCode, timedOut, durationMs: 1 });
+      });
+    }),
+  };
+}
+
+const call = (name: string, args: Record<string, unknown>): Promise<any> =>
+  place.runTool(name, args, async () => { throw new Error(`${name} ran on the host`); }, tools[name], { agentName: 'a' } as any);
+const at = (name: string) => path.join(there, name);
+const put = (folder: string, name: string, text: string | Buffer) => {
+  fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+  fs.writeFileSync(path.join(folder, name), text);
+};
+const text = (name: string) => fs.readFileSync(at(name), 'utf8');
+
+beforeEach(async () => {
+  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'on-place-')));
+  [host, there] = ['host', 'the work folder'].map((name) => path.join(base, name));
+  for (const dir of [host, there, path.join(base, 'home')]) fs.mkdirSync(dir);
+  commands = [];
+  asked = [];
+  approve = true;
+  previous = getApprovalManager();
+  const manager = new ApprovalManager();
+  manager.onApprovalRequest(async (request) => {
+    asked.push(request.toolName);
+    return approve;
+  });
+  setApprovalManager(manager);
+  tools = await loadTools(['files', 'coding', 'system', 'code'], { root: host });
+  place = new ComputeToolPlace(shell(() => there));
+});
+afterEach(() => {
+  setApprovalManager(previous);
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+describe('writing and reading', () => {
+  it.each([
+    ['quotes, line breaks and emoji', 'a.txt', HOSTILE],
+    ['a name with spaces and quotes', `my dir/it's $(id) "x".txt`, HOSTILE],
+    ['nothing', 'empty.txt', ''],
+    ['no line break at the end', 'deep/er/file', 'x'],
+    ['1 MB', 'big.txt', 'line 🎉\n'.repeat(100_000)],
+  ])('%s', async (_what, name, content) => {
+    expect(await call('write_file', { filepath: name, content })).toBe(true);
+    expect(text(name)).toBe(content);
+    expect(fs.readdirSync(host)).toEqual([]);
+    expect(fs.readdirSync(path.dirname(at(name)))).toEqual([path.basename(name)]); // no temporary file is left
+    put(host, name, content);
+    expect(await call('read_file', { filepath: name, limit: 5 })).toBe(await tools.read_file.execute({ filepath: name, limit: 5 }));
+  });
+
+  it('is what the commands of the agent see', async () => {
+    await call('write_file', { filepath: 'data.txt', content: 'from the file tool\n' });
+    expect(JSON.stringify(await call('execute_command', { command: 'cat data.txt' }))).toContain('from the file tool');
+  });
+
+  it('reads a file that is larger than what one command may print', async () => {
+    const content = 'x'.repeat(99).concat('\n').repeat(70_000);
+    put(there, 'large.txt', content);
+    expect(await call('read_file', { filepath: 'large.txt', offset: 69_999, line_numbers: false })).toBe(`${'x'.repeat(99)}\n${'x'.repeat(99)}`);
+  });
+
+  it('names a similar file, and refuses a folder, bytes and a path outside', async () => {
+    put(there, 'src/Main.ts', 'x');
+    put(there, 'bytes', Buffer.from([0, 1, 2, 255]));
+    await expect(call('read_file', { filepath: 'src/main.ts' })).rejects.toThrow('File not found: src/main.ts. Did you mean src/Main.ts?');
+    await expect(call('read_file', { filepath: 'src' })).rejects.toThrow('src is a folder, not a file');
+    await expect(call('read_file', { filepath: 'bytes' })).rejects.toThrow('bytes is not a UTF-8 text file');
+    put(base, 'secret.txt', 'outside');
+    fs.symlinkSync(base, at('out'));
+    fs.symlinkSync('missing', at('broken'));
+    for (const filepath of ['../secret.txt', path.join(base, 'secret.txt'), 'out/secret.txt', '~/x', 'src/../../secret.txt']) {
+      await expect(call('read_file', { filepath })).rejects.toThrow(`Path ${JSON.stringify(filepath)} is outside the working folder`);
+      await expect(call('write_file', { filepath, content: 'x' })).rejects.toThrow('is outside the working folder');
+    }
+    await expect(call('read_file', { filepath: 'broken' })).rejects.toThrow('broken is a broken link');
+    expect(fs.readFileSync(path.join(base, 'secret.txt'), 'utf8')).toBe('outside');
+    expect(fs.readdirSync(path.join(base, 'home'))).toEqual([]);
+  });
+
+  it('keeps the mode of a file, and takes an absolute path in the folder', async () => {
+    put(there, 'run.sh', 'old');
+    fs.chmodSync(at('run.sh'), 0o755);
+    await call('write_file', { filepath: at('run.sh'), content: 'new' });
+    expect([text('run.sh'), fs.statSync(at('run.sh')).mode & 0o777]).toEqual(['new', 0o755]);
+  });
+
+  it('asks before it reads a file of keys', async () => {
+    put(there, '.env', 'KEY=1');
+    expect(await call('read_file', { filepath: '.env' })).toContain('KEY=1');
+    expect(asked).toEqual(['read_file']);
+    approve = false;
+    await expect(call('read_file', { filepath: '.env' })).rejects.toThrow();
+    fs.symlinkSync('.env', at('notes.txt'));
+    await expect(call('read_file', { filepath: 'notes.txt' })).rejects.toThrow();
+  });
+
+  it('does not lose a change that the agent has not seen', async () => {
+    put(there, 'a.txt', 'one\n');
+    await call('read_file', { filepath: 'a.txt' });
+    put(there, 'a.txt', 'two\n');
+    for (const [name, args] of [
+      ['write_file', { filepath: 'a.txt', content: 'x' }],
+      ['edit_file', { filepath: 'a.txt', old_string: 'two', new_string: 'x' }],
+      ['delete_file', { filepath: 'a.txt' }],
+      ['move_file', { src: 'a.txt', dst: 'b.txt' }],
+      ['apply_patch', { patch: '*** Begin Patch\n*** Delete File: a.txt\n*** End Patch' }],
+    ] as const) await expect(call(name, args)).rejects.toThrow('a.txt changed since');
+    expect(text('a.txt')).toBe('two\n');
+    await call('write_file', { filepath: 'a.txt', content: 'x', force: true });
+    await call('write_file', { filepath: 'a.txt', content: 'its own change is known' });
+    expect(text('a.txt')).toBe('its own change is known');
+  });
+
+  it('does all changes that are asked for together, in one instance', async () => {
+    let started = 0;
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, provision: async () => { started++; return provider.provision(); } });
+    put(there, 'a.txt', 'one\ntwo\nthree\n');
+    await Promise.all([['one', '1'], ['two', '2'], ['nowhere', ''], ['three', '3']]
+      .map(([old_string, new_string]) => call('edit_file', { filepath: 'a.txt', old_string, new_string }).catch(() => undefined)));
+    expect([text('a.txt'), started]).toEqual(['1\n2\n3\n', 1]);
+  });
+
+  it('says so when arguments are missing', async () => {
+    await expect(call('write_file', { filepath: 'a.txt' })).rejects.toThrow(/content/);
+    expect(commands).toEqual([]);
+  });
+});
+
+describe('the same answers as on the host', () => {
+  const FILES: Record<string, string | Buffer> = {
+    'readme.md': 'Hello World\nhello again\n', 'src/a.ts': 'const hello = 1;\r\nlet x;\r\n', 'src/deep/b.ts': 'hello\n',
+    'src/z.ts': 'nothing', 'node_modules/m/index.js': 'hello', 'dist/out.js': 'hello', '.gitignore': 'dist/\n*.log\n!keep.log\n',
+    'run.log': 'hello', 'keep.log': 'hello', '.env': 'hello=1', 'image.png': Buffer.from([0, 255, 1]), "od'd name.txt": 'hello $1',
+  };
+  beforeEach(() => {
+    let time = 1_700_000_000;
+    for (const [name, content] of Object.entries(FILES)) {
+      for (const folder of [host, there]) {
+        put(folder, name, content);
+        fs.utimesSync(path.join(folder, name), time, time);
+      }
+      time += 60;
+    }
+  });
+
+  it.each([
+    ['grep', { pattern: 'hello' }],
+    ['grep', { pattern: 'HELLO', case_insensitive: true, max_results: 3 }],
+    ['grep', { pattern: '^h\\w+o$' }],
+    ['grep', { pattern: 'hello', glob: '*.ts' }],
+    ['grep', { pattern: 'hello', path: 'src', glob: 'deep/*' }],
+    ['grep', { pattern: 'hello', path: 'src/a.ts' }],
+    ['grep', { pattern: 'hello', path: '.env' }],
+    ['grep', { pattern: "'quoted'" }],
+    ['grep', { pattern: '-n' }],
+    ['grep', { pattern: 'hello', path: 'nowhere' }],
+    ['glob', { pattern: '**/*.ts' }],
+    ['glob', { pattern: '*' }],
+    ['glob', { pattern: '**', max_results: 2 }],
+    ['glob', { pattern: '*.py' }],
+    ['list_files', { directory: '.', pattern: '*.ts' }],
+    ['list_files', { directory: '.', pattern: '**/*.ts' }],
+    ['list_files', { directory: 'nowhere' }],
+    ['get_file_info', { filepath: 'nowhere' }],
+    ['get_file_info', { filepath: 'readme.md' }],
+    ['read_file', { filepath: 'src/a.ts' }],
+    ['read_file', { filepath: 'readme.md', offset: 9 }],
+    ['edit_file', { filepath: 'src/a.ts', old_string: 'hello = 1;\nlet', new_string: "it's = `$x`;\nvar" }],
+    ['edit_file', { filepath: 'readme.md', old_string: 'nowhere', new_string: '' }],
+    ['copy_file', { src: 'readme.md', dst: 'src' }],
+    ['copy_file', { src: 'readme.md', dst: 'new/name.md' }],
+    ['copy_file', { src: 'readme.md', dst: './readme.md' }],
+    ['copy_file', { src: 'src', dst: 'other' }],
+    ['copy_file', { src: 'nowhere', dst: 'other' }],
+    ['move_file', { src: "od'd name.txt", dst: 'src/deep' }],
+    ['move_file', { src: 'src', dst: 'lib' }],
+    ['move_file', { src: '.', dst: 'lib' }],
+    ['delete_file', { filepath: 'src/z.ts' }],
+    ['delete_file', { filepath: 'src' }],
+    ['delete_file', { filepath: 'nowhere' }],
+    ['apply_patch', { patch: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-const hello = 1;\n+const bye = "$2";\n*** Add File: n/new.txt\n+it\'s\n*** Delete File: src/z.ts\n*** Update File: readme.md\n*** Move to: docs/readme.md\n@@\n-hello again\n+bye\n*** End Patch' }],
+    ['apply_patch', { patch: '*** Begin Patch\n*** Delete File: src/z.ts\n*** Update File: readme.md\n@@\n-not there\n+x\n*** End Patch' }],
+    ['apply_patch', { patch: '*** Begin Patch\n*** Add File: readme.md\n+x\n*** End Patch' }],
+  ])('%s %j', async (name, args) => {
+    const outcome = async (run: () => Promise<unknown>) => {
+      try {
+        return { answer: await run() };
+      } catch (error) {
+        return { error: (error as Error).message };
+      }
+    };
+    const tree = (folder: string) => (fs.readdirSync(folder, { recursive: true }) as string[]).sort()
+      .map((entry) => [entry, fs.statSync(path.join(folder, entry)).isFile() ? fs.readFileSync(path.join(folder, entry), 'latin1') : '']);
+    const plain = (value: unknown) => JSON.parse(JSON.stringify(value).split(there).join('<root>').split(host).join('<root>'),
+      (key, inner) => (key === 'ran_on' ? undefined : inner));
+    const expected = await outcome(async () => tools[name].execute(args));
+    expect(plain(await outcome(() => call(name, args)))).toEqual(plain(expected));
+    expect(tree(there)).toEqual(tree(host));
+  });
+
+  it('lists a folder with what is in it', async () => {
+    const names = (files: any[]) => files.map(({ name, path: where, type }) => [name, where, type]).sort();
+    const expected = names(await tools.list_files.execute({ directory: '.' }));
+    expect(expected.length).toBeGreaterThan(8);
+    expect(names(await call('list_files', { directory: '.' }))).toEqual(expected);
+  });
+
+  it('searches many files with few commands', async () => {
+    for (let i = 0; i < 1500; i++) put(there, `many/${'n'.repeat(60)}-${i}.txt`, i % 500 ? 'x' : 'needle');
+    commands = [];
+    expect((await call('grep', { pattern: 'needle', path: 'many' })).split('\n')).toHaveLength(3);
+    expect(commands.length).toBeLessThan(6);
+  });
+});
+
+describe('links', () => {
+  it('writes through a link, and removes or moves the link itself', async () => {
+    put(there, 'real.txt', 'one');
+    fs.symlinkSync('real.txt', at('link'));
+    await call('write_file', { filepath: 'link', content: 'two' });
+    expect([text('real.txt'), fs.lstatSync(at('link')).isSymbolicLink()]).toEqual(['two', true]);
+    await call('move_file', { src: 'link', dst: 'moved' });
+    expect(fs.lstatSync(at('moved')).isSymbolicLink()).toBe(true);
+    await call('delete_file', { filepath: 'moved' });
+    expect(fs.readdirSync(there)).toEqual(['real.txt']);
+  });
+});
+
+describe('execute_code', () => {
+  it('runs in the place, leaves nothing there, and reports errors', async () => {
+    const answer = await call('execute_code', { code: `print("it's", 'é')\n6 * 7` });
+    expect(answer).toMatchObject({ success: true, ran_on: 'box' });
+    expect(answer.stdout).toContain("it's é");
+    const wrong = await call('execute_code', { code: '1/0' });
+    expect(wrong.success).toBe(false);
+    expect(wrong.stderr).toContain('ZeroDivisionError');
+    expect(fs.readdirSync(there)).toEqual([]);
+  });
+
+  it('stops after its time', async () => {
+    const answer = await call('execute_code', { code: 'while True: pass', timeout: 1 });
+    expect(answer).toMatchObject({ success: false, ran_on: 'box' });
+    expect(answer.stderr).toMatch(/1 second/);
+  }, 20_000);
+});
+
+it('an agent with toolsRunOn writes there and warns about nothing', async () => {
+  const warned = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const llm = mockModel([toolCall('write_file', { filepath: 'a.txt', content: 'hi' }), toolCall('read_file', { filepath: 'a.txt' }), 'done']);
+  const agent = new Agent({ instructions: 'x', llm, tools: Object.values(tools), toolsRunOn: place, output: 'silent' } as any);
+  expect(await agent.start('go')).toBe('done');
+  expect(text('a.txt')).toBe('hi');
+  expect(fs.readdirSync(host)).toEqual([]);
+  expect(warned).not.toHaveBeenCalled();
+  warned.mockRestore();
+});

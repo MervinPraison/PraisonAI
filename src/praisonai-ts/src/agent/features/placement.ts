@@ -23,6 +23,8 @@
  * machine.
  */
 
+import type { ToolContext } from '../../tools/decorator';
+
 /** A managed runtime that can host an entire agent loop (Python `ManagedBackendProtocol`). */
 export interface ManagedBackendLike {
   /** Run one prompt on managed infrastructure and return the whole response. */
@@ -51,7 +53,7 @@ export interface ManagedRuntimeDefaults {
  * A place that can run a tool call (Python's `ToolPlace` / `SharedCompute`
  * adapters). `runTool` receives the tool name, its parsed arguments and the
  * local implementation, and returns the result — a local place just calls it.
- * `tool` is the tool object, when the agent was given one.
+ * `tool` is the tool object, when the agent was given one, and `context` what it is told besides its arguments.
  */
 export interface ToolPlaceLike {
   readonly placeName: string;
@@ -59,7 +61,8 @@ export interface ToolPlaceLike {
     toolName: string,
     args: Record<string, unknown>,
     localImplementation: () => Promise<unknown>,
-    tool?: object
+    tool?: object,
+    context?: ToolContext
   ): Promise<unknown>;
 }
 
@@ -97,10 +100,10 @@ function builtinToolPlace(placeName: 'local' | 'docker' | 'daytona' | 'e2b' | 'm
     setCommand(toolName: string, command: string): void {
       commands[toolName] = command;
     },
-    async runTool(toolName: string, args: Record<string, unknown>, localImplementation: () => Promise<unknown>, tool?: object): Promise<unknown> {
+    async runTool(toolName: string, args: Record<string, unknown>, localImplementation: () => Promise<unknown>, tool?: object, context?: ToolContext): Promise<unknown> {
       if (placeName === 'local' && !commands[toolName]) return localImplementation();
       real ??= import('../../compute/tool-place').then((compute) => compute.builtinComputePlace(placeName, commands));
-      return (await real).runTool(toolName, args, localImplementation, tool);
+      return (await real).runTool(toolName, args, localImplementation, tool, context);
     },
     async shutdown(): Promise<void> {
       await (await real)?.shutdown();
