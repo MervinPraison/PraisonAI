@@ -52,6 +52,32 @@ def _complete(
     ) or ""
 
 
+_JUDGE_FIELD = re.compile(
+    r"([\s>*_#`-]*)([A-Z]+_SCORE|FAILURE_DETECTED|FAILURE_REASON|REASONING|SUGGESTIONS|ISSUES)[\s*_`]*:(.*)"
+)
+
+
+def _plain_fields(response_text: str) -> str:
+    """Rewrite decorated fields (``**TASK_SCORE:** 8/10``) as the plain ``TASK_SCORE: 8.0``."""
+    from praisonaiagents.eval.grader import _parse_score_value
+
+    lines = []
+    in_suggestions = False
+    for line in response_text.strip().split('\n'):
+        field = _JUDGE_FIELD.match(line)
+        # A bullet below SUGGESTIONS is a suggestion, even when it names a field.
+        if field and not (in_suggestions and line.lstrip().startswith(('-', '* '))):
+            decoration, name, value = field.groups()
+            in_suggestions = in_suggestions or name == 'SUGGESTIONS'
+            if name.endswith('_SCORE'):
+                score = _parse_score_value(value)
+                line = f"{name}: {'' if score is None else score}"
+            elif decoration.strip():
+                line = f"{name}: {value.strip().strip('*_`').strip()}"
+        lines.append(line)
+    return '\n'.join(lines)
+
+
 def _read_image_for_judge(image_path: str, model: str = "gpt-6-luna") -> str:
     """
     Read and describe an image for judge context.
@@ -610,11 +636,13 @@ class ChunkedEvaluator:
     def _extract_score(self, response_text: str) -> float:
         """Extract score from LLM response."""
         import re
+        from praisonaiagents.eval.grader import _parse_score_value
         
         # Look for SCORE: pattern
-        match = re.search(r'SCORE:\s*(\d+(?:\.\d+)?)', response_text)
-        if match:
-            return max(1.0, min(10.0, float(match.group(1))))
+        for value in re.findall(r'SCORE:[\s*_`]*(.*)', response_text):
+            score = _parse_score_value(value)
+            if score is not None:
+                return score
         
         # Look for any number between 1-10
         numbers = re.findall(r'\b(\d+(?:\.\d+)?)\b', response_text)
@@ -1254,7 +1282,7 @@ REASONING: [brief explanation]
         issues = []
         reasoning = ""
         
-        for line in response_text.strip().split('\n'):
+        for line in _plain_fields(response_text).split('\n'):
             line = line.strip()
             if line.startswith('INPUT_SCORE:'):
                 try:
@@ -1881,7 +1909,7 @@ REASONING: [brief explanation]
         failure_detected = False
         failure_reason = ""
         
-        lines = response_text.strip().split('\n')
+        lines = _plain_fields(response_text).split('\n')
         in_suggestions = False
         
         for line in lines:
