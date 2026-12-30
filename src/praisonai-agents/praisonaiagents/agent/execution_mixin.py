@@ -618,7 +618,9 @@ class ExecutionMixin:
             return RunOutcome.from_exception(exc)
         return self._outcome_for_result(result, _turn_error(turns, self))
 
-    def _delegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
+    def _delegate_to_backend(
+        self, prompt: str, history_prompt: Optional[str] = None, **kwargs
+    ) -> Optional[str]:
         """Delegate execution to external managed backend (e.g., ManagedAgentIntegration).
         
         Also records the prompt and response in the Agent's chat_history so that
@@ -649,7 +651,7 @@ class ExecutionMixin:
         # ── Chat history & session linkage ──
         # Record prompt+response in chat_history so SessionStore/auto_save works
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
+            self._append_to_chat_history({"role": "user", "content": history_prompt if history_prompt is not None else prompt})
             self._append_to_chat_history({"role": "assistant", "content": str(result)})
             # Link managed session ID into SessionStore gateway_session_id
             if hasattr(self.backend, 'managed_session_id'):
@@ -671,7 +673,9 @@ class ExecutionMixin:
         
         return result
 
-    async def _adelegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
+    async def _adelegate_to_backend(
+        self, prompt: str, history_prompt: Optional[str] = None, **kwargs
+    ) -> Optional[str]:
         """Async delegation to an external managed backend (async parity with
         ``_delegate_to_backend``). Awaits the backend's async ``execute`` directly
         instead of bridging through a worker thread, then records prompt/response
@@ -684,7 +688,7 @@ class ExecutionMixin:
         result = await self.backend.execute(prompt, **kwargs)
 
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
+            self._append_to_chat_history({"role": "user", "content": history_prompt if history_prompt is not None else prompt})
             self._append_to_chat_history({"role": "assistant", "content": str(result)})
             if hasattr(self.backend, 'managed_session_id'):
                 msid = self.backend.managed_session_id
@@ -1016,7 +1020,7 @@ class ExecutionMixin:
         check_cancelled()
         self._last_stop_reason = "completed"
         self._last_error = None
-        planning_prompt = self._resolve_skill_invocation(prompt)
+        planning_prompt, _skill_grants = self._deferred_skill_invocation(prompt)
         allowed, planning_prompt = await self._aprepare_guarded_prompt(planning_prompt)
         check_cancelled()
         if not allowed:
@@ -1025,6 +1029,7 @@ class ExecutionMixin:
         check_cancelled()
         if not allowed:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
+        self._commit_skill_grants(_skill_grants, kwargs.get("tools"))
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
         with self._track_planned_turn() as turn:
