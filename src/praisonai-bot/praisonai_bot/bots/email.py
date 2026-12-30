@@ -39,6 +39,7 @@ from praisonaiagents.bots import (
 from ._session import BotSessionManager
 from ._unknown_user import is_sender_allowed
 from ._email_utils import decode_header_value, is_auto_reply, is_blocked_sender
+from ._sender_check import sender_problem
 from ._outbound_resilience import OutboundResilienceMixin
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         EMAIL_ADDRESS: Email address for the bot
         EMAIL_IMAP_SERVER: IMAP server (default: imap.gmail.com)
         EMAIL_SMTP_SERVER: SMTP server (default: smtp.gmail.com)
+        EMAIL_SENDER_AUTH_SERVER: Mail server whose sender check counts
     """
     
     _outbound_platform = "email"
@@ -87,6 +89,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         smtp_server: Optional[str] = None,
         imap_port: int = 993,
         smtp_port: int = 587,
+        sender_auth_server: Optional[str] = None,
         **kwargs,
     ):
         """Initialize the Email bot.
@@ -100,6 +103,10 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             smtp_server: SMTP server hostname (or EMAIL_SMTP_SERVER env var)
             imap_port: IMAP port (default: 993 for SSL)
             smtp_port: SMTP port (default: 587 for STARTTLS)
+            sender_auth_server: Name that your receiving mail server writes in its
+                ``Authentication-Results`` header, such as ``mx.google.com``. Mail
+                whose sender it did not confirm is dropped (or
+                EMAIL_SENDER_AUTH_SERVER env var)
             **kwargs: Additional arguments for forward compatibility
         """
         self._extra_kwargs = kwargs
@@ -116,6 +123,14 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         self._smtp_server = smtp_server or os.environ.get("EMAIL_SMTP_SERVER", "smtp.gmail.com")
         self._imap_port = imap_port
         self._smtp_port = smtp_port
+        if sender_auth_server is None:
+            sender_auth_server = os.environ.get("EMAIL_SENDER_AUTH_SERVER")
+        if sender_auth_server is not None and not sender_auth_server.strip():
+            raise ValueError(
+                "sender_auth_server is set but empty. Name the server, such as "
+                "mx.google.com, or remove the setting."
+            )
+        self._sender_auth_server = sender_auth_server
         
         self._is_running = False
         self._bot_user: Optional[BotUser] = None
@@ -169,6 +184,15 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 "App password required. Set EMAIL_APP_PASSWORD env var or pass token parameter."
             )
         
+        if self._sender_auth_server is None and (
+            self.config.allowed_users or getattr(self.config, "owner_user_id", None)
+        ):
+            logger.warning(
+                "The email channel answers listed senders, but reads the sender from the "
+                "From line only. Set sender_auth_server to the name your mail server writes "
+                "in the Authentication-Results header (Gmail: mx.google.com)."
+            )
+
         # Test connection
         probe = await self.probe()
         if not probe.ok:
@@ -315,6 +339,13 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         self._processed_uids.add(num)
                         continue
                     
+                    if self._sender_auth_server is not None:
+                        problem = sender_problem(email_message, self._sender_auth_server)
+                        if problem:
+                            logger.warning("Dropped email %s from %s: %s", uid, sender_email, problem)
+                            self._processed_uids.add(num)
+                            continue
+
                     # Extract body
                     body = self._extract_body(email_message)
                     subject = decode_header_value(email_message.get("Subject", "(No Subject)"))

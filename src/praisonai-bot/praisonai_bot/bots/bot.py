@@ -59,6 +59,7 @@ _EXTRA_ENV_MAP = {
         "email_address": "EMAIL_ADDRESS",
         "imap_server": "EMAIL_IMAP_SERVER",
         "smtp_server": "EMAIL_SMTP_SERVER",
+        "sender_auth_server": "EMAIL_SENDER_AUTH_SERVER",
     },
     "agentmail": {
         "inbox_id": "AGENTMAIL_INBOX_ID",

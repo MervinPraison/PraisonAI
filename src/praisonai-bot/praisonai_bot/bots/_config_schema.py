@@ -683,6 +683,10 @@ class ChannelConfigSchema(BaseModel):
     email_address: Optional[str] = None  # Email
     imap_server: Optional[str] = None  # Email  
     smtp_server: Optional[str] = None  # Email
+    sender_auth_server: Optional[str] = Field(
+        default=None,
+        description='Email: the name your mail server writes in its Authentication-Results header, such as mx.google.com. Mail whose sender it did not confirm is dropped.',
+    )
     inbox_id: Optional[str] = None  # AgentMail
     domain: Optional[str] = None  # AgentMail
     
