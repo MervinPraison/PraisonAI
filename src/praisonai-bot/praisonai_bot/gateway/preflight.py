@@ -370,12 +370,16 @@ def _preflight_settings(config_path: str) -> Dict[str, Any]:
     except OSError:
         return {}
     block = (cfg.get("gateway") or {}).get("preflight") or {}
+    if block:  # ``${VAR}`` may be set in ~/.praisonai/.env only
+        from praisonai_bot.cli.features.gateway import _load_praisonai_env_file
+
+        _load_praisonai_env_file()
     block = {key: resolve_env_token(value) for key, value in block.items()}
     block = {key: value for key, value in block.items() if value not in (None, "")}
     try:
         return GatewayPreflightSchema(**block).model_dump(exclude_none=True)
     except ValueError:  # the start that follows refuses the file and says why
-        return {}
+        return {"verify_turn": False}  # so send no model request before it does
 
 
 def resolve_verify_turn(config_path: str) -> Tuple[bool, str]:

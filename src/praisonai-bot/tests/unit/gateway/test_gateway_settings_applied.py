@@ -210,3 +210,54 @@ async def test_reload_names_what_only_a_restart_applies(monkeypatch, tmp_path, c
     caplog.clear()
     await gateway.reload_config(str(path))
     assert "gateway.max_rss_mb and gateway.push changed; restart the gateway to apply it" in caplog.text
+
+
+async def test_interval_of_liveness_switched_on_in_code_stays(monkeypatch):
+    from praisonaiagents.gateway.config import LivenessConfig
+
+    config = GatewayConfig(heartbeat_interval=7, liveness=LivenessConfig(enabled=True, interval_ms=30000))
+    gateway = await _start(monkeypatch, {}, config)
+    assert gateway._liveness_policy().interval_ms == 30000
+
+
+async def test_reload_names_a_changed_heartbeat_interval(monkeypatch, tmp_path, caplog):
+    import yaml
+
+    config = {"agents": {"a": {"instructions": "hi"}}, "gateway": {"heartbeat_interval": 7},
+              "channels": {"telegram": {"token": "1:a", "routes": {"default": "a"}}}}
+    gateway = await _start(monkeypatch, {"heartbeat_interval": 7})
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(config))
+    await gateway.reload_config(str(path))
+    gateway._channel_bots = {"telegram": object()}
+    monkeypatch.setattr(gateway, "stop_channels", gateway.start_channels)
+    config["gateway"]["heartbeat_interval"] = 30
+    path.write_text(yaml.safe_dump(config))
+    caplog.clear()
+    await gateway.reload_config(str(path))
+    assert "gateway.heartbeat_interval changed; restart the gateway to apply it" in caplog.text
+
+
+@pytest.mark.parametrize("switches", [
+    "stt: 0, voice: 1, streaming: 1",
+    "stt: 'f', voice: 't', streaming: 'on'",
+])
+def test_switches_reach_the_channel_as_booleans(tmp_path, switches):
+    path = tmp_path / "gateway.yaml"
+    path.write_text("agents: {a: {instructions: hi}}\n"
+                    f"channels: {{telegram: {{token: '1:a', routes: {{default: a}}, {switches}}}}}\n")
+    channel = WebSocketGateway.load_gateway_config(str(path))["channels"]["telegram"]
+    assert channel["stt"] is False and channel["voice"] is True  # 0 == False would pass
+    assert channel["streaming"]["mode"] == "draft"
+
+
+def test_preflight_reads_the_env_file_and_sends_nothing_for_a_bad_block(monkeypatch, tmp_path):
+    from praisonai_bot.gateway import preflight
+
+    path = tmp_path / "gateway.yaml"
+    path.write_text("gateway:\n  preflight:\n    strict: ${STRICT}\n")
+    monkeypatch.setattr("praisonai_bot.cli.features.gateway._load_praisonai_env_file",
+                        lambda: os.environ.__setitem__("STRICT", "true"))
+    assert preflight.resolve_strict_preflight(str(path)) is True
+    path.write_text("gateway:\n  preflight:\n    verify_turn: false\n    verify_turn_timout: 5\n")
+    assert preflight.resolve_verify_turn(str(path))[0] is False

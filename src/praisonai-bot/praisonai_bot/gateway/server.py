@@ -2015,6 +2015,7 @@ class WebSocketGateway:
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
         self._liveness_interval_in_file = False
+        self._heartbeat_in_file = False
 
         # Issue #2533: bounded drain window applied when a hot-reload restarts
         # a channel, so in-flight turns on that channel finish before it is
@@ -7339,7 +7340,9 @@ class WebSocketGateway:
         # interval was explicitly zeroed to disable liveness.
         interval_ms = cfg.interval_ms
         written = self._liveness_interval_in_file or interval_ms != type(cfg)().interval_ms
-        if not written and self.config.heartbeat_interval:
+        # Liveness that was switched on in code keeps its interval, the default one too.
+        kept = written or (cfg.enabled and not self._heartbeat_in_file)
+        if not kept and self.config.heartbeat_interval:
             interval_ms = int(self.config.heartbeat_interval * 1000)
         from praisonaiagents.gateway.protocols import LivenessPolicy
 
@@ -11670,8 +11673,10 @@ class WebSocketGateway:
                             and isinstance(existing.get(key), dict)
                         ):
                             merged[name][key] = val
-                        # ``streaming: true`` was expanded to a block.
-                        elif key == "streaming" and isinstance(existing.get(key), (bool, str)):
+                        # The switches are used as the schema read them: ``streaming:
+                        # true`` became a block, and ``stt: 0`` became ``False``.
+                        elif key in ("streaming", "stt", "voice") and isinstance(
+                                existing.get(key), (bool, str, int)):
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
@@ -15246,7 +15251,7 @@ class WebSocketGateway:
                 await self._close_tunnel()
             logger.warning("gateway.tunnel changed; restart the gateway to apply it fully")
 
-        at_start = [name for name in ("max_rss_mb", "push")
+        at_start = [name for name in ("max_rss_mb", "push", "heartbeat_interval")
                     if any(p == f"gateway.{name}" or p.startswith(f"gateway.{name}.") for p in changed_paths)]
         if at_start:
             logger.warning("gateway.%s changed; restart the gateway to apply it", " and gateway.".join(at_start))
@@ -15837,6 +15842,7 @@ class WebSocketGateway:
 
                 self._trace = EventBusGatewayTraceHook()
         self._liveness_interval_in_file = "interval_ms" in (gw_cfg.get("liveness") or {})
+        self._heartbeat_in_file = gw_cfg.get("heartbeat_interval") is not None
         redis = {k: v for k, v in ((gw_cfg.get("push") or {}).get("redis") or {}).items() if v not in (None, "")}
         if redis:
             self.config.push.redis = core_config.RedisConfig(
