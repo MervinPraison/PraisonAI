@@ -149,7 +149,7 @@ export interface LearnStorageBackend {
  *
  * Same schema as Python (`key TEXT PRIMARY KEY, data TEXT, created_at,
  * updated_at`) so a database written by either SDK is readable by the other.
- * Uses `better-sqlite3` when it is installed, else the driver built into Node
+ * Uses `better-sqlite3` when it is installed and works, else the driver built into Node
  * 22.5 and later; without either it throws {@link LearnBackendNotAvailableError}
  * at construction.
  */
@@ -172,13 +172,20 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     this.dbPath = dbPath ? expandUser(dbPath) : path.join(getLearnDir(), 'learn.db');
     this.tableName = tableName;
 
-    let Database: any;
+    const open = (Database: any) => {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      return new Database(this.dbPath);
+    };
     try {
       // Optional dependency; resolved synchronously so the store API stays sync like Python.
-      Database = nodeRequire()('better-sqlite3');
+      // It loads its native part when a file is opened, so that can still fail here.
+      this._db = open(nodeRequire()('better-sqlite3'));
     } catch (err) {
-      Database = builtinSqlite();
-      if (!Database) throw new LearnBackendNotAvailableError(
+      // The driver works, and the file is at fault.
+      if (String((err as { code?: unknown })?.code).startsWith('SQLITE_')) throw err;
+      const Builtin = builtinSqlite();
+      if (Builtin) this._db = open(Builtin);
+      else throw new LearnBackendNotAvailableError(
         'sqlite',
         `Learn backend 'sqlite' requires the optional 'better-sqlite3' package, which could not be loaded: ${
           (err as Error)?.message ?? String(err)
@@ -187,8 +194,6 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
       );
     }
 
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this._db = new Database(this.dbPath);
     // backends.py:211-213
     try {
       this._db.pragma('journal_mode = WAL');
