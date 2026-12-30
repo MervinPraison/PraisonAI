@@ -139,8 +139,9 @@ def test_the_other_calls_of_the_round_are_answered(server, monkeypatch, way, mod
     results = _results(agent.chat_history)
     assert len(results) == 3
     assert "stop here" in results[1]
-    if model == "gpt-4o-mini":  # a batch of the LiteLLM loops ends without the finished results
-        assert "FOUND" in results[0]
+    assert "FOUND" in results[0]
+    if parallel and (way, model) != ("iter_stream", "gpt-4o-mini"):  # that stream runs calls in turn
+        assert "FOUND" in results[2]
     assert _results(get_default_session_store().get_chat_history("s")) == results
 
 

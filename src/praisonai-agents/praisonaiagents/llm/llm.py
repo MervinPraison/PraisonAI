@@ -31,7 +31,7 @@ from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, Idle
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
 from ..tools.call_executor import (
-    DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
+    DeferredToolResult, ToolCall, ToolCapacityError, ToolResult, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import _offered_name, build_tool_definition
@@ -359,16 +359,6 @@ def _stage_tool_turns(turns, messages, start, skipped_ids):
         # Only the approved final reply owns the text, including streamed preambles.
         turns.append({**messages[start], "content": "", "tool_calls": calls})
         turns.extend(results)
-
-
-def _keep_tool_turns(error, turns, messages, skipped_ids):
-    """Hand the tool rounds of a turn to the agent with the tool error that ends it."""
-    if turns is None:
-        return
-    start = _answer_open_calls(error, messages, skipped_ids)
-    if start is not None:
-        _stage_tool_turns(turns, messages, start, skipped_ids)
-    error._praisonai_tool_turns = turns
 
 
 # Claude models that think within a token budget. Newer ones think adaptively.
@@ -3479,6 +3469,23 @@ Respond with ONLY a valid JSON tool call in this format:
             skipped_ids.add(tool_result.tool_call_id)
             self._register_deferred_if_any(tool_result)
 
+    def _keep_tool_turns(self, error, turns, messages, skipped_ids):
+        """Hand the tool rounds of a turn to the agent with the tool error that ends it."""
+        finished = getattr(error, "_praisonai_finished_calls", None) or ()
+        error._praisonai_finished_calls = None  # an outer agent has calls of its own
+        if turns is None:
+            return
+        for result in finished:  # of the batch that the error cut
+            self._track_tool_result(skipped_ids, result)
+            if not self._try_append_multimodal_tool_result(
+                    messages, result.result, result.tool_call_id, result.function_name, []):
+                messages.append(self._create_tool_message(
+                    result.function_name, result.result, result.tool_call_id, result.is_ollama))
+        start = _answer_open_calls(error, messages, skipped_ids)
+        if start is not None:
+            _stage_tool_turns(turns, messages, start, skipped_ids)
+        error._praisonai_tool_turns = turns
+
     def _register_deferred_if_any(self, tool_result: Any) -> None:
         """Register a deferred tool result so its eventual value is not lost.
 
@@ -5830,7 +5837,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
             if isinstance(error, ToolExecutionError):
-                _keep_tool_turns(error, tool_turns, messages, skipped_ids)
+                self._keep_tool_turns(error, tool_turns, messages, skipped_ids)
             _get_display_functions()['display_error'](f"Error in get_response: {str(error)}")
             raise
 
@@ -6727,7 +6734,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             yield f"Task interrupted: {cancelled}"
         except Exception as e:
             if isinstance(e, ToolExecutionError):
-                _keep_tool_turns(e, tool_turns, messages, skipped_ids)
+                self._keep_tool_turns(e, tool_turns, messages, skipped_ids)
             logger.error(f"Error in get_response_stream: {e}")
             raise
 
@@ -6822,6 +6829,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         def _inject_steering(msgs) -> None:
             inject_steering(msgs, steering_drain)
 
+        def _note_finished(error, dispatch_specs, results):
+            # _keep_tool_turns() gives these results to the agent.
+            error._praisonai_finished_calls = [
+                ToolResult(fn, args, result, tc_id, is_ollama=False)
+                for (fn, args, tc_id), result in zip(dispatch_specs, results)
+                if not isinstance(result, BaseException)
+            ]
+
         async def _dispatch_tool_batch(dispatch_specs, iteration_index):
             """Run a batch of (function_name, arguments, tool_call_id) dispatches.
 
@@ -6843,9 +6858,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ), return_exceptions=True)
                 for item in results:
                     if isinstance(item, BaseException):
+                        _note_finished(item, dispatch_specs, results)
                         raise item
                 return results
-            return [await _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs]
+            results = []
+            try:
+                for spec in dispatch_specs:
+                    results.append(await _dispatch_tool(*spec, iteration_index))
+            except ToolExecutionError as error:
+                _note_finished(error, dispatch_specs, results)
+                raise
+            return results
 
         try:
             import litellm
@@ -7742,7 +7765,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
             if isinstance(error, ToolExecutionError):
-                _keep_tool_turns(error, tool_turns, messages, skipped_ids)
+                self._keep_tool_turns(error, tool_turns, messages, skipped_ids)
             if LLMContextLengthExceededException(str(error))._is_context_limit_error(str(error)):
                 raise LLMContextLengthExceededException(str(error))
             _get_display_functions()['display_error'](f"Error in get_response_async: {str(error)}")
