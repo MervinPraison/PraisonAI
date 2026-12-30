@@ -421,6 +421,38 @@ class TestRerankCapabilities:
         
         assert len(result.results) == 1
 
+    @pytest.mark.parametrize("return_documents", [True, False])
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    def test_rerank_keeps_index_score_and_document(self, monkeypatch, asynchronous, return_documents):
+        """LiteLLM's response holds dicts, not objects."""
+        import asyncio
+        import litellm
+        from litellm.types.rerank import RerankResponse
+        from praisonai.capabilities.rerank import arerank, rerank
+
+        best = {"index": 2, "relevance_score": 0.9, "document": {"text": "c"}}
+        response = RerankResponse(results=[best, {"index": 0, "relevance_score": 0.1}])
+
+        async def answer(**kwargs):
+            return response
+
+        monkeypatch.setattr(litellm, "rerank", lambda **kwargs: response)
+        monkeypatch.setattr(litellm, "arerank", answer)
+        options = {"query": "q", "documents": ["a", "b", "c"], "return_documents": return_documents}
+        result = asyncio.run(arerank(**options)) if asynchronous else rerank(**options)
+
+        if not return_documents:
+            best = {"index": 2, "relevance_score": 0.9}
+        assert result.results == [best, {"index": 0, "relevance_score": 0.1}]
+
+    def test_rerank_without_results(self, monkeypatch):
+        import litellm
+        from litellm.types.rerank import RerankResponse
+        from praisonai.capabilities.rerank import rerank
+
+        monkeypatch.setattr(litellm, "rerank", lambda **kwargs: RerankResponse(results=None))
+        assert rerank("q", ["a"]).results == []
+
 
 class TestModerationsCapabilities:
     """Tests for moderation capabilities."""
