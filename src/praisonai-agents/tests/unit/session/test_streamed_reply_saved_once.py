@@ -153,3 +153,23 @@ def test_start_with_stream_saves_the_turn_when_it_ends(bodies, tmp_path, llm):
     with agent.ephemeral():
         list(agent.start("three", stream=True))
     assert _stored(copy) == _stored(session) == expected
+
+
+@pytest.mark.parametrize("ask", [
+    lambda agent, prompt: agent.start(prompt),
+    lambda agent, prompt: list(agent.start(prompt, stream=True)),
+    lambda agent, prompt: list(agent.iter_stream(prompt)),
+], ids=["start", "start-stream", "iter_stream"])
+def test_a_restarted_agent_adds_only_its_own_turn_to_the_copy(bodies, tmp_path, ask):
+    session = tmp_path.name
+    for prompt in ("one", "two", "three"):
+        ask(_agent(session, auto_save=f"{session}-copy"), prompt)
+    turns = ["one", "re: one", "two", "re: two", "three", "re: three"]
+    assert _stored(session) == _stored(f"{session}-copy") == turns
+
+
+def test_a_copy_that_starts_later_holds_the_whole_session(bodies, tmp_path):
+    session = tmp_path.name
+    _agent(session).start("one")
+    _agent(session, auto_save=f"{session}-copy").start("two")
+    assert _stored(f"{session}-copy") == ["one", "re: one", "two", "re: two"]

@@ -739,14 +739,18 @@ class MemoryMixin:
                     history = _complete_exchanges(history)
                     # The store returns LLM-shaped dicts (to_llm_message), so
                     # keep tool_calls / tool_call_id intact (#6217).
-                    self.chat_history[:0] = [dict(msg) for msg in history]
-                    # Restored turns already live in the auto-save session:
+                    # Restored turns that already live in the auto-save session:
                     # move the cursor past them so they are not re-appended.
-                    auto_save = getattr(self, "auto_save", None)
-                    if auto_save and auto_save == self._session_id:
-                        self._auto_save_last_index = (
-                            getattr(self, "_auto_save_last_index", 0) + len(history)
-                        )
+                    auto_save, saved = getattr(self, "auto_save", None), 0
+                    if auto_save == self._session_id:
+                        saved = len(history)
+                    elif auto_save:  # a copy: it holds them up to its own last messages
+                        turns = list(map(key, history))
+                        last = list(map(key, self._read_session_view(auto_save)))[-2:]
+                        saved = next((end for end in range(len(turns), 0, -1)
+                                      if last and turns[max(end - len(last), 0):end] == last), 0)
+                    self.chat_history[:0] = [dict(msg) for msg in history]
+                    self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
                     logger.info(f"Restored session {self._session_id} with {len(history)} messages from JSON store")
             self._session_resume_pending = False
         except OSError as e:
