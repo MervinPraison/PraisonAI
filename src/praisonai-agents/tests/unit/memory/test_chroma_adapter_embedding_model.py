@@ -104,3 +104,14 @@ def test_non_openai_embedder_is_routed_with_its_provider(embedded_with, tmp_path
     memory.search_long_term("dark mode", limit=3)
 
     assert embedded_with == ["ollama/nomic-embed-text", "ollama/nomic-embed-text"]
+
+
+def test_provider_without_model_keeps_the_default_model(embedded_with, tmp_path):
+    from praisonaiagents.memory.memory import Memory
+    memory = Memory(config={
+        "provider": "chroma",
+        "rag_db_path": str(tmp_path / "chroma"),
+        "embedder": {"provider": "ollama"},
+    })
+    memory.store_long_term("the user prefers dark mode")
+    assert embedded_with == ["text-embedding-3-small"]

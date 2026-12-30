@@ -290,7 +290,9 @@ class Memory(MemoryCoreMixin):
         """
         if not isinstance(embedder_config, dict):
             return "text-embedding-3-small"
-        model = (embedder_config.get("config") or {}).get("model") or "text-embedding-3-small"
+        model = (embedder_config.get("config") or {}).get("model")
+        if not model:
+            return "text-embedding-3-small"  # the default is an OpenAI model whatever the provider
         provider = embedder_config.get("provider")
         if provider and provider != "openai" and not model.startswith(f"{provider}/"):
             model = f"{provider}/{model}"
