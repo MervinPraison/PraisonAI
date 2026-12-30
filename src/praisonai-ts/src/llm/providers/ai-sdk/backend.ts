@@ -34,7 +34,8 @@ import { setHidden } from '../../../utils/hidden';
 import { hasNoEffect } from '../../../utils/parity-notice';
 import { isOutOfCredit, withRetries } from '../../retry';
 import { getApiKeyFromEnv, parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage, withInstruction } from './adapter';
+import { toJsonSchema } from '../../../schema/to-json-schema';
+import { claudeRefuses, toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage, withInstruction, withSchema } from './adapter';
 import { getAISDKVersion } from './version';
 import { importAISDK } from './import-ai';
 import { aiSdkCaching, aiSdkReasoning, anthropicRejectsSamplingParams, forcedToolText } from '../reasoning';
@@ -62,6 +63,16 @@ import { attributionHeaders } from '../../attribution';
  * peer dependency. The actual types are checked at runtime.
  */
 let _aiModule: any = null;
+
+/** The object in an answer that came as text, checked as `generateObject` of the AI SDK does. */
+async function objectOf<T>({ text, finishReason, usage, providerMetadata }: any, schema: unknown): Promise<T> {
+  const reason = mapFinishReasonToProvider(finishReason);
+  const { checkAnswer } = await import('../../../schema/check-answer');
+  const checked = reason === 'content_filter' ? { problem: '' } : await checkAnswer(schema, text);
+  if ('text' in checked) return checked.value as T;
+  throw withUsage(reason === 'content_filter' ? refusedError(text) : reason === 'length' ? cutObjectError(text) : invalidOutputError(checked.problem, text),
+    toPraisonUsage(usage, providerMetadata));
+}
 
 async function getAIModule(): Promise<any> {
   if (!_aiModule) {
@@ -437,8 +448,10 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    const callOptions = await this.callOptions(options, ai);
-    callOptions.schema = toAISDKSchema(options.schema, ai);
+    const schema = toJsonSchema(options.schema);
+    const asText = claudeRefuses(this.modelId, schema);
+    const callOptions = await this.callOptions(asText ? { ...options, messages: withSchema(options.messages, schema) } : options, ai);
+    if (!asText) callOptions.schema = toAISDKSchema(options.schema, ai);
 
     // Create abort controller for timeout
     const controller = new AbortController();
@@ -450,12 +463,12 @@ export class AISDKBackend implements LLMProvider {
     try {
       callOptions.abortSignal = merged.signal;
       
-      const result = await withRetries<any>(() => ai.generateObject(callOptions as any), {
+      const result = await withRetries<any>(() => (asText ? ai.generateText(callOptions as any) : ai.generateObject(callOptions as any)), {
         maxRetries: options.maxRetries ?? this.config.maxRetries, signal: merged.signal,
       });
       
       return {
-        object: result.object as T,
+        object: asText ? await objectOf<T>(result, options.schema) : result.object as T,
         usage: toPraisonUsage(result.usage, result.providerMetadata) ?? {
           promptTokens: 0,
           completionTokens: 0,
@@ -469,11 +482,12 @@ export class AISDKBackend implements LLMProvider {
       throw withUsage(this.failure(
         options.signal?.aborted ? cancelledError(error)
           : controller.signal.aborted ? timedOutError(error)
+          : error instanceof ModelAnswerError ? error
           : stopped?.finishReason === 'length' ? cutObjectError(stopped.text ?? '')
           : stopped?.finishReason === 'content-filter' ? refusedError(stopped.text)
           : stopped?.name === 'AI_NoObjectGeneratedError' && stopped.text ? invalidOutputError(stopped.message ?? '', stopped.text)
           : classifyError(error, this.asked)
-      ), toPraisonUsage(stopped?.usage));
+      ), error instanceof ModelAnswerError ? undefined : toPraisonUsage(stopped?.usage));
     } finally {
       clearTimeout(timeoutId);
       merged.cleanup();

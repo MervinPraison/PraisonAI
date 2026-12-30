@@ -31,8 +31,7 @@ import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
 import { base64Bytes } from '../../../utils/base64';
 import { hasNoEffect } from '../../../utils/parity-notice';
-import { schemaFor } from '../schema-rules';
-import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage, withInstruction } from './adapter';
+import { claudeRefuses, mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage, withInstruction, withSchema } from './adapter';
 import type { AISDKModelObject, ModelObjectSettings } from './model-object-types';
 
 type Part = Record<string, any>;
@@ -109,11 +108,8 @@ export class AISDKModelProvider extends BaseProvider {
     const asTool = v1 && model.defaultObjectGenerationMode === 'tool';
     // A model that does not take a schema has to read it in the prompt.
     const inPrompt = !asTool && (v1 ? !model.supportsStructuredOutputs : model.supportsStructuredOutputs === false);
-    // The package passes on what Claude then refuses, such as a schema within itself.
-    const refused = !v1 && /claude/i.test(this.modelId) && !schemaFor('claude', schema);
-    const messages = inPrompt || refused
-      ? [{ role: 'system' as const, content: schemaInstruction(options.messages, schema) }, ...options.messages.filter((m) => m.role !== 'system')]
-      : options.messages;
+    const refused = !v1 && claudeRefuses(this.modelId, schema);
+    const messages = inPrompt || refused ? withSchema(options.messages, schema) : options.messages;
     const call = this.callOptions({ ...options, messages });
     this.checkThinking(call);
     if (v1) {
@@ -443,9 +439,4 @@ async function* readAll(stream: any, asked: AskedModel): AsyncGenerator<Part> {
 function toToolChoice(choice: any): { type: string; toolName?: string } | undefined {
   if (!choice || typeof choice === 'string') return choice && { type: choice };
   return { type: 'tool', toolName: choice.toolName ?? choice.function?.name };
-}
-
-function schemaInstruction(messages: Message[], schema: object): string {
-  const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
-  return [...system, `Respond only with JSON that matches this schema:\n${JSON.stringify(schema)}`].join('\n\n');
 }

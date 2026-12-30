@@ -17,6 +17,7 @@ import type {
 import { isSchemaObject } from '../../../schema/to-json-schema';
 import { toolCallInput } from '../../tool-arguments';
 import { pictureOf, withoutEmptyText } from '../image-parts';
+import { schemaFor } from '../schema-rules';
 import { claudeUsage, tokenUsage } from '../usage';
 import { importAISDK } from './import-ai';
 
@@ -332,6 +333,16 @@ export function withInstruction(messages: Message[], text: string): Message[] {
   const last = messages.map((message) => message.role).lastIndexOf('system');
   if (last < 0) return [{ role: 'system', content: text }, ...messages];
   return messages.map((message, index) => (index === last ? { ...message, content: `${message.content}\n\n${text}` } : message));
+}
+
+/** Whether `modelId` is a Claude that cannot take `schema`. The package passes on what Claude then refuses, such as a map or a schema within itself. */
+export const claudeRefuses = (modelId: string, schema: object): boolean => /claude/i.test(modelId) && !schemaFor('claude', schema);
+
+/** `messages` with `schema` in the instructions, for a model that cannot take it in another way. */
+export function withSchema(messages: Message[], schema: object): Message[] {
+  const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
+  const content = [...system, `Respond only with JSON that matches this schema:\n${JSON.stringify(schema)}`].join('\n\n');
+  return [{ role: 'system', content }, ...messages.filter((m) => m.role !== 'system')];
 }
 
 /**

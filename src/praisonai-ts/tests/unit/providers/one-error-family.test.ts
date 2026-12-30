@@ -8,9 +8,11 @@ import { inspect } from 'node:util';
 import OpenAI from 'openai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { LLMError, PraisonAIError } from '../../../src/errors';
+import { toModelError } from '../../../src/llm/model-error';
 import { Agent } from '../../../src/agent/simple';
 import { AnthropicProvider, GoogleProvider, OpenAIProvider } from '../../../src/llm/providers';
 import { AISDKBackend, AISDKError } from '../../../src/llm/providers/ai-sdk';
+import { isProviderSupported } from '../../../src/llm/providers/ai-sdk/provider-map';
 import { AISDKModelProvider } from '../../../src/llm/providers/ai-sdk/model-object';
 import type { LLMProvider } from '../../../src/llm/providers/types';
 
@@ -364,4 +366,23 @@ it('says what a refusal means when the provider only calls it "Error"', async ()
   server.setScript(() => ({ status: 429, error: { type: 'rate_limit_error', message: 'Error' } }));
   const failure = await ways.Claude.client().generateText({ messages }).catch((error) => error);
   expect(failure.message).toBe('anthropic answered 429 and gave no reason. Wait and try again, send fewer requests at a time, or set fallbackModels.');
+});
+
+describe('a model of an open family that OpenAI does not have', () => {
+  const missing = Object.assign(new Error('The model does not exist'), { status: 404 });
+  const advice = (model: string, provider = 'openai', url?: string) => toModelError(Object.assign(new Error(missing.message), missing), { provider, model, url }).message;
+
+  it.each(['llama3.2', 'qwen3', 'phi4', 'gemma3'])('%s: name the provider too', (model) => {
+    expect(advice(model, 'openai', 'https://api.openai.com/v1')).toContain(`OpenAI has no "${model}". Name the provider too, such as "ollama/${model}" or "groq/${model}".`);
+  });
+
+  it('offers only providers that there are', () => {
+    expect(advice('kimi-k2')).toContain('"openrouter/moonshotai/kimi-k2", or set baseURL to the address of Moonshot.');
+    for (const provider of ['ollama', 'groq', 'openrouter']) expect(isProviderSupported(provider)).toBe(true);
+  });
+
+  it('leaves other names, and a server of your own, as they were', () => {
+    expect(advice('gpt-99')).toContain('Check the model name "gpt-99".');
+    expect(advice('llama3.2', 'openai-compatible', 'http://localhost:8000/v1')).toContain('Check the model name "llama3.2" and the address http://localhost:8000/v1.');
+  });
 });
