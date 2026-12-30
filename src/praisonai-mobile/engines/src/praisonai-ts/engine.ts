@@ -95,6 +95,7 @@ const UNFINISHED: Readonly<Record<string, string>> = {
   length_truncated: "the answer was cut off at the model's token limit",
   timeout: "the time limit was reached before the answer was complete",
   content_filtered: "the provider's content filter stopped the answer",
+  suspended: "a tool waits for an approval that this app cannot give",
 };
 
 /** Capabilities, stated against what the engine can REPORT. */

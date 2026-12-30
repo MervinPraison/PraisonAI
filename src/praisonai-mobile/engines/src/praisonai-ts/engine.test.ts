@@ -248,6 +248,7 @@ for (const [reason, text, says] of [
   ["length_truncated", "half an answer", /token limit/],
   ["timeout", "half an answer", /time limit/],
   ["content_filtered", "", /content filter/],
+  ["suspended", "", /approval/],
 ] as const) {
   test(`an answer that ended as ${reason} is an error that says why`, async () => {
     const last = (await collect(build(fakeAgent([{ type: "finish", text }], reason)))).at(-1)!;
