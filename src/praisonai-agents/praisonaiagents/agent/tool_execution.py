@@ -1071,9 +1071,12 @@ def _fence_external_text(function_name: str, text: str) -> str:
 def _file_root(agent, function_name) -> dict:
     """The workspace that relative paths of a tool that changes files start from, if the agent has one."""
     from ..approval.utils import _FILE_TOOL_PREFIXES
-    root = getattr(getattr(agent, "_workspace", None), "root", None)
-    return {"root": str(root)} if root and (
-        function_name == "apply_patch" or function_name in _FILE_TOOL_PREFIXES) else {}
+    if function_name != "apply_patch" and function_name not in _FILE_TOOL_PREFIXES:
+        return {}
+    root = getattr(getattr(agent, "_workspace", None), "root", None) \
+        or _reported_by_tool(agent, function_name, "read_root")
+    root = root() if callable(root) else root
+    return {"root": str(root)} if root else {}
 
 
 # Phrases that name a temporary failure. Whole phrases: "corporate spending limit",
@@ -3841,13 +3844,13 @@ class ToolExecutionMixin:
     def _read_kind(self, function_name) -> dict:
         """Which rules and defaults ``resolve_read_action`` applies to this tool."""
         from ..approval import get_approval_registry
-        from ..approval.utils import READ_CONTENT_TOOLS
+        from ..approval.utils import reaches_contents
         scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
         backend = getattr(self, "_approval_backend", None)
         if backend is None or getattr(backend, "attached_by_default", False) is True:
             scope = self._handoff_source_backend()[1] or scope
         return {"read_file": function_name.endswith("read_file"),
-                "contents": function_name in READ_CONTENT_TOOLS,
+                "contents": reaches_contents(function_name),
                 "ask_secrets": not any(get_approval_registry().allows_all_uses(function_name, one)
                                        for one in self._grant_scopes(scope))}
 
@@ -4246,6 +4249,7 @@ class ToolExecutionMixin:
             try:
                 from ..approval.utils import (
                     bare_argument_name, build_call_target, build_permission_target, fold_argument_names, named_targets,
+                    patch_targets,
                 )
                 # Names are usually settled by ``_clean_tool_arguments`` already. The
                 # arguments of an MCP tool or an unknown one arrive as they were sent.
@@ -4263,6 +4267,8 @@ class ToolExecutionMixin:
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
                 named = named_targets(function_name, arguments)
+                if function_name in ("copy_file", "move_file"):
+                    named += [t for t in patch_targets(function_name, arguments) if t not in named]
                 targets += [t for t in named if t not in targets]
                 if named and function_name != "execute_command":
                     root = _reported_by_tool(self, function_name, "read_root")

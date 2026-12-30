@@ -150,7 +150,10 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
     "multiedit": "edit",
+    "code_apply_diff": "edit",
+    "code_search_replace": "edit",
     "write_file": "write",
+    "code_write_file": "write",
     "acp_create_file": "write",
     "delete_file": "delete",
     "acp_delete_file": "delete",
@@ -162,7 +165,6 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
 FILE_EDIT_TOOLS = frozenset({
     *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
     "edit", "write", "apply_patch", "multi_edit", "ast_grep_rewrite",
-    "code_write_file", "code_apply_diff", "code_search_replace",
     "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
 })
 
@@ -189,6 +191,16 @@ READ_LISTING_TOOLS = frozenset({
     "list_files", "code_list_files", "list_directory", "list_skill_scripts",
     "glob", "glob_search", "glob_files", "get_file_info", "copy_file", "move_file",
 })
+
+def reaches_contents(tool_name: str) -> bool:
+    """Whether a read tool shows the contents of its files, or puts them where another tool can.
+
+    The secret-file default applies to these, and to the ``lsp_*`` tools.
+    """
+    return tool_name in READ_CONTENT_TOOLS or tool_name in ("copy_file", "move_file") \
+        or str(tool_name).startswith("lsp_")
+
+
 _READ_PATH_KEYS = _PATH_KEYS + (
     "directory", "dir", "dir_path", "search_path", "skill_path", "paths", "files",
 )
@@ -333,15 +345,28 @@ def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None
     return f"tool:{tool_name}:{approval_key(arguments)}" if arguments else f"tool:{tool_name}"
 
 
+def _written_by_copy(arguments: Optional[Dict[str, Any]]) -> List[str]:
+    """``write:<path>`` for the file that a copy or move creates: in a folder, it keeps its name."""
+    paths = _texts(arguments, ("dst",))
+    folders = [os.path.join(base, dst) for dst in paths
+               for base in (os.environ.get("PRAISONAI_WORKSPACE", ""), "")]
+    if any(folder.endswith(("/", os.sep)) or os.path.isdir(os.path.expanduser(folder)) for folder in folders):
+        paths += [os.path.join(dst, os.path.basename(src))
+                  for dst in list(paths) for src in _texts(arguments, _PATH_KEYS)]
+    return [f"write:{path}" for path in paths]
+
+
 def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
     """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
 
-    Empty for a text that is not a patch, which the tool refuses. Another tool has them only
-    when a call names several commands or paths: :func:`build_permission_target` gives none of those.
+    Empty for a text that is not a patch, which the tool refuses. A copy or move has the file
+    that it writes. Another tool has them only when a call names several commands or paths:
+    :func:`build_permission_target` gives none of those.
     """
     if tool_name != "apply_patch":
         named = named_targets(tool_name, arguments)
-        return named if len(named) > 1 else []
+        written = _written_by_copy(arguments) if tool_name in ("copy_file", "move_file") else []
+        return (named if len(named) > 1 else []) + written
     from ..tools.edit_tools import EditTools
 
     targets: Dict[str, None] = {}
