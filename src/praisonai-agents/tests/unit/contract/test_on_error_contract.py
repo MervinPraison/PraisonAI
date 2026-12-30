@@ -23,13 +23,15 @@ def _calls(agent):
     return seen
 
 
-@pytest.mark.parametrize("fails", [7, None], ids=["recovers", "keeps_failing"])  # 7: more than one attempt sends
+@pytest.mark.parametrize("fails", [True, None], ids=["recovers", "keeps_failing"])
 @pytest.mark.parametrize("mode,retry", [("chat", POLICY), ("achat", POLICY), ("stream", POLICY),
                                         ("chat", False), ("achat", False)])
 @pytest.mark.parametrize("route", ["native_chat", "native_responses"])
 def test_on_error_is_called_once_and_only_for_a_failed_turn(server, monkeypatch, route, mode, retry, fails):  # noqa: F811
     monkeypatch.setattr("praisonaiagents.agent.retry_utils.jittered_backoff", lambda *a, **k: 0)
     failed = []
+    if fails:  # more than the first attempt sends, less than all of them
+        fails = 4 if route == "native_chat" else 7
 
     def fault(n, req):
         if fails is None or len(failed) < fails:

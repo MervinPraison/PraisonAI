@@ -3551,7 +3551,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if self._custom_llm_reply_complete(reply):
             return reply
         if hasattr(self.llm_instance, "_last_stop_reason"):
-            self.llm_instance._last_stop_reason = "completed"
+            self.llm_instance._last_stop_reason = self._last_stop_reason = "completed"
         return None
 
     def _custom_llm_reflect(self, llm_kwargs, answer):
