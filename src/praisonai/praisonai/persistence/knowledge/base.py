@@ -59,6 +59,12 @@ def refuse_filters(filters: Optional[Dict[str, Any]], store: str, action: str) -
         )
 
 
+def refuse_ids_with_filters(ids: Optional[List[str]], filters: Optional[Dict[str, Any]]) -> None:
+    """Raise when a delete names ids and filters, for a store that applies only one of them."""
+    if ids and filters:
+        raise ValueError("delete() takes ids or filters, not both")
+
+
 @dataclass
 class KnowledgeDocument:
     """A document with vector embedding for semantic search."""
