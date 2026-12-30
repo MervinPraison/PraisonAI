@@ -266,11 +266,19 @@ def test_live_history_append_survives_awaited_compaction_notification():
 
 
 @pytest.mark.parametrize("entry", ["chat", "achat"])
-def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry):
+@pytest.mark.parametrize("custom_backend", [False, True])
+def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry, custom_backend, monkeypatch):
     import time
     from threading import Event
 
+    from unittest.mock import Mock
+
     agent = _agent(max_execution_time=1)
+    agent._using_custom_llm = custom_backend
+    custom_chat = Mock(return_value="must not send")
+    custom_achat = AsyncMock(return_value="must not send")
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery", custom_chat)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_with_recovery_async", custom_achat)
     agent.chat_history.extend(_history())
     entered, release = Event(), Event()
 
@@ -299,6 +307,8 @@ def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry):
         assert entered.is_set()
         assert time.monotonic() - start < 2.5
         create.assert_not_awaited()
+        custom_chat.assert_not_called()
+        custom_achat.assert_not_awaited()
     finally:
         release.set()
 
