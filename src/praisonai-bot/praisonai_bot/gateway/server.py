@@ -12051,6 +12051,16 @@ class WebSocketGateway:
                         "agent '%s' will run non-durably", agent_id,
                     )
 
+            tool_config = None
+            retry = agent_def.get("tool_retry_policy")
+            if retry is not None:
+                from praisonaiagents.tools.retry import retry_policy_from_yaml
+
+                try:
+                    tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
+                except ValueError as exc:
+                    raise ValueError(f"agents.{agent_id}: {exc}") from exc
+
             # Use model= (preferred) instead of deprecated llm=
             agent = Agent(
                 name=agent_id,
@@ -12069,6 +12079,7 @@ class WebSocketGateway:
                 api_key=api_key,
                 guardrails=guardrail_prompt,
                 execution=execution_cfg,
+                tool_config=tool_config,
             )
 
             # No memory configured: bot defaults may inject memory keyed on

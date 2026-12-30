@@ -635,3 +635,13 @@ def test_a_cancel_during_a_voice_post_keeps_that_turn():
     assert [m["content"] for m in room.chat_history] == [
         "find flats", "lead: lead here @writer", "writer: writer here",
     ]
+
+
+def test_gateway_agent_gets_its_tool_retry_policy():
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini", "tool_retry_policy": {"max_attempts": 5}}})
+    assert gateway.get_agent("a")._tool_retry_policy.max_attempts == 5
+    with pytest.raises(ValueError, match="agents.b"):
+        gateway._create_agents_from_config({"b": {"model": "gpt-4o-mini", "tool_retry_policy": "fast"}})

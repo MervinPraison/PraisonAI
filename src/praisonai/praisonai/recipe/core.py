@@ -1192,6 +1192,11 @@ def _build_agents_team(
     agent_map = {}  # name -> (agent, the tools it lists)
     for agent_cfg in agents_cfg:
         listed = _tool_list(agent_cfg.get("tools"))
+        retry = agent_cfg.get("tool_retry_policy")
+        tool_config = None
+        if retry is not None:
+            from praisonaiagents.tools.retry import retry_policy_from_yaml
+            tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
         agent = Agent(
             name=agent_cfg.get("name", "Agent"),
             role=agent_cfg.get("role", ""),
@@ -1200,6 +1205,7 @@ def _build_agents_team(
             tools=resolve(listed),
             llm=agent_cfg.get("llm"),
             output=agent_output(agent_cfg),
+            tool_config=tool_config,
         )
         attach_file_permissions(agent, agent_cfg, workflow_config)
         apply_file_approval(agent, agent_cfg.get("approval"))

@@ -1,10 +1,14 @@
 """Retry policy and fallback configuration for tools."""
+import logging
 import random
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .circuit_breaker import CircuitBreakerConfig
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -80,6 +84,38 @@ class RetryPolicy:
             delay = max(0, min(delay, self.max_delay_ms))
         
         return int(delay)
+
+
+def retry_policy_from_yaml(value, max_retry_limit=None) -> RetryPolicy:
+    """Build the policy of an agent's ``tool_retry_policy`` in a YAML file.
+
+    The file counts in seconds (``delay``, ``max_delay``). Attempts that it does not
+    name come from ``max_retry_limit``, which counts the retries after the first run.
+    """
+    if isinstance(value, RetryPolicy):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError(f"tool_retry_policy must be a mapping, got {value!r}")
+    known = ("max_attempts", "delay", "backoff_factor", "max_delay", "retry_on")
+    unknown = sorted(set(map(str, value)) - set(known))
+    if unknown:
+        logger.warning("Ignoring unknown tool_retry_policy keys %s. Valid keys: %s.", unknown, list(known))
+    given = {key: value[key] for key in known if value.get(key) is not None}
+    try:
+        initial_ms = int(float(given.get("delay", 1.0)) * 1000)
+        policy = {
+            "max_attempts": int(given.get(
+                "max_attempts", 3 if max_retry_limit is None else max_retry_limit + 1)),
+            "initial_delay_ms": initial_ms,
+            "backoff_factor": float(given.get("backoff_factor", 2.0)),
+            # A cap below the delay must not reject the delay.
+            "max_delay_ms": max(int(float(given.get("max_delay", 60.0)) * 1000), initial_ms),
+        }
+        if "retry_on" in given:  # an empty list is a choice too
+            policy["retry_on"] = given["retry_on"]
+        return RetryPolicy.from_dict(policy)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid tool_retry_policy {value!r}: {exc}") from exc
 
 
 @dataclass
