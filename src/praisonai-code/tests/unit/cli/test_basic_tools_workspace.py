@@ -214,6 +214,7 @@ def test_an_allowed_command_stays_in_the_workspace_it_runs_in(dirs, monkeypatch,
 
     workspace, elsewhere = dirs
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE")
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)  # a test that serves agents ends it
     (workspace / "link").symlink_to(elsewhere)
     rules = {"bash:cat *": "allow"}
     previous = set_user_permissions(rules)
