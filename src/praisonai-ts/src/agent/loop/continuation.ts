@@ -5,6 +5,7 @@
 import { parseModelString } from '../../llm/model-string';
 import { BudgetExceededError } from '../../tools/registry/types';
 import { Logger } from '../../utils/logger';
+import { BudgetEstimateExceededError } from '../features/budget';
 import type { Agent } from '../simple';
 import type { PreparedTurn } from './prepare';
 import { withRetry } from './try-again';
@@ -51,7 +52,10 @@ export async function withRest(
       last = await withRetry(agent, askOn, () => transcript.shownText.length === seen, request.signal);
     } catch (error) {
       const text = whole.text + (transcript.shownText.slice(seen) || (error as { partialText?: string } | undefined)?.partialText || '');
-      if (request.signal?.aborted || (error instanceof BudgetExceededError && budget.totalCost >= budget.maxBudget)) {
+      // An estimate may preclude only the extra request. An exhausted budget ends the turn.
+      const stoppedByBudget = error instanceof BudgetExceededError &&
+        (budget.totalCost >= budget.maxBudget || !(error instanceof BudgetEstimateExceededError));
+      if (request.signal?.aborted || stoppedByBudget) {
         if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { partialText: text });
         throw error;
       }

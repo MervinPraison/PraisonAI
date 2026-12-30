@@ -266,6 +266,22 @@ describe('what counts', () => {
     expect(after).not.toHaveBeenCalled();
   });
 
+  test.each([false, true])('the shared budget stops a last-task continuation (stream: %s)', async (stream) => {
+    const server = await serve([
+      { text: 'first part', finish: 'length' },
+      { text: 'second part' },
+    ]);
+    const result = await teamOf(server, 0.0005, {
+      agents: [member(server, 'Ann', { stream, outputContinuation: true })],
+      tasks: ['one'],
+    }).start(undefined, { returnResult: true });
+
+    expect(server.requests).toHaveLength(1);
+    expect(statuses(result)).toEqual(['failed']);
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/^Team 'AgentTeam' exceeded budget/);
+  });
+
   test('the built-in runtime, whose turn is stopped in the middle', async () => {
     const server = await serve((request) => (request.toolMessages.length ? { text: 'done' } : { tools: [{ name: 'look', args: {} }] }));
     const ann = member(server, 'Ann', { runtime: true, tools: [function look() { return 'x'; }] });

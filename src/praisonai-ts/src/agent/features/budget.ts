@@ -29,6 +29,9 @@ import { withPartialText } from '../../llm/answer-outcome';
 import { checkBeforeRetry } from '../../llm/retry';
 import { Logger } from '../../utils/logger';
 
+/** The next request is estimated to cost more than the remaining agent budget. */
+export class BudgetEstimateExceededError extends BudgetExceededError {}
+
 /** What to do once the budget is reached: throw, log, or call back. */
 export type BudgetExceededAction = 'stop' | 'warn' | ((totalCost: number, maxBudget: number) => void);
 
@@ -188,7 +191,7 @@ export class AgentBudget {
     const estimate = priceOf(model, estimateTokensHeuristic(text), maxTokens || EXPECTED_ANSWER_TOKENS);
     if (this.totalCost + estimate < this.maxBudget) return;
     this.ensureAvailable();
-    throw new BudgetExceededError(
+    throw new BudgetEstimateExceededError(
       `Agent '${this.agentName}' would exceed budget before call: ` +
       `$${this.totalCost.toFixed(4)} + est $${estimate.toFixed(4)} >= $${this.maxBudget.toFixed(4)}`,
       { budgetType: 'cost', limit: this.maxBudget, used: this.totalCost, agentId: this.agentName },
