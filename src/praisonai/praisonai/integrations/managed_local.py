@@ -22,6 +22,7 @@ Usage::
 """
 
 import asyncio
+import copy
 import inspect
 import logging
 import os
@@ -204,6 +205,10 @@ def _build_custom_tool_fn(
     return _custom_fn
 
 
+#: Seconds to wait for an answer: less than the 300 that a hook may take, so no answer is a "no" and not an error.
+_ANSWER_SECONDS = 290
+
+
 def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callable]:
     """Agent hooks that ask ``confirm`` before each tool and deny the call unless it says yes.
 
@@ -219,7 +224,7 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
         try:
             answer = confirm({
                 "name": name,
-                "input": dict(request.arguments),  # a callback may shorten it for a dialog
+                "input": copy.deepcopy(request.arguments),  # a callback may shorten it for a dialog
                 "tool_use_id": request.context.metadata.get("tool_call_id"),
             })
             if inspect.isawaitable(answer):
@@ -228,17 +233,20 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
 
                 loop = caller_loop.get()
                 if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
-                    answer = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait(), loop))
+                    question = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait(), loop))
                 else:
-                    answer = await answer
+                    question = asyncio.ensure_future(wait())
+                try:  # wait() raises only if the turn itself is cancelled, not when the question is
+                    await asyncio.wait({question}, timeout=_ANSWER_SECONDS)
+                    if question.cancelled() or not question.done():
+                        raise RuntimeError("cancelled" if question.done() else f"no answer in {_ANSWER_SECONDS} seconds")
+                    answer = question.result()
+                finally:
+                    question.cancel()
             if not isinstance(answer, bool):
                 logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation must return "
                                "True or False, not %s", name, type(answer).__name__)
             request.extra["confirmed"] = answer is True
-        except asyncio.CancelledError:
-            if getattr(asyncio.current_task(), "cancelling", lambda: 1)():
-                raise  # the turn itself is cancelled, not only the question
-            logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation was cancelled", name)
         except Exception as e:
             logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation failed: %s", name, e)
         return request
@@ -1028,6 +1036,8 @@ class LocalManagedAgent(ManagedBackendBase):
                 self._cfg["tools"] = value
             elif key == "name":
                 self._cfg["name"] = value
+            elif key == "on_tool_confirmation":
+                self.on_tool_confirmation = value
             else:
                 self._cfg[key] = value
 

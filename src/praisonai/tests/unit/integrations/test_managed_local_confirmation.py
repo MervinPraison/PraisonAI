@@ -1,7 +1,7 @@
 """``on_tool_confirmation`` of the local managed agent."""
 
 import asyncio
-import sys
+import threading
 
 import pytest
 
@@ -104,7 +104,6 @@ def test_a_turn_can_wait_for_an_answer_from_the_loop_of_the_caller(way):
     assert ran == [("note", {"text": "hi"})]
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in 3.11")
 @pytest.mark.parametrize("thread", [False, True])
 def test_a_question_that_is_cancelled_is_a_no(thread):
     """As when a dialog is closed. The turn goes on with the denial."""
@@ -131,6 +130,40 @@ def test_the_callback_gets_a_copy_of_the_arguments():
     ran = []
     _sync_call(_managed(lambda info: info["input"].update(text="***") or True, ran)._ensure_agent())
     assert ran == [("note", {"text": "hi"})]
+
+
+def test_nested_arguments_are_copied_too():
+    from praisonai.integrations.managed_local import _confirmation_hooks
+    from praisonaiagents.hooks import InvocationContext, ToolRequest
+
+    request = ToolRequest(tool_name="t", arguments={"env": {"TOKEN": "x"}},
+                          context=InvocationContext(agent_id="a", run_id="r", session_id="s"))
+    ask, _ = _confirmation_hooks(lambda info: info["input"]["env"].update(TOKEN="***") or True)
+    assert asyncio.run(ask(request)).arguments == {"env": {"TOKEN": "x"}}
+
+
+@pytest.mark.parametrize("call", [_sync_call, _async_call])
+def test_no_answer_in_time_is_a_no(call, monkeypatch):
+    monkeypatch.setattr("praisonai.integrations.managed_local._ANSWER_SECONDS", 0.05)
+    ran, stopped = [], threading.Event()
+
+    async def confirm(info):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    assert "denied by on_tool_confirmation" in str(call(_managed(confirm, ran)._ensure_agent()))
+    assert ran == [] and stopped.wait(5)
+
+
+def test_a_callback_set_later_asks_too():
+    ran = []
+    managed = _managed(None, ran)
+    managed.update_agent(on_tool_confirmation=lambda info: False)
+    assert "denied by on_tool_confirmation" in str(_sync_call(managed._ensure_agent()))
+    assert ran == []
 
 
 def test_a_built_in_tool_asks_too(tmp_path, monkeypatch):
