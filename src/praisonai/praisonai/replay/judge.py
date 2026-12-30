@@ -10,6 +10,7 @@ DRY: Reuses BaseLLMGrader from praisonaiagents.eval for LLM-as-judge logic.
 
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field, asdict
@@ -63,7 +64,8 @@ def _read_score(value: str) -> Optional[float]:
         from praisonaiagents.eval.grader import parse_score_value
     except ImportError:  # praisonaiagents 1.12.0 and older: plain numbers only
         try:
-            return max(1.0, min(10.0, float(value.strip(' \t*_`'))))
+            score = float(value.strip(' \t*_`'))
+            return max(1.0, min(10.0, score)) if math.isfinite(score) else None
         except ValueError:
             return None
     return parse_score_value(value)
@@ -647,12 +649,20 @@ class ChunkedEvaluator:
         """Extract score from LLM response."""
         import re
         
-        # Look for SCORE: pattern
-        for value in re.findall(r'SCORE:[\s*_`]*(.*)', response_text):
+        # Read one labeled line at a time. A numeric continuation may follow
+        # a blank label, but it must not consume the next score field.
+        lines = response_text.splitlines()
+        for i, line in enumerate(lines):
+            field = re.match(r"^[\t >*_#`-]*SCORE[\t *_`]*:[\t *_`]*(.*)", line)
+            if not field:
+                continue
+            value = field.group(1)
+            if not value.strip() and i + 1 < len(lines):
+                value = lines[i + 1]
             score = _read_score(value)
             if score is not None:
                 return score
-        
+
         # Look for any number between 1-10
         numbers = re.findall(r'\b(\d+(?:\.\d+)?)\b', response_text)
         for num in numbers:
