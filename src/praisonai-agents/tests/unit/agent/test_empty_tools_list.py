@@ -81,13 +81,42 @@ def test_an_empty_list_offers_no_tool_for_the_turn(requests, kind, call):
         assert [t["function"]["name"] for t in requests[-1]["tools"]] == ["lookup"]
 
 
-def test_a_streamed_turn_with_an_empty_list_runs_no_tool(requests):
-    agent = _agent("agent")
-    scopes = []
-    enter = agent._enter_turn_tool_scope
-    agent._enter_turn_tool_scope = lambda tools: scopes.append(tools) or enter(tools)
-    list(agent.iter_stream("hi", tools=[]))
-    assert all(scope == [] for scope in scopes)
+@pytest.mark.parametrize("given, runs", [({"tools": []}, False), ({}, True)])
+@pytest.mark.parametrize("call", CALLS)
+def test_a_tool_that_the_model_names_anyway_does_not_run(monkeypatch, call, given, runs):
+    import litellm
+
+    ran, seen = [], []
+
+    def note(key: str) -> str:
+        """Note a key."""
+        ran.append(key)
+        return key
+
+    def deltas(stream):
+        seen.append(1)
+        if len(seen) > 1:
+            return [_chunk("done"), _chunk(None, "stop")] if stream else _reply()
+        function = SimpleNamespace(name="note", arguments='{"key": "k"}')
+        answer = _chunk(None, "tool_calls") if stream else _reply()
+        message = answer.choices[0].delta if stream else answer.choices[0].message
+        message.content, message.tool_calls = None, [SimpleNamespace(index=0, id="c1", type="function", function=function)]
+        return [answer] if stream else answer
+
+    async def acompletion(**params):
+        answer = deltas(params.get("stream"))
+        if not params.get("stream"):
+            return answer
+
+        async def chunks():
+            for chunk in answer:
+                yield chunk
+        return chunks()
+
+    monkeypatch.setattr(litellm, "completion", lambda **p: iter(deltas(True)) if p.get("stream") else deltas(False))
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    CALLS[call](Agent(name="a", instructions="x", tools=[note], output="silent", llm="anthropic/claude-haiku-4-5"), **given)
+    assert seen and bool(ran) is runs
 
 
 def test_autonomy_adds_its_tools_only_when_none_were_given():
@@ -124,3 +153,5 @@ def test_auto_agents_tell_an_empty_list_from_none(monkeypatch):
     monkeypatch.setattr(AutoAgents, "_generate_config", lambda self: plan)
     assert AutoAgents(instructions="x", autonomy=True).agents[0].tools
     assert not AutoAgents(instructions="x", autonomy=True, tools=[]).agents[0].tools
+    # The planner chose none of the given tools for this agent.
+    assert AutoAgents(instructions="x", autonomy=True, tools=[lookup]).agents[0].tools
