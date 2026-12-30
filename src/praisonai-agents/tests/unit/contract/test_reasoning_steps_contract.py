@@ -52,3 +52,16 @@ def test_verbose_output_shows_the_reasoning(stub, monkeypatch, reasoning, mode):
     agent = _agent("litellm_chat", stub, output=OutputConfig(reasoning_steps=True, verbose=True))
     assert _turn(agent, mode) == "hello"
     assert shown == [(f"Reasoning:\n{reasoning}", "Answer:\nhello") if reasoning else (None, "hello")]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_verbose_output_shows_the_reasoning_of_a_tool_round(stub, monkeypatch, reasoning, mode):
+    from praisonaiagents.llm.llm import _get_display_functions
+    STATE["tool_rounds"], shown = 1, []
+    monkeypatch.setitem(_get_display_functions(), "display_interaction",
+                        lambda message, response, **kw: shown.append((response, kw.get("_intermediate", False))))
+    agent = _agent("litellm_chat", stub, tools=[lookup], output=OutputConfig(reasoning_steps=True, verbose=True))
+    assert _turn(agent, mode) == "hello"
+    if reasoning:
+        assert shown[:2] == [(f"Reasoning:\n{reasoning}", True), ("Answer:\nhello", False)]
+    assert not any(response == "Answer:\n" for response, _ in shown)

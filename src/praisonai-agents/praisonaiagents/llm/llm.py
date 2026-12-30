@@ -4699,9 +4699,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Answer:\n{response_text}",
-                                _display_prefix=f"Reasoning:\n{reasoning_content}",
-                                _callback_response=response_text,
+                                f"Answer:\n{response_text}" if response_text else f"Reasoning:\n{reasoning_content}",
+                                **({"_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4712,7 +4712,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = True
+                            interaction_displayed = bool(response_text)  # else the reply after the tools shows it
                             callback_executed = True
                         elif verbose and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
@@ -7223,9 +7223,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Display the complete response at once
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Answer:\n{response_text}" if reasoning_content else response_text,
-                                **({"_display_prefix": f"Reasoning:\n{reasoning_content}",
-                                    "_callback_response": response_text} if reasoning_content else {}),
+                                f"Answer:\n{response_text}" if reasoning_content and response_text
+                                else response_text or (f"Reasoning:\n{reasoning_content}" if reasoning_content else ""),
+                                **({} if not reasoning_content else {"_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
                                 markdown=markdown,
                                 generation_time=time.time() - start_time,
                                 console=self.console,
@@ -7236,7 +7237,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = True
+                            interaction_displayed = bool(response_text or not reasoning_content)
 
                     # Force tool usage / repair: applied AFTER both the streaming
                     # and non-streaming branches converge so a streaming-with-tools
