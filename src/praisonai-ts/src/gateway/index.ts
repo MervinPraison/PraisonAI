@@ -437,7 +437,10 @@ export class SessionProjection {
 
   private upsertMessage(entry: ProjectionEntry, source: 'snapshot' | 'persisted' | 'live'): void {
     const existing = this.byMessageId.get(entry.messageId);
-    const senderId = entry.senderId ?? (existing === undefined ? undefined : this.entries[existing].senderId);
+    if (existing !== undefined) {
+      // Keep the known sender on the row for subsequent partial replays.
+      entry.senderId ??= this.entries[existing].senderId;
+    }
     const { reply_to, replyTo } = entry as ProjectionEntry & { reply_to?: string; replyTo?: string };
     const requestId = (reply_to ?? replyTo) ? undefined : entry.requestId;
     let senders = requestId === undefined ? undefined : this.echoesByRequest.get(requestId);
@@ -446,7 +449,7 @@ export class SessionProjection {
       this.echoesByRequest.set(requestId, senders);
     }
 
-    const echoed = senders?.get(senderId);
+    const echoed = senders?.get(entry.senderId);
     let index = existing ?? this.entries.length;
     if (existing === undefined && echoed !== undefined && source !== 'snapshot') {
       const echoedId = this.entries[echoed].messageId;
@@ -460,7 +463,7 @@ export class SessionProjection {
       }
     }
     // A replay of a known row can supply its request identity for the first time.
-    if (echoed === undefined) senders?.set(senderId, index);
+    if (echoed === undefined) senders?.set(entry.senderId, index);
     if (source !== 'live') this.persistedIds.add(entry.messageId);
     this.entries[index] = entry;
     this.byMessageId.set(entry.messageId, index);

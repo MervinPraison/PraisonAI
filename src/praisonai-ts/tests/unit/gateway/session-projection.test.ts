@@ -53,6 +53,24 @@ describe('SessionProjection request IDs', () => {
     ]);
   });
 
+  it('retains sender identity across consecutive senderless updates', () => {
+    const projection = new SessionProjection();
+    const echo = { ...prompt, messageId: 'local' };
+    const replay = { ...echo, senderId: undefined, content: 'updated question' };
+    for (const data of [echo, replay, { ...replay, content: 'latest question' }, { ...answer, senderId: undefined }]) {
+      projection.apply({ type: 'message', timestamp: new Date(), data });
+    }
+    expect(projection.state.entries.map(row => [row.messageId, row.senderId, row.content])).toEqual([
+      ['local', 'client', 'latest question'],
+      ['answer', undefined, 'reply'],
+    ]);
+    const state = projection.apply({ type: 'message_persisted', timestamp: new Date(), data: prompt });
+    expect(state.entries.map(row => [row.messageId, row.senderId])).toEqual([
+      ['prompt', 'client'],
+      ['answer', undefined],
+    ]);
+  });
+
   it('keeps an explicit reply that arrives before its prompt without sender IDs', () => {
     const projection = new SessionProjection();
     projection.apply({
