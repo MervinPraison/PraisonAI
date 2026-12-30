@@ -212,7 +212,6 @@ export class SQLiteAdapter {
         createdAt: row.created_at,
         metadata: row.metadata
       }));
-      // With a limit the rows came newest first; give them as they were said.
       return limit ? messages.reverse() : messages;
     } else {
       const messages = Array.from(this.db.messages.values())
