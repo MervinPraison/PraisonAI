@@ -2179,11 +2179,11 @@ Write the complete compiled report:"""
         except BaseException as e:  # cancellation and other escapes still close the trace
             _duration_ms = (time.time() - _tool_start_time) * 1000
             _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
-            if _stream_active and isinstance(e, asyncio.CancelledError):
+            if _stream_active:
                 try:
                     await _stream_emitter.emit_async(self._tool_stream_event(
                         StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
-                        duration_ms=_duration_ms,
+                        duration_ms=_duration_ms, error="Tool execution failed",
                     ))
                 except asyncio.CancelledError:
                     # A second cancellation during notification must not replace the original.
