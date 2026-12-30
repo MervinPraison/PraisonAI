@@ -352,7 +352,7 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"\bgh[pousr]_[A-Za-z0-9]{16,}\b",
     r"\bgithub_pat_[A-Za-z0-9_]{22,}\b",
     # Google API key
-    r"\bAIza[0-9A-Za-z_-]{35}\b",
+    r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])",
     # Slack token
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
     # Tavily, xAI, Groq and Hugging Face keys

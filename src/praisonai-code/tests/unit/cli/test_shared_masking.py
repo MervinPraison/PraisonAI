@@ -11,7 +11,7 @@ from praisonai_code.cli.features.profiler.core import (
 )
 
 X = "a1B2" * 8
-KEYS = [f"sk-{X}", f"sk-proj-{X}", f"sk-svcacct-{X}", f"sk-ant-{X}", f"gho_{X}", f"xoxb-{X}", f"tvly-{X}", f"Bearer {X}", f"AIza{X}a1B",
+KEYS = [f"sk-{X}", f"sk-proj-{X}", f"sk-svcacct-{X}", f"sk-ant-{X}", f"gho_{X}", f"xoxb-{X}", f"tvly-{X}", f"Bearer {X}", f"AIza{X}a1B", f"AIza{X}a1-",
         f"xai-{X}", f"gsk_{X}", f"hf_{X}"]
 
 
@@ -30,7 +30,8 @@ def test_doctor_reports_without_the_core_package(monkeypatch):
 
 
 def test_doctor_leaves_its_own_words():
-    for text in ("OPENAI_API_KEY is set", "token: not configured", "No API key found. Set OPENAI_API_KEY=..."):
+    for text in ("OPENAI_API_KEY is set", "token: not configured", "No API key found. Set OPENAI_API_KEY=...",
+                 "Token variable not set: TELEGRAM_BOT_TOKEN_2"):
         assert redact_secrets(text) == text
 
 

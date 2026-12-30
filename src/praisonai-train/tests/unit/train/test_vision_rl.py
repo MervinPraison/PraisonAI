@@ -114,6 +114,14 @@ class TestTrainerWiring:
         out = capsys.readouterr().out
         assert "hf_token" in out and "made-up-value" not in out
 
+    def test_dataset_load_prints_the_name_only(self, mod, monkeypatch, capsys):
+        inst = mod.TrainVisionModel.__new__(mod.TrainVisionModel)
+        inst.config = {"dataset": [{"name": "d1", "data_files": "https://host/f?sig=made-up-value"}, "d2"]}
+        monkeypatch.setattr(inst, "_load_rows", lambda info: [])
+        inst.load_datasets()
+        out = capsys.readouterr().out
+        assert "d1" in out and "d2" in out and "made-up-value" not in out
+
     def test_grpo_runs_grpo_trainer_with_images_and_gspo(self, mod, tmp_path):
         log, cap = _install_rl(mod, {"*": qa_rows(4)})
         inst = make(mod, {**RL, "importance_sampling_level": "sequence",

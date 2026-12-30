@@ -320,7 +320,8 @@ class TrainVisionModel:
     def load_datasets(self):
         all_converted = []
         for dataset_info in self.config["dataset"]:
-            print("\nDEBUG: Loading vision dataset:", dataset_info)
+            name = dataset_info.get("name") if isinstance(dataset_info, dict) else dataset_info
+            print("\nDEBUG: Loading vision dataset:", name)
             all_converted.extend(self._load_rows(dataset_info))
 
         print("\nDEBUG: Combined vision dataset has", len(all_converted), "examples.")
