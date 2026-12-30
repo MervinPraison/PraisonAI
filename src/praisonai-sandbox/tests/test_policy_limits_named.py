@@ -41,7 +41,8 @@ def test_each_list_of_the_users_own_counts(name, policy):
 @pytest.mark.parametrize("name", REMOTE)
 @pytest.mark.parametrize("config", [
     None, {}, dict(security_policy=SecurityPolicy.permissive()),
-    dict(security_policy=SecurityPolicy(allow_network=True))])
+    dict(security_policy=SecurityPolicy(allow_network=True)),
+    dict(security_policy=SecurityPolicy(allow_network=True, max_output_size=0))])
 def test_the_default_and_an_open_policy_start_as_before(name, config):
     _remote(name, None if config is None else SandboxConfig(sandbox_type=name, **config))
 

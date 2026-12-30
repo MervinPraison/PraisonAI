@@ -49,7 +49,8 @@ def remote_problems(policy) -> List[str]:
                  if getattr(policy, name)]
     problems += [f"{name}=[...]" for name in ("blocked_paths", "blocked_commands", "blocked_imports")
                  if getattr(policy, name) and set(getattr(policy, name)) != set(getattr(usual, name))]
-    if policy.max_output_size not in (usual.max_output_size, type(policy).permissive().max_output_size):
+    # 0 means no limit, as in Docker and subprocess
+    if policy.max_output_size and policy.max_output_size not in (usual.max_output_size, type(policy).permissive().max_output_size):
         problems.append(f"max_output_size={policy.max_output_size}")
     return problems
 
