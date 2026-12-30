@@ -559,6 +559,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             # since the shared delivery helper uses the sync bridge. Mirrors the
             # scheduled-loop success path so a one-time async run is not silently
             # undelivered.
+            self._total_cost += self._run_cost(result)[0]
             delivered_ok = True
             if self.deliver:
                 delivered_ok = await asyncio.to_thread(self._finalize_delivery, result)
@@ -574,6 +575,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
 
             return result
         except Exception as e:
+            self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"One-time async execution failed: {e}")
             raise
 
