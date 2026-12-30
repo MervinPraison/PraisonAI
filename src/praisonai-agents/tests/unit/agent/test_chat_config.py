@@ -11,7 +11,7 @@ from praisonaiagents import Agent, ExecutionConfig
 
 
 @pytest.fixture
-def server(monkeypatch):
+def server(monkeypatch, tmp_path):
     """A local OpenAI-style server. ``requests`` holds ``(path, key, body)``, ``answers`` tool calls to give first."""
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -39,6 +39,8 @@ def server(monkeypatch):
             self.end_headers()
             self.wfile.write(data)
 
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.requests, httpd.answers = [], []
     httpd.url = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -170,3 +172,49 @@ def test_the_stop_reason_is_that_of_the_last_turn(server, route):
         agent.chat("go", config=config)
         reasons.append(agent.last_stop_reason)
     assert reasons == ["max_steps", "completed", "max_steps", "completed"]
+
+
+@pytest.mark.parametrize("own, config, sent", [
+    ("openai/gpt-4o", {"provider": "azure"}, "azure/gpt-4o"),
+    ("gemini/gemini-2.5-flash", {"model": "gemini-2.5-pro"}, "gemini/gemini-2.5-pro"),
+    ("small", {"provider": "openai", "model": "big"}, "big"),
+    ("small", {"provider": "openrouter", "model": "openai/big"}, "openrouter/openai/big"),
+])
+def test_the_name_that_a_config_gives(server, own, config, sent):
+    from praisonaiagents.agent.turn_model import _read_config
+
+    agent = Agent(name="a", instructions="Help.", llm=own, base_url=f"{server.url}/own/v1", api_key="own-key")
+    state = agent._build_turn_model_state(_read_config(agent, config, None)[0])
+    assert state["model"] == sent
+    keeps_server = "azure" not in sent and "openrouter" not in sent
+    assert (state["llm_instance"].base_url == f"{server.url}/own/v1") is keeps_server
+
+
+def test_the_key_of_one_provider_does_not_go_to_another(server):
+    agent = Agent(name="a", instructions="Help.", llm={"model": "claude-sonnet-5-5", "api_key": "own-key"})
+    assert agent._build_turn_model_state("gemini-2.5-pro")["llm_instance"].api_key != "own-key"
+    assert agent._build_turn_model_state("claude-haiku-5-5")["llm_instance"].api_key == "own-key"
+
+
+def test_a_stream_without_a_temperature_keeps_the_usual_one(server):
+    agent = _agent("native", server)
+    "".join(agent.start("one", stream=True))
+    "".join(agent.start("two", stream=True, config={"model": "big"}))
+    first, second = (body.get("temperature") for _, _, body in server.requests)
+    assert first == second
+
+
+def test_a_refused_first_turn_with_a_config_returns(server):
+    agent = _agent("litellm", server)
+    agent.__dict__.pop("_last_stop_reason", None)
+    with agent._turn_model("openai/big"):
+        pass
+
+
+@pytest.mark.parametrize("call", ["chat", "achat", "stream"])
+def test_router_agent_does_not_route_a_turn_with_a_named_model(server, monkeypatch, call):
+    from praisonaiagents.agent.router_agent import RouterAgent
+
+    agent = RouterAgent(name="r", instructions="Help.", models=["gpt-4o-mini", "gpt-4o"])
+    monkeypatch.setattr(agent, "_route", lambda *_: pytest.fail("routed"))
+    assert CALLS[call](agent, "one", config={"model": "gpt-4-custom"}) == "from gpt-4-custom"

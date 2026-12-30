@@ -11,7 +11,7 @@ from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
 from .turn_lock import serial_aturn, serial_turn
-from .turn_model import TurnModelMixin
+from .turn_model import TurnModelMixin, names_model
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..llm.model_router import ModelRouter
 from ..llm import LLM
@@ -424,9 +424,15 @@ class RouterAgent(Agent):
         except Exception as trace_error:
             logger.debug(f"Failed to emit trace event: {trace_error}")
 
+    def _model_is_given(self, config) -> bool:
+        """Whether ``config`` already names the model of this turn, so that routing has no say."""
+        return names_model(config) or bool((self._active_turn_state() or {}).get("configured"))
+
     @serial_turn
     def chat(self, prompt: str, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
+        if self._model_is_given(args[9] if len(args) > 9 else kwargs.get("config")):
+            return super().chat(prompt, *args, **kwargs)
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         with self._turn_model(selected_model):
             return super().chat(prompt, *args, **kwargs)
@@ -434,6 +440,8 @@ class RouterAgent(Agent):
     @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):
         """Async variant of routed chat() with turn-scoped model isolation."""
+        if self._model_is_given(args[9] if len(args) > 9 else kwargs.get("config")):
+            return await super().achat(prompt, *args, **kwargs)
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         with self._turn_model(selected_model):
             return await super().achat(prompt, *args, **kwargs)
@@ -441,6 +449,8 @@ class RouterAgent(Agent):
     def _start_stream_turn(self, prompt: str, **kwargs):
         """Route the streamed turn inside its own context across generator yields."""
         base_stream = super()._start_stream_turn
+        if self._model_is_given(kwargs.get("config")):
+            return (yield from base_stream(prompt, **kwargs))
 
         def routed_stream():
             tools = kwargs.get("tools")
