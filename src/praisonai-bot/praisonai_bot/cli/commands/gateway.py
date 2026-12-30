@@ -1283,7 +1283,8 @@ def gateway_doctor(
     # Built-in checks have their own lines below, except for one that failed.
     listed_results = [
         result for result in health_results
-        if result.error or not result.check_id.startswith("core/gateway/")
+        if result.error or result.check_id == "core/gateway/trusted-proxy"
+        or not result.check_id.startswith("core/gateway/")
     ]
     health_failed = any(
         finding.severity == "error"
