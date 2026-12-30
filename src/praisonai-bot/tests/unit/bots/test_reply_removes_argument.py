@@ -93,6 +93,7 @@ def test_the_model_that_reads_a_reply_gets_no_argument_values(monkeypatch):
     text = "\n".join(asked)
     assert "The human said yes." not in text
     assert '"content": "str"' in text and '"mode": "int"' in text and "not like this" in text
+    assert "set approved=false and say in reason which value to name" in text  # "halve the limit" needs the old one
 
 
 def test_the_new_field_is_only_passed_when_it_is_used():

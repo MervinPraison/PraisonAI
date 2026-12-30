@@ -201,6 +201,9 @@ async def classify_with_llm(
         '- If the reply clearly means no/deny/reject, set approved=false.\n'
         "- If the reply contains corrections or new values for any of the original arguments, "
         "include them in modified_args using the EXACT original argument key names.\n"
+        "- You don't see the current values. If the reply changes a value in a way that needs the "
+        "current one ('halve the limit'), or names no new value, set approved=false and say in "
+        "reason which value to name.\n"
         "- modified_args should be empty {} if no modifications were mentioned.\n"
         "- Only include arguments that were actually changed, not unchanged ones.\n"
         "- If the reply asks to switch something off, set it to false in modified_args.\n"
