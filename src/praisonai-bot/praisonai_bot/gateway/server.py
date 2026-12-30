@@ -13477,6 +13477,8 @@ class WebSocketGateway:
                         streamer = DraftStreamer(
                             bot, str(chat_id), stream_config,
                             rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
+                            reply_to=update.message.message_id,
+                            thread_id=send_message.keywords.get("thread_id", ""),
                         )
                         try:
                             await streamer.start()
