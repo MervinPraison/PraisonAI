@@ -82,6 +82,20 @@ def graph_api_base(version: Any = "") -> str:
     return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
 
 
+def _tapped_choice(msg: dict) -> tuple[str, str]:
+    """The id and the visible title of the button or list row that was tapped.
+
+    ``interactive`` answers a message with buttons or a list. ``button`` answers
+    a template with quick-reply buttons. Both are empty for any other kind.
+    """
+    if msg.get("type") == "button":
+        button = msg.get("button") or {}
+        return str(button.get("payload") or ""), str(button.get("text") or "")
+    interactive = msg.get("interactive") or {}
+    choice = interactive.get("button_reply") or interactive.get("list_reply") or {}
+    return str(choice.get("id") or ""), str(choice.get("title") or "")
+
+
 def _jid_bare(jid_str: str) -> str:
     """Extract the bare user part from a JID string (drops server + device)."""
     return jid_str.split("@")[0].split(":")[0] if jid_str else ""
@@ -827,9 +841,25 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         bot_message_type = MessageType.TEXT
         # Inbound media paths threaded to the agent's vision capability (Issue #2350).
         attachments: List[str] = []
+        metadata: Dict[str, Any] = {}
+        tapped_id, tapped_title = _tapped_choice(msg)
 
         if msg_type == "text":
             content = msg.get("text", {}).get("body", "")
+        elif tapped_id or tapped_title:
+            bot_message_type = MessageType.CALLBACK
+            metadata = {"callback_id": tapped_id, "callback_title": tapped_title}
+            # The renderer writes a command button as ``cmd:/name arguments`` and a
+            # quick reply as ``reply:value``, or as ``reply:#digest`` when the value
+            # is too long to be sent.
+            value = tapped_id.removeprefix("reply:")
+            if tapped_id.startswith("cmd:/"):
+                content = tapped_id.removeprefix("cmd:")
+            elif value in ("", tapped_title) or re.fullmatch(r"reply:#[0-9a-f]{16}", tapped_id):
+                content = tapped_title
+            else:
+                # The title may be cut to 20 characters. The value never is.
+                content = f"{tapped_title} ({value})" if tapped_title else value
         elif msg_type == "image":
             content = msg.get("image", {}).get("caption", "")
             bot_message_type = MessageType.IMAGE
@@ -910,6 +940,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             sender=sender,
             channel=channel,
             timestamp=float(timestamp) if timestamp else time.time(),
+            metadata=metadata,
         )
         # A Cloud API reply names the message it answers, never its text.
         context = msg.get("context") or {}
@@ -948,6 +979,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     logger.error(f"Command '{cmd_name}' error: {e}")
                     await self.send_message(sender_id, f"Error: {e}")
                 return
+            # A button for a command that nobody registered: the agent gets its title.
+            content = tapped_title or content
 
         # Route to agent
         if self._agent and (content or attachments):
