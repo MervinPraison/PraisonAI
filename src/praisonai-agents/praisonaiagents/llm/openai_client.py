@@ -1574,6 +1574,10 @@ class OpenAIClient:
             _settle_tool_choice(params)
 
         # ── Scalar params ────────────────────────────────────────────────
+        store = kwargs.get("store")
+        if store is not None:
+            params["store"] = store
+
         if temperature is not None:
             from .model_capabilities import is_reasoning_model
             # Reasoning models reject sampling params (#6128).

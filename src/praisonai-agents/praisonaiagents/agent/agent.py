@@ -3329,27 +3329,11 @@ Your Role: {self.role}
             Callable that takes (messages, max_tokens) and returns summary string,
             or None if LLM is not available.
         """
-        def llm_summarize(messages: List[Dict[str, Any]], max_tokens: int = 500) -> str:
-            """Summarize messages using the agent's LLM."""
+        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
+            """Summarize conversation messages or a single raw tool result."""
+            tool_output = isinstance(messages, str)
             try:
-                # Build summarization prompt
-                conversation_text = "\n".join([
-                    f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                    for m in messages if m.get('content')
-                ])
-                
-                prompt = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{conversation_text}
-
-Summary:"""
-                
-                # Use agent's LLM to generate summary. Route this internal,
-                # non-user-facing call through the configured auxiliary
-                # ``small_model`` when set; otherwise fall back to the primary
-                # model (unchanged behaviour).
-                client = _get_llm_functions()['get_openai_client'](self.llm, self.base_url, self.api_key)
+                # Resolve the auxiliary model before budgeting its request.
                 primary_model = self.llm if isinstance(self.llm, str) else None
                 try:
                     from ..config.loader import get_small_model
@@ -3358,17 +3342,58 @@ Summary:"""
                     ) or DEFAULT_MODEL
                 except Exception:
                     model_name = primary_model or DEFAULT_MODEL
-                
-                response = client.chat.completions.create(
+
+                prompt_template = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
+
+Conversation:
+{{}}
+
+Summary:"""
+                if tool_output:
+                    from ..context.budgeter import resolved_model_limit
+                    from ..context.manager import _fit_user_message
+                    from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
+
+                    # Leave room for the request framing and the generated summary.
+                    # Unknown model names use a conservative window.
+                    model_limit = resolved_model_limit(model_name) or 8192
+                    frame = {"role": "user", "content": prompt_template.format("tool: ")}
+                    input_budget = model_limit - max_tokens - estimate_messages_tokens([frame])
+                    evidence = {"role": "user", "content": messages}
+                    if estimate_message_tokens(evidence) > input_budget:
+                        evidence = _fit_user_message(evidence, input_budget)
+                        if evidence is None:
+                            return ""
+                    conversation_text = f"tool: {evidence['content']}"
+                else:
+                    conversation_text = "\n".join([
+                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
+                        for m in messages if m.get('content')
+                    ])
+
+                client = _get_llm_functions()['get_openai_client'](
+                    api_key=self.api_key, base_url=self.base_url
+                )
+                # Native OpenAI summaries need no retrievable response.
+                client_base_url = getattr(client, "base_url", self.base_url)
+                storage = {"store": False} if not client_base_url else {}
+                response = client.create_completion(
                     model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
                     max_tokens=max_tokens,
                     temperature=0.3,
+                    **storage,
                 )
-                
-                return response.choices[0].message.content or "[Summary unavailable]"
+
+                summary = response.choices[0].message.content
+                if tool_output:
+                    # An empty summary tells the optimizer to keep the original tool result.
+                    return summary if isinstance(summary, str) and summary.strip() else ""
+                return summary or "[Summary unavailable]"
             except Exception as e:
                 logger.debug(f"LLM summarization failed: {e}")
+                if tool_output:
+                    return ""
                 return f"[Previous conversation summary - {len(messages)} messages]"
         
         return llm_summarize
