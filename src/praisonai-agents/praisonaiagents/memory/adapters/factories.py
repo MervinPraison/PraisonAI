@@ -65,6 +65,19 @@ def _mem0_reranks(method) -> bool:
     return "rerank" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
+def _names_scope(filters) -> bool:
+    if isinstance(filters, dict):
+        return any(key in _MEM0_SCOPE or _names_scope(value) for key, value in filters.items())
+    return isinstance(filters, list) and any(map(_names_scope, filters))
+
+
+def mem0_scoped(params: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+    """``params`` with ``user_id``, or the default user, when they name no scope of their own."""
+    if any(params.get(key) for key in _MEM0_SCOPE) or _names_scope(params.get("filters")):
+        return params
+    return {**params, "user_id": user_id or MEM0_DEFAULT_USER}
+
+
 def mem0_call(method, **kwargs):
     """Call ``search`` or ``get_all`` of a mem0 object of any version.
 
@@ -80,6 +93,10 @@ def mem0_call(method, **kwargs):
         kwargs["filters"] = {**(kwargs.get("filters") or {}), **{k: v for k, v in scope.items() if v}}
         if "limit" in kwargs:
             kwargs[limit_name] = kwargs.pop("limit")
+    else:  # these versions want an id as an argument, also when filters has it
+        for key, value in (kwargs.get("filters") or {}).items():
+            if key in _MEM0_SCOPE and isinstance(value, str) and not kwargs.get(key):
+                kwargs[key] = value
     if "rerank" in kwargs and not _mem0_reranks(function):
         del kwargs["rerank"]
     return method(**kwargs)
@@ -316,12 +333,12 @@ class Mem0MemoryAdapter:
     
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search mem0 for relevant memories."""
-        params = {"user_id": MEM0_DEFAULT_USER, **kwargs, "query": query, "limit": limit}
+        params = mem0_scoped({**kwargs, "query": query, "limit": limit})
         return mem0_records(safe_mem0_search(self.mem0_client, **params))
     
     def get_all_memories(self, **kwargs) -> List[Dict[str, Any]]:
         """Get all memories from mem0."""
-        return mem0_records(mem0_call(self.mem0_client.get_all, **{"user_id": MEM0_DEFAULT_USER, **kwargs}))
+        return mem0_records(mem0_call(self.mem0_client.get_all, **mem0_scoped(kwargs)))
 
 
 def _create_chroma_client(chromadb, chroma_settings, path):

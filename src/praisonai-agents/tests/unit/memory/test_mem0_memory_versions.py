@@ -174,3 +174,23 @@ def test_user_memory_and_generic_search_return_records(memory):
     assert [r["text"] for r in memory.search_user_memory("alice", "tea")] == ["Likes tea"]
     assert [r["text"] for r in memory.search("tea", user_id="alice")] == ["Likes tea"]
     assert memory.search("tea", user_id="bob") == []
+
+
+def test_a_named_owner_sees_only_their_own_entries(memory):
+    memory.store_long_term("Shared", metadata={"user_id": "praison"})
+    memory.owner_id = "alice"
+    assert memory.search_long_term("tea") == [] and memory.get_all_memories() == []
+    memory.store_long_term("Likes tea")
+    assert [r["text"] for r in memory.search_long_term("tea")] == ["Likes tea"]
+    assert [r["text"] for r in memory.get_all_memories()] == ["Likes tea"]
+
+
+@pytest.mark.parametrize("scope", [
+    {"user_id": "alice"}, {"filters": {"user_id": "alice"}}, {"agent_id": "a1"}, {"filters": {"agent_id": "a1"}}])
+def test_an_id_from_the_caller_replaces_the_default_user(memory, scope):
+    memory.mem0_client.add("Likes tea", user_id="alice", agent_id="a1")
+    memory.store_long_term("Shared")
+    adapter = memory.memory_adapter
+    for found in (memory.search("tea", **scope), adapter.search_long_term("tea", **scope),
+                  adapter.get_all_memories(**scope)):
+        assert [r["text"] for r in found] == ["Likes tea"]

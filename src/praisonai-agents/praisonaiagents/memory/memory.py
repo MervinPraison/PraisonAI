@@ -1442,7 +1442,9 @@ class Memory(MemoryCoreMixin):
         # memory_adapter regardless of provider name), so data stored via a
         # registered adapter (e.g. "dakera") remains findable rather than being
         # lost to the legacy long_mem query that was never written to.
-        if not found and getattr(self, "memory_adapter", None):
+        # mem0 was asked above, for the right user; its adapter reads the same store.
+        if not found and getattr(self, "memory_adapter", None) and not (
+                self.use_mem0 and hasattr(self, "mem0_client")):
             try:
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
@@ -2669,12 +2671,14 @@ class Memory(MemoryCoreMixin):
             # returns `type`, so normalize to keep that public field populated
             # for backward compatibility while retaining any adapter-specific
             # keys the record already carries.
+            # mem0 lists the entries of one user, the others all of them.
+            scope = {"user_id": self._default_user_id} if self.use_mem0 and self._default_user_id else {}
             return [
                 {
                     **record,
                     "type": record.get("type") or record.get("memory_type"),
                 }
-                for record in self.memory_adapter.get_all_memories()
+                for record in self.memory_adapter.get_all_memories(**scope)
             ]
 
         all_memories = []
@@ -2845,12 +2849,11 @@ class Memory(MemoryCoreMixin):
     
     def _mem0_search(self, query, limit, scope=None, **kwargs) -> List[Dict[str, Any]]:
         """Search mem0 within the ids of ``scope`` and return plain records."""
-        from .adapters.factories import MEM0_DEFAULT_USER, mem0_records
+        from .adapters.factories import mem0_records, mem0_scoped
 
         ids = {k: v for k in ("user_id", "agent_id", "run_id") if (v := (scope or {}).get(k)) is not None}
-        if not ids:  # what store_long_term() uses for a text that names nobody
-            ids["user_id"] = self._default_user_id or MEM0_DEFAULT_USER
-        params = {**ids, **kwargs, "query": query, "limit": limit}
+        # Without an id: the user that store_long_term() names for such a text.
+        params = mem0_scoped({**ids, **kwargs, "query": query, "limit": limit}, self._default_user_id)
         return mem0_records(self._safe_mem0_search(self.mem0_client, **params))
 
     def _safe_mem0_search(self, mem0_client, **kwargs):

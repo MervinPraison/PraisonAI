@@ -144,7 +144,7 @@ def test_an_id_wins_over_the_same_id_in_the_filters(version):
 def test_memory_searches_of_a_named_user(version):
     adapter = _memory_adapter(version())
     memory = PraisonMemory.__new__(PraisonMemory)
-    memory.use_mem0, memory.mem0_client = True, adapter.mem0_client
+    memory.use_mem0, memory.mem0_client, memory.cfg = True, adapter.mem0_client, {}
     for found in (
         memory.search_user_memory("ann", "drink", limit=1),
         memory.search("drink", user_id="ann", limit=1),
