@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Barrier
 
@@ -1068,4 +1069,126 @@ def test_resumed_agent_does_not_repeat_a_reworded_side_effect(
         answer = "".join(str(part) for part in answer)
 
     assert sent == []
+    assert "checked" in answer
+
+
+@pytest.mark.parametrize("peer_completed", [False, True])
+def test_interrupted_parallel_round_is_counted_once_after_resume(peer_completed):
+    with closing(RunJournal(":memory:")) as journal:
+        journal.open_run("run-1", task="task")
+        context = DurableRunContext(journal, "run-1", replaying=False)
+        if peer_completed:
+            context.wrap_sync(MagicMock(return_value="complete"))(
+                "update_record", {}, tool_call_id="completed", _durable_iteration_index=0
+            )
+        pending = context.wrap_sync(MagicMock(side_effect=KeyboardInterrupt))
+        for call_id in ("unconfirmed-a", "unconfirmed-b"):
+            with pytest.raises(KeyboardInterrupt):
+                pending("update_record", {}, tool_call_id=call_id, _durable_iteration_index=0)
+
+        for _ in range(2):
+            resumed = DurableRunContext(journal, "run-1", replaying=True)
+            messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+            outcomes = {
+                message["tool_call_id"]: json.loads(message["content"])
+                for message in messages if message["role"] == "tool"
+            }
+            for call_id in ("unconfirmed-a", "unconfirmed-b"):
+                assert outcomes[call_id]["error_type"] == "NotSafelyResumable"
+            assert resumed.completed_steps == 1
+            assert [
+                event.payload["index"]
+                for event in journal.events("run-1") if event.kind == KIND_ITERATION
+            ] == [0]
+
+        resumed.wrap_sync(MagicMock(return_value="complete"))(
+            "update_record", {}, tool_call_id="next-round", _durable_iteration_index=0
+        )
+        assert resumed.completed_steps == 2
+
+
+def test_legacy_interrupted_call_restores_without_guessing_round():
+    with closing(RunJournal(":memory:")) as journal:
+        _crash_during(journal, "update_record", {})
+        resumed = DurableRunContext(journal, "run-1", replaying=True)
+        messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+        assert json.loads(messages[-1]["content"])["error_type"] == "NotSafelyResumable"
+        assert resumed.completed_steps == 0
+
+
+@pytest.mark.parametrize("how", ["chat", "achat", "iter_stream"])
+def test_resumed_agent_uses_selected_tool_restart_safety(rewording_model, tmp_path, how):
+    from praisonaiagents import Agent
+
+    called = []
+
+    def notify_ann(body: str) -> str:
+        """Read a synthetic notification status."""
+        called.append(body)
+        return "checked"
+
+    def default_notify(body: str) -> str:
+        """Report use of the agent default."""
+        pytest.fail("The per-turn tool must be selected")
+
+    default_notify.__name__ = notify_ann.__name__
+    default_notify.restart_safe = False
+    notify_ann.restart_safe = True
+    path = str(tmp_path / "selected-tool.db")
+    with closing(RunJournal(path)) as journal:
+        _crash_during(journal, "notify_ann", {"body": "first words"}, task="Tell Ann.")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[default_notify], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    answer = getattr(agent, how)("Tell Ann.", tools=[notify_ann])
+    if how == "achat":
+        answer = asyncio.run(answer)
+    elif how == "iter_stream":
+        answer = "".join(str(part) for part in answer)
+
+    assert called == ["other words"]
+    assert "checked" in answer
+
+
+@pytest.mark.parametrize("how", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("declared", [False, None], ids=["unsafe", "undeclared"])
+def test_resumed_agent_does_not_repeat_unsafe_override(
+    rewording_model, tmp_path, how, declared
+):
+    from praisonaiagents import Agent
+
+    called = []
+
+    def notify_ann(body: str) -> str:
+        """Record use of the selected synthetic notification tool."""
+        called.append(("selected", body))
+        return "sent"
+
+    def default_notify(body: str) -> str:
+        """Record use of the default synthetic notification tool."""
+        called.append(("default", body))
+        return "sent"
+
+    default_notify.__name__ = notify_ann.__name__
+    default_notify.restart_safe = True
+    if declared is not None:
+        notify_ann.restart_safe = declared
+
+    path = str(tmp_path / "unsafe-override.db")
+    with closing(RunJournal(path)) as journal:
+        _crash_during(journal, "notify_ann", {"body": "first words"}, task="Tell Ann.")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[default_notify], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    answer = getattr(agent, how)("Tell Ann.", tools=[notify_ann])
+    if how == "achat":
+        answer = asyncio.run(answer)
+    elif how == "iter_stream":
+        answer = "".join(str(part) for part in answer)
+
+    assert called == []
     assert "checked" in answer

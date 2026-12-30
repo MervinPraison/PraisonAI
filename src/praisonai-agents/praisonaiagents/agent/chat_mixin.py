@@ -7855,6 +7855,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             finally:
                 self._exit_turn_tool_scope(scope_token)
 
+        def _restore_stream_history(messages):
+            durable_context = self._get_durable_run_context()
+            if durable_context is None:
+                return messages
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return durable_context.restore_messages(list(messages), self.execute_tool)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
         _round_open = False  # a round's calls have run without all their replies stored
         _own_prompt = None  # the user message this stream added to the history
         _prompt_stored = False  # that message is also in the session store
@@ -7925,12 +7935,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_param,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    stream_history = self.chat_history
-                    durable_context = self._get_durable_run_context()
-                    if durable_context is not None:
-                        stream_history = durable_context.restore_messages(
-                            list(stream_history), self.execute_tool
-                        )
+                    stream_history = _restore_stream_history(self.chat_history)
                     stream_sampling_kwargs = {}
                     if _tool_choice:
                         stream_sampling_kwargs['tool_choice'] = _tool_choice
@@ -8105,7 +8110,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
+                                                               restore_durable=False,
                                                                memory_prefetch_context=memory_prefetch_context)
+                messages = _restore_stream_history(messages)
                 if model_prompt is not prompt:
                     original_prompt = prompt
                 

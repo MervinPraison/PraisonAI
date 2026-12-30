@@ -85,15 +85,20 @@ def _declared_restart_safe(
 ) -> Optional[bool]:
     """Return an explicit ``restart_safe`` declaration for ``function_name``.
 
-    Resolves the tool object first from the executor's owning agent (its live
-    ``tools``), then from the global tool registry, and reads its
-    ``restart_safe`` attribute. Returns ``None`` when the tool is undeclared or
-    cannot be resolved.
+    Resolves the tool from the owning agent's active turn, its default tools,
+    or the global registry, and reads its ``restart_safe`` attribute.
+    Returns ``None`` when the tool is undeclared or cannot be resolved.
     """
     if not function_name:
         return False
     target = _canonical_tool_name(function_name)
     agent = getattr(executor, "__self__", None)
+    turn_tools = getattr(agent, "_turn_scope_tools", None)
+    if callable(turn_tools) and (scoped_tools := turn_tools()):
+        name = agent._canonical_tool_name(function_name)
+        selected = agent._find_declared_tool(name, scoped_tools)
+        if selected is not None:
+            return _normalize_restart_safe(getattr(selected, "restart_safe", None))
     tools = getattr(agent, "tools", None)
     if isinstance(tools, (list, tuple)):
         for tool in tools:
@@ -201,7 +206,7 @@ class DurableRunContext:
             self._inflight_names_by_call_id[call_id] = name
             self._inflight_names_by_fingerprint[fingerprint] = name
 
-        self._resume_completed_steps = len(self._recorded_iterations)
+        self._iteration_offset = max(self._recorded_iterations, default=-1) + 1
 
     @property
     def completed_steps(self) -> int:
@@ -262,6 +267,14 @@ class DurableRunContext:
                 name = self._inflight_names_by_call_id[call_id]
                 if _is_restart_safe(name, execute_tool_fn):
                     continue
+                call = self._replay[(seq, KIND_TOOL_CALL)]
+                iteration = call.get("iteration_index")
+                # Legacy call records lack round membership. Preserve their
+                # recorded count rather than guessing from adjacent call IDs.
+                if type(iteration) is int and iteration >= 0:
+                    # The original round was consumed before this tool began.
+                    # Count it first so a second interruption cannot lose it.
+                    self._record_iteration(iteration)
                 result = self._not_safely_resumable_result(name)
                 payload = {"tool_call_id": call_id, "result": result}
                 self.journal.append(
@@ -271,6 +284,7 @@ class DurableRunContext:
                 self._replay[(seq, KIND_TOOL_RESULT)] = payload
                 del self._pending_by_call_id[call_id]
                 self._pending_by_fingerprint.pop(self._fingerprint(name, args), None)
+            self._iteration_offset = max(self._recorded_iterations, default=-1) + 1
 
     def restore_messages(
         self,
@@ -322,6 +336,7 @@ class DurableRunContext:
         function_name: str,
         arguments: Dict[str, Any],
         tool_call_id: Optional[str],
+        iteration_index: Optional[int],
     ) -> Tuple[int, str, str]:
         with self._lock:
             requested_call_id = str(tool_call_id) if tool_call_id is not None else None
@@ -366,20 +381,23 @@ class DurableRunContext:
                     {"message": message},
                 )
             )
-            self.journal.append(
-                JournalEvent(
-                    self.run_id,
-                    seq,
-                    KIND_TOOL_CALL,
-                    {
-                        "name": function_name,
-                        "args": safe_arguments,
-                        "tool_call_id": call_id,
-                        "idempotency_key": idempotency_key,
-                    },
-                )
-            )
+            call = {
+                "name": function_name,
+                "args": safe_arguments,
+                "tool_call_id": call_id,
+                "idempotency_key": idempotency_key,
+            }
+            if iteration_index is not None:
+                call["iteration_index"] = self._iteration_offset + int(iteration_index)
+            self.journal.append(JournalEvent(self.run_id, seq, KIND_TOOL_CALL, call))
             return seq, call_id, idempotency_key
+
+    def _record_iteration(self, index: int) -> None:
+        if index not in self._recorded_iterations:
+            self.journal.append(
+                JournalEvent(self.run_id, index, KIND_ITERATION, {"index": index})
+            )
+            self._recorded_iterations.add(index)
 
     def _record_result(
         self,
@@ -403,17 +421,8 @@ class DurableRunContext:
             if iteration_index is None:
                 global_iteration = max(self._recorded_iterations, default=-1) + 1
             else:
-                global_iteration = self._resume_completed_steps + int(iteration_index)
-            if global_iteration not in self._recorded_iterations:
-                self.journal.append(
-                    JournalEvent(
-                        self.run_id,
-                        global_iteration,
-                        KIND_ITERATION,
-                        {"index": global_iteration},
-                    )
-                )
-                self._recorded_iterations.add(global_iteration)
+                global_iteration = self._iteration_offset + int(iteration_index)
+            self._record_iteration(global_iteration)
             # As the tool gave it, so the loop treats it as on any other run, unless it now reads
             # differently from the journal: a value that can be read once, or one written as null.
             if serialize_tool_result(result) != serialize_tool_result(safe_result):
@@ -482,7 +491,7 @@ class DurableRunContext:
                 function_name, arguments, tool_call_id
             ) and not _is_restart_safe(function_name, execute_tool_fn)
             seq, call_id, idempotency_key = self._allocate_step(
-                function_name, arguments, tool_call_id
+                function_name, arguments, tool_call_id, iteration_index
             )
             if gate_inflight:
                 return self._record_result(
@@ -525,7 +534,7 @@ class DurableRunContext:
                 function_name, arguments, tool_call_id
             ) and not _is_restart_safe(function_name, execute_tool_fn)
             seq, call_id, idempotency_key = await asyncio.to_thread(
-                self._allocate_step, function_name, arguments, tool_call_id
+                self._allocate_step, function_name, arguments, tool_call_id, iteration_index
             )
             if gate_inflight:
                 return await asyncio.to_thread(
