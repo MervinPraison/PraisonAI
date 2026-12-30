@@ -80,10 +80,14 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
     def _target(key: str) -> Optional[DeliveryTarget]:
         deliver = spec.get(key)
         if isinstance(deliver, dict) and deliver.get("channel"):
+            thread_id = deliver.get("thread_id")
+            if isinstance(thread_id, int) and not isinstance(thread_id, bool):
+                # YAML reads ``thread_id: 42`` as an int; DeliveryTarget takes a str.
+                thread_id = str(thread_id)
             return DeliveryTarget(
                 channel=deliver["channel"],
                 channel_id=str(deliver.get("channel_id", "") or ""),
-                thread_id=deliver.get("thread_id"),
+                thread_id=thread_id,
                 session_id=deliver.get("session_id"),
                 continuable=deliver.get("continuable", True),
             )

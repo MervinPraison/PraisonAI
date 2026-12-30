@@ -409,11 +409,12 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
-    @field_validator("channel_id", mode="before")
+    @field_validator("channel_id", "thread_id", mode="before")
     @classmethod
     def coerce_channel_id(cls, value):
-        # YAML reads a numeric chat id (``channel_id: -1001234567890``) as an
-        # int; the schedule loader already stringifies it.
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) or
+        # topic id (``thread_id: 42``) as an int; the schedule loader accepts
+        # both.
         if isinstance(value, int) and not isinstance(value, bool):
             return str(value)
         return value
