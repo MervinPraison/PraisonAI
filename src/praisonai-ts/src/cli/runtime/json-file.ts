@@ -90,6 +90,29 @@ export async function updateJson<T, R = void>(file: string, fallback: T, change:
   }
 }
 
+/**
+ * Add `lines` to a text file with one entry on each line, while no other command does, and keep the
+ * last `limit` entries. `afresh` drops those that were there. Returns what the file has now.
+ */
+export async function addLines(file: string, lines: readonly string[], limit: number, afresh = false): Promise<string[]> {
+  return withLock(file, async () => {
+    const all = [...(afresh ? [] : await readLines(file)), ...lines];
+    all.splice(0, all.length - limit);
+    await fs.promises.writeFile(file, all.join('\n'), { mode: 0o600 });
+    return all;
+  });
+}
+
+/** The entries of such a file; none when it does not exist. */
+export async function readLines(file: string): Promise<string[]> {
+  try {
+    return (await fs.promises.readFile(file, 'utf-8')).trim().split('\n').filter(Boolean);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
 /** Rename a damaged file, so that saving does not destroy what a person could still read in it. Returns the new name. */
 export function keepDamaged(file: string): string {
   const name = `${file}.corrupt-${Date.now()}`;

@@ -111,6 +111,7 @@ export abstract class BaseProvider implements LLMProvider {
     try {
       const answer = await readJson(response);
       if (answer?.error) throw this.refusal(answer.error, statusIn(answer.error), response);
+      if (!answer || typeof answer !== 'object') throw new Error(noAnswer(JSON.stringify(answer), response.url));
       return answer;
     } catch (error) {
       throw toModelError(error, this.asked);

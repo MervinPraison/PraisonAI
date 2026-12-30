@@ -113,7 +113,7 @@ describe('start() with planning', () => {
 describe('seed and temperature of the call', () => {
   const settingsOf = () => server.requests.map(({ body }) => [body.model, body.seed, body.temperature]);
 
-  it.each([true, { llm: 'gpt-4.1-mini' }])('hold for the plan too, with planning: %j', async (planning) => {
+  it.each<true | { llm: string }>([true, { llm: 'gpt-4.1-mini' }])('hold for the plan too, with planning: %j', async (planning) => {
     await serve([PLAN, { text: 'a' }, { text: 'b' }, { text: 'c' }]);
     await agent({ planning }).start('Write', { seed: 7, temperature: 0.3 });
     const planner = planning === true ? 'gpt-4o-mini' : planning.llm;

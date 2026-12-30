@@ -87,7 +87,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
     await agent['loadConfiguredTools']();
     const { outputSchema, answerSchema } = agent['schemasOf'](opts);
     const maxTokens = agent['defaultMaxTokens'];
-    const found = opts.skipRetrieval ? [] : await retrieveFor({ agent, knowledge: agent['_knowledgeInput'], memory: agent['_memorySource'] }, asked);
+    const found = opts.skipRetrieval ? [] : await retrieveFor({ agent, knowledge: agent['_knowledgeInput'], memory: agent['_memorySource'] }, asked, signal);
     ensureSharedBudget(); // a hook may have asked an agent
     const response = await runTurnOnRuntime(resolved, promptInTemplate(agent['_templates'], asked), {
       temperature: agent['defaultTemperature'],

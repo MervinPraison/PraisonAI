@@ -1209,9 +1209,9 @@ export class Agent {
     // The texts go to the server this agent talks to, not to another one that the environment has a key for.
     this._knowledgeInput = resolveKnowledgeInput(knowledge, {
       embeddings: (own) => this.embeddingSettings(own),
-      ask: async (prompt, model) => {
+      ask: async (prompt, model, signal) => {
         await this.ensureAuthCredentials();
-        return this.completeOnce([{ role: 'user', content: prompt }], { model });
+        return this.completeOnce([{ role: 'user', content: prompt }], { model, signal });
       },
     });
   }
@@ -2359,15 +2359,16 @@ export class Agent {
       const response = await ask();
       let reflected = response;
       const step = runStepOf(options);
-      if (step) step.said = `${turn.transcript.answer}\n${response}`;
+      // An answer to a schema keeps nothing but the JSON. Any other says itself what it says.
+      if (step) step.said = turn.answerSchema && `${turn.transcript.answer}\n${response}`;
       try {
         const fitted = turn.answerSchema && !turn.answerFits ? await this.fitAnswer(turn, response) : response;
         reflected = await this.applyReflection(turn, fitted, signal);
         // Reflection rewrites as free text. What no longer fits the schema is not an improvement.
         const said = reflected;
         if (turn.answerSchema && reflected !== fitted) reflected = await this.fitAnswer(turn, reflected).catch(() => fitted);
+        if (step?.said && turn.rewritten) step.said = said;
         if (reflected !== fitted) {
-          if (step) step.said = said;
           printer?.end();
           if (onEvent && turn.transcript.withdrawAnswer()) {
             onEvent({ type: 'retry', reason: turn.reflections[0]?.reflection ?? '', text: turn.transcript.shownText });

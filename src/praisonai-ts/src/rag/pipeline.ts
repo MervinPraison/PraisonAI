@@ -242,7 +242,7 @@ export class RAG {
       // Its own ranking stays as it is set up, unless this call wants none or it is done here.
       // `minScore` is about the search, and the scores of a reranker are on another scale.
       const own = rerank ? { rerank: ranksItself, ...(ranksItself && minScore > 0 && { minScore }) } : options.rerank === false ? { rerank: false } : {};
-      found = await store.search(question, { limit: wanted, userId, agentId, runId, filters, ...own });
+      found = await store.search(question, { limit: wanted, userId, agentId, runId, filters, ...own, ...(options.signal && { signal: options.signal }) });
       reranked = options.rerank ?? (rerank || Boolean(store.config?.reranker?.default_rerank));
     } else {
       const limit = conditions.length === 0 ? wanted : store instanceof KnowledgeBase ? Math.max(store.size, 1) : wanted * 4;
@@ -254,18 +254,19 @@ export class RAG {
       .filter(({ score }) => ranksItself || minScore <= 0 || score >= minScore)
       .slice(0, wanted);
     if (ranksItself) return { results: results.slice(0, this.config.rerankTopK), reranked };
-    return { results: (rerank ? await this.reranked(question, results) : results).slice(0, topK), reranked };
+    return { results: (rerank ? await this.reranked(question, results, options.signal) : results).slice(0, topK), reranked };
   }
 
-  private async reranked(question: string, results: RetrievedText[]): Promise<RetrievedText[]> {
+  private async reranked(question: string, results: RetrievedText[], signal?: AbortSignal): Promise<RetrievedText[]> {
     if (results.length === 0) return results;
     try {
       this.reranker ??= (await import('../knowledge/reranker')).createReranker();
       const ranked = await this.reranker.rerank(
-        question, results.map((result, i) => ({ id: String(i), content: result.text, metadata: result.metadata })), { topK: this.config.rerankTopK },
+        question, results.map((result, i) => ({ id: String(i), content: result.text, metadata: result.metadata })), { topK: this.config.rerankTopK, ...(signal && { signal }) },
       );
       return ranked.map(({ id, score }) => ({ ...results[Number(id)], score }));
     } catch (error) {
+      if (signal?.aborted) throw error;
       await Logger.warn('Reranking failed, so the order of the search is used:', error);
       return results;
     }

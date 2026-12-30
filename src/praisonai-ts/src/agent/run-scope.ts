@@ -10,6 +10,7 @@
  * The mark lives beside the options object (a WeakMap), not in it, so nothing
  * is added to the public option types and nothing can be sent to a backend.
  */
+import { nodeBuiltin } from '../utils/node-builtin';
 import { completeToolRounds } from './features/conversation-window';
 import type { DurableRun } from './loop/durable';
 import type { RunLog, TurnNotes } from './loop/record';
@@ -167,6 +168,12 @@ export function createAsyncStore<T>(storage?: new () => any): AsyncStore<T> | nu
   } catch {
     return null;
   }
+}
+
+/** The same for code that can wait: Node 18, and Node 20 before 20.16, give the class only to an import. */
+export async function openAsyncStore<T>(): Promise<AsyncStore<T> | null> {
+  return createAsyncStore<T>()
+    ?? nodeBuiltin('async_hooks').then((hooks) => createAsyncStore<T>(hooks.AsyncLocalStorage as never), () => null);
 }
 
 function releasedWhenIdle<T>(store: AsyncStore<T> & { disable?(): void }): AsyncStore<T> {

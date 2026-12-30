@@ -34,8 +34,8 @@ export class InteractiveTUI {
   /** Lines that arrived and are not handled yet: input can be faster than the answers. */
   private lines: string[] = [];
   private inputEnded = false;
-  /** There is a history file that could not be read, so it is not to be replaced. */
-  private historyUnread = false;
+  /** What was typed here and is not in the history file yet. */
+  private typed: string[] = [];
   private wake: () => void = () => undefined;
   private answering?: AbortController;
 
@@ -185,6 +185,7 @@ export class InteractiveTUI {
    */
   private addToHistory(input: string): void {
     this.state.history.push(input);
+    if (this.config.historyFile) this.typed.push(input);
     if (this.state.history.length > (this.config.maxHistorySize || 1000)) {
       this.state.history.shift();
     }
@@ -197,24 +198,21 @@ export class InteractiveTUI {
     if (!this.config.historyFile) return;
 
     try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(this.config.historyFile, 'utf-8');
-      this.state.history = content.trim().split('\n').filter(Boolean);
-      this.historyUnread = false;
-    } catch (error) {
-      this.historyUnread = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+      this.state.history = await (await import('../runtime/json-file')).readLines(this.config.historyFile);
+    } catch {
+      // Not readable now: what is typed is added to it later, if that is possible by then.
     }
   }
 
   /**
-   * Save history to file
+   * Add what was typed here to the file. Another chat may have added its own since it was read.
    */
   private async saveHistory(): Promise<void> {
-    if (!this.config.historyFile || this.historyUnread) return;
+    const { historyFile, maxHistorySize } = this.config;
+    if (!historyFile || this.typed.length === 0) return;
 
     try {
-      const fs = await import('fs/promises');
-      await fs.writeFile(this.config.historyFile, this.state.history.join('\n'), { mode: 0o600 });
+      await (await import('../runtime/json-file')).addLines(historyFile, this.typed.splice(0), maxHistorySize || 1000);
     } catch {
       // Ignore save errors
     }
@@ -302,8 +300,10 @@ export class HistoryManager {
   private history: string[] = [];
   private maxSize: number;
   private filePath?: string;
-  /** The file may hold entries that are not here. */
-  private unread = true;
+  /** The entries that the file does not have yet. */
+  private added: string[] = [];
+  /** `clear()` was called: what is in the file goes too. */
+  private cleared = false;
 
   constructor(maxSize: number = 1000, filePath?: string) {
     this.maxSize = maxSize;
@@ -315,6 +315,7 @@ export class HistoryManager {
     if (this.history[this.history.length - 1] === entry) return;
     
     this.history.push(entry);
+    this.added.push(entry);
     if (this.history.length > this.maxSize) {
       this.history.shift();
     }
@@ -330,45 +331,35 @@ export class HistoryManager {
   }
 
   async load(): Promise<void> {
-    const saved = await this.read();
-    if (saved) this.history = saved;
-  }
-
-  /** The entries in the file; `undefined` when there is none or it cannot be read. */
-  private async read(): Promise<string[] | undefined> {
-    if (!this.filePath) return undefined;
-    try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(this.filePath, 'utf-8');
-      this.unread = false;
-      return content.trim().split('\n').filter(Boolean);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') this.unread = false;
-      return undefined;
-    }
-  }
-
-  /** Without `load()`, the entries are added to those of the file. A file that cannot be read is left alone. */
-  async save(): Promise<void> {
     if (!this.filePath) return;
-    if (this.unread) {
-      const saved = await this.read();
-      if (this.unread) return;
-      if (saved) this.history = [...saved, ...this.history];
-      this.history.splice(0, this.history.length - this.maxSize);
-    }
-
     try {
-      const fs = await import('fs/promises');
-      await fs.writeFile(this.filePath, this.history.join('\n'), { mode: 0o600 });
+      this.history = await (await import('../runtime/json-file')).readLines(this.filePath);
+      this.added = [];
+      this.cleared = false;
     } catch {
-      // Ignore save errors
+      // Not readable now.
+    }
+  }
+
+  /** The new entries are added to those that the file has by now. A file that cannot be read is left alone. */
+  async save(): Promise<void> {
+    if (!this.filePath || (this.added.length === 0 && !this.cleared)) return;
+    const [added, cleared] = [this.added, this.cleared];
+    this.added = [];
+    this.cleared = false;
+    try {
+      this.history = [...await (await import('../runtime/json-file')).addLines(this.filePath, added, this.maxSize, cleared), ...this.added];
+    } catch {
+      // Not saved: the next save() tries again.
+      this.added = [...added, ...this.added];
+      this.cleared ||= cleared;
     }
   }
 
   clear(): void {
     this.history = [];
-    this.unread = false;
+    this.added = [];
+    this.cleared = true;
   }
 }
 

@@ -204,26 +204,34 @@ export abstract class TeamState {
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was not restored: ${(error as Error)?.message ?? String(error)}`);
     }
     if (!saved) return false;
-    if (team._active > 0) throw new Error('restoreSessionState() cannot be used while the team is running.');
+    const free = () => {
+      if (team._active > 0) throw new Error('restoreSessionState() cannot be used while the team is running.');
+    };
+    free();
+    const known = saved.fingerprint === await fingerprintOf(this.definition());
+    const { agents } = team;
+    const misfits: string[] = [];
+    // A generated name is another one in this process.
+    const tasks = !known ? [] : await Promise.all(saved.tasks.map(async (task, i): Promise<RestoredTask> => {
+      const agent = agents.find(({ name }) => name === task.agent) ?? agents[Math.min(i, agents.length - 1)];
+      const { misfit, ...answer } = await this.readAnswer(task, agent, team.givenTasks[i].task);
+      if (!misfit) return answer;
+      misfits.push(`The restored answer of task ${JSON.stringify(task.name)} was given for another schema, so the task runs again. ${misfit}`);
+      return { ...task, status: 'not started', result: undefined };
+    }));
+    // A run may have started meanwhile, and the tasks are its own now. From here on nothing waits.
+    free();
     this.updateState(saved.state);
-    if (saved.fingerprint !== await fingerprintOf(this.definition())) {
+    if (!known) {
       this._resume = undefined;
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was saved with other tasks: its state is restored, and every task will run.`);
       return true;
     }
-    const { agents } = team;
-    // A generated name is another one in this process.
-    const tasks = await Promise.all(saved.tasks.map(async (task, i): Promise<RestoredTask> => {
-      const agent = agents.find(({ name }) => name === task.agent) ?? agents[Math.min(i, agents.length - 1)];
-      const { misfit, ...answer } = await this.readAnswer(task, agent, team.givenTasks[i].task);
-      if (!misfit) return answer;
-      await Logger.warnAlways(`The restored answer of task ${JSON.stringify(task.name)} was given for another schema, so the task runs again. ${misfit}`);
-      return { ...task, status: 'not started', result: undefined };
-    }));
     this._resume = { ...saved, tasks };
     this.applyTasks(tasks);
     // The next run clears the tasks like any later run, and then takes up `_resume`.
     team._hasRun = true;
+    for (const misfit of misfits) await Logger.warnAlways(misfit);
     return true;
   }
 

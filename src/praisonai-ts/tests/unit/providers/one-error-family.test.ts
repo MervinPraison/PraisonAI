@@ -237,10 +237,8 @@ describe.each(Object.keys(ways))('%s', (way) => {
     expect(error).toMatchObject({ provider: used.provider, modelName: used.model, message: expect.stringMatching(shown) });
   });
 
-  // Claude and Gemini are asked for JSON, where a lone text is an empty answer.
   it.each([
-    ['text/plain', `Not for ${ODD_KEY}`],
-    ...(way.startsWith('OpenAI') ? [['application/json', `"Not for ${ODD_KEY}"`]] : []),
+    ['text/plain', `Not for ${ODD_KEY}`], ['application/json', `"Not for ${ODD_KEY}"`],
   ])('status 200 with a text (%s) is an error with the same words as other errors', async (type, body) => {
     const error = await failure(calls.generateText(withKey(used.client, { fetch: async () => new Response(body, { headers: { 'content-type': type } }) })));
     expect(error).toBeInstanceOf(LLMError);

@@ -1,4 +1,4 @@
-import { createAsyncStore, type AsyncStore } from '../agent/run-scope';
+import { openAsyncStore, type AsyncStore } from '../agent/run-scope';
 
 export enum LogLevel {
     DEBUG = 0,
@@ -288,6 +288,7 @@ export class Logger {
     private static outsideRuns: RunLogs = 'all';
     /** What the run this code belongs to lets through. */
     private static runVerbosity: AsyncStore<RunLogs> | null | undefined;
+    private static openingStore?: Promise<void>;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -331,7 +332,7 @@ export class Logger {
         const others = this.runs.all + this.runs.warnings + this.runs.none - this.runs[logs];
         let marked = others > 0 || (inherited !== undefined && inherited !== logs);
         if (marked) {
-            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<RunLogs>();
+            if (this.runVerbosity === undefined) await (this.openingStore ??= openAsyncStore<RunLogs>().then((store) => { this.runVerbosity = store; }));
             marked = this.runVerbosity !== null;
         }
         this.runs[logs]++;

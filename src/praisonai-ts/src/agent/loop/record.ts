@@ -5,7 +5,7 @@
 import { onModelUsage, type AgentCostSummary } from '../features/budget';
 import type { TurnTranscript } from '../features/turn-transcript';
 import { PROVIDER_BLOCK_REASONS, RunOutcome, type EndedRun, type TerminalReason } from '../run-outcome';
-import { createAsyncStore, type AsyncStore } from '../run-scope';
+import { openAsyncStore, type AsyncStore } from '../run-scope';
 import { isSuspended } from '../run-suspended';
 import type { AgentEvent, AgentMessage, StopReason } from '../simple';
 import type { ModelReply, RunStep, RunToolCall } from './types';
@@ -110,6 +110,7 @@ export interface Meter extends AgentCostSummary {
 }
 
 let current: AsyncStore<Meter> | null | undefined;
+let opening: Promise<void> | undefined;
 /** The runs in progress, where the runtime cannot say to which of them a call belongs. */
 const open = new Set<Meter>();
 
@@ -125,8 +126,8 @@ function count(meter: Meter, tokensIn: number, tokensOut: number, cost: number):
 
 /** `run`, and in `meter` what its model calls use, also those of the agents it hands work to. */
 export async function metered<T>(meter: Meter, run: () => Promise<T>): Promise<T> {
-  if (current === undefined) {
-    current = createAsyncStore<Meter>();
+  if (current === undefined) await (opening ??= openAsyncStore<Meter>().then((store) => {
+    current = store;
     onModelUsage((budget, ...used) => {
       if (current) {
         for (let one = current.getStore(); one; one = one.parent) if (!one.ownOnly || one.budget === budget) count(one, ...used);
@@ -137,7 +138,7 @@ export async function metered<T>(meter: Meter, run: () => Promise<T>): Promise<T
       const known = own.filter((one) => !one.parent).length === 1;
       for (const one of own) count(one, ...(known ? used : [NaN, NaN, NaN] as const));
     });
-  }
+  }));
   if (current) {
     meter.parent = current.getStore();
     return current.run(meter, run);

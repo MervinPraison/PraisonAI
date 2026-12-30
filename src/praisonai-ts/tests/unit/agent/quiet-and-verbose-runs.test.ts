@@ -26,9 +26,6 @@ const start = (label: string, verbose: boolean) => {
   return { model, run: () => agent.chat('go') };
 };
 
-/** Node 18 has no async store to tell runs apart; the last test covers what it does instead. */
-const itWithStore = 'getBuiltinModule' in process ? it : it.skip;
-
 let lines: string[];
 beforeEach(() => {
   lines = [];
@@ -39,7 +36,7 @@ afterEach(() => {
   Logger.setVerbose(true);
 });
 
-itWithStore.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
+it.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
   const agents = { quiet: start('quiet', false), loud: start('loud', true) } as Record<string, ReturnType<typeof start>>;
   const runs: Promise<string>[] = [];
   for (const name of order) {
@@ -52,7 +49,7 @@ itWithStore.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs
 });
 
 // In a process of its own: a test file that ran here before may have left another store on.
-itWithStore('switches the store off after overlapping runs, as it slows every await', async () => {
+it('switches the store off after overlapping runs, as it slows every await', async () => {
   const programs = childPrograms();
   try {
     const { out, err } = await programs.start(`
@@ -93,7 +90,7 @@ it('keeps two quiet runs silent until the last one ends, then prints again', asy
   expect(lines).toEqual(['later']);
 });
 
-itWithStore('an agent called from a tool of another agent follows its own setting', async () => {
+it('an agent called from a tool of another agent follows its own setting', async () => {
   for (const [outer, inner] of [[true, false], [false, true]]) {
     lines = [];
     const nested = start('inner', inner);
@@ -120,7 +117,7 @@ it('setVerbose(false) still silences everything but errors', async () => {
   expect(lines).toEqual([]);
 });
 
-it('loses no warning of a loud run where there is no async store (Node 18)', async () => {
+it('loses no warning of a loud run where there is no async store (a browser)', async () => {
   const before = (Logger as any).runVerbosity;
   (Logger as any).runVerbosity = null;
   try {

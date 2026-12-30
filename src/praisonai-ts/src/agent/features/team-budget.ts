@@ -8,8 +8,7 @@
 import { hasPrice, pricingOf } from '../../cli/features/model-prices';
 import { BudgetExceededError } from '../../tools/registry/types';
 import { Logger } from '../../utils/logger';
-import { nodeBuiltin } from '../../utils/node-builtin';
-import { createAsyncStore, type AsyncStore } from '../run-scope';
+import { openAsyncStore, type AsyncStore } from '../run-scope';
 import type { TeamExecutionSettings } from '../team-options';
 import { watchModelCalls, type AgentCostSummary } from './budget';
 
@@ -26,9 +25,7 @@ let current: AsyncStore<Limit | undefined> | undefined;
 let opening: Promise<void> | undefined;
 
 async function openStore(): Promise<void> {
-  // Node 18 and Node 20 before 20.16 give the class only to an import.
-  current = createAsyncStore<Limit | undefined>()
-    ?? await nodeBuiltin('async_hooks').then((hooks) => createAsyncStore<Limit | undefined>(hooks.AsyncLocalStorage as never), () => undefined);
+  current = await openAsyncStore<Limit | undefined>() ?? undefined;
   if (current) watchModelCalls({ beforeCall, afterCall });
 }
 

@@ -217,6 +217,8 @@ export class EnhancedAgent {
         // Convert function to tool
         const funcName = t.name || `function_${Math.random().toString(36).substr(2, 9)}`;
         this.addTool({ name: funcName, description: `Function ${funcName}`, execute: t });
+      } else if (typeof (t as any)?.asTool === 'function') {
+        this.addTool((t as any).asTool()); // an Agent
       } else if (t && 'execute' in t) {
         this.addTool(t);
       }

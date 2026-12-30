@@ -125,6 +125,18 @@ describe('a team', () => {
     expect(() => task.valueIn(result)).toThrow(/Task "draft" has no answer: .*title/);
   });
 
+  it.each<[string, any, unknown, boolean]>([
+    ['zod', z.object({ x: z.number() }).nullable(), null, true], ['zod, as output', z.null(), { output: null }, true],
+    ['JSON Schema', { type: 'null' }, null, true], ['JSON Schema, as output', { type: ['object', 'null'] }, { output: null }, true],
+    ['a schema without null', Draft, null, false], ['nothing returned', z.string().nullable(), undefined, false],
+  ])('takes null from a handler as an answer when the schema allows it: %s', async (_, output, returned, allowed) => {
+    const task = new Task({ name: 'none', description: 'x', handler: () => returned, output });
+    const { tasks } = await new AgentTeam({ agents: [member('ANN')], tasks: [task], ...quiet }).start(undefined, { returnResult: true });
+    expect(tasks[0]).toMatchObject({ status: allowed ? 'completed' : 'failed', result: allowed ? 'null' : '' });
+    expect('value' in tasks[0]).toBe(allowed);
+    if (allowed) expect([tasks[0].value, task.value]).toEqual([null, null]);
+  });
+
   it.each<[string, unknown, string]>([
     ['an object', { x: 1 }, '{"x":1}'], ['a list', [1, 2], '[1,2]'], ['a number', 7, '7'], ['false', false, 'false'], ['a text', 'text', 'text'],
     ['nothing', undefined, 'the answer'], ['null', null, 'the answer'],

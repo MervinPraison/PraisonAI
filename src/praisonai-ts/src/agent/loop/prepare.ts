@@ -50,6 +50,8 @@ export interface PreparedTurn {
   restMissing?: boolean;
   /** The provider has checked the answer already. */
   answerFits?: boolean;
+  /** Reflection had the answer written again, maybe in the same words. */
+  rewritten?: boolean;
   /** The provider has read the answer as JSON and found a string. */
   answerDecoded?: boolean;
   toolChoice?: LoopToolChoice;
@@ -147,7 +149,7 @@ export async function prepareTurn(
     const forFiles = instructions.forFilesIn(said.filter((text) => typeof text === 'string').join('\n'));
     if (forFiles) extraSystem.push(forFiles);
   }
-  if (!opts.skipRetrieval) extraSystem.push(...await retrieveFor(host, prompt));
+  if (!opts.skipRetrieval) extraSystem.push(...await retrieveFor(host, prompt, signal));
   if (host.learning) {
     learning ??= await import('../features/learning');
     extraSystem.push(...await learning.learnedSoFar(host.learning, agent.name));
@@ -209,12 +211,12 @@ export async function prepareTurn(
 
 /** What the knowledge and the memory hold about `prompt`, for the system prompt. */
 export async function retrieveFor(
-  { knowledge, memory, agent }: Pick<PrepareHost, 'knowledge' | 'memory' | 'agent'>, prompt: string,
+  { knowledge, memory, agent }: Pick<PrepareHost, 'knowledge' | 'memory' | 'agent'>, prompt: string, signal?: AbortSignal,
 ): Promise<string[]> {
   const found: string[] = [];
   if (knowledge && knowledge.store.autoRetrieve !== false) {
     knowing ??= await import('../features/knowledge-search');
-    const known = await knowing.retrieveKnowledge(knowledge, prompt);
+    const known = await knowing.retrieveKnowledge(knowledge, prompt, signal);
     if (known) found.push(`Relevant knowledge:\n${known}`);
   }
   if (memory) {

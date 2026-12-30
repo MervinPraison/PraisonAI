@@ -102,10 +102,11 @@ export interface RunReflectionLoopOptions {
  * Run Python's reflection loop and return the accepted response together
  * with every critique that was made.
  */
-export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise<{ response: string; rounds: ReflectionRound[] }> {
+export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise<{ response: string; rounds: ReflectionRound[]; rewritten: boolean }> {
   const { config, messages, complete } = opts;
   const rounds: ReflectionRound[] = [];
   let response = opts.response;
+  let rewritten = false;
   let count = 0;
 
   for (;;) {
@@ -121,7 +122,7 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
       messages.push({ role: 'assistant', content: 'Self Reflection failed.' });
       count++;
       // Asked this way round, a limit that is no number ends the loop too.
-      if (!(count < config.maxIterations)) return { response, rounds };
+      if (!(count < config.maxIterations)) return { response, rounds, rewritten };
       continue;
     }
     rounds.push({ ...output, response });
@@ -129,10 +130,11 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
     messages.push({ role: 'assistant', content: `Self Reflection: ${output.reflection} Satisfactory?: ${output.satisfactory}` });
 
     // Only consider satisfactory after the minimum number of reflections.
-    if (output.satisfactory === 'yes' && count >= config.minIterations - 1) return { response, rounds };
-    if (!(count < config.maxIterations - 1)) return { response, rounds };
+    if (output.satisfactory === 'yes' && count >= config.minIterations - 1) return { response, rounds, rewritten };
+    if (!(count < config.maxIterations - 1)) return { response, rounds, rewritten };
 
     messages.push({ role: 'user', content: REGENERATE_PROMPT });
+    rewritten = true;
     response = await complete(messages, opts.answerSchema).catch((error) => {
       // Cut or refused: text that does not fit, which costs the run no more than its improvement.
       if (opts.answerSchema && !opts.signal?.aborted && /^(TOKEN_LIMIT|REFUSED)$/.test(error?.code)) return String(error.partialText ?? '');

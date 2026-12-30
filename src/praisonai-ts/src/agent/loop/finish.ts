@@ -74,6 +74,7 @@ export async function reflectOn(
     onReflection: (round) => { void Logger.debug(`Agent ${agentName} self reflection`, round); },
   });
   turn.reflections = result.rounds;
+  turn.rewritten = result.rewritten;
   return result.response;
 }
 

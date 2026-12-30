@@ -123,9 +123,7 @@ it('counts the tokens of each run, also when runs of one agent overlap', async (
   const bot = agent({ output: 'json', tools: undefined });
   await Promise.all([bot.chat('one'), bot.chat('two')]);
   const ends = out.trim().split('\n').map((line) => JSON.parse(line)).filter(({ event }) => event === 'agent_end');
-  // Where nothing can tell them apart (Node 18), no number is better than a wrong one.
-  const known = 'getBuiltinModule' in process;
-  expect(ends.map((end) => [end.tokens_in, end.tokens_out])).toEqual([1, 2].map(() => (known ? [10, 2] : [null, null])));
+  expect(ends.map((end) => [end.tokens_in, end.tokens_out])).toEqual([[10, 2], [10, 2]]);
 });
 
 it('a failed run says so and still fails', async () => {

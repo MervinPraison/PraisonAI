@@ -1,4 +1,5 @@
 import { buildOpenAIClientOptions, getEnv, resolveOpenAIApiKey, isOpenAIHost } from './openaiClientOptions';
+import { nestedDefinition } from '../tools/tool-definition';
 import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { setHidden } from '../utils/hidden';
@@ -88,11 +89,13 @@ function promptMessages(prompt: string, systemPrompt: string): ChatMessage[] {
 }
 
 // Convert custom tool format to OpenAI's ChatCompletionTool format
-function convertToOpenAITool(tool: any): ChatCompletionTool {
+function convertToOpenAITool(given: any): ChatCompletionTool {
+    const tool: any = nestedDefinition(given);
     // If it's already in the correct format, return it
     if (tool.type === 'function' && typeof tool.type === 'string') {
         // Ensure the function name is valid
-        if (!tool.function?.name || tool.function.name.trim() === '') {
+        if (!tool.function) throw new TypeError('A tool has no name: write { type: "function", function: { name, description, parameters } }.');
+        if (!tool.function.name || tool.function.name.trim() === '') {
             tool.function.name = `function_${Math.random().toString(36).substring(2, 9)}`;
         }
         return tool as ChatCompletionTool;
