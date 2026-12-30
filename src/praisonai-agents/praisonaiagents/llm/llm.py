@@ -1368,24 +1368,23 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         return self._detect_provider() == "local"
 
-    def _is_qwen_provider(self) -> bool:
-        """Detect if this is a Qwen provider"""
-        if not self.model:
-            return False
-        
-        # Check for Qwen patterns in model name
-        model_lower = self.model.lower()
-        return any(pattern in model_lower for pattern in ["qwen", "qwen2", "qwen2.5"])
+    def _recover_text_tool_calls(self, response_text: Optional[str], formatted_tools) -> Optional[List[Dict[str, Any]]]:
+        """The tool calls that a model wrote into its answer instead of the ``tool_calls`` field.
 
-    def _supports_xml_tool_format(self) -> bool:
-        """Check if the model should use XML tool format"""
-        if self.xml_tool_format == 'auto':
-            # Auto-detect based on known models that use XML format
-            return self._is_qwen_provider()
-        elif self.xml_tool_format in [True, 'true', 'True']:
-            return True
-        else:
-            return False
+        The adapter knows the forms that local engines use. After that, any
+        ``<tool_call>`` block counts that stands outside fenced code (an example
+        is never executed) and names an advertised tool. A plain JSON answer is
+        never taken for a call.
+        """
+        if not response_text or not formatted_tools:
+            return None
+        from .adapters import _recover_tool_call_tags
+
+        calls = (self._provider_adapter.recover_tool_calls_from_text(response_text, formatted_tools)
+                 or _recover_tool_call_tags(response_text, formatted_tools))
+        if calls:
+            logger.debug(f"Recovered tool calls from response text: {calls}")
+        return calls
 
     def _parse_retry_delay(self, error_message: Union[Exception, str]) -> Optional[float]:
         """Parse retry delay from a rate limit error.
@@ -5126,29 +5125,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 callback_executed = True
                     
                     tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
-                    
-                    
-                    # Recover a tool call the provider emitted as response text
-                    # instead of in the tool_calls field. Which providers do this
-                    # is the adapter's business, not this loop's; DefaultAdapter
-                    # returns None so no other provider is affected.
-                    if not tool_calls and response_text and formatted_tools:
-                        recovered = self._provider_adapter.recover_tool_calls_from_text(
-                            response_text, formatted_tools)
-                        if recovered:
-                            tool_calls = recovered
-                            logger.debug(f"Recovered tool calls from response text: {tool_calls}")
-                    
-                    # XML-format models (Qwen, or xml_tool_format=True), or any reply
-                    # carrying a <tool_call> tag: recover only <tool_call> blocks
-                    # outside fenced code (an example call is never executed) whose
-                    # name is advertised. Plain JSON answers are never promoted.
-                    if not tool_calls and response_text and formatted_tools and (
-                            self._supports_xml_tool_format() or '<tool_call>' in response_text):
-                        from .adapters import _recover_tool_call_tags
-                        tool_calls = _recover_tool_call_tags(response_text, formatted_tools)
-                        if tool_calls:
-                            logger.debug(f"Parsed {len(tool_calls)} tool call(s) from XML format")
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 
                     # Force tool usage logic: if model ignores tools but should use them
                     _force = self._force_tool_usage_message(response_text, tool_calls, formatted_tools, iteration_count)
@@ -6059,6 +6036,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
 
                     # After streaming completes, handle tool calls if present
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
                     if tool_calls and execute_tool_fn:
                         self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
@@ -7202,19 +7180,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         reasoning_content = _message_reasoning(_tool_msg) if reasoning_steps else None
                         reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
 
-                        # Recover a tool call the provider emitted as response
-                        # text instead of in the tool_calls field. The sync path
-                        # has done this since the adapter seam landed; without it
-                        # here, the same agent silently loses tool calling the
-                        # moment the caller awaits instead of calling.
-                        if not tool_calls and response_text and formatted_tools:
-                            recovered = self._provider_adapter.recover_tool_calls_from_text(
-                                response_text, formatted_tools)
-                            if recovered:
-                                tool_calls = recovered
-                                logger.debug(
-                                    f"Recovered tool calls from response text: {tool_calls}")
-                        
                         # Debug logging for Gemini responses
                         if self._is_gemini_model():
                             logger.debug(f"Gemini response content: {response_content} -> {response_text}")
@@ -7239,6 +7204,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 task_id=task_id
                             )
                             interaction_displayed = bool(response_text or not reasoning_content)
+
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 
                     # Force tool usage / repair: applied AFTER both the streaming
                     # and non-streaming branches converge so a streaming-with-tools
