@@ -388,13 +388,14 @@ class CompareHandler:
                     agent_model = getattr(agent_llm, "model", None)
                     if isinstance(agent_model, str) and agent_model:
                         model_used = agent_model
-            result = agent.start(query)
-            
-            if hasattr(result, 'raw'):
-                output = str(result.raw)
+            outcome = agent.run(query, return_outcome=True)
+            if outcome.succeeded:
+                output = str(outcome.output)
             else:
-                output = str(result)
-            
+                output = outcome.output or ""
+                error = outcome.error or f"Agent run ended: {outcome.reason}"
+                logger.error("Mode %s failed: %s", mode, error)
+
             if hasattr(agent, 'tools') and agent.tools:
                 for tool in agent.tools:
                     if hasattr(tool, '__name__'):

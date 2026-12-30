@@ -95,7 +95,64 @@ def test_persistence_run_and_resume_keep_the_conversation(model, tmp_path, capsy
     store = ["--session-id", "s1", "--conversation-url", f"sqlite:///{tmp_path}/chat.db"]
     handle_persistence_command(["run", *store, "remember blue"])
     assert "[Session: s1]" in capsys.readouterr().out
+    handle_persistence_command(["resume", *store, "--show-history"])
+    history = capsys.readouterr().out
+    assert "[USER] remember blue" in history
+    assert "[ASSISTANT] blue" in history
+    assert len(model.asked) == 1
+
     handle_persistence_command(["resume", *store, "--continue", "what colour"])
+    assert model.asked[-1] == ["remember blue", "blue", "what colour"]
+
+
+@pytest.mark.parametrize("continue_args", [[], ["--continue", "continue here"]])
+def test_persistence_resume_missing_session_does_not_create_it(
+    model, tmp_path, capsys, continue_args
+):
+    from praisonai.cli.features.persistence import handle_persistence_command
+    from praisonaiagents import db
+
+    database_url = f"sqlite:///{tmp_path}/chat.db"
+    handle_persistence_command([
+        "resume", "--conversation-url", database_url, "--session-id", "missing",
+        "--show-history", *continue_args,
+    ])
+
+    assert "Error: Session missing not found" in capsys.readouterr().out
+    assert model.asked == []
+    with db(database_url=database_url) as adapter:
+        assert not adapter.export_session("missing")
+
+
+def test_persistence_resume_existing_empty_session(model, tmp_path, capsys):
+    from praisonai.cli.features.persistence import handle_persistence_command
+    from praisonaiagents import db
+
+    database_url = f"sqlite:///{tmp_path}/chat.db"
+    with db(database_url=database_url) as adapter:
+        adapter.on_agent_start(agent_name="Assistant", session_id="empty")
+    handle_persistence_command([
+        "resume", "--conversation-url", database_url, "--session-id", "empty",
+        "--show-history",
+    ])
+
+    output = capsys.readouterr().out
+    assert "[Session: empty]" in output
+    assert "Messages in history: 0" in output
+    assert model.asked == []
+
+
+def test_persistence_run_prints_a_resumable_generated_id(model, tmp_path, capsys):
+    from praisonai.cli.features.persistence import handle_persistence_command
+
+    store = ["--conversation-url", f"sqlite:///{tmp_path}/chat.db"]
+    handle_persistence_command(["run", *store, "remember blue"])
+    output = capsys.readouterr().out
+    session_line = next(line for line in output.splitlines() if line.startswith("[Session: "))
+    session_id = session_line.removeprefix("[Session: ").removesuffix("]")
+    assert session_id and session_id != "None"
+
+    handle_persistence_command(["resume", *store, "--session-id", session_id, "--continue", "what colour"])
     assert model.asked[-1] == ["remember blue", "blue", "what colour"]
 
 
