@@ -13,7 +13,7 @@ import {
     createSubagentTool,
     createSubagentTools,
     createDelegator
-} from '../../../src/praisonai-ts/dist';
+} from 'praisonai';
 
 async function main() {
     console.log('=== SubagentTool Integration Test ===\n');
@@ -73,8 +73,7 @@ async function main() {
         try {
             const researcher = new Agent({
                 name: 'QuickResearcher',
-                instructions: 'Answer in exactly 5 words.',
-                llm: 'openai/gpt-4o-mini'
+                instructions: 'Answer in exactly 5 words.'
             });
 
             const researchTool = createSubagentTool(researcher, {

@@ -24,6 +24,8 @@ on:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
       - 'src/praisonai-ts/examples/**'
+      - 'examples/js/**'
+      - 'examples/typescript/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -36,6 +38,8 @@ on:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
       - 'src/praisonai-ts/examples/**'
+      - 'examples/js/**'
+      - 'examples/typescript/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -201,6 +205,9 @@ jobs:
       - name: Typecheck the examples
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npm run check:examples
+      - name: Typecheck the samples in examples/js and examples/typescript
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:samples
       - uses: actions/setup-node@v4
         with:
           node-version: '18'

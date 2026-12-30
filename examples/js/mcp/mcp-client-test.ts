@@ -12,7 +12,7 @@ import {
     createMCPClient,
     getMCPTools,
     type MCPClientConfig
-} from '../../../src/praisonai-ts/dist/mcp';
+} from 'praisonai/mcp';
 
 async function main() {
     console.log('=== MCPClient Integration Test ===\n');
