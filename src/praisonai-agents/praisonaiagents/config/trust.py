@@ -71,10 +71,16 @@ def _stays_here(address: Any) -> bool:
     if not isinstance(address, str) or _is_placeholder(address):
         return False
     address = address.strip()
-    if re.match(r"(sqlite|duckdb|file)(\+\w+)?:/", address, re.I):
-        return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address)  # nothing where a server's name stands
-    if re.search(r"(?:[?&;]\s*|\s)(host|hostaddr|service|servicefile)\s*=", unquote(unquote(address)), re.I):
+    if address == ":memory:":
+        return True
+    if re.search(r"(?:[?&;]\s*|\s)(host|hostaddr|service|servicefile|sync_url)\s*=", unquote(unquote(address)), re.I):
         return False  # a setting behind the address that names another server
+    if database := re.match(r"(sqlite|duckdb|file)(\+\w+)?:(?=/)", address, re.I):
+        # Nothing where a server's name stands, and then a path. Before the path of a database is one more slash.
+        path = unquote(address[database.end():])
+        path = path[2:] if path.startswith("//") else path
+        path = path[1:] if path.startswith("/") and database[1].lower() != "file" else path
+        return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address) and not re.match(r"[/\\]{2}|[a-z][\w+.-]+:", path, re.I)
     if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])", address, re.I):
         return True  # the path of a file; "x.db" could be a server, so write "./x.db"
     try:

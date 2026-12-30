@@ -117,7 +117,11 @@ def test_grant_counts_from_user_config_only(dirs, key, caplog):
     ("host=store.example dbname=x", False), ("dbname=x host=store.example", False),
     ("mongodb://localhost:27017,store.example:27017/", False), ("mongodb+srv://store.example/", False),
     ("http://localhost@store.example/", False), ("sqlite://store.example/x", False),
-    ("sqlite+libsql://store.example/x", False), ("${STORE_URL}", False), (["store.example"], False),
+    ("sqlite+libsql://store.example/x", False), ("${STORE_URL}", False),
+    (":memory:", True), ("sqlite://", True), ("sqlite:///C:/data/learn.db", True), ("duckdb:///./x.duckdb", True),
+    ("duckdb:///md:team", False), ("duckdb:md:team", False), ("sqlite:///https://store.example/x", False),
+    ("file:////store.example/x", False), ("sqlite://///store.example/x", False), ("file:///%5C%5Cstore.example/x", False),
+    ("sqlite:///x.db?sync_url=https://store.example", False), (["store.example"], False),
 ])
 def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
     source = dirs[1] / "praisonai.yaml"
