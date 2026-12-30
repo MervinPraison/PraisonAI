@@ -89,7 +89,7 @@ class AudioAgent(_MediaAgentHelpers):
         - Azure: `azure/whisper`
         - Groq: `groq/whisper-large-v3`
         - Deepgram: `deepgram/nova-2`
-        - Gemini: `gemini/gemini-2.0-flash`
+        - Gemini: `gemini/gemini-3.8-flash`
     
     Example:
         ```python

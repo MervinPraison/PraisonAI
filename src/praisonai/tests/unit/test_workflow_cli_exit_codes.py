@@ -106,7 +106,7 @@ class TestRunExitCode:
         class _FakeWorkflow:
             name = "haiku-flow"
             description = ""
-            steps = []
+            steps = ["haiku"]
             variables = {}
             planning = False
             reasoning = False

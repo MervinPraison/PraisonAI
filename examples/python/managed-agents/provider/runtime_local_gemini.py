@@ -24,7 +24,7 @@ from praisonai.integrations import LocalAgent, LocalAgentConfig
 # Create a local agent using Gemini LLM
 local = LocalAgent(
     config=LocalAgentConfig(
-        model="gemini/gemini-2.0-flash",  # Use Gemini with litellm routing prefix
+        model="gemini/gemini-3.8-flash",  # Use Gemini with litellm routing prefix
         system="You are a helpful coding assistant. Be concise.",
         name="LocalGeminiAgent",
         tools=["execute_command", "read_file", "write_file"],

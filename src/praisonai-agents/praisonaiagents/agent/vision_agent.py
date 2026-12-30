@@ -55,8 +55,8 @@ class VisionAgent(_MediaAgentHelpers):
     
     Supported Providers:
         - OpenAI: `gpt-6-luna`
-        - Anthropic: `claude-3-5-sonnet-20241022`, `claude-3-opus-20240229`
-        - Google: `gemini/gemini-1.5-pro`, `gemini/gemini-1.5-flash`
+        - Anthropic: `anthropic/claude-sonnet-5-5`
+        - Google: `gemini/gemini-3.8-flash`
     
     Example:
         ```python
@@ -103,7 +103,7 @@ class VisionAgent(_MediaAgentHelpers):
         Args:
             name: Agent name for identification
             instructions: Optional instructions for the agent
-            llm: Model name (e.g., "gpt-6-luna", "claude-3-5-sonnet-20241022")
+            llm: Model name (e.g., "gpt-6-luna", "anthropic/claude-sonnet-5-5")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider

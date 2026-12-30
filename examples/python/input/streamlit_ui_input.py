@@ -31,7 +31,7 @@ with st.sidebar:
     # Model selection
     model = st.selectbox(
         "Select Model",
-        ["gpt-6-luna", "claude-3-opus"],
+        ["gpt-6-luna", "claude-sonnet-5-5"],
         index=0
     )
     

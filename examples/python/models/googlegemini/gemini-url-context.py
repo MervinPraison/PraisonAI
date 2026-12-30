@@ -7,7 +7,7 @@ content from specific URLs in real-time.
 
 Prerequisites:
 - Set GEMINI_API_KEY environment variable
-- Use a Gemini model that supports internal tools (gemini-2.0-flash, etc.)
+- Use a Gemini model that supports internal tools (gemini-3.8-flash, etc.)
 
 Features:
 - Real-time URL content fetching
@@ -28,7 +28,7 @@ def main():
         Use the URL Context tool to access and analyze content from provided URLs.
         Provide detailed summaries, extract key information, and answer questions about the content.""",
         
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         
         # Enable URL Context internal tool
         tools=[{"urlContext": {}}])
@@ -91,7 +91,7 @@ def demonstrate_direct_usage():
     os.environ["GEMINI_API_KEY"] = "your-api-key"
     
     response = litellm.completion(
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         messages=[{
             "role": "user", 
             "content": "Summarize this document: https://ai.google.dev/gemini-api/docs/models"

@@ -673,7 +673,7 @@ def handle_mcp_command(self, action: str, action_args: list):
                 
         elif action == 'create':
             if len(action_args) < 2:
-                print("[red]ERROR: Name and command required. Usage: praisonai mcp create <name> <command> \\[args...][/red]")
+                print("[red]ERROR: Usage: praisonai mcp create <name> <command> \\[args...][/red]")
                 return
             config_name = action_args[0]
             command = action_args[1]

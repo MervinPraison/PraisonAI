@@ -55,8 +55,8 @@ def clean_env(monkeypatch):
         ("ANTHROPIC_API_KEY", "sk-ant-test", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "test", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "test", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "test", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "test", "cohere/command-r"),
+        ("GROQ_API_KEY", "test", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "test", "cohere/command-a-03-2025"),
     ],
 )
 def test_provider_prefixed_default_routes_to_llm(

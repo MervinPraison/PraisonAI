@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .job_workflow import JobWorkflowExecutor
+from .job_workflow import JobWorkflowExecutor, _check_step_condition
 
 
 class HybridWorkflowExecutor:
@@ -74,6 +74,7 @@ class HybridWorkflowExecutor:
 
         console = Console()
         dry_run = "--dry-run" in args
+        _validate_job_workflow_steps(self._data, self._file_path, hybrid=self)
         flags = self._parse_flags(args)
 
         # Header
@@ -97,9 +98,17 @@ class HybridWorkflowExecutor:
 
             # Conditional: if
             condition = step.get("if")
-            if condition and not self._eval_condition(condition, flags):
-                console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
-                results.append({"name": step_name, "status": "skipped"})
+            try:
+                if condition and not self._eval_condition(condition, flags, strict=True):
+                    console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
+                    results.append({"name": step_name, "status": "skipped"})
+                    continue
+            except ValueError as exc:
+                console.print(f"  [red]✗ {step_name}: {exc}[/red]")
+                results.append({"name": step_name, "status": "error", "error": str(exc)})
+                failed = True
+                if not step.get("continue_on_error", False):
+                    break
                 continue
 
             # Detect step type and route to appropriate executor
@@ -149,12 +158,12 @@ class HybridWorkflowExecutor:
             })
 
             # Stop on failure unless continue_on_error
-            if failed and not step.get("continue_on_error", False):
+            if not result["ok"] and not step.get("continue_on_error", False):
                 break
 
         # Summary
         console.print()
-        if dry_run:
+        if dry_run and not failed:
             console.print(f"[yellow]🔀 Dry run complete — {len(results)} steps planned[/yellow]")
         elif failed:
             console.print("[red]✗ Hybrid workflow failed[/red]")
@@ -187,6 +196,11 @@ class HybridWorkflowExecutor:
             return "parallel"
         return "unknown"
 
+    @staticmethod
+    def _workflow_step_config(step: Dict) -> Any:
+        config = step.get("workflow", {})
+        return {"agent": config} if isinstance(config, str) else config
+
     def _format_dry_run_display(self, step_type: str, step: Dict) -> str:
         """Format dry-run display based on step type."""
         if step_type == "agent":
@@ -205,7 +219,7 @@ class HybridWorkflowExecutor:
             risk = approve_info.get("risk_level", "medium") if isinstance(approve_info, dict) else "medium"
             return f"approve: risk={risk}"
         elif step_type == "workflow":
-            workflow_info = step.get("workflow", {})
+            workflow_info = self._workflow_step_config(step)
             agent_ref = workflow_info.get("agent", "unknown") if isinstance(workflow_info, dict) else workflow_info
             return f"workflow: agent={agent_ref}"
         elif step_type == "parallel":
@@ -236,22 +250,21 @@ class HybridWorkflowExecutor:
         
         return executor._execute_step(step_type, target, step, flags)
 
+    def _resolve_workflow_agent(self, step: Dict) -> tuple:
+        config = self._workflow_step_config(step)
+        reference = config.get("agent") if isinstance(config, dict) else None
+        if not isinstance(reference, str) or not reference.strip():
+            raise ValueError("Workflow step requires 'agent' reference")
+
+        agent = self._agents.get(reference) if isinstance(self._agents, dict) else None
+        if not isinstance(agent, dict) or not agent:
+            raise ValueError(f"Agent not found: {reference}")
+        return config, reference, agent
+
     def _execute_workflow_step(self, step: Dict, flags: Dict) -> Dict:
         """Execute a multi-agent workflow step."""
-        workflow_config = step.get("workflow", {})
-        
-        # Get agent reference
-        agent_ref = workflow_config.get("agent") if isinstance(workflow_config, dict) else workflow_config
-        
-        if not agent_ref:
-            return {"ok": False, "error": "Workflow step requires 'agent' reference"}
-        
-        # Look up agent in agents: block
-        agent_config = self._agents.get(agent_ref)
-        if not agent_config:
-            return {"ok": False, "error": f"Agent not found: {agent_ref}"}
-        
         try:
+            workflow_config, agent_ref, agent_config = self._resolve_workflow_agent(step)
             from praisonaiagents import Agent
             
             agent = Agent(
@@ -285,8 +298,19 @@ class HybridWorkflowExecutor:
         results = []
         all_ok = True
         
+        executed = 0
         for sub_step in parallel_steps:
+            condition = sub_step.get("if")
+            try:
+                if condition and not self._eval_condition(condition, flags, strict=True):
+                    results.append({"ok": True, "status": "skipped"})
+                    continue
+            except ValueError as exc:
+                results.append({"ok": False, "error": str(exc)})
+                all_ok = False
+                continue
             step_type = self._detect_step_type(sub_step)
+            executed += 1
             
             if step_type in ("shell", "python", "script", "action", "agent", "judge", "approve"):
                 result = self._execute_job_step(step_type, sub_step, flags)
@@ -302,10 +326,65 @@ class HybridWorkflowExecutor:
         return {
             "ok": all_ok,
             "results": results,
-            "output": f"Executed {len(parallel_steps)} parallel steps",
+            "output": f"Executed {executed} parallel steps",
         }
 
     # Flags and conditions are read exactly as in a job workflow
     _parse_flags = JobWorkflowExecutor._parse_flags
     _eval_condition = JobWorkflowExecutor._eval_condition
     _safe_eval_ast = JobWorkflowExecutor._safe_eval_ast
+
+
+def _validate_job_workflow_steps(
+    data: dict, file_path: str, *,
+    hybrid: Optional[HybridWorkflowExecutor] = None,
+    job: Optional[JobWorkflowExecutor] = None,
+) -> None:
+    """Check job and hybrid step shapes using the same detectors as execution."""
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Workflow has no steps to run. Add a non-empty steps list.")
+
+    if job is None:
+        if hybrid is None and data.get("type") == "hybrid":
+            hybrid = HybridWorkflowExecutor(data, file_path)
+        job = hybrid._get_job_executor() if hybrid else JobWorkflowExecutor(data, file_path)
+
+    def validate_step(step: object, label: str, *, allow_parallel: bool) -> None:
+        if not isinstance(step, dict):
+            raise ValueError(f"{label} must be a mapping.")
+        try:
+            _check_step_condition(step)
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+
+        kind, target = job._detect_step_type(step)
+        if kind in ("agent", "judge", "approve"):
+            if not isinstance(target, (str, dict)):
+                raise ValueError(f"{label} {kind} must be a string or mapping.")
+            return
+        if kind is not None:
+            if not isinstance(target, str):
+                raise ValueError(f"{label} {kind} must be a string.")
+            if kind == "shell" and not target.strip():
+                raise ValueError(f"{label} run command must not be blank.")
+            return
+
+        hybrid_kind = hybrid._detect_step_type(step) if hybrid else "unknown"
+        if hybrid_kind == "workflow":
+            try:
+                hybrid._resolve_workflow_agent(step)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+            return
+        if hybrid_kind != "parallel" or not allow_parallel:
+            raise ValueError(f"{label} has an unknown step type.")
+
+        siblings = step["parallel"]
+        if not isinstance(siblings, list):
+            raise ValueError(f"{label} parallel steps must be a list.")
+        for part, sibling in enumerate(siblings, 1):
+            validate_step(sibling, f"{label}.{part}", allow_parallel=False)
+
+    for index, step in enumerate(steps, 1):
+        validate_step(step, f"Step {index}", allow_parallel=True)
