@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 from pydantic import ValidationError
 
-from .schema import YAMLConfig, ValidationResult, AgentConfig
+from .schema import YAMLConfig, ValidationResult, AgentConfig, TaskConfig
 from ..tool_resolver import ToolResolver
 
 
@@ -23,6 +23,17 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 # runtime ignores, so it must still warn. ``name`` is accepted as an alias the
 # runtime tolerates but the schema doesn't declare.
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
+# Task fields, plus the keys a runtime reads that the schema doesn't declare.
+# Unlike the schema fields, these are listed by hand: when a reader named below
+# starts to read another task key, add it here or valid files will warn.
+_KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
+    # top-level ``tasks:`` entries; kept when they are moved under their agent
+    "name",
+    # CrewAIAdapter
+    "callback", "config", "create_directory", "human_input", "output_json", "output_pydantic",
+    # YAMLWorkflowParser, for tasks nested in ``roles``
+    "guardrail", "max_retries", "on_error", "retry_delay", "skip_on_failure",
+}
 
 
 class ConfigValidator:
@@ -326,16 +337,26 @@ class ConfigValidator:
                     f"This field will be ignored."
                 )
 
-        # Check agent/role fields (derived from AgentConfig/TaskConfig schema)
+        # Collect agents and tasks as (path, fields, known fields)
+        entries = []
         for section in ['agents', 'roles']:
             if section in config and isinstance(config[section], dict):
                 for agent_name, agent_config in config[section].items():
                     if isinstance(agent_config, dict):
-                        for field in agent_config:
-                            if field not in _KNOWN_AGENT_FIELDS:
-                                warnings.append(
-                                    f"{file_prefix}{section}.{agent_name}: Unknown field '{field}'. "
-                                    f"This field will be ignored."
-                                )
+                        path = f"{section}.{agent_name}"
+                        entries.append((path, agent_config, _KNOWN_AGENT_FIELDS))
+                        for task_name, task in (agent_config.get('tasks') or {}).items():
+                            entries.append((f"{path}.tasks.{task_name}", task, _KNOWN_TASK_FIELDS))
+        for i, task in enumerate(config.get('tasks') or []):
+            entries.append((f"tasks.{i}", task, _KNOWN_TASK_FIELDS))
+
+        for path, fields, known in entries:
+            if isinstance(fields, dict):
+                for field in fields:
+                    if field not in known:
+                        warnings.append(
+                            f"{file_prefix}{path}: Unknown field '{field}'. "
+                            f"This field will be ignored."
+                        )
 
         return warnings
