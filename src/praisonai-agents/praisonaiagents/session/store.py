@@ -1631,7 +1631,8 @@ class DefaultSessionStore:
         """
         recovered = self._collect_spill(session_id, session)
         for _, messages in recovered:
-            session.messages.extend(messages)
+            for message in messages:
+                self._append_session_message(session, message)
         return recovered
 
     def _settle_spill(
@@ -1796,7 +1797,7 @@ class DefaultSessionStore:
 
             # Add message, after any turn that an earlier failure spilled
             recovered = self._fold_spill(session_id, session)
-            session.messages.append(message)
+            self._append_session_message(session, message)
             session.updated_at = datetime.now(timezone.utc).isoformat()
             
             # Apply retention policy to the active window (Issue #2709)
@@ -1871,6 +1872,32 @@ class DefaultSessionStore:
         return self._append_rows(
             session_id, rows, metadata, error_label="add messages to session", salvage=False)
 
+    @staticmethod
+    def _append_session_message(session: SessionData, message: SessionMessage) -> None:
+        """Keep a late tool result with the assistant call that requested it."""
+        if message.role == "tool" and message.tool_call_id:
+            for caller_index in range(len(session.messages) - 1, -1, -1):
+                candidate = session.messages[caller_index]
+                if candidate.role != "assistant" or not candidate.tool_calls:
+                    continue
+                call_ids = {
+                    call.get("id") for call in candidate.tool_calls if isinstance(call, dict)
+                }
+                if message.tool_call_id not in call_ids:
+                    continue
+                index = caller_index + 1
+                while index < len(session.messages):
+                    sibling = session.messages[index]
+                    if sibling.role != "tool" or sibling.tool_call_id not in call_ids:
+                        break
+                    index += 1
+                if session.last_compaction and caller_index < session.last_compaction.message_index:
+                    # The stored summary omitted this result and hides its call.
+                    session.last_compaction = None
+                session.messages.insert(index, message)
+                return
+        session.messages.append(message)
+
     def _append_rows(
         self, session_id: str, rows: List["SessionMessage"],
         metadata: Optional[Dict[str, Any]] = None, *, error_label: str, salvage: bool = True,
@@ -1881,7 +1908,8 @@ class DefaultSessionStore:
         False. An exception is left to the caller, which may retry.
         """
         def _apply(session: SessionData) -> None:
-            session.messages.extend(rows)
+            for row in rows:
+                self._append_session_message(session, row)
             self._merge_metadata(session, metadata or {})
 
         if not self._modify_session_locked(session_id, _apply, error_label=error_label):

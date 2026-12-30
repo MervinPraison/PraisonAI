@@ -903,8 +903,13 @@ async def test_archive_keeps_pending_prompt_when_earlier_history_is_removed(tmp_
 
 
 @pytest.mark.asyncio
-async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path):
-    store = DefaultSessionStore(session_dir=str(tmp_path))
+@pytest.mark.parametrize("backend", ["json", "sqlite"])
+@pytest.mark.parametrize("late", [False, True], ids=["all-before-commit", "last-after-commit"])
+async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path, backend, late):
+    from praisonaiagents.session import SqliteTranscriptStore
+
+    store_class = DefaultSessionStore if backend == "json" else SqliteTranscriptStore
+    store = store_class(session_dir=str(tmp_path))
     calls = [{"id": key, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
              for key in ("first", "second")]
     store.add_user_message("s", "Look up both")
@@ -912,15 +917,52 @@ async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path):
 
     class FinishingClient(_ScriptedClient):
         async def acreate_completion(self, messages, **kwargs):
-            for call in calls:
+            for call in (calls[:1] if late else calls):
                 store.add_message("s", "tool", "Found", tool_call_id=call["id"])
             return _response("Done")
 
     agent = _agent(FinishingClient(), "s", store)
     assert await agent.achat("Next", stream=False) == "Done"
-    history = DefaultSessionStore(session_dir=str(tmp_path)).get_chat_history("s")
+    if late:
+        store.add_message("s", "tool", "Found", tool_call_id=calls[-1]["id"])
+
+    reopened = store_class(session_dir=str(tmp_path))
+    history = reopened.get_chat_history("s")
     assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user", "assistant"]
     assert [m["tool_call_id"] for m in history[2:4]] == ["first", "second"]
+
+    client = _ScriptedClient(_response("Resumed"))
+    resumed = _agent(client, "s", reopened)
+    assert await resumed.achat("Continue", stream=False) == "Resumed"
+    request = client.requests[-1]
+    assert [m["tool_call_id"] for m in request if m["role"] == "tool"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("backend", ["json", "sqlite"])
+@pytest.mark.parametrize("spill", [False, True], ids=["ordinary-write", "spill-recovery"])
+def test_late_result_keeps_caller_when_checkpoint_covered_it(tmp_path, backend, spill):
+    import time
+
+    from praisonaiagents.session import SqliteTranscriptStore
+    from praisonaiagents.session.store import SessionMessage
+
+    store_class = DefaultSessionStore if backend == "json" else SqliteTranscriptStore
+    store = store_class(session_dir=str(tmp_path))
+    store.add_user_message("s", "Look up an order")
+    calls = [{"id": "late", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
+    store.add_message("s", "assistant", "", tool_calls=calls)
+    assert store.append_compaction_checkpoint("s", "Earlier unfinished lookup")
+
+    if spill:
+        row = SessionMessage(role="tool", content="Found", timestamp=time.time(), tool_call_id="late")
+        assert store._on_write_failure("s", [row], "synthetic spill")
+    else:
+        assert store.add_message("s", "tool", "Found", tool_call_id="late")
+
+    reopened = store_class(session_dir=str(tmp_path))
+    history = reopened.get_working_history("s")
+    assert [m["role"] for m in history] == ["user", "assistant", "tool"]
+    assert history[1]["tool_calls"][0]["id"] == history[2]["tool_call_id"] == "late"
 
 
 @pytest.mark.parametrize("satisfactory", ["yes", "no", None])
