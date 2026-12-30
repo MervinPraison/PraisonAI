@@ -2146,8 +2146,12 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
+        _stream_closed = False
+
         def _emit_end(_result):
             """Close the trace span and the stream lifecycle, also for a refused call."""
+            nonlocal _stream_closed
+            _stream_closed = True
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
@@ -2757,6 +2761,11 @@ class ToolExecutionMixin:
             # Emit tool call end with error for exceptions that escape the retry loop
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e))
+            if not _stream_closed and _stream_emitter is not None and _stream_emitter.has_callbacks:
+                _stream_emitter.emit(self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                    duration_ms=_duration_ms,
+                ))
             
             # Wrap the exception if it's not already a ToolExecutionError
             if not isinstance(e, ToolExecutionError):
