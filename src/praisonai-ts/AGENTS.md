@@ -522,7 +522,7 @@ const hooks = createWorkflowHooks({
 
 ### 9.1 Steps
 
-`AgentFlow` is the class; `Workflow` is an alias. A step can be a function, an Agent, `parallel()`, `route()`, `loop()` or `repeatPattern()`.
+`AgentFlow` is the class; `Workflow` is an alias. A step can be a function, an Agent, `parallel()`, `route()`, `loop()`, `repeatPattern()` or `pause()`.
 
 ```typescript
 import { Agent, AgentFlow } from 'praisonai';

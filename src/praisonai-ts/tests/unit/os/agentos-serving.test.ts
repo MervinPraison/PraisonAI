@@ -1,7 +1,7 @@
 /** AgentOS over real HTTP, with a model on a local socket: streaming, teams, flows, CORS, errors. */
 import http from 'http';
 import { startModelServer, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
-import { Agent, AgentFlow, AgentOS, AgentTeam } from '../../../src';
+import { Agent, AgentFlow, AgentOS, AgentTeam, Loop, pause } from '../../../src';
 import { Logger } from '../../../src/utils/logger';
 
 let model: ModelServer;
@@ -123,6 +123,18 @@ describe('teams and flows', () => {
     expect((await post('/api/flows/none/run', { message: 'x' })).status).toBe(404);
     expect((await post('/api/teams/none/run', { message: 'x' })).status).toBe(404);
     expect((await post('/api/teams/news/run', {})).status).toBe(400);
+  });
+
+  it('a flow that waits says what it asks, also when an item before it failed', async () => {
+    const send = (_: unknown, { metadata }: any) => { if (metadata.item === 'a') throw new Error('no'); return 'sent'; };
+    await serve({ flows: [new AgentFlow({
+      name: 'mail', cache: true, variables: { items: ['a', 'b'] },
+      steps: [new Loop([send], { over: 'items', continueOnError: true }), pause({ name: 'check', message: 'Go on?' })],
+    })] });
+    const response = await post('/api/flows/mail/run', { message: 'x' });
+    expect([response.status, await response.json()]).toEqual([200, {
+      flow: 'mail', result: '', paused: { step: 'check', message: 'Go on?', id: expect.any(String) },
+    }]);
   });
 
   it('answers 500 when a run fails', async () => {

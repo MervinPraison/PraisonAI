@@ -8,7 +8,7 @@ import { ranOutOfTime } from '../agent/features/turn-end';
 import { isSuspended } from '../agent/run-suspended';
 import { Loop, notAwaited, type LoopConfig } from './loop';
 import {
-  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteContents, noteRetry, noteStepAgent, noteWrite,
+  agentOfStep, chatInScope, effectiveWorkers, forkContext, holds, isTeamTask, keepResult, mergeForks, mergeIncluded, noteContents, noteRetry, noteStepAgent, noteWrite,
   runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
 } from './loop-scope';
 import { throwIfCancelled, untilAborted } from '../agent/cancelled';
@@ -21,17 +21,18 @@ import { expectAbort } from '../utils/log-once';
 import type { FlowCheckpoint } from './flow-checkpoint';
 import type { FlowEvent, FlowHistoryEntry, FlowHooks, FlowResult } from './flow-run';
 import type { WorkflowGraph } from './flow-graph';
+import type { PauseAnswer, Pauses } from './pause';
 import type { CachedRun, CacheScope, StepCacheProtocol } from './step-cache';
 import { agentStepPrompt, flowCondition, inputPrompt, textOf, withChoice, withItem } from './step-prompt';
 import { Repeat, type RepeatConfig } from './repeat';
 import { tracedStep } from './step-trace';
 import { traced } from '../trace/active';
 import {
-  If, Parallel, Route, Include,
+  If, Parallel, Route, Include, Pause,
   MAX_NESTING_DEPTH,
   WorkflowStepError, NestingDepthError, substituteWorkflowVariables,
   getRecipeResolver, isControlFlowPattern,
-  type FlowStep, type AgentLikeStep, type IncludableWorkflow, type ParallelBranchError, type ParallelOnFailure,
+  type FlowStep, type AgentLikeStep, type FlowPause, type IncludableWorkflow, type ParallelBranchError, type ParallelOnFailure,
 } from './patterns';
 
 // Re-export Loop and Repeat classes (Python-parity workflow patterns)
@@ -42,13 +43,13 @@ export { Repeat, repeat as repeatPattern, type RepeatConfig, type RepeatResult, 
 // The `If` and `when` names are owned by these classes; the older callback
 // helpers live on as `ifThen` and `whenValue` below.
 export {
-  If, Parallel, Route, Include,
+  If, Parallel, Route, Include, Pause, pause,
   when, if_, ifStep, include, routePattern, parallelPattern,
   MAX_NESTING_DEPTH, DEFAULT_MAX_PARALLEL_WORKERS, PARALLEL_ON_FAILURE_MODES,
   WorkflowStepError, NestingDepthError, evaluateWorkflowCondition, substituteWorkflowVariables,
   setRecipeResolver, getRecipeResolver, isControlFlowPattern,
   type FlowStep, type AgentLikeStep, type IncludableWorkflow, type RecipeResolver,
-  type ParallelOnFailure, type ParallelBranchError,
+  type ParallelOnFailure, type ParallelBranchError, type PauseConfig, type FlowPause,
 } from './patterns';
 
 export type { FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult } from './flow-run';
@@ -332,7 +333,7 @@ export class Task<TInput = any, TOutput = any> {
 
           if (!isQualityOk && this.executionConfig.rerun && attempts <= maxAttempts) {
             noteRetry(context, attempts, 'the quality check did not pass');
-            if (retryDelay > 0) await pause(retryDelay, context.signal);
+            if (retryDelay > 0) await wait(retryDelay, context.signal);
             continue; // Rerun
           }
         }
@@ -373,7 +374,7 @@ export class Task<TInput = any, TOutput = any> {
         }
 
         noteRetry(context, attempts, error instanceof Error ? error.message : String(error));
-        if (retryDelay > 0) await pause(retryDelay, context.signal);
+        if (retryDelay > 0) await wait(retryDelay, context.signal);
       }
     }
 
@@ -443,6 +444,8 @@ export interface AgentFlowRunOptions {
   metadata?: Record<string, any>;
   /** Cancels the run when it aborts: `run()` rejects and the agents at work stop. */
   signal?: AbortSignal;
+  /** Data for the pause at which the flow waits, as {@link AgentFlow.answer} gives it. For `streamEvents()`. */
+  answer?: PauseAnswer;
   /**
    * Save the run here after each step, so that {@link AgentFlow.resume} can go on with it
    * after a failure or in another process. Needs a `runId`.
@@ -486,6 +489,9 @@ export interface AgentFlowConfig {
    * `new FileStepCache('run.json')`; for a cache of your own, an object with `get()` and
    * `set()` (Python: `cache`). Default: off.
    *
+   * A flow with a `pause()` needs one. It also holds the answers: what a full `InMemoryStepCache`
+   * has dropped is done and asked again.
+   *
    * A step is the same when its place in the flow, its name and what it does are the same
    * (the text of a function; the role, goal, instructions, model, tool names, `sessionId`
    * and `memory.userId` of an agent; the task), and so are its input, the input of the flow, the variables, the
@@ -505,9 +511,22 @@ export interface AgentFlowConfig {
   cache?: boolean | StepCacheProtocol;
 }
 
+/** How `run()`, `start()` and `answer()` end. */
+export interface FlowRun<TOutput = any> {
+  /** The output of the last step; `undefined` when a step failed or the flow waits. */
+  output: TOutput | undefined;
+  /** Every step that ended. */
+  results: StepResult[];
+  context: WorkflowContext;
+  /** Only when the flow waits at a `pause()`: what it asks. Go on with {@link AgentFlow.answer}. */
+  paused?: FlowPause;
+}
+
 /** What {@link AgentFlow} keeps of a run while it works. */
 interface RunRecord {
   results: StepResult[];
+  /** Where the flow waits for an answer. */
+  paused?: FlowPause;
   /** What stopped the flow before its last step. */
   failure?: unknown;
   /** Where the run is saved, with `db`. */
@@ -522,6 +541,8 @@ interface NestedStepResult {
   results: StepResult[];
   /** The workflow must halt after this step (Python: on_error="stop"). */
   stop: boolean;
+  /** It halts because it waits here for an answer. */
+  paused?: FlowPause;
   /** It halts only because an agent gave no answer, which a `partial_ok` block may contain (Python: `no_output_stop`). */
   agentFailed?: boolean;
   /** A leaf was skipped: keep feeding the previous value forward. */
@@ -539,6 +560,8 @@ interface RunState {
   position: number;
   /** What the `cache` of the flow has for this run. */
   cached?: Promise<CachedRun>;
+  /** The pauses of this run, when it is no included one. */
+  pauses?: Pauses;
 }
 
 /** What an included flow uses of the cache around it, by the include chain it is given. */
@@ -591,6 +614,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
   /** What the user was told about the cache. */
   private readonly cacheWarnings = new Set<string>();
   private steps: FlowStep[] = [];
+  /** Some step is a `pause()`, or includes a flow that may have one. */
+  private mayPause = false;
 
   constructor(nameOrConfig: string | AgentFlowConfig = 'AgentFlow') {
     this.id = randomUUID();
@@ -623,6 +648,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
   addStep(step: FlowStep): this;
   addStep(configOrStep: TaskConfig | FlowStep): this {
     if (AgentFlow.isRunnableStep(configOrStep)) {
+      this.mayPause ||= holds(configOrStep, [Pause, Include]);
       this.steps.push(configOrStep as FlowStep);
       return this;
     }
@@ -660,6 +686,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       candidate instanceof Loop ||
       candidate instanceof Repeat ||
       isControlFlowPattern(candidate) ||
+      candidate instanceof Pause ||
       typeof (candidate as AgentLikeStep).chat === 'function'
     );
   }
@@ -719,7 +746,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
   async run(
     input?: TInput,
     options: AgentFlowRunOptions = {}
-  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+  ): Promise<FlowRun<TOutput>> {
     return this.runOnce(input, options, { results: [] });
   }
 
@@ -727,7 +754,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
   async start(
     input?: TInput,
     options: AgentFlowRunOptions = {}
-  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+  ): Promise<FlowRun<TOutput>> {
     return this.run(input, options);
   }
 
@@ -742,6 +769,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
    * - An agent remembers its earlier turns only if it has its own `db` and `sessionId`.
    * - An agent without a `name` has another one in each process: name it if a later step reads its answer by name.
    * - Do not resume a run that is still at work: its steps would run twice.
+   * - A flow with a `pause()` keeps its run in its `cache` instead: see {@link answer}.
    *
    * @example
    * ```typescript
@@ -754,14 +782,37 @@ export class AgentFlow<TInput = any, TOutput = any> {
   async resume(
     runId: string,
     options: AgentFlowRunOptions = {}
-  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+  ): Promise<FlowRun<TOutput>> {
     return this.run(undefined, { ...options, resume: runId });
+  }
+
+  /**
+   * Answer the `pause()` at which the flow waits, and go on from there: also days later, in another
+   * process, and with a flow made anew from the same steps and the same `cache`. The steps before
+   * the pause come from the cache.
+   *
+   * Throws, and the answer is not kept, when `data` does not fit the `output` of the pause, when
+   * somebody else has answered it, when nothing waits for an answer, or when a step before it has
+   * changed, so that something else would be asked now. Then `run()` tells where the flow is.
+   *
+   * To go on after a later step failed or the program stopped, call `run()`: the answer is kept.
+   *
+   * @param data - plain data, as JSON holds it.
+   * @param input - what `run()` was given.
+   * @param options - the `variables` that `run()` was given. `pauseId`, from `paused.id`, makes sure that
+   *   an answer that comes late or twice does not count for the next pause.
+   */
+  async answer(data: unknown, input?: TInput, options: AgentFlowRunOptions & { pauseId?: string } = {}): Promise<FlowRun<TOutput>> {
+    const { pauseId, ...rest } = options;
+    const answering = { ...rest, answer: { data, pauseId } };
+    shareFork(options, answering);
+    return this.run(input, answering);
   }
 
   /**
    * Run the workflow and watch it work: each {@link FlowEvent} says which step it
    * belongs to, also what the agents say and the tools they call. The last event is
-   * `finish` or `error` and carries the {@link FlowResult}. Breaking out of the loop,
+   * `finish`, `paused` or `error` and carries the {@link FlowResult}. Breaking out of the loop,
    * or `options.signal`, stops the run.
    *
    * @example
@@ -782,7 +833,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
       } catch (error) {
         record.failure = error ?? new Error('The workflow failed');
       }
-      const { results, failure } = record;
+      const { results, failure, paused } = record;
+      if (failure === undefined && paused) {
+        return emit({ type: 'paused', ...paused, result: { status: 'paused', output: undefined, results, paused } });
+      }
       if (failure === undefined) {
         return emit({ type: 'finish', text: textOf(output), result: { status: 'completed', output, results } });
       }
@@ -817,7 +871,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     options: AgentFlowRunOptions,
     record: RunRecord,
     emit?: (event: FlowEvent) => void
-  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+  ): Promise<FlowRun<TOutput>> {
     const isGiven = given !== undefined && (given as unknown) !== '';
     if (isGiven && options.resume !== undefined) throw new Error(`Run '${options.resume}' goes on with its own input: leave out the input to resume it.`);
     const input = (isGiven ? given : this.defaultInput ?? given) as TInput;
@@ -843,13 +897,14 @@ export class AgentFlow<TInput = any, TOutput = any> {
     signal: AbortSignal | undefined,
     record: RunRecord,
     emit?: (event: FlowEvent) => void
-  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+  ): Promise<FlowRun<TOutput>> {
     throwIfCancelled(signal);
     const context = createContext(this.id);
     if (signal) context.signal = signal;
     shareFork(options, context);
     context.input = input;
     Object.assign(context.metadata, this.variables, options.metadata, options.variables);
+    const pauses = this.mayPause || options.answer ? await this.openPauses(context, options) : undefined;
     if (options.db || options.runId !== undefined || options.resume !== undefined) {
       const { FlowCheckpoint } = await import('./flow-checkpoint');
       await FlowCheckpoint.open(this.name, this.steps, context, record, options);
@@ -858,7 +913,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const hooks = emit || this.hooks || this.keepsHistory ? await this.watch(context, emit) : undefined;
     await hooks?.started(context.input);
     try {
-      const output = await this.runEach(context.input, context, options, record);
+      const output = await this.runEach(context.input, context, options, record, pauses);
+      if (record.paused && record.checkpoint) throw new Error(NO_DB);
+      await pauses?.end(record.paused, record.failure);
+      if (record.paused) return { output, results: record.results, context, paused: record.paused };
       await (record.failure === undefined ? hooks?.completed({ output, results: record.results }) : hooks?.failed(toError(record.failure)));
       return { output, results: record.results, context };
     } catch (error) {
@@ -882,10 +940,26 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return hooks;
   }
 
+  /** The pauses of a run that starts. A flow that another one includes uses those of that one. */
+  private async openPauses(context: WorkflowContext, { includeChain, answer, ...options }: AgentFlowRunOptions): Promise<Pauses | undefined> {
+    if (!answer && includeChain && cachesAround.has(includeChain)) return undefined;
+    if (!this.mayPause) throw new Error(`Flow ${this.name} has no pause() to answer.`);
+    if ((options.db || options.resume !== undefined) && (answer || holds(this.steps, [Pause]))) throw new Error(NO_DB);
+    if (!this.cache) {
+      if (answer || holds(this.steps, [Pause])) throw new Error(NEEDS_CACHE);
+      return undefined;
+    }
+    const [{ Pauses }, { InMemoryStepCache }] = await Promise.all([import('./pause'), import('./step-cache')]);
+    if (this.cache === true) this.cache = new InMemoryStepCache();
+    const pauses = await Pauses.open(this.name, this.cache, context, answer);
+    if (holds(this.steps, [Pause])) pauses.keepVariables(context);
+    return pauses;
+  }
+
   private async runEach(
-    input: TInput, context: WorkflowContext, options: AgentFlowRunOptions, record: RunRecord
+    input: TInput, context: WorkflowContext, options: AgentFlowRunOptions, record: RunRecord, pauses?: Pauses
   ): Promise<TOutput | undefined> {
-    const state: RunState = { originalInput: input, visitedIncludes: options.includeChain ?? new Set(), position: 0 };
+    const state: RunState = { originalInput: input, visitedIncludes: options.includeChain ?? new Set(), position: 0, pauses };
     const { checkpoint } = record;
     let { next: i, currentInput, lastOutput } = checkpoint?.start ?? { next: 0, currentInput: input as any, lastOutput: undefined as any };
     let jumps = 0;
@@ -895,6 +969,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const outcome = await this.executeStep(this.steps[i], currentInput, context, 0, i, state);
       record.results.push(...outcome.results);
 
+      if (outcome.paused) {
+        record.paused = outcome.paused;
+        return undefined;
+      }
       if (outcome.stop) {
         record.failure = outcome.error ?? new Error('A step stopped the workflow');
         return undefined;
@@ -969,6 +1047,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (step instanceof Include) return this.executeInclude(step, input, context, state);
     if (step instanceof Loop) return this.executeLoop(step, input, context, depth, state);
     if (step instanceof Repeat) return this.executeRepeat(step, input, context, depth, state);
+    if (step instanceof Pause) return this.executePause(step, input, context, state);
 
     return this.executeLeaf(step, input, context, index, state);
   }
@@ -991,7 +1070,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       if (error === undefined && outcome.error !== undefined) error = outcome.error;
       if (!outcome.passthrough) current = outcome.output;
       if (outcome.stop) {
-        return { output: current, results, stop: true, agentFailed: outcome.agentFailed, passthrough: false, error };
+        return { output: current, results, stop: true, paused: outcome.paused, agentFailed: outcome.agentFailed, passthrough: false, error };
       }
     }
 
@@ -1039,13 +1118,15 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return { output: result.output, results: [result], stop: false, passthrough: false };
   }
 
-  /** The cache of this run: that of the flow, else that of the flow that includes it. */
+  /** The cache of this run: that of the flow, else that of the flow that includes it, which also goes before `cache: true` of one that may pause. */
   private cachedRun(state: RunState): Promise<CachedRun> | undefined {
-    const around = this.cache ? undefined : cachesAround.get(state.visitedIncludes);
+    const outer = cachesAround.get(state.visitedIncludes);
+    // An answer often comes to a flow made anew, which has nothing in a memory of its own.
+    const around = this.cache && !(this.cache === true && this.mayPause) ? undefined : outer;
     if (!this.cache && !around) return undefined;
     return (state.cached ??= import('./step-cache').then(({ CachedRun, InMemoryStepCache }) => {
-      if (this.cache === true) this.cache = new InMemoryStepCache();
-      return new CachedRun(this.name, this.steps, this.cacheWarnings, around ?? { store: this.cache as StepCacheProtocol });
+      if (this.cache === true && !around) this.cache = new InMemoryStepCache();
+      return new CachedRun(this.name, this.steps, this.cacheWarnings, around ?? { store: this.cache as StepCacheProtocol, pauses: outer?.pauses ?? state.pauses });
     }));
   }
 
@@ -1075,6 +1156,17 @@ export class AgentFlow<TInput = any, TOutput = any> {
 
     // Nested pattern branches are not validated by addStep(), so guard here too.
     throw new Error(`Unsupported workflow step at index ${index}: ${describeStep(step)}`);
+  }
+
+  /** Take the answer that a pause was given, or stop here to wait for one. */
+  private async executePause(step: Pause, input: any, context: WorkflowContext, state: RunState): Promise<NestedStepResult> {
+    const cached = await this.cachedRun(state);
+    if (!cached?.pauses) throw new Error(NEEDS_CACHE);
+    const reached = await cached.pauses.reach(step, input, context, cached);
+    if (!('status' in reached)) return { output: undefined, results: [], stop: true, paused: reached, passthrough: false };
+    await watchedStep(context, { index: state.position, total: this.steps.length, input }, step.name, undefined, async () => reached);
+    keepResult(context, step, reached);
+    return { output: reached.output, results: [reached], stop: reached.status === 'failed', passthrough: false, error: reached.error };
   }
 
   /** Python: _execute_route */
@@ -1133,7 +1225,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       try {
         outcome = await this.executeStep(branches[idx], previousOutput, scopes[idx], depth + 1, idx, state);
         branchError = outcome.error;
-        if (outcome.stop && !outcome.agentFailed) stop = true;
+        if (outcome.stop && !outcome.agentFailed && !outcome.paused) stop = true;
       } catch (e) {
         // The nesting guard is structural, not a branch failure: always abort.
         if (e instanceof NestingDepthError) throw e;
@@ -1156,6 +1248,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
         output: null,
         results: outcome?.results ?? [failedBranchResult(idx, branchError)],
         stop: outcome?.stop ?? false,
+        paused: outcome?.paused,
         passthrough: false,
         error: branchError,
       };
@@ -1204,15 +1297,17 @@ export class AgentFlow<TInput = any, TOutput = any> {
       results.push(...outcome.results);
       outputs.push(outcome.output);
     }
+    const paused = stop ? undefined : pausedIn(branchOutcomes);
     // Agents without an answer do not stop the others, unless none of the branches has one.
-    const agentFailed = !stop && outputs.length > 0 && branchOutcomes.every((outcome) => outcome?.output === null || outcome?.output === undefined)
+    const agentFailed = !stop && !paused && outputs.length > 0 && branchOutcomes.every((outcome) => outcome?.output === null || outcome?.output === undefined)
       && branchOutcomes.some((outcome) => outcome?.stop);
 
     context.metadata['parallel_outputs'] = outputs;
     return {
       output: combine(outputs),
       results,
-      stop: stop || agentFailed,
+      stop: stop || agentFailed || paused !== undefined,
+      paused,
       agentFailed,
       passthrough: false,
       error: errors.length > 0 ? errors[0].error : undefined,
@@ -1243,13 +1338,13 @@ export class AgentFlow<TInput = any, TOutput = any> {
       scope.metadata[varName] = item;
       scope.metadata['loopIndex'] = i;
       scope.metadata['loop_index'] = i;
-      const outcome = await withItem(item, scope, () => this.executeSequence(steps, item, scope, depth + 1, state));
+      const outcome = await withItem(item, i, scope, () => this.executeSequence(steps, item, scope, depth + 1, state));
       outcomes[i] = outcome;
       if (outcome.error !== undefined) {
         if (firstError === undefined) firstError = outcome.error;
         notAwaited('onError', loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item));
       }
-      if (outcome.stop) stop = true;
+      if (outcome.stop && !outcome.paused) stop = true;
     };
 
     if (loopStep.config.parallel && total > 1) {
@@ -1270,7 +1365,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       try {
         for (let i = 0; i < total; i++) {
           await runIteration(i, context);
-          if (stop && !loopStep.config.continueOnError) break;
+          if (outcomes[i]?.paused || (stop && !loopStep.config.continueOnError)) break;
         }
       } finally {
         for (const [name, had, value] of before) {
@@ -1289,10 +1384,13 @@ export class AgentFlow<TInput = any, TOutput = any> {
     }
 
     context.metadata[loopStep.config.outputVariable || 'loop_outputs'] = outputs;
+    const failed = stop && !loopStep.config.continueOnError;
+    const paused = failed ? undefined : pausedIn(outcomes);
     return {
       output: outputs.length > 0 ? combine(outputs) : previousOutput,
       results,
-      stop: stop && !loopStep.config.continueOnError,
+      stop: failed || paused !== undefined,
+      paused,
       passthrough: false,
       error: firstError,
     };
@@ -1314,14 +1412,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
     // Python: a list runs in order, once per round.
     const steps: FlowStep[] = Array.isArray(repeatStep.step) ? repeatStep.step : [repeatStep.step];
 
+    let cached = false;
     for (let i = 0; i < maxIterations; i++) {
-      if (i > 0 && delayMs > 0) await pause(delayMs, context.signal);
+      if (i > 0 && delayMs > 0 && !cached) await wait(delayMs, context.signal);
       const outcome = await this.executeSequence(steps, current, context, depth + 1, state);
       results.push(...outcome.results);
       if (outcome.error !== undefined && error === undefined) error = outcome.error;
       if (outcome.stop) {
-        return { output: outcome.output, results, stop: true, passthrough: false, error };
+        return { output: outcome.output, results, stop: true, paused: outcome.paused, passthrough: false, error };
       }
+      cached = outcome.results.length > 0 && outcome.results.every((result) => result.cached);
       current = outcome.output;
       const text = textOf(current);
       allResults.push(text);
@@ -1387,8 +1487,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
     };
     shareFork(context, nestedOptions);
     const cached = this.cachedRun(state);
-    if (cached) cachesAround.set(includeChain, (await cached).inside(includeStep));
+    if (cached) cachesAround.set(includeChain, (await cached).inside(includeStep, context));
     const nested = await workflow.run(recipeInput ?? '', nestedOptions);
+    if (nested.paused && !cached) throw new Error(NEEDS_CACHE);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
     mergeIncluded(context, nested.context);
@@ -1397,7 +1498,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return {
       output: nested.output,
       results: nested.results,
-      stop: failed !== undefined && nested.output === undefined,
+      stop: nested.paused !== undefined || (failed !== undefined && nested.output === undefined),
+      paused: nested.paused,
       passthrough: false,
       error: failed?.error,
     };
@@ -1423,13 +1525,21 @@ function checkedCache(cache: unknown): boolean | StepCacheProtocol {
   return (cache ?? false) as boolean | StepCacheProtocol;
 }
 
+const NEEDS_CACHE = 'A flow with pause() needs a cache, or the steps before it run again: '
+  + "new AgentFlow({ cache: new FileStepCache('run.json'), … }), or --cache on the command line.";
+
+const NO_DB = 'A flow with pause() keeps its run in its `cache`, not in a `db`: leave out `db`, `runId` and `resume`, and go on with flow.answer().';
+
+/** Where the first of several branches or items that wait does so. */
+const pausedIn = (outcomes: ReadonlyArray<NestedStepResult | undefined>): FlowPause | undefined => outcomes.find((outcome) => outcome?.paused)?.paused;
+
 const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
 /** What the next step is given of several outputs. A branch or item that failed has none. */
 const combine = (outputs: any[]): string =>
   outputs.filter((output) => output !== null && output !== undefined).map(textOf).join('\n---\n');
 
-function pause(ms: number, signal?: AbortSignal): Promise<void> {
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);

@@ -372,7 +372,7 @@ import { onOff, unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
-  If, Parallel, Route, Include,
+  If, Parallel, Route, Include, Pause,
   evaluateWorkflowCondition, substituteWorkflowVariables,
   type FlowStep, type ParallelOnFailure, type AgentLikeStep,
 } from './patterns';
@@ -722,7 +722,7 @@ export function parseYamlDocument(text: string): any {
 
 type ToolFn = (...args: any[]) => any;
 
-const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if'] as const;
+const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if', 'pause'] as const;
 
 /** Keys that this parser does not read, but Python does or `new AgentTeam()`, by where they stand. */
 const UNSUPPORTED = {
@@ -1164,10 +1164,11 @@ export class YAMLWorkflowParser {
       }
       for (const key of ['on_error', 'timeout']) {
         if (stepData[key] && !(key === 'timeout' && pattern === 'parallel')) {
-          warn(`'${key}' on a '${pattern}' step has no effect: set it on the steps inside it`);
+          warn(`'${key}' on a '${pattern}' step has no effect${pattern === 'pause' ? '' : ': set it on the steps inside it'}`);
         }
       }
     }
+    if ('pause' in stepData) return this.parsePauseStep(stepData);
     if ('route' in stepData) return this.parseRouteStep(stepData);
     if ('parallel' in stepData) return this.parseParallelStep(stepData);
     if ('loop' in stepData) return this.parseLoopStep(stepData);
@@ -1185,6 +1186,7 @@ export class YAMLWorkflowParser {
    * in several steps with different actions.
    */
   private agentTask(agent: AgentLikeStep, agentId: string, stepData: Record<string, any>): Task {
+    if ('pause' in stepData) this.parsePauseStep(stepData); // Refuses it: the agent would run without the question.
     const action: string | undefined = stepData.action ?? stepData.description ?? stepData.task ?? undefined;
     const outputJson = Boolean(onOff(stepData.output_json));
     // As an AgentTeam says it.
@@ -1268,6 +1270,23 @@ export class YAMLWorkflowParser {
     const thenSteps = this.parseSteps(Array.isArray(cfg.then) ? cfg.then : []);
     const elseSteps = this.parseSteps(Array.isArray(cfg.else) ? cfg.else : []);
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
+  }
+
+  /**
+   * `pause: {name, message, output}`, `pause: name`, or `name:` next to it. `output` is written as `output_json` of an agent step.
+   * Throws for any other key: a flow must not go past a question, or ask another one, because of a slip.
+   */
+  parsePauseStep(stepData: Record<string, any>): Pause {
+    // These two only warn, as on every pattern.
+    const { pause, on_error: _onError, timeout: _timeout, ...beside } = stepData;
+    const written: Record<string, any> = typeof pause === 'string' ? { name: pause } : pause ?? {};
+    const { name = beside.name, message, output, ...inside } = written;
+    if (beside.name === name) delete beside.name;
+    const wrong = typeof written === 'object' ? [...Object.keys(beside), ...Object.keys(inside)][0] : String(pause);
+    if (wrong !== undefined) {
+      throw new Error(`'${wrong}' does not belong to the pause '${name}'. Write 'pause:' with a 'name', a 'message' and an 'output' under it, and anything else as a step of its own`);
+    }
+    return new Pause({ name, message: message ?? undefined, output: answerSchema(output) ?? output ?? undefined });
   }
 
   /** Python: _parse_route_step — values are agent ids (or lists of ids). */

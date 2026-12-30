@@ -94,7 +94,8 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'parallel', type: 'boolean', default: false, description: 'Run workflow steps in parallel where possible' },
       { name: 'model', short: 'm', type: 'string', description: 'Model of the agents that name none' },
       { name: 'trace', type: 'boolean', default: false, description: 'Print what ran and how long it took to stderr' },
-      { name: 'cache', type: 'string', optionalValue: '.json', description: 'Take the steps that were finished before with the same input from this .json file, also those of a run that ended well. Delete the file to begin anew. Default: one in ~/.praisonai/runs' }
+      { name: 'cache', type: 'string', optionalValue: '.json', description: 'Take the steps that were finished before with the same input from this .json file, also those of a run that ended well. Delete the file to begin anew. Default: one in ~/.praisonai/runs' },
+      { name: 'answer', type: 'string', description: 'What to answer the pause at which the workflow waits, as JSON or text. Needs the --cache and the input it was started with' }
     ]
   },
   agents: {

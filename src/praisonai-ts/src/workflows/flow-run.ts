@@ -6,6 +6,7 @@
 import { WorkflowHooksExecutor, type StepContext, type WorkflowHooksConfig, type WorkflowRef } from '../hooks/workflow-hooks';
 import type { AgentEvent } from '../agent/simple';
 import type { StepResult, StepStatus, WorkflowContext } from './index';
+import type { FlowPause } from './patterns';
 import { textOf } from './step-prompt';
 
 /** The step an event belongs to. */
@@ -20,14 +21,16 @@ export interface FlowEventSource {
 
 /** How a run of a flow ended. */
 export interface FlowResult {
-  /** `failed` when a step stopped the flow, `cancelled` when it was stopped from outside. */
-  status: 'completed' | 'failed' | 'cancelled';
+  /** `failed` when a step stopped the flow, `cancelled` when it was stopped from outside, `paused` when it waits at a `pause()`. */
+  status: 'completed' | 'failed' | 'cancelled' | 'paused';
   /** The output of the last step; `undefined` unless `status` is `completed`. */
   output: any;
   /** Every step that ended, as `flow.run()` returns them. */
   results: StepResult[];
   /** Why it did not complete. */
   error?: string;
+  /** Where it waits for {@link AgentFlow.answer}. */
+  paused?: FlowPause;
 }
 
 /**
@@ -35,7 +38,7 @@ export interface FlowResult {
  * the step it belongs to, so steps that run at the same time can be told apart.
  * New types may be added: ignore the ones you do not know.
  *
- * The last event is always `finish` or `error`, and carries the {@link FlowResult}.
+ * The last event is always `finish`, `paused` or `error`, and carries the {@link FlowResult}.
  */
 export type FlowEvent =
   /** The step starts. */
@@ -48,6 +51,8 @@ export type FlowEvent =
   | ({ type: 'step_finish'; status: StepStatus; text: string; output?: any; value?: any; error?: string; cached?: true } & FlowEventSource)
   /** The run has ended. `text` is the last output as text. */
   | { type: 'finish'; text: string; result: FlowResult }
+  /** The run has ended at a `pause()`, and waits for {@link AgentFlow.answer}. */
+  | ({ type: 'paused'; result: FlowResult } & FlowPause)
   /** A step failed and stopped the flow, or the run was cancelled. */
   | { type: 'error'; error: Error; result: FlowResult };
 

@@ -33,7 +33,8 @@ export async function checkAnswer(schema: any, answer: string, decoded = false):
   return 'text' in checked ? checked : misfit ?? { problem: 'it is not valid JSON' };
 }
 
-async function checkValue(schema: any, value: unknown, text: string): Promise<CheckedAnswer> {
+/** Whether `value`, as JSON holds it, fits `schema`. */
+export async function checkValue(schema: any, value: unknown, text: string): Promise<CheckedAnswer> {
   const outcome = await check(schema, value, readJsonForm, limits);
   return 'issues' in outcome ? { problem: describeIssues(outcome.issues) } : { text, value: outcome.value };
 }

@@ -77,6 +77,16 @@ export class FileStepCache implements StepCacheProtocol {
     await patiently(() => updateJson<Entries>(this.path, {}, (entries) => { this.checked(entries)[key] = entry; }));
   }
 
+  /** Add an entry unless there is one under `key`, also when several processes try at once. */
+  async add(key: string, value: StepCacheEntry): Promise<boolean> {
+    const entry = plain(value, '') as StepCacheEntry;
+    return patiently(() => updateJson<Entries, boolean>(this.path, {}, (entries) => {
+      if (key in this.checked(entries)) return false;
+      entries[key] = entry;
+      return true;
+    }));
+  }
+
   /** Remove the file. */
   async clear(): Promise<void> {
     if (!fs.existsSync(this.path)) return;
