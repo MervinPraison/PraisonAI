@@ -4697,7 +4697,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 response_text = ""
                                 continue
                             response_text = _continuation.stitch(response_text)
-                            final_response_text = response_text.strip() if response_text else ""
+                            final_response_text = response_text if response_text and response_text.strip() else ""
                             break
 
                     # ── Chat Completions path (unchanged) ───────────────────
@@ -5039,7 +5039,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             if streaming_success:
                                 # Keep whitespace at a continuation seam; the stitched answer is stripped later.
                                 if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
-                                    response_text = response_text.strip() if response_text else ""
+                                    response_text = response_text if response_text and response_text.strip() else ""
                                 
                                 # Execute callbacks after streaming completes (only if not verbose, since verbose will call display_interaction later)
                                 if not verbose and not callback_executed:
@@ -5449,7 +5449,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only break if the response explicitly indicates completion
                         if response_text and len(response_text.strip()) > 50 and "final answer" in response_text.lower():
                             # LLM provided an explicit final answer, don't continue
-                            final_response_text = response_text.strip()
+                            final_response_text = response_text if response_text and response_text.strip() else ""
                             break
                         
                         
@@ -5502,7 +5502,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             response_text = ""
                             continue
                         response_text = _continuation.stitch(response_text)
-                        final_response_text = response_text.strip() if response_text else ""
+                        final_response_text = response_text if response_text and response_text.strip() else ""
                         break
                         
                 except _ResponsesEndpointMissing:
@@ -5611,7 +5611,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
                 callback_executed = True
             
-            response_text = response_text.strip() if response_text else ""
+            response_text = response_text if response_text and response_text.strip() else ""
             
             # Return reasoning content if reasoning_steps is True and we have it
             if reasoning_steps and stored_reasoning_content:
@@ -5846,7 +5846,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if chunk and chunk.choices and chunk.choices[0].delta.content:
                                 response_text += chunk.choices[0].delta.content
                     
-                    response_text = response_text.strip() if response_text else ""
+                    response_text = response_text if response_text and response_text.strip() else ""
                     continue
 
                 except json.JSONDecodeError:
@@ -7258,7 +7258,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response_text = ""
                             continue
                         response_text = _continuation.stitch(response_text)
-                        final_response_text = response_text.strip() if response_text else ""
+                        final_response_text = response_text if response_text and response_text.strip() else ""
                         break
 
                 # ── Chat Completions path ───────────────────────────
@@ -7323,7 +7323,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         reasoning = _reasoning_key(self.model, None, tool_calls)
                         # Keep whitespace at a continuation seam; the stitched answer is stripped later.
                         if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
-                            response_text = response_text.strip() if response_text else ""
+                            response_text = response_text if response_text and response_text.strip() else ""
                         
                         # We already have tool_calls from streaming if supported
                         # No need for a second API call!
@@ -7627,11 +7627,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     response_text = _continuation.stitch(response_text)
                     # If we've executed tools in previous iterations, this response contains the final answer
                     if iteration_count > 0 and not final_response_text:
-                        final_response_text = response_text.strip()
+                        final_response_text = response_text if response_text and response_text.strip() else ""
                     break
 
             # Preserve tool-loop finalization for structured output and reflection.
-            response_text = final_response_text or response_text
+            response_text = final_response_text or (response_text if response_text and response_text.strip() else "")
 
             # Handle output formatting
             if output_json or output_pydantic:

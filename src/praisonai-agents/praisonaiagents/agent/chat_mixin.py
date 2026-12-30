@@ -6383,7 +6383,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         else:
                             message = response.choices[0].message
                             content = message.content
-                        response_text = content.strip() if content else ""
+                        response_text = content if content and content.strip() else ""
                         if output_pydantic and not response_text and message is not None:
                             parsed_only = getattr(message, "parsed", None)
                             if parsed_only is not None:
@@ -7234,8 +7234,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         # Extract response content using the same method as sync
                         response_text = self._extract_llm_response_content(response)
-                        if isinstance(response_text, str):
-                            response_text = response_text.strip()
+                        if isinstance(response_text, str) and not response_text.strip():
+                            response_text = ""
 
                         # Handle output_json or output_pydantic if specified
                         if output_json or output_pydantic:
@@ -7392,7 +7392,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if new_response:
                                         new_response_text = self._extract_llm_response_content(new_response)
                                         if isinstance(new_response_text, str):
-                                            response_text = new_response_text.strip()
+                                            response_text = new_response_text
                                         # The next round reflects on the new response
                                         reflection_messages = regenerate_messages + answer_to_reflect_on()
                                     
