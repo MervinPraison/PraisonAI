@@ -669,6 +669,9 @@ def test_a_given_password_is_kept_and_not_shown(tmp_path):
     given = "-".join(["my", "own", "words"])
     shown, saved = _start(tmp_path, "--password", given)
     assert saved == given and saved not in shown
+    shown, again = _start(tmp_path, "--password", "another-one")
+    assert again == given and "--password is not used" in shown
+
 
 
 def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
@@ -677,6 +680,7 @@ def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
     env.write_text("LANGFUSE_INIT_ORG_ID=o\nLANGFUSE_INIT_USER_PASSWORD=admin12345\n")
     shown, saved = _start(tmp_path)
     assert saved == "admin12345" and "Change it" in shown
+    assert "LANGFUSE_INIT_ORG_ID=o" in env.read_text().splitlines()
 
 
 def test_the_login_is_created_with_an_organisation(tmp_path):
