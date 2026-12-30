@@ -2,7 +2,7 @@
 import streamlit as st
 from praisonaiagents import Agent
 
-st.title("Gemini 2.0 Thinking AI Agent")
+st.title("Gemini AI Agent")
 
 # Initialize the agent
 @st.cache_resource

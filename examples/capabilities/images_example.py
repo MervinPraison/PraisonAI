@@ -16,3 +16,5 @@ result = image_generate(
     n=1
 )
 print(f"Images generated: {len(result)}")
+if result:
+    print(f"Saved to: {result[0].save('blue_circle.png')}")
