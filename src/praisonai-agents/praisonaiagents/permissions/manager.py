@@ -1276,22 +1276,34 @@ class PermissionManager:
     def _user_rule(
         self, agent: Optional[str], applies: Callable[[PermissionRule], bool]
     ) -> Optional[PermissionRule]:
-        """The user's rule that decides.
+        """The user's rule that decides, see :meth:`_deciding`."""
+        return self._deciding(self._user_rules, agent, applies)
 
-        The first applicable one, unless a later one is stricter and not just a
-        broader pattern around it (``bash:git *`` allow, then ``bash:*`` deny).
+    def _deciding(
+        self, rules: Sequence[PermissionRule], agent: Optional[str], applies: Callable[[PermissionRule], bool]
+    ) -> Optional[PermissionRule]:
+        """The rule of one source that decides.
+
+        The first applicable one, unless a later one of the same priority is stricter
+        and not just a broader pattern around an earlier applicable one
+        (``bash:git *`` allow, then ``bash:*`` deny).
         """
         found, aside = None, getattr(self._call, "aside", None) or ()
-        for rule in self._user_rules:
-            if found and found.action == PermissionAction.DENY:
+
+        def counts(rule: PermissionRule) -> bool:
+            return not (rule.agent_name and agent and rule.agent_name != agent) \
+                and rule.id not in aside and applies(rule)
+
+        for at, rule in enumerate(rules):
+            if found is None:
+                found = rule if counts(rule) else None
+            elif found.action == PermissionAction.DENY:
                 break  # nothing is stricter
-            if found and rule.action == PermissionAction.ALLOW:
-                continue
-            if rule.agent_name and agent and rule.agent_name != agent or rule.id in aside or not applies(rule):
-                continue
-            if found is None or rule.priority == found.priority and not rule.is_regex \
-                    and _strictness(rule.action) > _strictness(found.action) \
-                    and not _covers(rule.pattern, None, found.pattern):
+            elif rule.priority == found.priority and _strictness(rule.action) > _strictness(found.action) \
+                    and counts(rule) and not any(
+                        _is_exception(rule.pattern, {"is_regex": rule.is_regex}, r.pattern, {"is_regex": r.is_regex})
+                        and r.priority == rule.priority and _strictness(r.action) < _strictness(rule.action)
+                        and counts(r) for r in rules[:at]):
                 found = rule
         return found
 
@@ -1351,13 +1363,7 @@ class PermissionManager:
         two ``ask`` rules, one that is not in *settled* counts.
         """
         user = self._user_rule(agent, applies)
-        aside = getattr(self._call, "aside", None)
-        rules = [r for r in self._rules if r.id not in aside] if aside else self._rules
-        own = None
-        for rule in rules:
-            if not (rule.agent_name and agent and rule.agent_name != agent) and applies(rule):
-                own = rule
-                break
+        own = self._deciding(self._rules, agent, applies)
         if user is None or own is None:
             return user or own
         if user.action == PermissionAction.DENY or own.action == PermissionAction.ALLOW and (
