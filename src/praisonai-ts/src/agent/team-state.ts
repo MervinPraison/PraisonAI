@@ -10,7 +10,7 @@ import type { Agent } from './simple';
 import type { Task, TaskOutput } from './types';
 import type { TeamTaskStatus } from './team-options';
 import type { SavedTask, SavedTeam } from './team-session';
-import type { AgentUsageDetails } from './features/budget';
+import type { AgentCostSummary, AgentUsageDetails } from './features/budget';
 import type { ContextManager } from '../context/manager';
 import { checkedTaskOutput } from './engine/task-output';
 import { UsageTotals, renderTeamUsage, reportTeamUsage, summariseTeamUsage, type TeamUsageReport, type TeamUsageSummary } from './team-usage';
@@ -50,6 +50,7 @@ interface TeamFields {
   contextManager?: ContextManager;
   _hasRun: boolean;
   _active: number;
+  _run: { usage?: AgentCostSummary };
 }
 
 export abstract class TeamState {
@@ -167,17 +168,11 @@ export abstract class TeamState {
         userId: team.userId,
         process: team.process,
         state: this.getAllState(),
-        content: team.runContent,
-        variables: team.runVariables,
-        tasks: team.givenTasks.map((entry): SavedTask => ({
-          name: entry.name,
-          status: entry.status,
-          result: entry.result,
-          ...(entry.value !== undefined && { fitted: true }),
-          error: entry.error,
-          agent: entry.ranOn,
-          retryCount: entry.task?.retryCount,
-        })),
+        // Restored, and not started yet: the input and the cost are still those of the saved run.
+        ...(this._resume
+          ? { content: this._resume.content, variables: this._resume.variables, usage: this._resume.usage }
+          : { content: team.runContent, variables: team.runVariables, usage: team._run.usage }),
+        tasks: team.givenTasks.map((entry): SavedTask => ({ name: entry.name, ...this.answerIn(entry) })),
       });
       const definition = this.definition();
       const write = this._saving.then(async () => (await import('./team-session')).writeTeamSession(saved, definition));
@@ -209,18 +204,34 @@ export abstract class TeamState {
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was not restored: ${(error as Error)?.message ?? String(error)}`);
     }
     if (!saved) return false;
-    if (team._active > 0) throw new Error('restoreSessionState() cannot be used while the team is running.');
+    const free = () => {
+      if (team._active > 0) throw new Error('restoreSessionState() cannot be used while the team is running.');
+    };
+    free();
+    const known = saved.fingerprint === await fingerprintOf(this.definition());
+    const { agents } = team;
+    const misfits: string[] = [];
+    // A generated name is another one in this process.
+    const tasks = !known ? [] : await Promise.all(saved.tasks.map(async (task, i): Promise<RestoredTask> => {
+      const agent = agents.find(({ name }) => name === task.agent) ?? agents[Math.min(i, agents.length - 1)];
+      const { misfit, ...answer } = await this.readAnswer(task, agent, team.givenTasks[i].task);
+      if (!misfit) return answer;
+      misfits.push(`The restored answer of task ${JSON.stringify(task.name)} was given for another schema, so the task runs again. ${misfit}`);
+      return { ...task, status: 'not started', result: undefined };
+    }));
+    // A run may have started meanwhile, and the tasks are its own now. From here on nothing waits.
+    free();
     this.updateState(saved.state);
-    if (saved.fingerprint !== await fingerprintOf(this.definition())) {
+    if (!known) {
       this._resume = undefined;
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was saved with other tasks: its state is restored, and every task will run.`);
       return true;
     }
-    const tasks = await Promise.all(saved.tasks.map((task, i) => this.readAnswer(task, i, team.givenTasks[i].task)));
     this._resume = { ...saved, tasks };
     this.applyTasks(tasks);
     // The next run clears the tasks like any later run, and then takes up `_resume`.
     team._hasRun = true;
+    for (const misfit of misfits) await Logger.warnAlways(misfit);
     return true;
   }
 
@@ -232,6 +243,11 @@ export abstract class TeamState {
     const saved = this._resume;
     this._resume = undefined;
     if (!saved) return content;
+    const { usage } = this.team._run;
+    // The same run goes on, so what it has cost before counts toward its limit.
+    if (usage && !rerun && (content === undefined || content === saved.content)) {
+      for (const key of ['tokensIn', 'tokensOut', 'cost', 'llmCalls'] as const) usage[key] = Number(saved.usage?.[key]) || 0;
+    }
     const finished = saved.tasks.map((task) => (task.status === 'completed' ? task : undefined));
     if (rerun || !finished.some(Boolean)) return content ?? saved.content;
     if (content !== undefined && content !== saved.content) {
@@ -249,40 +265,50 @@ export abstract class TeamState {
     return saved.content;
   }
 
-  /** An answer that fitted and does not any more, because the task has another schema by now, is asked for again. */
-  private async readAnswer(saved: SavedTask, index: number, task?: Task): Promise<RestoredTask> {
+  /** `misfit`: the answer fitted and does not any more, because the task has another schema by now. */
+  protected async readAnswer(saved: SavedTask, agent: Agent | undefined, task?: Task): Promise<RestoredTask & { misfit?: string }> {
     if (!task || saved.status !== 'completed') return saved;
     const before = task.nonFatalErrors.length;
-    const { agents } = this.team;
-    // A generated name is another one in this process.
-    const agent = task.agent ?? agents.find(({ name }) => name === saved.agent) ?? agents[Math.min(index, agents.length - 1)];
-    const output = await checkedTaskOutput(task, saved.result ?? '', saved.agent, agent);
+    const output = await checkedTaskOutput(task, saved.result ?? '', saved.agent, task.agent ?? agent);
     const problems = task.nonFatalErrors.splice(before);
-    if (problems.length === 0 || !saved.fitted) return { ...saved, output, problems };
-    await Logger.warnAlways(`The restored answer of task ${JSON.stringify(saved.name)} was given for another schema, so the task runs again. ${problems.join('; ')}`);
-    return { ...saved, status: 'not started', result: undefined };
+    return { ...saved, output, problems, ...(saved.fitted && problems.length > 0 && { misfit: problems.join('; ') }) };
   }
 
   private applyTasks(saved: readonly (RestoredTask | undefined)[]): void {
     this.team.givenTasks.forEach((entry, i) => {
       const from = saved[i];
-      if (!from) return;
-      const { task } = entry;
-      entry.status = from.status;
-      entry.result = from.result;
-      entry.value = from.output?.value;
-      entry.error = from.error;
-      entry.ranOn = from.agent;
-      if (!task) return;
-      task.status = from.status;
-      task.retryCount = from.retryCount ?? 0;
-      task.result = from.output ?? null;
-      task.nonFatalErrors.push(...from.problems ?? []);
+      if (from) this.applyTask(entry, from);
     });
   }
 
+  protected applyTask(entry: TaskEntry, from: RestoredTask): void {
+    const { task } = entry;
+    entry.status = from.status;
+    entry.result = from.result;
+    entry.value = from.output?.value;
+    entry.error = from.error;
+    entry.ranOn = from.agent;
+    if (!task) return;
+    task.status = from.status;
+    task.retryCount = from.retryCount ?? 0;
+    task.result = from.output ?? null;
+    task.nonFatalErrors.push(...from.problems ?? []);
+  }
+
+  /** How a task ended, as it is saved. */
+  protected answerIn(entry: TaskEntry): Omit<SavedTask, 'name'> {
+    return {
+      status: entry.status,
+      result: entry.result,
+      ...(entry.value !== undefined && { fitted: true }),
+      error: entry.error,
+      agent: entry.ranOn,
+      retryCount: entry.task?.retryCount,
+    };
+  }
+
   /** What makes the tasks of this team what they are. Generated agent names differ in every process, and are left out. */
-  private definition(): string[][] {
+  protected definition(): string[][] {
     const { agents, givenTasks } = this.team;
     return givenTasks.map((entry, i) => {
       const agent = entry.agent ?? agents[Math.min(i, agents.length - 1)];

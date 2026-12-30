@@ -133,14 +133,18 @@ class PackagesConfig:
 
 
 class VaultManager:
-    """Manager for Anthropic vault operations (OAuth credentials storage).
+    """Manager for Anthropic vaults: credentials for the MCP servers of a session.
     
     Wraps the client.beta.vaults API with convenient methods.
     
     Example::
     
         vault_mgr = VaultManager(client)
-        vault_id = vault_mgr.create("github", {"access_token": "ghp_..."})
+        vault_id = vault_mgr.create("github", {
+            "type": "static_bearer",
+            "mcp_server_url": "https://mcp.example.com/github",
+            "token": "...",
+        })
         vaults = vault_mgr.list()
         vault_mgr.delete(vault_id)
     """
@@ -148,46 +152,61 @@ class VaultManager:
     def __init__(self, client: Any):
         self.client = client
     
-    def create(self, provider: str, credentials: Dict[str, str], name: Optional[str] = None) -> str:
-        """Create a new vault with OAuth credentials.
+    @staticmethod
+    def _info(vault: Any) -> Dict[str, Any]:
+        """Metadata of a vault. The provider is what create() stored."""
+        metadata = getattr(vault, "metadata", None) or {}
+        return {
+            "id": getattr(vault, "id", None),
+            "provider": metadata.get("provider"),
+            "name": getattr(vault, "display_name", None),
+            "created_at": getattr(vault, "created_at", None),
+        }
+    
+    def create(self, provider: str, credentials: Dict[str, Any], name: Optional[str] = None) -> str:
+        """Create a new vault that holds one credential.
         
         Args:
-            provider: OAuth provider (e.g. "github", "slack")
-            credentials: Credential dict (e.g. {"access_token": "..."})
-            name: Optional vault name
+            provider: Your word for the service (e.g. "github", "slack")
+            credentials: The credential in the form of the Anthropic API, e.g.
+                {"type": "static_bearer", "mcp_server_url": "...", "token": "..."} or
+                {"type": "mcp_oauth", "mcp_server_url": "...", "access_token": "..."}
+            name: Optional vault name (default: the provider)
             
         Returns:
             Vault ID
         """
-        kwargs = {"provider": provider, "credentials": credentials}
-        if name:
-            kwargs["name"] = name
-        vault = self.client.beta.vaults.create(**kwargs)
+        if "type" not in credentials:
+            raise ValueError(
+                "credentials needs a 'type', for example "
+                "{'type': 'static_bearer', 'mcp_server_url': 'https://...', 'token': '...'}"
+            )
+        display_name = name or provider
+        vault = self.client.beta.vaults.create(
+            display_name=display_name, metadata={"provider": provider}
+        )
+        try:
+            self.client.beta.vaults.credentials.create(
+                vault.id, auth=credentials, display_name=display_name
+            )
+        except Exception:
+            # Do not leave an empty vault behind.
+            try:
+                self.client.beta.vaults.delete(vault.id)
+            except Exception as exc:
+                logger.warning("[managed] could not delete the empty vault %s: %s", vault.id, exc)
+            raise
         return vault.id
     
     def list(self, **kwargs) -> List[Dict[str, Any]]:
         """List all vaults."""
         vaults = self.client.beta.vaults.list(**kwargs)
-        result = []
-        for v in getattr(vaults, "data", vaults):
-            result.append({
-                "id": getattr(v, "id", None),
-                "provider": getattr(v, "provider", None),
-                "name": getattr(v, "name", None),
-                "created_at": getattr(v, "created_at", None),
-            })
-        return result
+        return [self._info(v) for v in getattr(vaults, "data", vaults)]
     
     def retrieve(self, vault_id: str) -> Dict[str, Any]:
         """Retrieve vault metadata (credentials not exposed)."""
         vault = self.client.beta.vaults.retrieve(vault_id)
-        return {
-            "id": getattr(vault, "id", None),
-            "provider": getattr(vault, "provider", None),
-            "name": getattr(vault, "name", None),
-            "created_at": getattr(vault, "created_at", None),
-            "updated_at": getattr(vault, "updated_at", None),
-        }
+        return {**self._info(vault), "updated_at": getattr(vault, "updated_at", None)}
     
     def delete(self, vault_id: str) -> None:
         """Delete a vault permanently."""

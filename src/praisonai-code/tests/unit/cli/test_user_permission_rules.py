@@ -1397,3 +1397,17 @@ def test_an_older_core_runs_without_rules_and_not_with_them(tmp_path, monkeypatc
     apply_user_permissions()
     with pytest.raises(ImportError):
         get_user_permissions()
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "move_file"])
+@pytest.mark.parametrize("extra, approved", [
+    ({}, True), ({"write:b.md": "ask"}, False), ({"write:b.md": "deny"}, False), ({"write:*": "ask"}, False),
+    ({"write:other.md": "ask"}, True), ({"*": "ask"}, True)])
+def test_a_rule_on_the_file_that_a_copy_writes_counts_in_the_terminal(tmp_path, tool, extra, approved):
+    import asyncio
+
+    from praisonaiagents.approval import ApprovalRequest
+
+    backend = _backend(tmp_path, {f"{tool[:4]}:*": "allow", "read:*": "allow", **extra})
+    request = ApprovalRequest(tool_name=tool, arguments={"src": "a.md", "dst": "b.md"}, risk_level="high")
+    assert asyncio.run(backend.request_approval(request)).approved is approved

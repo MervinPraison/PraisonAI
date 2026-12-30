@@ -18,6 +18,7 @@ import { getDataDir } from '../utils/data-dir';
 import { setHidden } from '../utils/hidden';
 import { timerDelay } from '../utils/timers';
 import { requestUrl } from '../utils/web-server';
+import { isUsable } from './share-refresh';
 
 /** Where a browser comes back to after a sign-in, as in the Python SDK. */
 export const OAUTH_REDIRECT_URL = 'http://127.0.0.1:19876/mcp/oauth/callback';
@@ -204,19 +205,21 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async redirectToAuthorization(url: URL): Promise<void> {
-    if (this.login) return; // calls refused at the same time share one sign-in
+    // Calls refused at the same time share one sign-in, also the one that is just over.
+    if (this.login || isUsable(this.tokens())) return;
     this.verifier = this.verifiers.get(url.searchParams.get('code_challenge') ?? '');
     this.verifiers.clear();
     const open = this.options.openBrowser ?? inTerminal();
     if (!open) throw new InteractiveAuthRequired(this.serverUrl, url.href);
 
     if (isLoopbackUrl(this.redirectUrl)) {
-      const { code, stop } = await receiveRedirect(this.redirectUrl, url.searchParams.get('state') ?? '', this.loginTimeout);
+      const { code, ready, stop } = receiveRedirect(this.redirectUrl, url.searchParams.get('state') ?? '', this.loginTimeout);
       this.login = code;
       try {
+        await ready;
         await this.show(url, open);
       } catch (error) {
-        this.login = undefined;
+        if (this.login === code) this.login = undefined;
         stop(error as Error);
         throw error;
       }
@@ -237,11 +240,11 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 
   /**
    * Wait until the person has signed in, then `finish` with the code. Several
-   * callers share one sign-in. False when none is going on here.
+   * callers share one sign-in. False when none is going on here, and none is just over.
    */
   async completeLogin(finish: (code: string) => Promise<void>): Promise<boolean> {
     if (!this.finishing) {
-      if (!this.login) return false;
+      if (!this.login) return isUsable(this.tokens());
       this.finishing = this.login.then(finish).finally(() => {
         this.finishing = this.login = this.verifier = undefined;
       });
@@ -252,6 +255,8 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 
   async invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): Promise<void> {
     if (scope === 'discovery') return;
+    // The refusal was for older tokens, and others have signed in since.
+    if (scope === 'tokens' && isUsable(this.tokens())) return;
     await this.save({
       ...(scope === 'all' || scope === 'client' ? { client_info: undefined } : {}),
       ...(scope === 'all' || scope === 'tokens' ? { tokens: undefined } : {}),
@@ -283,11 +288,11 @@ interface Listener { ready: Promise<unknown>; waiting: Map<string, Waiting>; clo
 /** One server per redirect address, shared by the sign-ins that are going on. */
 const listeners = new Map<string, Listener>();
 
-/** Resolves once the address is served; `code` settles with the redirect that carries `state`. */
-async function receiveRedirect(address: string, state: string, timeout: number) {
+/** `ready` is when the address is served; `code` settles with the redirect that carries `state`. */
+function receiveRedirect(address: string, state: string, timeout: number) {
   let listener = listeners.get(address);
   if (!listener) listeners.set(address, (listener = listen(address)));
-  const { waiting, ready, close } = listener;
+  const { waiting, close } = listener;
   let settle!: Waiting;
   const code = new Promise<string>((resolve, reject) => { settle = { resolve, reject }; });
   waiting.set(state, settle);
@@ -300,14 +305,10 @@ async function receiveRedirect(address: string, state: string, timeout: number) 
     close();
   });
   done.catch(() => {}); // reported by completeLogin()
-  try {
-    await ready;
-  } catch (error) {
-    const reason = new Error(`The address for the sign-in, ${address}, cannot be used: ${(error as Error).message}`);
-    settle.reject(reason);
-    throw reason;
-  }
-  return { code: done, stop: settle.reject };
+  const ready = listener.ready.catch((error: Error) => {
+    throw new Error(`The address for the sign-in, ${address}, cannot be used: ${error.message}`);
+  });
+  return { code: done, ready, stop: settle.reject };
 }
 
 function listen(address: string): Listener {

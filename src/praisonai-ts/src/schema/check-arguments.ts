@@ -34,7 +34,8 @@ interface Issue {
   unionErrors?: Array<{ issues: Issue[] }>;
   issues?: Issue[];
 }
-type Outcome = { value: unknown } | { issues: ReadonlyArray<Issue> };
+/** `input` is what was sent, after its repair. `first` is what was wrong before that. */
+type Outcome = { value: unknown; input?: unknown } | { issues: ReadonlyArray<Issue>; first?: ReadonlyArray<Issue> };
 
 /**
  * The arguments to call a tool with. Throws a {@link ToolValidationError} that
@@ -57,14 +58,20 @@ export type Limits = (schema: any, value: any, refuse: (message: string) => void
  * is applied in full; without, fields it does not know are let through.
  */
 export async function check(schema: any, input: unknown, read: Read, limits?: Limits): Promise<Outcome> {
+  let first: ReadonlyArray<Issue> | undefined;
   for (let round = 0; ; round++) {
     const outcome = await validate(schema, input, limits);
-    if (!('issues' in outcome) || round === 3) return outcome;
+    if (!('issues' in outcome)) return { value: outcome.value, input };
+    first ??= outcome.issues;
+    if (round === 3) return { ...outcome, first };
     const repaired = outcome.issues.reduce<any>((value, issue) => repair(value, issue, read), input);
-    if (repaired === input) return outcome;
+    if (repaired === input) return { ...outcome, first };
     input = repaired;
   }
 }
+
+/** Where in the input an issue is. */
+export const placeOf = (issue: Issue): string => JSON.stringify(keysOf(issue).map(String));
 
 /** What is wrong, in words for the model. */
 export function describeIssues(issues: ReadonlyArray<Issue>): string {
@@ -265,6 +272,9 @@ export const readJsonForm: Read = (expected, value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? undefined : date;
 };
+
+/** Of an answer: models write null for a field they leave out. */
+export const readAnswer: Read = (expected, value) => (value === null ? REMOVE : readJsonForm(expected, value));
 
 /** Also the ways in which models write numbers, booleans, objects and "left out". */
 const readLoosely: Read = (expected, value) => {

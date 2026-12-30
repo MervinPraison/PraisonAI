@@ -4,14 +4,14 @@
  * Demonstrates using MCP to connect to a filesystem server.
  * 
  * Prerequisites:
- *   npm install praisonai-ts
+ *   npm install praisonai
  *   export OPENAI_API_KEY=your-api-key
  * 
  * Run:
  *   npx ts-node filesystem-mcp.ts
  */
 
-import { Agent, createMCP } from '../../../src/praisonai-ts/src';
+import { Agent, createMCP } from 'praisonai';
 
 async function main() {
   console.log('=== MCP Filesystem Server Example ===\n');

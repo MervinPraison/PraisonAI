@@ -329,7 +329,7 @@ def serve_mcp(
 def serve_acp(
     ctx: typer.Context,
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    agent: str = typer.Option("default", "--agent", "-a", help="Agent name or config file"),
+    agent: str = typer.Option("default", "--agent", "-a", help="Not supported yet: only the built-in agent, 'default'"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
     allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),

@@ -15,7 +15,7 @@ import {
   validateUIMessages,
   hasPendingApprovals,
   type UIMessage,
-} from '../../../src/praisonai-ts/src';
+} from 'praisonai';
 
 async function main() {
   console.log('=== UI Message Example ===\n');

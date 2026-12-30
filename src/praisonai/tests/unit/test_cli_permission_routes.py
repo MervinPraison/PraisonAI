@@ -1202,3 +1202,67 @@ def test_a_denial_by_tool_name_and_argument_holds(built, files, monkeypatch, arg
     monkeypatch.setattr("sys.stdin", io.StringIO())
     assert _allows(built[0], tool, **runs)
     assert built[0]._check_permission_manager_deny(tool, refused) or not _allows(built[0], tool, **refused)
+
+
+CHANGES = {
+    "write_file": {"filepath": "b.txt", "content": "x"},
+    "edit_file": {"filepath": "a.txt", "old_string": "a", "new_string": "b"},
+    "execute_command": {"command": "touch c.txt"},
+}
+PLAN_ROUTES = [
+    ["run", "--plan", "go"], ["run", "--approval", "plan", "go"], ["run", "--plan", "--profile", "go"],
+    ["run", "--plan", "--output", "json", "go"], ["run", "--plan", "--agent", "r", "go"],
+    ["run", "--approval", "plan", "agents.yaml"], ["run", "--approval", "plan", "--profile", "agents.yaml"],
+    ["run", "--approval", "plan", "f.yaml"], ["workflow", "run", "w.yaml", "--approval", "plan"],
+    ["run", "--approval", "plan", "--allow", "write:*", "agents.yaml"],
+    ["run", "--approval", "plan", "--allow", "write:*", "f.yaml"],
+    ["code", "--plan", "-p", "go"], ["chat", "--approval", "plan", "go"],
+    ["run", "own_agents.yaml"], ["run", "own_flow.yaml"], ["workflow", "run", "own_flow.yaml"],
+    ["run", "--deny", "x", "own_agents.yaml"], ["run", "--deny", "x", "own_flow.yaml"],
+]
+
+
+@pytest.mark.parametrize("variable", [None, "true"])
+@pytest.mark.parametrize("argv", PLAN_ROUTES, ids=" ".join)
+def test_plan_mode_changes_nothing_on_any_route(built, files, monkeypatch, argv, variable):
+    work = files / "work"
+    (work / "f.yaml").write_text("process: workflow\n" + WORKFLOW)
+    (work / "own_flow.yaml").write_text("process: workflow\n" + WORKFLOW.replace("a: {", "a: {approval: {backend: plan}, "))
+    (work / "own_agents.yaml").write_text(AGENTS.replace("role: A", "role: A\n    approval: {backend: plan}"))
+    if variable:
+        monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", variable)
+    else:
+        monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    for agent in built:
+        for tool, arguments in CHANGES.items():
+            assert not _allows(agent, tool, **arguments), tool
+        assert _allows(agent, "read_file", filepath="a.txt")
+
+
+@pytest.mark.parametrize("argv, options", [
+    (["run", "f.yaml"], []), (["run", "f.yaml"], ["--approval", "auto"]),
+    (["workflow", "run", "w.yaml"], []), (["workflow", "run", "w.yaml"], ["--approval", "auto"]),
+    (["workflow", "run", "w.yaml"], ["--trust"]),
+    (["workflow", "run", "w.yaml"], ["--approval", "auto", "--approve-all-tools"]),
+], ids=" ".join)
+def test_the_approval_options_count_in_a_workflow_without_rules(built, files, monkeypatch, argv, options):
+    (files / "work/f.yaml").write_text("process: workflow\n" + WORKFLOW)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    result = _invoke(monkeypatch, [*argv, *options])
+    assert built, result.output
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert _allows(built[0], "write_file", **CHANGES["write_file"]) is bool(options)
+
+
+def test_a_workflow_may_hold_an_agent_without_a_permission_mode():
+    from types import SimpleNamespace
+
+    from praisonaiagents import AudioAgent
+
+    from praisonai._approval_spec import apply_workflow_approvals
+
+    for approval in (None, {"backend": "auto"}, {"backend": "plan"}):
+        apply_workflow_approvals(SimpleNamespace(_file_approvals=[(AudioAgent(), approval)]))
+        apply_workflow_approvals(SimpleNamespace(_file_approvals=[(AudioAgent(), None)]), approval)

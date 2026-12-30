@@ -12,6 +12,9 @@ export interface CliResult {
 
 class Exit extends Error {}
 
+/** What the command at work has printed so far. */
+export let printed = '';
+
 export function runCli(...argv: string[]): Promise<CliResult> {
   return capture(({ parseArgs, executeCommand }) => executeCommand(parseArgs(argv)));
 }
@@ -32,6 +35,7 @@ export async function runMain(...argv: string[]): Promise<CliResult> {
 async function capture(run: (cli: typeof import('../../src/cli')) => Promise<void>): Promise<CliResult> {
   let code: number | undefined;
   let out = '';
+  printed = '';
   let err = '';
   const spies = [
     jest.spyOn(process, 'exit').mockImplementation(((status?: number) => {
@@ -39,9 +43,9 @@ async function capture(run: (cli: typeof import('../../src/cli')) => Promise<voi
       throw new Exit(`exit ${status}`);
     }) as never),
     // What a command would print after its exit is not output.
-    jest.spyOn(console, 'log').mockImplementation((...args) => { if (code === undefined) out += `${args.join(' ')}\n`; }),
+    jest.spyOn(console, 'log').mockImplementation((...args) => { if (code === undefined) printed = out += `${args.join(' ')}\n`; }),
     jest.spyOn(console, 'error').mockImplementation((...args) => { if (code === undefined) err += `${args.join(' ')}\n`; }),
-    jest.spyOn(process.stdout, 'write').mockImplementation(((text: string) => { if (code === undefined) out += text; return true; }) as never),
+    jest.spyOn(process.stdout, 'write').mockImplementation(((text: string) => { if (code === undefined) printed = out += text; return true; }) as never),
   ];
   const exitCode = process.exitCode;
   process.exitCode = undefined;

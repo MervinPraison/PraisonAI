@@ -1796,7 +1796,7 @@ def run_main(
     max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="Maximum output tokens (defaults to the known model limit; 16000 when unknown)"),
     profile: bool = typer.Option(False, "--profile", help="Enable CLI profiling (timing breakdown)"),
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
-    output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream"),
+    output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream, stream-json (also: jsonl)"),
     approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, stream (NDJSON approval.request on stdout, approval.reply on stdin), plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
@@ -1888,6 +1888,23 @@ def run_main(
 
     # `--approval stream` reserves stdin for approval replies.
     stream_approval = str(approval).strip().lower() == "stream"
+    if output_mode == "jsonl":  # the old parser's name for the same format
+        output_mode = "stream-json"
+    if stream_approval:
+        if output_mode not in (None, "stream-json") or output.mode not in (
+            OutputMode.TEXT, OutputMode.STREAM_JSON
+        ):
+            typer.echo("Error: --approval stream requires stream-json output.", err=True)
+            raise typer.Exit(1)
+        output_mode = "stream-json"
+    # A profiled prompt prints its answer as text. Keep that on stdout.
+    profiled_prompt = (profile or profile_deep) and not (agent or command or _is_yaml_file(target))
+    if not profiled_prompt and (output.mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and output.mode == OutputMode.TEXT
+    )):
+        # LiteLLM can print before the run starts, so the redirect starts here.
+        # Named agents use the controller mode to frame events.
+        ctx.with_resource(_events_only_on_stdout(output, use_stream_mode=bool(agent)))
 
     # Config and flag permission rules hold on every branch below.
     from praisonai_code.cli.features._approval_bridge import apply_user_permissions
@@ -2038,13 +2055,6 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    if stream_approval:
-        if output_mode not in (None, "stream-json") or output.mode not in (
-            OutputMode.TEXT, OutputMode.STREAM_JSON
-        ):
-            typer.echo("Error: --approval stream requires stream-json output.", err=True)
-            raise typer.Exit(1)
-        output_mode = "stream-json"
     if (
         not (agent or command) and not _is_yaml_file(target)
         and not stream_approval and resume_run_id is None
@@ -2115,7 +2125,8 @@ def run_main(
     if pick and not session and not continue_session and not create_session:
         import sys as _sys
 
-        if not output.is_json_mode and _sys.stdin.isatty() and _sys.stdout.isatty():
+        # With stream-json, sys.stdout is stderr by now and says nothing about a pipe.
+        if not output.is_json_mode and output_mode != "stream-json" and _sys.stdin.isatty() and _sys.stdout.isatty():
             from .session import _pick_session
 
             picked = _pick_session(output)
@@ -2299,6 +2310,14 @@ def run_main(
         )
         if not (agent and model is None and custom_agent_model):
             model = resolved_model
+        if model is None and not (agent or command or is_yaml_target):
+            # The same function answers --dry-run. A name without a provider is
+            # the SDK's own default: leave it to the agent, so its route stays.
+            from ..configuration.model_resolver import explain_default_model
+
+            default_model, _source = explain_default_model(use_recent=False)
+            if "/" in default_model:
+                model = default_model
         # A YAML file is a workflow target only when no named custom agent or
         # command is selected. In the latter cases the file is merely the
         # prompt/argument source and the named definition still needs its own
@@ -2382,6 +2401,9 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
+        if output.mode == OutputMode.STREAM_JSON:
+            _emit_run_start(output, run_label or agent, model or custom_agent_model, framework)
+
         # Run with custom agent. Invocation-level permission flags override
         # its definition.
         _run_custom_agent(
@@ -2506,7 +2528,6 @@ def run_main(
     # neutral TEXT controller is upgraded, so an explicit global
     # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
     # switch in ``_run_yaml_with_output``.
-    from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
         and not (agent or command)
@@ -2515,16 +2536,7 @@ def run_main(
     if _frame_start_as_ndjson:
         output.mode = OutputMode.STREAM_JSON
     try:
-        # Emit start event
-        output.emit_start(
-            message=f"Starting run: {run_label[:50]}..." if len(run_label) > 50 else f"Starting run: {run_label}",
-            data={
-                "schema_version": SCHEMA_VERSION,
-                "target": run_label,
-                "model": model,
-                "framework": framework,
-            }
-        )
+        _emit_run_start(output, run_label, model, framework)
     finally:
         if _frame_start_as_ndjson:
             output.mode = OutputMode.TEXT
@@ -2736,6 +2748,42 @@ def _yaml_json_stdout(output_mode, output):
     )
 
 
+def _emit_run_start(output, target, model, framework):
+    from ..output.event_bridge import SCHEMA_VERSION
+
+    label = f"{target[:50]}..." if len(target) > 50 else target
+    output.emit_start(
+        message=f"Starting run: {label}",
+        data={
+            "schema_version": SCHEMA_VERSION,
+            "target": target,
+            "model": model,
+            "framework": framework,
+        },
+    )
+
+
+@contextmanager
+def _events_only_on_stdout(output, *, use_stream_mode=False):
+    """Keep stdout for NDJSON events; whatever else is printed goes to stderr."""
+    import sys
+    from contextlib import redirect_stdout
+
+    previous_stream = getattr(output, "event_stream", None)
+    previous_mode = output.mode
+    if use_stream_mode:
+        output.mode = OutputMode.STREAM_JSON
+    # Entered twice for a YAML file: the second time sys.stdout is stderr already.
+    output.event_stream = previous_stream or sys.stdout
+    try:
+        with redirect_stdout(sys.stderr):
+            yield
+    finally:
+        output.event_stream = previous_stream
+        if use_stream_mode:
+            output.mode = previous_mode
+
+
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
     """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
     import sys
@@ -2747,12 +2795,10 @@ def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str],
         output_mode == "stream-json" and previous_mode == OutputMode.TEXT
     ):
         output.mode = OutputMode.STREAM_JSON
-        output.event_stream = sys.stdout
         try:
-            with redirect_stdout(sys.stderr):
+            with _events_only_on_stdout(output):
                 return runner(file_path, output_mode=output_mode, **kwargs)
         finally:
-            output.event_stream = None
             output.mode = previous_mode
 
     if not _yaml_json_stdout(output_mode, output):

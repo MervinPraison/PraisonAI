@@ -1,8 +1,8 @@
 /** `verbose: false` silences the runs of that agent, not what other agents print meanwhile. */
-import { executionAsyncId } from 'node:async_hooks';
 import { Agent } from '../../../src/agent/simple';
 import { Logger } from '../../../src/utils/logger';
 import { ScriptedModel } from '../../../src/model-harness/scripted';
+import { childPrograms } from '../../helpers/child-program';
 
 /** A model that logs, waits until it is let go, and logs again. */
 class LoggingModel extends ScriptedModel {
@@ -26,9 +26,6 @@ const start = (label: string, verbose: boolean) => {
   return { model, run: () => agent.chat('go') };
 };
 
-/** Node 18 has no async store to tell runs apart; the last test covers what it does instead. */
-const itWithStore = 'getBuiltinModule' in process ? it : it.skip;
-
 let lines: string[];
 beforeEach(() => {
   lines = [];
@@ -39,7 +36,7 @@ afterEach(() => {
   Logger.setVerbose(true);
 });
 
-itWithStore.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
+it.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
   const agents = { quiet: start('quiet', false), loud: start('loud', true) } as Record<string, ReturnType<typeof start>>;
   const runs: Promise<string>[] = [];
   for (const name of order) {
@@ -49,9 +46,33 @@ itWithStore.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs
   for (const name of order) agents[name].model.release();
   await Promise.all(runs);
   expect(lines).toEqual(['loud before', 'loud after']);
-  await null;
-  expect(executionAsyncId()).toBe(0);
 });
+
+// In a process of its own: a test file that ran here before may have left another store on.
+it('switches the store off after overlapping runs, as it slows every await', async () => {
+  const programs = childPrograms();
+  try {
+    const { out, err } = await programs.start(`
+      const { executionAsyncId } = require('async_hooks');
+      const { Agent } = sdk('agent/simple');
+      const { mockModel } = sdk('testing');
+      (async () => {
+        await null;
+        const before = executionAsyncId();
+        let during;
+        const run = (verbose) => new Agent({
+          name: 'A', instructions: 'x', verbose, stream: false,
+          llm: mockModel([async () => { await new Promise((done) => setTimeout(done, 20)); during = executionAsyncId(); return 'ok'; }]),
+        }).chat('go');
+        await Promise.all([run(false), run(true)]);
+        await null;
+        console.log('ids', before, during > 0, executionAsyncId());
+      })();`).ended;
+    expect({ out: out.split('\n').filter((line) => line.startsWith('ids')), err }).toEqual({ out: ['ids 0 true 0'], err: '' });
+  } finally {
+    await programs.close();
+  }
+}, 30_000);
 
 it('keeps two quiet runs silent until the last one ends, then prints again', async () => {
   const [one, two] = [start('one', false), start('two', false)];
@@ -69,7 +90,7 @@ it('keeps two quiet runs silent until the last one ends, then prints again', asy
   expect(lines).toEqual(['later']);
 });
 
-itWithStore('an agent called from a tool of another agent follows its own setting', async () => {
+it('an agent called from a tool of another agent follows its own setting', async () => {
   for (const [outer, inner] of [[true, false], [false, true]]) {
     lines = [];
     const nested = start('inner', inner);
@@ -96,7 +117,7 @@ it('setVerbose(false) still silences everything but errors', async () => {
   expect(lines).toEqual([]);
 });
 
-it('loses no warning of a loud run where there is no async store (Node 18)', async () => {
+it('loses no warning of a loud run where there is no async store (a browser)', async () => {
   const before = (Logger as any).runVerbosity;
   (Logger as any).runVerbosity = null;
   try {

@@ -109,6 +109,21 @@ describe('checkpoints', () => {
     expect(asked()).toHaveLength(4);
   });
 
+  it('does not touch the tasks of a run that started during the restore', async () => {
+    const make = () => strings();
+    await crash(make());
+    const team = make();
+    const { readAnswer } = team as any;
+    let run: Promise<unknown> | undefined;
+    (team as any).readAnswer = (...args: unknown[]) => { run ??= team.start(); return readAnswer.apply(team, args); };
+    await expect(team.restoreSessionState('run-1')).rejects.toThrow('cannot be used while the team is running');
+    expect(await run).toEqual(['did one', 'did two', 'did three']);
+    expect(asked()).toHaveLength(3);
+    // Nothing of it is left for the next run either.
+    await team.start();
+    expect(asked()).toHaveLength(6);
+  });
+
   it('goes on with long answers in a shared context', async () => {
     const make = () => strings({ context: true, tasks: [`one ${'long '.repeat(5000)}`, `two ${'long '.repeat(5000)}`, 'three'] });
     await crash(make());

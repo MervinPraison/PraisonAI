@@ -28,6 +28,7 @@ export interface EnhancedAgentConfig extends ConnectionOptions {
   session?: Session;
   sessionId?: string;
   verbose?: boolean;
+  /** Whether `chat()` gives its text to `onToken` as it arrives. Default: true. */
   stream?: boolean;
   maxToolCalls?: number;
   temperature?: number;
@@ -216,6 +217,8 @@ export class EnhancedAgent {
         // Convert function to tool
         const funcName = t.name || `function_${Math.random().toString(36).substr(2, 9)}`;
         this.addTool({ name: funcName, description: `Function ${funcName}`, execute: t });
+      } else if (typeof (t as any)?.asTool === 'function') {
+        this.addTool((t as any).asTool()); // an Agent
       } else if (t && 'execute' in t) {
         this.addTool(t);
       }
@@ -264,7 +267,7 @@ export class EnhancedAgent {
         ...completeToolRounds(replayedMessages(this.session.getMessagesForLLM())),
       ];
       const { signal } = options;
-      const onToken = options.stream ? options.onToken : undefined;
+      const onToken = (options.stream ?? this.stream) ? options.onToken : undefined;
       const schema = options.outputSchema ?? this.outputSchema;
       const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       const allToolCalls: ToolCall[] = [];

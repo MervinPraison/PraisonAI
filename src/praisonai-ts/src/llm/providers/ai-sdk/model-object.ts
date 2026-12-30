@@ -31,8 +31,7 @@ import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
 import { base64Bytes } from '../../../utils/base64';
 import { hasNoEffect } from '../../../utils/parity-notice';
-import { schemaFor } from '../schema-rules';
-import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage, withInstruction } from './adapter';
+import { claudeRefuses, mapFinishReasonToProvider, markForCache, toAISDKPrompt, toPraisonUsage, withInstruction, withSchema } from './adapter';
 import type { AISDKModelObject, ModelObjectSettings } from './model-object-types';
 
 type Part = Record<string, any>;
@@ -109,11 +108,8 @@ export class AISDKModelProvider extends BaseProvider {
     const asTool = v1 && model.defaultObjectGenerationMode === 'tool';
     // A model that does not take a schema has to read it in the prompt.
     const inPrompt = !asTool && (v1 ? !model.supportsStructuredOutputs : model.supportsStructuredOutputs === false);
-    // The package passes on what Claude then refuses, such as a schema within itself.
-    const refused = !v1 && /claude/i.test(this.modelId) && !schemaFor('claude', schema);
-    const messages = inPrompt || refused
-      ? [{ role: 'system' as const, content: schemaInstruction(options.messages, schema) }, ...options.messages.filter((m) => m.role !== 'system')]
-      : options.messages;
+    const refused = !v1 && claudeRefuses(this.modelId, schema);
+    const messages = inPrompt || refused ? withSchema(options.messages, schema) : options.messages;
     const call = this.callOptions({ ...options, messages });
     this.checkThinking(call);
     if (v1) {
@@ -133,9 +129,10 @@ export class AISDKModelProvider extends BaseProvider {
     const result = await this.call('doGenerate', call, options.signal);
     const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
     const text = asTool ? result.toolCalls?.[0]?.args ?? '' : textOf(parts);
+    const usage = toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     return {
-      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema),
-      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema, usage),
+      usage,
       raw: result,
     };
   }
@@ -196,9 +193,11 @@ export class AISDKModelProvider extends BaseProvider {
     const reasoning = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, forced || Boolean(asked && !this.saidBefore(asked)));
     const limit = given === undefined ? undefined : reasoning.maxTokens ?? given;
     const caching = options.promptCaching ? aiSdkCaching(this.providerId, this.modelId) : undefined;
-    const extra = caching ? { ...reasoning.providerOptions, anthropic: { ...reasoning.providerOptions?.anthropic, ...caching.anthropic } } : reasoning.providerOptions;
+    const extra = caching?.onCall ? { ...reasoning.providerOptions, anthropic: { ...reasoning.providerOptions?.anthropic, ...caching.onCall.anthropic } } : reasoning.providerOptions;
+    const prompt = this.formatMessages(ask ? withInstruction(options.messages, ask) : options.messages);
+    if (caching?.onMessages) markForCache(prompt, caching.onMessages, this.v1 ? 'providerMetadata' : 'providerOptions');
     const call: Part = {
-      prompt: this.formatMessages(ask ? withInstruction(options.messages, ask) : options.messages),
+      prompt,
       temperature: reasoning.thinks ? undefined : options.temperature,
       topP: reasoning.thinks ? undefined : options.topP,
       frequencyPenalty: options.frequencyPenalty,
@@ -442,9 +441,4 @@ async function* readAll(stream: any, asked: AskedModel): AsyncGenerator<Part> {
 function toToolChoice(choice: any): { type: string; toolName?: string } | undefined {
   if (!choice || typeof choice === 'string') return choice && { type: choice };
   return { type: 'tool', toolName: choice.toolName ?? choice.function?.name };
-}
-
-function schemaInstruction(messages: Message[], schema: object): string {
-  const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
-  return [...system, `Respond only with JSON that matches this schema:\n${JSON.stringify(schema)}`].join('\n\n');
 }

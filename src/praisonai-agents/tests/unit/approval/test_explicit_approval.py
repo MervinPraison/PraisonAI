@@ -130,7 +130,8 @@ def test_workflow_manager_answer_is_read_explicitly(verdict, status, monkeypatch
         def __init__(self, model, verbose):
             self.model = model
 
-        def get_response(self, *, prompt, system_prompt, output_json):
+        def get_response(self, *, prompt, system_prompt, output_json, verbose):
+            assert not verbose  # the review is not printed
             reviewed.append(self.model)
             return json.dumps({**verdict, "reason": "checked"})
 

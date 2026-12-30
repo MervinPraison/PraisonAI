@@ -49,8 +49,8 @@ async function main() {
     console.log(`  Passed: ${result.passed}`);
     if (!result.passed) {
       result.results
-        .filter(r => r.status === 'failed')
-        .forEach(r => console.log(`  Failed: ${r.message}`));
+        .filter(r => r.result.status === 'failed')
+        .forEach(r => console.log(`  Failed: ${r.result.message}`));
     }
     console.log();
   }

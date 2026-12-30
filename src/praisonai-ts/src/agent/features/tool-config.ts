@@ -9,6 +9,7 @@
  */
 
 import { timerDelay } from '../../utils/timers';
+import { isSuspended } from '../run-suspended';
 import { ranOutOfTime } from './turn-end';
 import { warnUnknownFields } from '../../utils/parity-notice';
 
@@ -136,7 +137,8 @@ export async function executeWithToolConfig(
     } catch (error) {
       // The same arguments will not fit the schema next time either; the model has to correct them.
       // An agent that ran out of its own time would run, tools and all, a second time.
-      if ((error as Error | undefined)?.name === 'ToolValidationError' || ranOutOfTime(error)) throw error;
+      // One that waits for a person would ask a second time.
+      if ((error as Error | undefined)?.name === 'ToolValidationError' || ranOutOfTime(error) || isSuspended(error)) throw error;
       const policy = config.retryPolicy;
       const retryable = policy ? (policy.shouldRetry ? policy.shouldRetry(error) : true) : false;
       if (!policy || !retryable || attempt >= attempts || signal?.aborted) throw error;

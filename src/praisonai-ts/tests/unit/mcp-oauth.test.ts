@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createMCP } from '../../src/ai/mcp';
 import { finishMCPAuth, MCPClient } from '../../src/mcp';
+import { MCPAuthStorage } from '../../src/mcp/oauth';
 import { MCP } from '../../src/tools/mcp';
 import { startOAuthServer } from '../helpers/oauth-mcp-server';
 
@@ -124,4 +125,40 @@ it('reports a refusal, a person who does not answer and an address in use', asyn
   await new Promise(resolve => other.once('listening', resolve));
   await expect(open({ oauth: { openBrowser: browse, redirectUri } })).rejects.toThrow('EADDRINUSE');
   await new Promise(resolve => other.close(resolve));
+});
+
+const later: Array<[string, () => Promise<void>]> = [
+  ...[1, 2, 3, 5, 8].map((ticks): [string, () => Promise<void>] => [`${ticks} microtasks`, async () => { for (let i = 0; i < ticks; i++) await null; }]),
+  ...[0, 20].map((ms): [string, () => Promise<void>] => [`a timer of ${ms} ms`, () => new Promise((resolve) => { setTimeout(resolve, ms); })]),
+];
+describe.each(later)('when the login takes %s longer to be saved', (_name, wait) => {
+  beforeEach(() => {
+    const { update } = MCPAuthStorage.prototype;
+    jest.spyOn(MCPAuthStorage.prototype, 'update').mockImplementation(async function (this: MCPAuthStorage, ...args) {
+      await wait();
+      await update.apply(this, args);
+      await wait();
+    });
+  });
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  it.each([false, true])('calls that run together share a refresh (same refresh token: %s)', async (sameRefreshToken) => {
+    await server.close();
+    server = await startOAuthServer({ sameRefreshToken });
+    const one = await open({ oauth: { openBrowser: browse, redirectUri } });
+    const two = await open({ oauth: { openBrowser: browse, redirectUri } });
+    for (let round = 0; round < 3; round++) {
+      server.expire();
+      const calls = [one, two, one, two, one, two].map((mcp) => mcp.tools[0].run());
+      expect(await Promise.all(calls)).toEqual(Array(6).fill('pong'));
+    }
+    expect(server.seen.logins).toBe(1);
+  });
+
+  it('a login that has ended is asked for once', async () => {
+    const mcp = await open({ oauth: { openBrowser: browse, redirectUri } });
+    server.expire(true);
+    expect(await Promise.all([1, 2, 3].map(() => mcp.tools[0].run()))).toEqual(['pong', 'pong', 'pong']);
+    expect(server.seen.logins).toBe(2);
+  });
 });

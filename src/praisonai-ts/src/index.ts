@@ -62,7 +62,7 @@ export type {
   TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
 export type { Schema, Infer, JsonSchema } from './tools/infer';
-export type { AgentAnswerEvent, AgentAnswerOptions } from './agent/loop/typed-output';
+export type { AgentAnswerEvent, AgentAnswerOptions, PartialAnswer } from './agent/loop/typed-output';
 export type { AgentRunOptions, WithOutcome } from './agent/options';
 export type { EndedRun } from './agent/run-outcome';
 export type { RunStep, RunToolCall } from './agent/loop/types';
@@ -77,14 +77,18 @@ export {
   AgentFlow, Workflow, Pipeline, parallel, route, loop, repeat,
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
+  Pause, pause,
 } from './workflows';
+export { InMemoryStepCache } from './workflows/step-cache';
+export { FileStepCache } from './workflows/file-step-cache';
 // Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
 export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
   StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig,
-  AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
+  StepCacheProtocol, StepCacheEntry, PauseConfig, FlowPause,
+  AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowRun, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
 } from './workflows';
 
 // AgentOS - Production deployment platform for AI agents
@@ -807,6 +811,11 @@ export {
   type DataUIPart,
   type ModelMessage as AIModelMessage,
   type UIMessageStreamOptions,
+  type TaskDataPart,
+  type StepDataPart,
+  ResumableStreams,
+  type ResumableStreamsOptions,
+  type ResumableStreamStartOptions,
   // Tool Approval (AI SDK v6 parity)
   ApprovalManager,
   getApprovalManager,
@@ -1129,6 +1138,8 @@ export {
   RunTerminal, isSticky, isSticky as is_sticky, mergeRunTerminal, mergeRunTerminal as merge_run_terminal,
   collapse,
 } from './agent/run-outcome';
+export { RunSuspendedError } from './agent/run-suspended';
+export type { ApprovalResolution, PendingApproval } from './agent/run-suspended';
 export type {
   AgentRunStatus, AgentRunOutcomeInit, AgentRunOutcomeOptions, AgentRunOutcomeFailureOptions,
   TerminalReason, RunOutcomeInit,
@@ -1179,11 +1190,13 @@ export {
   unregisterRuntime, listRuntimes, listRuntimes as list_runtimes,
   resolveRuntime, resolveRuntime as resolve_runtime, addRuntimeAlias, isRuntimeAvailable,
   RuntimeConfig, RuntimeResult, RuntimeDelta,
+  RunJournal,
 } from './runtime';
 export type {
   RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol,
   RuntimeDeltaType, RuntimeCapabilityMatrix, RunTurnOptions, AgentRuntimeProtocol, RuntimeRegistryEntryInit,
   RuntimeFactory, RuntimeRegistryProtocol,
+  JournalEvent, JournalKind, RunMeta,
 } from './runtime';
 export { AdapterRegistry, BackendNotAvailableError as AdapterBackendNotAvailableError, AdapterCreationError, isBackendUnavailableError } from './utils/adapter-registry';
 export type { AdapterKwargs, AdapterClass, AdapterFactory } from './utils/adapter-registry';

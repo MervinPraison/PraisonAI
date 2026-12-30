@@ -53,7 +53,7 @@ _LEGACY_COLLIDING_SHORT_OPTS = frozenset({"-s", "-f"})
 # For a prompt with a file only, see ``_file_prompt_needs_legacy``: the values of
 # ``--output`` that ``run`` has, and the options of both parsers that do less there.
 _RUN_OUTPUT_MODES = frozenset(
-    {"actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"}
+    {"actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
 _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
 # The options of the modern engine that legacy knows too. It ignores any other one.

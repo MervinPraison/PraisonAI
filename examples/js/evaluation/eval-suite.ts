@@ -58,7 +58,7 @@ async function main() {
   console.log('Total tests:', summary.total);
   console.log('Passed:', summary.passed);
   console.log('Failed:', summary.failed);
-  console.log('Pass rate:', (summary.passRate * 100).toFixed(1) + '%');
+  console.log('Pass rate:', (summary.passed / summary.total * 100).toFixed(1) + '%');
 }
 
 main().catch(console.error);

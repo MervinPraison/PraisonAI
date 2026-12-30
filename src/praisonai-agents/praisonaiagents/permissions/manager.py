@@ -1122,20 +1122,24 @@ class PermissionManager:
             result = view.check(target, agent)
             if shell and result.action == PermissionAction.ALLOW:
                 result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent) or result
-            also = patch_targets(tool_name, arguments)
+            also = patch_targets(tool_name, arguments, self.workspace_root)
             if target not in also and target.startswith("tool:") and tool_name != "apply_patch" and also \
                     and result.action == PermissionAction.ALLOW and result.approved is None \
                     and not (result.rule and result.rule.pattern == target):
                 # A rule on the name allows a call with several commands or paths: each must be allowed.
                 result = max([self.check_call(tool_name, t, agent, arguments) for t in also],
                              key=lambda r: (_strictness(r.action), bool(r.rule)))
-            others = [r for r in [view.check(t, agent) for t in also] if r.rule and r.action != PermissionAction.ALLOW]
+            others = []
+            for one in also:
+                with view._set_aside({*aside, *self._weighed_by_name(tool_name, one)}):
+                    others.append(view.check(one, agent))
+            others = [r for r in others if r.rule and r.action != PermissionAction.ALLOW]
             result = max([result, *others], key=lambda r: (_strictness(r.action), bool(r.rule)))
         if named == PermissionAction.ASK and result.action == PermissionAction.DENY and aside != by_name:
             # An allow that only the question about the name holds back still comes before a later denial.
             with view.preview(), view._set_aside(by_name):
                 if all(view.check(t, agent).action == PermissionAction.ALLOW
-                       for t in (target, *patch_targets(tool_name, arguments))):
+                       for t in (target, *also)):
                     result = PermissionResult(action=named, target=target, reason=f"A rule asks about {tool_name}")
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
@@ -1263,22 +1267,34 @@ class PermissionManager:
     def _user_rule(
         self, agent: Optional[str], applies: Callable[[PermissionRule], bool]
     ) -> Optional[PermissionRule]:
-        """The user's rule that decides.
+        """The user's rule that decides, see :meth:`_deciding`."""
+        return self._deciding(self._user_rules, agent, applies)
 
-        The first applicable one, unless a later one is stricter and not just a
-        broader pattern around it (``bash:git *`` allow, then ``bash:*`` deny).
+    def _deciding(
+        self, rules: Sequence[PermissionRule], agent: Optional[str], applies: Callable[[PermissionRule], bool]
+    ) -> Optional[PermissionRule]:
+        """The rule of one source that decides.
+
+        The first applicable one, unless a later one of the same priority is stricter
+        and not just a broader pattern around an earlier applicable one
+        (``bash:git *`` allow, then ``bash:*`` deny).
         """
         found, aside = None, getattr(self._call, "aside", None) or ()
-        for rule in self._user_rules:
-            if found and found.action == PermissionAction.DENY:
+
+        def counts(rule: PermissionRule) -> bool:
+            return not (rule.agent_name and agent and rule.agent_name != agent) \
+                and rule.id not in aside and applies(rule)
+
+        for at, rule in enumerate(rules):
+            if found is None:
+                found = rule if counts(rule) else None
+            elif found.action == PermissionAction.DENY:
                 break  # nothing is stricter
-            if found and rule.action == PermissionAction.ALLOW:
-                continue
-            if rule.agent_name and agent and rule.agent_name != agent or rule.id in aside or not applies(rule):
-                continue
-            if found is None or rule.priority == found.priority and not rule.is_regex \
-                    and _strictness(rule.action) > _strictness(found.action) \
-                    and not _covers(rule.pattern, None, found.pattern):
+            elif rule.priority == found.priority and _strictness(rule.action) > _strictness(found.action) \
+                    and counts(rule) and not any(
+                        _is_exception(rule.pattern, {"is_regex": rule.is_regex}, r.pattern, {"is_regex": r.is_regex})
+                        and r.priority == rule.priority and _strictness(r.action) < _strictness(rule.action)
+                        and counts(r) for r in rules[:at]):
                 found = rule
         return found
 
@@ -1338,13 +1354,7 @@ class PermissionManager:
         two ``ask`` rules, one that is not in *settled* counts.
         """
         user = self._user_rule(agent, applies)
-        aside = getattr(self._call, "aside", None)
-        rules = [r for r in self._rules if r.id not in aside] if aside else self._rules
-        own = None
-        for rule in rules:
-            if not (rule.agent_name and agent and rule.agent_name != agent) and applies(rule):
-                own = rule
-                break
+        own = self._deciding(self._rules, agent, applies)
         if user is None or own is None:
             return user or own
         if user.action == PermissionAction.DENY or own.action == PermissionAction.ALLOW and (
@@ -1796,6 +1806,17 @@ class PermissionManager:
                 scoped = scoped or rule.action != PermissionAction.DENY and rule.pattern.startswith(kinds or "\0")
         return ids
 
+    def _weighed_by_name(self, tool_name: str, target: str) -> set:
+        """Ids of the rules that say nothing about the file a copy or move writes.
+
+        ``"*": deny`` after ``"copy:*": allow`` is about the call, not about its destination,
+        which only a rule about ``write:`` limits.
+        """
+        if tool_name not in ("copy_file", "move_file") or not target.startswith("write:"):
+            return set()
+        return {r.id for r in self._user_rules + self._rules if r.action != PermissionAction.ALLOW
+                and (r.matches(tool_name) or r.matches(f"tool:{tool_name}"))}
+
     @contextmanager
     def _set_aside(self, ids):
         """Leave the rules with these *ids* out of the checks of this thread."""
@@ -1846,7 +1867,8 @@ class PermissionManager:
                 name_only = by_args and not target.startswith(kinds)
                 if name_only not in defaults:
                     defaults[name_only] = self._defaults(targets[0], agent, name_only)
-                with self._set_aside(() if target.startswith("external_dir:") else defaults[name_only]):
+                with self._set_aside(() if target.startswith("external_dir:") else
+                                     {*defaults[name_only], *self._weighed_by_name(targets[0], target)}):
                     return self.is_denied(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Permission check failed for '%s': %s", target, e)
@@ -1979,8 +2001,12 @@ class PermissionManager:
             # Approvals are left alone: ``is_call_denied`` uses them up.
             self._call.root = root
             try:
-                with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
-                    results = [self.check(target, agent_name) for target in judged]
+                with self.preview():
+                    results = []
+                    for target in judged:
+                        with self._set_aside(self._defaults(tool_name, agent, False)
+                                             | self._weighed_by_name(tool_name, target)):
+                            results.append(self.check(target, agent_name))
             finally:
                 del self._call.root
             # A rule that matches the name too was weighed above, unless it was set aside there.

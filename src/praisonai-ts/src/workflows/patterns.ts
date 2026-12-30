@@ -29,6 +29,7 @@
  */
 
 import { evaluateWhen, nestedValue, valueText } from '../agent/engine/conditions';
+import { isSchema } from '../schema/to-json-schema';
 import type { StepResult, WorkflowContext, Task } from './index';
 import type { Task as TeamTask } from '../agent/types';
 import type { Loop } from './loop';
@@ -70,6 +71,8 @@ export interface IncludableWorkflow {
     output: any;
     results: StepResult[];
     context: WorkflowContext;
+    /** Where it waits for an answer. The flow around it then waits there too. */
+    paused?: FlowPause;
   }>;
 }
 
@@ -87,6 +90,7 @@ export type FlowStep =
   | Parallel
   | Route
   | Include
+  | Pause
   | AgentLikeStep
   | ((input: any, context: WorkflowContext) => any);
 
@@ -283,6 +287,67 @@ export class If {
     this.thenSteps = thenSteps ?? [];
     this.elseSteps = elseSteps ?? [];
   }
+}
+
+// ============================================================================
+// Pause
+// ============================================================================
+
+export interface PauseConfig {
+  /** The name of the step. The data that comes in is found under it: `context.get('check')`, `{{check.ok}}`. */
+  name: string;
+  /**
+   * What is asked, for the person or program that answers. A text may hold `{{previous_output}}`,
+   * `{{input}}` and variables. Default: what the step is given, as text.
+   */
+  message?: string | ((input: any, context: WorkflowContext) => string | Promise<string>);
+  /** What the data must look like: a zod schema, another Standard Schema or a JSON Schema. Default: any plain data. */
+  output?: unknown;
+}
+
+/** The pause at which a flow waits. */
+export interface FlowPause {
+  /** Name of the pause step. */
+  step: string;
+  message: string;
+  /** Tells this pause from every other one, for example those of the other rounds of a loop. */
+  id: string;
+}
+
+/** A step at which the flow stops until `flow.answer(data, input)` brings the data. */
+export class Pause {
+  readonly name: string;
+  readonly message: PauseConfig['message'];
+  readonly output?: unknown;
+
+  constructor({ name, message, output }: PauseConfig) {
+    if (typeof name !== 'string' || !name) throw new TypeError('pause() needs a name.');
+    if (output !== undefined && !isSchema(output)) {
+      throw new TypeError(`The output of the pause "${name}" must be a zod schema, another Standard Schema or a JSON Schema.`);
+    }
+    this.name = name;
+    this.message = message;
+    this.output = output;
+  }
+}
+
+/**
+ * A step that waits for a person or for something outside, also for days. The run ends there with
+ * `paused`; {@link AgentFlow.answer} goes on, in any process that has the same `cache`. The data
+ * is the output of the step. The flow needs a `cache`, or the steps before it would run again.
+ *
+ * @example
+ * ```typescript
+ * const flow = new AgentFlow({
+ *   name: 'invoice', cache: new FileStepCache('invoice-42.json'),
+ *   steps: [draft, pause({ name: 'check', message: (text) => `Send this?\n${text}`, output: z.object({ ok: z.boolean() }) }), send],
+ * });
+ * const first = await flow.start('invoice 42');   // { paused: { step: 'check', message: 'Send this?…', id }, output: undefined, … }
+ * const done = await flow.answer({ ok: true }, 'invoice 42');
+ * ```
+ */
+export function pause(config: PauseConfig): Pause {
+  return new Pause(config);
 }
 
 // ============================================================================

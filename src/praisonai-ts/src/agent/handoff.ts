@@ -735,6 +735,12 @@ async function withScopedTools<T>(
   return fn();
 }
 
+/** On every handoff. The CommonJS and the ES module build have a class `Handoff` each, and one program may load both. */
+const HANDOFF = Symbol.for('praisonai.handoff');
+
+/** Whether `value` is a handoff, of this build of the package or of the other one. */
+export const isHandoff = (value: unknown): value is Handoff => (value as { [HANDOFF]?: true } | null | undefined)?.[HANDOFF] === true;
+
 /**
  * Handoff class - Represents a handoff target
  */
@@ -768,6 +774,7 @@ export class Handoff<TValue = any> {
     const pick = <K extends keyof HandoffConfig>(key: K): HandoffConfig[K] | undefined =>
       config[key] !== undefined ? config[key] : nested[key];
 
+    Object.defineProperty(this, HANDOFF, { value: true });
     this.targetAgent = config.agent;
     this.name = config.name || nested.name || defaultHandoffToolName(config.agent.name);
     this.description = config.description || nested.description || defaultHandoffToolDescription(config.agent as any);

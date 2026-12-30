@@ -71,7 +71,8 @@ class Agent:
         if sys.platform == "linux":
             import resource
             memory = resource.getrlimit(resource.RLIMIT_AS)[0]
-        return {"content": content, "history": self.chat_history, "model": self.kwargs["model"],
+        from praisonaiagents.session.context import get_session_context
+        return {"session": get_session_context().session_id, "content": content, "history": self.chat_history, "model": self.kwargs["model"],
                 "approved": decision.approved, "memory": memory, "spent": spent,
                 "permissions": get_user_permissions(),
                 "auto_approve": os.environ["PRAISONAI_AUTO_APPROVE"]}
@@ -154,6 +155,7 @@ async def test_worker_returns_the_result_despite_prints(gateway, monkeypatch, us
     session = _session(messages=[("client", "one"), ("a", "two"), ("client", "three")])
     result = await _drive(gw, session, "three")
     assert result == {
+        "session": "s1",
         "content": "three",
         "history": [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}],
         "model": "some-model",

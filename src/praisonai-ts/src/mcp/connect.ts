@@ -11,6 +11,7 @@ import { buildChildEnv } from '../utils/child-env';
 import { setHidden } from '../utils/hidden';
 import { MissingPackageError, optionalImport } from '../utils/optional-import';
 import type { MCPOAuthOptions } from './oauth';
+import { shareRefresh } from './share-refresh';
 
 /**
  * Supplies access tokens for an MCP server.
@@ -230,38 +231,6 @@ function authOptions(
   return 'tokens' in provider
     ? { authProvider: provider as SDKOAuthClientProvider, fetch: shareRefresh(provider as SDKOAuthClientProvider) }
     : { fetch: fetchWithToken(provider) };
-}
-
-/** Calls refused at the same time each refresh the token; a server may accept that only once. */
-function shareRefresh(provider: SDKOAuthClientProvider): typeof fetch {
-  let last: { token: string; replaces?: string; response: Promise<Response> } | undefined;
-  return async (input, init) => {
-    const { body } = init ?? {};
-    const form = body instanceof URLSearchParams ? body : undefined;
-    const token = form?.get('grant_type') === 'refresh_token' ? form.get('refresh_token') : null;
-    if (!token) {
-      const response = await fetch(input, init);
-      const used = response.status === 401 && new Headers(init?.headers).get('Authorization');
-      const current = used && (await provider.tokens())?.access_token;
-      if (!used || !current || used === `Bearer ${current}`) return response;
-      // Another call has refreshed the token since this one was sent.
-      await response.body?.cancel();
-      const headers = new Headers(init?.headers);
-      headers.set('Authorization', `Bearer ${current}`);
-      return fetch(input, { ...init, headers });
-    }
-    // An answer is shared until its tokens are saved. A server may let the refresh token stay
-    // the same, and then a later refresh needs an answer of its own.
-    const saved = await provider.tokens();
-    const over = saved?.refresh_token === token && saved.access_token !== last?.replaces;
-    if (last?.token !== token || over) {
-      const mine = { token, replaces: saved?.access_token, response: fetch(input, init) };
-      last = mine;
-      const forget = () => { if (last === mine) last = undefined; };
-      mine.response.then(response => { if (!response.ok) forget(); }, forget);
-    }
-    return (await last!.response).clone();
-  };
 }
 
 /** `fetch` with the provider's token, refreshed once when the server answers 401. */
