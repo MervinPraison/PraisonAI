@@ -445,7 +445,11 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             replay=True,
                             **route,
                         )
-                        await message.reply(response)
+                        send_result = await self.afire_message_sending(route["chat_id"], str(response))
+                        if send_result["cancel"]:
+                            return
+                        await self._send_long_message(message.channel, send_result["content"], reference=message)
+                        await self.afire_message_sent(route["chat_id"], send_result["content"])
                     except Exception as e:  # noqa: BLE001 - surface a friendly message
                         logger.warning("retry failed: %s", e)
                         await message.reply(failure_reply_text(e))

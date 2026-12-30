@@ -378,11 +378,16 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
             # Send response back to Linear
             if response and message.metadata:
+                issue_id = message.metadata.get("issue", {}).get("id", "")
+                send_result = await self.afire_message_sending(issue_id, str(response))
+                if send_result["cancel"]:
+                    return
                 await self._send_comment(
-                    issue_id=message.metadata.get("issue", {}).get("id", ""),
-                    comment=response,
+                    issue_id=issue_id,
+                    comment=send_result["content"],
                     session_id=session_id,
                 )
+                await self.afire_message_sent(issue_id, send_result["content"])
 
         except Exception as e:
             logger.error(f"Error processing agent message: {e}")

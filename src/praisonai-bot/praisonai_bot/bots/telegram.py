@@ -1555,7 +1555,15 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     replay=True,
                     **route,
                 )
-                await update.message.reply_text(response)
+                send_result = await self.afire_message_sending(
+                    route["chat_id"], str(response), reply_to=str(update.message.message_id),
+                )
+                if send_result["cancel"]:
+                    return
+                await self._send_response_with_media(
+                    update.message.chat_id, send_result["content"], reply_to=update.message.message_id,
+                )
+                await self.afire_message_sent(route["chat_id"], send_result["content"])
             except Exception as e:  # noqa: BLE001 - surface a friendly message
                 logger.warning("retry failed: %s", e)
                 await update.message.reply_text(failure_reply_text(e))
