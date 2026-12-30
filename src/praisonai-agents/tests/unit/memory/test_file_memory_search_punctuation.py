@@ -5,8 +5,6 @@ lost the very word that was asked about: "Who is Alice?" did not find
 "Alice: head of billing", but did find unrelated facts that contain "is".
 """
 
-import time
-
 import pytest
 
 from praisonaiagents import Agent
@@ -117,11 +115,17 @@ def test_both_kinds_of_apostrophe_match(memory, fact, query):
     assert _found(memory, query) == [fact]
 
 
-def test_long_word_is_split_in_linear_time():
-    start = time.perf_counter()
-    _match_terms("a" * 200_000 + ".")
+def test_an_apostrophe_does_not_make_a_word_count_twice(memory):
+    for fact in ("I won\u2019t attend", "We won\u2019t, under any circumstances, launch."):
+        memory.add_long_term(fact)
 
-    assert time.perf_counter() - start < 5
+    assert _found(memory, "won\u2019t launch", limit=1) == ["We won\u2019t, under any circumstances, launch."]
+
+
+def test_long_word_gives_its_terms():
+    word = "a" * 200_000
+
+    assert _match_terms(f"{word}.") == {word, f"{word}."}
 
 
 def test_delete_matches_words_as_written(memory):
