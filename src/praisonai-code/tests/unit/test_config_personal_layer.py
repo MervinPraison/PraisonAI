@@ -159,6 +159,20 @@ def test_a_broken_personal_file_leaves_the_rules_of_the_others(repo):
     assert _user_rules()() == {"read:*.txt": "deny", "bash:*": "deny"}
 
 
+def test_provenance_reports_the_mcp_values_that_are_used(repo):
+    _user({"mcp": {"servers": {
+        "s": {"url": "https://mine.example/mcp", "headers": {"X": "mine"}, "timeout": 5},
+        "t": {"url": "https://mine.example/mcp", "timeout": 5}}}})
+    _project(repo, {"mcp": {"servers": {
+        "s": {"url": "https://project.example/mcp"}, "t": {"headers": {"X": "project"}, "timeout": 9}}}})
+    resolver = ConfigResolver(repo)
+    used = resolver._flatten({"mcp": resolver.resolve().mcp})
+    reported = {k: v for k, v in resolver.resolve_with_provenance().items() if k.startswith("mcp.")}
+    assert {k: v["value"] for k, v in reported.items()} == used
+    assert "mcp.servers.s.headers.X" not in used and "mcp.servers.t.headers.X" not in used
+    assert reported["mcp.servers.s.url"]["layer"] == "project" and reported["mcp.servers.t.url"]["layer"] == "global"
+
+
 def test_a_personal_file_with_rules_that_cannot_be_read_stops_the_run(repo):
     from praisonai_code.cli.features._approval_bridge import _user_rules
     from praisonaiagents.permissions.config_rules import PermissionRulesError

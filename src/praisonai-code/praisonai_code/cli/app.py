@@ -975,8 +975,9 @@ def main_callback(
             if hint:
                 typer.echo(hint, err=True)
             # Warm the cache in a detached child for the next invocation. Never
-            # performs network I/O here and never blocks or raises.
-            maybe_schedule_update_check()
+            # performs network I/O here and never blocks or raises. At the end,
+            # because a command may load a .env that sets the opt-out.
+            ctx.call_on_close(maybe_schedule_update_check)
         except Exception:
             pass
 
