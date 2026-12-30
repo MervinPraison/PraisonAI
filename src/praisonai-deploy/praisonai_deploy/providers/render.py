@@ -20,7 +20,7 @@ class RenderProvider(BaseProvider):
     """Deploy to Render via render CLI (when available)."""
 
     def doctor(self) -> DoctorReport:
-        checks = [_check_cli("render", ["--version"])]
+        checks = [_check_cli("render", ["--version"], "https://render.com/docs/cli")]
         return DoctorReport(checks=checks)
 
     def plan(self) -> Dict[str, Any]:
