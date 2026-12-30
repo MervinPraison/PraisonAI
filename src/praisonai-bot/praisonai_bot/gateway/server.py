@@ -13223,11 +13223,8 @@ class WebSocketGateway:
                 bot._on_inbound = lambda: self._record_channel_inbound(channel_name)
             return
 
-        @bot.on_message
-        async def _routed_message_handler(message):
-            if not message.sender:
-                return
-            gateway._record_channel_inbound(channel_name)
+        def _facts_of(message):
+            """The routing context of a message, and the facts its route is chosen by."""
             # Determine routing context from channel type
             ch_type = message.channel.channel_type if message.channel else ""
             is_dm = ch_type in ("dm", "private")
@@ -13263,7 +13260,9 @@ class WebSocketGateway:
                     channel_meta.get("parent_channel_id")
                     or channel_meta.get("parent_id")
                 )
-            facts = gateway._build_route_facts(
+            if thread_id is not None and gateway._is_telegram_bot(bot):
+                parent_channel_id = channel_id  # a forum topic lives in its chat
+            return routing_ctx, gateway._build_route_facts(
                 routing_ctx,
                 peer=peer,
                 roles=roles,
@@ -13273,6 +13272,18 @@ class WebSocketGateway:
                 guild_id=guild_id,
                 parent_channel_id=parent_channel_id,
             )
+
+        # Commands run before the handler below, and need the profile too.
+        (getattr(bot, "_adapter", None) or bot)._profile_of = lambda message: gateway._resolve_profile_for_message(
+            channel_name, facts=_facts_of(message)[1]
+        )
+
+        @bot.on_message
+        async def _routed_message_handler(message):
+            if not message.sender:
+                return
+            gateway._record_channel_inbound(channel_name)
+            routing_ctx, facts = _facts_of(message)
             agent = gateway._resolve_agent_for_message(
                 channel_name, routing_ctx, facts=facts
             )
@@ -13613,6 +13624,8 @@ class WebSocketGateway:
                         streamer = DraftStreamer(
                             bot, str(chat_id), stream_config,
                             rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
+                            reply_to=update.message.message_id,
+                            thread_id=send_message.keywords.get("thread_id", ""),
                         )
                         try:
                             await streamer.start()

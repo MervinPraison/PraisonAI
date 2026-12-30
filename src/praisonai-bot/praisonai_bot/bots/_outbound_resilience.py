@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, AsyncContextManager, Awaitable, Callable, Optional, Sequence
 
-from ._resilience import BackoffPolicy, deliver_with_retry
+from ._resilience import BackoffPolicy, deliver_with_retry, stored_parts
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,10 @@ class OutboundResilienceMixin:
 
     # Subclasses set this so DLQ entries / logs carry the right platform name.
     _outbound_platform: str = ""
+
+    def _outbound_account(self) -> str:
+        """Names the bot account in a store that several bots of the platform share."""
+        return ""
 
     def _ensure_outbound_resilience(self) -> None:
         """Build backoff policy + optional DLQ once, from ``self.config``.
@@ -111,7 +115,7 @@ class OutboundResilienceMixin:
             try:
                 from ._dlq import OutboundDLQ
 
-                self._outbound_dlq = OutboundDLQ(path=dlq_path)
+                self._outbound_dlq = OutboundDLQ(path=dlq_path, account=self._outbound_account())
                 logger.info(
                     "[%s] Outbound DLQ initialized at %s",
                     self._outbound_platform or "bot",
@@ -145,6 +149,16 @@ class OutboundResilienceMixin:
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("Could not resolve default outbound DLQ path: %s", e)
             return None
+
+    def stored_parts(
+        self, parts: Sequence[str], *, channel_id: str, thread_id: str = "", reply_to: str = "",
+    ) -> AsyncContextManager[Callable[[], Awaitable[None]]]:
+        """Store all parts of a reply before the first send, see ``_resilience.stored_parts``."""
+        self._ensure_outbound_resilience()
+        return stored_parts(
+            self._outbound_dlq, self._outbound_platform, parts,
+            channel_id=channel_id, thread_id=thread_id, reply_to=reply_to,
+        )
 
     async def deliver_outbound(
         self,

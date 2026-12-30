@@ -17,7 +17,7 @@ try:
     from glide_sync import (
         TextField, NumericField, VectorField, VectorFieldAttributesHnsw,
         VectorAlgorithm, DistanceMetricType, VectorType,
-        FtCreateOptions, DataType, FtSearchOptions, ReturnField,
+        FtCreateOptions, DataType, FtSearchLimit, FtSearchOptions, ReturnField,
     )
     from glide_sync import Batch
 except ImportError:
@@ -25,7 +25,7 @@ except ImportError:
     Batch = None
     TextField = NumericField = VectorField = VectorFieldAttributesHnsw = None
     VectorAlgorithm = DistanceMetricType = VectorType = None
-    FtCreateOptions = DataType = FtSearchOptions = ReturnField = None
+    FtCreateOptions = DataType = FtSearchLimit = FtSearchOptions = ReturnField = None
 
 
 _SEARCH_SPECIAL_RE = re.compile(r'([,.<>{}\[\]"\'\\:;!@#$%^&*()\-+=~?/| \t])')
@@ -250,6 +250,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     ReturnField("score"),
                 ],
                 params={"vec": packed},
+                limit=FtSearchLimit(0, limit),  # without this Valkey returns ten rows at most
             )
             raw = ft.search(client, index_name, query, options)
         except Exception as e:
