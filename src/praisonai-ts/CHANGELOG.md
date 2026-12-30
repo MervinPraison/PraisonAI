@@ -53,6 +53,9 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- `switchModel()` on an agent with a `baseURL` of its own keeps the server when the new name has no provider in it,
+  also before the first turn, and with names such as `mistralai/Mistral-Small`. A name that begins with a provider,
+  such as `anthropic/claude-opus-5`, goes to that provider as before.
 - `createMCPSecurity({ apiKeys })` with a list that has no key in it, such as `[process.env.MCP_KEY ?? '']` without the
   variable, refuses every request and says so in a warning. For a server without keys, leave `apiKeys` out.
 - `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
