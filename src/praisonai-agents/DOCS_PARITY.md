@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 618 |
 | ✅ Files | 2 | 7 | 2936 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 118 | 45392 |
+| ✅ Gateway | 7 | 118 | 45524 |
 | ✅ Guardrails | 5 | 5 | 2805 |
 | ✅ Handoffs | 11 | 6 | 2724 |
 | ✅ Hooks | 2 | 9 | 5557 |
@@ -56,7 +56,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ OCR | 2 | 1 | 255 |
 | ✅ Observability | 2 | 24 | 2980 |
 | ✅ Optimizer | 1 | 2 | 821 |
-| ✅ Output | 3 | 6 | 1611 |
+| ✅ Output | 3 | 6 | 1666 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
 | ✅ Planning | 6 | 7 | 2079 |
 | ✅ Plugins | 8 | 10 | 5757 |

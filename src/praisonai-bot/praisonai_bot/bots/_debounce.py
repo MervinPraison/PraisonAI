@@ -271,6 +271,12 @@ class _Place:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.leave()
+
+    def leave(self) -> None:
+        """Let the next one in. Only the first call counts."""
+        if self.left.done():
+            return
         # One that leaves early does not let the next one past those before it.
         if self._before is None or self._before.done():
             self.left.set_result(None)

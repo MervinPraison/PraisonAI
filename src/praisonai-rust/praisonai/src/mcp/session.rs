@@ -25,6 +25,10 @@ const MAX_PAGES: usize = 1000;
 /// servers never answer a method that they do not know. Being too early is no
 /// problem: `initialize` then goes out as well, and the question stays open.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the question stays open once `initialize` has failed. A server that
+/// was just woken up over HTTP needs time; one that never answers must not hide
+/// its reason for refusing `initialize` until the request times out.
+const LATE_ANSWER: Duration = Duration::from_secs(5);
 
 /// An error that only a server of the stateless revision sends: the client does
 /// not have a capability that the request needs.
@@ -265,17 +269,19 @@ impl Session {
             Ok(answer) => answer,
             // An older server that ignores the question, or any server that is
             // slow. The first takes `initialize`. A new one may refuse it, and
-            // its answer to the question counts whenever it comes.
+            // its answer to the question still counts.
             Err(_) => tokio::select! {
                 biased;
                 answer = &mut discover => answer,
                 opened = &mut initialize => match opened {
                     Ok(capabilities) => return Ok((false, capabilities)),
                     Err(error) => {
-                        return match discovered(discover.await)? {
-                            Some(capabilities) => Ok((true, capabilities)),
-                            None => Err(error),
-                        }
+                        let late = tokio::time::timeout(LATE_ANSWER, discover).await;
+                        return match late.map(discovered) {
+                            Ok(Ok(Some(capabilities))) => Ok((true, capabilities)),
+                            Ok(Err(refused)) => Err(refused),
+                            Ok(Ok(None)) | Err(_) => Err(error),
+                        };
                     }
                 },
             },
@@ -326,10 +332,15 @@ impl Session {
             // list says which, and nobody may have read it yet. The server has
             // refused the call, so it can be sent again.
             Err(CallError {
+                error,
                 reported: Some(reported),
                 ..
             }) if reported.code == HEADER_MISMATCH => {
-                self.list::<Value>("tools").await?;
+                let tools = self.list::<Value>("tools").await;
+                tools.map_err(|mut failure| {
+                    failure.error = failure.error.with_context(error.to_string());
+                    failure
+                })?;
                 self.send(method, params).await
             }
             answer => answer,

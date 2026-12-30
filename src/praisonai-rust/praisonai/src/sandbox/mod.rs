@@ -9,8 +9,8 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::sandbox::{ResourceLimits, SandboxResult, SandboxStatus};
+//! ```rust
+//! use praisonai::sandbox::ResourceLimits;
 //!
 //! let limits = ResourceLimits::minimal();
 //! println!("Memory limit: {} MB", limits.memory_mb);
@@ -25,21 +25,16 @@ use crate::error::Result;
 use crate::values::{current_timestamp, to_map};
 
 /// Status of a sandbox execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxStatus {
+    #[default]
     Pending,
     Running,
     Completed,
     Failed,
     Timeout,
     Killed,
-}
-
-impl Default for SandboxStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
 }
 
 impl std::fmt::Display for SandboxStatus {

@@ -10,13 +10,30 @@ from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
+from typer.core import TyperGroup
 
 from ..output.console import get_output_controller, OutputMode
 from ..state.identifiers import get_current_context
 from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
-app = typer.Typer(help="Run agents")
+_JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+
+
+class _RunGroup(TyperGroup):
+    """``praisonai run submit|status|result|cancel|list|stream`` manage jobs on a
+    jobs server. Every other argument is a prompt or a file for ``run_main``."""
+
+    def parse_args(self, ctx, args):
+        if args and args[0] in _JOB_COMMANDS:
+            from ..features.jobs import handle_run_command
+
+            handle_run_command(list(args))
+            ctx.exit(0)
+        return super().parse_args(ctx, args)
+
+
+app = typer.Typer(help="Run agents", cls=_RunGroup)
 
 
 _FRAMEWORK_HELP = "Framework: praisonai, crewai, autogen"
@@ -589,7 +606,47 @@ def _wire_run_agent_config(
     )
 
 
-def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str], output_mode: Optional[str] = None) -> Optional[dict]:
+def _line_of(text: str, entry: Any) -> str:
+    """``", line N"`` for the first place in the YAML or JSON *text* that holds *entry*, else nothing."""
+    import yaml
+
+    try:
+        nodes = [yaml.compose(text)]
+    except yaml.YAMLError:
+        return ""
+    seen = set()
+    while nodes:
+        node = nodes.pop(0)
+        if id(node) in seen:  # a YAML alias may lead back to a node around it
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.ScalarNode):
+            if node.value == str(entry):
+                return f", line {node.start_mark.line + 1}"
+        elif node is not None:
+            nodes[:0] = [part for item in node.value for part in (item if isinstance(item, tuple) else (item,))]
+    return ""
+
+
+def _read_permissions_file(path: str) -> dict:
+    """The rules of a ``--permissions`` file (YAML or JSON). One that cannot be read ends the command."""
+    import json
+    import yaml
+
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    text = ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        return read_permission_rules(json.loads(text) if path.endswith(".json") else yaml.safe_load(text))
+    except PermissionRulesError as e:
+        raise typer.BadParameter(f"--permissions {path}{_line_of(text, e.entry)}: {e}") from e
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        raise typer.BadParameter(f"--permissions {path} cannot be read: {e}") from e
+
+
+def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
     """Parse permission flags into a config dict.
     
     Args:
@@ -597,40 +654,18 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
         deny: Pattern to deny
         permissions_file: Path to permissions file (YAML or JSON)
         default: Default action (allow/deny/ask)
-        output_mode: The command's ``--output`` value. Warnings go to stderr
-            when it, or the global mode, reserves stdout for JSON.
         
     Returns:
         Dict mapping patterns to actions, or None if no permissions specified
+
+    Raises:
+        typer.BadParameter: for a file or an action that cannot be read, so that
+            nothing runs without the rules the user asked for
     """
     if not any([allow, deny, permissions_file, default]):
         return None
     
-    import json
-    import yaml
-    
-    config = {}
-    
-    # Load from file if provided
-    if permissions_file:
-        try:
-            with open(permissions_file, 'r') as f:
-                if permissions_file.endswith('.json'):
-                    file_config = json.load(f)
-                else:
-                    file_config = yaml.safe_load(f)
-                if isinstance(file_config, dict):
-                    config.update(file_config)
-                elif file_config is not None:
-                    raise ValueError("it must map patterns to allow, deny or ask")
-        except (IOError, ValueError, yaml.YAMLError) as e:
-            from ..output.console import get_output_controller
-            output = get_output_controller()
-            message = f"Failed to load permissions file: {e}"
-            if output.is_json_mode or (output_mode in ("json", "stream-json") and not output.is_quiet):
-                typer.echo(f"WARNING: {message}", err=True)
-            else:
-                output.print_warning(message)
+    config = _read_permissions_file(permissions_file) if permissions_file else {}
     
     # Add CLI patterns (override file config)
     if allow:
@@ -639,6 +674,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
     if deny:
         for pattern in deny:
             config[pattern] = "deny"
+    if "*" in config:
+        config["*"] = config.pop("*")  # the file's default comes after the flags
     
     # Add default pattern if specified
     if default:
@@ -954,13 +991,6 @@ _RULE_ACTIONS = ("allow", "deny", "ask")
 
 
 @lru_cache(maxsize=None)  # a command reads its config several times
-def _warn_ignored_rule(pattern: str, action: str) -> None:
-    logging.getLogger(__name__).warning(
-        "Ignoring the permission rule for %r in the config: the action must be allow, deny or ask, got %s.",
-        pattern, action)
-
-
-@lru_cache(maxsize=None)
 def _warn_unread_field(pattern: str, field: str, ignored: bool) -> None:
     logging.getLogger(__name__).warning(
         "%s the permission rule for %r in the config: '%s' is not supported there.",
@@ -976,53 +1006,64 @@ def _warn_policy_first(pattern: str) -> None:
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
-    Supports both the rule-list form::
+    Reads the forms of ``praisonaiagents.permissions.config_rules``, as the
+    ``--permissions`` file does. A rule here is only a pattern and an action.
 
-        permissions:
-          default: ask
-          rules:
-            - { pattern: "bash:git *", action: allow }
-
-    and a flat ``pattern: action`` mapping. Actions may be in any case; a rule with
-    an unknown one is reported and left out. The flat mapping mirrors the format
-    produced by ``_parse_permissions`` (used by ``--allow``/``--deny`` and
-    ``--permissions``), so both paths converge on the same structure.
+    Raises:
+        PermissionRulesError: for a section that cannot be read. It names the file.
     """
-    permissions = getattr(config, "permissions", None) or {}
-    if not isinstance(permissions, dict) or not permissions:
+    permissions = getattr(config, "permissions", None)
+    if permissions is None or permissions in ({}, []):
         return None
 
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    try:
+        if isinstance(permissions, dict) and isinstance(listed := permissions.get("rules"), list):
+            # The lists of the config files are joined: a later file has the last word on a pattern.
+            for entry in listed:
+                read_permission_rules({"rules": [entry]})
+            last = {r["pattern"]: r for r in listed if r.get("enabled", True)}
+            permissions = {**permissions, "rules": list(last.values())}
+        rules = read_permission_rules(permissions)
+    except PermissionRulesError as e:
+        raise _named_after_its_file(e, getattr(config, "sources", None) or []) from None
+
     result: dict = {}
-
-    def add(pattern, value) -> None:
-        action = value.strip().lower() if isinstance(value, str) else value
-        if action in _RULE_ACTIONS:
-            result[pattern] = action
-        elif value is not None:
-            _warn_ignored_rule(str(pattern), repr(value))
-
-    rules = permissions.get("rules")
-    if isinstance(rules, list):
-        for rule in rules:
-            if not (isinstance(rule, dict) and rule.get("pattern") and rule.get("enabled", True)):
+    for pattern, rule in rules.items():
+        if isinstance(rule, dict):
+            if not rule.get("enabled", True):
                 continue
-            # A rule here is only pattern and action: an allow meant for one agent is not one for all.
-            allows = str(rule.get("action")).strip().lower() == "allow"
+            action = str(rule.get("action", "ask")).strip().lower()
+            # An allow meant for one agent is not one for all.
+            allows = action == "allow"
             narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
             if narrowed:
-                _warn_unread_field(str(rule["pattern"]), narrowed, allows)
-            if not (narrowed and allows):  # a deny or ask still stops what its text names
-                add(rule["pattern"], rule.get("action"))
-
-    # Allow a flat pattern->action mapping alongside the structured form.
-    for key, value in permissions.items():
-        if key not in ("rules", "default"):
-            add(key, value)
-
-    if "*" not in result:  # last: the first matching rule decides
-        add("*", permissions.get("default"))
-
+                _warn_unread_field(pattern, narrowed, allows)
+                if allows:
+                    continue  # a deny or ask still stops what its text names
+            rule = action
+        result[pattern] = rule
     return result or None
+
+
+def _named_after_its_file(error: ValueError, sources: List[str]) -> ValueError:
+    """*error* with the config file and line it comes from, if one of the *sources* has it too."""
+    import yaml
+
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    for source in reversed(sources):
+        path, text = source.partition(":")[2], ""
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            read_permission_rules((yaml.safe_load(text) or {}).get("permissions"))
+        except PermissionRulesError as e:
+            return PermissionRulesError(f"{path}{_line_of(text, e.entry)}: {e}", e.entry)
+        except Exception:  # noqa: BLE001 -- not a file, or another one is at fault
+            continue
+    return error
 
 
 def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
@@ -1889,12 +1930,12 @@ def run_main(
         ctx.with_resource(_events_only_on_stdout(output, use_stream_mode=bool(agent)))
 
     # Config and flag permission rules hold on every branch below.
-    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions, check_user_permissions
     flag_rules = _parse_permissions(
         allow, deny, permissions, permission_default,
-        output_mode="stream-json" if stream_approval else output_mode,
     )
     apply_user_permissions(flag_rules, ctx)
+    check_user_permissions()
     # The key of a project's .env counts for the checks below.
     from praisonai_code.cli.legacy.env_security import load_env_after_rules
     load_env_after_rules()
@@ -2686,7 +2727,10 @@ def _print_effective_config(output, output_mode: Optional[str], target, **option
     """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
     from ..configuration.effective import resolve_effective_config
 
-    report = resolve_effective_config(target, output_mode=output_mode, **options)
+    try:
+        report = resolve_effective_config(target, **options)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if output_mode == "json" or output.is_json_mode:
         import json
 

@@ -111,6 +111,7 @@ issue_details.json
 # Rust / Cargo
 target/
 Cargo.lock
+!src/praisonai-rust/Cargo.lock
 **/*.rs.bk
 *.pdb
 .windsurf

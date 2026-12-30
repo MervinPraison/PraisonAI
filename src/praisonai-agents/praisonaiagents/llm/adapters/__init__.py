@@ -239,6 +239,26 @@ def _recover_tool_call_tags(response_text: str, tools: List[Dict[str, Any]]) -> 
     return calls or None
 
 
+def _text_without_tool_calls(text: str) -> str:
+    """What ``text`` says besides the tool calls that were recovered from it."""
+    try:
+        json.loads(text)
+        return ""  # the whole text is the call
+    except json.JSONDecodeError:
+        pass
+    scan_text = _mask_protected_ranges(text)
+    spans = [m.span() for tag in (_TOOL_CALL_TAG_RE, _BRACKET_TAG_RE, _FUNCTION_TAG_RE)
+             for m in tag.finditer(scan_text)]
+    spans += [(m.start(), _json_object_at(scan_text, m.end())[1]) for tag in (_PYTHON_TAG_RE, _REACT_RE)
+              for m in tag.finditer(scan_text)]
+    kept, position = [], 0
+    for start, end in sorted(spans):
+        if start >= position:
+            kept.append(text[position:start])
+            position = end
+    return "".join([*kept, text[position:]]).strip()
+
+
 def _recover_json_tool_calls(response_text: str, tools: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
     """Salvage a tool call a local model emitted as text instead of natively.
 

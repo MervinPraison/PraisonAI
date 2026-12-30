@@ -83,3 +83,25 @@ def test_known_task_fields_do_not_warn():
     result = _validator().validate_config(config, strict=True)
     assert result.valid, result.errors
     assert result.warnings == []
+
+
+def test_workflow_task_fields_are_known_only_in_a_workflow():
+    fields = {
+        "action": "d", "guardrail": "short", "max_retries": 2,
+        "on_error": "continue", "retry_delay": 1, "skip_on_failure": False,
+    }
+    task = {"description": "d", **fields}
+    under_a_role = {"roles": {"researcher": _agent({"t1": task})}}
+    as_a_list = {"roles": {"researcher": _agent({})}, "tasks": [{"agent": "researcher", **task}]}
+    for config in (under_a_role, as_a_list):
+        workflow = {"process": "workflow", "workflow": {"planning": False}, **config}
+        result = _validator().validate_config(workflow, strict=True)
+        assert result.valid, result.errors
+
+        # A team does not run the guardrail, so the author must hear about it.
+        # Neither does a workflow with steps of its own.
+        steps = [{"agent": "researcher", "action": "go"}]
+        for other in (config, {**workflow, "steps": steps}):
+            ignored = _validator().validate_config(other, strict=True)
+            assert not ignored.valid
+            assert any("'guardrail'" in error for error in ignored.errors)

@@ -635,3 +635,83 @@ def test_files_with_credentials_are_private(start, tmp_path):
             assert runner.invoke(app, ["config", "--secret-key", key]).exit_code == 0
             assert _mode(config) == 0o600 and key in config.read_text()
             config.chmod(0o644)
+
+
+# -----------------------------------------------------------------------------
+# The first password of a local instance
+# -----------------------------------------------------------------------------
+
+def _start(data_dir, *options):
+    """Start without Docker; return the output and the password in the ``.env`` file."""
+    (data_dir / "langfuse").mkdir(parents=True, exist_ok=True)
+    with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=MagicMock(stdout="")), \
+            patch("requests.get", return_value=MagicMock(status_code=200)):
+        result = runner.invoke(app, ["--data-dir", str(data_dir), *options], env={"COLUMNS": "300"})
+    assert result.exit_code == 0, result.output
+    lines = (data_dir / "langfuse" / ".env").read_text().splitlines()
+    return result.output, next(l.split("=", 1)[1] for l in lines if l.startswith("LANGFUSE_INIT_USER_PASSWORD="))
+
+
+def test_each_new_instance_gets_its_own_password(tmp_path):
+    shown, first = _start(tmp_path / "a")
+    _, second = _start(tmp_path / "b")
+    assert first != second and min(len(first), len(second)) >= 20
+    assert shown.count(first) == 1
+
+
+def test_a_later_start_keeps_the_password_and_does_not_show_it(tmp_path):
+    _, first = _start(tmp_path)
+    shown, again = _start(tmp_path)
+    assert again == first and first not in shown
+
+
+def test_a_given_password_is_kept_and_not_shown(tmp_path):
+    given = "-".join(["my", "own", "words"])
+    shown, saved = _start(tmp_path, "--password", given)
+    assert saved == given and saved not in shown
+    shown, again = _start(tmp_path, "--password", "another-one")
+    assert again == given and "--password is not used" in shown
+
+
+
+def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    env = tmp_path / "langfuse" / ".env"
+    env.write_text("LANGFUSE_INIT_ORG_ID=o\nLANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    shown, saved = _start(tmp_path)
+    assert saved == "admin12345" and "Change it" in shown
+    assert "LANGFUSE_INIT_ORG_ID=o" in env.read_text().splitlines()
+
+
+@pytest.mark.parametrize("empty", ["", "LANGFUSE_INIT_ORG_ID=\n"])
+def test_the_login_is_created_with_an_organisation(tmp_path, empty):
+    # An older file has no organisation id, so Langfuse never created the login it names.
+    (tmp_path / "langfuse").mkdir()
+    env = tmp_path / "langfuse" / ".env"
+    env.write_text(empty + "LANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    shown, saved = _start(tmp_path)
+    assert "LANGFUSE_INIT_ORG_ID=default-org" in env.read_text().splitlines()
+    assert saved != "admin12345" and shown.count(saved) == 1
+    assert "your own password still applies" in shown
+
+
+def test_another_email_gets_a_password_of_its_own(tmp_path):
+    _, first = _start(tmp_path)
+    shown, second = _start(tmp_path, "--email", "new@example.com")
+    assert second != first and shown.count(second) == 1
+    env = (tmp_path / "langfuse" / ".env").read_text().splitlines()
+    assert "LANGFUSE_INIT_USER_EMAIL=new@example.com" in env
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--email", "third@example.com", "--password", given)[1] == given
+    assert _start(tmp_path)[1] == given  # a later start keeps both
+    assert "LANGFUSE_INIT_USER_EMAIL=third@example.com" in (tmp_path / "langfuse" / ".env").read_text().splitlines()
+
+
+def test_a_given_password_counts_while_there_is_no_login(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    saved = "-".join(["from", "the", "file"])
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--password", given)[1] == given
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    assert _start(tmp_path)[1] == saved

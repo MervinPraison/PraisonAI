@@ -29,7 +29,7 @@ import base64
 import logging
 import os
 import time
-from dataclasses import replace
+from copy import copy
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 from urllib.parse import quote
 
@@ -131,7 +131,8 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
         # DM allowlist: ``allowed_users`` adds to the config's own list.
         listed = self.config.allowed_users or []
         if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
-            self.config = replace(self.config, allowed_users=[*listed, *more])
+            self.config = copy(self.config)  # keeps settings that are no BotConfig field
+            self.config.allowed_users = [*listed, *more]
         warn_if_nobody_matches(self.config.allowed_users or [], "signal")
         # Sender -> every id of that account, so a config reload can judge its runs.
         self._sender_ids: Dict[str, List[str]] = {}

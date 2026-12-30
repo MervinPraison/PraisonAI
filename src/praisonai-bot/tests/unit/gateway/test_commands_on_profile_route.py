@@ -49,7 +49,7 @@ class _Bot(MessageHookMixin):
     async def receive(self, text, chat):
         message = BotMessage(content=text, sender=BotUser(user_id="7"),
                              channel=BotChannel(channel_id=chat, channel_type="channel"))
-        if self.fire_message_received(message)["drop"]:
+        if (await self.afire_message_received(message))["drop"]:
             return
         if text == "/new":
             self.sessions.reset("7", chat_id=chat)
@@ -91,6 +91,25 @@ def test_new_clears_only_the_history_of_the_profile(session_attribute):
          ("/new", "C-acme"),
          ("four", "C-acme"), ("five", "C-globex"), ("six", "C-none"))
     assert agent.seen[3:] == [[], ["two", "answer"], ["three", "answer"]]
+
+
+def test_new_finds_the_profile_when_a_hook_runs_on_a_thread():
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunner
+
+    bot = _Bot()
+    agent = _connect(bot)
+    registry, threads = HookRegistry(), set()
+
+    def hook(event):
+        threads.add(threading.current_thread())
+        return HookResult.allow()
+
+    registry.register_function(HookEvent.MESSAGE_RECEIVED, hook, name="hook")
+    agent._hook_runner = HookRunner(registry)
+    bot.set_agent(agent)
+    _run(bot, ("one", "C-acme"), ("two", "C-none"), ("/new", "C-acme"), ("three", "C-acme"), ("four", "C-none"))
+    assert threading.main_thread() not in threads and threads
+    assert agent.seen[2:] == [[], ["two", "answer"]]
 
 
 def test_new_without_a_profile_leaves_the_profiles_alone():

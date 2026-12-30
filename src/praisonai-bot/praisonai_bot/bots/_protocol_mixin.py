@@ -540,7 +540,9 @@ class MessageHookMixin:
         from ._debounce import should_debounce_inbound
         from ._session import clear_routed_turn
 
-        clear_routed_turn()  # here too: the hooks run in a copy of the context
+        # Here too: the hooks run in a copy of the context.
+        clear_routed_turn()
+        self._use_profile_of(message)
         album_id = getattr(message, "_inbound_media_group_id", None)
         if album_id is None:
             debouncer = getattr(self, "_debouncer", None)
@@ -767,6 +769,17 @@ class MessageHookMixin:
             if getattr(handler, "resolves_route", False):
                 await handler(message)
 
+    def _use_profile_of(self, message: Any) -> None:
+        """Act on the history that a gateway route gives to the chat of ``message``.
+
+        It is chosen as soon as the message arrives, because a command such as
+        /new must act on that history too.
+        """
+        profile_of = getattr(self, "_profile_of", None)
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        if profile_of is not None and session is not None:
+            session.use_profile(profile_of(message))
+
     def fire_message_received(self, message: Any) -> Dict[str, Any]:
         """Fire MESSAGE_RECEIVED hook when an incoming message arrives.
 
@@ -826,12 +839,7 @@ class MessageHookMixin:
             logger.debug("Message dropped: sender is on the channel blocklist")
             result["drop"] = True
             return result
-        # In a gateway a route can give its chats a history of their own. It is
-        # chosen here, because a command such as /new must act on that history.
-        profile_of = getattr(self, "_profile_of", None)
-        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
-        if profile_of is not None and session is not None:
-            session.use_profile(profile_of(message))
+        self._use_profile_of(message)
         if username := getattr(author, 'username', None):
             # Sender -> username, so a config reload can judge runs by ``@name`` entries.
             self.__dict__.setdefault('_usernames', {})[str(author.user_id)] = username

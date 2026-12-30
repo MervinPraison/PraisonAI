@@ -39,7 +39,7 @@ use praisonai::{
     // Config
     get_config,
     // UI Protocols
-    A2A, AGUI, AGUIEvent, AGUIEventType,
+    A2A, AGUI, AGUIEvent,
 };
 
 fn main() {
@@ -341,9 +341,9 @@ fn main() {
         "Adding more context would help",
         "The answer is 42, which is the answer to life, the universe, and everything"
     );
-    if improved.was_modified && improved.improved.is_some() {
+    if let (true, Some(text)) = (improved.was_modified, &improved.improved) {
         println!("  ✅ ReflectionOutput::with_improvement()");
-        println!("     - Improved: {}", improved.improved.as_ref().unwrap());
+        println!("     - Improved: {text}");
         passed += 1;
     } else {
         println!("  ❌ ReflectionOutput::with_improvement(): Failed");

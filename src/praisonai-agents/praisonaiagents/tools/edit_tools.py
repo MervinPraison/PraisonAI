@@ -13,6 +13,7 @@ import difflib
 from typing import List, Optional, Tuple
 from ..approval import require_approval
 from . import _file_locks
+from .file_tools import FileTools
 from .path_safety import is_within_root, may_read
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,9 @@ class EditTools:
         self._post_edit_format = fmt_mode
         self._formatters = formatters or {}
     
+    # The access mode of a workspace means the same here as for the file tools.
+    _require_workspace_access = FileTools._require_workspace_access
+
     def _validate_path(self, filepath: str) -> str:
         """Validate and resolve a file path within workspace constraints.
 
@@ -898,6 +902,7 @@ class EditTools:
             Success message with diff or error description
         """
         try:
+            self._require_workspace_access(write=True)
             safe_path = self._validate_path(filepath)
             
             if not os.path.exists(safe_path):
@@ -1163,6 +1168,7 @@ class EditTools:
         import contextlib
 
         try:
+            self._require_workspace_access(write=True)
             try:
                 ops = self._parse_patch(patch)
             except ValueError as e:
@@ -1530,6 +1536,7 @@ class EditTools:
             Tuple of (content, hash) where hash can be used for staleness checking
         """
         try:
+            self._require_workspace_access(write=False)
             safe_path = self._validate_path(filepath)
             
             if not os.path.exists(safe_path):
@@ -1580,6 +1587,7 @@ class EditTools:
         from pathlib import Path
         
         try:
+            self._require_workspace_access(write=False)
             safe_dir = self._validate_path(directory)
             
             if not os.path.exists(safe_dir):

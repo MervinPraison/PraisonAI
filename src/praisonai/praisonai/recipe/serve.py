@@ -55,10 +55,15 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     Load configuration from file.
     
     Precedence: CLI flags > env vars > config file > defaults
+    
+    Raises ``FileNotFoundError`` for a missing file: without it the server would
+    start without the authentication and limits written there.
     """
     config = {}
     
-    if config_path and os.path.exists(config_path):
+    if config_path and not os.path.isfile(config_path):
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    if config_path:
         try:
             import yaml
             with open(config_path) as f:

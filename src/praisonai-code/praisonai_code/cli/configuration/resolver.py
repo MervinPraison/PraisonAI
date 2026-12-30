@@ -436,7 +436,7 @@ class ResolvedConfig:
             quiet=output_data.get("quiet", False),
             telemetry=data.get("telemetry", True),
             mcp=mcp_data if isinstance(mcp_data := data.get("mcp"), dict) else {},
-            permissions=perm_data if isinstance(perm_data := data.get("permissions"), dict) else {},
+            permissions={} if (rules := data.get("permissions")) is None else rules,  # any type: a wrong one is reported when the rules are read
             model_allowlist=allow if isinstance(allow := data.get("model_allowlist"), list) else [],
             plugins=plugins_data if isinstance(plugins_data := data.get("plugins"), dict) else {},
             sources=data.get("sources", []),
@@ -453,8 +453,14 @@ def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str
     from ..commands.run import _permissions_from_config
 
     strength = {"ask": 1, "deny": 2}
-    rules = _permissions_from_config(ResolvedConfig(permissions=user)) or {}
-    for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=merged)) or {}).items():
+    read = []
+    for permissions in (user, merged):
+        try:
+            read.append(_permissions_from_config(ResolvedConfig(permissions=permissions)) or {})
+        except ValueError:
+            return permissions  # it goes on as written, so whoever needs the rules gets the error
+    rules, added = read
+    for pattern, action in added.items():
         if pattern not in rules or strength.get(action, 0) > strength.get(rules[pattern], 0):
             rules[pattern] = action
     return rules
@@ -497,6 +503,7 @@ class ConfigResolver:
         self._cache: Optional[ResolvedConfig] = None
         self._managed_fetch_failed = False  # the last fetch served no data or the last good copy
         self.unread: Dict[str, str] = {}  # config files left out because they could not be read: why
+        self.opened: List[str] = []  # the config files and variables this resolver looked into
 
     def _validate(self, data: Dict[str, Any], source: Optional[str] = None) -> None:
         """Validate a loaded config dict; warn (or raise in strict mode)."""
@@ -616,6 +623,7 @@ class ConfigResolver:
         so the blob composes with the same conventions as an on-disk file.
         Returns ``None`` when the blob is empty or does not parse to a mapping.
         """
+        self.opened.append(CONFIG_CONTENT_ENV)
         try:
             data = yaml.safe_load(raw)
         except yaml.YAMLError as e:
@@ -1188,6 +1196,7 @@ class ConfigResolver:
         directory containing this config file. A ``project`` file loses its
         trust keys before interpolation, so it cannot grant itself trust.
         """
+        self.opened.append(str(path))
         try:
             content = path.read_text(encoding="utf-8")
 

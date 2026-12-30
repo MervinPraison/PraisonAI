@@ -56,6 +56,8 @@ What changed in each release of the `praisonai` npm package.
   Passwords and keys in the message of a failed tool are shown as `[REDACTED]`, to the model and in the log.
 - A failed request of the AI SDK is logged without the conversation: `requestBodyValues`, `responseBody` and
   `responseHeaders` of such an error can be read by name, and are not printed.
+- `createMCPSecurity({ apiKeys })` with a list that has no key in it, such as `[process.env.MCP_KEY ?? '']` without the
+  variable, refuses every request and says so in a warning. For a server without keys, leave `apiKeys` out.
 - `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
   through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
   pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.

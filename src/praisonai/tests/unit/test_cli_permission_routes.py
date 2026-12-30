@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import sys
 import types
 
@@ -151,15 +152,6 @@ def test_a_config_that_cannot_be_loaded_is_reported_once(built, files, monkeypat
     assert caplog.text.count("No permission rules read") == 1
 
 
-@pytest.mark.parametrize("target", ["go", "agents.yaml"])
-def test_an_invalid_rule_is_reported_once(built, files, monkeypatch, caplog, target):
-    monkeypatch.setattr("praisonaiagents.permissions.manager._reported", set())
-    (files / "work/bad.yaml").write_text('"bash:*": nope\n')
-    result = _invoke(monkeypatch, ["run", "--permissions", "bad.yaml", target])
-    assert built, result.output
-    assert caplog.text.count("Skipping invalid permission rule") == 1
-
-
 def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, monkeypatch):
     monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "")
     monkeypatch.delenv("PRAISONAI_CONFIG_CONTENT")  # both, so that it is unset again afterwards
@@ -170,35 +162,32 @@ def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, mon
     assert _all_deny(built), result.output
 
 
-UNREADABLE = "Failed to load permissions file"
-
-
-RUN_TARGETS = [
-    ["go"], ["--profile", "go"], ["--agent", "r", "go"], ["--command", "c", "go"], ["--dry-run", "go"],
-    ["agents.yaml"], ["--profile", "agents.yaml"],
-]
-
-
-@pytest.mark.parametrize("before, after, stream, target", [
-    *(([], [], "stdout", target) for target in RUN_TARGETS),
-    *(([], ["--output", "json"], "stderr", target) for target in RUN_TARGETS),
-    ([], ["--output", "stream-json"], "stderr", ["go"]),
-    ([], ["--approval", "stream"], "stderr", ["go"]),
-    (["--json"], [], "stderr", ["go"]),
-    (["--quiet"], ["--output", "json"], None, ["go"]),
-], ids=lambda value: " ".join(value) if isinstance(value, list) else str(value))
-def test_unreadable_permissions_file_is_reported_once(
-    built, tmp_path, monkeypatch, before, after, stream, target
-):
-    (tmp_path / "work/.praisonai/commands").mkdir()
-    (tmp_path / "work/.praisonai/commands/c.md").write_text("do it")
-    (tmp_path / "work/agents.yaml").write_text(AGENTS)
-    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
-    argv = [*before, "run", *after, "--permissions", "missing.yaml", *target]
-    result = _invoke(monkeypatch, argv)
-    assert built or "--dry-run" in target, result.output
-    assert result.stdout.count(UNREADABLE) == (stream == "stdout"), result.stdout
-    assert result.stderr.count(UNREADABLE) == (stream == "stderr"), result.stderr
+@pytest.mark.parametrize("before, after, target", [
+    *(([], [], target) for target in (
+        ["go"], ["--profile", "go"], ["--agent", "r", "go"], ["--command", "c", "go"], ["--dry-run", "go"],
+        ["agents.yaml"], ["--profile", "agents.yaml"])),
+    ([], ["--output", "json"], ["go"]),
+    ([], ["--output", "json"], ["agents.yaml"]),
+    ([], ["--output", "stream-json"], ["go"]),
+    ([], ["--approval", "stream"], ["go"]),
+    (["--json"], [], ["go"]),
+    (["--quiet"], ["--output", "json"], ["go"]),
+], ids=lambda value: " ".join(value))
+@pytest.mark.parametrize("source", ["missing.yaml", "bad.yaml", "config"])
+def test_rules_that_cannot_be_read_stop_the_run(built, files, monkeypatch, before, after, target, source):
+    (files / "work/.praisonai/commands").mkdir()
+    (files / "work/.praisonai/commands/c.md").write_text("do it")
+    (files / "work/agents.yaml").write_text(AGENTS)
+    (files / "work/.praisonai/agents/r.md").write_text(NAMED)
+    (files / "work/bad.yaml").write_text('"read:*": allow\n"bash:*": nope\n')
+    if source == "config":
+        (files / "home/.praisonai/config.yaml").write_text('permissions:\n  "bash:*": nope\n')
+    else:
+        after = [*after, "--permissions", source]
+    result = _invoke(monkeypatch, [*before, "run", *after, *target])
+    assert result.exit_code == 2 and not built and not result.stdout, result.output
+    shown = " ".join(re.sub("[│╭╮╰╯─]", " ", result.stderr).split())
+    assert ("config.yaml, line 2: " if source == "config" else source) in shown
 
 
 @pytest.mark.parametrize("argv", [
@@ -265,10 +254,10 @@ def test_acp_passes_allow_and_the_default_action(built, acp_calls, monkeypatch, 
 
 
 @ACP_COMMANDS
-def test_acp_reports_an_unreadable_permissions_file_on_stderr(built, acp_calls, monkeypatch, command):
+def test_acp_does_not_start_with_an_unreadable_permissions_file(built, acp_calls, monkeypatch, command):
     result = _invoke(monkeypatch, [*command, "--permissions", "missing.yaml"])
-    assert built and result.stdout == "", result.output
-    assert result.stderr.count(UNREADABLE) == 1
+    assert result.exit_code == 2 and not built and not acp_calls and result.stdout == "", result.output
+    assert "missing.yaml" in result.stderr
 
 
 @ACP_COMMANDS

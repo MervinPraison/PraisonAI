@@ -39,26 +39,20 @@ def _patch_small_model(monkeypatch, small_model):
 
 
 class TestSummarizeFnRouting:
-    @pytest.mark.parametrize(
-        ("small_model", "expected_model"),
-        [("cheap-model", "cheap-model"), (None, "primary-model")],
-        ids=["configured-auxiliary", "primary-fallback"],
-    )
-    def test_summarizer_routes_to_expected_model(self, monkeypatch, small_model, expected_model):
+    @pytest.mark.parametrize("small_model, asked", [("cheap-model", "cheap-model"), (None, "primary-model")])
+    def test_asks_the_small_model_or_the_primary(self, monkeypatch, small_model, asked):
         _patch_small_model(monkeypatch, small_model)
-        agent = Agent(instructions="test", model="primary-model")
-        client = MagicMock(spec=OpenAIClient)
-        client.create_completion.return_value.choices[0].message.content = "summary"
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        agent = Agent(instructions="test", llm="primary-model")
+        models = []
 
-        with patch(
-            "praisonaiagents.agent.agent._get_llm_functions",
-            return_value={"get_openai_client": MagicMock(return_value=client)},
-        ):
-            summarize = agent._create_llm_summarize_fn()
-            assert summarize([{"role": "user", "content": "hello"}]) == "summary"
+        async def complete(_dispatcher=None, **kwargs):
+            models.append(_dispatcher.model if _dispatcher else agent.llm)
+            return "summary"
 
-        client.create_completion.assert_called_once()
-        assert client.create_completion.call_args.kwargs["model"] == expected_model
+        monkeypatch.setattr(agent, "_execute_unified_achat_completion", complete)
+        assert agent._create_llm_summarize_fn()([{"role": "user", "content": "hello"}]) == "summary"
+        assert models == [asked]
 
 
 def _models_judging(agent, guardrail_fn, base_url="http://compatible.example/v1", api="chat"):
