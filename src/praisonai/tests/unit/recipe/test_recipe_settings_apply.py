@@ -89,8 +89,10 @@ def test_defaults_apply_below_the_input(make, executed):
     from praisonai.recipe.bridge import resolve
     assert resolve(path, input_data={"topic": "rain"}, config={"extra": 1}).config == {"tone": "calm", "extra": 1}
     assert resolve(path, input_data="rain", config={"topic": "sun"}).config == {"tone": "calm", "topic": "sun"}
-    path = make("defaults: {input: tea}\n")
+    path = make("defaults: {input: tea}\n", AGENTS + "topic: 'on {{input}}'\n")
     assert resolve(path, input_data="rain").config == {}
+    assert "on rain" in str(resolve(path, input_data="rain").agents_config)
+    assert "on tea" in str(resolve(path).agents_config)
     assert resolve(path).config == {"input": "tea"}
 
 

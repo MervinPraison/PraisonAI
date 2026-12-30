@@ -96,11 +96,13 @@ def resolve(
     options = options or {}
     config = config or {}
     
+    # A run puts its config over the input, so a default may not hide an input value.
+    given = input_data if isinstance(input_data, dict) else {"input": input_data} if input_data else {}
     loader = TemplateLoader(offline=options.get('offline', False))
     
     try:
         # Load template configuration
-        template_config = loader.load(name, config=config, offline=options.get('offline', False))
+        template_config = loader.load(name, config={**given, **config}, offline=options.get('offline', False))
     except Exception as e:
         # Try to find similar recipes for helpful error message
         try:
@@ -130,8 +132,6 @@ def resolve(
     if not session_id:
         session_id = f"session_{uuid.uuid4().hex[:8]}"
     
-    # A run puts its config over the input, so a default may not hide an input value.
-    given = input_data if isinstance(input_data, dict) else {"input": input_data} if input_data else {}
     return ResolvedRecipe(
         name=template_config.name,
         version=template_config.version,
