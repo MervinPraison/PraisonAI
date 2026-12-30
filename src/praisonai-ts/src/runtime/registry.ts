@@ -25,6 +25,7 @@
  * {@link registerRuntime}.
  */
 
+import type { StopReason } from '../agent/simple';
 import { connectionOf } from '../llm/openaiClientOptions';
 import {
   AgentRuntimeProtocol,
@@ -282,6 +283,7 @@ export interface RuntimeAgentLike {
   llm?: unknown;
   id?: unknown;
   agentId?: unknown;
+  lastStopReason?: StopReason | null;
 }
 
 /** Options for {@link PraisonAIRuntime} (TypeScript-only; Python `__init__` takes none). */
@@ -338,7 +340,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
 
   private buildAgentConfig(options: Record<string, unknown>): Record<string, unknown> {
     const agent = (options.agentConfig ?? {}) as Record<string, any>;
-    const { model, reasoningEffort, stream, outputContinuation } = agent; // not enumerable, so by name
+    const { name, runId, model, reasoningEffort, stream, outputContinuation } = agent; // not enumerable, so by name
     const own = connectionOf(options);
     // The key of the agent, and a `fetch` that may sign in, are for its own address, also when that is the usual one.
     const elsewhere = own.baseURL && own.baseURL !== agent.baseURL;
@@ -353,7 +355,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
       config.llm = { ...settings, ...(modelRef ? { model: modelRef } : {}), ...(maxTokens !== undefined && { maxTokens }) };
     }
     const more = {
-      model, apiKey: own.apiKey ?? apiKey, baseURL: own.baseURL ?? baseURL, fetch: options.fetch ?? fetch, reasoningEffort, stream, outputContinuation,
+      name, runId, model, apiKey: own.apiKey ?? apiKey, baseURL: own.baseURL ?? baseURL, fetch: options.fetch ?? fetch, reasoningEffort, stream, outputContinuation,
       // The system prompt of an agent says already whether it wants markdown.
       markdown: options.agentConfig ? false : undefined,
     };
@@ -366,9 +368,10 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
 
   /** Execute a single turn (Python `run_turn`). Errors become `RuntimeResult.error`. */
   async runTurn(prompt: string, options: RunTurnOptions = {}): Promise<RuntimeResult> {
+    let agent: RuntimeAgentLike | undefined;
     try {
       const config = this.buildAgentConfig(options);
-      const agent = await this.agentFactory(config);
+      agent = await this.agentFactory(config);
       const signal = options.signal as AbortSignal | undefined;
       const call = Object.fromEntries(CALL_OPTIONS.flatMap((name) => (options[name] === undefined ? [] : [[name, options[name]]])));
       const result = await (Object.keys(call).length > 0 ? agent.chat(prompt, undefined, signal, call)
@@ -385,13 +388,14 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
           error: 'OPENAI_API_KEY environment variable is required',
         });
       }
-      return new RuntimeResult({ content: result ? String(result) : '', metadata });
+      return new RuntimeResult({ content: result ? String(result) : '', metadata, stopReason: agent.lastStopReason ?? undefined });
     } catch (err) {
       return new RuntimeResult({
         content: '',
         metadata: { runtime: this.runtimeId },
         error: err instanceof Error ? err.message : String(err),
         cause: err,
+        stopReason: agent?.lastStopReason ?? undefined,
       });
     }
   }

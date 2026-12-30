@@ -30,7 +30,8 @@ import { billedName } from '../cli/features/model-prices';
 import { attributionHeaders, fetchWithAttribution } from '../llm/attribution';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
-import { Handoff, promptWithHandoffInstructions } from './handoff';
+import { nameAgent } from '../errors-base';
+import { Handoff, isHandoff, promptWithHandoffInstructions } from './handoff';
 import type {
   AgentChatCallOptions, AgentChatOptions, AgentGuardrailEntry, AgentGuardrailInput, AgentMemoryStore, AgentOptions,
   AgentRetryConfig, AgentRunOptions, AgentStreamOptions, WithOutcome,
@@ -1153,9 +1154,11 @@ export class Agent {
       // Both forms go through defaultHandoffToolName so a bare Agent and an
       // explicit Handoff for the same target cannot disagree about the name
       // the model sees.
-      const h = entry instanceof Handoff
-        ? entry
-        : new Handoff({ agent: entry as any });
+      const given = isHandoff(entry);
+      if (!given && typeof entry?.chat !== 'function') {
+        throw new TypeError(`handoffs[${handoffs.indexOf(entry)}] is no Agent and no handoff(). Give the agent itself, or handoff({ agent }).`);
+      }
+      const h = given ? entry : new Handoff({ agent: entry as any });
       this.handoffs.push(h);
       const def = h.getToolDefinition();
       const transfer = async (args: Record<string, unknown>) => this.executeHandoff(h, args);
@@ -1982,7 +1985,7 @@ export class Agent {
       if (own?.aborted) notes.stopReason = ranOutOfTime(own.reason) ? 'timeout' : 'cancelled';
       // The model call itself was fine, or never made: a guardrail, rule, hook or reflection ended the run.
       else notes.stopReason = !stopped || stopped === 'completed' ? 'error' : stopped;
-      throw error;
+      throw nameAgent(error, this.ids());
     } finally {
       this.lastStopReason = notes.stopReason!;
     }
@@ -2315,7 +2318,7 @@ export class Agent {
       // Said here, not on the agent, where another run may write at the same time.
       notes.stopReason = 'completed';
       const { turnOnBackend, turnOnRuntime } = await import('./loop/delegated-turn');
-      const turn = { prompt, previousResult, onToken, onEvent, signal, options };
+      const turn = { prompt, previousResult, onToken, onEvent, signal, options, notes };
       return this._managedBackend ? turnOnBackend(this, this._managedBackend, turn) : turnOnRuntime(this, this._runtime!, turn);
     }
     const turn = notes.turn = await this.prepareTurn(prompt, previousResult, options, signal);

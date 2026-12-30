@@ -15,6 +15,7 @@
  * guard {@link isAgentRuntime}.
  */
 
+import type { StopReason } from '../agent/simple';
 import { setHidden } from '../utils/hidden';
 
 /** Execution mode for the runtime (Python `turn_context.py::RuntimeMode`). */
@@ -71,8 +72,10 @@ export interface RuntimeResultInit {
   metadata?: Record<string, unknown>;
   /** Default `null`. */
   error?: string | null;
-  /** What was thrown, when `error` is its message. */
+  /** What was thrown, when `error` is its message. The agent throws it on as it is. */
   cause?: unknown;
+  /** How the turn ended, such as `'length_truncated'`. Default: `'completed'`, or `'error'` with an `error`. */
+  stopReason?: StopReason;
 }
 
 /** Result from runtime execution (Python `protocols.py::RuntimeResult`). */
@@ -82,12 +85,15 @@ export class RuntimeResult {
   error: string | null;
   /** What was thrown, when `error` is its message. Not enumerable: it is no part of the result as JSON. */
   declare readonly cause?: unknown;
+  /** How the turn ended, when the runtime says so. Not enumerable, as `cause`. */
+  declare readonly stopReason?: StopReason;
 
   constructor(config: RuntimeResultInit) {
     this.content = config.content;
     this.metadata = config.metadata ?? {};
     this.error = config.error ?? null;
     if (config.cause !== undefined) setHidden(this, { cause: config.cause });
+    if (config.stopReason !== undefined) setHidden(this, { stopReason: config.stopReason });
   }
 }
 

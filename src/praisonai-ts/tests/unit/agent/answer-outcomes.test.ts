@@ -67,6 +67,30 @@ function make(vendor: string, stream: boolean, withTools: boolean): Agent {
   return agent;
 }
 
+it('an error names the agent that failed, and its run', async () => {
+  const refusing = await startModelServer(() => ({ text: '' }));
+  const settings = { instructions: 'x', stream: false, verbose: false, llm: 'gpt-4o-mini', apiKey: 'test', baseURL: refusing.url };
+  const failureOf = (agent: Agent, method: 'chat' | 'start' | 'run' = 'chat') => (agent[method] as any)('hi').then(() => undefined, (error: unknown) => error);
+  try {
+    for (const [script, runtime] of [[{ status: 401 }, undefined], [{ status: 401 }, true], [{ text: '', finish: 'length' }, undefined], [{ text: '', finish: 'content_filter' }, undefined]] as const) {
+      refusing.setScript(() => script as any);
+      const agent = new Agent({ ...settings, name: 'n1', runtime } as any);
+      for (const method of ['chat', 'start', 'run'] as const) {
+        const error: any = await failureOf(agent, method);
+        expect([script, error?.agentId, error?.runId]).toEqual([script, 'n1', agent['runId']]);
+        expect(error.toDict()).toMatchObject({ agent_id: 'n1', run_id: agent['runId'] });
+      }
+    }
+    refusing.setScript(() => ({ status: 401 } as any));
+    const inner = new Agent({ ...settings, name: 'inner' });
+    const outer = new Agent({ ...settings, name: 'outer' });
+    jest.spyOn(outer as any, 'runTurnOnce').mockImplementation(() => inner.chat('hi'));
+    expect(await failureOf(outer)).toMatchObject({ agentId: 'inner', runId: inner['runId'] });
+  } finally {
+    await refusing.close();
+  }
+});
+
 const VARIANTS = ['openai', 'anthropic'].flatMap((vendor) =>
   [true, false].flatMap((stream) => [true, false].map((tools) => [vendor, stream, tools] as const)));
 

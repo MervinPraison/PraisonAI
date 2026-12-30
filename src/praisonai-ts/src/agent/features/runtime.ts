@@ -20,6 +20,7 @@
 
 import { isAgentRuntime, isAlmostRuntime, missingFromRuntime, type AgentRuntimeProtocol, type RuntimeConfig } from '../../runtime/protocols';
 import { resolveRuntime } from '../../runtime/registry';
+import type { TurnNotes } from '../loop/record';
 
 /** Python `AgentRuntimeConfig`, plus the capability fields `RuntimeConfig` carries. */
 export interface AgentRuntimeConfig {
@@ -140,22 +141,25 @@ export interface RuntimeTurnOptions {
  * Run one turn on the resolved runtime (Python `_chat_via_runtime`). A
  * runtime reports failure in the result rather than by throwing, so the
  * error is re-raised here — silently returning its empty `content` would
- * read as "the model said nothing".
+ * read as "the model said nothing". `notes` hears how the turn ended.
  */
 export async function runTurnOnRuntime(
   resolved: ResolvedAgentRuntime,
   prompt: string,
-  options: RuntimeTurnOptions
+  options: RuntimeTurnOptions,
+  notes: Pick<TurnNotes, 'stopReason'> = {}
 ): Promise<string> {
   const result = await resolved.runtime.runTurn(prompt, {
     ...resolved.config.configOverrides,
     ...options,
   });
+  if (result.stopReason) notes.stopReason = result.stopReason;
   if (result.error) {
     const { cause } = result;
-    // The run that this turn belongs to has to stop, too.
-    if ((cause as Error | undefined)?.name === 'BudgetExceededError') throw cause;
-    throw new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
+    // As it was thrown: with its class, its code and its status, as from a turn that ran here.
+    if (cause instanceof Error) throw cause;
+    const failed = new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
+    throw cause === undefined ? failed : Object.assign(failed, { cause });
   }
   return result.content ?? '';
 }

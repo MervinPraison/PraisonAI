@@ -16,6 +16,7 @@ import type { AgentChatOptions } from '../options';
 import { runScopeOf } from '../run-scope';
 import type { Agent, AgentEvent } from '../simple';
 import { retrieveFor } from './prepare';
+import type { TurnNotes } from './record';
 import { runToolCalls, toolFunction, toolRunsAlone, type ToolTurn } from './tool-calls';
 import type { RunToolCall } from './types';
 
@@ -26,6 +27,8 @@ export interface DelegatedTurn {
   onEvent?: (event: AgentEvent) => void;
   signal?: AbortSignal;
   options?: AgentChatOptions;
+  /** Hears how the turn ended, when the runtime says so. */
+  notes?: Pick<TurnNotes, 'stopReason'>;
 }
 
 /**
@@ -72,7 +75,7 @@ export async function turnOnBackend(agent: Agent, backend: ManagedBackendLike, t
 
 /** Hand the turn to the runtime (Python `_chat_via_runtime`). Its answer passes the same checks as one made here. */
 export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime, turn: DelegatedTurn): Promise<string> {
-  const { previousResult, onToken, signal, options: opts = {} } = turn;
+  const { previousResult, onToken, signal, options: opts = {}, notes = {} } = turn;
   ensureSharedBudget();
   const prompt = withPrevious(turn.prompt, previousResult);
   const task = agent['_taskContext'] = resolveTaskContext(opts);
@@ -95,6 +98,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
         model: agent['_modelInput'], llm: agent['_llmConfig'], apiKey: agent['_apiKey'], baseURL: agent['_baseURL'],
         fetch: agent['attributedFetch'](), reasoningEffort: agent['reasoningEffort'], stream: opts.stream ?? agent['streamEnabled'],
         outputContinuation: agent['outputContinuation'],
+        name: agent.name, runId: agent['runId'], // for its errors and its log
       }),
       systemPrompt: agent['systemMessages'](found)[0]?.content ?? null,
       modelRef: agent['llm'],
@@ -108,11 +112,11 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
       taskId: opts.taskId,
       config: opts.config,
       ...(signal && { signal }),
-    });
+    }, notes);
     // The built-in runtime asks through an agent, which counts.
     if (resolved.runtime.runtimeName !== DEFAULT_RUNTIME_ID) noteUncounted(`the runtime of ${agent.name}`);
     if (signal?.aborted) throw cancelledOr(undefined, signal, response);
-    const answer = answerSchema ? await agent['fitAnswer']({ answerSchema, stopReason: null }, response) : response;
+    const answer = answerSchema ? await agent['fitAnswer']({ answerSchema, stopReason: notes.stopReason ?? null }, response) : response;
     const final = await agent['finishTurn'](prompt, answer, { task, toolsUsed: [] }, signal, typedOutputOf(opts));
     // A runtime answers in one piece, so a streaming caller still gets its text rather than nothing at all.
     if (final) onToken?.(final);
