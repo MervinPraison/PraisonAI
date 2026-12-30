@@ -16,24 +16,28 @@ export async function execute(args: string[], options: Record<string, unknown>):
   if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${['stop', 'status'].includes(subcommand) ? 'Name the gateway with --host and --port, or with --config' : `Name the file with --config ${rest[0]}`}`);
   try {
     if (subcommand === 'start') await start(options, isJson);
-    else if (['stop', 'status'].includes(subcommand) && options.config !== undefined) return await execute([subcommand], { ...options, ...await addressIn(options), config: undefined });
-    else if (subcommand === 'stop') await (await import('../features/gateway-process')).stopGateway(options, isJson);
-    else if (subcommand === 'status') await (await import('../features/gateway-status')).gatewayStatus(options, isJson);
-    else await doctor(options, isJson);
+    else if (subcommand === 'stop' || subcommand === 'status') {
+      const target = options.config === undefined ? options : { ...options, ...await addressIn(options) };
+      if (subcommand === 'stop') await (await import('../features/gateway-process')).stopGateway(target, isJson);
+      else await (await import('../features/gateway-status')).gatewayStatus(target, isJson);
+    } else await doctor(options, isJson);
   } catch (error) {
     fail((error as Error).message, isJson);
   }
+}
+
+function addressOverrides(options: Record<string, unknown>): { host?: string; port?: number } {
+  const port = options.port === undefined ? undefined : Number(options.port);
+  if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) throw new Error('--port must be a number from 0 to 65535');
+  return { host: options.host === undefined ? undefined : String(options.host), port };
 }
 
 async function read(options: Record<string, unknown>, onFile?: (path: string) => void): Promise<GatewayConfig & { file: string }> {
   const { findGatewayConfig, readGatewayConfig } = await import('../../gateway/config');
   const file = options.config === undefined ? findGatewayConfig() : String(options.config);
   if (!file) throw new Error('There is no gateway.yaml here. Name the file with --config');
-  const port = options.port === undefined ? undefined : Number(options.port);
-  if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) throw new Error('--port must be a number from 0 to 65535');
   const config = await readGatewayConfig(file, {
-    host: options.host === undefined ? undefined : String(options.host),
-    port,
+    ...addressOverrides(options),
     onFile,
     findTool: async (name) => {
       const { loadTools: loadSdkTools } = await import('../../agent/features/toolsets');
@@ -47,10 +51,9 @@ async function read(options: Record<string, unknown>, onFile?: (path: string) =>
 }
 
 /** Where the gateway of `--config` listens. */
-async function addressIn(options: Record<string, unknown>): Promise<{ host: string; port: number }> {
-  const { makeGateway } = await import('../../gateway/config');
-  const { host, port } = makeGateway(await read(options));
-  return { host, port };
+async function addressIn(options: Record<string, unknown>): Promise<{ host?: string; port?: number }> {
+  const { readGatewayAddress } = await import('../../gateway/config');
+  return readGatewayAddress(String(options.config), addressOverrides(options));
 }
 
 async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {

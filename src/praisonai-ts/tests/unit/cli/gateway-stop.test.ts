@@ -150,6 +150,25 @@ describe('praisonai-ts gateway stop', () => {
     expect(await gateway('stop', '--config', file).ended).toMatchObject({ code: 0, out: `Gateway stopped (PID ${running.process.pid})\n` });
   }, 30_000);
 
+  it('uses only the configured address for status and stop after a channel edit is invalid', async () => {
+    const running = startGateway('--port', String(port), '--no-watch');
+    await running.printed('Press Ctrl+C');
+
+    const file = path.join(home, 'gateway.yaml');
+    fs.writeFileSync(path.join(home, 'address.yaml'), 'gateway: { host: 127.0.0.1, port: "${TEST_GATEWAY_ADDRESS_PORT}" }\n');
+    fs.writeFileSync(file, '$include: address.yaml\nagents: { helper: { instructions: You help. } }\nchannels: { telegram: {} }\n');
+    const env = { TEST_GATEWAY_ADDRESS_PORT: String(port), GATEWAY_PORT: '9000' };
+
+    expect(await start(cli, ['gateway', 'start', '--config', file, '--no-watch'], env).ended)
+      .toMatchObject({ code: 1, err: expect.stringContaining('channels.telegram has no token.') });
+    const status = await start(cli, ['gateway', 'status', '--config', file, '--json'], env).ended;
+    expect(status).toMatchObject({ code: 0, err: '' });
+    expect(JSON.parse(status.out)).toMatchObject({ port, reachable: true, pid: running.process.pid });
+    expect(await start(cli, ['gateway', 'stop', '--config', file], env).ended)
+      .toMatchObject({ code: 0, out: `Gateway stopped (PID ${running.process.pid})\n`, err: '' });
+    expect(await running.ended).toMatchObject({ code: 0, signal: null });
+  }, 30_000);
+
   it('does not take a gateway that has only IPv6 addresses for one of 127.0.0.1', async () => {
     const lines = [process.pid, '::', port, Math.floor(Date.now() / 1000), '', ''];
     fs.mkdirSync(path.dirname(lockFile), { recursive: true });

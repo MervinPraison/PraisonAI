@@ -123,6 +123,15 @@ async function readFileWithIncludes(file: string, root: string, onFile: (path: s
   return merge(merged, own);
 }
 
+async function readConfigFile(source: string, onFile: (path: string) => void = () => {}): Promise<{ raw: Fields; directory: string }> {
+  onFile(resolve(source));
+  if (!existsSync(source)) throw new Error(`There is no file ${source}.`);
+  const file = realpathSync(source);
+  const directory = dirname(file);
+  const raw = await readFileWithIncludes(file, directory, onFile);
+  return { raw, directory };
+}
+
 /** The file that `gateway start` takes without `--config`, in the order of the Python CLI. */
 export function findGatewayConfig(): string | undefined {
   const expand = (path: string) => path.replace(/^~(?=$|[\\/])/, homedir());
@@ -387,6 +396,22 @@ const GATEWAY_FIELDS = [
   'host', 'port', 'auth_token', 'allowed_origins', 'max_connections', 'heartbeat_interval', 'session', 'session_config', 'hooks',
   'auth', 'auth_scopes', 'ssl_cert', 'ssl_key', 'approval_store',
 ];
+type GatewayAddressOptions = Pick<GatewayConfigOptions, 'host' | 'port'>;
+
+function readAddress(gateway: Fields, overrides: GatewayAddressOptions, reader: Reader): GatewayAddressOptions {
+  const port = overrides.port ?? reader.number(gateway.port, 'gateway.port') ?? reader.number(process.env.GATEWAY_PORT, 'GATEWAY_PORT');
+  if (port !== undefined && !(Number.isInteger(port) && port <= 65535)) throw new Error(`The port must be a whole number from 0 to 65535, not ${port}.`);
+  return { host: overrides.host ?? (gateway.host || undefined), port };
+}
+
+/** Read the address of an existing gateway from a file, including its includes and variables. */
+export async function readGatewayAddress(source: string, overrides: GatewayAddressOptions = {}): Promise<GatewayAddressOptions> {
+  const { raw } = await readConfigFile(source);
+  const reader = new Reader();
+  const gateway = reader.map(raw.gateway, 'gateway');
+  return readAddress(reader.fill(pick(gateway, ['host', 'port'])), overrides, reader);
+}
+
 const HOOK_FIELDS = [
   'path', 'agent', 'action', 'auth', 'message', 'session_key', 'idempotency_key', 'deliver_to', 'deliver_only', 'enabled', 'secret',
   'signature_header', 'signature_algo', 'signature_prefix', 'signature_scheme', 'timestamp_header', 'signature_tolerance_seconds',
@@ -448,19 +473,12 @@ function readHooks(config: Fields, reader: Reader, sources: Fields): GatewayHook
 export async function readGatewayConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<GatewayConfig> {
   const reader = new Reader();
   const files = new Set<string>();
-  let raw: Fields;
-  let directory: string | undefined;
-  if (typeof source === 'string') {
-    const onFile = (path: string) => {
+  const { raw, directory } = typeof source === 'string'
+    ? await readConfigFile(source, (path) => {
       files.add(path);
       options.onFile?.(path);
-    };
-    onFile(resolve(source));
-    if (!existsSync(source)) throw new Error(`There is no file ${source}.`);
-    const file = realpathSync(source);
-    directory = dirname(file);
-    raw = await readFileWithIncludes(file, directory, onFile);
-  } else raw = source;
+    })
+    : { raw: source, directory: undefined };
   const config: Fields = reader.fill(raw);
 
   for (const field of ['platforms', 'platform']) {
@@ -513,16 +531,15 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
   }
 
   const read = (field: string) => reader.number(gateway[field], `gateway.${field}`);
-  const port = options.port ?? read('port') ?? reader.number(process.env.GATEWAY_PORT, 'GATEWAY_PORT');
-  if (port !== undefined && !(Number.isInteger(port) && port <= 65535)) throw new Error(`The port must be a whole number from 0 to 65535, not ${port}.`);
+  const address = readAddress(gateway, options, reader);
+  const { port } = address;
   const timeout = reader.number(session.timeout, 'gateway.session.timeout');
   const store = gateway.approval_store;
   if (!isUnset(store) && typeof store !== 'string') throw new Error('gateway.approval_store must be the path of a file.');
   // Beside the gateway.yaml, so that a start from another directory finds the same file.
   const storeFile = store && directory && !/^~(?=$|[\\/])/.test(store) ? resolve(directory, store) : store;
   const settings: WebSocketGatewayOptions = {
-    host: options.host ?? (gateway.host || undefined),
-    port, agents, hooks,
+    ...address, agents, hooks,
     allowedOrigins: gateway.allowed_origins == null ? undefined : reader.ids(gateway.allowed_origins, 'gateway.allowed_origins', {}),
     maxConnections: read('max_connections'),
     heartbeatInterval: read('heartbeat_interval') || undefined,
