@@ -253,7 +253,7 @@ class SSHSandbox:
             command = " ".join(command_parts)
             
             # Execute command
-            result = await self._run_command_with_limits(command, limits, self.working_dir)
+            result = await self._run_command_with_limits(command, limits, self.working_dir, env)
             
             completed_at = time.time()
             duration = completed_at - started_at
@@ -271,10 +271,11 @@ class SSHSandbox:
             )
             
         except Exception as e:
+            timed_out = limits is not None and isinstance(e, asyncio.TimeoutError)
             return SandboxResult(
                 execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
+                status=SandboxStatus.TIMEOUT if timed_out else SandboxStatus.FAILED,
+                error=f"Command timed out after {limits.timeout_seconds}s" if timed_out else str(e),
                 started_at=started_at,
                 completed_at=time.time(),
                 duration_seconds=time.time() - started_at,
@@ -332,7 +333,7 @@ class SSHSandbox:
                 command_str, 
                 limits, 
                 working_dir or self.working_dir,
-                shell
+                env,
             )
             
             completed_at = time.time()
@@ -351,10 +352,11 @@ class SSHSandbox:
             )
             
         except Exception as e:
+            timed_out = limits is not None and isinstance(e, asyncio.TimeoutError)
             return SandboxResult(
                 execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
+                status=SandboxStatus.TIMEOUT if timed_out else SandboxStatus.FAILED,
+                error=f"Command timed out after {limits.timeout_seconds}s" if timed_out else str(e),
                 started_at=started_at,
                 completed_at=time.time(),
                 duration_seconds=time.time() - started_at,
@@ -477,6 +479,16 @@ class SSHSandbox:
         }
         return extensions.get(language.lower(), "txt")
     
+    @staticmethod
+    def _env_prefix(env: Optional[Dict[str, str]]) -> str:
+        """``env A=1 B=2 `` to put in front of a command, or nothing."""
+        if not env:
+            return ""
+        for key in env:
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\Z", key):
+                raise ValueError(f"Invalid environment variable name: {key}")
+        return "env " + "".join(f"{key}={shlex.quote(value)} " for key, value in env.items())
+
     def _build_command(
         self, 
         language: str, 
@@ -506,12 +518,7 @@ class SSHSandbox:
         base_command = interpreters.get(language.lower(), f"cat {shlex.quote(file_path)}")
         
         # Add environment variables
-        if env:
-            for key in env:
-                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-                    raise ValueError(f"Invalid environment variable name: {key}")
-            env_vars = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-            base_command = f"env {env_vars} {base_command}"
+        base_command = self._env_prefix(env) + base_command
         
         # Add resource limits using timeout and ulimit
         if limits:
@@ -530,9 +537,13 @@ class SSHSandbox:
         command: str,
         limits: Optional[ResourceLimits],
         working_dir: str,
-        shell: bool = False
+        env: Optional[Dict[str, str]] = None,
     ):
-        """Run command with resource limits."""
+        """Run command with resource limits.
+
+        Raises:
+            asyncio.TimeoutError: The command reached ``limits.timeout_seconds``.
+        """
         # Change to working directory and execute command
         # Note: The command has already been processed for shell safety by the caller
         
@@ -545,16 +556,26 @@ class SSHSandbox:
         if timeout:
             # Use timeout command to ensure remote process terminates
             timeout_cmd = f"timeout {int(timeout)} sh -c {shlex.quote(command)}"
-            full_command = f"cd {shlex.quote(working_dir)} && {timeout_cmd}"
+            full_command = f"cd {shlex.quote(working_dir)} && {self._env_prefix(env)}{timeout_cmd}"
+        elif env:
+            # The command can be several, as in "a && b", so a shell of its own gets
+            # the variables.
+            full_command = (
+                f"cd {shlex.quote(working_dir)} && {self._env_prefix(env)}sh -c {shlex.quote(command)}"
+            )
         else:
             full_command = f"cd {shlex.quote(working_dir)} && {command}"
         
         # Execute with timeout
         if timeout:
+            started = time.monotonic()
             result = await asyncio.wait_for(
                 self._connection.run(full_command),
                 timeout=timeout
             )
+            # The remote ``timeout`` program can be first. Its code is 124.
+            if result.exit_status == 124 and time.monotonic() - started >= int(timeout):
+                raise asyncio.TimeoutError
         else:
             result = await self._connection.run(full_command)
         
