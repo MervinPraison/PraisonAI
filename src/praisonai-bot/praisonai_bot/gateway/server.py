@@ -6431,13 +6431,16 @@ class WebSocketGateway:
                 **({"attachments": attachments} if attachments else {}),
             )
 
+        from ..bots._turn_outcome import in_session
+
         async def _turn() -> Any:
             if not trace_enabled:
-                return await _invoke()
+                with in_session(sid):
+                    return await _invoke()
 
             # Async placement can run in a fresh context. Bind the ID where the
             # agent runs so the span and nested calls see the same turn.
-            with use_correlation_id(correlation_id) as turn_id, trace.stage(
+            with in_session(sid), use_correlation_id(correlation_id) as turn_id, trace.stage(
                 "agent.run",
                 correlation_id=turn_id,
                 session=sid,
