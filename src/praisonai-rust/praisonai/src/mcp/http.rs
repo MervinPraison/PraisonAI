@@ -10,7 +10,8 @@ use reqwest::{redirect, Client, Response, StatusCode, Url};
 use serde_json::Value;
 
 use super::config::MCPConfig;
-use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES};
+use super::headers::{self, ParamHeaders};
+use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES, META_VERSION};
 use super::session::{CallError, CallResult, Connection};
 use crate::error::{Error, Result};
 use crate::llm::warn_if_unencrypted;
@@ -31,6 +32,8 @@ struct State {
     session_id: Option<HeaderValue>,
     protocol_version: Option<HeaderValue>,
     closed: Option<String>,
+    /// Tool parameters that a stateless request repeats as headers
+    param_headers: ParamHeaders,
 }
 
 #[derive(Clone)]
@@ -105,8 +108,21 @@ impl HttpConnection {
         headers
     }
 
+    /// The configured headers, then those of a stateless request. `None` when the
+    /// message is not one.
+    fn stateless_headers(&self, message: &Value) -> Option<HeaderMap> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let ours = headers::for_message(message, &state.param_headers)?;
+        let mut headers = self.headers.clone();
+        headers.remove(SESSION_ID);
+        headers.extend(ours);
+        Some(headers)
+    }
+
     async fn post(&self, message: &Value) -> CallResult<Response> {
-        let mut headers = self.headers();
+        let mut headers = self
+            .stateless_headers(message)
+            .unwrap_or_else(|| self.headers());
         headers.insert(
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
@@ -149,7 +165,7 @@ impl HttpConnection {
 
     /// The error for a non-2xx answer, with the server's JSON-RPC message if
     /// there is one. Other bodies are left out.
-    async fn status_error(response: Response, method: &str) -> Error {
+    async fn status_error(response: Response, method: &str) -> CallError {
         let status = response.status();
         let body = Self::read_body(response).await.unwrap_or_default();
         let reported =
@@ -161,16 +177,16 @@ impl HttpConnection {
                     _ => None,
                 });
         if let Some(error) = reported {
-            return error
-                .into_error(method)
-                .with_context(format!("HTTP {status}"));
+            let mut failure = CallError::reported(error, method);
+            failure.error = failure.error.with_context(format!("HTTP {status}"));
+            return failure;
         }
         let hint = match status.as_u16() {
             401 | 403 => "; check the authorization header",
             300..=399 => "; redirects are not followed, configure the final URL",
             _ => "",
         };
-        Error::tool(format!("{method} failed: HTTP {status}{hint}"))
+        Error::tool(format!("{method} failed: HTTP {status}{hint}")).into()
     }
 
     /// Handle one payload and return the answer to request `id` if it is there.
@@ -178,7 +194,7 @@ impl HttpConnection {
         for message in Incoming::parse(payload).unwrap_or_default() {
             match message {
                 Incoming::Response { id: got, outcome } if got.as_u64() == Some(id) => {
-                    return Some(outcome.map_err(|e| e.into_error(method).into()));
+                    return Some(outcome.map_err(|e| CallError::reported(e, method)));
                 }
                 Incoming::Request { id, method, .. } => {
                     let answer = jsonrpc::answer_server_request(id, &method);
@@ -193,12 +209,14 @@ impl HttpConnection {
     }
 
     /// Read event streams until the answer arrives. A server may cut a stream
-    /// and let the client continue from the last event id.
+    /// and let the client continue from the last event id, but not in the stateless
+    /// revision.
     async fn read_events(
         &self,
         id: u64,
         method: &str,
         mut response: Response,
+        may_resume: bool,
     ) -> CallResult<Value> {
         let mut last_id = String::new();
         loop {
@@ -224,7 +242,7 @@ impl HttpConnection {
                 last_id = id.to_string();
             }
             let resume = HeaderValue::from_str(&last_id).ok();
-            let Some(resume) = resume.filter(|id| !id.is_empty()) else {
+            let Some(resume) = resume.filter(|id| may_resume && !id.is_empty()) else {
                 return Err(
                     Error::tool(format!("{method}: the stream ended before the answer")).into(),
                 );
@@ -257,6 +275,10 @@ impl HttpConnection {
     }
 }
 
+fn is_stateless(message: &Value) -> bool {
+    message["params"]["_meta"].get(META_VERSION).is_some()
+}
+
 fn is_type(response: &Response, expected: &str) -> bool {
     response
         .headers()
@@ -271,7 +293,7 @@ impl Connection for HttpConnection {
     async fn request(&self, id: u64, method: &str, message: Value) -> CallResult<Value> {
         let response = self.post(&message).await?;
         if !response.status().is_success() {
-            return Err(Self::status_error(response, method).await.into());
+            return Err(Self::status_error(response, method).await);
         }
         if method == "initialize" {
             let mut session_id = response.headers().get(SESSION_ID).cloned();
@@ -281,7 +303,8 @@ impl Connection for HttpConnection {
             self.update(|state| state.session_id = session_id);
         }
         if is_type(&response, EVENT_STREAM) {
-            return self.read_events(id, method, response).await;
+            let may_resume = !is_stateless(&message);
+            return self.read_events(id, method, response, may_resume).await;
         }
         if !is_type(&response, "application/json") {
             return Err(Error::tool(format!(
@@ -301,7 +324,7 @@ impl Connection for HttpConnection {
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(Self::status_error(response, "notification").await)
+            Err(Self::status_error(response, "notification").await.error)
         }
     }
 
@@ -313,6 +336,30 @@ impl Connection for HttpConnection {
                 let _ = tokio::time::timeout(FAREWELL_TIMEOUT, this.notify(message)).await;
             });
         }
+    }
+
+    fn cancels_by_closing(&self) -> bool {
+        true
+    }
+
+    /// A tool whose annotations break the rules must not be used, as a proxy
+    /// could then see other values than the server.
+    fn learn_tools(&self, tools: &mut Vec<Value>) {
+        self.update(|state| {
+            tools.retain(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                match headers::of_schema(&tool["inputSchema"]) {
+                    Ok(params) => {
+                        state.param_headers.insert(name.to_string(), params);
+                        true
+                    }
+                    Err(reason) => {
+                        tracing::warn!("left out the MCP tool {name:?}: {reason}");
+                        false
+                    }
+                }
+            });
+        });
     }
 
     fn set_protocol_version(&self, version: &str) {

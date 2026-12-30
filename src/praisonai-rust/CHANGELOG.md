@@ -5,6 +5,9 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 ## Unreleased
 
 - Formatting options such as the width in `{:>12}` work for the enums that print the name they have in JSON, such as `Role` and `HookEvent`. Before, they were ignored.
+- The MCP client speaks the revision 2026-07-28 over HTTP too, with the headers that this revision asks for.
+- The MCP client speaks the revision 2026-07-28 with servers that it starts itself. It asks with `server/discover` first, and goes on with `initialize` where the server is older.
+- `MCPServer` also answers clients of the MCP revision 2026-07-28, which has no `initialize`.
 - The specialized agents made with `Default` are not verbose, like those made with `new().build()`. `AGUIEvent::with("runId", ...)` removes a run ID that was written into `data` by hand.
 - The packages contain the license text. The features `tui`, `ratatui` and `crossterm`, which did nothing, no longer bring in dependencies.
 - **Breaking:** the JSON of `ProviderStatus` is the name that it prints, such as `rate_limited`. The old names, such as `RateLimited`, can still be read.
