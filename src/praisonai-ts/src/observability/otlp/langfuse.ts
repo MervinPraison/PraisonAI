@@ -25,12 +25,21 @@ export function langfuseHeaders(publicKey: string, secretKey: string): Record<st
 
 type Attributes = Record<string, string | number | boolean>;
 
+/** As JSON, or as text for what JSON cannot hold, such as a bigint or an object that contains itself. */
+function asText(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
 /** Attributes may only be text, numbers and booleans. */
 function clean(values: Record<string, unknown>, prefix = ''): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(values)) {
     if (value === undefined || value === null) continue;
-    result[prefix + key] = ['string', 'number', 'boolean'].includes(typeof value) ? (value as string) : JSON.stringify(value) ?? String(value);
+    result[prefix + key] = ['string', 'number', 'boolean'].includes(typeof value) ? (value as string) : asText(value);
   }
   return result;
 }

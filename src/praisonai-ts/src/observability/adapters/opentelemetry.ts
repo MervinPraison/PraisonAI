@@ -170,6 +170,7 @@ export function openTelemetryTarget(
               if (error) span.setAttribute('error.type', error.name);
               if (status === 'failed') {
                 span.setStatus({ code: api?.SpanStatusCode.ERROR ?? 'error', message: error?.message } as any);
+                if (!error && names) span.setAttributes(names.level('ERROR'));
               } else if (status === 'cancelled') {
                 span.setAttributes({ 'praisonai.cancelled': true, ...names?.level('WARNING') });
               }

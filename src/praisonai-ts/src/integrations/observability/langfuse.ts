@@ -84,7 +84,6 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
       traceId: span.traceId, spanId: span.id, parentId: span.parentId, start: span.startTime, end: span.endTime,
       attributes: span.attributes, failed: status === 'error', message: error?.message,
     });
-    if (!span.parentId) this.traces.delete(span.traceId);
   }
 
   addSpanEvent(span: Span, name: string, attributes?: Record<string, any>): void {
@@ -138,7 +137,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   private connect(): Promise<{ exporter: OtlpExporter; lib: SendingCode }> {
     return (this.sender ??= loadSendingCode().then((lib) => {
       const { publicKey, secretKey, baseUrl, flushAt, flushInterval } = this.config;
-      if (/^http:/i.test(baseUrl) && lib.refusedEndpoint(baseUrl)) {
+      if (/^http:\/\/[^/]/i.test(baseUrl) && lib.refusedEndpoint(baseUrl)) {
         console.warn(`[OBSERVABILITY] Keys and traces go to langfuse at "${baseUrl}" without encryption. Use https unless that network is your own.`);
       }
       const exporter = new lib.OtlpExporter({
@@ -171,6 +170,9 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
         droppedAttributesCount: 0, events: [], droppedEventsCount: 0, links: [], droppedLinksCount: 0,
         status: of.failed ? { code: 2, ...(of.message ? { message: of.message } : {}) } : { code: 0 },
       });
+    }).catch((error) => {
+      // Tracing must never end the program that it watches.
+      console.warn(`[OBSERVABILITY] A span was not sent to langfuse: ${(error as Error)?.message ?? error}`);
     });
   }
 

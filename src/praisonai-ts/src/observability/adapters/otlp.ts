@@ -155,7 +155,7 @@ export abstract class OtlpObservabilityAdapter implements ObservabilityAdapter {
     }
     const url = base.endsWith(vendor.path) ? base : base + vendor.path;
     const refused = refusedEndpoint(url);
-    if (refused && vendor.plainHttp && /^http:/i.test(url)) {
+    if (refused && vendor.plainHttp && /^http:\/\/[^/]/i.test(url)) {
       this.warn(`Keys and traces go to ${this.name} at "${base}" without encryption. Use https unless that network is your own.`);
     } else if (refused) {
       return this.warn(`Refusing the ${this.name} endpoint "${url}": ${refused}. Delivery is disabled; traces are recorded in memory only.`);

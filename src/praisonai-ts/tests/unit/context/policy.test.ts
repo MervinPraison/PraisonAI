@@ -359,7 +359,7 @@ describe('token estimation and model limits (Python parity)', () => {
     ['gemini-flash-lite-latest', 1048576, 8192],
     ['gpt-5', 272000, 32768],
     ['gpt-5.2-2025-12-11', 272000, 32768],
-    ['gpt-5.4', 1050000, 32768],
+    ['gpt-5.4', 922000, 32768],
     ['gpt-5.4-mini-2026-03-17', 272000, 32768],
     ['gpt-5.6-luna', 922000, 32768],
     ['gpt-6.2-sol', 922000, 32768],

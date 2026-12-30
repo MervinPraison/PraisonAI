@@ -149,3 +149,25 @@ it('keeps a bounded number while the server is down, and sends nothing again and
   expect((langfuse as any).scores).toEqual([]);
   expect(requests.filter(({ url }) => url === TRACES)).toHaveLength(sent);
 }, 30_000);
+
+it('sends a span whose attributes JSON cannot hold', async () => {
+  const langfuse = connect();
+  const loop: Record<string, unknown> = {};
+  loop.self = loop;
+  langfuse.endSpan(langfuse.startSpan('odd', { loop, big: { n: BigInt(1) } }));
+  await langfuse.shutdown();
+
+  expect(attributesOf(named('odd'))).toMatchObject({ 'langfuse.observation.metadata.loop': '[object Object]' });
+  expect(warnings).toEqual([]);
+});
+
+it('keeps the trace of a span that ends after the first one', async () => {
+  const langfuse = connect();
+  const root = langfuse.startSpan('job');
+  const child = langfuse.startSpan('late', undefined, { traceId: root.traceId, spanId: root.id });
+  langfuse.endSpan(root);
+  langfuse.endSpan(child);
+  await langfuse.shutdown();
+
+  expect(attributesOf(named('late'))).toMatchObject({ 'langfuse.trace.name': 'job' });
+});

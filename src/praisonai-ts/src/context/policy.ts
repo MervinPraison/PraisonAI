@@ -78,14 +78,14 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'gpt-6.2-sol': 922000,
   'gpt-6.2-astra': 922000,
   'gpt-6': 922000,
-  // OpenAI -- gpt-5 family (272K input tokens; the larger ones came with 5.4)
+  // OpenAI -- gpt-5 family (input tokens: the window less the 128K that an answer may take)
   'gpt-5': 272000,
   'gpt-5-mini': 272000,
   'gpt-5-nano': 272000,
-  'gpt-5.4': 1050000,
+  'gpt-5.4': 922000,
   'gpt-5.4-mini': 272000,
   'gpt-5.4-nano': 272000,
-  'gpt-5.5': 1050000,
+  'gpt-5.5': 922000,
   'gpt-5.6': 922000,
   // OpenAI -- gpt-4.1 family (1M context window)
   'gpt-4.1': 1047576,

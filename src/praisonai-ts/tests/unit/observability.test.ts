@@ -208,6 +208,7 @@ describe('createObservabilityAdapter', () => {
     const { createObservabilityAdapter } = await import('../../src/observability/adapters');
     // Without keys an adapter keeps its traces in memory and says that it is off.
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const name of Object.keys(process.env)) if (name.startsWith('LANGFUSE_')) delete process.env[name];
     const adapter = await createObservabilityAdapter('langfuse');
     expect([adapter.name, adapter.isEnabled, warn.mock.calls.length]).toEqual(['langfuse', false, 1]);
     warn.mockRestore();
