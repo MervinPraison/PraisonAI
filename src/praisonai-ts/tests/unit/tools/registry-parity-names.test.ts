@@ -15,6 +15,7 @@ import {
   has_tool, remove_tool, list_tools,
   ToolRegistry, FunctionTool, tool,
 } from '../../../src/tools';
+import { getToolsetRegistry, loadTools } from '../../../src';
 import { ToolValidationError } from '../../../src/tools/base';
 import {
   ToolsRegistry, getToolsRegistry, resetToolsRegistry,
@@ -213,5 +214,25 @@ describe('factory registry keeps its own, unambiguous names', () => {
     expect(getToolsRegistry().has('demo')).toBe(true);
     // Control: the Python-named registry is untouched by a factory registration.
     expect(get_tool('demo')).toBeUndefined();
+  });
+});
+
+describe('loadTools()', () => {
+  const saved = process.env.TAVILY_API_KEY;
+  beforeEach(() => { process.env.TAVILY_API_KEY = 'k'; });
+  afterEach(() => { if (saved === undefined) delete process.env.TAVILY_API_KEY; else process.env.TAVILY_API_KEY = saved; });
+
+  it('gives a tool under the name that was asked for, and under its own', async () => {
+    const tools = await loadTools(['tavily_search']);
+    expect(tools.tavily_search.name).toBe('tavilySearch');
+    expect(tools.tavilySearch).toBe(tools.tavily_search);
+    expect(Object.values(tools)).toEqual([tools.tavily_search]);
+  });
+
+  it('also with the names of a toolset, and local tools as before', async () => {
+    getToolsetRegistry().registerToolset('looking', ['tavily_search', 'read_file'], null, '', true);
+    const tools = await loadTools('looking');
+    expect(Object.keys(tools)).toEqual(['tavily_search', 'read_file']);
+    expect(tools.read_file.name).toBe('read_file');
   });
 });

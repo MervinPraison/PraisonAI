@@ -177,3 +177,17 @@ it('streams a structured answer in one piece, and no draft of it', async () => {
   start([{ tools: [callAdd(2)] }, { text: 'It is three.' }, { text: '{"sum":3}' }]);
   expect(await ask({ tools: [add] })).toEqual(['{"sum":3}']);
 });
+
+it('gives the text to onToken as it arrives, unless the settings or the call say no', async () => {
+  const sent = start(() => ({ text: 'one two' }));
+  const heard = async (config: object, options: object = {}) => {
+    const tokens: string[] = [];
+    await agentWith(config).chat('q', { onToken: (token: string) => { tokens.push(token); }, ...options });
+    return tokens.join('');
+  };
+  expect(await heard({})).toBe('one two');
+  expect(await heard({ stream: false })).toBe('');
+  expect(await heard({ stream: false }, { stream: true })).toBe('one two');
+  expect(await heard({ stream: true }, { stream: false })).toBe('');
+  expect(sent().map(({ body }) => Boolean(body.stream))).toEqual([true, false, true, false]);
+});

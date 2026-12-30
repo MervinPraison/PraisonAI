@@ -328,6 +328,14 @@ export function toPraisonUsage(usage: any, metadata?: any): PraisonTokenUsage | 
   });
 }
 
+/** Puts `marks` on the instructions and on the last message: up to there the next request says the same. */
+export function markForCache(prompt: ReadonlyArray<Record<string, any>>, marks: Record<string, object>, key = 'providerOptions'): void {
+  for (const index of new Set([prompt.map(({ role }) => role).lastIndexOf('system'), prompt.length - 1])) {
+    const message = prompt[index];
+    if (message) message[key] = { ...message[key], ...marks };
+  }
+}
+
 /** `messages` with one more line at the end of the instructions. */
 export function withInstruction(messages: Message[], text: string): Message[] {
   const last = messages.map((message) => message.role).lastIndexOf('system');

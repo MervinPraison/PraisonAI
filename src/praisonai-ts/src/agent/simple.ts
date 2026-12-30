@@ -1370,7 +1370,7 @@ export class Agent {
   private async draftPlan(prompt: string, signal?: AbortSignal, options?: AgentChatOptions): Promise<Plan> {
     this._budget.ensureAvailable();
     const { draftPlan } = await import('./features/draft-plan');
-    return (this.lastPlan = await draftPlan(this, prompt, signal, runMarkOf(options)?.silent ? 'never' : this.outputOf(options).print));
+    return (this.lastPlan = await draftPlan(this, prompt, signal, runMarkOf(options)?.silent ? 'never' : this.outputOf(options).print, options));
   }
 
   /** The ContextManager attached via `context`, if any. */

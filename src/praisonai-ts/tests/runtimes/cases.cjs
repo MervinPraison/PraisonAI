@@ -178,6 +178,19 @@ module.exports = (praisonai, testing, otherFormat) => {
     }
   });
 
+  test("'praisonai/core' and 'praisonai/mobile' have the errors that a run throws", async () => {
+    for (const small of [await import('praisonai/core'), require('praisonai/core')]) {
+      const whole = small === require('praisonai/core') ? require('praisonai') : await import('praisonai');
+      for (const name of ['PraisonAIError', 'LLMError', 'ModelAnswerError', 'BudgetExceededError']) {
+        assert.equal(typeof small[name], 'function', name);
+        assert.equal(small[name], whole[name]);
+      }
+      const one = new small.Agent({ instructions: 'Be brief.', llm: 'no-such-model', apiKey: 'test', baseURL, verbose: false });
+      await assert.rejects(one.chat('hi'), (error) => error instanceof small.LLMError && error instanceof small.PraisonAIError);
+    }
+    assert.equal(require('praisonai/mobile').LLMError, require('praisonai').LLMError);
+  });
+
   test("'praisonai/index' is 'praisonai'", async () => {
     assert.equal((await import('praisonai/index')).Agent, (await import('praisonai')).Agent);
     assert.equal(require('praisonai/index').Agent, require('praisonai').Agent);

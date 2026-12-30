@@ -31,7 +31,7 @@ import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
 import { base64Bytes } from '../../../utils/base64';
 import { hasNoEffect } from '../../../utils/parity-notice';
-import { claudeRefuses, mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage, withInstruction, withSchema } from './adapter';
+import { claudeRefuses, mapFinishReasonToProvider, markForCache, toAISDKPrompt, toPraisonUsage, withInstruction, withSchema } from './adapter';
 import type { AISDKModelObject, ModelObjectSettings } from './model-object-types';
 
 type Part = Record<string, any>;
@@ -193,9 +193,11 @@ export class AISDKModelProvider extends BaseProvider {
     const reasoning = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, forced || Boolean(asked && !this.saidBefore(asked)));
     const limit = given === undefined ? undefined : reasoning.maxTokens ?? given;
     const caching = options.promptCaching ? aiSdkCaching(this.providerId, this.modelId) : undefined;
-    const extra = caching ? { ...reasoning.providerOptions, anthropic: { ...reasoning.providerOptions?.anthropic, ...caching.anthropic } } : reasoning.providerOptions;
+    const extra = caching?.onCall ? { ...reasoning.providerOptions, anthropic: { ...reasoning.providerOptions?.anthropic, ...caching.onCall.anthropic } } : reasoning.providerOptions;
+    const prompt = this.formatMessages(ask ? withInstruction(options.messages, ask) : options.messages);
+    if (caching?.onMessages) markForCache(prompt, caching.onMessages, this.v1 ? 'providerMetadata' : 'providerOptions');
     const call: Part = {
-      prompt: this.formatMessages(ask ? withInstruction(options.messages, ask) : options.messages),
+      prompt,
       temperature: reasoning.thinks ? undefined : options.temperature,
       topP: reasoning.thinks ? undefined : options.topP,
       frequencyPenalty: options.frequencyPenalty,

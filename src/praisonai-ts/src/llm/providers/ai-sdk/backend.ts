@@ -35,7 +35,7 @@ import { hasNoEffect } from '../../../utils/parity-notice';
 import { isOutOfCredit, withRetries } from '../../retry';
 import { getApiKeyFromEnv, parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toJsonSchema } from '../../../schema/to-json-schema';
-import { claudeRefuses, toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage, withInstruction, withSchema } from './adapter';
+import { claudeRefuses, toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage, markForCache, withInstruction, withSchema } from './adapter';
 import { getAISDKVersion } from './version';
 import { importAISDK } from './import-ai';
 import { aiSdkCaching, aiSdkReasoning, anthropicRejectsSamplingParams, forcedToolText } from '../reasoning';
@@ -550,7 +550,14 @@ export class AISDKBackend implements LLMProvider {
     if (thinks) delete callOptions.temperature, delete callOptions.topP;
     const known = (callOptions.providerOptions ?? {}) as Record<string, object>;
     const caching = options.promptCaching ? aiSdkCaching(this.providerId, this.modelId) : undefined;
-    for (const [name, value] of Object.entries(caching ? { anthropic: { ...providerOptions?.anthropic, ...caching.anthropic } } : providerOptions ?? {})) {
+    if (caching?.onMessages) {
+      // ai 7 takes the instructions apart from the messages.
+      const { instructions } = callOptions;
+      const system = typeof instructions === 'string' ? [{ role: 'system', content: instructions }] : [];
+      if (system.length > 0) callOptions.instructions = system[0];
+      markForCache([...system, ...callOptions.messages as object[]], caching.onMessages);
+    }
+    for (const [name, value] of Object.entries(caching?.onCall ? { anthropic: { ...providerOptions?.anthropic, ...caching.onCall.anthropic } } : providerOptions ?? {})) {
       callOptions.providerOptions = { ...(callOptions.providerOptions as object | undefined), [name]: { ...known[name], ...value } };
     }
   }
