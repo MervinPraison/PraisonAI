@@ -40,7 +40,8 @@ def _async_call(agent):
 
 @pytest.mark.parametrize("call", [_sync_call, _async_call])
 @pytest.mark.parametrize("wrap", [lambda f: f, _async], ids=["plain", "async"])
-@pytest.mark.parametrize("answer", [lambda info: False, lambda info: None, _fail], ids=["no", "none", "error"])
+@pytest.mark.parametrize("answer", [lambda info: False, lambda info: None, lambda info: "deny", _fail],
+                         ids=["no", "none", "text", "error"])
 def test_the_tool_does_not_run_without_a_yes(call, wrap, answer):
     ran = []
     result = call(_managed(wrap(answer), ran)._ensure_agent())
@@ -70,6 +71,36 @@ def test_an_async_callback_runs_on_the_loop_of_the_caller():
         return asyncio.get_running_loop()
 
     assert loops == [asyncio.run(main())]
+
+
+@pytest.mark.parametrize("way", ["execute", "stream"])
+def test_a_turn_can_wait_for_an_answer_from_the_loop_of_the_caller(way):
+    ran = []
+
+    async def main():
+        loop, waiting = asyncio.get_running_loop(), []
+
+        async def confirm(info):
+            waiting.append(loop.create_future())  # another task answers, as a button in a web page would
+            return await waiting[-1]
+
+        async def press():
+            while not waiting:
+                await asyncio.sleep(0.01)
+            waiting[0].set_result(True)
+
+        managed = _managed(confirm, ran)
+        agent = managed._ensure_agent()
+        agent.chat = lambda prompt, **kwargs: str(agent.execute_tool("note", {"text": prompt}))
+        button = asyncio.create_task(press())
+        if way == "execute":
+            await managed.execute("hi")
+        else:
+            [chunk async for chunk in managed.stream("hi")]
+        await button
+
+    asyncio.run(asyncio.wait_for(main(), 30))
+    assert ran == [("note", {"text": "hi"})]
 
 
 def test_a_built_in_tool_asks_too(tmp_path, monkeypatch):

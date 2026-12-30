@@ -62,7 +62,7 @@ _DEFAULT_TOOLS = [
     "search_web",
 ]
 
-from ._managed_base import ManagedBackendBase
+from ._managed_base import ManagedBackendBase, caller_loop
 from ._tool_aliases import TOOL_ALIAS_MAP
 
 
@@ -223,8 +223,18 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
                 "tool_use_id": request.context.metadata.get("tool_call_id"),
             })
             if inspect.isawaitable(answer):
-                answer = await answer
-            request.extra["confirmed"] = bool(answer)
+                async def wait(answer=answer):
+                    return await answer
+
+                loop = caller_loop.get()
+                if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+                    answer = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait(), loop))
+                else:
+                    answer = await answer
+            if not isinstance(answer, bool):
+                logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation must return "
+                               "True or False, not %s", name, type(answer).__name__)
+            request.extra["confirmed"] = answer is True
         except Exception as e:
             logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation failed: %s", name, e)
         return request
