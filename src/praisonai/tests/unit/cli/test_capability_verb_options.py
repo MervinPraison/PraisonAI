@@ -164,3 +164,14 @@ def test_help_with_a_praisonai_code_without_the_capability_table(monkeypatch):
         with mock.patch.object(dispatcher, "_run_typer") as typer:
             dispatcher.main()
         typer.assert_called_once_with(argv)
+
+
+@pytest.mark.parametrize("argv, left", [
+    (["audio", "-v", "speech", "hi"], ["speech", "hi"]),
+    (["images", "generate", "a cat", "-q"], ["generate", "a cat"]),
+    (["images", "generate", "a cat", "-q", "hd"], ["generate", "a cat", "-q", "hd"]),
+])
+def test_a_display_switch_is_not_read_as_a_verb_option(monkeypatch, argv, left):
+    with mock.patch.object(CapabilitiesHandler, f"handle_{argv[0]}", return_value=0) as handler:
+        assert _run(monkeypatch, *argv) == 0
+    assert handler.call_args.args[1] == left
