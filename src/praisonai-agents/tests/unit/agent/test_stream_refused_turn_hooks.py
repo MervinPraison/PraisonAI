@@ -120,12 +120,13 @@ def test_start_stream_input_guardrail_block_fires_on_error_and_after_agent(
     assert after[0].response == expected
 
 
+@pytest.mark.parametrize("reason", ["policy denied", ""])
 def test_start_stream_before_agent_block_fires_on_error_and_after_agent(
-    agent, monkeypatch
+    agent, monkeypatch, reason
 ):
     errors, after, side_effects = [], [], []
     block_id = agent._hook_runner.registry.register_function(
-        HookEvent.BEFORE_AGENT, lambda data: HookResult.block("policy denied")
+        HookEvent.BEFORE_AGENT, lambda data: HookResult.block(reason)
     )
     on_err_id = _record(agent, HookEvent.ON_ERROR, errors)
     after_id = _record(agent, HookEvent.AFTER_AGENT, after)
@@ -149,6 +150,7 @@ def test_start_stream_before_agent_block_fires_on_error_and_after_agent(
     assert agent._Agent__openai_client.completions.calls == 0
     assert len(errors) == 1
     assert errors[0].error_type == "GuardrailBlocked"
+    assert errors[0].error_message == (reason or "Execution blocked by BEFORE_AGENT hook")
     assert errors[0].context["stop_reason"] == "error"
     assert len(after) == 1
     assert after[0].prompt == "blocked prompt"
@@ -208,3 +210,42 @@ def test_refused_stream_without_observers_does_not_dispatch_hooks(agent, monkeyp
         "no"
     )
     assert called == []
+
+
+@pytest.mark.parametrize("event", [HookEvent.ON_ERROR, HookEvent.AFTER_AGENT])
+@pytest.mark.parametrize("raise_after_reentry", [False, True])
+def test_refused_stream_restores_outer_state_after_observer(
+    agent, monkeypatch, event, raise_after_reentry
+):
+    monkeypatch.setattr(
+        agent, "_validate_input_with_guardrail", lambda prompt: (False, prompt, "outer refusal")
+    )
+    seen = []
+
+    def record_after(data):
+        seen.append((agent.last_stop_reason, agent._last_error, agent._last_guardrail_error))
+        return HookResult.allow()
+
+    def reenter(data):
+        # Model the last-turn state written by a nested turn on the same agent.
+        agent._last_stop_reason = "max_steps"
+        agent._last_error = RuntimeError("nested failure")
+        agent._last_guardrail_error = "nested refusal"
+        if raise_after_reentry:
+            raise RuntimeError("observer failed")
+        return HookResult.allow()
+
+    registry = agent._hook_runner.registry
+    after_id = registry.register_function(HookEvent.AFTER_AGENT, record_after)
+    reenter_id = registry.register_function(event, reenter)
+    try:
+        output = "".join(agent.start("outer", stream=True))
+    finally:
+        registry.unregister(reenter_id)
+        registry.unregister(after_id)
+
+    assert output == agent._guardrail_blocked_message("outer refusal")
+    assert seen == [("error", None, "outer refusal")]
+    assert agent.last_stop_reason == "error"
+    assert agent._last_error is None
+    assert agent._last_guardrail_error == "outer refusal"
