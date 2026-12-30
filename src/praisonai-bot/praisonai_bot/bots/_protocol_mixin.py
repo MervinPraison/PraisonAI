@@ -1014,27 +1014,10 @@ class MessageHookMixin:
         return result
 
     def _redact_outbound(self, content: str) -> str:
-        """Scrub secrets/credentials from outbound text before it leaves.
+        """Scrub secrets from outbound text; see :func:`._redact.redact_outbound_text`."""
+        from ._redact import redact_outbound_text
 
-        Uses an injected :class:`OutboundRedactor` when present (e.g. one that
-        also applies a PII policy), otherwise the core safe-by-default
-        :func:`redact_outbound` primitive. Opt-out via ``_redact_secrets_outbound
-        = False``. Never raises — a scrubber error returns the text unchanged
-        rather than blocking delivery.
-        """
-        if not content or not isinstance(content, str):
-            return content
-        if not getattr(self, "_redact_secrets_outbound", True):
-            return content
-        redactor = getattr(self, "_outbound_redactor", None)
-        try:
-            if redactor is not None:
-                return redactor.redact(content)
-            from praisonaiagents.secrets import redact_outbound
-            return redact_outbound(content)
-        except Exception as e:  # pragma: no cover — never block delivery
-            logger.debug(f"Outbound redaction skipped (non-fatal): {e}")
-            return content
+        return redact_outbound_text(content, self)
 
     _DEFAULT_EMPTY_FINAL = "Task completed — no message to show."
 

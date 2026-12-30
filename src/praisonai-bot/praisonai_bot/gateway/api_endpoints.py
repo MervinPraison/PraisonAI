@@ -258,6 +258,7 @@ class GatewayApiEndpoints:
         payload: dict,
         status_code: int = 200,
         headers: Optional[Dict[str, str]] = None,
+        ran: bool = True,
     ) -> None:
         """Commit the run produced for a reserved ``Idempotency-Key``.
 
@@ -265,7 +266,7 @@ class GatewayApiEndpoints:
         the first response verbatim, and ``response_id`` lets retention check
         the live run's terminal state. Resolves the reservation future so any
         retry that joined the in-flight run is released with the committed
-        result.
+        result. Without *ran* the gateway refused the turn: a later retry starts it.
         """
         if not key:
             return
@@ -285,6 +286,8 @@ class GatewayApiEndpoints:
         entry["pending"] = None
         if pending is not None and not pending.done():
             pending.set_result(True)
+        if not ran:
+            self._idem.pop(key, None)
 
     async def _idem_await_inflight(self, entry: dict):
         """Await a concurrent first run then replay its committed response.
@@ -619,8 +622,8 @@ class GatewayApiEndpoints:
     def _rate_key(request: Any, auth_token: Optional[str] = None) -> str:
         """Stable caller identity that a client-chosen value cannot reset.
 
-        A bearer token is used only when it *is* the gateway's configured
-        ``auth_token`` (so it was validated); any other bearer value is
+        A bearer token is used only when it *is* ``auth_token``, a token that
+        the gateway knows (so it was validated); any other bearer value is
         attacker-chosen and would mint a fresh budget per request, so such
         callers are charged to their peer address. Never returns ``None``, so the
         budget never falls back to the client-chosen session id.
@@ -642,6 +645,10 @@ class GatewayApiEndpoints:
         """
         cfg = getattr(self._gw, "config", None)
         token = getattr(cfg, "auth_token", None)
+        auth = request.headers.get("authorization", "")
+        listed = getattr(self._gw, "_listed_operator_token", None)
+        if auth.startswith("Bearer ") and listed is not None and listed(auth[7:]):
+            token = auth[7:]
         self._rate_key_var.set(self._rate_key(request, token))
 
     @staticmethod
@@ -799,8 +806,9 @@ class GatewayApiEndpoints:
         if verdict == "conflict":
             return self._idem_conflict()
 
+        refused: dict = {}
         try:
-            reply, usage = await self._dispatch(session, agent, content)
+            reply, usage = await self._dispatch(session, agent, content, rejected=refused)
         except Exception as exc:
             return self._failed_turn(exc, agent_id, idem_key, body, completion_id)
         except BaseException:
@@ -820,7 +828,7 @@ class GatewayApiEndpoints:
             ],
             "usage": usage,
         }
-        self._idem_record(idem_key, body, completion_id, obj, 200)
+        self._idem_record(idem_key, body, completion_id, obj, 200, ran=not refused)
         return JSONResponse(obj)
 
     def _sse_chat(
@@ -981,15 +989,16 @@ class GatewayApiEndpoints:
             self._idem_record(idem_key, body, response_id, _body_of(resp), 202)
             return resp
 
+        refused: dict = {}
         try:
-            reply, usage = await self._dispatch(session, agent, content)
+            reply, usage = await self._dispatch(session, agent, content, rejected=refused)
         except Exception as exc:
             return self._failed_turn(exc, agent_id, idem_key, body, "resp-" + uuid.uuid4().hex)
         except BaseException:
             self._idem_release(idem_key)
             raise
         obj = self._response_object(agent_id, "completed", reply, usage)
-        self._idem_record(idem_key, body, obj.get("id", ""), obj, 200)
+        self._idem_record(idem_key, body, obj.get("id", ""), obj, 200, ran=not refused)
         return JSONResponse(obj)
 
     @staticmethod

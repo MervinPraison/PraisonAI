@@ -8,10 +8,13 @@ and results. Uses only stdlib for zero dependencies.
 from typing import Any, Dict, List, Optional, Set
 import copy
 import json
+import logging
 import re
 import threading
 
 from ..secrets import credential_pair, is_credential_name, mask_credential_items, redact_outbound
+
+logger = logging.getLogger(__name__)
 
 # Keys that should always be redacted (case-insensitive matching)
 REDACT_KEYS: Set[str] = {
@@ -254,6 +257,15 @@ _PII_HOOK_ID: Optional[str] = None
 _PII_HOOK_LOCK = threading.Lock()
 
 
+def _scrub_or_hold(text: str) -> str:
+    """``scrub_pii_text``, or a short notice in place of a text that cannot be checked."""
+    try:
+        return scrub_pii_text(text)
+    except Exception as exc:
+        logger.error("The private-text filter failed (%s). The text was left out.", type(exc).__name__)
+        return "This text could not be checked for private data and was left out."
+
+
 def _scrub_arguments(value: Any) -> Any:
     """Scrub tool-call arguments, given as JSON text or as the parsed value."""
     if isinstance(value, dict):
@@ -264,7 +276,7 @@ def _scrub_arguments(value: Any) -> Any:
                 else _scrub_arguments(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_scrub_arguments(item) for item in value]
-    return scrub_pii_text(value) if isinstance(value, str) else value
+    return _scrub_or_hold(value) if isinstance(value, str) else value
 
 
 def _scrub_call(function: Any) -> None:
@@ -280,7 +292,7 @@ def _scrub_call(function: Any) -> None:
             return
         scrubbed = json.dumps(scrubbed, ensure_ascii=False) if isinstance(arguments, str) else scrubbed
     except (ValueError, RecursionError):  # not JSON, or nested too deep
-        scrubbed = scrub_pii_text(str(arguments))
+        scrubbed = _scrub_or_hold(str(arguments))
     if is_dict:
         function["arguments"] = scrubbed
     else:
@@ -290,7 +302,7 @@ def _scrub_call(function: Any) -> None:
 def _scrub_content(content: Any) -> Any:
     """Scrub a message's content: a text, or the text of its parts (not images or files)."""
     if isinstance(content, str):
-        return scrub_pii_text(content)
+        return _scrub_or_hold(content)
     if isinstance(content, list):
         return [_scrub_content(part) for part in content]
     if isinstance(content, dict):
@@ -316,20 +328,13 @@ def _pii_before_llm_hook(event_data):
     """BEFORE_LLM hook that scrubs the messages a turn starts with."""
     # Import locally to avoid module-level hooks dep (keeps redact.py lightweight)
     from ..hooks.types import HookResult
-    try:
-        messages = _scrub_messages(getattr(event_data, "messages", None))
-        return HookResult(decision="allow", modified_input={"messages": messages})
-    except Exception:
-        # Never block the LLM call on a scrubber bug
-        return HookResult(decision="allow")
+    messages = _scrub_messages(getattr(event_data, "messages", None))
+    return HookResult(decision="allow", modified_input={"messages": messages})
 
 
 def _pii_before_model(request):
     """The same for each request of a turn, so also for tool results and steering notes."""
-    try:
-        request.messages = _scrub_messages(request.messages)
-    except Exception:
-        pass  # as above
+    request.messages = _scrub_messages(request.messages)
     return request
 
 

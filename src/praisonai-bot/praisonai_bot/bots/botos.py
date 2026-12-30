@@ -51,9 +51,8 @@ from praisonaiagents.bots.protocols import HealthReason, HealthResult, evaluate_
 from ..gateway.supervisor import ChannelSupervisor
 from ..gateway.health_monitor import ChannelHealthMonitor, HealthMonitorConfig
 from .bot import Bot
-from .delivery import (
-    DeliveryRouter, SessionSource, _redact_outbound_text, detect_chat_type,
-)
+from ._redact import redact_outbound_text
+from .delivery import DeliveryRouter, SessionSource, detect_chat_type
 
 logger = logging.getLogger(__name__)
 _ScheduleFollowup = Callable[[], Awaitable[None]]
@@ -1024,7 +1023,7 @@ class BotOS:
                 key = principal
             else:
                 return  # A channel ID cannot identify the sender of a per-user reply.
-            await session._append_delivered_exchange(key, _redact_outbound_text(prompt, bot), result)
+            await session._append_delivered_exchange(key, redact_outbound_text(prompt, bot), result)
         except Exception:
             logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
 

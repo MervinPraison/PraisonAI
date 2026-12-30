@@ -41,6 +41,7 @@ class PermanentError(Exception):
 
 def _make_adapter(edit_side_effect=None, capabilities=None):
     adapter = AsyncMock()
+    adapter._outbound_redactor = None
     adapter.capabilities = {} if capabilities is None else capabilities
     adapter.send_message = AsyncMock(return_value={"message_id": "m1"})
     adapter.edit_message = AsyncMock(side_effect=edit_side_effect)

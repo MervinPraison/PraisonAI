@@ -14,8 +14,9 @@ import * as path from 'path';
 import { tool } from '../decorator';
 import { hasSandboxCredentials, runInSandbox } from '../builtins/code-execution';
 import { pythonProgram } from '../../utils/python-program';
+import { alsoOnPlace } from './on-place';
 import { runProcess } from './run-process';
-import { fields } from './workspace';
+import { Workspace, fields } from './workspace';
 
 const MAX_TIMEOUT_S = 30;
 
@@ -175,6 +176,25 @@ except Exception as error:
 print(json.dumps(answer))
 `;
 
+/** What PROGRAM answered. */
+function answerIn(stdout: string, stderr = ''): unknown {
+  let answer: { ok?: unknown; error?: string };
+  try {
+    answer = JSON.parse(stdout);
+  } catch {
+    throw new Error(`Python stopped without an answer${stderr ? `: ${stderr.trim().slice(-500)}` : ' (it may have used too much memory)'}`);
+  }
+  if (answer.error !== undefined) throw new Error(answer.error);
+  return answer.ok;
+}
+
+interface CodeArgs { code: string; timeout?: number; max_output_size?: number }
+
+const executing = ({ code, timeout = MAX_TIMEOUT_S, max_output_size = 10_000 }: CodeArgs) => ({
+  action: 'execute', code, timeout: Math.min(MAX_TIMEOUT_S, timeout > 0 ? timeout : MAX_TIMEOUT_S), max_output_size: Math.min(200_000, Math.max(200, max_output_size)),
+});
+const stoppedAfter = (seconds: number) => ({ result: null, stdout: '', stderr: `Stopped after ${seconds} seconds`, success: false });
+
 export function pythonTools() {
   const python = pythonProgram();
 
@@ -188,15 +208,7 @@ export function pythonTools() {
         cwd, timeoutMs: seconds * 1000, signal, input: JSON.stringify(request), maxOutput: 5_000_000,
       });
       if (stopped === 'cancelled') signal?.throwIfAborted();
-      if (stopped) return undefined;
-      let answer: { ok?: unknown; error?: string };
-      try {
-        answer = JSON.parse(stdout);
-      } catch {
-        throw new Error(`Python stopped without an answer${stderr ? `: ${stderr.trim().slice(-500)}` : ' (it may have used too much memory)'}`);
-      }
-      if (answer.error !== undefined) throw new Error(answer.error);
-      return answer.ok;
+      return stopped ? undefined : answerIn(stdout, stderr);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`Python 3 is needed for this tool, and "${python}" was not found`);
       throw error;
@@ -213,7 +225,7 @@ export function pythonTools() {
   const code: [string, string] = ['string', 'Python code'];
   const look = { category: 'code', restartSafe: true } as const;
   return {
-    execute_code: tool({
+    execute_code: alsoOnPlace(new Workspace(), tool({
       name: 'execute_code',
       category: 'code',
       approval: 'critical',
@@ -225,14 +237,16 @@ export function pythonTools() {
         'timeout?': ['number', `Seconds before it is stopped. Default and most: ${MAX_TIMEOUT_S}`],
         'max_output_size?': ['integer', 'Characters of output to return. Default: 10000'],
       }),
-      execute: async ({ code, timeout = MAX_TIMEOUT_S, max_output_size = 10_000 }:
-        { code: string; timeout?: number; max_output_size?: number }, context) => {
-        const seconds = Math.min(MAX_TIMEOUT_S, timeout > 0 ? timeout : MAX_TIMEOUT_S);
-        if (hasSandboxCredentials()) return runInSandbox(code, { timeoutMs: seconds * 1000, signal: context?.signal });
-        const request = { action: 'execute', code, timeout: seconds, max_output_size: Math.min(200_000, Math.max(200, max_output_size)) };
-        return await run(request, seconds, context?.signal)
-          ?? { result: null, stdout: '', stderr: `Stopped after ${seconds} seconds`, success: false };
+      execute: async (args: CodeArgs, context) => {
+        const request = executing(args);
+        const { timeout } = request;
+        if (hasSandboxCredentials()) return runInSandbox(args.code, { timeoutMs: timeout * 1000, signal: context?.signal });
+        return await run(request, timeout, context?.signal) ?? stoppedAfter(timeout);
       },
+    }), async (place, args: CodeArgs) => {
+      const request = executing(args);
+      const answer = await place.python(PROGRAM, JSON.stringify(request), request.timeout);
+      return { ...(answer === undefined ? stoppedAfter(request.timeout) : answerIn(answer) as object), ran_on: place.placeName };
     }),
 
     analyze_code: tool({
