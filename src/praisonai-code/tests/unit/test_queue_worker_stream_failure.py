@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+pytestmark = pytest.mark.asyncio
+
 
 @pytest.fixture
 def queue_worker(monkeypatch):
