@@ -71,3 +71,28 @@ def test_a_wrong_object_is_refused():
 def test_the_old_place_gives_a_hint():
     with pytest.raises(TypeError, match=r"MemoryConfig\(session_store="):
         Agent(name="A", instructions="x", session_store=object())
+
+
+def test_a_store_with_only_the_protocol_methods_keeps_the_turns():
+    class Store:
+        def __init__(self):
+            self.rows = []
+
+        def add_message(self, session_id, role, content, metadata=None):
+            self.rows.append({"role": role, "content": content})
+            return True
+
+        def get_chat_history(self, session_id, max_messages=None):
+            return list(self.rows)
+
+        def clear_session(self, session_id):
+            return True
+
+        delete_session = clear_session
+
+        def session_exists(self, session_id):
+            return bool(self.rows)
+
+    store = Store()
+    _chat(_agent(store, session_id="s1"), "My name is Alice", "Hello Alice")
+    assert [row["content"] for row in store.rows] == ["My name is Alice", "Hello Alice"]

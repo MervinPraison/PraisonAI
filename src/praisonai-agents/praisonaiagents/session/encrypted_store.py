@@ -28,6 +28,7 @@ What it does NOT do, stated plainly rather than discovered later:
   design.
 """
 
+import copy
 import json
 from typing import Any, Dict, List, Optional
 
@@ -196,6 +197,34 @@ class EncryptedSessionStore:
             raise AttributeError("discard_partial_assistant_message")
         return inner(session_id)
 
+    def append_compaction_checkpoint(
+        self, session_id: str, summary: str, *, metadata: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> bool:
+        # The recap of a long chat repeats its content.
+        inner = getattr(self._store, "append_compaction_checkpoint", None)
+        if inner is None:
+            raise AttributeError("append_compaction_checkpoint")
+        if not (summary or "").strip():
+            return False
+        if metadata:
+            kwargs["metadata"] = self._encrypt_metadata(metadata)
+        return inner(session_id, self._encrypt(summary), **kwargs)
+
+    def set_chat_history(self, session_id: str, messages: List[Dict[str, Any]]) -> bool:
+        inner = getattr(self._store, "set_chat_history", None)
+        if inner is None:
+            raise AttributeError("set_chat_history")
+        encrypted = []
+        for message in messages:
+            row = dict(message)
+            row["content"] = self._encrypt(row.get("content") or "")
+            if row.get("metadata"):
+                row["metadata"] = self._encrypt_metadata(row["metadata"])
+            if row.get("tool_calls"):
+                row["tool_calls"] = self._encrypt_tool_calls(row["tool_calls"])
+            encrypted.append(row)
+        return inner(session_id, encrypted)
+
     def get_chat_history(self, session_id: str, max_messages: Optional[int] = None) -> List[Dict[str, Any]]:
         rows = self._store.get_chat_history(session_id, max_messages)
         return [self._decrypt_row(row) for row in rows or []]
@@ -222,8 +251,13 @@ class EncryptedSessionStore:
 
     def _decrypt_session(self, session: Any) -> Any:
         # Session objects expose their turns as a list of message dicts/objects;
-        # decrypt those in place so callers see plaintext without the wrapper
-        # having to know the concrete session type.
+        # decrypt a copy, since the store may keep this object in its cache and
+        # write it again.
+        session = copy.deepcopy(session)
+        checkpoint = getattr(session, "last_compaction", None)
+        if checkpoint is not None:
+            checkpoint.summary = self._decrypt(checkpoint.summary)
+            checkpoint.metadata = self._decrypt_metadata(checkpoint.metadata)
         messages = getattr(session, "messages", None)
         if isinstance(messages, list):
             for msg in messages:

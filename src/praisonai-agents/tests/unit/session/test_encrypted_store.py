@@ -206,3 +206,53 @@ class TestAgainstTheRealStore:
         monkeypatch.setattr(inner, "_load_session_from_disk", unreadable)
         with pytest.raises(OSError, match="temporary session read error"):
             store.get_session_strict("s1")
+
+
+class TestRecapsAndReplacedHistory:
+    @pytest.fixture
+    def stores(self, tmp_path, key):
+        from praisonaiagents.session import DefaultSessionStore
+
+        inner = DefaultSessionStore(session_dir=str(tmp_path))
+        return tmp_path, inner, EncryptedSessionStore(inner, key=key)
+
+    @staticmethod
+    def _on_disk(folder):
+        return "".join(p.read_text() for p in folder.rglob("*") if p.is_file())
+
+    def test_the_recap_of_a_long_chat_is_encrypted(self, stores):
+        folder, _, store = stores
+        store.add_message("s1", "user", "hello")
+        assert store.append_compaction_checkpoint("s1", SECRET, tokens_before=9, metadata={"note": SECRET})
+        store.add_message("s1", "user", "next")
+
+        assert SECRET not in self._on_disk(folder)
+        assert [m["content"] for m in store.get_working_history("s1")] == [SECRET, "next"]
+        checkpoint = store.get_session("s1").last_compaction
+        assert (checkpoint.summary, checkpoint.metadata) == (SECRET, {"note": SECRET})
+
+    def test_an_empty_recap_is_not_written(self, stores):
+        _, inner, store = stores
+        store.add_message("s1", "user", "hello")
+        assert store.append_compaction_checkpoint("s1", "  ") is False
+        assert inner.get_session("s1").last_compaction is None
+
+    def test_a_replaced_history_is_encrypted(self, stores):
+        folder, _, store = stores
+        calls = [{"id": "c1", "type": "function", "function": {"name": "pay", "arguments": SECRET}}]
+        history = [
+            {"role": "user", "content": SECRET},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+        ]
+        assert store.set_chat_history("s1", history)
+
+        assert SECRET not in self._on_disk(folder)
+        rows = store.get_chat_history("s1")
+        assert rows[0]["content"] == SECRET
+        assert rows[1]["tool_calls"] == calls
+
+    def test_reading_a_session_leaves_the_store_encrypted(self, stores):
+        folder, inner, store = stores
+        store.add_message("s1", "user", SECRET)
+        assert store.get_session("s1").messages[0].content == SECRET
+        assert all(SECRET not in m.content for m in inner._cache["s1"].messages)
