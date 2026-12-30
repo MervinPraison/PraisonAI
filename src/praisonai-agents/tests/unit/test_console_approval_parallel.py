@@ -65,3 +65,5 @@ def test_a_long_diff_says_how_much_is_missing(monkeypatch, capsys):
     diff = "\n".join(f"+line {i}" for i in range(60)) + "\n"
     _, shown = _console_run(monkeypatch, capsys, {"content": "x"}, ["n"], diff)
     assert "(20 more lines)" in shown and "view the whole call" in shown
+    _, shown = _console_run(monkeypatch, capsys, {"content": "x"}, ["v", "n"], diff)
+    assert "+line 59" in shown and "content: x" in shown

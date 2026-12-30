@@ -90,7 +90,7 @@ def _approve(
 
     try:
         from ..approval import get_approval_registry
-        from ..approval.utils import approved_arguments
+        from ..approval.utils import approved_arguments, match_name
 
         registry = get_approval_registry()
         if registry._configured_backend(None) is None:
@@ -102,7 +102,11 @@ def _approve(
             force=True,
             interactive=False,
         )
-        return approved_arguments(decision, arguments, tool_name) if decision.approved is True else None
+        if decision.approved is not True:
+            return None
+        names = {match_name(name): name for name in arguments}  # an edit may say ``Button`` or ``button=``
+        return {names.get(match_name(name), name): value
+                for name, value in approved_arguments(decision, arguments, tool_name).items()}
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Computer Use approval registry check errored: %s", exc)
         return None

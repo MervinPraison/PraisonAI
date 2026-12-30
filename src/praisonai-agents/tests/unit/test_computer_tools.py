@@ -382,6 +382,7 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("edits, removed, clicked", [
     ({"x": 5}, [], {"x": 5, "y": 2, "button": "right"}),
     ({}, ["button"], {"x": 1, "y": 2, "button": "left"}),
+    ({"Button": "middle", "x=": 5}, [], {"x": 5, "y": 2, "button": "middle"}),
 ])
 def test_an_edited_action_runs_as_edited(monkeypatch, edits, removed, clicked):
     from unittest.mock import MagicMock

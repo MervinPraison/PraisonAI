@@ -534,6 +534,8 @@ class ConsoleBackend:
                     **source,
                 )
                 if choice == "v":
+                    if diff:
+                        console.print(Text.from_markup(self._render_diff_markup(diff, len(diff)), emoji=False))
                     console.print(Text(argument_lines(request.arguments)[0]))
         except TimeoutError:
             return None
