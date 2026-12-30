@@ -836,9 +836,9 @@ def test_secondary_display_window_at_forwarded_through_engine_and_drivers():
     assert rpc_calls[-1] == ("window_at", {"x": 250.0, "y": 350.0})
 
     # Linux & Sandbox drivers accept optional display_id cleanly
-    linux_drv = LinuxComputerDriver()
+    linux_drv = LinuxComputerDriver(env={"WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland"})
     linux_drv.frontmost_app = lambda: (77, "Firefox")  # type: ignore[method-assign]
-    assert linux_drv.window_at(NormPoint(100.0, 100.0), display_id="disp-2") == (77, "Firefox")
+    assert linux_drv.window_at(NormPoint(100.0, 100.0), display_id="disp-2") == (None, "")
 
     sb_drv = SandboxComputerDriver()
     sb_drv.frontmost_app = lambda: (88, "Chromium")  # type: ignore[method-assign]
