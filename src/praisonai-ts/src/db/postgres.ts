@@ -161,14 +161,39 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
     
     // Handle WHERE clause
     const whereMatch = sql.match(/where\s+(\w+)\s*=\s*\$(\d+)/i);
+    let result = rows;
     if (whereMatch && params) {
       const field = whereMatch[1];
       const paramIndex = parseInt(whereMatch[2]) - 1;
       const value = params[paramIndex];
-      return rows.filter(row => row[field] === value);
+      result = rows.filter(row => row[field] === value);
     }
-    
-    return rows;
+
+    // ORDER BY and LIMIT, as a real database would apply them. Rows that
+    // compare equal (or carry no value for the column, as messages inserted
+    // without created_at do) keep insertion order, newest last.
+    const orderMatch = sql.match(/order\s+by\s+(\w+)(?:\s+(asc|desc))?/i);
+    if (orderMatch) {
+      const field = orderMatch[1];
+      const direction = orderMatch[2]?.toLowerCase() === 'desc' ? -1 : 1;
+      result = result
+        .map((row, index) => ({ row, index }))
+        .sort((a, b) => {
+          const left = a.row[field];
+          const right = b.row[field];
+          const compared = left === right || left === undefined || right === undefined
+            ? 0
+            : left < right ? -1 : 1;
+          return compared !== 0 ? compared * direction : (a.index - b.index) * direction;
+        })
+        .map(({ row }) => row);
+    }
+    const limitMatch = sql.match(/\blimit\s+(\d+)/i);
+    if (limitMatch) {
+      result = result.slice(0, parseInt(limitMatch[1], 10));
+    }
+
+    return result;
   }
 
   private handleInsert(sql: string, params?: any[]): any[] {
