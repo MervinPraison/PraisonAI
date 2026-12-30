@@ -177,27 +177,3 @@ def test_loose_pending_store_is_reset_to_owner_only(skill, tmp_path, monkeypatch
     second = manager.edit_skill("demo", SKILL_MD + "\nEven more.\n", propose=True)
     assert second.get("status") == "pending", second
     assert _mode(store) == 0o600
-
-
-def test_mode_probe_runs_before_staged_file_is_opened(skill, monkeypatch):
-    import tempfile
-
-    manager, skill_dir = skill
-    calls = []
-    real_mkstemp = tempfile.mkstemp
-    real_probe = SkillManager._new_file_mode
-
-    def mkstemp(*args, **kwargs):
-        calls.append("mkstemp")
-        return real_mkstemp(*args, **kwargs)
-
-    def probe(directory):
-        calls.append("probe")
-        return real_probe(directory)
-
-    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
-    monkeypatch.setattr(SkillManager, "_new_file_mode", staticmethod(probe))
-    result = manager.write_skill_file("demo", "references/notes.md", "notes\n")
-    assert result["success"], result
-    assert calls == ["probe", "mkstemp"]
-    assert _mode(skill_dir / "references" / "notes.md") == 0o644

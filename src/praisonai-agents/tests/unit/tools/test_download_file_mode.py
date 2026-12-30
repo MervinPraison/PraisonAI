@@ -343,17 +343,17 @@ def test_data_is_flushed_before_mode_is_widened(tools, tmp_path, monkeypatch, um
 
 
 def test_data_is_flushed_before_old_acl_is_copied(tools, tmp_path, monkeypatch):
-    from praisonaiagents.tools import file_tools
+    from praisonaiagents.utils import atomic_io
     target = tmp_path / "g.txt"
     target.write_text("old")
     sizes = []
-    real_match = file_tools._match_existing_file
+    real_match = atomic_io._match_existing_file
 
     def match(fd, *args):
         sizes.append(os.fstat(fd).st_size)
         return real_match(fd, *args)
 
-    monkeypatch.setattr(file_tools, "_match_existing_file", match)
+    monkeypatch.setattr(atomic_io, "_match_existing_file", match)
     result = tools.download_file("https://example.com/g.txt", "g.txt")
     assert result["success"], result
     assert sizes == [5]

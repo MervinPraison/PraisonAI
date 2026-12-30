@@ -1348,10 +1348,7 @@ version: 1.0.0
         """Write file content atomically using temp file + rename."""
         import tempfile
         import os
-
-        # Work out the final mode first: the umask probe needs a descriptor
-        # of its own, so it must not run while the staged file is open.
-        final_mode = self._final_file_mode(file_path)
+        from ..utils.atomic_io import set_replacement_mode
 
         # mkstemp keeps the staged file 0600 while it is being written; the
         # short prefix keeps the temp name valid for long target names.
@@ -1362,11 +1359,11 @@ version: 1.0.0
         try:
             with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
                 f.write(content)
-                f.flush()
-                # Set the final mode through the descriptor, otherwise
-                # os.replace carries mkstemp's 0600 over to the target.
-                if hasattr(os, "fchmod"):
-                    os.fchmod(f.fileno(), final_mode)
+                # Pending proposals and backups stay 0600, even where a copy was loosened.
+                private = file_path.name in (".pending_skills.json", ".skill.bak")
+                mode = None if private else set_replacement_mode(f, str(file_path))
+            if mode is not None:
+                os.chmod(temp_path, mode)
             os.replace(temp_path, file_path)
         except Exception:
             try:
@@ -1374,40 +1371,6 @@ version: 1.0.0
             except OSError:
                 logger.debug("Failed to clean up temp file %s", temp_path, exc_info=True)
             raise
-
-    @staticmethod
-    def _final_file_mode(file_path) -> int:
-        """Mode for a file written by _write_skill_atomically.
-
-        Internal state files (.pending_skills.json, .skill.bak) are always
-        0600, even if an existing copy was loosened. Other files keep the
-        permission bits of the file they replace; new ones, dot-files in a
-        skill included, get what open() would give them.
-        """
-        if file_path.name in (".pending_skills.json", ".skill.bak"):
-            return 0o600
-        try:
-            return file_path.stat().st_mode & 0o777
-        except FileNotFoundError:
-            pass
-        return SkillManager._new_file_mode(file_path.parent)
-
-    @staticmethod
-    def _new_file_mode(directory) -> int:
-        """Return the mode open() would give a new file in ``directory``.
-
-        Uses a probe file rather than os.umask(), which can only be read by
-        setting it and that is process-wide.
-        """
-        import os
-        import secrets
-        probe = os.path.join(directory, f".skw-probe-{secrets.token_hex(6)}")
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-        try:
-            return os.fstat(fd).st_mode & 0o777
-        finally:
-            os.close(fd)
-            os.unlink(probe)
 
     def validate_skill_capabilities(self, skill_name: str, force_refresh: bool = False) -> ValidationResult:
         """Validate a skill's capability requirements.
