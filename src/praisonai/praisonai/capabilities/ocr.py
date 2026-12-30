@@ -7,6 +7,7 @@ Provides optical character recognition functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._callable_module import make_callable
 from ._request import call_kwargs
 
 
@@ -155,3 +156,6 @@ async def aocr(
         kwargs, metadata,
     ))
     return _to_result(response, model, metadata)
+
+
+make_callable(__name__, ocr)

@@ -10,6 +10,7 @@ import asyncio
 import threading
 import weakref
 
+from ._callable_module import make_callable
 from ._request import call_kwargs
 
 
@@ -332,3 +333,6 @@ async def apassthrough(
         )
         response = await client.send(request, follow_redirects=False)
         return _to_fallback_result(response, metadata)
+
+
+make_callable(__name__, passthrough)
