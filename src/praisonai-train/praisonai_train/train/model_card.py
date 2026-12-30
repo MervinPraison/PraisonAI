@@ -85,6 +85,29 @@ def _row_counts(report: Mapping) -> str:
     return (": " + ", ".join(parts) + ".") if parts else "."
 
 
+def add_tags(card: str, config: Mapping) -> str:
+    """``card`` with ``tags`` of the config behind the tags this module writes.
+
+    A card that someone else wrote is returned as it is: its tags are the
+    author's. Tags already there are not repeated."""
+    tags = config.get("tags")
+    if not tags:
+        return card
+    import yaml
+    line = re.search(r"^tags: \[praisonai-train, .*\]$", card, re.MULTILINE)
+    if not line:
+        print("WARNING: tags were not added: the model card was not written by praisonai-train. "
+              "Add them to the card itself.")
+        return card
+    present = [str(tag) for tag in yaml.safe_load(line.group())["tags"]]
+    for tag in tags if isinstance(tags, (list, tuple, set)) else [tags]:
+        if str(tag).strip() and str(tag).strip() not in present:
+            present.append(str(tag).strip())
+    # JSON strings are YAML strings, also for a tag such as "no" or "license:mit".
+    quoted = [present[0], present[1], *(json.dumps(tag, ensure_ascii=False) for tag in present[2:])]
+    return f"{card[:line.start()]}tags: [{', '.join(quoted)}]{card[line.end():]}"
+
+
 def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     from praisonai_train.train._st_common import dataset_source
     task, raw_base = _task(config, report), config.get("model_name") or report.get("model", "")
@@ -127,7 +150,8 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
         lines += ["", f"## {head}", "", *body] if body else []
     target = repo or "./" + os.path.basename(os.path.normpath(out))
     load = [ln.format(w=target, b=base or "<base model>") for ln in load]
-    return "\n".join(lines + ["", "## Load it", "", "```python", *load, "```", ""])
+    card = "\n".join(lines + ["", "## Load it", "", "```python", *load, "```", ""])
+    return add_tags(card, config)
 
 
 def _read(path: str) -> str:

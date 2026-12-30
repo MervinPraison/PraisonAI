@@ -13,6 +13,8 @@ import time
 import uuid
 from typing import Any, Dict
 
+from ._sync_base import timed_out
+
 logger = logging.getLogger(__name__)
 
 # Strict allowlist for pip requirement specifiers. Only characters that appear
@@ -103,6 +105,8 @@ class LocalCompute:
         if not inst or inst["status"] != "running":
             return {"stdout": "", "stderr": "Instance not running", "exit_code": -1}
 
+        from praisonaiagents.utils.process import end_async_process, ends_with_program
+
         cwd = inst["working_dir"]
         env = {**os.environ, **inst["config"].env}
 
@@ -112,13 +116,18 @@ class LocalCompute:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            start_new_session=True,
         )
 
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            with ends_with_program(proc):
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            return {"stdout": "", "stderr": "Timeout", "exit_code": -1}
+            await end_async_process(proc)
+            return timed_out()
+        except asyncio.CancelledError:
+            await end_async_process(proc)
+            raise
 
         return {
             "stdout": stdout.decode(errors="replace") if stdout else "",

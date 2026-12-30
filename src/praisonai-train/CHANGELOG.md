@@ -6,6 +6,9 @@
 - `praisonai-train --version` (or `-V`) prints the installed version.
 - `from-trials` and `dedup` keep an existing `--out` file when there is no row to write. Both then end with exit code 1; `dedup` ended with 0 before.
 
+### Fixes
+- `commit_message` is used for every upload of a push to Hugging Face, and `tags` appear on the model card. Merged models ignored both, and GGUF pushes ignored `tags`.
+
 ## 0.3.0
 
 Released with `praisonai` 4.9.0, which requires `praisonai-train>=0.3.0`. Train 0.3.0 succeeds 0.2.18 and retains the single-device reranker fix for multi-GPU hosts (#7379) and SentencePiece support in the `[classification]` extra (#7380).

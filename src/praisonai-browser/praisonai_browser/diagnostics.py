@@ -331,7 +331,7 @@ async def check_chrome_cdp(port: int = 9222) -> DiagnosticResult:
             message=f"Chrome not running with --remote-debugging-port={port}",
             details={
                 "port": port,
-                "hint": f"Start Chrome with: google-chrome --remote-debugging-port={port}",
+                "hint": f"Start Chrome with: praisonai browser chrome start -p {port}",
             },
         )
     except Exception as e:

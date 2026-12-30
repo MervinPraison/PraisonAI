@@ -54,7 +54,7 @@ def test_llm_run_pushes_the_card_after_the_merged_push(monkeypatch, tmp_path):
         setattr(tm, name, lambda *a, **k: None)
     tm.model = object()
     tm.save_model_merged = lambda: calls.append("merged")
-    monkeypatch.setattr(_hub, "push_card", lambda folder, repo: calls.append((folder, repo)))
+    monkeypatch.setattr(_hub, "push_card", lambda folder, repo, config=None: calls.append((folder, repo)))
     tm.run()
     assert calls == ["merged", (str(tmp_path), "me/m")]
     assert trainer_mod  # imported for the patch target
@@ -68,7 +68,7 @@ def test_upload_vision_pushes_the_card_after_the_model(monkeypatch, tmp_path):
     up.prepare_model = lambda: None
     up.save_model_merged = lambda: calls.append("merged")
     up.push_model_gguf = lambda: calls.append("gguf")
-    monkeypatch.setattr(upload_vision, "push_card", lambda folder, repo: calls.append((folder, repo)))
+    monkeypatch.setattr(upload_vision, "push_card", lambda folder, repo, config=None: calls.append((folder, repo)))
     up.upload("huggingface")
     assert calls == ["merged", (str(tmp_path), "me/vlm")]
 
