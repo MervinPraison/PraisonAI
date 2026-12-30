@@ -4,15 +4,14 @@
  * Demonstrates semantic web search with Exa AI.
  * 
  * Prerequisites:
- *   npm install praisonai-ts @exalabs/ai-sdk
+ *   npm install praisonai @exalabs/ai-sdk
  *   export EXA_API_KEY=your-api-key
  *   export OPENAI_API_KEY=your-api-key
  */
 
 // For local development, use relative imports
-// For production, use: import { Agent, exaSearch } from 'praisonai-ts'
-import { Agent } from '../../../src/praisonai-ts/src';
-import { exaSearch } from '../../../src/praisonai-ts/src/tools/builtins';
+import { Agent } from 'praisonai';
+import { exaSearch } from 'praisonai/tools/builtins';
 
 async function main() {
   console.log('=== Exa Web Search Tool Example ===\n');

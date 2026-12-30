@@ -2,7 +2,7 @@
 Unit tests for AutoGenerator and WorkflowAutoGenerator classes.
 
 Tests cover:
-- Default model value (capability-ranked OpenAI default when only OPENAI_API_KEY is set)
+- Default model value (fixed OpenAI default when only OPENAI_API_KEY is set)
 - Tools preservation (not replaced with [''])
 - LiteLLM fallback to OpenAI
 - Lazy loading of client
@@ -35,24 +35,14 @@ _auto_mod = sys.modules[AutoGenerator.__module__]
 class DummyModel(BaseModel):
     pass
 
-# Sentinel returned by a mocked capability ranking, so tests assert the
-# zero-config default comes from ModelCatalogue.best_available().
-_RANKED_OPENAI = "gpt-ranked-test"
-
-
-def _patch_best_available():
-    return patch(
-        "praisonai_code.llm.catalogue.ModelCatalogue.best_available",
-        lambda self, provider: _RANKED_OPENAI if provider == "openai" else None,
-    )
 
 class TestAutoGeneratorDefaultModel:
     """Test suite for default model configuration."""
     
-    def test_default_model_is_gpt4o_mini(self):
-        """Zero-config OpenAI default is capability-ranked (not gpt-4o-mini)."""
+    def test_default_model_is_the_fixed_openai_default(self):
+        """The OpenAI default is fixed, not ranked."""
         # Clear environment variables to test defaults
-        with patch.dict(os.environ, {}, clear=True), _patch_best_available():
+        with patch.dict(os.environ, {}, clear=True):
             # Set required API key
             os.environ['OPENAI_API_KEY'] = 'test-key'
             
@@ -61,7 +51,7 @@ class TestAutoGeneratorDefaultModel:
                 framework="praisonai"
             )
             
-            assert generator.config_list[0]['model'] == _RANKED_OPENAI
+            assert generator.config_list[0]['model'] == "gpt-6-luna"
     
     def test_model_from_environment_variable(self):
         """Test that MODEL_NAME environment variable is respected."""
@@ -433,16 +423,16 @@ class TestAutoGeneratorLiteLLMFallback:
 class TestWorkflowAutoGenerator:
     """Test suite for WorkflowAutoGenerator."""
     
-    def test_default_model_is_gpt4o_mini(self):
-        """Zero-config OpenAI default is capability-ranked (not gpt-4o-mini)."""
-        with patch.dict(os.environ, {}, clear=True), _patch_best_available():
+    def test_default_model_is_the_fixed_openai_default(self):
+        """The OpenAI default is fixed, not ranked."""
+        with patch.dict(os.environ, {}, clear=True):
             os.environ['OPENAI_API_KEY'] = 'test-key'
             
             generator = WorkflowAutoGenerator(
                 topic="Test workflow"
             )
             
-            assert generator.config_list[0]['model'] == _RANKED_OPENAI
+            assert generator.config_list[0]['model'] == "gpt-6-luna"
     
     def test_lazy_loading(self):
         """Test that OpenAI client uses lazy loading."""

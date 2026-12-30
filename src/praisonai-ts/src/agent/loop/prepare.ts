@@ -4,13 +4,14 @@
  * knowledge, learning, planning, tool search) is loaded by the first turn of an
  * agent that has it; without any, a turn passes them by.
  */
+import type { DurableRun } from './durable';
 import type { TypedOutput } from './typed-output';
 import type { AgentTools } from '../../tools/agent-tools';
 import type { Plan } from '../../planning';
 import type { ToolSearchConfig } from '../../config';
 import { Logger } from '../../utils/logger';
 import { notYetHonoured, unhonouredFor } from '../../utils/parity-notice';
-import { startHooks, type HookedAgent } from '../features/agent-hooks';
+import { hasAnyHook, startHooks, type HookedAgent } from '../features/agent-hooks';
 import type { AgentMemory } from '../features/agent-memory';
 import type { DoomLoopTracker } from '../features/autonomy';
 import { buildMultimodalPrompt, resolveTaskContext, withTaskContext, type PromptPart, type TaskContext } from '../features/chat-options';
@@ -24,7 +25,7 @@ import { TurnTranscript } from '../features/turn-transcript';
 import type { ProjectInstructions } from '../project-instructions';
 import { runScopeOf, runStepOf, type RunScope } from '../run-scope';
 import type { AgentChatOptions, StopReason } from '../simple';
-import type { LoopToolChoice, ModelReply } from './types';
+import type { LoopToolChoice, ModelReply, ModelRequest } from './types';
 
 /** Options resolved for one turn (agent defaults merged with per-call options), and what the turn keeps of itself. */
 export interface PreparedTurn {
@@ -39,10 +40,18 @@ export interface PreparedTurn {
   functions: Record<string, Function>;
   streaming: boolean;
   outputSchema?: Record<string, any>;
+  /** See `RunStep.ownWords`. */
+  ownWords?: boolean;
   /** What the answer is checked against. */
   answerSchema?: Record<string, any> | TypedOutput;
+  /** Given when the caller wants to see the answer to `outputSchema` while it is written. */
+  watchObject?: ModelRequest['watchObject'];
+  /** The token limit cut the answer off, and asking for the rest failed. */
+  restMissing?: boolean;
   /** The provider has checked the answer already. */
   answerFits?: boolean;
+  /** Reflection had the answer written again, maybe in the same words. */
+  rewritten?: boolean;
   /** The provider has read the answer as JSON and found a string. */
   answerDecoded?: boolean;
   toolChoice?: LoopToolChoice;
@@ -77,6 +86,10 @@ export interface PreparedTurn {
   doomLoop?: DoomLoopTracker;
   /** The agent whose turn it is, also while a stand-in asks a fallback model. */
   owner: object;
+  /** The same object in every turn of a run that takes several. */
+  run?: object;
+  /** Writes down what the turn does, with `durable`. */
+  durable?: DurableRun;
   /** How this run ended; published as `lastStopReason`. */
   stopReason: StopReason | null;
   /** Given when somebody wants to know every reply of the model. */
@@ -99,14 +112,16 @@ export interface PrepareHost {
   /** Hears what the turn is about before any hook runs. */
   begin(task: TaskContext | undefined): void;
   /** Loads, once, what the agent was given and every turn needs. */
-  ready(): Promise<ProjectInstructions | null | undefined>;
+  ready(): Promise<void> | undefined;
+  /** Known once it is ready. */
+  projectInstructions(): ProjectInstructions | null | undefined;
   /** Only with `planning`. */
   draftPlan?(prompt: string, signal?: AbortSignal): Promise<Plan>;
   /** The agent's own settings, asked for once it is ready. */
   defaults(): { temperature: number | undefined; streaming: boolean; tools?: any[]; functions: Record<string, Function>; history: readonly any[] };
   /** The definitions of tools given for this call; what runs them goes into `functions`. */
   define(tools: AgentTools, functions: Record<string, Function>): any[];
-  schemasOf(options: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema'>;
+  schemasOf(options: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema' | 'watchObject'>;
 }
 
 // Loaded with the first turn that needs them, and kept: `import()` of a loaded module still costs a few microseconds.
@@ -127,16 +142,18 @@ export async function prepareTurn(
   // for the whole turn. Hooks are this SDK's observers, so they travel with those.
   const task = resolveTaskContext(opts);
   host.begin(task);
-  prompt = await startHooks(agent, prompt, withTaskContext({}, task));
+  if (hasAnyHook(agent.getHooks(), 'agent_start')) prompt = await startHooks(agent, prompt, withTaskContext({}, task));
 
   const extraSystem: string[] = [];
-  const instructions = await host.ready();
+  const loading = host.ready();
+  if (loading) await loading;
+  const instructions = host.projectInstructions();
   if (instructions?.forFilesIn) {
     const said = [...(runScopeOf(opts)?.history ?? host.defaults().history).map((m: any) => m.content), prompt];
     const forFiles = instructions.forFilesIn(said.filter((text) => typeof text === 'string').join('\n'));
     if (forFiles) extraSystem.push(forFiles);
   }
-  if (!opts.skipRetrieval) extraSystem.push(...await retrieveFor(host, prompt));
+  if (!opts.skipRetrieval && (host.knowledge || host.memory)) extraSystem.push(...await retrieveFor(host, prompt, signal));
   if (host.learning) {
     learning ??= await import('../features/learning');
     extraSystem.push(...await learning.learnedSoFar(host.learning, agent.name));
@@ -175,6 +192,7 @@ export async function prepareTurn(
     streaming: opts.reasoningSteps !== true && (opts.stream ?? own.streaming),
     // Only the answer of a run of several turns has to fit.
     ...(!runStepOf(options)?.draft && host.schemasOf(opts)),
+    ownWords: runStepOf(options)?.ownWords,
     toolChoice: toolChoiceOf(opts.toolChoice),
     seed: opts.seed,
     promptContent,
@@ -190,18 +208,19 @@ export async function prepareTurn(
     // on, so an agent that loops twice does not get the gentlest advice again.
     doomLoop: host.doomLoop?.forTurn(),
     owner: agent,
+    run: runStepOf(options)?.run,
     stopReason: null,
   };
 }
 
 /** What the knowledge and the memory hold about `prompt`, for the system prompt. */
 export async function retrieveFor(
-  { knowledge, memory, agent }: Pick<PrepareHost, 'knowledge' | 'memory' | 'agent'>, prompt: string,
+  { knowledge, memory, agent }: Pick<PrepareHost, 'knowledge' | 'memory' | 'agent'>, prompt: string, signal?: AbortSignal,
 ): Promise<string[]> {
   const found: string[] = [];
   if (knowledge && knowledge.store.autoRetrieve !== false) {
     knowing ??= await import('../features/knowledge-search');
-    const known = await knowing.retrieveKnowledge(knowledge, prompt);
+    const known = await knowing.retrieveKnowledge(knowledge, prompt, signal);
     if (known) found.push(`Relevant knowledge:\n${known}`);
   }
   if (memory) {

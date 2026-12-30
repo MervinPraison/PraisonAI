@@ -12,7 +12,7 @@ import mimetypes
 import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
-    _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
+    _RequestLimitCancelled, _StreamToolCalls, _answer_open_calls, _captured_tool_turns,
     chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
     usage_detail, usage_value,
 )
@@ -3003,6 +3003,20 @@ class OpenAIClient:
         captured = _captured_tool_turns.get()
         _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
         messages.extend(_steering_notes)
+
+        def _turn_messages():
+            return [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+                or any(message is note for note in _steering_notes)
+            ]
+
+        def _with_tool_turns(error):
+            """Hand the tool rounds of this turn to the agent with the error that ends it."""
+            if captured is not None:
+                _answer_open_calls(error, messages)
+                error._praisonai_tool_turns = _turn_messages()
+            return error
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -3305,10 +3319,13 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    _raw_outcome = (
-                        next(_results) if _results is not None
-                        else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
-                    )
+                    try:
+                        _raw_outcome = (
+                            next(_results) if _results is not None
+                            else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
+                        )
+                    except ToolExecutionError as exc:
+                        raise _with_tool_turns(exc)
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome
                         continue
@@ -3382,7 +3399,7 @@ class OpenAIClient:
                     messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
 
                 if _batch_error is not None:
-                    raise _batch_error
+                    raise _with_tool_turns(_batch_error)
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
 
@@ -3428,11 +3445,7 @@ class OpenAIClient:
         # completion (including intermediate tool-call rounds) is accounted for.
         captured = _captured_tool_turns.get()
         if captured is not None and final_response is not None:
-            captured.append((final_response, [
-                message for message in messages[initial_len:]
-                if message.get("tool_calls") or message.get("role") == "tool"
-                or any(message is note for note in _steering_notes)
-            ]))
+            captured.append((final_response, _turn_messages()))
         return final_response
         
     def chat_completion_with_tools_stream(

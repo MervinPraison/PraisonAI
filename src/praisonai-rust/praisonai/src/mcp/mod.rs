@@ -4,9 +4,9 @@
 //! - [`MCP::tools`] gives its tools to an agent
 //! - [`MCPServer`] exposes the crate's own tools over stdio
 //!
-//! Speaks the protocol revisions that start with `initialize`: 2025-11-25,
-//! 2025-06-18, 2025-03-26 and 2024-11-05. A server that only speaks the
-//! stateless revision 2026-07-28 is reported as unsupported.
+//! Client and server speak the stateless protocol revision 2026-07-28 and those
+//! that start with `initialize`: 2025-11-25, 2025-06-18, 2025-03-26 and
+//! 2024-11-05.
 //!
 //! # Example
 //!
@@ -24,6 +24,7 @@
 
 mod client;
 mod config;
+mod headers;
 mod http;
 mod jsonrpc;
 mod server;

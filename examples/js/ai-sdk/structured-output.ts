@@ -44,7 +44,7 @@ async function main() {
   // Generate a person profile
   console.log('1. Generating a fictional person profile...');
   const personResult = await generateObject({
-    model: openai('gpt-4o-mini'),
+    model: openai('gpt-6-luna'),
     schema: PersonSchema,
     prompt: 'Generate a fictional software engineer profile.',
   });
@@ -54,7 +54,7 @@ async function main() {
   // Generate a recipe
   console.log('\n2. Generating a recipe...');
   const recipeResult = await generateObject({
-    model: openai('gpt-4o-mini'),
+    model: openai('gpt-6-luna'),
     schema: RecipeSchema,
     prompt: 'Generate a simple pasta recipe.',
   });

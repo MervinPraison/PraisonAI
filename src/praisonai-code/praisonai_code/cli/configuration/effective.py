@@ -33,7 +33,7 @@ def _resolve_model(model: Optional[str], config: Any) -> Dict[str, Optional[str]
         return {"value": configured, "source": "config:agent.model"}
     from .model_resolver import explain_default_model
 
-    value, source = explain_default_model()
+    value, source = explain_default_model(use_recent=False)
     return {"value": value, "source": source}
 
 

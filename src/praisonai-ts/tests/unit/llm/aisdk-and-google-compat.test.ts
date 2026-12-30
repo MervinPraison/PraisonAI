@@ -94,7 +94,7 @@ describe('AISDKBackend model compatibility', () => {
       expect(streamOpts).not.toHaveProperty('topP');
       expect(streamOpts).not.toHaveProperty('topK');
 
-      await b.generateObject({ messages, schema: { type: 'object' }, temperature: 0.4 } as any);
+      await b.generateObject({ messages, schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, temperature: 0.4 } as any);
       const objOpts = aiCalls.generateObject.at(-1);
       expect(objOpts).not.toHaveProperty('temperature');
       expect(objOpts).not.toHaveProperty('topP');

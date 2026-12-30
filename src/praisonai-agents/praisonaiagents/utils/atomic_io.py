@@ -247,6 +247,8 @@ def update_json(
     path: str,
     mutate: Callable[[Any], Any],
     default: Callable[[], Any] = dict,
+    *,
+    validate: Optional[Callable[[Any], None]] = None,
     **dump_kwargs: Any,
 ) -> Any:
     """Locked read-modify-write for a JSON file.
@@ -268,6 +270,8 @@ def update_json(
         path: JSON file path.
         mutate: Callable invoked with the loaded data; mutate it in place.
         default: Factory for the initial value when the file is missing/corrupt.
+        validate: Optional document check. A ValueError quarantines the file
+            under the same lock before updating the default value.
         **dump_kwargs: Passed through to :func:`json.dump` (e.g. ``indent=2``).
 
     Returns:
@@ -281,6 +285,8 @@ def update_json(
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            if validate is not None:
+                validate(data)
         except FileNotFoundError:
             data = default()
         except (json.JSONDecodeError, ValueError):

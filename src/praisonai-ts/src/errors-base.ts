@@ -220,6 +220,23 @@ export class PraisonAIError extends Error implements ErrorContextProtocol {
 }
 
 /**
+ * Say in `error` which agent failed, and in which of its runs. An error that names one
+ * already is left alone: the agent that a handoff or a tool asked has done so. By its
+ * fields and not its class, which the other module format has a second time.
+ */
+export function nameAgent(error: unknown, ids: { agentId: string; runId: string }): unknown {
+  if (!isErrorContext(error) || error.agentId !== 'unknown' || Object.isFrozen(error)) return error;
+  const { agentId, runId } = ids;
+  Object.assign(error, { agentId, runId });
+  const { context } = error as Partial<PraisonAIError>;
+  if (context && !Object.isFrozen(context)) {
+    if ('agent_id' in context) context.agent_id = agentId;
+    if ('run_id' in context) context.run_id = runId;
+  }
+  return error;
+}
+
+/**
  * Keyword options of `LLMError`.
  * Python parity: praisonaiagents/errors.py:163-172
  */

@@ -11,7 +11,7 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from 'praisonai';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 // Simulate a multi-agent system with attribution
 interface AgentContext {
@@ -25,7 +25,7 @@ async function runAgent(name: string, task: string, context: AgentContext) {
   console.log(`\n[${name}] Starting task: ${task}`);
   console.log(`  Attribution: agentId=${context.agentId}, runId=${context.runId}`);
 
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     attribution: context,
     timeout: 30000,
   });

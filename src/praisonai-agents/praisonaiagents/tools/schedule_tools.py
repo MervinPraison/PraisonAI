@@ -228,11 +228,11 @@ def schedule_add(
                     )
             
             # New token-based delivery
-            delivery = DeliveryTarget(
-                deliver=deliver,
-                session_id=session_id or None,
-                continuable=continuable,
-            )
+            delivery = DeliveryTarget.parse(deliver)
+            if delivery is None:
+                return "Error adding schedule: deliver must not be blank."
+            delivery.session_id = session_id or None
+            delivery.continuable = continuable
         elif channel or channel_id:
             # Validate both are provided together
             if not (channel and channel_id):

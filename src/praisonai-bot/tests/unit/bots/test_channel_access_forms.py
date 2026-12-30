@@ -571,7 +571,7 @@ def test_pairing_report_names_the_owner_and_a_relay(tmp_path, monkeypatch, caplo
     assert "a relayed channel cannot send pairing codes" in _pair_notes(caplog, "telegram")[0]
 
 
-@pytest.mark.parametrize("platform", ["linear", "webhook", "local"])
+@pytest.mark.parametrize("platform", ["webhook", "local"])
 def test_channels_without_a_user_policy_say_so(platform, tmp_path, monkeypatch, caplog):
     _start("gateway", platform, {"allowed_users": ["1"]}, tmp_path, monkeypatch)
     (note,) = _pair_notes(caplog, platform)

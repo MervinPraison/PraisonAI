@@ -880,7 +880,33 @@ Launch PraisonAI servers with unified discovery support.
                 framework=yaml_framework,
                 cli_config={"topic": query} if query else None,
             )
-            return str(result)
+            # The text of a failed workflow is a str that says so (workflow_status).
+            return result if isinstance(result, str) else str(result)
+
+        return run
+
+    @staticmethod
+    def _published_runner(run_query: Any) -> Any:
+        """Return ``run_query``, reporting its runs to the A2U event stream."""
+        from praisonai.endpoints import a2u_server
+
+        a2u_server.publish_agent_events()
+
+        async def run(query: str) -> str:
+            failed, run_id = True, uuid.uuid4().hex[:12]
+            token = a2u_server.current_run_id.set(run_id)
+            try:
+                answer = await run_query(query)
+                failed = getattr(answer, "workflow_status", None) == "failed"
+            finally:
+                a2u_server.current_run_id.reset(token)
+                if failed:  # the details are not for every client of the stream
+                    a2u_server.emit_agent_error("agents", "Agent invocation failed", run_id=run_id)
+            if failed:
+                return answer
+            a2u_server.emit_agent_response("agents", answer, run_id=run_id)
+            a2u_server.emit_agent_completed("agents", answer, run_id=run_id)
+            return answer
 
         return run
 
@@ -1067,6 +1093,8 @@ Launch PraisonAI servers with unified discovery support.
             self._print_success(f"Starting A2U server on {parsed['host']}:{parsed['port']}")
             print("  Events: /a2u/events/<stream>")
             print("  Discovery: /__praisonai__/discovery")
+            print("  This server runs no agents. For the events of your agents, use:")
+            print("  praisonai serve unified --file agents.yaml")
             
             app = self._create_a2u_app(parsed)
             self._run_server(app, parsed["host"], parsed["port"], False)
@@ -1236,7 +1264,7 @@ Launch PraisonAI servers with unified discovery support.
         add_discovery_routes(app, discovery)
 
         if "agents-api" in providers:
-            run_query = self._yaml_query_runner(config["file"])
+            run_query = self._published_runner(self._yaml_query_runner(config["file"]))
 
             @app.post("/agents")
             async def invoke_agents(request: Request):

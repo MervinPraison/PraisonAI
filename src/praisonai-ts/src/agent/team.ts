@@ -33,6 +33,7 @@ import {
   type TeamCompletionChecker,
   type TeamContextInput,
   type TeamExecutionInput,
+  type TeamExecutionSettings,
   type TeamHooksInput,
   type TeamTaskCompleteHook,
   type TeamTaskRef,
@@ -43,7 +44,10 @@ import { createTeamMemory, type TeamMemory, type TeamMemoryInput, type TeamMemor
 import type { ManagerTaskView } from './team-manager';
 import { coordinatorModel } from './team-model';
 import type { AgentModelInput } from './features/model-input';
+import type { TeamBudget } from './features/team-budget';
 import { setHidden } from '../utils/hidden';
+import type { EndedTask, Step } from './team-durable';
+import { isOnNode, loadNodeOnly } from './features/node-only';
 import { TeamState } from './team-state';
 import {
   approveTeamPlan,
@@ -184,7 +188,8 @@ export interface AgentTeamConfig {
   /**
    * Python parity: execution (Optional[Any]). Iteration and retry limits, as a
    * preset ("fast" | "balanced" | "thorough" | "unlimited"), an object
-   * (`{ maxIter, maxRetries }`) or `[preset, overrides]`.
+   * (`{ maxIter, maxRetries }`) or `[preset, overrides]`. `maxBudget`, in USD,
+   * stops the whole team at a cost (see {@link TeamExecutionSettings.maxBudget}).
    */
   execution?: TeamExecutionInput;
   /**
@@ -195,6 +200,17 @@ export interface AgentTeamConfig {
   hooks?: TeamHooksInput;
   /** Python parity: autonomy (Optional[Any]). */
   autonomy?: unknown;
+  /**
+   * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash: the
+   * turns of the agents as with `durable` on an Agent, which they need not have themselves, and what each task gave. It is
+   * one run in the {@link RunJournal}, which holds prompts, tool arguments and results as they are until
+   * `new RunJournal().deleteEndedRuns()` removes them. `team.lastDurableRunId` is its id. Give the team a `name`, by which a
+   * new process knows its runs, and with `hierarchical` or `planning` also each agent. Works with every `process`. Not with
+   * agents that have `backend`, `runOn` or `runtime`. Needs Node.js. Default: `false`.
+   */
+  durable?: boolean;
+  /** The file of `durable`. That of the agents is not used. Default: `~/.praisonai/runs/journal.db`. */
+  journalPath?: string;
   /** Python parity: knowledge (Optional[Any]). */
   knowledge?: unknown;
   /** Python parity: guardrails (Optional[Any]). */
@@ -236,6 +252,22 @@ export interface AgentTeamRunOptions {
    * objects show the first of the runs.
    */
   rerun?: boolean;
+  /**
+   * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The input has to
+   * be the one of that run, and the team made with the same tasks. A task that had ended does not run again, and its
+   * callbacks are not called again. One that was at work goes on inside its agent, where a tool that had finished does not
+   * run again, as with `resumeRunId` of an Agent; its start hooks are called again, and so are those at its end when they
+   * had not all returned. A `handler` that was at work runs again, and is told so by `context.resumed`. The values of
+   * `setState()` are there again. A run that ended with a failed task has ended. Turns `durable` on for this call. Default: none.
+   *
+   * @example
+   * const journal = new RunJournal();
+   * for (const id of await journal.interruptedRuns()) {
+   *   const { agent: name, task } = (await journal.runMeta(id))!;
+   *   if (name === team.name) await team.start(task, { resumeRunId: id }).catch(console.error);
+   * }
+   */
+  resumeRunId?: string;
 }
 
 /**
@@ -313,6 +345,8 @@ interface TeamTask extends RunnerEntry {
   assignedAgent?: Agent;
   /** Why a workflow sent this task back; told to the model once. */
   sentBack?: string;
+  /** The variables it published in its latest turn, for `durable`. */
+  published?: Record<string, unknown>;
 }
 
 const NOT_ACCEPTED = 'The answer did not pass the completion check.';
@@ -321,6 +355,20 @@ const NOT_ACCEPTED = 'The answer did not pass the completion check.';
 function isAgentLike(value: unknown): value is Agent {
   return !!value && typeof (value as Agent).start === 'function';
 }
+
+/** What works for a `durable` team has to write down what it does. */
+function assertDurableMember(agent: Agent): void {
+  if (!supportsRunScope(agent)) {
+    throw new TypeError(`durable does not work with ${JSON.stringify(agent.name ?? 'a member')}: it is not an Agent, so what it does cannot be written down. Call it in the \`handler\` of a task.`);
+  }
+  agent['checkDurable']();
+  if (agent.onApproval === 'suspend') {
+    throw new TypeError(`onApproval: 'suspend' of the agent ${JSON.stringify(agent.name)} does not work inside a durable AgentTeam, whose run cannot wait for a person.`);
+  }
+}
+
+/** Whether a task that this one depends on has failed, and it did not opt into running without it. */
+const isHeldBack = (entry: TeamTask): boolean => dependenciesFailed(entry) && !entry.task?.continuesOnDependencyFailure();
 
 /** The raw text of a Task's stored result, in either of the shapes it can take. */
 function rawOfResult(result: TaskOutput | string | null | undefined): string | undefined {
@@ -440,6 +488,8 @@ export class AgentTeam extends TeamState {
   private runVariables: Record<string, unknown> = {};
   /** Set when a handler returned `stopWorkflow`: the run ends after that task. */
   private stopRequested = false;
+  /** `execution` as resolved, when it limits what a run may cost. */
+  private readonly _limited?: TeamExecutionSettings;
   /** The task whose rejected answer ended the run; only tasks that depend on it are still looked at. */
   private failedStop?: TeamTask;
   /** True once a run has finished, so the next one starts its Tasks afresh. */
@@ -457,6 +507,13 @@ export class AgentTeam extends TeamState {
   private _linked = false;
   /** The `content` the current run was started with, handed to task handlers. */
   private runContent?: string;
+
+  /** Whether each run is written down, so that it can go on after a crash. */
+  readonly durable: boolean;
+  /** The file of `durable`. */
+  readonly journalPath?: string;
+  /** Shared by the copies that {@link forOverlappingRun} makes. */
+  private readonly _durableRuns: { last?: string } = {};
 
   private readonly planningSettings: TeamPlanningSettings;
   /** Python parity: _current_plan. Set once a planning run has produced a plan. */
@@ -523,6 +580,7 @@ export class AgentTeam extends TeamState {
     const execution = resolveTeamExecution(config.execution);
     this.maxIter = execution.maxIter;
     this.maxRetries = execution.maxRetries;
+    if (execution.maxBudget) this._limited = execution;
 
     // hooks -> the three team lifecycle callbacks.
     const hooks = resolveTeamHooks(config.hooks);
@@ -548,6 +606,9 @@ export class AgentTeam extends TeamState {
       const { planning, planningLlm, planningSettings } = this;
       setHidden(this, { planning, planningLlm, planningSettings });
     }
+
+    this.durable = config.durable ?? false;
+    this.journalPath = config.journalPath;
 
     // Default model for member agents constructed without one (Python parity:
     // AgentTeam(llm=...) / AgentTeam(model=...); `model` wins).
@@ -611,6 +672,7 @@ export class AgentTeam extends TeamState {
       ? this.taskList.prepare(config.tasks, { ...(this.variables ?? {}) }).map((task, i) => this.normaliseTask(task, i))
       : this.generateTasks();
     this.givenTasks = this.tasks;
+    if (this.durable) this.checkDurable();
 
     // The shared context starts from what the members are for, so a task that
     // reads it sees who is on the team as well as what they have produced.
@@ -624,6 +686,11 @@ export class AgentTeam extends TeamState {
     // Configure logging
     Logger.setVerbose(this.verbose);
     Logger.setPretty(this.pretty);
+  }
+
+  /** Id of the latest run in the journal, with `durable`. */
+  get lastDurableRunId(): string | undefined {
+    return this._durableRuns.last;
   }
 
   /** The team's shared memory store, when `memory` is on. Python parity: shared_memory. */
@@ -720,7 +787,7 @@ export class AgentTeam extends TeamState {
    * cache consulted around the call, the engine's TaskOutput built from the
    * answer, and its memory written back.
    */
-  private async runTask(entry: TeamTask, agent: Agent | undefined, prompt: string, previousResult?: string): Promise<string> {
+  private async runTask(entry: TeamTask, agent: Agent | undefined, prompt: string, previousResult?: string, step?: Step): Promise<string> {
     const index = this.tasks.indexOf(entry);
     const task = entry.task;
     const { _run: run } = this;
@@ -744,7 +811,7 @@ export class AgentTeam extends TeamState {
     // `skipOnFailure` / `onError`: a task whose dependency failed is failed with
     // it unless it opted into running degraded
     // (Python `Agents._should_continue_on_dep_failure`).
-    if (task && dependenciesFailed(entry) && !task.continuesOnDependencyFailure()) {
+    if (task && isHeldBack(entry)) {
       entry.status = 'failed';
       entry.result = '';
       entry.error = 'Not run: a task it depends on failed.';
@@ -789,6 +856,7 @@ export class AgentTeam extends TeamState {
     // return value is the task's result (Python `Workflows._run_step`).
     // `undefined` when it failed.
     const runHandler = async (handledTask: Task): Promise<string | undefined> => {
+      const resumed = await step?.handlerBegins();
       const outcome = await untilAborted(handledTask.runHandler({
         input: this.runContent,
         previousResult,
@@ -796,9 +864,10 @@ export class AgentTeam extends TeamState {
         variables: { ...this.variables, ...this.runVariables },
         task: handledTask,
         signal: run.signal,
+        ...(resumed && { resumed: true as const }),
       }), run.signal);
       throwIfCancelled(run.signal);
-      if (outcome?.variables) Object.assign(this.runVariables, outcome.variables);
+      if (outcome?.variables) this.publish(entry, outcome.variables);
       if (outcome?.stop) this.stopRequested = true;
       if (!outcome?.success) {
         entry.error = outcome?.error ?? 'unknown error';
@@ -853,9 +922,12 @@ export class AgentTeam extends TeamState {
       task.validationFeedback = { validation_response: reason, validated_task: task.name || task.description, rejected_output: answer };
       task.recordRetry();
     };
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    // The one that a `durable` run was cut off in.
+    const first = Math.min(step?.now?.attempt ?? 0, attempts - 1);
+    if (task && step?.now) task.retryCount = step.now.retries;
+    for (let attempt = first; attempt < attempts; attempt++) {
       throwIfCancelled(run.signal);
-      if (attempt > 0) {
+      if (attempt > first) {
         run.emit?.({ type: 'task_retry', attempt: attempt + 1, reason: rejection ?? NOT_ACCEPTED, ...source });
       }
       // A cached answer is served once: giving it to a retry would make the
@@ -878,7 +950,9 @@ export class AgentTeam extends TeamState {
         // `guardrails`: a retry is told why the last answer was rejected.
         const feedback = rejection === undefined ? undefined : renderValidationFeedback(task?.validationFeedback ?? rejection);
         try {
-          result = await startMember(agent!, run, source, feedback ? `${finalPrompt}\n${feedback}` : finalPrompt, previousResult, scoped);
+          const ask = (text: string, own = scoped) => startMember(agent!, run, source, text, previousResult, own);
+          const text = feedback ? `${finalPrompt}\n${feedback}` : finalPrompt;
+          result = await (step ? step.turn(agent!, text, attempt, task?.retryCount ?? 0, scoped, ask) : ask(text));
           throwIfCancelled(run.signal);
           entry.shown = !run.emit && showsItsAnswer(agent!) ? result : undefined;
         } catch (error) {
@@ -896,9 +970,9 @@ export class AgentTeam extends TeamState {
           entry.status = 'failed';
           task?.markFailed();
           // `onError: 'continue'` / `skipOnFailure`: the task fails and the run goes
-          // on, but not when it was cancelled or its budget is spent
+          // on, but not when it was cancelled, waits for a person, or its budget is spent
           // (Python `_handle_task_attempt_error`).
-          const final = code === 'CANCELLED' || name === 'AbortError' || name === 'BudgetExceededError';
+          const final = code === 'CANCELLED' || code === 'JOURNAL_NOT_WRITTEN' || code === 'RUN_SUSPENDED' || name === 'AbortError' || name === 'BudgetExceededError';
           if (final || !task?.continuesOnDependencyFailure()) throw error;
           entry.result = '';
           entry.error = message ?? String(error);
@@ -974,7 +1048,7 @@ export class AgentTeam extends TeamState {
     if (completed) entry.value = output.value;
 
     // `outputVariable`: later prompts and conditions read it (Python `_publish_task_variable`).
-    if (completed && task?.outputVariable) this.runVariables[task.outputVariable] = output.raw;
+    if (completed && task?.outputVariable) this.publish(entry, { [task.outputVariable]: output.raw });
 
     if (task) {
       if (completed) {
@@ -998,8 +1072,8 @@ export class AgentTeam extends TeamState {
         throwIfCancelled(run.signal);
       }
       const answers = this.contextManager.getByRole('assistant');
-      this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
-      if (result) answers.push(this.contextManager.add(kept, 'assistant', { metadata: { task: entry.name, agent: agentName } }));
+      this.contextManager.add(prompt, 'user', { metadata: { task: entry.name, taskId: index } });
+      if (result) answers.push(this.contextManager.add(kept, 'assistant', { metadata: { task: entry.name, taskId: index, agent: agentName } }));
       this.noteLostAnswers(this.contextManager, answers, isRead);
     }
 
@@ -1031,7 +1105,10 @@ export class AgentTeam extends TeamState {
       ? `Task "${entry.name}" failed: its last answer did not pass the completion check.`
       : `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
     entry.error = message;
-    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
+    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) {
+      this._run.rejected = true;
+      throw new Error(message);
+    }
     await Logger.error(message);
     this.stopAfter(entry, task);
     return '';
@@ -1167,7 +1244,44 @@ export class AgentTeam extends TeamState {
       attributes: agent && { agentName: agent.name },
       input: prompt,
       outcome: (output) => ({ output, failed: entry.status === 'failed' }),
-    }), () => this.runTask(entry, agent, prompt, chosen ?? previousResult));
+    }), () => this.runStep(entry, index, agent, prompt, chosen ?? previousResult));
+  }
+
+  /** {@link runTask}; with `durable` it is written down, and what had ended before the run was cut off is taken from there. */
+  private async runStep(entry: TeamTask, index: number, agent: Agent | undefined, prompt: string, previousResult?: string): Promise<string> {
+    const { durable } = this._run;
+    // Not run because of another task: not written down, as that one may go on after an error and succeed.
+    if (!durable || (entry.task?.needsRun() && isHeldBack(entry))) return this.runTask(entry, agent, prompt, previousResult);
+    // One that was made from `agentConfig` was not there before.
+    if (agent && !entry.task?.handler) assertDurableMember(agent);
+    const step = await durable.step(entry.name, prompt, index);
+    if (step.end) {
+      const ended = step.end as unknown as EndedTask;
+      const saved = await this.readAnswer({ ...ended, name: entry.name, agent: agent?.name }, agent, entry.task);
+      if (saved.misfit) {
+        throw new Error(`Cannot resume durable run '${durable.runId}': task "${entry.name}" has another schema now, which its answer from before does not fit. ${saved.misfit}`);
+      }
+      this.applyTask(entry, saved);
+      Object.assign(this.runVariables, ended.variables);
+      for (const name of ended.unset ?? []) this.runVariables[name] = undefined;
+      if (ended.stop) this.stopRequested = true;
+      if (ended.failedStop) this.failedStop = entry;
+      // A task that `shouldRun` skipped has no result, and was not remembered.
+      if (saved.status === 'completed' && saved.result) await this.sharedMemory?.remember(step.prompt, saved.result, entry.name, true);
+      return saved.result ?? '';
+    }
+    entry.published = undefined;
+    const result = await this.runTask(entry, agent, prompt, previousResult, step);
+    await step.finish({
+      ...this.answerIn(entry), variables: entry.published, stop: this.stopRequested || undefined, failedStop: this.failedStop === entry || undefined,
+    });
+    return result;
+  }
+
+  /** Later prompts and conditions read these. */
+  private publish(entry: TeamTask, variables: Record<string, unknown>): void {
+    Object.assign(this.runVariables, variables);
+    entry.published = { ...entry.published, ...variables };
   }
 
   private sourceOf(entry: TeamTask): TeamEventSource {
@@ -1395,6 +1509,8 @@ export class AgentTeam extends TeamState {
       signal: this._run.signal,
       agentNames,
       onManagerUsage: (name, usage) => this.countCoordinator(name, usage),
+      coordinate: this._run.durable?.coordinate,
+      unusable: this._run.durable?.unusable,
       snapshot: (): ManagerTaskView[] => this.tasks.map((task, index) => ({
         task_id: index,
         name: task.name,
@@ -1435,16 +1551,18 @@ export class AgentTeam extends TeamState {
   private async applyPlanning(content?: string): Promise<'aborted' | 'skipped' | 'planned'> {
     const request = this.tasks.map((task) => task.task?.description ?? task.prompt).join(' AND ');
     const { llm, llmNamed } = this.planningSettings;
+    const { durable } = this._run;
     const model = coordinatorModel(this.agents, llmNamed ? llm : undefined);
     const plan = await createTeamPlan(this.planningSettings, model, { request, content, members: this.agents }, this.prints, this._run.signal,
-      (name, usage) => this.countCoordinator(name, usage));
+      (name, usage) => this.countCoordinator(name, usage), durable?.coordinate);
     if (!plan) {
       await Logger.warn('Planning produced no steps; falling back to normal execution.');
       return 'skipped';
     }
     this.currentPlan = plan;
 
-    if (!(await approveTeamPlan(this.planningSettings, plan, this._run.signal))) {
+    const approve = () => approveTeamPlan(this.planningSettings, plan, this._run.signal);
+    if (!(await (durable ? durable.once('approval', approve) : approve()))) {
       await Logger.warn('Plan rejected. Aborting execution.');
       return 'aborted';
     }
@@ -1588,7 +1706,10 @@ export class AgentTeam extends TeamState {
     if (content && typeof content !== 'string') content = JSON.stringify(content);
     if (this._active > 0 || tasksInUse(this.givenTasks)) return this.forOverlappingRun().runOnce(content, options, emit);
     const link = options.signal && linkAbortSignal(options.signal);
-    const run: TeamRun<TeamTask> = { tasks: this.tasks, signal: link?.signal, emit };
+    const run: TeamRun<TeamTask> = {
+      tasks: this.tasks, signal: link?.signal, emit,
+      ...(this._limited && { usage: { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 } }),
+    };
     this._run = run;
     try {
       const running = traced('workflow', this.name ?? 'AgentTeam', () => ({
@@ -1598,18 +1719,56 @@ export class AgentTeam extends TeamState {
         outcome: () => ({ output: teamResultOf(run).text, failed: this.failedStop !== undefined }),
       }), () => this.runTasks(content, options));
       await untilAborted(running.finally(() => link?.unlink()), link?.signal);
-      return { result: teamResultOf(run) };
+      const result = teamResultOf(run);
+      await (result.status === 'completed'
+        ? run.durable?.close('succeeded', { answer: result.text })
+        : run.durable?.close('failed', { last_error: result.error ?? result.tasks.find((task) => task.error)?.error }));
+      return { result };
     } catch (error) {
       if (run.signal?.aborted) this.markCancelled();
+      await run.durable?.close(run.durable.outcomeOf(error) ?? (run.rejected ? 'failed' : undefined), { last_error: messageOf(error) });
       return { result: teamResultOf(run, messageOf(error)), error };
     }
   }
 
+  /** Whether the runs of this team can be written down, or an error that says why not. */
+  private checkDurable(): void {
+    if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
+    for (const agent of [...this.agents, ...this.givenTasks.map((entry) => entry.agent)]) if (agent) assertDurableMember(agent);
+    if ((this.process === 'hierarchical' || this.planningSettings.enabled) && this.agents.some((agent) => agent.name === agent['_generatedName'])) {
+      throw new TypeError(`durable with ${this.planningSettings.enabled ? 'planning' : "process 'hierarchical'"} needs agents with a name: ` +
+        'the model chooses them by it, and a name that was made up is another one in the next process.');
+    }
+  }
+
+  /** Write this run down, or go on with one that was cut off. A team that a tool of a durable run starts is part of that tool call. */
+  private async openDurable(content: string | undefined, resumeRunId: string | undefined): Promise<void> {
+    this.checkDurable();
+    const { DurableTeam, isInside } = await loadNodeOnly<typeof import('./team-durable')>('agent/team-durable');
+    const { _run: run, _durableRuns: runs } = this;
+    throwIfCancelled(run.signal);
+    if (resumeRunId === undefined && isInside()) return;
+    run.durable = new DurableTeam({
+      name: this.name ?? 'AgentTeam',
+      journalPath: this.journalPath,
+      set lastDurableRunId(id: string | undefined) { runs.last = id; },
+      getState: () => this.getAllState(),
+      updateState: (state) => this.updateState(state),
+      deleteState: (key) => this.deleteState(key),
+      context: () => ({ manager: this.contextManager, earlier: this.contextRunOffset }),
+    }, content ?? '', { process: this.process, planning: this.planningSettings.enabled, tasks: this.definition() });
+    await run.durable.openOrResume(resumeRunId, run.signal);
+  }
+
   private async runTasks(content: string | undefined, options: AgentTeamRunOptions): Promise<void> {
+    const { resumeRunId } = options;
+    const isDurable = this.durable || resumeRunId !== undefined;
+    // `runMeta().task` is a text, also when there was no input.
+    if (isDurable) content = content || undefined;
     const printResults = resolveOutputPreset(options.output, 'AgentTeam.start') ?? (this.prints && !this._run.emit);
     const release = holdTasks(this.givenTasks);
     this._active++;
-    let planned = false;
+    let budget: TeamBudget | undefined;
 
     try {
       // Fresh run: clear stale status/results so a reused team does not skip
@@ -1623,47 +1782,30 @@ export class AgentTeam extends TeamState {
       this.resetTaskState(options.rerun ?? false);
       this.contextRunOffset = this.contextManager?.getByRole('assistant').length ?? 0;
       this.runVariables = {};
-      this.runContent = content = this.resumeRun(content, options.rerun);
+      // What the journal has goes before a restored session.
+      this.runContent = content = this.resumeRun(content, options.rerun || resumeRunId !== undefined);
       this.stopRequested = false;
       this.failedStop = undefined;
       linkEntries(this.tasks);
       if (!this._linked) this.taskList.link(this.tasks);
       throwIfCancelled(this._run.signal);
+      if (isDurable) await this.openDurable(content, resumeRunId);
+
+      const { usage } = this._run;
+      if (this._limited && usage) {
+        budget = await (await import('./features/team-budget')).openTeamBudget(this.name ?? 'AgentTeam', this._limited, usage);
+      }
+      const work = <T>(run: () => Promise<T>): Promise<T> => (budget ? budget.spend(run) : run());
 
       await Logger.debug('Starting AgentTeam execution...');
       await Logger.debug('Process mode:', this.process);
       await Logger.debug('Tasks:', this.tasks.map((t) => t.prompt));
 
-      if (this.planningSettings.enabled) {
-        const outcome = await this.applyPlanning(content);
-        planned = outcome === 'planned';
-        if (outcome === 'aborted') {
-          this._run.tasks = [];
-          this._run.problem = 'The plan was rejected.';
-          return;
-        }
-        this._run.tasks = this.tasks;
-      }
+      const { durable } = this._run;
+      const execute = () => (durable ? durable.work(() => this.execute(content)) : this.execute(content));
+      const results = await (budget ? budget.spend(execute) : execute());
 
-      let results: string[];
-
-      if (planned) {
-        // The steps of a plan build on each other, whatever the process (as in Python).
-        results = await this.executeSequential(content);
-      } else if (this.process === 'parallel') {
-        results = await this.executeParallel(content);
-      } else if (this.process === 'hierarchical') {
-        results = await this.executeHierarchical(content);
-      } else if (this.process === 'workflow' && declaresRouting(this.tasks)) {
-        // `workflow` follows the graph only when the tasks actually declare one;
-        // a workflow team whose tasks name no edges runs in order, as before.
-        results = await this.executeWorkflow(content);
-      } else {
-        // sequential (default), and workflow over a list with no edges
-        results = await this.executeSequential(content);
-      }
-
-      if (printResults) {
+      if (results && printResults) {
         await Logger.info('AgentTeam execution completed.');
         for (let i = 0; i < results.length; i++) {
           // What the agent has printed itself is not printed again.
@@ -1672,7 +1814,8 @@ export class AgentTeam extends TeamState {
         }
       }
     } finally {
-      if (planned) recordPlanProgress(this.currentPlan!, this.todoList, this.tasks);
+      budget?.close();
+      if (this.tasks !== this.givenTasks) recordPlanProgress(this.currentPlan!, this.todoList, this.tasks);
       // Planning replaces the tasks for one run only; restore the configured
       // tasks so the next run re-plans from the originals (Python parity:
       // `_run_with_planning` -> `self.tasks = original_tasks`).
@@ -1681,6 +1824,28 @@ export class AgentTeam extends TeamState {
       this._active--;
       release();
     }
+  }
+
+  /** The work of a run. Nothing when its plan was rejected. */
+  private async execute(content: string | undefined): Promise<string[] | undefined> {
+    if (this.planningSettings.enabled) {
+      const outcome = await this.applyPlanning(content);
+      if (outcome === 'aborted') {
+        this._run.tasks = [];
+        this._run.problem = 'The plan was rejected.';
+        return undefined;
+      }
+      this._run.tasks = this.tasks;
+      // The steps of a plan build on each other, whatever the process (as in Python).
+      if (outcome === 'planned') return this.executeSequential(content);
+    }
+    if (this.process === 'parallel') return this.executeParallel(content);
+    if (this.process === 'hierarchical') return this.executeHierarchical(content);
+    // `workflow` follows the graph only when the tasks actually declare one;
+    // a workflow team whose tasks name no edges runs in order, as before.
+    if (this.process === 'workflow' && declaresRouting(this.tasks)) return this.executeWorkflow(content);
+    // sequential (default), and workflow over a list with no edges
+    return this.executeSequential(content);
   }
 
   async chat(content?: string, options?: AgentTeamStartOptions): Promise<string[]>;

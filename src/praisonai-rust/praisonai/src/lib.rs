@@ -437,7 +437,8 @@ pub use parity::{
 
 // Note: The following Python SDK items have Rust equivalents:
 // - `AUTONOMY_PRESETS` - exported from presets module
-// - `RAGCitation` - exported as Citation from rag module  
+// - `RAGCitation` - an alias for `Citation` of the deep research types, not for
+//   the `Citation` that `RAG` returns: that one is `rag::Citation`
 // - `Workflow` - exported from parity module
 // - `loop` is a reserved keyword in Rust, use `loop_step` instead
 // - `config`, `db`, `obs`, `memory`, `tools`, `workflows` are modules in Python

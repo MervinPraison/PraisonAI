@@ -3,12 +3,17 @@
  * chat with tools unless every earlier message comes back with its
  * `reasoning_content`. The server here checks that, as theirs do.
  */
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Agent } from '../../../src/agent/simple';
 
 const weather = { name: 'weather', description: 'w', parameters: { type: 'object', properties: {} }, execute: () => 'sun' };
 const requests: any[] = [];
+/** Some servers count the calls of each reply from zero. */
+let idOf = (thought: number) => `call_${thought}`;
 let server: http.Server;
 let url: string;
 
@@ -27,7 +32,7 @@ beforeAll(async () => {
       }
       const asks = body.messages.at(-1).role === 'user';
       const thought = `thought ${++thoughts}`;
-      const calls = [{ index: 0, id: `call_${thoughts}`, type: 'function', function: { name: 'weather', arguments: '{}' } }];
+      const calls = [{ index: 0, id: idOf(thoughts), type: 'function', function: { name: 'weather', arguments: '{}' } }];
       const said = asks ? { content: null, tool_calls: calls } : { content: 'sunny' };
       const base = { id: 'c', created: 1, model: body.model };
       const finish_reason = asks ? 'tool_calls' : 'stop';
@@ -70,4 +75,20 @@ it('sends DeepSeek an empty one for a restored chat', async () => {
   agent.setHistory([{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }]);
   expect(await agent.chat('Weather?')).toBe('sunny');
   expect(seen[0].messages.find((each: any) => each.role === 'assistant')).toMatchObject({ content: 'hello', reasoning_content: '' });
+});
+
+it('sends it back in a durable run too, when the server gives all calls one id', async () => {
+  const before = idOf;
+  const dir = mkdtempSync(join(tmpdir(), 'reasoning-'));
+  idOf = () => 'call_0';
+  try {
+    const agent = new Agent({ instructions: 'x', verbose: false, llm: 'deepseek-flash', stream: false, apiKey: 'k', baseURL: url, tools: [weather], durable: true, journalPath: join(dir, 'journal.db') } as any);
+    for (const question of ['Weather?', 'And tomorrow?', 'And then?']) expect(await agent.chat(question)).toBe('sunny');
+    const asked = requests[5].messages.filter((each: any) => each.tool_calls);
+    expect(asked.map((each: any) => each.tool_calls[0].id)).toEqual(['call_0', 'call_0', 'call_0']);
+    expect(asked.map((each: any) => each.reasoning_content)).toEqual(asked.map(() => expect.stringMatching(/^thought \d+$/)));
+  } finally {
+    idOf = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

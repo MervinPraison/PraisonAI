@@ -548,6 +548,11 @@ def _coerce_owner_user_id(v):
 _IdList = str | int | list[str | int] | None
 
 
+def _is_number(v) -> bool:
+    """An int from YAML, but not a bool (``True`` is an int in Python)."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 class ChannelConfigSchema(BaseModel):
     """Schema for a single channel configuration.
 
@@ -738,6 +743,25 @@ class ChannelConfigSchema(BaseModel):
         """
         if isinstance(v, str):
             return [item.strip() for item in v.split(",") if item.strip()]
+        # YAML reads an unquoted Telegram/Discord/WhatsApp id as an int.
+        if _is_number(v):
+            return [str(v)]
+        if isinstance(v, list):
+            return [str(item) if _is_number(item) else item for item in v]
+        return v
+
+    @field_validator("home_channel", "approval_channel", "phone_number_id", mode="before")
+    @classmethod
+    def coerce_numeric_id(cls, v):
+        """Accept an unquoted numeric chat or phone number id from YAML."""
+        return str(v) if _is_number(v) else v
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def coerce_numeric_alias_targets(cls, v):
+        """Accept ``aliases: {ops: -1001234567890}`` with an unquoted id."""
+        if isinstance(v, dict):
+            return {k: str(t) if _is_number(t) else t for k, t in v.items()}
         return v
 
     @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
@@ -2205,9 +2229,9 @@ def load_and_validate_gateway_yaml(path: str, apply_env_substitution: bool = Tru
     load_env_file = import_code_module("praisonai_code.cli.utils.env_utils").load_env_file
     load_env_file()
     
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
-    raw = load_composed_yaml(path) or {}
+    raw = load_config_to_run(path) or {}
 
     return validate_gateway_config(raw, apply_env_substitution)
 

@@ -555,6 +555,7 @@ def test_the_quick_check_finds_every_pattern():
     pem = "-----BEGIN {0}PRIVATE KEY-----\nabc\n-----END {0}PRIVATE KEY-----"
     samples = [KEY, "sk-ab****yz", "AKIA" + "A1" * 8, *(f"gh{c}_" + "a1" * 10 for c in "pousr"),
                "github_pat_" + "a1" * 12, "AIza" + "a" * 35, *(f"xox{c}-" + "1" * 12 for c in "baprs"),
+               *(start + "a1" * 10 for start in ("tvly-", "xai-", "gsk_", "hf_")),
                "Bearer " + "a1" * 10, "eyJ" + "a" * 9 + ".b." + "c" * 9, pem.format(""), pem.format("RSA ")]
     for pattern in secrets._CREDENTIAL_SHAPE_PATTERNS:  # a new pattern needs a sample here
         assert any(re.search(pattern, sample) for sample in samples), pattern

@@ -163,6 +163,23 @@ async def test_async_ollama_resolves_same_turn_tool_result_references(monkeypatc
     ]
 
 
+def test_ollama_empty_error_field_is_a_result():
+    from praisonaiagents.llm.llm import _ollama_tool_result_is_successful
+
+    llm = LLM(model="ollama/llama3")
+    row = {"success": True, "path": "/data/report.csv", "error": ""}
+    for result in (row, [row]):
+        content = llm._create_tool_message("fetch", result, "c1", is_ollama=True)["content"]
+        assert content.startswith("Tool execution complete.")
+        assert "/data/report.csv" in content
+        assert "/data/report.csv" in llm._generate_ollama_tool_summary([result], "")
+    failed = llm._create_tool_message("fetch", {"error": "disk full"}, "c1", is_ollama=True)["content"]
+    assert "encountered an error:\ndisk full" in failed
+    assert "wasn't able to complete" in llm._generate_ollama_tool_summary([{"error": "disk full"}], "")
+    assert _ollama_tool_result_is_successful({"path": "/data/report.csv", "error": ""})
+    assert not _ollama_tool_result_is_successful({"error": "disk full"})
+
+
 @pytest.fixture
 def private_home(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))

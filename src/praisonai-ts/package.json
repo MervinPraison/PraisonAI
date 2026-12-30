@@ -1,6 +1,6 @@
 {
   "name": "praisonai",
-  "version": "1.14.0",
+  "version": "1.15.0",
   "description": "Open-source TypeScript and JavaScript AI agent framework for Node.js, on hosted or local models. The JavaScript SDK of PraisonAI.",
   "type": "commonjs",
   "main": "dist/index.js",
@@ -471,6 +471,17 @@
       },
       "default": "./dist/integrations/voice/index.js"
     },
+    "./kanban": {
+      "import": {
+        "types": "./dist/esm/kanban/index.d.ts",
+        "default": "./dist/esm/kanban/index.js"
+      },
+      "require": {
+        "types": "./dist/kanban/index.d.ts",
+        "default": "./dist/kanban/index.js"
+      },
+      "default": "./dist/kanban/index.js"
+    },
     "./knowledge": {
       "import": {
         "types": "./dist/esm/knowledge/index.d.ts",
@@ -814,6 +825,7 @@
     "prebuild": "npm run clean",
     "check:webview": "node scripts/webview-gate.mjs",
     "check:examples": "tsc -p tsconfig.examples.json",
+    "check:samples": "tsc -p ../../examples/js/tsconfig.check.json",
     "test:live": "jest -c jest.live.config.ts",
     "test:live:stand-in": "node -e \"process.env.LIVE_TEST_STAND_IN='1';require('jest').run(['-c','jest.live.config.ts',...process.argv.slice(1)])\" --",
     "check:docs": "node scripts/check-doc-samples.mjs ."

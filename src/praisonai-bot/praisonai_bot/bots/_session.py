@@ -68,8 +68,23 @@ _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
 # Reserved metadata for the Gateway channel schema handoff to this package.
 _GATEWAY_CHANNEL_SESSION_METADATA_KEY = "_praisonai_gateway_channel_session"
 
+
+class _TurnNotice(str):
+    """What ``chat()`` returns when the agent did not run: a notice, not an answer."""
+
+
 # The reply to a message that arrives while the bot is draining for a restart.
-RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message again in a minute.")
+
+# Finished background jobs may start this many turns for one message (#8562). All
+# turns that follow from the message share the list of the jobs that started one, so
+# a turn that launches several jobs cannot multiply them.
+_MAX_JOB_TURNS = 5
+_JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
+# The controllers of the turn that launched the job, see ``_launcher_ended()``.
+_JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
+# Filled for the turn of a job when a later message cuts it: that is no stop.
+_JOB_CUT: contextvars.ContextVar = contextvars.ContextVar("job_cut", default=None)
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
@@ -429,6 +444,7 @@ class BotSessionManager:
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
+        self._job_turn_tasks: set = set()  # turns started by finished background jobs
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
@@ -506,6 +522,7 @@ class BotSessionManager:
         self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
         self._queued_turns = 0  # accepted turns that wait for a free run slot
         self._sends = 0  # messages that are on their way to the platform
+        self._receiving_hooks = 0
         self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
@@ -1919,6 +1936,100 @@ class BotSessionManager:
             )
         return _stricter_tool_policy(grant.tool_policy, tool_policy)
 
+    def _start_job_turn(
+        self, context: contextvars.Context, loop: asyncio.AbstractEventLoop,
+        bound: tuple, route: Dict[str, str], controllers: list, started: list,
+        messenger: Any, prompt: str, *, job_id: str, fallback: str,
+    ) -> bool:
+        """Schedule a new turn for a finished background job (#8562).
+
+        ``context``, ``loop``, ``bound`` (agent, tool policy, profile), ``route``
+        and ``controllers`` are those of the turn that launched the job, and
+        ``started`` is the list described at ``_MAX_JOB_TURNS``. Returns at once,
+        so no worker thread waits for a model turn; ``False``: none starts, and
+        the caller sends the result as text.
+        """
+        if self._drop_turn and self._drop_turn(str(route["user_id"]), str(route["chat_id"])):
+            logger.info("Dropped background job %s: its user has no access now", job_id)
+            return True  # nothing is sent either
+        if (
+            self._draining
+            or self._launcher_ended(controllers)
+            or len(started) >= _MAX_JOB_TURNS
+            or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
+        ):
+            return False
+        started.append(job_id)
+        task = context.run(
+            loop.create_task,
+            self._run_job_turn(
+                bound, route, messenger, prompt, job_id, fallback, controllers, started
+            ),
+        )
+        self._job_turn_tasks.add(task)  # the loop keeps only a weak reference
+        task.add_done_callback(self._job_turn_tasks.discard)
+        return True
+
+    def _launcher_ended(self, controllers: list) -> bool:
+        """Whether a job of these runs may no longer start a turn in their session."""
+        return (
+            self._delivery_router is None  # the gateway stopped this channel
+            or any(controller.is_set() for controller in controllers)  # /stop
+            or self._was_reset(controllers)
+        )
+
+    def _was_reset(self, controllers: list) -> bool:
+        """Whether ``/new`` cleared the conversation since these runs started."""
+        return any(self._last_reset.get(c.session_key) != c.last_reset for c in controllers)
+
+    async def _run_job_turn(
+        self, bound: tuple, route: Dict[str, str], messenger: Any,
+        prompt: str, job_id: str, fallback: str, controllers: list, started: list,
+    ) -> None:
+        """Run the turn of a finished job and send its reply to the chat.
+
+        ``fallback`` is sent instead when the turn gives no answer, so that the
+        job's result is not lost.
+        """
+        from praisonaiagents.bots.silence import classify_final
+
+        agent = bound[0]
+        _JOB_TURNS.set(started)
+        _JOB_LAUNCHED_BY.set(controllers)
+        cut: list = []
+        _JOB_CUT.set(cut)
+        self.bind_turn(*bound)
+        if getattr(agent, "voices", None):
+            from ._room import REPLY_TARGET
+
+            REPLY_TARGET.set(None)  # of the old turn; this reply is one message
+        with self.sending():  # a drain waits for the turn and its reply
+            try:
+                reply = await self.chat(
+                    agent, prompt=prompt, correlation_id=f"job:{job_id}", **route
+                )
+            except InterruptedError as e:
+                # A later message or its own time limit cut it, else it was stopped.
+                if not (cut or str(e).endswith("timeout")):
+                    logger.info("The turn for background job %s was stopped", job_id)
+                    return
+                reply = fallback
+            except Exception as e:
+                logger.warning("The turn for background job %s failed: %s", job_id, e)
+                reply = fallback
+            else:
+                kind = classify_final(reply)
+                if kind == "silence":
+                    return
+                if kind == "empty" or isinstance(reply, _TurnNotice):
+                    reply = fallback
+            if reply:
+                sent = await messenger.send("origin", reply)
+                if not sent.ok:
+                    logger.warning(
+                        "The reply for background job %s was not sent: %s", job_id, sent.summary
+                    )
+
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
 
@@ -2010,7 +2121,12 @@ class BotSessionManager:
         routed = self._routed_turn()
         if routed and routed[1] is not None:
             agent = routed[1]
-        staged_policy = self._pending_tool_policies.pop(id(agent), None)
+        # A turn that a background job started (#8562) has a route of its own. What
+        # is staged now is for a message that waits for its ``chat()``: leave it.
+        job_turn = bool(routed and _JOB_TURNS.get())
+        run_controllers: list = []  # of this turn, for the jobs that it launches
+        job_turns = _JOB_TURNS.get() if job_turn else []  # a message starts at 0
+        staged_policy = None if job_turn else self._pending_tool_policies.pop(id(agent), None)
         if routed:
             staged_policy = routed[2]
         if tool_policy is None:
@@ -2024,7 +2140,7 @@ class BotSessionManager:
         # otherwise the last-staged instance fallback (for agentless callers).
         # Reset in the finally so it never leaks into an unrelated later turn
         # sharing this task (fail-closed: unscoped stays unscoped).
-        staged_profile = self._pending_profile_namespaces.pop(id(agent), None)
+        staged_profile = None if job_turn else self._pending_profile_namespaces.pop(id(agent), None)
         if staged_profile is None:
             staged_profile = self._staged_profile_namespace
         if routed:
@@ -2033,7 +2149,8 @@ class BotSessionManager:
             staged_profile = _ACTIVE_PROFILE_NS.get()
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
-        self._staged_profile_namespace = None
+        if not job_turn:
+            self._staged_profile_namespace = None
         profile_token = _ACTIVE_PROFILE_NS.set(staged_profile or None)
 
         # Mint/adopt an end-to-end correlation id and bind it for this turn so
@@ -2118,8 +2235,9 @@ class BotSessionManager:
                 }
                 # Attribute each turn to its sender so the agent can follow a
                 # multi-party thread ("who said what"). Only applied in the
-                # shared per_chat session; per_user content is untouched.
-                if not replay:
+                # shared per_chat session; per_user content is untouched. The
+                # result of a background job is nobody's message.
+                if not (replay or job_turn):
                     prompt = self._attribute(prompt, user_name or user_id)
 
         # Temporal grounding (Issue #2834): stamp each inbound turn with its real
@@ -2152,7 +2270,7 @@ class BotSessionManager:
             if self._inject_session_context:
                 # Detect chat type and build origin
                 from .delivery import detect_chat_type
-                chat_type = detect_chat_type(self._platform, chat_id)
+                chat_type = chat_type or detect_chat_type(self._platform, chat_id)
                 origin = Origin(
                     platform=self._platform,
                     chat_type=chat_type,
@@ -2252,6 +2370,16 @@ class BotSessionManager:
                         if isinstance(_ic, InterruptController)
                         else None
                     ),
+                    continue_turn=partial(
+                        self._start_job_turn,
+                        contextvars.copy_context(),
+                        asyncio.get_running_loop(),
+                        (agent, tool_policy, staged_profile),
+                        dict(user_id=user_id, chat_id=chat_id, thread_id=thread_id,
+                             user_name=user_name, account=account, chat_type=chat_type),
+                        run_controllers,
+                        job_turns,
+                    ) if origin_source is not None else None,
                 )
                 messenger_token = _register_messenger(messenger)
             except Exception as e:  # pragma: no cover — defensive
@@ -2336,7 +2464,7 @@ class BotSessionManager:
                             )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("Failed to release claim on shed: %s", e)
-                    return _rej.message
+                    return _TurnNotice(_rej.message)
                 # The gate is held for the full turn; released in the outer
                 # finally below so a slot is never leaked on any exit path.
                 async with user_lock:
@@ -2386,11 +2514,14 @@ class BotSessionManager:
                                 )
                             except Exception as exc:  # pragma: no cover — defensive
                                 logger.debug("Failed to release claim on shed: %s", exc)
-                        return rejection.message
+                        return _TurnNotice(rejection.message)
                     try:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
                             logger.info("Dropped a waiting message: its run was cancelled")
                             raise InterruptedError("Run cancelled")
+                        if job_turn and self._launcher_ended(_JOB_LAUNCHED_BY.get()):
+                            # While this turn waited: its result goes out as text.
+                            raise RuntimeError("Stopped, reset or restarted in the meantime")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2470,6 +2601,9 @@ class BotSessionManager:
 
                             controller = InterruptController() if InterruptController else None
                             if controller:
+                                controller.session_key = _inflight_key
+                                controller.last_reset = self._last_reset.get(_inflight_key)
+                                run_controllers.append(controller)
                                 self._active_runs[storage_key] = controller
                                 self._run_origins[id(controller)] = (
                                     controller, str(user_id), str(chat_id)
@@ -2666,8 +2800,12 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn whose tools may have run.
-                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
+                            # for a turn whose tools may have run, and for one that a
+                            # background job started: its chat gets the result as text.
+                            if (
+                                self._dlq is not None and not job_turn
+                                and may_repeat(exc) and not isinstance(exc, BotRunTimeout)
+                            ):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2819,7 +2957,12 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
-                                if getattr(controller, "superseded", False):
+                                if getattr(controller, "superseded", False) and (
+                                    # else ``/new`` cleared this conversation
+                                    not self._was_reset([controller])
+                                ):
+                                    if job_turn:
+                                        _JOB_CUT.get().append(True)
                                     # The next message is often about this one.
                                     try:
                                         await loop.run_in_executor(None, partial(
@@ -2845,14 +2988,21 @@ class BotSessionManager:
                     # current context so the turn-local profile scope (Issue
                     # #4341) reaches ``_storage_key`` on the executor thread —
                     # otherwise the save would land in the unscoped key.
-                    _save_ctx = contextvars.copy_context()
-                    await loop.run_in_executor(
-                        None,
-                        partial(
-                            _save_ctx.run,
-                            partial(self._save_history, user_id, updated_history, **route),
-                        ),
-                    )
+                    # An adapter keeps ``/new`` behind the turns of messages, but not
+                    # behind a job's turn: do not bring back what it cleared.
+                    if not (job_turn and controller and self._was_reset([controller])):
+                        _save_ctx = contextvars.copy_context()
+                        await loop.run_in_executor(
+                            None,
+                            partial(
+                                _save_ctx.run,
+                                partial(self._save_history, user_id, updated_history, **route),
+                            ),
+                        )
+                        if job_turn and controller and self._was_reset([controller]):
+                            # ``/new`` came while the save ran.
+                            key = self._storage_key(user_id, **route)  # per_chat: shared
+                            self._clear_session_data(key, self._persist_key(key))
 
                     # Normalise an agent-emitted presentation (if any) into
                     # (text, presentation). Agents/hooks may return a plain str
@@ -3206,7 +3356,18 @@ class BotSessionManager:
 
     def running_turns(self) -> int:
         """How many accepted turns have not ended: they wait for a run slot, run or reply."""
-        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+        turns = sum(self._in_flight.values()) + self._queued_turns
+        return (turns or self._sends) + self._receiving_hooks
+
+    @contextmanager
+    def receiving_hook(self):
+        """Count a distinct inbound message waiting for its received hook."""
+        self._receiving_hooks += 1
+        try:
+            yield
+        finally:
+            self._receiving_hooks -= 1
+            self._last_work = time.monotonic()
 
     @contextmanager
     def sending(self):

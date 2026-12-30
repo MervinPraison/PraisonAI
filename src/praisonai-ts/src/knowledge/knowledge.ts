@@ -139,6 +139,8 @@ export interface KnowledgeSearchCallOptions extends KnowledgeSearchOptions {
   rerank?: boolean | null;
   /** TS-only: the lowest score of the search itself. What is below it is not reranked. */
   minScore?: number;
+  /** TS-only: cancels the requests of a reranker that asks a model or a service. */
+  signal?: AbortSignal;
 }
 
 /** Options for `Knowledge.index()`. knowledge.py:710-720 */
@@ -480,7 +482,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *   `reranker.default_rerank`), `limit` (default 10), `filters` (metadata equality)
    */
   async search(query: string, options: KnowledgeSearchCallOptions = {}): Promise<SearchResult> {
-    const { limit = 10, filters = null, minScore } = options;
+    const { limit = 10, filters = null, minScore, signal } = options;
     let { rerank = null } = options;
     if (rerank === null || rerank === undefined) {
       rerank = Boolean(this.config.reranker?.default_rerank);
@@ -491,7 +493,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
     if (saved) {
       // The store applies the scope and the filters. Ask for more when they are reranked, as Python does.
       const lowest = this._config?.similarityThreshold ?? -Infinity;
-      const found = await saved.search(query, { ...options, rerank: undefined, limit: rerank ? limit * 4 : limit });
+      const found = await saved.search(query, { ...options, rerank: undefined, signal: undefined, limit: rerank ? limit * 4 : limit });
       matched = found.results.filter((item) => item.score >= lowest);
     } else {
       // Retrieve everything the store will give us, then apply scope/filters
@@ -506,21 +508,22 @@ export class Knowledge implements KnowledgeStoreProtocol {
     if (minScore !== undefined) matched = matched.filter((item) => item.score >= minScore);
     const totalCount = matched.length;
     if (rerank && totalCount > 0) {
-      matched = await this.applyRerank(query, matched.slice(0, limit * 4)); // a model may be asked about each
+      matched = await this.applyRerank(query, matched.slice(0, limit * 4), signal); // a model may be asked about each
     }
     return createSearchResult({ results: matched.slice(0, limit), query, totalCount });
   }
 
-  private async applyRerank(query: string, items: SearchResultItem[]): Promise<SearchResultItem[]> {
+  private async applyRerank(query: string, items: SearchResultItem[], signal?: AbortSignal): Promise<SearchResultItem[]> {
     this._reranker ??= import('./reranker').then(({ createReranker }) =>
       this._config?.rerankerInstance ?? createReranker(this._config?.reranker, this._config?.models?.ask));
     const reranker = await this._reranker;
     const byId = new Map(items.map((i) => [i.id, i]));
     let reranked: Awaited<ReturnType<BaseReranker['rerank']>>;
     try {
-      reranked = await reranker.rerank(query, items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })));
+      reranked = await reranker.rerank(query, items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })), signal && { signal });
       this._rerankFailure = undefined;
     } catch (error) {
+      if (signal?.aborted) throw error;
       const why = (error as Error)?.message ?? String(error);
       if (why !== this._rerankFailure) console.warn(`[praisonai] Knowledge: reranking failed, so the order of the search is used: ${why}`);
       this._rerankFailure = why; // said once, not for each search
