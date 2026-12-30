@@ -1316,6 +1316,26 @@ class BotHandler:
             **agent_kwargs,
         )
 
+    @staticmethod
+    def _standard_tools() -> List:
+        """The tools of a bot whose channel does not list its own ``default_tools``."""
+        tools = []
+        try:
+            from praisonaiagents.tools import execute_command, search_web
+            tools.append(execute_command)
+            tools.append(search_web)
+            logger.info("Default tools enabled: execute_command, search_web")
+        except ImportError:
+            logger.warning("Default tools not available from praisonaiagents.tools")
+
+        try:
+            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
+            tools.extend([schedule_add, schedule_list, schedule_remove])
+            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
+        except ImportError:
+            logger.warning("Schedule tools not available from praisonaiagents.tools")
+        return tools
+
     def _build_tools(self, capabilities: BotCapabilities) -> List:
         """Build tools list from capabilities."""
         import os
@@ -1327,21 +1347,14 @@ class BotHandler:
             os.environ["WEB_SEARCH_PROVIDER"] = capabilities.web_search_provider
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
-        # Default tools: execute_command, search_web, schedule tools (always enabled)
-        try:
-            from praisonaiagents.tools import execute_command, search_web
-            tools.append(execute_command)
-            tools.append(search_web)
-            logger.info("Default tools enabled: execute_command, search_web")
-        except ImportError:
-            logger.warning("Default tools not available from praisonaiagents.tools")
-        
-        try:
-            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
-            tools.extend([schedule_add, schedule_list, schedule_remove])
-            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
-        except ImportError:
-            logger.warning("Schedule tools not available from praisonaiagents.tools")
+        # Default tools: the channel's own list, else execute_command, search_web and schedule tools
+        if names := channel_settings(capabilities.channel).get("default_tools"):
+            if capabilities.exec_enabled and "execute_command" not in names:
+                names = [*names, "execute_command"]
+            tools.extend(self._resolve_tools(names))
+            logger.info("Default tools of the channel: %s", ", ".join(names))
+        else:
+            tools.extend(self._standard_tools())
         
         # Browser tool: prefer praisonai-browser local (Playwright) automation
         # so navigate/snapshot/click work without cloud credentials. Fall back to

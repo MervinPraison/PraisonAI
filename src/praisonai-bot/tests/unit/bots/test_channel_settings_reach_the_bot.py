@@ -246,3 +246,83 @@ async def test_a_bot_outside_a_gateway_still_asks(start, tmp_path, monkeypatch, 
     agent = await _agent_of(start, {"token": "1:a", "auto_approve_tools": True}, tmp_path, monkeypatch)
     assert getattr(agent, "_approval_backend", None) is None
     assert "auto_approve_tools" in caplog.text
+
+
+@pytest.mark.parametrize("access", [None, "ro"])
+def test_a_routed_agent_uses_the_workspace_of_the_channel(access, tmp_path, monkeypatch):
+    from praisonaiagents.approval import AutoApproveBackend
+    from praisonaiagents.tools import write_file
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    channel = {"workspace_dir": str(folder), **({"workspace_access": access} if access else {})}
+    gateway, agent = WebSocketGateway(), Agent(name="a", instructions="hi", tools=[write_file])
+    gateway._register_channel_shell_cfg("telegram", with_settings(BotConfig(auto_approve_tools=True), channel), channel)
+    routed = gateway._apply_channel_shell("telegram", agent)
+    assert routed is gateway._apply_channel_shell("telegram", agent)
+    # The folder alone does not make it approve or learn by itself.
+    assert routed._approval_backend is None and routed._learn_config is None
+    routed._approval_backend = AutoApproveBackend()
+    routed.execute_tool("write_file", {"filepath": "new.txt", "content": "x"})
+    assert not (tmp_path / "new.txt").exists()
+    assert (folder / "new.txt").exists() is (access is None)
+    assert agent.tools == [write_file]
+
+
+def test_a_routed_agent_has_no_tools_when_the_folder_cannot_be_used(tmp_path):
+    from praisonaiagents.tools import write_file
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    (tmp_path / "file").write_text("")
+    channel = {"workspace_dir": str(tmp_path / "file" / "x")}
+    gateway, agent = WebSocketGateway(), Agent(name="a", instructions="hi", tools=[write_file])
+    gateway._register_channel_shell_cfg("telegram", with_settings(BotConfig(), channel), channel)
+    assert not gateway._apply_channel_shell("telegram", agent).tools
+    assert agent.tools == [write_file]
+
+
+def test_a_routed_agent_gets_the_default_tools_of_the_channel():
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    channel = {"default_tools": ["search_web"]}
+    gateway, agent = WebSocketGateway(), Agent(name="a", instructions="hi")
+    gateway._register_channel_shell_cfg("telegram", with_settings(BotConfig(), channel), channel)
+    tools = [getattr(t, "__name__", t) for t in gateway._apply_channel_shell("telegram", agent).tools]
+    assert "search_web" in tools and "schedule_add" not in tools
+    gateway._register_channel_shell_cfg("telegram", BotConfig(), {})
+    assert gateway._apply_channel_shell("telegram", agent) is agent
+
+
+@pytest.mark.parametrize("order", [(None, False), (False, None)])
+def test_a_platform_without_learning_keeps_it_off_next_to_one_that_learns(order):
+    from praisonai_bot.bots import Bot
+
+    agent = Agent(name="a", instructions="hi")
+    bots = [Bot("telegram", agent=agent, token="1:a", **({} if learn is None else {"learn": learn}))
+            for learn in order]
+    built = [bot._build_adapter()._agent for bot in bots]
+    assert [a._learn_config is not None for a in built] == [learn is None for learn in order]
+
+
+def test_an_agent_that_is_set_later_keeps_the_workspace_of_the_platform(tmp_path):
+    from praisonai_bot.bots import Bot
+
+    bot = Bot("telegram", agent=Agent(name="a", instructions="hi"), token="1:a",
+              workspace_dir=str(tmp_path / "work"))
+    bot._adapter = bot._build_adapter()
+    bot.agent = Agent(name="b", instructions="hi")
+    assert bot._adapter._agent.name == "b"
+    assert bot._adapter._agent._workspace.root == tmp_path / "work"
+
+
+@pytest.mark.parametrize("exec_enabled", [False, True])
+def test_bot_start_gives_the_default_tools_of_the_channel(exec_enabled):
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+    tools = BotHandler()._build_tools(BotCapabilities(
+        channel={"default_tools": ["search_web"]}, exec_enabled=exec_enabled))
+    assert [t.__name__ for t in tools] == ["search_web", "execute_command"][:1 + exec_enabled]

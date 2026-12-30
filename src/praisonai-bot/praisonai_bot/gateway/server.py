@@ -12771,15 +12771,25 @@ class WebSocketGateway:
     def _register_channel_shell_cfg(
         self, channel_name: str, config: Any, ch_cfg: Dict[str, Any]
     ) -> None:
-        """Remember a channel's shell opt-in for per-message routed agents.
+        """Remember a channel's shell, workspace and default tools for per-message routed agents.
 
         ``_create_bot`` applies ``enable_shell_tools`` to the default channel
         clone, but ``_inject_routing_handler`` swaps in a routed agent per
         message. Recording the channel's shell config here lets that handler
         re-apply the same (idempotent) setup so routed agents are not silently
-        stripped of ``execute_command`` despite ``allow_shell: true``.
+        stripped of ``execute_command`` despite ``allow_shell: true``. The same
+        goes for the folder, the access mode and the default tools of the channel.
         """
+        from praisonai_bot.bots._defaults import _workspace_is_set
+
         if ch_cfg and ch_cfg.get("allow_shell"):
+            self._channel_shell_cfg[channel_name] = (config, dict(ch_cfg))
+        elif _workspace_is_set(config) or (ch_cfg and ch_cfg.get("default_tools")):
+            # A routed agent learns and approves by itself only when the channel says so.
+            config = copy.copy(config)
+            if ch_cfg.get("auto_approve_tools") is None:
+                config.auto_approve_tools = False
+            config.metadata = {"learn": False, **(config.metadata or {})}
             self._channel_shell_cfg[channel_name] = (config, dict(ch_cfg))
         else:
             self._channel_shell_cfg.pop(channel_name, None)
@@ -12803,10 +12813,10 @@ class WebSocketGateway:
     def _apply_channel_shell(
         self, channel_name: str, agent: "Agent"
     ) -> "Agent":
-        """Return a shell-enabled variant of a routed agent for this channel.
+        """Return a variant of a routed agent with this channel's shell, workspace and tools.
 
-        No-op (returns the same instance) when the channel did not opt into
-        shell execution. When it did, the routed agent is cloned once per
+        No-op (returns the same instance) when the channel sets none of them.
+        When it does, the routed agent is cloned once per
         ``(channel, agent)`` and shell-enabled, so the shared agent used by
         other non-shell channels never gains ``execute_command`` and the setup
         is computed once rather than on every inbound message.
@@ -12825,6 +12835,7 @@ class WebSocketGateway:
         try:
             from praisonai_bot.bots._defaults import (
                 _sync_approval_registry,
+                _workspace_is_set,
                 apply_bot_smart_defaults,
                 enable_shell_tools,
             )
@@ -12869,12 +12880,15 @@ class WebSocketGateway:
                 _sync_approval_registry(enabled)
             self._shell_routed_agents[cache_key] = enabled
             return enabled
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:
             logger.warning(
                 "Failed to apply shell config to routed agent on channel %r: %s",
                 channel_name,
                 exc,
             )
+            if _workspace_is_set(config):  # no tools without the folder or the limit asked for
+                agent = agent.clone_for_channel()
+                agent.tools = []
             return agent
 
     @staticmethod
