@@ -253,7 +253,7 @@ export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, for
     for (const [target, file] of files) {
       const { bytes } = before.get(target)!;
       if (!file && !bytes) continue;
-      undo.push(() => (bytes ? place.write(target, bytes) : place.remove(target, { force: true })));
+      undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
       if (file) await place.write(target, file);
       else await place.remove(target, { force: true });
     }

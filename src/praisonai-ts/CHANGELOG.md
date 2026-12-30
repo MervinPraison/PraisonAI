@@ -307,6 +307,7 @@ What changed in each release of the `praisonai` npm package.
 - A tool definition without the wrapper `function: { ... }` is taken. One without a name gives an error that says so.
 - Two chats that save to one history file keep the lines of both.
 - The `signal` of a call also stops the requests that search the knowledge: the search query, the reranker and `RAG`.
+- `toolsRunOn` with an alpine image: a command that ran out of time says so. It was reported as a failure with exit code 143.
 - A reranker with `topK` of 0 or less returns nothing, and asks no provider. (Thanks to @r1shabhsharma05.)
 - `historyLimit: 0`, or `getMessages(id, 0)` on a database or a session store, gives no messages. It gave the
   whole conversation. `PostgresSessionStorage` and `SQLiteAdapter` with a limit give the last messages in

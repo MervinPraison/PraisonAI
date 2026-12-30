@@ -2,7 +2,7 @@
  * The file, coding and Python tools in the place of `toolsRunOn`. The place here is a real `sh` in a folder of its own,
  * so that a command that a container could not run fails here too.
  */
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -144,6 +144,45 @@ describe('writing and reading', () => {
     await expect(call('read_file', { filepath: 'notes.txt' })).rejects.toThrow();
   });
 
+  it('sends nothing of a file of keys before the yes', async () => {
+    approve = false;
+    put(there, '.env', 'KEY=1');
+    fs.symlinkSync('.env', at('notes.txt'));
+    const sent: string[] = [];
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, execute: async (...given) => {
+      const result = await provider.execute(...given);
+      sent.push(result.stdout);
+      return result;
+    } });
+    for (const filepath of ['.env', 'notes.txt']) await expect(call('read_file', { filepath })).rejects.toThrow('can hold keys');
+    expect(asked).toEqual(['read_file', 'read_file']);
+    expect(sent.join()).not.toContain(Buffer.from('KEY=1').toString('base64'));
+    put(there, '.env', Buffer.alloc(21 * 1024 * 1024));
+    await expect(call('read_file', { filepath: '.env' })).rejects.toThrow('can hold keys');
+  });
+
+  it('compares only files that the agent knows', async () => {
+    put(there, 'known.txt', 'x');
+    put(there, 'folder/a.txt', 'x');
+    for (const name of ['large.bin', 'other.bin']) put(there, name, Buffer.alloc(21 * 1024 * 1024));
+    await call('read_file', { filepath: 'known.txt' });
+    await call('delete_file', { filepath: 'large.bin' });
+    await call('move_file', { src: 'other.bin', dst: 'moved.bin' });
+    await call('move_file', { src: 'folder', dst: 'moved' });
+    expect(fs.readdirSync(there).sort()).toEqual(['known.txt', 'moved', 'moved.bin']);
+  });
+
+  it('finds the newest file first, also within one second', async () => {
+    ['a.txt', 'c.txt', 'b.txt'].forEach((name, i) => {
+      put(there, name, 'x');
+      fs.utimesSync(at(name), 1_700_000_000 + i / 10, 1_700_000_000 + i / 10);
+    });
+    const newest = await call('glob', { pattern: '*.txt', max_results: 1 });
+    // The `stat` of a small image may know whole seconds only.
+    if (spawnSync('sh', ['-c', `stat -c %y '${at('b.txt')}' 2>/dev/null || stat -f %Fm '${at('b.txt')}'`]).stdout.includes('.2')) expect(newest).toContain('b.txt');
+  });
+
   it('does not lose a change that the agent has not seen', async () => {
     put(there, 'a.txt', 'one\n');
     await call('read_file', { filepath: 'a.txt' });
@@ -153,7 +192,7 @@ describe('writing and reading', () => {
       ['edit_file', { filepath: 'a.txt', old_string: 'two', new_string: 'x' }],
       ['delete_file', { filepath: 'a.txt' }],
       ['move_file', { src: 'a.txt', dst: 'b.txt' }],
-      ['apply_patch', { patch: '*** Begin Patch\n*** Delete File: a.txt\n*** End Patch' }],
+      ['apply_patch', { patch: '*** Delete File: a.txt' }],
     ] as const) await expect(call(name, args)).rejects.toThrow('a.txt changed since');
     expect(text('a.txt')).toBe('two\n');
     await call('write_file', { filepath: 'a.txt', content: 'x', force: true });
@@ -229,9 +268,9 @@ describe('the same answers as on the host', () => {
     ['delete_file', { filepath: 'src/z.ts' }],
     ['delete_file', { filepath: 'src' }],
     ['delete_file', { filepath: 'nowhere' }],
-    ['apply_patch', { patch: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-const hello = 1;\n+const bye = "$2";\n*** Add File: n/new.txt\n+it\'s\n*** Delete File: src/z.ts\n*** Update File: readme.md\n*** Move to: docs/readme.md\n@@\n-hello again\n+bye\n*** End Patch' }],
-    ['apply_patch', { patch: '*** Begin Patch\n*** Delete File: src/z.ts\n*** Update File: readme.md\n@@\n-not there\n+x\n*** End Patch' }],
-    ['apply_patch', { patch: '*** Begin Patch\n*** Add File: readme.md\n+x\n*** End Patch' }],
+    ['apply_patch', { patch: '*** Update File: src/a.ts\n@@\nconst hello = 1;\n===\nconst bye = "$2";\n*** Add File: n/new.txt\nit\'s\n*** Delete File: src/z.ts\n*** Move File: readme.md -> docs/readme.md\n@@\nhello again\n===\nbye' }],
+    ['apply_patch', { patch: '*** Delete File: src/z.ts\n*** Update File: readme.md\n@@\nnot there\n===\nx' }],
+    ['apply_patch', { patch: '*** Add File: readme.md\nx' }],
   ])('%s %j', async (name, args) => {
     const outcome = async (run: () => Promise<unknown>) => {
       try {
@@ -245,6 +284,8 @@ describe('the same answers as on the host', () => {
     const plain = (value: unknown) => JSON.parse(JSON.stringify(value).split(there).join('<root>').split(host).join('<root>'),
       (key, inner) => (key === 'ran_on' ? undefined : inner));
     const expected = await outcome(async () => tools[name].execute(args));
+    // An error about the call itself would be the same on both sides, and compare nothing.
+    expect(String(expected.error)).not.toMatch(/Invalid|patch is empty/);
     expect(plain(await outcome(() => call(name, args)))).toEqual(plain(expected));
     expect(tree(there)).toEqual(tree(host));
   });
@@ -299,6 +340,59 @@ describe('execute_code', () => {
     expect(answer).toMatchObject({ success: false, ran_on: 'box' });
     expect(answer.stderr).toMatch(/1 second/);
   }, 20_000);
+});
+
+describe('a cancelled run', () => {
+  const cancel = (name: string, args: Record<string, unknown>, when: (command: string) => boolean) => {
+    const run = new AbortController();
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, execute: (id, command, config) => {
+      const work = provider.execute(id, command, config);
+      if (when(command) && !run.signal.aborted) setTimeout(() => run.abort(new Error('cancelled by the test')), 300);
+      return work;
+    } });
+    return place.runTool(name, args, async () => undefined, tools[name], { agentName: 'a', signal: run.signal } as any);
+  };
+  const temporary = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('praisonai-') && fs.existsSync(path.join(os.tmpdir(), name, 'program.py')));
+
+  it('ends Python at once, and leaves nothing there', async () => {
+    const before = temporary();
+    const start = Date.now();
+    await expect(cancel('execute_code', { code: 'while True: pass' }, (command) => command.includes('program.py'))).rejects.toThrow();
+    expect(Date.now() - start).toBeLessThan(10_000);
+    expect(commands.at(-1)).toContain('kill -9');
+    expect(temporary()).toEqual(before);
+  }, 20_000);
+
+  it('leaves no part of a file that was on its way', async () => {
+    put(there, 'a.txt', 'old');
+    let count = 0;
+    const slow = shell(() => there);
+    const run = new AbortController();
+    place = new ComputeToolPlace({ ...slow, execute: (...given) => {
+      if (++count === 2) run.abort(new Error('cancelled by the test'));
+      return slow.execute(...given);
+    } });
+    await expect(place.runTool('write_file', { filepath: 'a.txt', content: 'x'.repeat(400_000) }, async () => undefined, tools.write_file, { agentName: 'a', signal: run.signal } as any)).rejects.toThrow();
+    expect(fs.readdirSync(there)).toEqual(['a.txt']);
+    expect(text('a.txt')).toBe('old');
+  });
+
+  it('takes back the files of a patch that was not done to its end', async () => {
+    put(there, 'a.txt', 'a\n');
+    put(there, 'b.txt', 'b\n');
+    const run = new AbortController();
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, execute: async (...given) => {
+      const result = await provider.execute(...given);
+      if (given[1].includes('mv -f')) run.abort(new Error('cancelled by the test'));
+      return result;
+    } });
+    const patch = '*** Update File: a.txt\n@@\na\n===\nx\n*** Update File: b.txt\n@@\nb\n===\nx';
+    await expect(place.runTool('apply_patch', { patch }, async () => undefined, tools.apply_patch, { agentName: 'a', signal: run.signal } as any)).rejects.toThrow('No file was changed');
+    expect([text('a.txt'), text('b.txt')]).toEqual(['a\n', 'b\n']);
+    expect(fs.readdirSync(there).sort()).toEqual(['a.txt', 'b.txt']);
+  });
 });
 
 it('an agent with toolsRunOn writes there and warns about nothing', async () => {

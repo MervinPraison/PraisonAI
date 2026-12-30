@@ -100,9 +100,10 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
         return linesOf(text, args);
       },
     }), async (place, given: ReadArgs) => {
-      let file = await place.read(given.filepath);
-      const args = await place.askForSecret('read_file', given, given.filepath, file);
-      if (args.filepath !== given.filepath) file = await place.read(args.filepath);
+      // Nothing of a file of keys leaves the place before the yes.
+      const there = await place.locate(given.filepath);
+      const args = there.is === 'file' ? await place.askForSecret('read_file', given, given.filepath, there) : given;
+      const file = await place.read(args.filepath === given.filepath && there.is ? there.path : args.filepath);
       place.remember(file, file.text);
       return linesOf(file.text, args);
     }),

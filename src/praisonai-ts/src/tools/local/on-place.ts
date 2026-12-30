@@ -5,6 +5,7 @@
  * file that is not as the agent last saw it.
  */
 import { posix } from 'path';
+import { untilAborted } from '../../agent/cancelled';
 import { shellQuote, type ExecResult } from '../../compute/types';
 import type { RunOnPlace } from '../../compute/tool-place';
 import { checkArguments } from '../../schema/check-arguments';
@@ -57,8 +58,8 @@ entry() {
   real=\${real%/}/$last
 }
 stats() {
-  if stat -c %s / >/dev/null 2>&1; then how=-c; form='%f %s %Y %n//'
-  elif stat -f %z / >/dev/null 2>&1; then how=-f; form='%Xp %z %m %N//'
+  if stat -c %s / >/dev/null 2>&1; then how=-c; form='%f %s %Y %y %n//'
+  elif stat -f %z / >/dev/null 2>&1; then how=-f; form='%Xp %z %Fm %N//'
   else fail 'needs stat'; fi
 }
 `;
@@ -86,11 +87,12 @@ interface Found {
 
 function readStats(output: string): Found[] {
   const found: Found[] = [];
-  for (const [, mode, size, seconds, path] of output.matchAll(/([0-9a-f]+) (\d+) (-?\d+) ([\s\S]*?)\/\/\n/gi)) {
+  // The parts of a second are in the date in words, or behind the seconds. A small image leaves them out.
+  for (const [, mode, size, seconds, date, path] of output.matchAll(/([0-9a-f]+) (\d+) (-?\d+)([^/\n]*) (\/[\s\S]*?)\/\/\n/gi)) {
     const kind = parseInt(mode, 16) & 0xf000;
     found.push({
       path: path.replace('/./', '/'), type: kind === 0x8000 ? 'file' : kind === 0x4000 ? 'directory' : 'other',
-      size: Number(size), modified: new Date(Number(seconds) * 1000),
+      size: Number(size), modified: new Date(Number(seconds) * 1000 + Number(/\.\d+/.exec(date)?.[0] ?? 0) * 1000),
     });
   }
   return found;
@@ -138,10 +140,20 @@ export class FolderOnPlace {
     private readonly context?: ToolContext,
   ) {}
 
-  /** What `script` printed. `about` are the paths that the model gave, for the words of an error. */
-  async run(script: string, about: string[] = [], seconds = SECONDS): Promise<string> {
-    this.context?.signal?.throwIfAborted();
-    const result = await this.execute(PRELUDE + script, seconds);
+  /** The same without the end of a cancelled run: for what undoes and cleans up. */
+  regardless(): FolderOnPlace {
+    return new FolderOnPlace(this.workspace, this.execute, this.placeName);
+  }
+
+  /**
+   * What `script` printed. `about` are the paths that the model gave, for the words of an error. A place cannot stop a
+   * command before its time, so a cancelled run does not wait for one that only reads. A `change` is waited for.
+   */
+  async run(script: string, about: string[] = [], { seconds = SECONDS, change = false } = {}): Promise<string> {
+    const signal = this.context?.signal;
+    signal?.throwIfAborted();
+    const work = this.execute(PRELUDE + script, seconds);
+    const result = await (change ? work : untilAborted(work, signal));
     if (result.exitCode !== 0 || result.timedOut) throw this.failure(result, about, seconds);
     return result.stdout;
   }
@@ -191,6 +203,15 @@ size=$(($(wc -c < "$real"))); say $size; echo .
     return { path: target, name, bytes };
   }
 
+  /** What is at `path`, without its content. As an `entry`, a link is not followed. */
+  async locate(path: string, how: 'real' | 'entry' = 'real'): Promise<There & { is: '' | 'file' | 'other' }> {
+    const [root, target, is] = said(await this.run(`${given(path)}${how} "$given"
+say "$root"; say "$real"
+if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say ''; fi
+`, [path]), 3);
+    return { path: target, name: nameOf(target, root), is: is as 'file' };
+  }
+
   /** Read a text file for the model or for an edit. */
   async read(path: string): Promise<There & TextFile> {
     const { bytes, ...there } = await this.fetch(path);
@@ -217,13 +238,14 @@ size=$(($(wc -c < "$real"))); say $size; echo .
     return `${this.placeName}:${path}`;
   }
 
+  /** Without a file that the agent knows, there is nothing to compare. */
   private get hasRead(): boolean {
     return this.workspace.hasSeen(this.key());
   }
 
-  /** `assertUnchanged` for a file that is about to be replaced or removed. */
+  /** `assertUnchanged` for a file that is about to be replaced or removed. `path` is without links. */
   private async assertUnchangedThere(path: string): Promise<void> {
-    if (!this.hasRead) return;
+    if (!this.workspace.knows(this.key(path))) return;
     const there = await this.fetch(path).catch((error) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
@@ -231,19 +253,25 @@ size=$(($(wc -c < "$real"))); say $size; echo .
     if (there) this.assertUnchanged(there, decode(there.bytes)?.text ?? '');
   }
 
-  /** Send `bytes` to the file `$tmp`, which `begin` names and makes, and then run `end`. */
-  private async send(bytes: Buffer, begin: string, end: string, about: string[] = [], seconds = SECONDS): Promise<string> {
+  /** Send `bytes` to the file `$tmp`, which `name` sets and `make` creates, and then run `end`. After an error, `clean` removes it. */
+  private async send(
+    bytes: Buffer, { name, make, end, clean }: Record<'name' | 'make' | 'end' | 'clean', string>, about: string[], options: { seconds?: number; change?: boolean },
+  ): Promise<string> {
     const text = bytes.toString('base64');
-    let sent = begin;
-    for (let at = 0; ; at += SENT) {
-      const last = at + SENT >= text.length;
-      const output = await this.run(`${sent}
-trap '[ $? = 0 ] || rm -f -- "$tmp"' EXIT
+    let sent = `${name}\n${make}`;
+    try {
+      for (let at = 0; ; at += SENT) {
+        const last = at + SENT >= text.length;
+        const output = await this.run(`${sent}
 printf %s '${text.slice(at, at + SENT)}' | base64 -d >> "$tmp"
 ${last ? end : 'say "$tmp"'}
-`, about, last ? seconds : SECONDS);
-      if (last) return output;
-      sent = `tmp=${shellQuote(said(output, 1)[0])}`;
+`, about, last ? options : { change: true });
+        if (last) return output;
+        sent = `tmp=${shellQuote(said(output, 1)[0])}`;
+      }
+    } catch (error) {
+      await this.regardless().run(`${name}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
+      throw error;
     }
   }
 
@@ -251,18 +279,19 @@ ${last ? end : 'say "$tmp"'}
   async write(path: string, content: Buffer | TextFile): Promise<There> {
     const bytes = Buffer.isBuffer(content) ? content : encode(content);
     const find = `${given(path)}real "$given"\n[ ! -d "$real" ] || fail folder\n`;
-    const output = await this.send(bytes, `${find}mkdir -p -- "\${real%/*}/"
-tmp=\${real%/*}/.praisonai-${randomUUID()}
-[ ! -e "$real" ] || cp -p -- "$real" "$tmp"
-: > "$tmp"`, `${find}mv -f -- "$tmp" "$real" 2>/dev/null || { cat "$tmp" > "$real"; rm -f -- "$tmp"; }
-say "$root"; say "$real"`, [path]);
+    const output = await this.send(bytes, {
+      name: `${find}tmp=\${real%/*}/.praisonai-${randomUUID()}`,
+      make: `mkdir -p -- "\${real%/*}/"\n[ ! -e "$real" ] || cp -p -- "$real" "$tmp"\n: > "$tmp"`,
+      end: `${find}mv -f -- "$tmp" "$real" 2>/dev/null || { cat "$tmp" > "$real"; rm -f -- "$tmp"; }\nsay "$root"; say "$real"`,
+      clean: 'rm -f -- "$tmp"',
+    }, [path], { change: true });
     const [root, target] = said(output, 2);
     return { path: target, name: nameOf(target, root) };
   }
 
   /** `write()` for a file that the agent may have read before. */
   async replace(path: string, text: string, force?: boolean): Promise<void> {
-    if (!force) await this.assertUnchangedThere(path);
+    if (!force && this.hasRead) await this.assertUnchangedThere((await this.locate(path)).path);
     const file = { text, bom: false, crlf: false };
     this.remember(await this.write(path, file), decode(encode(file))?.text ?? '');
   }
@@ -369,38 +398,42 @@ say "$source"; say "$target"
       if (by === 'move') await this.assertUnchangedThere(source);
       await this.assertUnchangedThere(target);
     }
-    const output = await this.run(find + act, [src, dst]);
+    const output = await this.run(find + act, [src, dst], { change: true });
     for (const path of said(output, 2).slice(by === 'copy' ? 1 : 0, 2)) this.workspace.forget(this.key(path));
   }
 
   async remove(path: string, { force = false } = {}): Promise<void> {
-    if (!force) await this.assertUnchangedThere(path);
+    if (!force && this.hasRead) await this.assertUnchangedThere((await this.locate(path, 'entry')).path);
     const output = await this.run(`${given(path)}entry "$given"
 [ -e "$real" ] || [ -L "$real" ] || fail missing
 [ "$real" != "$root" ] || fail root
 [ -f "$real" ] || [ -L "$real" ] || fail irregular
 rm -f -- "$real"; say "$real"
-`, [path]);
+`, [path], { change: true });
     this.workspace.forget(this.key(said(output, 1)[0]));
   }
 
   /** Whether something is at `path`, and what: for a patch, which looks at all files before it changes one. */
   async look(path: string): Promise<There & { bytes?: Buffer; exists: boolean }> {
-    const [root, target, there] = said(await this.run(
-      `${given(path)}real "$given"\nsay "$root"; say "$real"\nif [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; fi\n`, [path]), 3);
-    const at = { path: target, name: nameOf(target, root), exists: Boolean(there) };
-    return there === 'file' ? { ...at, bytes: (await this.fetch(target)).bytes } : at;
+    const { is, ...there } = await this.locate(path);
+    return { ...there, exists: is !== '', ...(is === 'file' && { bytes: (await this.fetch(there.path)).bytes }) };
   }
 
   /** Run a Python program with `input`, in an empty folder. Undefined when it ran out of time. */
   async python(program: string, input: string, seconds: number): Promise<string | undefined> {
     try {
-      return await this.send(Buffer.from(input), 'command -v python3 >/dev/null || fail "needs python3"\ntmp=$(mktemp -d)/input\n: > "$tmp"',
-        `cd -- "\${tmp%/*}"
+      return await this.send(Buffer.from(input), {
+        name: `tmp=\${TMPDIR:-/tmp}/praisonai-${randomUUID()}/input`,
+        make: `command -v python3 >/dev/null || fail "needs python3"\n(umask 077; mkdir -- "\${tmp%/*}")\n: > "$tmp"`,
+        end: `cd -- "\${tmp%/*}"
 printf %s '${Buffer.from(program).toString('base64')}' | base64 -d > program.py
-status=0; python3 -I program.py < input || status=$?
+python3 -I program.py < input & echo $! > pid
+status=0; wait $! || status=$?
 cd / && rm -rf -- "\${tmp%/*}"
-exit $status`, [], Math.ceil(seconds));
+exit $status`,
+        // Also ends a program that nobody waits for any more.
+        clean: `[ ! -s "\${tmp%/*}/pid" ] || kill -9 "$(cat "\${tmp%/*}/pid")" 2>/dev/null || :\nrm -rf -- "\${tmp%/*}"`,
+      }, [], { seconds: Math.ceil(seconds) });
     } catch (error) {
       if ((error as { code?: string }).code === 'TIMEOUT') return undefined;
       throw error;

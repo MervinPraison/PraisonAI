@@ -107,6 +107,11 @@ export class Workspace {
     }
   }
 
+  /** Whether the agent has read or written this file. */
+  knows(target: string): boolean {
+    return this.seen.has(target);
+  }
+
   /** Whether the agent knows a file whose path starts with `start`. */
   hasSeen(start: string): boolean {
     return [...this.seen.keys()].some((path) => path.startsWith(start));
