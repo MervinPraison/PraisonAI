@@ -46,6 +46,13 @@ def test_the_file_wins_over_parser_defaults(monkeypatch, section):
     assert shared is None  # the two agents have different limits
 
 
+@pytest.mark.parametrize("quoted, limit", [("300", 300), ("0", 0), ("0.5", 0.5)])
+def test_a_quoted_limit_counts(monkeypatch, quoted, limit):
+    settings, _ = _settings(_cli_config(monkeypatch), tool_timeout=quoted)
+
+    assert settings["a"][0] == limit
+
+
 def test_the_defaults_apply_to_a_file_without_settings(monkeypatch):
     settings, shared = _settings(_cli_config(monkeypatch))
 

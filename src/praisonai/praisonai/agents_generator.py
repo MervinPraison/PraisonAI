@@ -1387,6 +1387,11 @@ class AgentsGenerator:
     def _declared_agent_timeout(entity):
         """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
+        if isinstance(v, str):  # "300" passes the check of the file as a number
+            try:
+                v = float(v)
+            except ValueError:
+                return None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
         return None
