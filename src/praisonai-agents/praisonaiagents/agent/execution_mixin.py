@@ -886,6 +886,7 @@ class ExecutionMixin:
         )
         if isinstance(completion, str):
             return completion
+        self._reply_counter(self.llm)(completion)
         return self._extract_llm_response_content(completion) or ""
 
     def _ask_planner_model(self, planner, request):
@@ -926,6 +927,7 @@ class ExecutionMixin:
                 verbose=1 if self.verbose else 0,
             )
             planner._model_options = self._planning_model_options(model)
+            planner._count_usage = self._record_model_llm_usage
             if planner.tools:
                 ask = partial(self._ask_planner_agent, planner)
             elif not self._using_custom_llm and model == self.llm:

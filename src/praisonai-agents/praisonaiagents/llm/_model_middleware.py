@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 
 _bound: "ContextVar[Any]" = ContextVar("praisonai_model_middleware", default=None)  # (llm, middleware)
 _depth: "ContextVar[int]" = ContextVar("praisonai_model_hook_depth", default=0)
+_helper_counter: "ContextVar[Any]" = ContextVar("praisonai_helper_usage", default=None)  # count(reply, model)
 _REQUEST = "_middleware_request"
 
 
@@ -42,10 +43,31 @@ def bind(llm, middleware):
         _bound.reset(token)
 
 
+@contextmanager
+def count_helpers(counter):
+    """Report each paid reply of a helper that ``adopt`` binds in this block to ``counter(reply, model)``."""
+    token = _helper_counter.set(counter)
+    try:
+        yield
+    finally:
+        _helper_counter.reset(token)
+
+
+@contextmanager
 def adopt(llm, owner=None):
-    """Bind ``llm`` to the middleware bound to ``owner``, if any."""
+    """Bind ``llm`` to the middleware bound to ``owner``, if any; without an owner, also to the usage counter."""
     middleware = _for(owner)
-    return bind(llm, middleware and middleware.for_helper(getattr(llm, "model", None)))
+    counter = _helper_counter.get() if owner is None and hasattr(llm, "_track_token_usage") else None
+    with bind(llm, middleware and middleware.for_helper(getattr(llm, "model", None))) as bound:
+        if counter is None:
+            yield bound
+            return
+        from .llm import _usage_sink
+        token = _usage_sink.set((llm, lambda reply, model=None: counter(reply, getattr(llm, "model", None) or model)))
+        try:
+            yield bound
+        finally:
+            _usage_sink.reset(token)
 
 
 def send(request, **params):

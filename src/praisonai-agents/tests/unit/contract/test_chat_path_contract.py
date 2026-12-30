@@ -525,6 +525,7 @@ def test_stream_budget_stop_raises_without_fallback_call(stub, monkeypatch):
     from praisonaiagents.config.feature_configs import ExecutionConfig
     from praisonaiagents.errors import BudgetExceededError
     agent = _agent("openai_client", stub, execution=ExecutionConfig(max_budget=0.005))
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
     monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *a, **k: 0.01)
     with pytest.raises(BudgetExceededError, match="exceeded budget: "):  # the post-call stop
         _turn(agent, "stream")

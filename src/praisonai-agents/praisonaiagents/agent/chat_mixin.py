@@ -4027,6 +4027,32 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         with self._cost_lock:
             return self._total_cost
 
+    def _check_budget_before_request(self, messages, *, model=None, max_tokens=None):
+        """Raise BudgetExceededError when the next request would pass ``max_budget`` (``"stop"`` mode).
+
+        The minimum cost of the request is estimated from its input and from
+        ``max_tokens`` (default: the agent's own), so the limit is not passed
+        by a whole model call. ``model``: the model asked, if not the agent's.
+        """
+        if not self._max_budget or self._on_budget_exceeded != "stop":
+            return
+        if max_tokens is None:
+            max_tokens = getattr(self, "max_tokens", None)
+        if model is None or model == self.llm:
+            estimate = self._estimate_min_call_cost(messages, max_tokens)
+        else:
+            estimate = self._estimate_model_min_call_cost(messages, max_tokens, model=model)
+        current_cost = self._budget_cost()
+        if current_cost + estimate >= self._max_budget:
+            raise BudgetExceededError(
+                f"Agent '{self.name}' would exceed budget before call: "
+                f"${current_cost:.4f} + est ${estimate:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name
+            )
+
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
         """Bind ``_llm_turn_binding`` to this block."""
@@ -4434,26 +4460,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return f"[LLM request blocked by hook: {_block_reason}]"
 
         # Pre-call budget guard (zero overhead when _max_budget is None).
-        # Estimate this call's minimum cost from the known input size plus the
-        # configured max_tokens output reservation and refuse to dispatch when
-        # it would breach the ceiling. This turns max_budget into a genuine hard
-        # cap instead of one that can be overshot by a whole LLM call.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages)
 
         logger.debug("%s sending messages to LLM: %s", self.name, messages)
         
@@ -5297,24 +5304,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             dispatched_model = self.llm
         # Pre-call budget guard (parity with sync _chat_completion). Price a
         # fallback dispatcher without mutating the agent's primary model.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            max_tokens = getattr(self, "max_tokens", None)
-            if dispatched_model == self.llm:
-                _est_min_cost = self._estimate_min_call_cost(messages, max_tokens)
-            else:
-                _est_min_cost = self._estimate_model_min_call_cost(messages, max_tokens, model=dispatched_model)
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages, model=dispatched_model)
         
         # Trigger BEFORE_LLM hook (parity with sync _chat_completion). Without
         # this, hook-based features registered on BEFORE_LLM (e.g. PII
@@ -6497,7 +6487,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     except Exception as guard_e:
                                         logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                         self._rollback_chat_history_to(chat_history_length)
-                                        return None
+                                        return self._guardrail_blocked_message(guard_e)
                                 continue  # Continue even after error to try again
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
@@ -8317,6 +8307,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
+                    # chat() and the custom-LLM stream refuse here too: a spent budget pays for nothing more.
+                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the
@@ -9566,10 +9558,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         from ..llm._model_middleware import ModelMiddleware
         return ModelMiddleware(self, manager, **options)
 
+    @contextlib.contextmanager
     def _bind_model_middleware(self):
-        """Apply this agent's model hooks to a helper that picks its own model."""
-        from ..llm._model_middleware import bind
-        return bind(None, self._model_middleware())
+        """Apply this agent's model hooks and usage count to a helper that picks its own model."""
+        from ..llm._model_middleware import bind, count_helpers
+        with count_helpers(self._count_helper_reply), bind(None, self._model_middleware()) as middleware:
+            yield middleware
+
+    def _count_helper_reply(self, response, model):
+        """Count a helper's paid reply. One that spends the budget is still used: the next request is refused."""
+        with contextlib.suppress(BudgetExceededError):
+            self._reply_counter(model)(response)
 
     async def _anative_request(self, **params):
         """A Chat Completions request made outside the tool loop, through the model hooks."""
@@ -9679,9 +9678,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return llm.get_response(prompt, temperature=0.1, verbose=False)
         # ``create_completion`` picks the Responses API or Chat Completions, as for a turn.
         client, token = self._openai_client, self._turn_token()
+
+        def ask(**sent):
+            reply = _send_natively(client.sync_client, client.create_completion, token, sent)
+            self._count_helper_reply(reply, model)
+            return reply
+
         response = send(
-            lambda **sent: _send_natively(client.sync_client, client.create_completion, token, sent),
-            model=model, messages=[{"role": "user", "content": prompt}],
+            ask, model=model, messages=[{"role": "user", "content": prompt}],
             temperature=self._reflection_parse_kwargs(model, 0.1).get("temperature"))
         return response.choices[0].message.content or ""
 
