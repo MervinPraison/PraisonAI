@@ -5,7 +5,7 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use praisonai::{tool, ToolRegistry};
 //!
 //! #[tool(description = "Search the web")]
@@ -13,8 +13,11 @@
 //!     format!("Results for: {}", query)
 //! }
 //!
+//! # fn main() -> praisonai::Result<()> {
 //! let mut registry = ToolRegistry::new();
 //! registry.try_register(SearchTool)?;
+//! # Ok(())
+//! # }
 //! ```
 
 #[doc(hidden)]

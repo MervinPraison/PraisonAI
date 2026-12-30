@@ -194,7 +194,7 @@ pub(super) fn redact(mut failure: LlmFailure, key: Option<&str>) -> LlmFailure {
     const MIN_SECRET_LEN: usize = 8;
     if let Some(key) = key.filter(|key| key.len() >= MIN_SECRET_LEN) {
         let clean = |text: String| text.replace(key, "[redacted]");
-        failure.message = clean(failure.message);
+        failure.message = failure.message.replace(key, "[redacted]");
         failure.code = failure.code.map(clean);
         failure.request_id = failure.request_id.map(clean);
     }

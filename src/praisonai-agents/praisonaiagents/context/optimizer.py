@@ -554,7 +554,7 @@ class SummarizeOptimizer(BaseOptimizer):
         if self.llm_summarize_fn:
             try:
                 # Use LLM to create intelligent summary
-                return self.llm_summarize_fn(messages, self.max_summary_tokens)
+                return "[Previous conversation summary]\n" + self.llm_summarize_fn(messages, self.max_summary_tokens)
             except Exception:
                 # Fallback to truncation on error
                 logger.debug("LLM summary of %d messages failed; using truncation",

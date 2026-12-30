@@ -10,9 +10,10 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
 //! use praisonai::{Agent, MCP};
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let mut mcp = MCP::new()
 //!     .name("memory")
 //!     .server("npx", &["-y", "@modelcontextprotocol/server-memory"])
@@ -20,6 +21,8 @@
 //! mcp.connect().await?;
 //!
 //! let agent = Agent::new().tools(mcp.tools().await?).build()?;
+//! # Ok(())
+//! # }
 //! ```
 
 mod client;

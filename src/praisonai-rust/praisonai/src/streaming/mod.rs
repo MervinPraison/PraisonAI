@@ -932,12 +932,14 @@ mod tests {
 
     #[test]
     fn test_metrics_calculations() {
-        let mut metrics = StreamMetrics::default();
-        metrics.request_start = 1000;
-        metrics.first_token = 1100;
-        metrics.last_token = 2000;
-        metrics.stream_end = 2100;
-        metrics.token_count = 100;
+        let metrics = StreamMetrics {
+            request_start: 1000,
+            first_token: 1100,
+            last_token: 2000,
+            stream_end: 2100,
+            token_count: 100,
+            ..Default::default()
+        };
 
         assert_eq!(metrics.ttft_ms(), 100);
         assert_eq!(metrics.stream_duration_ms(), 900);

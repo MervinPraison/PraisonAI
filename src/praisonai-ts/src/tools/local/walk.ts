@@ -5,7 +5,7 @@ import { IgnoreMatcher } from '../../knowledge/indexing';
 import type { ToolContext } from '../decorator';
 
 /** Folders never searched (Python `_SKIP_DIRS`). */
-const SKIPPED = new Set([
+export const SKIPPED = new Set([
   '.git', '.hg', '.svn', 'node_modules', '__pycache__', '.venv', 'venv', '.mypy_cache', '.pytest_cache',
   '.tox', 'dist', 'build', '.idea', '.ruff_cache',
 ]);
@@ -79,12 +79,16 @@ export function globMatcher(pattern: string): (relative: string) => boolean {
 
 /** `.gitignore` of the folder itself. `/dist` there means only the one at the top. */
 function ignored(root: string): (relative: string) => boolean {
-  let lines: string[];
   try {
-    lines = fs.readFileSync(path.join(root, '.gitignore'), 'utf8').split(/\r?\n/);
+    return ignoredBy(fs.readFileSync(path.join(root, '.gitignore'), 'utf8'));
   } catch {
     return () => false;
   }
+}
+
+/** What the text of a `.gitignore` leaves out. */
+export function ignoredBy(text: string): (relative: string) => boolean {
+  const lines = text.split(/\r?\n/);
   const matcher = new IgnoreMatcher(lines.map((line) => line.replace(/^\/(.*?)\/?$/, '$1/**')));
   return (relative) => matcher.shouldIgnore(relative);
 }

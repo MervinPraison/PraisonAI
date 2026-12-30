@@ -377,3 +377,50 @@ class TestApprovalRegistryIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("edits, removed, clicked", [
+    ({"x": 5}, [], {"x": 5, "y": 2, "button": "right"}),
+    ({}, ["button"], {"x": 1, "y": 2, "button": "left"}),
+    ({"Button": "middle", "x=": 5}, [], {"x": 5, "y": 2, "button": "middle"}),
+])
+def test_an_edited_action_runs_as_edited(monkeypatch, edits, removed, clicked):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.approval.protocols import ApprovalDecision
+    from praisonaiagents.tools import computer_tools
+
+    class _Editor:
+        def request_approval_sync(self, request, timeout=None):
+            return ApprovalDecision(approved=True, modified_args=edits, removed_args=removed)
+
+    screen = MagicMock()
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.setattr(computer_tools, "_approval_callback", None)
+    monkeypatch.setattr(computer_tools, "_get_backend", lambda: screen)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())
+    computer_tools.computer_click(1, 2, "right")
+    screen.click.assert_called_once_with(**clicked)
+
+
+@pytest.mark.parametrize("edited", ["../out.png", 7])
+def test_an_edited_screenshot_path_stays_in_the_working_folder(monkeypatch, tmp_path, edited):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.approval.protocols import ApprovalDecision
+    from praisonaiagents.tools import computer_tools
+
+    class _Editor:
+        def request_approval_sync(self, request, timeout=None):
+            return ApprovalDecision(approved=True, modified_args={"path": edited})
+
+    screen = MagicMock()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.setattr(computer_tools, "_approval_callback", None)
+    monkeypatch.setattr(computer_tools, "_get_backend", lambda: screen)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())
+    assert "denied" in computer_tools.computer_screenshot("in.png")
+    screen.screenshot.assert_not_called()

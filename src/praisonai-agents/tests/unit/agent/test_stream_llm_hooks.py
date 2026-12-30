@@ -402,6 +402,7 @@ def test_budget_stop_reports_completed_stream_to_after_llm(tmp_path, monkeypatch
     agent, _ = _agent(tmp_path, monkeypatch, responses, tools=[add] if after_tool else None)
     agent._max_budget = 1
     agent._on_budget_exceeded = "stop"
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
     monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *a, **kw: 1)
     seen = []
     hook_id = _record(agent, HookEvent.AFTER_LLM, seen)

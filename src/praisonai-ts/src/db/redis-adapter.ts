@@ -198,7 +198,7 @@ export class RedisDbAdapter implements DbAdapter {
   }
 
   async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
-    return limit > 0 ? this.list('session', ALL, offset, offset + limit - 1) : [];
+    return limit > 0 ? this.list('session', ALL, Math.max(0, offset), Math.max(0, offset) + limit - 1) : [];
   }
 
   // -- Messages -------------------------------------------------------------
@@ -208,7 +208,7 @@ export class RedisDbAdapter implements DbAdapter {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
-    return this.list('message', sessionId, limit ? -limit : 0);
+    return limit == null || limit > 0 ? this.list('message', sessionId, limit ? -limit : 0) : [];
   }
 
   /** Remove what was said: the messages, and the tool calls, which hold the same text. */

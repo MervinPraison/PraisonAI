@@ -941,10 +941,12 @@ Context:
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure. This mirrors how Task.callback already detects
             # and awaits coroutine callbacks.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                result = self._run_async_guardrail(task_output)
-            else:
-                result = self._guardrail_fn(task_output)
+            from ..llm._model_middleware import count_helpers
+            with count_helpers(getattr(self.agent, "_count_helper_reply", None)):
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    result = self._run_async_guardrail(task_output)
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Check if result is already a GuardrailResult
             if isinstance(result, GuardrailResult):

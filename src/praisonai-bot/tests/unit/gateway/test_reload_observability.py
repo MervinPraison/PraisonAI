@@ -9,6 +9,9 @@ liveness in `WebSocketGateway.health()`.
 import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
@@ -482,3 +485,29 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("change, named", [
+    ({"ssl_cert": "/new.pem", "ssl_key": "/new.key"}, "gateway.ssl_cert, gateway.ssl_key changed"),
+    ({"port": 9001}, "gateway.port changed"),
+    ({}, None),
+])
+def test_a_reload_names_the_socket_settings_that_need_a_restart(tmp_path, caplog, change, named):
+    import json
+
+    gateway = {"host": "127.0.0.1", "port": 9000, "ssl_cert": "/old.pem", "ssl_key": "/old.key"}
+    config = {"agents": {"a": {"instructions": "hi"}},
+              "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}}}
+    path = tmp_path / "gateway.yaml"
+    path.write_text(json.dumps({**config, "gateway": {**gateway, **change, "drain_timeout": 3}}))
+    gw = WebSocketGateway(port=0)
+    gw._loaded_config = gw.load_gateway_config({**config, "gateway": gateway})
+    gw.start_channels = AsyncMock(side_effect=lambda *_a, **_k: gw._channel_bots.update(telegram=object()))
+    gw.stop_channels = AsyncMock()
+    gw._load_declarative_schedules = lambda *_a: None
+    caplog.set_level("WARNING")
+
+    asyncio.run(gw.reload_config(str(path)))
+
+    lines = [r.getMessage() for r in caplog.records if "restart the gateway to apply it" in r.getMessage()]
+    assert lines == ([f"{named}; restart the gateway to apply it"] if named else [])

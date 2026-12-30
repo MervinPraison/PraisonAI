@@ -73,10 +73,10 @@ async def test_agent_astart_writes_final_output_off_loop(root, output_agent, mon
     monkeypatch.setattr(agent, "_save_output_to_file", record_write)
     assert await agent.arun("silent") == "silent"
     assert await agent.astart("streaming", stream=True) == "streaming"
-    assert not target.exists()
+    assert target.read_text(encoding="utf-8") == "streaming"
     assert await agent.astart("héllo 世界", stream=False) == "héllo 世界"
-    assert len(write_threads) == 1
-    assert write_threads[0] != loop_thread
+    assert len(write_threads) == 2
+    assert loop_thread not in write_threads
     assert target.read_text(encoding="utf-8") == "héllo 世界"
 
 

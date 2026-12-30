@@ -300,17 +300,13 @@ Built-in tools include: internet_search, calculator, file operations, etc.
         Args:
             args: [tool_name, --template <template>, --tools <file>, --tools-dir <dir>]
         """
-        if not args:
-            self.print_status("Usage: praisonai tools resolve <tool_name> [--template <template>]", "error")
-            return {}
-        
-        tool_name = args[0]
+        tool_name = None
         template_name = None
         tools_files = []
         tools_dirs = []
         
-        # Parse flags
-        i = 1
+        # Parse flags, which may stand before or after the name
+        i = 0
         while i < len(args):
             if args[i] == "--template" and i + 1 < len(args):
                 template_name = args[i + 1]
@@ -322,7 +318,12 @@ Built-in tools include: internet_search, calculator, file operations, etc.
                 tools_dirs.append(args[i + 1])
                 i += 2
             else:
+                if tool_name is None and not args[i].startswith("-"):
+                    tool_name = args[i]
                 i += 1
+        if tool_name is None:
+            self.print_status("Usage: praisonai tools resolve <tool_name> [--template <template>]", "error")
+            return {}
         
         try:
             from praisonai.templates.tool_override import create_tool_registry_with_overrides, resolve_tools

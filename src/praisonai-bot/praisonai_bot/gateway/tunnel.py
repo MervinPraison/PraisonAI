@@ -13,7 +13,12 @@ from typing import Any, Dict, Iterator, Optional
 
 from praisonaiagents.gateway.config import GatewayConfig
 
-from .auth import GatewayStartupError, WeakGatewaySecretError, assert_gateway_secret_strong
+from .auth import (
+    GatewayStartupError,
+    WeakGatewaySecretError,
+    assert_gateway_secret_strong,
+    check_operator_tokens,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +85,7 @@ def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
         assert_gateway_secret_strong((config.auth_token or "").strip())
     except WeakGatewaySecretError as exc:
         raise GatewayStartupError(str(exc)) from exc
+    check_operator_tokens(config.auth_scopes, config.auth_token)
     if config.ssl_cert or config.ssl_key:
         raise GatewayStartupError(
             "A tunnel cannot be used with ssl_cert/ssl_key: it connects to the gateway "

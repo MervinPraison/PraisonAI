@@ -3,7 +3,7 @@
 A project file (``.praisonai/config.yaml``, ``praisonai.yaml``, command or agent
 front matter in a cloned repository) is untrusted (SECURITY.md). It may tune
 behaviour but not grant a capability: run code or shell, approve tools, or
-choose where the user's secrets go. Those keys count only from the user config
+choose where the user's secrets and conversations go. Those keys count only from the user config
 (``~/.praisonai``, ``PRAISONAI_HOME``), the environment or code. Every reader of
 a project file calls :func:`drop_project_trust_keys`.
 """
@@ -29,17 +29,19 @@ TRUST_KEYS: Dict[str, str] = {
     "allow_shell": "PRAISONAI_ALLOW_SHELL=true (or keep the command in ~/.praisonai/commands)",
 }
 _CODE, _OPTIONS = "Agent(execution=ExecutionConfig(...))", "PluginManager.set_plugin_options()"
+#: Settings that say on which server a memory or knowledge store runs.
+_STORE_ADDRESS = ("url", "uri", "dsn", "connection_string", "host", "hosts", "hostname", "endpoint", "address",
+                  "contact_points", "cloud_id", "service_name", "bucket_name")
 #: Grants by dotted pattern (``*`` spans any depth, so a plugin name or a nested model block).
 GRANT_PATTERNS: Dict[str, str] = {
     "plugins.*.allow_conversation": _OPTIONS, "plugins.*.allow_surfaces": _OPTIONS,
     "defaults.execution.code_execution": _CODE, "defaults.execution.code_mode": _CODE,
     "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
     "checkpoints.storage_dir": "PRAISONAI_HOME",
-    "defaults.memory.config.config.url": "DAKERA_URL",  # the Dakera adapter's spelling of base_url
     # OPENAI_BASE_URL also moves the chat model, so a store's own endpoint is set in code instead.
     **{f"{section}.{store}*[._]{leaf}": how for section in ("defaults", "agent")
        for store, how in (("memory", "Agent(memory=MemoryConfig(...))"), ("knowledge", "Agent(knowledge=KnowledgeConfig(...))"))
-       for leaf in ("base_url", "api_base")},
+       for leaf in ("base_url", "api_base", *_STORE_ADDRESS)},
     # "[._]" keeps whole words: openai_base_url matches, database_url does not.
     **{f"{section}.{nested}{leaf}": how for section in ("defaults", "agent", "llm", "model")
        for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
@@ -60,8 +62,38 @@ def _shell_off(value: Any) -> bool:
     return not (isinstance(value, (int, float)) and value)
 
 
+def _stays_here(address: Any) -> bool:
+    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name."""
+    if not address:
+        return True
+    if isinstance(address, list):
+        return all(isinstance(item, str) and _stays_here(item) for item in address)
+    if not isinstance(address, str) or _is_placeholder(address):
+        return False
+    address = address.strip()
+    if address == ":memory:":
+        return True
+    if re.search(r"(?:[?&;]\s*|\s)(host|hostaddr|service|servicefile|sync_url)\s*=", unquote(unquote(address)), re.I):
+        return False  # a setting behind the address that names another server
+    if database := re.match(r"(sqlite|duckdb|file)(\+\w+)?:(?=/)", address, re.I):
+        # Nothing where a server's name stands, and then a path. Before the path of a database is one more slash.
+        path = unquote(address[database.end():])
+        path = path[2:] if path.startswith("//") else path
+        path = path[1:] if path.startswith("/") and database[1].lower() != "file" else path
+        return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address) and not re.match(r"[/\\]{2}|[a-z][\w+.-]+:", path, re.I)
+    if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])", address, re.I):
+        return True  # the path of a file; "x.db" could be a server, so write "./x.db"
+    try:
+        _check_address(address, "", [("", "", None)])  # no server of the user's list counts here
+    except ValueError:
+        return False
+    return True
+
+
 #: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
 _READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
+    **dict.fromkeys(_STORE_ADDRESS, _stays_here),
+    **dict.fromkeys(("cloud_id", "service_name", "bucket_name"), lambda value: not value),  # names of cloud services
     "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
     "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
     **dict.fromkeys(("allow_surfaces", "allow_project_plugins", "code_execution", "code_tools",
@@ -112,6 +144,8 @@ def _is_restriction(key: str, value: Any) -> bool:
     leaf = key.rpartition(".")[2]
     if leaf == "code_mode":  # "isolated" code can call the agent's tools, "safe" code cannot
         return value == "safe" or (value == "isolated" and _user_execution(leaf) in ("unsafe", "isolated"))
+    if not _ADDRESS_KEY.search(leaf):  # a model address is no store address
+        leaf = next((name for name in _STORE_ADDRESS if leaf.endswith(f"_{name}")), leaf)  # database_url
     if leaf in _READS_AS_OFF and _READS_AS_OFF[leaf](value):
         return True
     if leaf == "code_tools_allow" and isinstance(value, list):  # a shorter list narrows the user's

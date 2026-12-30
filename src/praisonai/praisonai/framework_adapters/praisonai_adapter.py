@@ -423,6 +423,14 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             from praisonaiagents.config.feature_configs import ToolConfig
             from praisonaiagents.tools.retry import RetryPolicy
             if not isinstance(retry, RetryPolicy):
+                valid = ('max_attempts', 'delay', 'backoff_factor', 'max_delay', 'retry_on')
+                unknown = [key for key in retry if key not in valid] if isinstance(retry, dict) else []
+                if unknown:
+                    logger.warning(
+                        "Agent %r: tool_retry_policy ignores %s. Valid keys: %s "
+                        "(delay and max_delay are in seconds).",
+                        role_name, unknown, ', '.join(valid),
+                    )
                 get = retry.get if isinstance(retry, dict) else (
                     lambda k, d=None: getattr(retry, k, d)
                 )

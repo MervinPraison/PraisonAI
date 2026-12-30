@@ -40,7 +40,7 @@ ROUTE_POLICY = {
     ("/webhooks/{channel}", "GET"): "public",
     ("/webhooks/{channel}", "POST"): "public",
     ("/hooks/{path:path}", "POST"): "auth",
-    ("/info", "GET"): "auth",
+    ("/info", "GET"): "read",
     ("/metrics", "GET"): "read",
     ("/api/approval/pending", "GET"): "approvals",
     ("/api/approval/resolve", "POST"): "approvals",

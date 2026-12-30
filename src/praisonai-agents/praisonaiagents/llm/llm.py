@@ -1362,24 +1362,24 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         return self._detect_provider() == "local"
 
-    def _is_qwen_provider(self) -> bool:
-        """Detect if this is a Qwen provider"""
-        if not self.model:
-            return False
-        
-        # Check for Qwen patterns in model name
-        model_lower = self.model.lower()
-        return any(pattern in model_lower for pattern in ["qwen", "qwen2", "qwen2.5"])
+    def _recover_text_tool_calls(self, response_text: Optional[str], formatted_tools) -> Optional[List[Dict[str, Any]]]:
+        """The tool calls that a model wrote into its answer instead of the ``tool_calls`` field.
 
-    def _supports_xml_tool_format(self) -> bool:
-        """Check if the model should use XML tool format"""
-        if self.xml_tool_format == 'auto':
-            # Auto-detect based on known models that use XML format
-            return self._is_qwen_provider()
-        elif self.xml_tool_format in [True, 'true', 'True']:
-            return True
-        else:
-            return False
+        The adapter knows the forms that local engines use. After that, any
+        ``<tool_call>`` block counts that stands outside fenced code (an example
+        is never executed) and names an advertised tool. A plain JSON answer is
+        never taken for a call.
+        """
+        if not isinstance(response_text, str) or not response_text or not formatted_tools:
+            return None
+        from .adapters import _recover_tool_call_tags
+
+        adapter = getattr(self, "_provider_adapter", None)
+        calls = (adapter and adapter.recover_tool_calls_from_text(response_text, formatted_tools)
+                 or _recover_tool_call_tags(response_text, formatted_tools))
+        if calls:
+            logger.debug(f"Recovered tool calls from response text: {calls}")
+        return calls
 
     def _parse_retry_delay(self, error_message: Union[Exception, str]) -> Optional[float]:
         """Parse retry delay from a rate limit error.
@@ -3053,7 +3053,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         from ..agent.tool_execution import try_append_multimodal_tool_result
         return try_append_multimodal_tool_result(
-            messages, tool_result, tool_call_id, function_name, deferred_followups
+            messages, tool_result, tool_call_id, function_name, deferred_followups, model=self.model
         )
 
     def _get_tool_names_for_prompt(self, formatted_tools: Optional[List]) -> str:
@@ -4573,6 +4573,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             )
                             
                             tool_results = []
+                            _deferred_media_followups: List[Dict[str, Any]] = []
                             for tool_call_obj, tool_result_obj in zip(tool_calls_batch, tool_results_batch):
                                 self._track_tool_result(skipped_ids, tool_result_obj)
                                 if tool_result_obj.error is not None:
@@ -4596,15 +4597,23 @@ Respond with ONLY a valid JSON tool call in this format:
                                 notify_tool_call(
                                     tool_call_obj.function_name, tool_call_obj.arguments, tool_result, agent_name=agent_name)
 
-                                # Append tool result as standard tool message
-                                messages.append(self._create_tool_message(
-                                    tool_result_obj.function_name, tool_result,
-                                    tool_result_obj.tool_call_id, is_ollama=False))
+                                # A picture goes to the model as a picture, anything
+                                # else as a standard tool message.
+                                if not self._try_append_multimodal_tool_result(
+                                    messages, tool_result, tool_result_obj.tool_call_id,
+                                    function_name=tool_result_obj.function_name,
+                                    deferred_followups=_deferred_media_followups,
+                                ):
+                                    messages.append(self._create_tool_message(
+                                        tool_result_obj.function_name, tool_result,
+                                        tool_result_obj.tool_call_id, is_ollama=False))
 
                             # Report any unparseable tool-call arguments so the
                             # model can re-emit them (never dispatched with {}).
                             for _err_msg in parse_error_messages:
                                 messages.append(_err_msg)
+                            # Pictures only after every tool reply of this round.
+                            messages.extend(_deferred_media_followups)
                             _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                             # Safety: break after max_iter iterations
@@ -5135,29 +5144,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 callback_executed = True
                     
                     tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
-                    
-                    
-                    # Recover a tool call the provider emitted as response text
-                    # instead of in the tool_calls field. Which providers do this
-                    # is the adapter's business, not this loop's; DefaultAdapter
-                    # returns None so no other provider is affected.
-                    if not tool_calls and response_text and formatted_tools:
-                        recovered = self._provider_adapter.recover_tool_calls_from_text(
-                            response_text, formatted_tools)
-                        if recovered:
-                            tool_calls = recovered
-                            logger.debug(f"Recovered tool calls from response text: {tool_calls}")
-                    
-                    # XML-format models (Qwen, or xml_tool_format=True), or any reply
-                    # carrying a <tool_call> tag: recover only <tool_call> blocks
-                    # outside fenced code (an example call is never executed) whose
-                    # name is advertised. Plain JSON answers are never promoted.
-                    if not tool_calls and response_text and formatted_tools and (
-                            self._supports_xml_tool_format() or '<tool_call>' in response_text):
-                        from .adapters import _recover_tool_call_tags
-                        tool_calls = _recover_tool_call_tags(response_text, formatted_tools)
-                        if tool_calls:
-                            logger.debug(f"Parsed {len(tool_calls)} tool call(s) from XML format")
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 
                     # Force tool usage logic: if model ignores tools but should use them
                     _force = self._force_tool_usage_message(response_text, tool_calls, formatted_tools, iteration_count)
@@ -6071,6 +6058,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
 
                     # After streaming completes, handle tool calls if present
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
                     if tool_calls and execute_tool_fn:
                         self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
@@ -6306,6 +6294,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 follow_message = follow_up_response.choices[0].message
                                 follow_content = getattr(follow_message, "content", None)
                                 follow_tool_calls = getattr(follow_message, "tool_calls", None)
+                                follow_prose = follow_content
+                                if execute_tool_fn and not follow_tool_calls:
+                                    follow_tool_calls = self._recover_text_tool_calls(follow_content, formatted_tools)
+                                    if follow_tool_calls:
+                                        from .adapters import _text_without_tool_calls
+                                        follow_prose = _text_without_tool_calls(follow_content)
 
                                 # Terminal turn: no further tool calls. Yield the
                                 # final answer and stop.
@@ -6318,8 +6312,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
-                                    if follow_content:
-                                        yield follow_content
+                                    if follow_prose:
+                                        yield follow_prose
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
                                 follow_tool_calls, _ = split_at_tool_limit(
@@ -6328,8 +6322,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                                 # Any prose emitted alongside the calls is part
                                 # of the answer.
-                                if follow_content:
-                                    yield follow_content
+                                if follow_prose:
+                                    yield follow_prose
 
                                 # Record the assistant turn, then execute the new
                                 # tool calls with the same executor path as the
@@ -6565,6 +6559,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         message = response.choices[0].message
                         content = getattr(message, "content", None)
                         tool_calls = getattr(message, "tool_calls", None)
+                        prose = content
+                        if execute_tool_fn and not tool_calls:
+                            tool_calls = self._recover_text_tool_calls(content, formatted_tools)
+                            if tool_calls:
+                                from .adapters import _text_without_tool_calls
+                                prose = _text_without_tool_calls(content)
 
                         if not tool_calls or not execute_tool_fn:
                             # Nothing to dispatch: emit whatever prose we have.
@@ -6581,7 +6581,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # already in `messages`, so running the tool again
                         # cannot add information. Stop before dispatching.
                         fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
-                        if (not content and tool_call_count
+                        if (not prose and tool_call_count
                                 and fingerprint == last_tool_call_fingerprint):
                             logger.warning(
                                 "Provider repeated the same tool call with no answer at "
@@ -6595,8 +6595,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
                         # check so it is not lost when the limit is reached.
-                        if content:
-                            yield content
+                        if prose:
+                            yield prose
 
                         # Enforce the same per-turn guardrail the streaming and
                         # non-streaming loops apply (before recording the assistant turn, so no
@@ -7110,6 +7110,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _parsed_calls.append((function_name, arguments, tool_call_id))
                             _dispatch_specs.append((function_name, arguments, tool_call_id))
                         _batch_results = await _dispatch_tool_batch(_dispatch_specs, iteration_count)
+                        _deferred_media_followups: List[Dict[str, Any]] = []
                         for (function_name, arguments, tool_call_id), tool_result in zip(_parsed_calls, _batch_results):
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             accumulated_tool_results.append(tool_result)
@@ -7120,9 +7121,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
-                            # Append tool result
-                            messages.append(self._create_tool_message(
-                                function_name, tool_result, tool_call_id, is_ollama=False))
+                            # A picture goes to the model as a picture, anything
+                            # else as a standard tool message.
+                            if not self._try_append_multimodal_tool_result(
+                                messages, tool_result, tool_call_id,
+                                function_name=function_name,
+                                deferred_followups=_deferred_media_followups,
+                            ):
+                                messages.append(self._create_tool_message(
+                                    function_name, tool_result, tool_call_id, is_ollama=False))
+                        # Pictures only after every tool reply of this round.
+                        messages.extend(_deferred_media_followups)
                         _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                         if iteration_count + 1 >= max_iterations:
@@ -7233,19 +7242,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         reasoning_content = _message_reasoning(_tool_msg) if reasoning_steps else None
                         reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
 
-                        # Recover a tool call the provider emitted as response
-                        # text instead of in the tool_calls field. The sync path
-                        # has done this since the adapter seam landed; without it
-                        # here, the same agent silently loses tool calling the
-                        # moment the caller awaits instead of calling.
-                        if not tool_calls and response_text and formatted_tools:
-                            recovered = self._provider_adapter.recover_tool_calls_from_text(
-                                response_text, formatted_tools)
-                            if recovered:
-                                tool_calls = recovered
-                                logger.debug(
-                                    f"Recovered tool calls from response text: {tool_calls}")
-                        
                         # Debug logging for Gemini responses
                         if self._is_gemini_model():
                             logger.debug(f"Gemini response content: {response_content} -> {response_text}")
@@ -7270,6 +7266,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 task_id=task_id
                             )
                             interaction_displayed = bool(response_text or not reasoning_content)
+
+                    tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 
                     # Force tool usage / repair: applied AFTER both the streaming
                     # and non-streaming branches converge so a streaming-with-tools

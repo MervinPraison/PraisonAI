@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, is_sender_blocked, split_ids,
-    user_ids, web_responds_to_all, whatsapp_filter,
+    ACCESS_KEYS, CONFIG_ONLY, access_setting, channel_access_kwargs, channel_settings, denies_unknown,
+    is_sender_blocked, split_ids, user_ids, web_responds_to_all, whatsapp_filter, with_settings,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -179,6 +179,9 @@ class BotCapabilities:
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
     # The channel's access settings, keyed as in the YAML (allowed_users, ...).
     access: Dict[str, Any] = field(default_factory=dict)
+
+    # What the channel block of the file sets, for ``with_settings``.
+    channel: Dict[str, Any] = field(default_factory=dict)
 
     # Bot-to-bot inbound opt-in + loop guard (Issue #5062). Default-off keeps
     # today's "drop bot-authored messages" behaviour; wired from bot.yaml so
@@ -335,7 +338,9 @@ class BotHandler:
             # tool is a new object each time, so the agent refused the second one.
             tools=agent_config_dict.pop("tools") if agent_config_dict.get("tools") else [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
-            auto_approve=agent_config_dict.get("auto_approve", False),
+            # A channel that writes ``auto_approve_tools: false`` asks.
+            auto_approve=agent_config_dict.get("auto_approve", False)
+            and channel_settings(channel.model_dump(exclude_unset=True)).get("auto_approve_tools") is not False,
             stream=channel.streaming.mode != "off" if channel.streaming else False,
             stream_edit_interval=int(channel.streaming.min_interval * 1000) if channel.streaming else 700,
             group_policy=channel.group_policy,
@@ -344,6 +349,7 @@ class BotHandler:
             unknown_user_policy=getattr(channel, "unknown_user_policy", None),
             owner_user_id=getattr(channel, "owner_user_id", None),
             access={k: v for k in ACCESS_KEYS if (v := getattr(channel, k, None)) not in (None, [])},
+            channel=channel.model_dump(exclude_unset=True),
             allow_bots=bool(getattr(channel, "allow_bots", False)),
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
             # Only the written keys: the default ``enabled: False`` would switch
@@ -531,10 +537,11 @@ class BotHandler:
 
         if capabilities:
             # ``Bot`` builds the adapter's config from these.
-            kwargs = {**capabilities.access, **kwargs}
+            settings = {k: v for k, v in capabilities.channel.items() if k in CONFIG_ONLY}
+            kwargs = {**capabilities.access, **settings, **kwargs}
 
-        agent = self._load_agent(
-            agent_file, capabilities, agent_config_dict=agent_config_dict
+        agent = self._load_agent(  # ``Bot`` applies the settings of the channel
+            agent_file, capabilities, agent_config_dict=agent_config_dict, channel_workspace=False
         )
         try:
             if (streaming is not None or display_policy) and "streaming" not in kwargs:
@@ -598,7 +605,7 @@ class BotHandler:
         
         # Create bot config with streaming settings
         from praisonaiagents.bots import BotConfig
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             streaming=capabilities.stream if capabilities else False,
             stream_edit_interval_ms=capabilities.stream_edit_interval if capabilities else 700,
@@ -606,7 +613,7 @@ class BotHandler:
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = TelegramBot(token=token, agent=agent, config=bot_config)
         
@@ -655,13 +662,13 @@ class BotHandler:
         
         # Create bot config with group and silence settings
         from praisonaiagents.bots import BotConfig
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             group_policy=capabilities.group_policy if capabilities else "mention_only",
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = DiscordBot(token=token, agent=agent, config=bot_config)
         
@@ -735,13 +742,13 @@ class BotHandler:
         # been the same defect one layer along: nothing reads it. Socket Mode
         # reads ``SlackBot._app_token``, which the adapter's own constructor
         # parameter below sets.
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             group_policy=capabilities.group_policy if capabilities else "mention_only",
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
         
@@ -1096,11 +1103,13 @@ class BotHandler:
 
     @classmethod
     def _policy_config(cls, token: Optional[str], capabilities: Optional[BotCapabilities]) -> Any:
-        """A ``BotConfig`` with the admission policy, or None when nothing sets one."""
+        """A ``BotConfig`` with the channel's settings, or None when nothing sets one."""
         from praisonaiagents.bots import BotConfig
 
         kwargs = cls._policy_kwargs(capabilities)
-        return BotConfig(token=token or "", **kwargs) if kwargs else None
+        plain = BotConfig(token=token or "", **kwargs)
+        config = with_settings(plain, capabilities.channel if capabilities else {})
+        return config if kwargs or config is not plain else None
 
     def _get_agent_kwargs(self, capabilities: Optional[BotCapabilities]) -> Dict[str, Any]:
         """Extract Agent constructor kwargs from BotCapabilities (DRY).
@@ -1200,6 +1209,7 @@ class BotHandler:
         file_path: Optional[str],
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
+        channel_workspace: bool = True,
     ):
         """Load agent from configuration file with capabilities.
         
@@ -1207,6 +1217,7 @@ class BotHandler:
             file_path: Path to agent YAML configuration
             capabilities: Bot capabilities to apply
             agent_config_dict: Optional pre-parsed agent config dict (from bot YAML)
+            channel_workspace: Apply the workspace settings of the channel
             
         Returns:
             Configured Agent instance
@@ -1228,7 +1239,12 @@ class BotHandler:
         agent_kwargs = self._get_agent_kwargs(capabilities)
 
         # Neither a file nor a block gives the default assistant
-        return self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+        agent = self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+        if channel_workspace and capabilities and capabilities.channel:
+            from praisonai_bot.bots._defaults import apply_channel_workspace
+
+            apply_channel_workspace(agent, capabilities.channel, session_key="bot-start")
+        return agent
 
     @staticmethod
     def _names_no_tools(config: Optional[Dict[str, Any]]) -> bool:
@@ -1273,7 +1289,9 @@ class BotHandler:
         yaml_tools = [] if config.get("tools") is None else config["tools"]
         if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
             _fail("Error: `tools` in the agent settings must be a list of tool names")
-        all_tools = self._resolve_tools(yaml_tools) + tools
+        all_tools = self._resolve_tools(yaml_tools)
+        listed = {getattr(t, "__name__", None) for t in all_tools} - {None}
+        all_tools += [t for t in tools if getattr(t, "__name__", None) not in listed]
 
         if config.get("memory"):
             agent_kwargs.setdefault("memory", True)
@@ -1308,6 +1326,26 @@ class BotHandler:
             **agent_kwargs,
         )
 
+    @staticmethod
+    def _standard_tools() -> List:
+        """The tools of a bot whose channel does not list its own ``default_tools``."""
+        tools = []
+        try:
+            from praisonaiagents.tools import execute_command, search_web
+            tools.append(execute_command)
+            tools.append(search_web)
+            logger.info("Default tools enabled: execute_command, search_web")
+        except ImportError:
+            logger.warning("Default tools not available from praisonaiagents.tools")
+
+        try:
+            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
+            tools.extend([schedule_add, schedule_list, schedule_remove])
+            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
+        except ImportError:
+            logger.warning("Schedule tools not available from praisonaiagents.tools")
+        return tools
+
     def _build_tools(self, capabilities: BotCapabilities) -> List:
         """Build tools list from capabilities."""
         import os
@@ -1319,22 +1357,16 @@ class BotHandler:
             os.environ["WEB_SEARCH_PROVIDER"] = capabilities.web_search_provider
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
-        # Default tools: execute_command, search_web, schedule tools
-        if capabilities.default_tools:
-            try:
-                from praisonaiagents.tools import execute_command, search_web
-                tools.append(execute_command)
-                tools.append(search_web)
-                logger.info("Default tools enabled: execute_command, search_web")
-            except ImportError:
-                logger.warning("Default tools not available from praisonaiagents.tools")
-        
-            try:
-                from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
-                tools.extend([schedule_add, schedule_list, schedule_remove])
-                logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
-            except ImportError:
-                logger.warning("Schedule tools not available from praisonaiagents.tools")
+        # Default tools: the channel's own list, else execute_command, search_web and schedule
+        # tools, unless an empty ``tools:`` list asked for none
+        names = channel_settings(capabilities.channel).get("default_tools")
+        if names is not None:
+            if capabilities.exec_enabled and "execute_command" not in names:
+                names = [*names, "execute_command"]
+            tools.extend(self._resolve_tools([n for n in names if n not in capabilities.tools]))
+            logger.info("Default tools of the channel: %s", ", ".join(names) or "none")
+        elif capabilities.default_tools:
+            tools.extend(self._standard_tools())
         
         # Browser tool: prefer praisonai-browser local (Playwright) automation
         # so navigate/snapshot/click work without cloud credentials. Fall back to
@@ -1427,8 +1459,13 @@ class BotHandler:
     
     def _resolve_tool_by_name(self, name: str):
         """Resolve a tool by name using the canonical ToolResolver."""
-        from praisonai_bot._code_bridge import import_code_module
+        from praisonai_bot._code_bridge import code_available, import_code_module
 
+        if not code_available():
+            from praisonaiagents import tools as built_in
+
+            if name in built_in.TOOL_MAPPINGS:  # needs no other package
+                return getattr(built_in, name)
         ToolResolver = import_code_module("praisonai_code.tool_resolver").ToolResolver
         resolver = ToolResolver()
         tool = resolver.resolve(name, instantiate=True)

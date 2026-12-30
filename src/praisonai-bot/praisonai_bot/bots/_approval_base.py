@@ -15,7 +15,7 @@ import os
 import re
 import time
 from dataclasses import replace
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from praisonaiagents.approval.utils import explicit_approval
 
@@ -164,6 +164,8 @@ async def classify_with_llm(
     1. Determine intent: ``approved`` (bool).
     2. Extract any **modified arguments** the user specified.
 
+    The LLM gets the names of the arguments, not their values.
+
     Args:
         text:       The raw user reply text.
         tool_name:  Name of the tool awaiting approval.
@@ -183,7 +185,8 @@ async def classify_with_llm(
     import json as _json
     import os as _os
 
-    args_str = _json.dumps(arguments, indent=2, default=str)
+    # Names and kinds only: a value was written by the model and is not part of the answer.
+    args_str = _json.dumps({name: type(value).__name__ for name, value in arguments.items()}, indent=2)
 
     system_prompt = (
         "You are a tool-approval classifier. A human was asked to approve or deny "
@@ -198,6 +201,9 @@ async def classify_with_llm(
         '- If the reply clearly means no/deny/reject, set approved=false.\n'
         "- If the reply contains corrections or new values for any of the original arguments, "
         "include them in modified_args using the EXACT original argument key names.\n"
+        "- You don't see the current values. If the reply changes a value in a way that needs the "
+        "current one ('halve the limit'), or wants another value without naming it, set approved=false "
+        "and say in reason which value to name. Leaving out or switching off needs no value.\n"
         "- modified_args should be empty {} if no modifications were mentioned.\n"
         "- Only include arguments that were actually changed, not unchanged ones.\n"
         "- If the reply asks to switch something off, set it to false in modified_args.\n"
@@ -208,7 +214,7 @@ async def classify_with_llm(
     user_prompt = (
         f"Tool: {tool_name}\n"
         f"Risk: {risk_level}\n"
-        f"Original arguments:\n{args_str}\n\n"
+        f"Original arguments (name: type):\n{args_str}\n\n"
         f"Human reply: \"{text}\"\n\n"
         "Classify this reply as JSON:"
     )
@@ -266,6 +272,16 @@ async def classify_with_llm(
         return {"approved": False, "reason": f"Could not classify response: {text}", "modified_args": {}}
 
 
+def decision_status(decision: Any) -> Tuple[str, str]:
+    """The emoji and the words for a decision, for the message that asked."""
+    if decision.approved:
+        return "✅", "Approved"
+    metadata = decision.metadata or {}
+    if metadata.get("timeout"):  # unanswered: make it explicit that nothing ran, not a human denial
+        return "⌛", "Timed out — not run"
+    return ("✏️", "Changed") if metadata.get("changed") else ("❌", "Denied")
+
+
 class DurableApprovalMixin:
     """Optional durability for chat-channel approval backends.
 
@@ -320,6 +336,33 @@ class DurableApprovalMixin:
                 getattr(request, "approval_id", "?"),
                 exc_info=True,
             )
+
+    async def _confirm_edits(self, request: Any, decision: Any, close: Callable[[Any], Awaitable[None]]) -> Any:
+        """Show a call that a free-text reply changed once more, and return the answer to that.
+
+        A reply that is no plain "yes" is read by an LLM, so the person approves the result.
+        *close* writes a decision into the message that was answered, which also takes its buttons away.
+        """
+        if not decision.approved or not (decision.modified_args or getattr(decision, "removed_args", None)):
+            await close(decision)
+            return decision
+        await close(replace(decision, approved=False, metadata={"changed": True},
+                            reason="Your reply changed the call. Please answer the new question."))
+        from praisonaiagents.approval.utils import approved_arguments
+
+        # Without an id, the store keeps the one entry of the original request.
+        shown = replace(request, approval_id=None, context={},
+                        arguments=approved_arguments(decision, request.arguments))
+        answer = await self.request_approval(shown)
+        if not answer.approved:
+            return answer
+        final = approved_arguments(answer, shown.arguments)
+        before = request.arguments
+        return replace(
+            answer,
+            modified_args={k: v for k, v in final.items() if k not in before or before[k] != v},
+            removed_args=[name for name in before if name not in final],
+        )
 
     async def rehydrate(self) -> List[Tuple[str, Any]]:
         """Return still-pending approvals from the durable store on startup.

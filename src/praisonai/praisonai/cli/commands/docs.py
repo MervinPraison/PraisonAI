@@ -1259,3 +1259,45 @@ def cli_report(
     
     typer.echo(output)
     raise typer.Exit(exit_code)
+
+
+def _project_docs():
+    from praisonaiagents.memory import DocsManager
+
+    return DocsManager(workspace_path=str(Path.cwd()))
+
+
+@app.command("create")
+def docs_create(
+    name: str = typer.Argument(..., help="Name, used as @doc:NAME in a prompt"),
+    content: List[str] = typer.Argument(..., help="Text of the document"),
+):
+    """Create a project document for prompts (@doc:NAME)."""
+    _project_docs().create_doc(
+        name=name, content=" ".join(content), description=f"Doc created via CLI: {name}", scope="workspace"
+    )
+    typer.echo(f"Doc created: {name}")
+
+
+@app.command("show")
+def docs_show(name: Optional[str] = typer.Argument(None, help="Name of the document (default: list all)")):
+    """Show a project document, or the names of all."""
+    docs = _project_docs()
+    if name is None:
+        for entry in docs.list_docs():
+            typer.echo(f"{entry['name']}\t{entry['description']}")
+        return
+    doc = docs.get_doc(name)
+    if doc is None:
+        typer.echo(f"Doc not found: {name}", err=True)
+        raise typer.Exit(1)
+    typer.echo(doc.content)
+
+
+@app.command("delete")
+def docs_delete(name: str = typer.Argument(..., help="Name of the document")):
+    """Delete a project document (global documents stay)."""
+    if not _project_docs().delete_doc(name, scope="workspace"):
+        typer.echo(f"Project doc not found: {name}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Doc deleted: {name}")

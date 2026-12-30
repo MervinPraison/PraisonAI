@@ -39,10 +39,11 @@ const DEFAULT_MAX_EVENTS: usize = 10_000;
 // =============================================================================
 
 /// Kind of span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanKind {
     /// Internal operation
+    #[default]
     Internal,
     /// LLM call
     Llm,
@@ -60,32 +61,21 @@ pub enum SpanKind {
     Custom,
 }
 
-impl Default for SpanKind {
-    fn default() -> Self {
-        SpanKind::Internal
-    }
-}
-
 // =============================================================================
 // SPAN STATUS
 // =============================================================================
 
 /// Status of a span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanStatus {
     /// Unset (default)
+    #[default]
     Unset,
     /// Success
     Ok,
     /// Error
     Error,
-}
-
-impl Default for SpanStatus {
-    fn default() -> Self {
-        SpanStatus::Unset
-    }
 }
 
 // =============================================================================
@@ -544,7 +534,7 @@ impl Tracer {
 // =============================================================================
 
 /// Type of context event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextEventType {
     /// Agent started
@@ -566,13 +556,8 @@ pub enum ContextEventType {
     /// Error occurred
     Error,
     /// Custom event
+    #[default]
     Custom,
-}
-
-impl Default for ContextEventType {
-    fn default() -> Self {
-        Self::Custom
-    }
 }
 
 /// A context event for replay/debugging.
@@ -1313,7 +1298,10 @@ mod tests {
             let mut recorder = AgentRunRecorder::start(trace, &agent, "hi");
             let events = agent.execute_stream("hi");
             events
-                .for_each(|e| std::future::ready(recorder.observe(&e)))
+                .for_each(|e| {
+                    recorder.observe(&e);
+                    std::future::ready(())
+                })
                 .await;
             trace = recorder.into_emitter();
         }

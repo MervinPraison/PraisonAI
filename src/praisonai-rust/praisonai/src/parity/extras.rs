@@ -135,21 +135,16 @@ impl FileSearchCall {
 }
 
 /// Supported Deep Research providers
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     /// OpenAI Deep Research
+    #[default]
     OpenAI,
     /// Gemini Deep Research
     Gemini,
     /// LiteLLM unified interface
     LiteLLM,
-}
-
-impl Default for Provider {
-    fn default() -> Self {
-        Self::OpenAI
-    }
 }
 
 impl std::fmt::Display for Provider {

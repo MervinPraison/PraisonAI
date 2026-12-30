@@ -112,7 +112,7 @@ def terminal(tmp_path):
 @pytest.mark.parametrize("answer, written", [("", False), ("n", False), ("o", True)])
 def test_a_run_with_rules_keeps_the_default_prompt(terminal, tmp_path, answer, written):
     shown, _ = terminal(["run", "go"], WRITE, RULE, answer)
-    assert "Choice [o/s/a/n/d] (n):" in shown and "Your choice" not in shown
+    assert "Choice [o/s/a/n/d/v] (n):" in shown and "Your choice" not in shown  # [v]: the diff is not the whole call
     assert (tmp_path / "work/out.txt").exists() is written
 
 

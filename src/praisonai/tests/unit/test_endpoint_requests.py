@@ -168,3 +168,9 @@ def test_cli_stream(server, capsys):
     ]
     code, out = _invoke(capsys, "http://127.0.0.1:1", "--type", "recipe", "--stream")
     assert code == 8 and out.startswith("Streaming output...\nError: <urlopen error ")
+
+
+def test_cli_dry_run_sends_nothing_that_would_run(server, capsys):
+    code, out = _invoke(capsys, server.url, "--type", "agents-api", "--dry-run")
+    assert code == 2 and "--dry-run is not supported" in out
+    assert server.seen == []

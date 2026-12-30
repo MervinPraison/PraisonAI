@@ -60,6 +60,9 @@ _run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=N
 # ``(agent, text)``: what chat_with_context() retrieved for the turn it starts.
 _turn_context = contextvars.ContextVar("praisonai_turn_context", default=None)
 
+# ``(agent, max_tokens)``: the agent asks a helper question for itself here (``_ask_helper_model``).
+_helper_request = contextvars.ContextVar("praisonai_helper_request", default=None)
+
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
@@ -4035,6 +4038,32 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         with self._cost_lock:
             return self._total_cost
 
+    def _check_budget_before_request(self, messages, *, model=None, max_tokens=None):
+        """Raise BudgetExceededError when the next request would pass ``max_budget`` (``"stop"`` mode).
+
+        The minimum cost of the request is estimated from its input and from
+        ``max_tokens`` (default: the agent's own), so the limit is not passed
+        by a whole model call. ``model``: the model asked, if not the agent's.
+        """
+        if not self._max_budget or self._on_budget_exceeded != "stop":
+            return
+        if max_tokens is None:
+            max_tokens = getattr(self, "max_tokens", None)
+        if model is None or model == self.llm:
+            estimate = self._estimate_min_call_cost(messages, max_tokens)
+        else:
+            estimate = self._estimate_model_min_call_cost(messages, max_tokens, model=model)
+        current_cost = self._budget_cost()
+        if current_cost + estimate >= self._max_budget:
+            raise BudgetExceededError(
+                f"Agent '{self.name}' would exceed budget before call: "
+                f"${current_cost:.4f} + est ${estimate:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name
+            )
+
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
         """Bind ``_llm_turn_binding`` to this block."""
@@ -4442,26 +4471,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return f"[LLM request blocked by hook: {_block_reason}]"
 
         # Pre-call budget guard (zero overhead when _max_budget is None).
-        # Estimate this call's minimum cost from the known input size plus the
-        # configured max_tokens output reservation and refuse to dispatch when
-        # it would breach the ceiling. This turns max_budget into a genuine hard
-        # cap instead of one that can be overshot by a whole LLM call.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages)
 
         logger.debug("%s sending messages to LLM: %s", self.name, messages)
         
@@ -5305,24 +5315,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             dispatched_model = self.llm
         # Pre-call budget guard (parity with sync _chat_completion). Price a
         # fallback dispatcher without mutating the agent's primary model.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            max_tokens = getattr(self, "max_tokens", None)
-            if dispatched_model == self.llm:
-                _est_min_cost = self._estimate_min_call_cost(messages, max_tokens)
-            else:
-                _est_min_cost = self._estimate_model_min_call_cost(messages, max_tokens, model=dispatched_model)
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages, model=dispatched_model)
         
         # Trigger BEFORE_LLM hook (parity with sync _chat_completion). Without
         # this, hook-based features registered on BEFORE_LLM (e.g. PII
@@ -5390,6 +5383,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     or None
                 ),
             )
+            dispatch_kwargs.update(self._helper_request_kwargs(dispatcher))
 
             usage_tally = []
             if dispatched_llm is None:
@@ -6505,7 +6499,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     except Exception as guard_e:
                                         logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                         self._rollback_chat_history_to(chat_history_length)
-                                        return None
+                                        return self._guardrail_blocked_message(guard_e)
                                 continue  # Continue even after error to try again
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
@@ -8322,6 +8316,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
+                    # chat() and the custom-LLM stream refuse here too: a spent budget pays for nothing more.
+                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the
@@ -8710,14 +8706,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         from .tool_execution import build_tool_result_message_pair
                                         _pair = build_tool_result_message_pair(
                                             tool_result, tool_call['id'],
-                                            function_name=tool_call['function']['name'],
+                                            function_name=tool_call['function']['name'], model=self.llm,
                                         )
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             _add_to_round(_tool_msg)
                                             # The session keeps the reply's text, not the media, as chat() does.
                                             tool_content = self._normalize_tool_turn(_tool_msg)["content"]
-                                            _deferred_media_followups.append(_followup_msg)
+                                            if _followup_msg:
+                                                _deferred_media_followups.append(_followup_msg)
                                         else:
                                             from ..tools.result_encoding import serialize_tool_result
                                             tool_content = serialize_tool_result(tool_result)
@@ -9217,6 +9214,99 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _stream_traced_agent.reset(_traced)
             _stream_stored_prompt.reset(_stored)
 
+    def _helper_model(self, model=None):
+        """The model for a helper request: ``model``, the configured ``small_model`` or this agent's own."""
+        if not isinstance(self.llm, str):
+            return None
+        if model is None:
+            try:
+                from ..config.loader import get_small_model
+                model = get_small_model(primary_model=self.llm)
+            except Exception:
+                logger.debug("Small-model lookup failed; using %s", self.llm, exc_info=True)
+        return model or self.llm
+
+    def _fit_helper_input(self, text, frame, max_tokens):
+        """``text`` cut to what the helper model can read beside ``frame`` and its answer, or None."""
+        from ..context.budgeter import resolved_model_limit
+        from ..context.manager import _fit_user_message
+        from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
+        # Unknown model names use a conservative window.
+        limit = resolved_model_limit(self._helper_model() or "") or 8192
+        room = limit - max_tokens - estimate_messages_tokens([{"role": "user", "content": frame}])
+        message = {"role": "user", "content": text}
+        if estimate_message_tokens(message) > room:
+            message = _fit_user_message(message, room)
+        return message and message["content"]
+
+    def _helper_dispatcher(self, model=None):
+        """The dispatcher for a helper request to ``model``, or None to ask this agent's own model.
+
+        Like a fallback model, it is asked at this agent's endpoint with its key, unless
+        its ``provider/`` prefix names another provider.
+        """
+        model = self._helper_model(model)
+        if model is None:
+            return None
+        bare = model.removeprefix("openai/")
+        if bare == self.llm.removeprefix("openai/"):
+            return None
+        if "/" in bare or self._using_custom_llm:
+            from ..llm import create_llm_dispatcher
+            if "/" not in bare and self.llm.startswith("openai/"):
+                bare = f"openai/{bare}"  # one server, so one prefix: _fallback_llm_for keeps the endpoint
+            return create_llm_dispatcher(llm_instance=self._fallback_llm_for(bare))
+        return self._build_fallback_dispatcher(bare)
+
+    def _ask_helper_model(self, prompt, *, model=None, max_tokens=None):
+        """Ask one question for the agent itself, such as a summary, and return the text.
+
+        Uses this agent's route, endpoint, key, rate limit, hooks, cost count and budget. The
+        question stays out of the chat history. ``model``: see :meth:`_helper_model`.
+        Raises when there is no answer.
+        """
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        stop_reason = getattr(self, "_last_stop_reason", None)
+        token = _helper_request.set((self, max_tokens))
+        try:
+            return run_coroutine_from_any_context(
+                self._aask_model(prompt, dispatcher=self._helper_dispatcher(model), sync_rate_limit=True)
+            )
+        finally:
+            _helper_request.reset(token)
+            self._last_stop_reason = stop_reason  # the turn's own
+
+    def _helper_request_kwargs(self, dispatcher):
+        """What a helper request sends differently from a turn: its own limit, and no stored copy at OpenAI."""
+        helper = _helper_request.get()
+        if helper is None or helper[0] is not self:
+            return {}
+        options = {} if helper[1] is None else {"max_tokens": helper[1]}
+        client = getattr(getattr(dispatcher, "adapter", None), "client", None)
+        if client is not None and not getattr(client, "base_url", None):
+            options["store"] = False
+        return options
+
+    async def _aask_model(self, prompt, *, dispatcher=None, sync_rate_limit=False):
+        """One request without tools and events, outside of the chat history."""
+        turn = _active_turn_cancel.get()
+        cancel_token = turn[1] if turn is not None and turn[0] is self else None
+        response = await self._execute_unified_achat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            cancel_token=cancel_token,
+            temperature=0.3,
+            tools=None,
+            stream=False,
+            emit_events=False,
+            _sync_rate_limit=sync_rate_limit,
+            _dispatcher=dispatcher,
+        )
+        _check_chat_cancelled(cancel_token)
+        text = str(self._extract_llm_response_content(response) or "").strip()
+        if not text:
+            raise ValueError("The model returned an empty answer")
+        return text
+
     def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
         Create an async LLM summarization function for context compaction.
@@ -9226,29 +9316,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         async def llm_summarize_async(prompt: str) -> str:
             """Call the agent's LLM to summarize text."""
             try:
-                # Use the agent's unified chat completion for summarization
-                summary_messages = [
-                    {"role": "user", "content": prompt}
-                ]
-                turn = _active_turn_cancel.get()
-                cancel_token = turn[1] if turn is not None and turn[0] is self else None
-                response = await self._execute_unified_achat_completion(
-                    messages=summary_messages,
-                    cancel_token=cancel_token,
-                    temperature=0.3,
-                    tools=None,
-                    stream=False,
-                    emit_events=False,
-                    _sync_rate_limit=sync_rate_limit,
-                )
-                _check_chat_cancelled(cancel_token)
-
-                # Extract the content from response using existing method
-                extracted = self._extract_llm_response_content(response)
-                if not extracted or not str(extracted).strip():
-                    raise ValueError("LLM summarization returned empty content")
-                return str(extracted).strip()
-                    
+                return await self._aask_model(prompt, sync_rate_limit=sync_rate_limit)
             except Exception as e:
                 logger.warning(f"LLM summarization call failed: {e}")
                 raise
@@ -9575,12 +9643,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if manager is None:
             return None
         from ..llm._model_middleware import ModelMiddleware
-        return ModelMiddleware(self, manager, **options)
+        middleware = ModelMiddleware(self, manager, **options)
+        helper = _helper_request.get()
+        return middleware.for_helper(middleware.model) if helper and helper[0] is self else middleware
 
+    @contextlib.contextmanager
     def _bind_model_middleware(self):
-        """Apply this agent's model hooks to a helper that picks its own model."""
-        from ..llm._model_middleware import bind
-        return bind(None, self._model_middleware())
+        """Apply this agent's model hooks and usage count to a helper that picks its own model."""
+        from ..llm._model_middleware import bind, count_helpers
+        with count_helpers(self._count_helper_reply), bind(None, self._model_middleware()) as middleware:
+            yield middleware
+
+    def _count_helper_reply(self, response, model):
+        """Count a helper's paid reply. One that spends the budget is still used: the next request is refused."""
+        with contextlib.suppress(BudgetExceededError):
+            self._reply_counter(model)(response)
 
     async def _anative_request(self, **params):
         """A Chat Completions request made outside the tool loop, through the model hooks."""
@@ -9690,9 +9767,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return llm.get_response(prompt, temperature=0.1, verbose=False)
         # ``create_completion`` picks the Responses API or Chat Completions, as for a turn.
         client, token = self._openai_client, self._turn_token()
+
+        def ask(**sent):
+            reply = _send_natively(client.sync_client, client.create_completion, token, sent)
+            self._count_helper_reply(reply, model)
+            return reply
+
         response = send(
-            lambda **sent: _send_natively(client.sync_client, client.create_completion, token, sent),
-            model=model, messages=[{"role": "user", "content": prompt}],
+            ask, model=model, messages=[{"role": "user", "content": prompt}],
             temperature=self._reflection_parse_kwargs(model, 0.1).get("temperature"))
         return response.choices[0].message.content or ""
 

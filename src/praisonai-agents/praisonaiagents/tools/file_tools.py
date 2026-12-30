@@ -222,6 +222,7 @@ class FileTools:
         """
         safe_path = None
         try:
+            self._require_workspace_access(write=False)
             # Validate path to prevent traversal attacks
             safe_path = self._validate_path(filepath)
             # Serialise with concurrent writers on this path so the read does
@@ -384,6 +385,7 @@ class FileTools:
             List[Dict]: List of file information dictionaries
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate directory path
             safe_dir = self._validate_path(directory)
             path = Path(safe_dir)
@@ -431,6 +433,7 @@ class FileTools:
             Dict: File information including size, dates, etc.
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate file path
             safe_path = self._validate_path(filepath)
             path = Path(safe_path)

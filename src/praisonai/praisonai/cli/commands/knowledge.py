@@ -266,6 +266,9 @@ def knowledge_search(
             raise typer.Exit(1)
 
 
+app.command("query", help="Search a knowledge base (same as 'search').")(knowledge_search)
+
+
 @app.command("add")
 def knowledge_add(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),

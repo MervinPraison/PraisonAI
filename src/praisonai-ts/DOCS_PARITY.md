@@ -18,20 +18,20 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
-| ✅ AI SDK | 39 | 8 | 1143 |
-| ✅ Agent | 132 | 7 | 3379 |
+| ✅ AI SDK | 39 | 8 | 1147 |
+| ✅ Agent | 132 | 7 | 3497 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
-| ✅ Approval | 20 | 1 | 459 |
+| ✅ Approval | 20 | 1 | 535 |
 | ✅ Audio | 8 | 1 | 216 |
 | ✅ Auto Generation | 17 | 3 | 512 |
 | ✅ Autonomy | 7 | 1 | 341 |
 | ✅ Bots | 23 | 1 | 409 |
-| ✅ Budget | 2 | 1 | 391 |
+| ✅ Budget | 2 | 1 | 392 |
 | ✅ CLI | 14 | 1 | 274 |
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 192 |
-| ✅ Chat | 9 | 1 | 196 |
+| ✅ Chat | 9 | 1 | 244 |
 | ✅ Chunking | 3 | 2 | 322 |
 | ✅ Citations | 3 | 1 | 197 |
 | ✅ Code Execution | 11 | 4 | 704 |
@@ -48,14 +48,14 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Failover | 5 | 1 | 141 |
 | ✅ Files | 18 | 1 | 156 |
 | ✅ Flow | 11 | 1 | 234 |
-| ✅ Gateway | 10 | 1 | 725 |
-| ✅ Guardrails | 19 | 3 | 671 |
+| ✅ Gateway | 10 | 1 | 952 |
+| ✅ Guardrails | 19 | 3 | 673 |
 | ✅ Handoffs | 17 | 1 | 490 |
 | ✅ Hooks | 8 | 1 | 315 |
 | ✅ Image | 4 | 2 | 361 |
 | ✅ Jobs | 20 | 1 | 238 |
 | ✅ Knowledge | 39 | 2 | 586 |
-| ✅ LLM | 29 | 2 | 343 |
+| ✅ LLM | 29 | 2 | 344 |
 | ✅ Loops | 11 | 1 | 356 |
 | ✅ MCP | 26 | 5 | 1027 |
 | ✅ Memory | 24 | 4 | 849 |
@@ -63,7 +63,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ OCR | 7 | 1 | 199 |
 | ✅ Observability | 12 | 28 | 3485 |
 | ✅ Optimizer | 2 | 1 | 146 |
-| ✅ Output | 4 | 1 | 240 |
+| ✅ Output | 4 | 1 | 243 |
 | ✅ Parallel Execution | 12 | 2 | 223 |
 | ✅ Planning | 11 | 2 | 278 |
 | ✅ Plugins | 9 | 2 | 579 |
@@ -83,7 +83,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Skills | 10 | 2 | 332 |
 | ✅ Streaming | 2 | 4 | 745 |
 | ✅ Tasks | 11 | 1 | 490 |
-| ✅ Teams | 11 | 1 | 203 |
+| ✅ Teams | 11 | 1 | 205 |
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
 | ✅ Token Management | 1 | 1 | 115 |
@@ -94,7 +94,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Vision | 4 | 1 | 182 |
 | ✅ Voice | 1 | 2 | 391 |
 | ✅ Web | 8 | 1 | 250 |
-| ✅ Workflows | 11 | 4 | 1324 |
+| ✅ Workflows | 11 | 4 | 1364 |
 
 ## Undocumented Categories (Need Documentation)
 

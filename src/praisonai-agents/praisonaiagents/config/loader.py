@@ -493,12 +493,13 @@ def get_config(reload: bool = False) -> PraisonConfig:
     """
     global _config_cache, _config_loaded
     
-    if not _config_loaded or reload:
-        raw_config = _load_config()
-        _config_cache = _dict_to_praison_config(raw_config)
+    # Another thread can clear the cache at any moment, so return what was read.
+    config = _config_cache
+    if config is None or not _config_loaded or reload:
+        config = _config_cache = _dict_to_praison_config(_load_config())
         _config_loaded = True
     
-    return _config_cache
+    return config
 
 
 def get_plugins_config() -> PluginsConfig:

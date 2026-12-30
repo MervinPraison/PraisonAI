@@ -70,6 +70,7 @@ def rules_list():
 
 
 @app.command("add")
+@app.command("create", help="Same as 'add'.")
 def rules_add(
     rule: str = typer.Argument(..., help="Rule name"),
     content: str = typer.Argument(None, help="Rule content"),
@@ -103,6 +104,53 @@ def rules_add(
         raise typer.Exit(1)
 
     typer.echo(f"Rule added: {rule}")
+
+
+@app.command("show")
+def rules_show(name: str = typer.Argument(..., help="Rule name")):
+    """Show one rule."""
+    manager = _rules_manager()
+    if manager is None:
+        _fallback(['rules', 'show', name])
+        return
+
+    rule = manager.get_rule_by_name(name)
+    if rule is None:
+        typer.echo(f"Rule not found: {name}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Name: {rule.name}\nDescription: {rule.description}\nActivation: {rule.activation}")
+    typer.echo(f"Priority: {rule.priority}")
+    if rule.globs:
+        typer.echo(f"Globs: {', '.join(rule.globs)}")
+    typer.echo(f"\n{rule.content}")
+
+
+@app.command("delete")
+def rules_delete(name: str = typer.Argument(..., help="Rule name")):
+    """Delete a workspace rule, that is a file in .praison/rules/."""
+    manager = _rules_manager()
+    if manager is None:
+        _fallback(['rules', 'delete', name])
+        return
+
+    # Same scope as ``clear``: never a hand-written or a global rule file.
+    if not manager.delete_rule(name, scope="workspace"):
+        typer.echo(f"Workspace rule not found: {name}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Rule deleted: {name}")
+
+
+@app.command("stats")
+def rules_stats():
+    """Count the loaded rules."""
+    manager = _rules_manager()
+    if manager is None:
+        _fallback(['rules', 'stats'])
+        return
+
+    for key, value in manager.get_stats().items():
+        if key != "sources":
+            typer.echo(f"{key}: {value}")
 
 
 def _workspace_rule_names(manager) -> list[str]:

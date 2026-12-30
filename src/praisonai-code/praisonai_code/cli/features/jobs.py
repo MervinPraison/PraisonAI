@@ -141,12 +141,13 @@ class JobsHandler:
             self._print_error(f"Failed to submit job: {e}")
             raise
     
-    def status(self, job_id: str) -> dict:
+    def status(self, job_id: str, output_json: bool = False) -> dict:
         """
         Get job status.
         
         Args:
             job_id: Job ID
+            output_json: If True, print the full response as JSON.
             
         Returns:
             Job status response
@@ -158,7 +159,10 @@ class JobsHandler:
             response.raise_for_status()
             result = response.json()
             
-            self._print_job_status(result)
+            if output_json:
+                print(json.dumps(result, indent=2))
+            else:
+                self._print_job_status(result)
             return result
             
         except Exception as e:
@@ -208,12 +212,13 @@ class JobsHandler:
             self._print_error(f"Failed to get result: {e}")
             raise
     
-    def cancel(self, job_id: str) -> dict:
+    def cancel(self, job_id: str, output_json: bool = False) -> dict:
         """
         Cancel a job.
         
         Args:
             job_id: Job ID
+            output_json: If True, print the full response as JSON.
             
         Returns:
             Updated job status
@@ -225,7 +230,10 @@ class JobsHandler:
             response.raise_for_status()
             result = response.json()
             
-            self._print_success(f"Job cancelled: {job_id}")
+            if output_json:
+                print(json.dumps(result, indent=2))
+            else:
+                self._print_success(f"Job cancelled: {job_id}")
             return result
             
         except Exception as e:
@@ -236,7 +244,8 @@ class JobsHandler:
         self,
         status: Optional[str] = None,
         page: int = 1,
-        page_size: int = 20
+        page_size: int = 20,
+        output_json: bool = False
     ) -> dict:
         """
         List jobs.
@@ -245,6 +254,7 @@ class JobsHandler:
             status: Optional status filter
             page: Page number
             page_size: Jobs per page
+            output_json: If True, print the full response as JSON.
             
         Returns:
             Job list response
@@ -263,7 +273,10 @@ class JobsHandler:
             response.raise_for_status()
             result = response.json()
             
-            self._print_job_list(result)
+            if output_json:
+                print(json.dumps(result, indent=2))
+            else:
+                self._print_job_list(result)
             return result
             
         except Exception as e:
@@ -640,32 +653,32 @@ def handle_run_command(args: List[str], verbose: bool = False):
                 if parsed.wait and succeeded:
                     handler._get_and_print_result(job_id, parsed.output_json, attempts=3)
         elif parsed.subcommand == "status":
-            result = handler.status(parsed.job_id)
-            if getattr(parsed, "output_json", False):
-                print(json.dumps(result, indent=2))
+            handler.status(parsed.job_id, output_json=parsed.output_json)
         elif parsed.subcommand == "result":
-            result = handler.result(parsed.job_id)
-            if getattr(parsed, "output_json", False):
-                print(json.dumps(result, indent=2))
+            handler.result(parsed.job_id, output_json=parsed.output_json)
         elif parsed.subcommand == "cancel":
-            result = handler.cancel(parsed.job_id)
-            if getattr(parsed, "output_json", False):
-                print(json.dumps(result, indent=2))
+            handler.cancel(parsed.job_id, output_json=parsed.output_json)
         elif parsed.subcommand == "list":
-            result = handler.list_jobs(
+            handler.list_jobs(
                 status=parsed.status,
                 page=parsed.page,
-                page_size=parsed.page_size
+                page_size=parsed.page_size,
+                output_json=parsed.output_json
             )
-            if getattr(parsed, "output_json", False):
-                print(json.dumps(result, indent=2))
         elif parsed.subcommand == "stream":
             handler.stream(
                 job_id=parsed.job_id,
                 output_json=getattr(parsed, "output_json", False)
             )
-    except Exception:
+    except Exception as error:
         if verbose:
             import traceback
             traceback.print_exc()
+        elif type(error).__name__ == "ConnectError":
+            handler._print_info(
+                f"No jobs server answers at {handler.api_url}. Start one with: praisonai serve jobs"
+            )
+        elif isinstance(error, (RuntimeError, ValueError)):
+            # Raised before a request was sent, so nothing has been printed yet.
+            handler._print_error(str(error))
         sys.exit(1)

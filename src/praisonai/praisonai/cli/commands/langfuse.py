@@ -7,6 +7,7 @@ Langfuse instances for observability and evaluation of agent workflows.
 import os
 import json
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -84,7 +85,7 @@ def langfuse_start(
         None, "--email", "-e", help="Initial admin email (default: admin@langfuse.com)"
     ),
     password: str = typer.Option(
-        None, "--password", "-pw", help="Initial admin password (default: admin12345)"
+        None, "--password", "-pw", help="Initial admin password (default: a random one, shown once)"
     ),
 ):
     """Start local Langfuse server (Docker).
@@ -179,14 +180,28 @@ def langfuse_start(
                 env_vars[key.strip()] = value.strip()
     
     # Set default or custom credentials
-    default_email = email or "admin@langfuse.com"
-    default_password = password or "admin12345"
+    saved_email = env_vars.get("LANGFUSE_INIT_USER_EMAIL")
+    default_email = email or saved_email or "admin@langfuse.com"
+    # The first start creates the login, so a later one keeps what the file holds.
+    saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
+    never_used = bool(saved_password) and not env_vars.get("LANGFUSE_INIT_ORG_ID")
+    if never_used and (password or saved_password == "admin12345"):
+        saved_password = None  # Langfuse creates no login without an organisation id
+    elif saved_email and default_email != saved_email:
+        saved_password = None  # another login, so not with the password of the first
+    if password and saved_password and password != saved_password:
+        # Langfuse reads it only when it creates the login, so the file would name a wrong one.
+        console.print(f"[yellow]⚠️  --password is not used: the login was made with the password in "
+                      f"{env_file}. Change it in the web UI.[/yellow]")
+    default_password = saved_password or password or secrets.token_urlsafe(18)
+    new_password = not password and not saved_password
     default_name = "Admin User"
     
     # Update with Langfuse init user environment variables
     env_vars["LANGFUSE_INIT_USER_EMAIL"] = default_email
     env_vars["LANGFUSE_INIT_USER_PASSWORD"] = default_password
     env_vars["LANGFUSE_INIT_USER_NAME"] = default_name
+    env_vars["LANGFUSE_INIT_ORG_ID"] = org_id = env_vars.get("LANGFUSE_INIT_ORG_ID") or "default-org"
     env_vars["LANGFUSE_INIT_ORG_NAME"] = "Default Org"
     env_vars["LANGFUSE_INIT_PROJECT_NAME"] = "Default Project"
     
@@ -195,12 +210,20 @@ def langfuse_start(
     env_content += f"LANGFUSE_INIT_USER_EMAIL={default_email}\n"
     env_content += f"LANGFUSE_INIT_USER_PASSWORD={default_password}\n"
     env_content += f"LANGFUSE_INIT_USER_NAME={default_name}\n"
+    env_content += f"LANGFUSE_INIT_ORG_ID={org_id}\n"  # the login is created only with this id
     env_content += f"LANGFUSE_INIT_ORG_NAME=Default Org\n"
     env_content += f"LANGFUSE_INIT_PROJECT_NAME=Default Project\n"
     env_content += "LANGFUSE_INIT_PROJECT_ID=default-project\n"
     _write_private(env_file, env_content)
     
     console.print(f"[dim]📄 Initial user: {default_email}[/dim]")
+    if new_password:
+        console.print(f"[bold]🔑 Initial password: {default_password}[/bold] (shown once, saved in {env_file})")
+        if never_used:
+            console.print(f"[dim]If you already signed up as {default_email}, your own password still applies.[/dim]")
+    elif default_password == "admin12345":
+        console.print("[yellow]⚠️  This login was made with the old default password. "
+                      "Change it in the web UI if you still use it.[/yellow]")
     
     # Start Docker Compose
     console.print(f"[blue]🚀 Starting Langfuse on {host}:{port}[/blue]")
@@ -240,7 +263,7 @@ def langfuse_start(
             console.print()
             console.print("[bold green]🎉 Langfuse is ready![/bold green]")
             console.print(f"[blue]🌐 Web UI: http://{host}:{port}[/blue]")
-            console.print(f"[dim]Login: {default_email} / {default_password[:3]}***[/dim]")
+            console.print(f"[dim]Login: {default_email}, password in {env_file}[/dim]")
             console.print()
             console.print("[bold]Next steps:[/bold]")
             console.print("1. Open the web UI and login")

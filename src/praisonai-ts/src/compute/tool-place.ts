@@ -14,12 +14,13 @@
  * JavaScript closure cannot cross that boundary, so a tool is dispatched
  * remotely only when it declares a `command` -- otherwise it runs locally and
  * says so, rather than pretending isolation it does not have. The SDK's own
- * `execute_command` brings its `runOnPlace` and always runs there.
+ * tools for commands, files and code bring their `runOnPlace` and always run there.
  */
 import {
   registerToolPlace,
   type ToolPlaceLike,
 } from '../agent/features/placement';
+import type { ToolContext } from '../tools/decorator';
 import { BUILTIN_COMPUTE } from './builtin';
 import { ComputeError, type ComputeConfig, type ComputeInstance, type ComputeProvider, type ExecResult } from './types';
 
@@ -31,7 +32,7 @@ export interface RemotableTool {
 
 /** Runs a tool of the SDK with commands on the place, which starts with the first one. */
 export type RunOnPlace = (
-  args: Record<string, any>, execute: (command: string, timeoutSeconds: number) => Promise<ExecResult>, placeName: string,
+  args: Record<string, any>, execute: (command: string, timeoutSeconds: number) => Promise<ExecResult>, placeName: string, context?: ToolContext,
 ) => Promise<unknown>;
 
 function fillCommand(template: string, args: Record<string, unknown>): string {
@@ -48,6 +49,7 @@ export class ComputeToolPlace implements ToolPlaceLike {
   readonly placeName: string;
   private provider: ComputeProvider;
   private instance: ComputeInstance | null = null;
+  private starting?: Promise<ComputeInstance>;
   private commands: Record<string, string>;
   private warnedHostFallback = new Set<string>();
 
@@ -63,8 +65,17 @@ export class ComputeToolPlace implements ToolPlaceLike {
     this.commands[toolName] = command;
   }
 
-  private async ensureInstance(): Promise<ComputeInstance> {
-    if (this.instance && this.instance.status === 'running') return this.instance;
+  /** Tools that are called together share the instance that the first of them starts. */
+  private ensureInstance(): Promise<ComputeInstance> {
+    if (this.instance && this.instance.status === 'running') return Promise.resolve(this.instance);
+    return (this.starting ??= this.start().finally(() => { this.starting = undefined; }));
+  }
+
+  /** One function for the place, so that tools can tell which of them share one. */
+  private readonly execute: Parameters<RunOnPlace>[1] = async (command, timeoutSeconds) =>
+    this.provider.execute((await this.ensureInstance()).id, command, { timeoutSeconds });
+
+  private async start(): Promise<ComputeInstance> {
     if (!(await this.provider.isAvailable())) {
       throw new ComputeError(
         `toolsRunOn='${this.placeName}' but that provider is not available here` +
@@ -82,13 +93,13 @@ export class ComputeToolPlace implements ToolPlaceLike {
     toolName: string,
     args: Record<string, unknown>,
     localImplementation: () => Promise<unknown>,
-    tool?: object
+    tool?: object,
+    context?: ToolContext
   ): Promise<unknown> {
     const template = this.commands[toolName];
     const { runOnPlace } = (tool ?? {}) as { runOnPlace?: RunOnPlace };
     if (!template && runOnPlace && this.placeName !== 'local') {
-      return runOnPlace(args, async (command, timeoutSeconds) =>
-        this.provider.execute((await this.ensureInstance()).id, command, { timeoutSeconds }), this.placeName);
+      return runOnPlace(args, this.execute, this.placeName, context);
     }
     if (!template) {
       // No command declared: a JS closure cannot cross the boundary. Run it
@@ -127,6 +138,7 @@ export class ComputeToolPlace implements ToolPlaceLike {
   }
 
   async shutdown(): Promise<void> {
+    await this.starting?.catch(() => undefined);
     if (this.instance) {
       await this.provider.shutdown(this.instance.id);
       this.instance = null;
