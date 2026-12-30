@@ -489,6 +489,7 @@ def test_cli_uses_https_for_a_gateway_that_serves_it(monkeypatch, operator_api):
 
 
 @pytest.mark.parametrize("url", [
+    "http://evil.example\\@localhost",
     "bots.example.com",
     "http://bots.example.com",
     "https://",

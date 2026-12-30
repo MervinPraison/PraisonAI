@@ -2563,8 +2563,8 @@ def gateway_portal_open(
     if public_url:
         from urllib.parse import urlsplit
 
-        if "?" in public_url or "#" in public_url:
-            print("Error: --public-url cannot include a query or fragment")
+        if any(c in public_url for c in "?#\\"):  # a browser reads a backslash as a slash
+            print("Error: --public-url cannot include a query, fragment or backslash")
             raise typer.Exit(1)
         try:
             parts = urlsplit(public_url)
