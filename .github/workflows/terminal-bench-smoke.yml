@@ -53,6 +53,13 @@ jobs:
                 OPENAI_API_KEY: "${OPENAI_API_KEY}"
               kwargs:
                 version: "1.19.3"
+                opencode_config:
+                  provider:
+                    openai:
+                      models:
+                        gpt-4o-mini:
+                          # OpenCode hides models marked deprecated in its catalog.
+                          status: active
             - import_path: examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent
               model_name: openai/gpt-4o-mini
               override_timeout_sec: 300
@@ -76,6 +83,18 @@ jobs:
           print()
           print("| Agent | Task | Verifier reward | Trial error |")
           print("| --- | --- | ---: | --- |")
+          known_errors = {
+              "AgentAuthenticationError", "AgentSetupTimeoutError", "AgentTimeoutError",
+              "ApiRateLimitError", "ApiUsageLimitError", "ModelNotFoundError",
+              "NonZeroAgentExitCodeError", "VerifierTimeoutError",
+          }
+          diagnostics = {
+              "ProviderModelNotFoundError": "OpenCode model catalog rejected the model",
+              "insufficient_quota": "Provider quota exhausted",
+              "rate_limit_exceeded": "Provider rate limit",
+              "invalid_api_key": "Provider rejected the credential",
+              "EPIPE": "Broken pipe",
+          }
           recorded = set()
           for path in sorted(Path("jobs/gpt4o-mini-pair").glob("*/result.json")):
               trial = json.loads(path.read_text())
@@ -84,8 +103,19 @@ jobs:
               if agent not in agent_names or task not in task_names:
                   continue
               recorded.add((agent, task))
-              error = (trial.get("exception_info") or {}).get("exception_type") or ""
-              error = error if error.isidentifier() else ("Trial error" if error else "—")
+              exception = trial.get("exception_info") or {}
+              error_type = exception.get("exception_type")
+              error = error_type if error_type in known_errors else ("Trial error" if error_type else "—")
+              if error_type and agent == "opencode":
+                  message = exception.get("exception_message") or ""
+                  log = path.parent / "agent" / "opencode.txt"
+                  if log.is_file():
+                      with log.open("rb") as stream:
+                          stream.seek(max(0, log.stat().st_size - 65536))
+                          message += stream.read().decode("utf-8", errors="replace")
+                  hint = next((label for marker, label in diagnostics.items() if marker in message), None)
+                  if hint:
+                      error += f" ({hint})"
               reward = ((trial.get("verifier_result") or {}).get("rewards") or {}).get("reward")
               reward = reward if type(reward) in (float, int) else "—"
               print(f"| {agent} | {task} | {reward} | {error} |")
