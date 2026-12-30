@@ -146,6 +146,13 @@ def _history_enabled() -> bool:
     return value not in ("0", "false", "no", "off")
 
 
+def _data_policy_of(recipe_config: RecipeConfig) -> Dict[str, Any]:
+    policy = getattr(recipe_config, "data_policy", None) or {}
+    if not isinstance(policy, dict):
+        raise ValueError("data_policy in TEMPLATE.yaml must be a mapping, such as data_policy: {pii: {mode: redact}}")
+    return policy
+
+
 def _persist_history(result: RecipeResult, input_data: Any, data_policy: Optional[Dict[str, Any]] = None) -> None:
     """Persist a RecipeResult to run history, as the recipe's data policy says. Never raises."""
     if not _history_enabled():
@@ -270,7 +277,10 @@ def _run_impl(
                 trace=trace,
             )
         if data_policy is not None:
-            data_policy.update(recipe_config.data_policy or {})
+            data_policy["pii"] = {"mode": "deny"}  # when it cannot be read, the input is not stored
+            policy = _data_policy_of(recipe_config)
+            data_policy.clear()
+            data_policy.update(policy)
         
         # Check dependencies
         if not options.get("force", False):
@@ -501,6 +511,7 @@ def run_stream(
                 data={"code": "not_found", "message": f"Recipe not found: {name}"},
             )
             return
+        _data_policy_of(recipe_config)
         
         # Check dependencies
         yield RecipeEvent(
@@ -992,9 +1003,12 @@ def _agent_tool_names(data: Dict[str, Any]) -> set:
 
     agents = entries(data.get("agents")) + entries(data.get("roles"))
     tasks = [task for owner in (data, *agents) for task in entries(owner.get("tasks"))]
-    pending, steps = [data.get("steps")], []
+    pending, steps, seen = [data.get("steps")], [], set()
     while pending:  # a step may hold an agent, or further steps
         node = pending.pop()
+        if id(node) in seen:  # a YAML alias may lead back to a step around it
+            continue
+        seen.add(id(node))
         if isinstance(node, dict):
             steps.append(node)
         pending += node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()

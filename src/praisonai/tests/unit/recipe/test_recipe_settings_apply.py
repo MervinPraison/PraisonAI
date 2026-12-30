@@ -63,6 +63,36 @@ def test_a_list_that_cannot_be_read_stops_the_run(make, executed, deny):
     assert executed == []
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_policy_that_cannot_be_read_stops_the_run_and_stores_no_input(make, executed, tmp_path, monkeypatch, stream):
+    store = history.RunHistory(path=tmp_path / "runs")
+    monkeypatch.setattr(history, "get_history", lambda *a, **k: store)
+    path = make("data_policy: deny\n")
+    if stream:
+        last = list(recipe.run_stream(path, input={"to": "bob@example.com"}))[-1]
+        assert last.event_type == "error" and "data_policy" in last.data["message"]
+    else:
+        result = recipe.run(path, input={"to": "bob@example.com"})
+        assert not result.ok and "data_policy" in result.error
+    assert executed == [] and "bob@example.com" not in _stored(tmp_path / "runs")
+
+
+def test_a_step_that_leads_back_to_itself_is_read_once():
+    step = {"agent": {"tools": ["internet_search"]}}
+    step["steps"] = [step]
+    assert core._agent_tool_names({"steps": [step]}) == {"internet_search"}
+
+
+def test_templates_run_checks_what_the_command_line_adds(make, capsys, monkeypatch):
+    from praisonai.cli.features.templates import TemplatesHandler
+
+    path = make("tools: {deny: [internet_search]}\n", AGENTS.replace("internet_search", "read_file"))
+    added = {"agents": {"helper": {"role": "r", "tools": ["internet_search"]}}}
+    monkeypatch.setattr(TemplatesHandler, "_parse_template_args", lambda *a: added)
+    assert TemplatesHandler().cmd_run([path]) == 1
+    assert "'internet_search' is explicitly denied" in capsys.readouterr().out
+
+
 def test_other_tools_run(make, executed):
     assert recipe.run(make("tools: {deny: [execute_command]}\n")).ok
     assert len(executed) == 1
