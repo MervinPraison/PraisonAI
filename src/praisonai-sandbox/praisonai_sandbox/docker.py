@@ -180,7 +180,11 @@ class DockerSandbox:
         return ["--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--security-opt", "no-new-privileges"]
 
     def _mount_args(self) -> List[str]:
-        """The shared sandbox directory; read-only, as all else, without file writes."""
+        """The shared sandbox directory; read-only, as all else, without file writes.
+
+        ``/dev/shm`` stays writable: Python's multiprocessing needs it, it is
+        memory, and it goes away with the container.
+        """
         mount = f"{self._temp_dir}:{SANDBOX_ROOT}"
         if self.config.security_policy.allow_file_write:
             return ["-v", mount]

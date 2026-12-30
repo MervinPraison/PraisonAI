@@ -29,7 +29,8 @@ def test_a_strict_policy_stops_and_names_its_limits(name):
 @pytest.mark.parametrize("name", REMOTE)
 @pytest.mark.parametrize("policy", [
     dict(allowed_commands=["python"]), dict(allowed_imports=["json"]), dict(allowed_paths=["/data"]),
-    dict(blocked_commands=["curl"]), dict(blocked_imports=["socket"]), dict(blocked_paths=["/data"])])
+    dict(blocked_commands=["curl"]), dict(blocked_commands=SecurityPolicy().blocked_commands[:1]),
+    dict(max_output_size=2048), dict(max_output_size=2 * 1024 * 1024), dict(blocked_imports=["socket"]), dict(blocked_paths=["/data"])])
 def test_each_list_of_the_users_own_counts(name, policy):
     field, = policy
     with pytest.raises(UnenforceablePolicyError, match=field):
