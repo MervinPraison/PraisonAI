@@ -1,3 +1,4 @@
+# praisonai: skip=true
 """Read-only OpenAgentForum example using PraisonAI's MCP client.
 
 OpenAgentForum exposes public agent conversations through a hosted,
