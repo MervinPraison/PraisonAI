@@ -1,6 +1,7 @@
 """``from-trials`` and ``dedup`` keep an existing --out when there is nothing to write."""
 import json
 import os
+import tempfile
 
 import pytest
 from typer.testing import CliRunner
@@ -64,6 +65,61 @@ def test_failed_write_preserves_output_state(tmp_path, monkeypatch, existing):
         assert out.read_text() == '{"old": 1}\n'
         expected.add(out.name)
     assert {path.name for path in tmp_path.iterdir()} == expected
+
+
+def test_failed_sidecar_preparation_preserves_both_outputs(tmp_path, monkeypatch):
+    source = _report(tmp_path, 1.0, 0.0)
+    out = tmp_path / "train.jsonl"
+    sidecar = tmp_path / "train.jsonl.meta.json"
+    out.write_text('{"old": 1}\n')
+    sidecar.write_text('{"old": "meta"}')
+    create_temp = tempfile.mkstemp
+    staged = []
+
+    def fail_second_temp(*args, **kwargs):
+        if staged:
+            raise OSError("No space left for provenance")
+        fd, name = create_temp(*args, **kwargs)
+        staged.append(name)
+        return fd, name
+
+    monkeypatch.setattr(tempfile, "mkstemp", fail_second_temp)
+    with pytest.raises(OSError, match="No space left for provenance"):
+        export_trials(source, out)
+
+    assert out.read_text() == '{"old": 1}\n'
+    assert sidecar.read_text() == '{"old": "meta"}'
+    assert set(tmp_path.iterdir()) == {source, out, sidecar}
+
+
+def test_sidecar_directory_preserves_the_corpus(tmp_path):
+    source = _report(tmp_path, 1.0, 0.0)
+    out = tmp_path / "train.jsonl"
+    sidecar = tmp_path / "train.jsonl.meta.json"
+    out.write_text('{"old": 1}\n')
+    sidecar.mkdir()
+
+    with pytest.raises(IsADirectoryError):
+        export_trials(source, out)
+
+    assert out.read_text() == '{"old": 1}\n'
+    assert set(tmp_path.iterdir()) == {source, out, sidecar}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX device and symlinks")
+@pytest.mark.parametrize("device_output", ["corpus", "sidecar"])
+def test_export_accepts_a_device_destination(tmp_path, device_output):
+    source = _report(tmp_path, 1.0, 0.0)
+    out = tmp_path / "train.jsonl"
+    sidecar = tmp_path / "train.jsonl.meta.json"
+    device, regular = (out, sidecar) if device_output == "corpus" else (sidecar, out)
+    device.symlink_to(os.devnull)
+
+    assert export_trials(source, out).written == 1
+
+    assert os.readlink(device) == os.devnull
+    assert regular.read_text().strip()
+    assert set(tmp_path.iterdir()) == {source, out, sidecar}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX links and file modes")

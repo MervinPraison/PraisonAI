@@ -1,10 +1,13 @@
 """Shared text helpers (kept in one place — DRY)."""
 from __future__ import annotations
 
+import errno
 import os
 import re
 import tempfile
 import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 
 ALPHA = re.compile(r"[^\W\d_]", re.UNICODE)
 
@@ -114,10 +117,25 @@ def write_text_atomic(path: str | os.PathLike, text: str) -> None:
     A crash or a full disk leaves an existing file as it was. A device or pipe
     such as ``/dev/null`` cannot be swapped, so it is written directly.
     """
+    with stage_text_replacement(path, text) as publish:
+        publish()
+
+
+@contextmanager
+def stage_text_replacement(
+    path: str | os.PathLike, text: str
+) -> Iterator[Callable[[], None]]:
+    """Prepare a replacement, or defer a direct write for an existing device or pipe."""
     path = os.fspath(path)
     if os.path.exists(path) and not os.path.isfile(path):
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        if os.path.isdir(path):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+
+        def publish_direct() -> None:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        yield publish_direct
         return
     target = resolve_replace_target(path)
     folder = os.path.dirname(target) or "."
@@ -127,7 +145,7 @@ def write_text_atomic(path: str | os.PathLike, text: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
         apply_replacement_mode(tmp_name, target, probe_default_mode=True)
-        os.replace(tmp_name, target)
-    except BaseException:
-        os.unlink(tmp_name)
-        raise
+        yield lambda: os.replace(tmp_name, target)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp_name)
