@@ -236,7 +236,10 @@ impl DeepResearchResponse {
 // RAG Types
 // =============================================================================
 
-/// RAG citation (alias for Citation)
+/// Another name for [`Citation`], the source of a deep research answer.
+///
+/// [`RAG`](crate::rag::RAG) returns [`rag::Citation`](crate::rag::Citation),
+/// which has other fields.
 pub type RAGCitation = Citation;
 
 /// Retrieval policy for RAG
