@@ -2242,6 +2242,10 @@ class PraisonAI:
         else:
             print(report.to_text())
         
+        if not result.success:
+            import sys
+            sys.stderr.write(f"Error: {result.error}\n")
+            raise SystemExit(1)
         # Return the actual result for any downstream processing
         return result.output
 

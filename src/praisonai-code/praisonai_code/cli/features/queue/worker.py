@@ -336,10 +336,14 @@ class WorkerPool:
             raise
             
         except Exception as e:
-            if await self.scheduler.fail(run.run_id, str(e)) is None:
+            from praisonaiagents.secrets import redact_outbound
+
+            message = redact_outbound(str(e))  # a provider's 401 can quote a part of the key
+            if await self.scheduler.fail(run.run_id, message) is None:
                 return  # Cancellation already made the run terminal.
 
-            logger.error(f"Run {run.run_id} failed: {e}", exc_info=True)
+            logger.error("Run %s failed: %s", run.run_id, message)
+            logger.debug("Run %s failed", run.run_id, exc_info=True)
             if self.on_error:
                 try:
                     await self.on_error(run.run_id, e)

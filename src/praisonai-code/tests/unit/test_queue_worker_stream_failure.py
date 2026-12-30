@@ -133,3 +133,27 @@ async def test_cancellation_before_execution_clears_worker_token(monkeypatch):
     assert run.state is RunState.CANCELLED
     agent.achat.assert_not_awaited()
     assert not scheduler.is_cancelled(run.run_id)
+
+
+async def test_a_retry_keeps_the_earlier_messages():
+    from praisonai_code.cli.features.queue.models import QueuedRun, RunState
+    from praisonai_code.cli.features.queue.scheduler import QueueScheduler
+
+    scheduler = QueueScheduler()
+    history = [{'role': 'user', 'content': 'I am Ann'}]
+    run = QueuedRun(input_content='Who am I?', chat_history=history)
+    run.state = RunState.FAILED
+    scheduler._all_runs[run.run_id] = run
+    new_id = await scheduler.retry(run.run_id)
+    assert scheduler._all_runs[new_id].chat_history == history
+
+
+async def test_a_failed_run_does_not_store_a_key(queue_worker):
+    from praisonai_code.cli.features.queue.models import QueuedRun
+
+    worker, agent = queue_worker
+    key = 'sk-proj-' + 'a1B2' * 10
+    agent.astream = None
+    agent.achat = AsyncMock(side_effect=RuntimeError(f'Incorrect API key provided: {key}'))
+    await worker._execute_run(QueuedRun(input_content='Hello'), worker_id=0)
+    assert key not in worker.scheduler.fail.await_args.args[1]

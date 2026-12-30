@@ -346,17 +346,30 @@ if TEXTUAL_AVAILABLE:
                         agent_name="System",
                     )
         
+        async def _cancel_run(self, run_id: str) -> None:
+            """Cancel a run. It reports nothing after that, so its empty answer is closed here."""
+            if not await self.queue_manager.cancel(run_id):
+                return
+            async with self._submit_lock:  # until its placeholder is on the screen
+                pass
+            screen = next((s for s in self.screen_stack if isinstance(s, MainScreen)), None)
+            if screen is not None:
+                await screen.complete_streaming(run_id, "Cancelled.")
+            if run_id == self._current_run_id:
+                self._current_run_id = None
+                self._streaming_content = ""
+                if screen is not None:
+                    screen.set_processing(False)
+        
         async def on_main_screen_cancel_requested(
             self, event: MainScreen.CancelRequested
         ) -> None:
             """Handle cancel request."""
             if self._current_run_id:
-                await self.queue_manager.cancel(self._current_run_id)
-                self._current_run_id = None
+                await self._cancel_run(self._current_run_id)
                 
                 main_screen = self.screen
                 if isinstance(main_screen, MainScreen):
-                    main_screen.set_processing(False)
                     await main_screen.add_assistant_message(
                         content="Operation cancelled.",
                         agent_name="System",
@@ -368,7 +381,7 @@ if TEXTUAL_AVAILABLE:
             self, event: QueueScreen.RunCancelled
         ) -> None:
             """Handle run cancellation from queue screen."""
-            await self.queue_manager.cancel(event.run_id)
+            await self._cancel_run(event.run_id)
             self._update_queue_screen()
         
         async def on_queue_screen_run_retried(
@@ -482,7 +495,8 @@ if TEXTUAL_AVAILABLE:
                 pass
             main_screen = self.screen
             if isinstance(main_screen, MainScreen):
-                await main_screen.complete_streaming(run_id, f"Error: {error}")
+                from praisonaiagents.secrets import redact_outbound
+                await main_screen.complete_streaming(run_id, f"Error: {redact_outbound(str(error))}")
                 main_screen.set_processing(False)
             
             if run_id == self._current_run_id:
@@ -564,7 +578,7 @@ Press `:` then type a command:
             """Cancel a run."""
             run_id = args.strip() if args else self._current_run_id
             if run_id:
-                await self.queue_manager.cancel(run_id)
+                await self._cancel_run(run_id)
                 main_screen = self.screen
                 if isinstance(main_screen, MainScreen):
                     await main_screen.add_assistant_message(
@@ -909,10 +923,10 @@ Tip: Ask the agent to "commit the changes with message X".
             """Quit the application."""
             self.exit()
         
-        def action_cancel(self) -> None:
+        async def action_cancel(self) -> None:
             """Cancel current operation."""
             if self._current_run_id and self.queue_manager:
-                asyncio.create_task(self.queue_manager.cancel(self._current_run_id))
+                await self._cancel_run(self._current_run_id)
 
 else:
     class TUIApp:

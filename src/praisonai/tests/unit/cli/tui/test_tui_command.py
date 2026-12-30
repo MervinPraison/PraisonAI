@@ -96,3 +96,39 @@ def test_file_popup_finds_files(tmp_path):
     popup = FilePopupWidget(root_dir=str(folder))
     popup._update_list()
     assert [f.path for f in popup._files] == ["alpha.py"]
+
+
+def test_a_cancelled_message_leaves_the_app_ready(monkeypatch, tmp_path):
+    monkeypatch.setattr(tui_app, "get_session_store", lambda: UnifiedSessionStore(tmp_path / "sessions"))
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.chdir(tmp_path)
+
+    async def achat(self, prompt, *args, **kwargs):
+        await asyncio.sleep(0.5 if prompt == "slow" else 0)
+        return f"answer to {prompt}"
+
+    monkeypatch.setattr(Agent, "achat", achat)
+
+    async def talk():
+        tui = tui_app.TUIApp(session_id="c-1", enable_acp=False, enable_lsp=False,
+                             queue_config=QueueConfig(enable_persistence=False))
+        async with tui.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            chat = tui.screen.query_one("#chat-widget")
+            tui.screen.post_message(tui.screen.MessageSubmitted("slow"))
+            for _ in range(50):
+                await pilot.pause(0.05)
+                if tui._current_run_id:
+                    break
+            await tui.action_cancel()
+            assert tui._current_run_id is None
+            await pilot.pause(0.8)
+            tui.screen.post_message(tui.screen.MessageSubmitted("next"))
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if len(chat.messages) == 5 and tui._current_run_id is None:
+                    break
+            return [m.content for m in chat.messages if m.role != "system"]
+
+    assert asyncio.run(talk()) == ["slow", "Cancelled.", "next", "answer to next"]
