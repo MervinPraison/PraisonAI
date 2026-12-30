@@ -653,7 +653,8 @@ class InteractiveCLIApprovalBackend:
 
         answered = not ask_rule or result.approved is not None or any(  # what the user answered before
             r is result.rule for r in manager._rules if r.id not in manager._declared_ids)
-        if result.action == PermissionAction.ALLOW and answered and not self._plan_forbids(request):
+        if result.action == PermissionAction.ALLOW and answered and not _serves_others() \
+                and not self._plan_forbids(request):
             return ApprovalDecision(
                 approved=True,
                 reason="Allowed by rule",
@@ -703,6 +704,8 @@ class InteractiveCLIApprovalBackend:
         elif answer is _NO_ANSWER:
             reason_text = ("Plan mode is read-only, and there is no terminal to ask for approval"
                            if self._plan_forbids(request) else
+                           "No terminal to ask for approval, and allow rules do not answer in this process"
+                           if _serves_others() else
                            "No terminal to ask for approval; add an allow rule or name an --approval backend")
 
         return ApprovalDecision(
@@ -791,6 +794,15 @@ class _ApprovalReplyStream:
             loop.call_soon_threadsafe(_set)
         except RuntimeError:
             logger.debug("Approval waiter loop closed before reply arrived")
+
+def _serves_others() -> bool:
+    """Whether the agents of this process work for others, whom no allow of the user covers."""
+    try:
+        from praisonaiagents.permissions.user_rules import user_rules_approve
+    except ImportError:  # older core
+        return False
+    return not user_rules_approve()
+
 
 class StreamApprovalBackend(InteractiveCLIApprovalBackend):
     """Headless approvals over NDJSON (``--approval stream``).
