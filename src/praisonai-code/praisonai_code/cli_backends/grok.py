@@ -6,6 +6,7 @@ import asyncio
 import copy
 import os
 import subprocess
+import warnings
 from typing import AsyncIterator, List, Optional
 
 from ._errors import called_process_error_message
@@ -40,8 +41,16 @@ DEFAULT_CONFIG = CliBackendConfig(
 class GrokBackend:
     """Grok CLI backend — delegates agent turns to ``grok --single``."""
 
-    def __init__(self, config: Optional[CliBackendConfig] = None):
+    def __init__(self, config: Optional[CliBackendConfig] = None, unsafe: bool = False):
+        """Initialize with custom or default configuration.
+
+        Args:
+            config: Custom configuration or None for defaults
+            unsafe: With env PRAISONAI_GROK_BYPASS_PERMISSIONS=1, keep ``--always-approve``
+                in the next release too, where the default arguments no longer have it
+        """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        self._approve_all = unsafe and os.getenv("PRAISONAI_GROK_BYPASS_PERMISSIONS") == "1"
 
     async def execute(
         self,
@@ -95,6 +104,11 @@ class GrokBackend:
         system_prompt: Optional[str] = None,
         **kwargs,
     ) -> List[str]:
+        if not self._approve_all and self.config.args == DEFAULT_CONFIG.args:
+            warnings.warn(
+                "From the next release on, Grok asks before it runs a tool: --always-approve is no longer a default "
+                "argument. To keep it, use GrokBackend(unsafe=True) with PRAISONAI_GROK_BYPASS_PERMISSIONS=1.",
+                FutureWarning, stacklevel=3)
         cmd = [self.config.command, *self.config.args, "--cwd", kwargs.get("cwd") or os.getcwd()]
 
         model = kwargs.get("model")
