@@ -43,6 +43,7 @@ def _saved_rules(tmp_path, monkeypatch):
 def built(tmp_path, monkeypatch):
     """Run in clean folders with a stubbed model; collect the agents that ran."""
     from praisonaiagents import Agent
+    from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.permissions.manager import set_user_permissions
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -76,6 +77,7 @@ def built(tmp_path, monkeypatch):
     monkeypatch.setattr(Agent, "achat", _aturn)
     monkeypatch.setattr(Agent, "astart", _aturn)
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", None)  # ``chat --approval`` sets it for good
     previous = set_user_permissions(None)
     yield agents
     set_user_permissions(previous)
