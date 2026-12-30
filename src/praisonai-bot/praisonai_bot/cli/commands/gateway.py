@@ -1026,7 +1026,7 @@ def _summarise_access(host: str, info_status, info) -> dict:
     else:
         access["next_step"] = (
             "GATEWAY_AUTH_TOKEN was rejected; it does not match the "
-            "running gateway's auth token"
+            "running gateway's auth token, or gateway.auth_scopes gives it no read scope"
         )
     return access
 
