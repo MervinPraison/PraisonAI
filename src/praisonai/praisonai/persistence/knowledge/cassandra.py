@@ -140,7 +140,7 @@ class CassandraKnowledgeStore(KnowledgeStore):
             columns = self._session.execute("""
                 SELECT column_name FROM system_schema.columns
                 WHERE keyspace_name = %s AND table_name = %s
-            """, (self.keyspace, table.lower()))
+            """, (self.keyspace.lower(), table.lower()))
             if any(row.column_name == "metadata" for row in columns):
                 self._metadata_tables.add(table)
         return table in self._metadata_tables

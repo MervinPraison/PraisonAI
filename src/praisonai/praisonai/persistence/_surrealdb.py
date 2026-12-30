@@ -15,9 +15,13 @@ def connect(
     from surrealdb import Surreal
 
     client = Surreal(url)
-    if username and password:
-        client.signin({"username": username, "password": password})
-    client.use(namespace, database)
+    try:
+        if username and password:
+            client.signin({"username": username, "password": password})
+        client.use(namespace, database)
+    except Exception:
+        close(client)
+        raise
     return client
 
 

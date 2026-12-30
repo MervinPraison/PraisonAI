@@ -57,6 +57,16 @@ class SurrealDBConversationStore(ConversationStore):
         self.sessions_table = f"{table_prefix}sessions"
         self.messages_table = f"{table_prefix}messages"
         self._client = _surrealdb.connect(url, namespace, database, username, password)
+        if auto_create_tables:
+            self._create_tables()
+    
+    def _create_tables(self) -> None:
+        """SurrealDB 3 refuses to read a table that nothing was written to yet."""
+        for table in (self.sessions_table, self.messages_table):
+            try:
+                self._query(f"DEFINE TABLE IF NOT EXISTS {table} SCHEMALESS")
+            except Exception as e:  # an old server, or a user who may not define tables
+                logger.debug(f"Table {table} was not defined: {e}")
     
     def _query(self, statement: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """Run one statement and return its rows."""

@@ -110,3 +110,10 @@ def test_a_collection_without_the_field_still_works(store, collections, caplog):
     assert caplog.text.count("Metadata is not saved") == 1
     assert [(d.id, d.metadata) for d in store.get("docs", ["old", "1"])] == [("old", {}), ("1", {})]
     assert [(d.id, d.metadata) for d in store.search("docs", [1.0, 0.0])] == [("old", {}), ("1", {})]
+
+
+def test_metadata_too_large_for_the_field_does_not_fail_the_save(store, collections, caplog):
+    store.create_collection("docs", dimension=2)
+    store.insert("docs", [_document({"text": "é" * 40000})])
+    assert collections["docs"][1]["1"]["metadata"] == "{}"
+    assert "Metadata of document 1 is not saved" in caplog.text

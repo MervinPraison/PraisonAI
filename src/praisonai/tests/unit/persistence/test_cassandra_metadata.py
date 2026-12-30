@@ -134,3 +134,14 @@ def test_documents_are_saved_when_the_column_cannot_be_added(caplog):
         assert store.insert("docs", [_document()]) == ["1"]
     assert "Metadata is not saved" in caplog.text
     assert store.get("docs", ["1"])[0].metadata == {}
+
+
+def test_a_keyspace_with_capitals_is_looked_up_in_lower_case():
+    session = _Session()
+    asked, execute = [], session.execute
+    session.execute = lambda cql, values=(): asked.append(values) or execute(cql, values)
+    store = _store(session)
+    store.keyspace = "PraisonAI"
+    store.create_collection("docs", dimension=2)
+    store.insert("docs", [_document()])
+    assert ("praisonai", "docs") in asked

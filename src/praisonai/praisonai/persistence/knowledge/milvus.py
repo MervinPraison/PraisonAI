@@ -14,6 +14,8 @@ from .base import metadata_from_text, metadata_to_text
 
 logger = logging.getLogger(__name__)
 
+_METADATA_LIMIT = 65535  # the most a Milvus VARCHAR field takes, in bytes
+
 
 def _quote(value: Any) -> str:
     """A value as a Milvus string literal, with quotes and backslashes escaped."""
@@ -98,7 +100,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
             FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=64),
             FieldSchema(name="created_at", dtype=DataType.DOUBLE),
             FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=dimension),
-            FieldSchema(name="metadata", dtype=DataType.VARCHAR, max_length=65535),
+            FieldSchema(name="metadata", dtype=DataType.VARCHAR, max_length=_METADATA_LIMIT),
         ]
         
         schema = CollectionSchema(fields=fields, description="PraisonAI knowledge store")
@@ -139,6 +141,15 @@ class MilvusKnowledgeStore(KnowledgeStore):
         """Collections made by earlier versions have no metadata field."""
         return any(field.name == "metadata" for field in col.schema.fields)
     
+    @staticmethod
+    def _metadata_text(doc: KnowledgeDocument) -> str:
+        """The metadata of one document, or ``{}`` when it does not fit the field."""
+        text = metadata_to_text(doc.metadata)
+        if len(text.encode("utf-8")) <= _METADATA_LIMIT:
+            return text
+        logger.warning(f"Metadata of document {doc.id} is not saved, because it is over {_METADATA_LIMIT} bytes.")
+        return "{}"
+    
     def _to_columns(self, col: Any, collection: str, documents: List[KnowledgeDocument]) -> List[list]:
         """One list for each field, in the order of the fields in create_collection."""
         columns = [
@@ -149,7 +160,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
             [doc.embedding for doc in documents],
         ]
         if self._has_metadata_field(col):
-            columns.append([metadata_to_text(doc.metadata) for doc in documents])
+            columns.append([self._metadata_text(doc) for doc in documents])
         elif collection not in self._warned_collections and any(doc.metadata for doc in documents):
             self._warned_collections.add(collection)
             logger.warning(

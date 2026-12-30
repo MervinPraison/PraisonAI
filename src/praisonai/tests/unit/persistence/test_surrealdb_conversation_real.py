@@ -91,3 +91,11 @@ def test_sign_in_uses_the_names_of_the_current_client(monkeypatch):
     monkeypatch.setitem(sys.modules, "surrealdb", SimpleNamespace(Surreal=lambda url: client))
     assert _surrealdb.connect("ws://db", "n", "d", "app", "pw") is client
     assert calls == [("signin", {"username": "app", "password": "pw"}), ("use", "n", "d")]
+
+
+def test_an_empty_database_reads_as_empty(store):
+    assert store.get_session("s1") is None
+    assert store.list_sessions() == []
+    assert store.get_messages("s1") == []
+    assert store.delete_messages("s1") == 0
+    assert store.delete_session("s1") is False
