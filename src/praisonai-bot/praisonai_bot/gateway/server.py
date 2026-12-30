@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import inspect
 import logging
@@ -23,7 +25,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import chain
@@ -13438,13 +13440,7 @@ class WebSocketGateway:
         """
         try:
             from telegram import Update
-            from telegram.ext import (
-                Application,
-                CallbackQueryHandler,
-                CommandHandler,
-                MessageHandler,
-                filters,
-            )
+            from telegram.ext import Application
         except ImportError:
             logger.error("python-telegram-bot not installed, cannot start Telegram channel")
             return
@@ -13474,6 +13470,12 @@ class WebSocketGateway:
         # /new strictly one at a time, as PTB's sequential dispatch did before,
         # so staged profiles, debounce batches and resets never interleave.
         turn_lock = asyncio.Lock()
+        # Photos and files are downloaded before a message queues for the lock.
+        # This keeps a question from overtaking the photo it is about. One order
+        # for each chat, so a slow download does not hold up the other chats.
+        from praisonai_bot.bots._debounce import ArrivalOrder
+
+        orders: dict[Any, ArrivalOrder] = defaultdict(ArrivalOrder)
         # Messages that ``bot.drain()`` has to answer if it cuts their turn.
         unanswered = getattr(bot, "_unanswered", {})
         # Bumped when ``/new`` arrives; ``resets_done`` records it once it has
@@ -13522,10 +13524,24 @@ class WebSocketGateway:
             # ``debounce()`` before any of them runs a turn, otherwise the
             # lock serialises the wait itself and every buffered message
             # dispatches its own turn (Issue #6717).
-            try:
-                await _handle_message(update, context)
-            finally:
-                unanswered.pop(id(update), None)
+            with orders[getattr(update.message, "chat_id", None)].join() as place:
+                try:
+                    if message := await _accept_inbound(update):
+                        await _run_turn(update, message, place=place)
+                finally:
+                    unanswered.pop(id(update), None)
+
+        def in_turn_order(handler):
+            @functools.wraps(handler)
+            async def run(update: Update, context: Any):
+                with orders[getattr(update.message, "chat_id", None)].join() as place:
+                    await place.reached()
+                async with turn_lock:
+                    try:
+                        await handler(update, context)
+                    finally:
+                        unanswered.pop(id(update), None)
+            return run
 
         async def _accept_inbound(update: Update, command: str = ""):
             from praisonai_bot.bots._group_policy import record_passive_group_message
@@ -13545,23 +13561,9 @@ class WebSocketGateway:
                     return None
             return message
 
-        async def _handle_message(update: Update, context: Any):
-            message = await _accept_inbound(update)
-            if not message:
-                return  # Message was dropped by security checks
-            unanswered[id(update)] = update.message
-
+        def _route(update: Update, message: Any):
+            """The agent for this message, and the facts it was chosen by."""
             user_id = message.sender.user_id if message.sender else "unknown"
-            # Render any resolved reply/quote context (Issue #5223) so gateway
-            # agents honour the referent too, matching the standalone adapter.
-            # ``prompt_text`` folds the (post-hook, possibly redacted) quoted
-            # block above the content; with no quote it is just the content.
-            message_text = (
-                message.prompt_text
-                if hasattr(message, "prompt_text")
-                else message.content
-            )
-
             # Determine routing context
             chat_type = update.message.chat.type if update.message.chat else "private"
             routing_ctx = gateway._determine_routing_context(
@@ -13577,7 +13579,6 @@ class WebSocketGateway:
             # Forum-topic id doubles as the thread fact for per-thread routing
             # (Issue #4839); the parent is the chat the topic lives under.
             thread_id = getattr(message, "thread_id", None)
-            topic = _topic_id(update, message)
             facts = gateway._build_route_facts(
                 routing_ctx,
                 peer=user_id,
@@ -13596,6 +13597,23 @@ class WebSocketGateway:
                 # applied to the default channel clone; re-apply so allow_shell
                 # also covers routed turns.
                 agent = gateway._apply_channel_shell(channel_name, agent)
+            return agent, facts
+
+        async def _run_turn(
+            update: Update, message: Any, prompt: Optional[str] = None,
+            *, place: Any = None, replay: bool = False,
+        ):
+            """Run one turn. With *prompt*, for a command that holds ``turn_lock``."""
+            unanswered[id(update)] = update.message
+            user_id = message.sender.user_id if message.sender else "unknown"
+            chat_id = (
+                str(update.message.chat.id)
+                if update.message.chat is not None
+                else None
+            )
+            thread_id = getattr(message, "thread_id", None)
+            topic = _topic_id(update, message)
+            agent, facts = _route(update, message)
             # Per-route toolset scope for this inbound message (Issue #2298).
             tool_policy = gateway._resolve_tool_policy_for_message(
                 channel_name, facts=facts
@@ -13642,7 +13660,11 @@ class WebSocketGateway:
                     or getattr(message.sender, "display_name", None) or ""
                 )
 
+            if replay:
+                _session_ids["replay"] = True
+
             streamer = None
+            attachments: List[str] = []
             try:
                 # The eligibility gate lives in the bot's debounce module, which
                 # binds the core predicate when the installed core has it and a
@@ -13664,7 +13686,34 @@ class WebSocketGateway:
                 generation = reset_generations.get(
                     _session_key(message, chat_id or "", topic), 0
                 )
-                if chat_id and should_debounce_inbound(
+                if prompt is None:
+                    # The generation above is read first, so that ``/new`` also
+                    # drops a photo that is still being downloaded.
+                    attachments = await bot._cache_inbound_telegram_media(update)
+                    album = getattr(update.message, "media_group_id", None)
+                    if album:
+                        merged = await bot._album.collect(
+                            str(album), attachments, message.content
+                        )
+                        attachments = []  # the merged turn removes the files
+                        if merged is None:
+                            if ack_ctx:
+                                await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                            return
+                        attachments = merged.attachments
+                        message.content = merged.caption or message.content
+                if attachments:
+                    _session_ids["attachments"] = attachments
+                # Render any resolved reply/quote context (Issue #5223) so gateway
+                # agents honour the referent too, matching the standalone adapter.
+                # ``prompt_text`` folds the (post-hook, possibly redacted) quoted
+                # block above the content; with no quote it is just the content.
+                message_text = prompt or (
+                    message.prompt_text
+                    if hasattr(message, "prompt_text")
+                    else message.content
+                )
+                if prompt is None and chat_id and should_debounce_inbound(
                     # Eligibility is judged on the raw inbound text, exactly as
                     # the standalone adapter does: the prompt above has the
                     # rendered quote block prepended, which would hide a plain
@@ -13698,7 +13747,10 @@ class WebSocketGateway:
                     bot._session.supersede_run(
                         user_id, chat_id or "", _session_ids["message_id"], message.content,
                     )
-                async with turn_lock:
+                if place is not None:
+                    await place.reached()
+                    place.leave()  # in the queue for the lock from here on
+                async with turn_lock if prompt is None else contextlib.nullcontext():
                     if resets_done.get(
                         _session_key(message, chat_id or "", topic), 0
                     ) > generation:
@@ -13841,29 +13893,7 @@ class WebSocketGateway:
             finally:
                 if streamer is not None and streamer.is_streaming:
                     await streamer.abort()
-
-        async def handle_voice(update: Update, context: Any):
-            await handle_message(update, context)
-
-        async def handle_status(update: Update, context: Any):
-            if not update.message:
-                return
-            if not await _accept_inbound(update, "status"):
-                return
-            await update.message.reply_text(bot._format_status())
-
-        async def handle_stop(update: Update, context: Any):
-            if not update.message:
-                return
-            message = await _accept_inbound(update, "stop")
-            if not message:
-                return
-            from praisonai_bot.bots._commands import handle_stop_command
-
-            user_id = message.sender.user_id if message.sender else "unknown"
-            await update.message.reply_text(handle_stop_command(
-                bot._session, user_id, str(update.message.chat_id)
-            ))
+                bot._remove_inbound_media(attachments)
 
         async def handle_new(update: Update, context: Any):
             if not update.message:
@@ -13891,32 +13921,16 @@ class WebSocketGateway:
                 resets_done[session_key] = generation
             await update.message.reply_text("Session reset. Starting fresh conversation.")
 
-        async def handle_help(update: Update, context: Any):
-            if not update.message:
-                return
-            if not await _accept_inbound(update):
-                return
-            await update.message.reply_text(bot._format_help())
-
-        # Register handlers
-        app.add_handler(CommandHandler("status", handle_status, block=False))
-        # Non-blocking so an agent turn awaiting tool approval does not stall
-        # PTB's sequential dispatch of the button tap that resolves it (#6032);
-        # ``turn_lock`` still runs turns and resets one at a time, in order.
-        # The other commands do not hold up the updates behind them either: those
-        # would be lost if a shutdown began while a command waits for its hook.
-        app.add_handler(CommandHandler("new", handle_new, block=False))
-        app.add_handler(CommandHandler("help", handle_help, block=False))
-        app.add_handler(CommandHandler("stop", handle_stop, block=False))
-        # Stickers share the non-blocking text turn handler.
-        app.add_handler(MessageHandler(
-            (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,
-            handle_message, block=False,
-        ))
-        app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False))
-        # Inline buttons (pairing Approve/Deny, tool approvals) use the adapter's
-        # own dispatcher, so no second getUpdates poller is needed (#6032).
-        app.add_handler(CallbackQueryHandler(bot._handle_callback_query))
+        # The adapter registers its own handlers, so a channel has the same
+        # commands, media and buttons here as in ``bot start``. Turns do not
+        # block, so a button tap or /stop is seen while a turn runs (#6032).
+        bot._add_handlers(
+            handle_message, in_turn_order,
+            accept=_accept_inbound,
+            agent_for=lambda update, message: _route(update, message)[0],
+            run_prompt=_run_turn,
+            handle_new=handle_new,
+        )
         bot._autowire_agent_approval_backend()
 
         # Initialize and start using low-level API
@@ -13926,6 +13940,10 @@ class WebSocketGateway:
 
         bot._is_running = True
         logger.info(f"Telegram bot started: @{bot._bot_user.username}")
+        try:
+            await bot.publish_command_menu(bot.build_command_menu_entries())
+        except Exception as exc:  # the menu is a convenience
+            logger.debug("Telegram command menu not published for %s: %s", name, safe_log_message(exc))
 
         # Keep alive until cancelled
         try:
