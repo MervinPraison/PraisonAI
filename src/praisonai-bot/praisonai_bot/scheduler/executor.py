@@ -1460,7 +1460,8 @@ class ScheduledAgentExecutor:
         an explicit ``provider`` is absent and the model carries a ``/`` prefix,
         the prefix is lifted out so a provider-qualified pin and a bare-model
         resolution (or vice versa) compare as the same provider/model — avoiding
-        a false drift purely from representation. Only the *first* ``/`` splits
+        a false drift purely from representation. A prefix that repeats the
+        explicit ``provider`` is dropped too. Only the *first* ``/`` splits
         (model paths like ``"openai/ft:gpt-4o:org::id"`` keep their tail).
         """
         if not isinstance(model, str) or not model:
@@ -1471,6 +1472,8 @@ class ScheduledAgentExecutor:
             head, _, tail = model.partition("/")
             if head and tail:
                 provider, model = head, tail
+        elif provider and model:
+            model = model.removeprefix(f"{provider}/") or model
         return provider, model
 
     @classmethod

@@ -27,7 +27,8 @@ def _agent_for(agent_id, job=None):
 
     model = getattr(job, "model", None) if getattr(job, "pin_model", True) else None
     provider = getattr(job, "provider", None)
-    if model and provider and "/" not in model:
+    # A slash alone says little: OpenRouter names its models "anthropic/...".
+    if model and provider and not model.startswith(f"{provider}/"):
         model = f"{provider}/{model}"
     return Agent(
         name="assistant",

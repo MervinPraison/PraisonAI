@@ -46,6 +46,8 @@ def test_a_message_job_runs_with_a_plain_agent(run):
     ({"model": "gpt-9-test"}, "gpt-9-test"),
     ({"model": "openai/gpt-9-test"}, "openai/gpt-9-test"),
     ({"model": "gpt-9-test", "provider": "openai"}, "openai/gpt-9-test"),
+    ({"model": "openai/gpt-9-test", "provider": "openai"}, "openai/gpt-9-test"),
+    ({"model": "some/gpt-9-test", "provider": "openrouter"}, "openrouter/some/gpt-9-test"),
 ])
 def test_the_model_of_the_job_is_used(run, fields, model):
     assert run(**fields).status == "succeeded"
