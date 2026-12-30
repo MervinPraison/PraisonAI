@@ -1,52 +1,97 @@
-name: Terminal-Bench Smoke
-
-# Manual (and optional weekly) smoke run of the `praisonai code` assistant on a
-# small verified Terminal-Bench 2.1 subset via the Harbor harness.
-# Never runs on PRs — it costs money (LLM calls) and is inherently flaky.
-
+name: Harbor paired smoke (GPT-4o mini)
 on:
+  push:
+    branches: [codex/harbor-gpt4o-mini-comparison]
+    paths: [.github/workflows/terminal-bench-smoke.yml]
   workflow_dispatch:
-  schedule:
-    - cron: "0 6 * * 1" # Mondays 06:00 UTC
 
 permissions:
   contents: read
 
 jobs:
-  smoke:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          # harbor requires >=3.12; on 3.11 `pip install harbor` resolved to no
-          # candidate version at all and every scheduled run died in ~15s, so
-          # this gate has never produced a Terminal-Bench score.
           python-version: "3.12"
-
-      - name: Install Harbor + PraisonAI
-        run: |
-          python -m pip install --upgrade pip
-          pip install "harbor==0.22.0"
-          pip install -e src/praisonai-agents -e src/praisonai-code -e src/praisonai
-
-      - name: Run Terminal-Bench 2.1 smoke subset
+      - name: Install Harbor
+        run: python -m pip install 'harbor==0.22.0'
+      - name: Run both agents on the same three tasks
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PYTHONPATH: .
         run: |
-          harbor run -c examples/terminal_bench/job_code_smoke.yaml
-
-      - name: Upload Harbor results
+          if [[ -z "$OPENAI_API_KEY" ]]; then
+            echo "::error::The repository OPENAI_API_KEY secret is unavailable."
+            exit 1
+          fi
+          umask 077
+          cat > "$RUNNER_TEMP/paired-harbor.yaml" <<'YAML'
+          job_name: gpt4o-mini-pair
+          n_attempts: 1
+          n_concurrent_trials: 1
+          environment:
+            type: docker
+          datasets:
+            - name: terminal-bench/terminal-bench-2-1
+              ref: "5"
+              task_names:
+                - terminal-bench/build-pmars
+                - terminal-bench/bn-fit-modify
+                - terminal-bench/regex-log
+          agents:
+            - name: opencode
+              model_name: openai/gpt-4o-mini
+              override_timeout_sec: 300
+              override_setup_timeout_sec: 480
+              env:
+                OPENAI_API_KEY: "${OPENAI_API_KEY}"
+              kwargs:
+                version: "1.19.3"
+            - import_path: examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent
+              model_name: openai/gpt-4o-mini
+              override_timeout_sec: 300
+              override_setup_timeout_sec: 480
+              env:
+                OPENAI_API_KEY: "${OPENAI_API_KEY}"
+              kwargs:
+                version: "4.12.0"
+          YAML
+          harbor run -c "$RUNNER_TEMP/paired-harbor.yaml" > "$RUNNER_TEMP/harbor-private.log" 2>&1
+      - name: Report verifier rewards and trial errors
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: harbor-results
-          path: |
-            jobs/
-            runs/
-            **/result.json
-            **/results.json
-          if-no-files-found: warn
+        run: |
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          task_names = {"build-pmars", "bn-fit-modify", "regex-log"}
+          agent_names = {"opencode", "praisonai-code"}
+          print("# Harbor paired smoke — gpt-4o-mini")
+          print()
+          print("| Agent | Task | Verifier reward | Trial error |")
+          print("| --- | --- | ---: | --- |")
+          recorded = set()
+          for path in sorted(Path("jobs/gpt4o-mini-pair").glob("*/result.json")):
+              trial = json.loads(path.read_text())
+              agent = (trial.get("agent_info") or {}).get("name")
+              task = (trial.get("task_name") or "").split("/")[-1]
+              if agent not in agent_names or task not in task_names:
+                  continue
+              recorded.add((agent, task))
+              error = (trial.get("exception_info") or {}).get("exception_type") or ""
+              error = error if error.isidentifier() else ("Trial error" if error else "—")
+              reward = ((trial.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+              reward = reward if type(reward) in (float, int) else "—"
+              print(f"| {agent} | {task} | {reward} | {error} |")
+          for agent in sorted(agent_names):
+              for task in sorted(task_names):
+                  if (agent, task) not in recorded:
+                      print(f"| {agent} | {task} | — | No result |")
+          PY
+        shell: bash
