@@ -312,6 +312,9 @@ class ChromaMemoryAdapter:
         # Configuration
         rag_path = kwargs.get("rag_db_path", "chroma_db")
         os.makedirs(rag_path, exist_ok=True)
+        # Memory passes the embedder model from its config; the legacy search
+        # path embeds queries with the same model, so stored vectors must match.
+        self.embedding_model = kwargs.get("embedding_model") or "text-embedding-3-small"
         
         # Initialize ChromaDB client
         self.client = _create_chroma_client(chromadb, chroma_settings, rag_path)
@@ -339,7 +342,7 @@ class ChromaMemoryAdapter:
         """Store text in ChromaDB with embedding."""
         # Get embedding
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model", "text-embedding-3-small")
+        embedding_model = kwargs.get("embedding_model") or self.embedding_model
         
         result = embedding(text, model=embedding_model)
         text_embedding = result.embeddings[0] if result.embeddings else None
@@ -366,7 +369,7 @@ class ChromaMemoryAdapter:
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB using vector similarity."""
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model", "text-embedding-3-small")
+        embedding_model = kwargs.get("embedding_model") or self.embedding_model
         
         result = embedding(query, model=embedding_model)
         query_embedding = result.embeddings[0] if result.embeddings else None
