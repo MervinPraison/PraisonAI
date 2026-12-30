@@ -595,6 +595,16 @@ class TemplatesHandler:
             if config:
                 workflow_config = {**workflow_config, **config}
             
+            # The tools the template itself forbids
+            from praisonai.recipe.core import _check_tool_policy
+            from praisonai.recipe.models import RecipeConfig
+            refused = _check_tool_policy(
+                RecipeConfig(name=template.name, tools=template.raw.get("tools") or {}),
+                workflow_config=workflow_config, default_denied=())
+            if refused:
+                print(f"\n✗ {refused}")
+                return 1
+            
             # Run workflow - determine which class to use based on config structure
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)

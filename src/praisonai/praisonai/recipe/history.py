@@ -205,8 +205,7 @@ class RunHistory:
             run_id
         """
         run_id = result.run_id
-        run_dir = self._run_dir(run_id)
-        run_dir.mkdir(parents=True, exist_ok=True)
+        output, error = result.output, result.error
         
         # Check data policy
         export_allowed = True
@@ -214,6 +213,13 @@ class RunHistory:
         if data_policy:
             export_allowed = data_policy.get("export_allowed", True)
             retention_days = data_policy.get("retention_days")
+            if data_policy.get("pii"):
+                from .security import redact_pii
+                input_data, output, error, events = (
+                    redact_pii(value, data_policy) for value in (input_data, output, error, events))
+        
+        run_dir = self._run_dir(run_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
         
         # Store run metadata
         run_data = {
@@ -222,7 +228,7 @@ class RunHistory:
             "version": result.version,
             "status": result.status,
             "ok": result.ok,
-            "error": result.error,
+            "error": error,
             "metrics": result.metrics,
             "trace": result.trace,
             "stored_at": _get_timestamp(),
@@ -235,7 +241,7 @@ class RunHistory:
             full_data = {
                 "run": run_data,
                 "input": input_data if input_data and export_allowed else None,
-                "output": result.output if result.output and export_allowed else None,
+                "output": output if output and export_allowed else None,
                 "events": events,
             }
             self._backend.save(f"run:{run_id}", full_data)
@@ -250,9 +256,9 @@ class RunHistory:
                     json.dump(input_data, f, indent=2)
             
             # Store output (if allowed)
-            if result.output and export_allowed:
+            if output and export_allowed:
                 with open(run_dir / "output.json", "w") as f:
-                    json.dump(result.output, f, indent=2)
+                    json.dump(output, f, indent=2)
             
             # Store events (if any)
             if events:

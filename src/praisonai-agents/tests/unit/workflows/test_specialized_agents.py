@@ -414,3 +414,36 @@ steps:
         
         # Verify the second step has the action with template
         assert '{{previous_output}}' in workflow.steps[1].action
+
+
+class TestRouterAgentYAMLParsing:
+    """agent: RouterAgent picks a model for each task."""
+
+    def test_router_agent_gets_its_models_and_strategy(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        from praisonaiagents.agent import RouterAgent
+        from praisonaiagents.workflows import YAMLWorkflowParser
+
+        parser = YAMLWorkflowParser()
+        parser.parse_string("""
+name: Routed
+agents:
+  analyst:
+    agent: RouterAgent
+    role: Analyst
+    goal: Answer questions
+    instructions: "Answer the question."
+    models: [gpt-6-luna, gpt-6.2-sol]
+    routing_strategy: cost-optimized
+    fallback_model: gpt-6-luna
+steps:
+  - agent: analyst
+    action: "{{input}}"
+""")
+        agent = parser._agents["analyst"]
+        assert isinstance(agent, RouterAgent)
+        assert list(agent.available_models) == ["gpt-6-luna", "gpt-6.2-sol"]
+        assert agent.routing_strategy == "cost-optimized"
+        assert agent.fallback_model == "gpt-6-luna"
+        assert agent.role == "Analyst"
+        assert agent.instructions == "Answer the question."

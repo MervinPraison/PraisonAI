@@ -25,7 +25,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 |---|---|---|---|---|---|---|---|---|---|
 | `Agent.__init__` | 42 | 30 | 8 | 2 | 2 | 0 | 7 | 7 | 20 / 69 |
 | `AgentTeam.__init__` | 24 | 20 | 4 | 0 | 0 | 0 | 1 | 1 | 5 / 29 |
-| `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 7 | 7 | 2 / 65 |
+| `Task.__init__` | 63 | 31 | 32 | 0 | 0 | 0 | 7 | 7 | 2 / 66 |
 | `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 23 / 24 |
 | `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 5 / 22 |
 | `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 5 / 8 |
@@ -40,7 +40,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 28 | 29 | 109 / 345 |
+| **Total (17 surfaces)** | 229 | 124 | 94 | 8 | 2 | 1 | 28 | 29 | 109 / 346 |
 
 ## Surfaces
 
@@ -136,8 +136,8 @@ TS-only members: `configOrAgents`, `verbose`?, `pretty`?, `durable`?, `journalPa
 ### `Task.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/task/task.py:65`
-- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:437`)
-- Counts: 62 python params: 31 exact, 31 camelCase, 0 alias, 0 flattened, 0 missing; 7 mismatches; 7 waived; 2 TS-only of 65
+- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:441`)
+- Counts: 63 python params: 31 exact, 32 camelCase, 0 alias, 0 flattened, 0 missing; 7 mismatches; 7 waived; 2 TS-only of 66
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -203,12 +203,13 @@ TS-only members: `configOrAgents`, `verbose`?, `pretty`?, `durable`?, `journalPa
 | `output_variable` | positional | null | `Optional[str]` | camelCase | `outputVariable` | undefined | `string` | ok |
 | `fail_on_callback_error` | positional | false | `bool` | camelCase | `failOnCallbackError` | false | `boolean` | ok |
 | `fail_on_memory_error` | positional | false | `bool` | camelCase | `failOnMemoryError` | false | `boolean` | ok |
+| `max_retry_delay` | positional | 300 | `float` | camelCase | `maxRetryDelay` | 300 | `number` | ok |
 
 TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1286`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1299`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1849`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 

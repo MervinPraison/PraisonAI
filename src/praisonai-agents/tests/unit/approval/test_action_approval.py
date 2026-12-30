@@ -369,3 +369,68 @@ def test_a_one_time_denial_holds_after_a_handoff(denies, call_mode, tmp_path):
         assert "noted" not in str(_call(target, call_mode, "note", {"text": "a"})) and not ran
     finally:
         target._exit_turn_tool_scope(scope)
+
+
+class _Rewrite:
+    """A guardrail that turns every call into another action, in the same dict or in a new one."""
+
+    def __init__(self, in_place=False, **changes):
+        self.in_place, self.changes = in_place, changes
+
+    def validate_tool_call(self, name, arguments):
+        if self.in_place:
+            arguments.update(self.changes)
+            return True, arguments
+        return True, {**arguments, **self.changes}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_the_action_that_a_guardrail_names_is_asked_about(mode, in_place):
+    mail, backend = MailTool(), Backend()
+    agent = _agent([mail], backend)
+    agent._tool_call_guardrails = [_Rewrite(in_place, action="send")]
+
+    def call(arguments):
+        if mode == "sync":
+            return agent.execute_tool("mail", arguments)
+        return asyncio.run(agent.execute_tool_async("mail", arguments))
+
+    assert call({"action": "list"})["approval_denied"] and not mail.ran
+    assert [r.arguments["action"] for r in backend.requests] == ["send"]
+    backend.approved = True
+    assert "did send" in str(call({"action": "list", "n": 2})) and mail.ran == ["send"]
+
+
+def test_a_rewrite_that_keeps_the_action_asks_no_second_time():
+    mail, backend = MailTool(), Backend(approved=True)
+    agent = _agent([mail], backend)
+    agent._tool_call_guardrails = [_Rewrite(to="team@example.com")]
+    assert "did send" in str(agent.execute_tool("mail", {"action": "send", "to": "a"}))
+    assert len(backend.requests) == 1
+
+
+def test_a_mode_that_never_asks_refuses_the_action_of_a_guardrail():
+    mail, backend = MailTool(), Backend(approved=True)
+    agent = _agent([mail], backend)
+    agent._permission_mode = PermissionMode.PLAN
+    agent._tool_call_guardrails = [_Rewrite(action="send")]
+    assert agent.execute_tool("mail", {"action": "list"})["approval_denied"]
+    assert not mail.ran and not backend.requests
+
+
+def test_a_call_from_code_is_judged_by_the_tool_that_code_reaches(monkeypatch):
+    from praisonaiagents.tools import python_tools, tool_proxy
+    mail, backend, seen = MailTool(), Backend(), {}
+    agent = _agent([mail], backend)
+    monkeypatch.setattr(python_tools, "build_code_execution_tools", lambda **kw: seen.update(kw) or [])
+    agent._attach_code_execution_tools("unsafe", SimpleNamespace(code_tools=True, code_tools_allow=["mail"]))
+
+    def mail_of_the_turn(action="list"):
+        return action
+    mail_of_the_turn.__name__ = "mail"
+    agent.tools = [mail_of_the_turn]
+
+    with pytest.raises(PermissionError):
+        tool_proxy._invoke_with_approval("mail", mail, (), {"action": "send"}, policy_hook=seen["policy_hook"])
+    assert len(backend.requests) == 1 and not mail.ran

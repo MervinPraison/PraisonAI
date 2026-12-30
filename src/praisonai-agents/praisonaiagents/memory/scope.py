@@ -20,12 +20,16 @@ def get_memory_user_id(config: Any = None) -> Optional[str]:
     return _TURN_USER.get() or getattr(config, "user_id", None)
 
 
-_AUTO_ID = re.compile(r"agent-[0-9a-f]{12}")
+_AUTO_ID = re.compile(r"agent-[0-9a-f]{12}")  # for stored records, which hold the bare text
+
+
+class _GeneratedUserId(str):
+    """An id made by :func:`new_agent_user_id`; a user who is named in the same form is not one."""
 
 
 def new_agent_user_id() -> str:
     """An id for the store of an agent that names no user; it is new for each ``Agent``."""
-    return f"agent-{uuid.uuid4().hex[:12]}"
+    return _GeneratedUserId(f"agent-{uuid.uuid4().hex[:12]}")
 
 
 class _NoNamedUser:
@@ -46,7 +50,7 @@ def get_store_scope(store: Any) -> Dict[str, Any]:
     user_id = getattr(store, "_default_user_id", None)
     if not user_id or not isinstance(user_id, (str, int)):
         return {}
-    if _AUTO_ID.fullmatch(str(user_id)):
+    if isinstance(user_id, _GeneratedUserId):
         return {"metadata_filter": {"user_id": _NoNamedUser()}}
     return {"user_id": user_id}
 
