@@ -135,14 +135,16 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         distance: str = "cosine",
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
-        """Create a collection (SurrealDB creates tables on insert)."""
+        """Create a collection, which is a SurrealDB table."""
         self._init_client()
         
         # Validate collection name to prevent SQL injection
         validate_identifier(name, "collection name")
         
-        # SurrealDB creates tables automatically
-        logger.info(f"Collection '{name}' will be created on first insert")
+        try:
+            self._query(f"DEFINE TABLE IF NOT EXISTS {name} SCHEMALESS")
+        except Exception as e:  # an old server: the first insert creates the table
+            logger.debug(f"Table {name} was not defined: {e}")
     
     def delete_collection(self, name: str) -> bool:
         """Delete a collection."""

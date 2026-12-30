@@ -156,3 +156,14 @@ def test_documents_are_saved_when_the_column_cannot_be_added(database, caplog):
         assert store.insert("docs", [_document()]) == ["1"]
     assert "Metadata is not saved" in caplog.text
     assert _by_id(store.get("docs", [])) == {"old": {}, "1": {}}
+
+
+def test_an_upsert_that_cannot_be_written_deletes_nothing():
+    from praisonai.persistence.knowledge.lancedb import LanceDBKnowledgeStore
+
+    store = object.__new__(LanceDBKnowledgeStore)
+    deleted = []
+    store.delete = lambda *args: deleted.append(args)
+    with pytest.raises(TypeError):
+        store.upsert("docs", [_document(metadata={"lookup": {(1, 2): "value"}})])
+    assert deleted == []

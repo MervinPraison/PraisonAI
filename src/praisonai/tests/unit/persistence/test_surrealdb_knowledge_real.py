@@ -80,3 +80,9 @@ def test_filters_alone_are_refused(offline, ids):
     with pytest.raises(NotImplementedError, match="cannot apply filters to a delete"):
         offline.delete("docs", ids=ids, filters={"source": "a.pdf"})
     assert offline._client.mock_calls == []
+
+
+def test_a_new_collection_exists_before_the_first_insert(store):
+    store.create_collection("fresh", dimension=2)
+    assert store.collection_exists("fresh")
+    assert store.count("fresh") == 0

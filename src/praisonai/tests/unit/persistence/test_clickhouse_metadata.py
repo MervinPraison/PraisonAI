@@ -130,3 +130,12 @@ def test_a_document_without_embedding_is_still_refused(method):
     store.create_collection("docs", dimension=2)
     with pytest.raises(ValueError, match="has no embedding"):
         getattr(store, method)("docs", [KnowledgeDocument(id="1", content="x")])
+
+
+def test_an_upsert_that_cannot_be_written_deletes_nothing():
+    store, client = object.__new__(ClickHouseKnowledgeStore), None
+    deleted = []
+    store.delete = lambda *args: deleted.append(args)
+    with pytest.raises(TypeError):
+        store.upsert("docs", [_document(metadata={"lookup": {(1, 2): "value"}})])
+    assert deleted == []

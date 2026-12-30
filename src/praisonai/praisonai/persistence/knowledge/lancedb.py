@@ -155,6 +155,10 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         """Insert or update documents."""
         # LanceDB doesn't have native upsert, delete then insert
         ids = [doc.id for doc in documents]
+        for doc in documents:  # fail before anything is deleted
+            if doc.embedding is None:
+                raise ValueError(f"Document {doc.id} has no embedding")
+            metadata_to_text(doc.metadata)
         self.delete(collection, ids)
         return self.insert(collection, documents)
     
