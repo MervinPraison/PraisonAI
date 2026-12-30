@@ -1057,19 +1057,25 @@ class CapabilitiesHandler:
     def handle_videos(args, unknown_args):
         """Handle video generation."""
         parser = argparse.ArgumentParser(prog="praisonai videos")
-        parser.add_argument("prompt", help="Video description")
+        parser.add_argument("prompt", nargs="?", help="Video description")
+        parser.add_argument("--id", help="Save a video that was made before, needs --output. Nothing new is made")
         default_model = "vertex_ai/veo-3.1-fast-generate-001"
         parser.add_argument("--model", "-m", help=f"Model to use (default: {default_model}, 4 seconds)")
         parser.add_argument("--output", "-o", help="Wait for the video and save it to this file")
         
         try:
             parsed = parser.parse_args(unknown_args)
+            if bool(parsed.prompt) == bool(parsed.id):
+                parser.error("give either a video description or --id")
+            if parsed.id and not parsed.output:
+                parser.error("--id needs --output")
         except SystemExit:
             return 1
         if parsed.output:
             # A named model keeps its provider's own length.
             return CapabilitiesHandler._save_video(
-                parsed.prompt, parsed.model or default_model, None if parsed.model else "4", parsed.output
+                parsed.prompt, parsed.model or default_model, None if parsed.model else "4", parsed.output,
+                video_id=parsed.id,
             )
         video_generate = _cap("videos", "video_generate")
         try:
@@ -1083,8 +1089,10 @@ class CapabilitiesHandler:
             print(f"Video ID: {result.id}")
             if result.url:
                 print(f"URL: {result.url}")
-            else:
-                print("No file was saved. Add --output video.mp4 to wait for the video and save it.")
+            elif result.id:
+                print("No file was saved. To wait for this video and save it, run:")
+                print("  " + CapabilitiesHandler._save_video_command(
+                    result.id, parsed.model or default_model, "video.mp4"))
             print(f"Status: {result.status}")
             
             return 0
@@ -1093,8 +1101,18 @@ class CapabilitiesHandler:
             return 1
     
     @staticmethod
-    def _save_video(prompt, model, seconds, output):
-        """Make a video, wait until it is ready and write it to ``output``."""
+    def _save_video_command(video_id, model, output):
+        """The command line that saves a video which was already made and paid for."""
+        import shlex
+
+        return shlex.join(["praisonai", "videos", "--id", str(video_id), "--model", model, "--output", output])
+    
+    @staticmethod
+    def _save_video(prompt, model, seconds, output, video_id=None):
+        """Wait until a video is ready and write it to ``output``.
+
+        Makes a new video from ``prompt``, unless ``video_id`` names one.
+        """
         import os
 
         folder = os.path.dirname(os.path.abspath(output))
@@ -1106,17 +1124,23 @@ class CapabilitiesHandler:
         try:
             from praisonaiagents import VideoAgent, VideoConfig
             agent = VideoAgent(llm=model, video=VideoConfig(seconds=seconds), verbose=False)
-            video = agent.generate(prompt)
-            print(f"Video ID: {video.id}")
-            video = agent.wait_for_completion(video.id)
+            if not video_id:
+                video_id = agent.generate(prompt).id
+                print(f"Video ID: {video_id}")
+            video = agent.wait_for_completion(video_id)
             if video.status != "completed":
                 print(f"Error: the video ended with status {video.status}: {getattr(video, 'error', None)}")
                 return 1
-            print(f"Video saved to: {agent.download(video.id, output)}")
+            print(f"Video saved to: {agent.download(video_id, output)}")
             return 0
-        except Exception as e:
-            print(f"Error: {e}")
-            return 1
+        except (Exception, KeyboardInterrupt) as e:
+            stopped = isinstance(e, KeyboardInterrupt)
+            print("Stopped waiting." if stopped else f"Error: {e}")
+            if video_id:
+                # The provider keeps the video, and it is billed already.
+                print("To fetch this video without making a new one, run:")
+                print("  " + CapabilitiesHandler._save_video_command(video_id, model, output))
+            return 130 if stopped else 1
     
     @staticmethod
     def handle_a2a(args, unknown_args):
