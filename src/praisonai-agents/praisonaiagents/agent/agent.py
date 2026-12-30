@@ -2163,14 +2163,8 @@ Your Role: {self.role}
                             if isinstance(_rule, PermissionRule):
                                 _mgr.add_rule(_rule, persist=False)  # for this agent only
                 self._permission_manager = _mgr
-            except Exception as _e:
-                if _operator_rules or get_user_permissions():
-                    raise ValueError(
-                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
-                    ) from _e
-                logging.getLogger(__name__).warning(
-                    "Could not initialize PermissionManager from permissions config: %s", _e
-                )
+            except Exception as _e:  # never run without rules that someone wrote
+                raise ValueError(f"The permission rules could not be applied to agent {self.name!r}: {_e}") from _e
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}

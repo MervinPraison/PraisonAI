@@ -109,7 +109,7 @@ def test_a_user_rule_replaces_the_same_pattern_of_the_constructor():
         assert _denied(checked, "a.md")  # another pattern: the stricter rule applies
 
 
-@pytest.mark.parametrize("rule", ["nope", {"action": "allow", "enabled": False}, {"action": "allow", "agent_name": "b"}])
+@pytest.mark.parametrize("rule", [{"action": "allow", "enabled": False}, {"action": "allow", "agent_name": "b"}])
 def test_a_user_rule_that_is_not_in_force_replaces_nothing(rule):
     assert _denied(_built_with(DENY_TXT, {"read:*.txt": rule}))
 
@@ -388,15 +388,6 @@ def test_rules_given_as_a_callable_load_with_the_first_agent():
     agents = [Agent(name=name, instructions="x") for name in "ab"]
     assert calls == [1]
     assert all(agent._check_permission_manager_deny("read_file", {"filepath": "a.txt"}) for agent in agents)
-
-
-def test_an_invalid_rule_is_reported_once(monkeypatch, caplog):
-    monkeypatch.setattr("praisonaiagents.permissions.manager._reported", set())
-    set_user_permissions({"bash:*": "nope", "web:*": 5})
-    for name in "ab":
-        Agent(name=name, instructions="x")
-    assert caplog.text.count("Skipping invalid permission rule") == 1
-    assert caplog.text.count("Invalid permission config") == 1
 
 
 READ = ("read_file", {"filepath": "notes.txt"})
@@ -1099,8 +1090,8 @@ def test_an_agent_with_rules_can_be_deep_copied(rules, no_answer):
 @pytest.mark.parametrize("value", [
     {"priority": "5"}, {"priority": "high"}, {"priority": None}, {"agent_name": ["a"]}, {"is_regex": []},
 ])
-def test_the_users_denials_hold_next_to_a_rule_with_an_unreadable_value(source, value):
-    rules = {"web:a": {"action": "ask", **value}, "web:b": {"action": "allow", **value}, "web:c": "allow"}
+def test_an_ask_holds_with_an_unreadable_value(source, value):
+    rules = {"web:a": {"action": "ask", **value}, "web:c": "allow"}
     set_user_permissions({**(rules if source == "user" else {}), **DENY_TXT})
     agent = Agent(name="a", instructions="x", approval={"permissions": rules} if source == "python" else None)
     if source == "file":
@@ -1115,12 +1106,6 @@ def test_the_users_denials_hold_next_to_a_rule_with_an_unreadable_value(source, 
 def test_a_deny_with_an_unreadable_value_still_denies(rule):
     set_user_permissions({"read:*.txt": rule, "web:*": "allow"})
     assert _denied(Agent(name="a", instructions="x"))
-
-
-def test_a_rule_that_cannot_be_read_at_all_is_left_out():
-    set_user_permissions({404: "deny", "(": {"action": "deny", "is_regex": True}, **DENY_TXT})
-    agent = Agent(name="a", instructions="x")
-    assert _denied(agent) and not _denied(agent, "a.md")
 
 
 def test_a_priority_must_be_a_number():
@@ -1164,9 +1149,7 @@ def test_an_agent_is_not_built_without_the_rules_of_the_user(monkeypatch):
     ({"bash:*": "allow"}, {"^bash:rm": {"action": "deny", "is_regex": True}}, "bash:rm x", "deny"),
     ({"bash:*--force*": "ask", "bash:git push *": "allow"}, {"bash:git *": "deny"}, "bash:git push x", "allow"),
     # A rule that is not in force replaces nothing.
-    ({"write:*": "nope"}, {"write:*": "deny"}, "write:a", "deny"),
     ({"write:*": {"action": "allow", "enabled": False}}, {"write:*": "deny"}, "write:a", "deny"),
-    ({"write:*": {"action": "allow", "priority": "x"}}, {"write:*": "deny"}, "write:a", "deny"),
 ])
 def test_file_blocks_keep_each_others_denials(tmp_path, nearer, outer, call, expected):
     from praisonaiagents.permissions.manager import combine_file_permissions

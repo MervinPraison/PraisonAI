@@ -288,12 +288,12 @@ def test_other_permissions_values(permissions, has_manager):
     assert mgr is None or mgr.get_rules() == []
 
 
-def test_manager_failure_is_not_fatal(monkeypatch):
+def test_rules_that_cannot_be_applied_stop_the_agent(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("no")
     monkeypatch.setattr("praisonaiagents.permissions.PermissionManager.__init__", boom)
-    a = _agent(approval={"permissions": {"lookup": "deny"}})
-    assert a._permission_manager is None and a._perm_deny == NONE
+    with pytest.raises(ValueError, match="could not be applied"):
+        _agent(approval={"permissions": {"lookup": "deny"}})
 
 
 # --- deny rules: hidden from the schema and blocked at call time ---------------

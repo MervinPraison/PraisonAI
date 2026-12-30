@@ -52,7 +52,6 @@ def test_project_config_may_restrict_but_not_allow(tmp_path):
 @pytest.mark.parametrize("project, added", [
     ("permissions:\n", {}),
     ("permissions: []\n", {}),
-    ('permissions: {"bash:rm *": null, "*": null}\n', {}),
     ('permissions: {"bash:rm *": ask, "read:*": ask}\n', {"read:*": "ask"}),
     ('permissions:\n  rules: [{pattern: "bash:rm *", action: ask}]\n', {}),
 ])
@@ -103,17 +102,60 @@ def test_the_case_of_an_action_in_the_config_does_not_matter(tmp_path, text):
     assert get_user_permissions() == {"bash:rm *": "deny", "read:*": "allow", "*": "ask"}
 
 
-@pytest.mark.parametrize("rule", ['"bash:rm *": denied', '"bash:rm *": {action: deny}',
-                                  'rules: [{pattern: "bash:rm *", action: denied}]'])
-def test_a_config_rule_with_an_unknown_action_is_reported_once(tmp_path, caplog, rule):
-    from praisonai_code.cli.commands import run
+@pytest.mark.parametrize("where", ["home", "work"])
+@pytest.mark.parametrize("rule", ['"bash:rm *": denied', '"bash:rm *":', 'rules: [{pattern: "bash:rm *", action: denied}]',
+                                  'deny: {"bash:rm *": 1}', '404: deny'])
+def test_a_config_rule_that_cannot_be_read_stops_the_run_and_is_named(tmp_path, where, rule):
+    _config(tmp_path, "home", '  "read:*": allow\n')
+    _config(tmp_path, where, f'  "read:*": allow\n  {rule}\n')
+    apply_user_permissions()
+    with pytest.raises(ValueError) as error:
+        get_user_permissions()
+    assert f"{tmp_path / where / '.praisonai/config.yaml'}, line 3: " in str(error.value) or "deny:" in rule
+    assert str(tmp_path / where) in str(error.value)
 
-    run._warn_ignored_rule.cache_clear()
-    _config(tmp_path, "home", f'  "read:*": allow\n  {rule}\n')
-    for _ in range(2):
-        apply_user_permissions()
-        assert get_user_permissions() == {"read:*": "allow"}
-    assert [r.getMessage().count("bash:rm *") for r in caplog.records] == [1]
+
+@pytest.mark.parametrize("text, expected", [
+    ('  "bash:rm *": {action: Deny, description: no}\n', {"bash:rm *": "deny"}),
+    ('  deny: ["bash:rm *"]\n  allow: "bash:*"\n', {"bash:rm *": "deny", "bash:*": "allow"}),
+    ('  permissions: {"bash:rm *": deny}\n', {"bash:rm *": "deny"}),
+])
+def test_the_config_takes_the_other_forms_too(tmp_path, text, expected):
+    _config(tmp_path, "home", text)
+    apply_user_permissions()
+    assert list(get_user_permissions().items()) == list(expected.items())
+
+
+@pytest.mark.parametrize("name, text, problem", [
+    ("rules.yaml", '"read:*": allow\n"bash:*": denny\n', "rules.yaml, line 2: The permission rule for 'bash:*'"),
+    ("rules.json", '{"read:*": "allow",\n"bash:*": "denny"}', "rules.json, line 2: The permission rule for 'bash:*'"),
+    ("rules.yaml", '"bash:*": [\n', "rules.yaml cannot be read"),
+    ("rules.json", "{", "rules.json cannot be read"),
+    ("rules.yaml", None, "rules.yaml cannot be read"),
+    ("rules.yaml", "agents: {a: {role: r}}\npermissions: {'bash:*': deny}\n", "The permission rule for 'agents'"),
+])
+def test_a_permissions_file_that_cannot_be_read_stops_the_run(tmp_path, name, text, problem):
+    import typer
+
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    if text is not None:
+        (tmp_path / name).write_text(text)
+    with pytest.raises(typer.BadParameter) as error:
+        _parse_permissions(["read:*"], None, str(tmp_path / name), None)
+    assert problem in str(error.value)
+
+
+@pytest.mark.parametrize("text", [
+    '"bash:rm *": deny\n"bash:*": allow\n', 'permissions: {"bash:rm *": deny, "bash:*": allow}\n',
+    'allow: ["bash:*"]\ndeny: ["bash:rm *"]\n',
+])
+def test_each_form_of_a_permissions_file_applies(tmp_path, text):
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    (tmp_path / "rules.yaml").write_text(text)
+    rules = _parse_permissions(None, None, str(tmp_path / "rules.yaml"), None)
+    assert list(rules.items()) == [("bash:rm *", "deny"), ("bash:*", "allow")]
 
 
 def test_the_permission_default_flag_takes_any_case_and_no_other_word():
@@ -255,8 +297,9 @@ def test_a_malformed_config_is_reported_and_flags_still_apply(tmp_path, caplog, 
 
 
 @pytest.mark.parametrize("source", ["home", "work", "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT"])
-def test_a_config_with_a_syntax_error_is_named_once(tmp_path, monkeypatch, caplog, source):
-    text = "permissions:\n  read:*.txt: deny\n key: [\n"
+@pytest.mark.parametrize("section", ["agent", "permissions"])
+def test_a_config_with_a_syntax_error_is_named(tmp_path, monkeypatch, caplog, source, section):
+    text = section + ":\n  read:*.txt: deny\n key: [\n"
     if source == "PRAISONAI_CONFIG_CONTENT":
         name = source
         monkeypatch.setenv(source, text)
@@ -268,12 +311,31 @@ def test_a_config_with_a_syntax_error_is_named_once(tmp_path, monkeypatch, caplo
         path.write_text(text)
         name = str(path)
     apply_user_permissions({"write:*": "deny"})
+    if section == "permissions":  # it has rules, so nothing runs without them
+        for _ in range(2):
+            with pytest.raises(ValueError, match="The permission rules in .* cannot be read: line [23]") as error:
+                get_user_permissions()
+            assert name in str(error.value) and "*.txt" not in str(error.value)
+        return
     assert get_user_permissions() == {"write:*": "deny"}
     assert [r.getMessage().split(":", 1)[0] for r in caplog.records if name in r.getMessage()] == [
         f"No permission rules read from {name}, which could not be loaded"]
     assert "line 2" in caplog.text or "line 3" in caplog.text
     assert "*.txt" not in caplog.text
 
+
+@pytest.mark.parametrize("home, project", [
+    ("", "agent: x\npermissions: {'bash:*': deny}\n"),
+    ("  'read:*': allow\n", "agent: x\npermissions: {'bash:*': deny}\n"),
+])
+def test_a_config_that_is_refused_does_not_take_its_rules_along(tmp_path, home, project):
+    _config(tmp_path, "home", home)
+    path = tmp_path / "work/.praisonai/config.yaml"
+    path.write_text(project)
+    apply_user_permissions()
+    with pytest.raises(ValueError, match="The permission rules in .* cannot be read") as error:
+        get_user_permissions()
+    assert str(path) in str(error.value)
 
 @pytest.mark.parametrize("command", ["run", "batch", "judge"])
 def test_the_help_of_tracker_says_what_an_ask_rule_does(command):
@@ -975,12 +1037,14 @@ def test_an_older_core_keeps_the_rules_for_tool_and_argument(tmp_path, monkeypat
     assert [_decide(backend, "execute_command", command=c).approved for c in ("echo hi", "ls")] == [True, False]
 
 
-def test_a_permissions_file_must_hold_a_mapping(tmp_path, capsys):
+def test_a_permissions_file_must_hold_a_mapping(tmp_path):
+    import typer
+
     from praisonai_code.cli.commands.run import _parse_permissions
 
     (tmp_path / "list.yaml").write_text('- "bash:*"\n')
-    assert _parse_permissions(None, None, str(tmp_path / "list.yaml"), None, "json") is None
-    assert "must map patterns" in capsys.readouterr().err
+    with pytest.raises(typer.BadParameter, match="must map patterns"):
+        _parse_permissions(None, None, str(tmp_path / "list.yaml"), None)
 
 
 def test_resuming_a_session_applies_the_config(tmp_path, monkeypatch):
@@ -1001,7 +1065,7 @@ def test_resuming_a_session_applies_the_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("project", [
-    "agent: x\n", "permissions: [\n", 'permissions: {1: deny, rules: [{pattern: 2, action: deny}]}\nagent: x\n'])
+    "agent: x\n", "agent: [\n"])
 def test_a_project_config_that_cannot_be_loaded_leaves_the_users_rules(tmp_path, project):
     _config(tmp_path, "home", '  "read:*.txt": deny\n')
     (tmp_path / "work/.praisonai/config.yaml").write_text(project)

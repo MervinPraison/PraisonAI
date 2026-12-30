@@ -354,7 +354,7 @@ def serve_acp(
         from praisonai_code.cli.commands.run import _parse_permissions
         from praisonai_code.cli.features._approval_bridge import apply_user_permissions
         # "json": warnings go to stderr, because stdout carries the protocol
-        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default, "json"), ctx)
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
 
     try:
         # The ACP handler stays in the praisonai wrapper (its dependency
