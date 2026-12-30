@@ -2096,7 +2096,7 @@ class ChatMixin:
         
         durable_context = self._get_durable_run_context()
         if durable_context is not None and restore_durable:
-            durable_context.restore_messages(messages)
+            durable_context.restore_messages(messages, self.execute_tool)
 
         return messages, original_prompt
 
@@ -6030,7 +6030,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     durable_context = self._get_durable_run_context()
                     if durable_context is not None:
                         processed_history = durable_context.restore_messages(
-                            list(processed_history)
+                            list(processed_history), self.execute_tool
                         )
                     
                     # Pass everything to LLM class
@@ -6856,11 +6856,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Restore against the raw source to avoid re-adding an existing pair.
                         raw_history = list(self.chat_history)
                         raw_length = len(raw_history)
-                        restored = await durable_context.arestore_messages(raw_history)
+                        restored = await durable_context.arestore_messages(raw_history, self.execute_tool)
                         replayed_turns = restored[raw_length:]
                         effective_history = effective_history + replayed_turns
                     else:
-                        effective_history = await durable_context.arestore_messages(list(effective_history))
+                        effective_history = await durable_context.arestore_messages(
+                            list(effective_history), self.execute_tool
+                        )
 
                 try:
                     _custom_system_prompt = self._build_system_prompt(
@@ -7001,7 +7003,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
-                messages = await durable_context.arestore_messages(messages)
+                messages = await durable_context.arestore_messages(messages, self.execute_tool)
             
             # Track messages THIS turn appends so a failure rolls back only our
             # own messages, never a concurrent turn's (see memory_mixin). The
@@ -7930,6 +7932,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             finally:
                 self._exit_turn_tool_scope(scope_token)
 
+        durable_context = self._get_durable_run_context()
+
+        def _restore_stream_history(messages):
+            if durable_context is None:
+                return messages
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return durable_context.restore_messages(list(messages), self.execute_tool)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
         _round_open = False  # a round's calls have run without all their replies stored
         _own_prompt = None  # the user message this stream added to the history
         _prompt_stored = False  # that message is also in the session store
@@ -8000,12 +8013,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_param,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    stream_history = self.chat_history
-                    durable_context = self._get_durable_run_context()
-                    if durable_context is not None:
-                        stream_history = durable_context.restore_messages(
-                            list(stream_history)
-                        )
+                    stream_history = _restore_stream_history(self.chat_history)
                     stream_sampling_kwargs = {}
                     if _tool_choice:
                         stream_sampling_kwargs['tool_choice'] = _tool_choice
@@ -8180,7 +8188,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
+                                                               restore_durable=False,
                                                                memory_prefetch_context=memory_prefetch_context)
+                messages = _restore_stream_history(messages)
                 if model_prompt is not prompt:
                     original_prompt = prompt
                 
@@ -9093,6 +9103,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # The streamed turn already records agent_start/agent_end; keep chat()
         # from recording the same turn a second time.
+        durable_context = self._get_durable_run_context()
+        if durable_context is not None:
+            durable_context.prepare_stream_fallback()
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
