@@ -200,6 +200,7 @@ VENDOR = frozenset({
     "praisonai-bot/praisonai_bot/bots/telegram.py::TelegramBot.probe::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot._start_cloud_mode::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot._start_web_mode::aiohttp.ClientSession",
+    "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot.probe::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/scheduler/_standalone_sender.py::_slack_send._send::urlopen",
     "praisonai-code/praisonai_code/cli/commands/github.py::fetch_github_api::urlopen",
     "praisonai-code/praisonai_code/cli/commands/github.py::github_triage::urlopen",
