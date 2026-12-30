@@ -561,14 +561,13 @@ class FileScheduleStore(_ScheduleStoreQueries):
         for position, entry in enumerate(data, 1):
             try:
                 job = ScheduleJob.from_dict(entry)
+                jobs[job.id] = job
             except Exception as e:
                 if entry not in self._unread_entries:  # log each one once
                     logger.warning(
                         "Entry %d in %s is not a valid schedule and is kept as it is: %s",
                         position, self._path, e)
                 unread.append(entry)
-            else:
-                jobs[job.id] = job
         return jobs, unread
 
     def _save(self) -> bool:

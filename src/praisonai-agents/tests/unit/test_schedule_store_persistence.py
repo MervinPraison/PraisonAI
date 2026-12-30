@@ -224,3 +224,16 @@ def test_the_schedule_tool_reports_a_damaged_file(tmp_path, monkeypatch):
     monkeypatch.setattr(schedule_tools, "_get_store", lambda: s)
     answer = schedule_tools.schedule_add(name="two", schedule="hourly", message="hi")
     assert "Cannot read the saved schedules" in answer
+
+
+@pytest.mark.parametrize("bad_id", [[], {}])
+def test_an_entry_with_an_id_that_is_no_text_costs_no_other_job(tmp_path, bad_id):
+    FileScheduleStore(store_dir=str(tmp_path)).add(_make_job("one"))
+    path = tmp_path / "jobs.json"
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps([{**data[0], "id": bad_id, "name": "bad"}, *data]))
+
+    s = FileScheduleStore(store_dir=str(tmp_path))
+    s.add(_make_job("two"))
+    assert [j.name for j in s.list()] == ["one", "two"]
+    assert sorted(_names(tmp_path)) == ["bad", "one", "two"]
