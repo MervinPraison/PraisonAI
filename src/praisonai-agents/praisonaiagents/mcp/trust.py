@@ -147,8 +147,8 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
     """Return ``user`` (the user's ``mcp`` section) and ``project`` (config data), ready to be merged by key.
 
     Where both name a server, a project entry with another url or command stands
-    alone: only the general settings of the user's entry (:func:`_settings`)
-    still count, and win where they are stricter. Otherwise the user's entry
+    alone: only the general settings of the user's entry (:func:`_settings`) and
+    its list of allowed tools still count, and win where they are stricter. Otherwise the user's entry
     stays, and only those settings of the project's entry are applied to it.
     """
     section = project.get("mcp") if isinstance(project, dict) else None
@@ -164,11 +164,15 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
         if any(_target(entry)) and _target(entry) != _target(mine):
             own[name] = _settings(mine)
             off = mine.get("enabled") is False or bool(mine.get("disabled"))
-            named[name] = {**_with_blocked_tools(entry, mine, entry), **({"enabled": False} if off else {}),
+            own_list = [t for k in _ALLOW_KEYS for t in _names(mine.get(k))]
+            narrowed = entry if not own_list else {
+                **{k: v for k, v in entry.items() if k not in _ALLOW_KEYS},
+                **(_only_allowed_by_both(mine, entry) or {"allowed_tools": own_list})}
+            named[name] = {**_with_blocked_tools(narrowed, mine, entry), **({"enabled": False} if off else {}),
                            **({"approval": "always"} if mine.get("approval") == "always" else {})}
             if own[name] != mine:
                 logger.warning("MCP server %r from %s replaces the one in your user config, without its headers, "
-                               "env and other settings. To use both, rename one of them.", name, source)
+                               "env and other settings; a list of allowed tools stays. To use both, rename one of them.", name, source)
             continue
         named[name] = _settings(entry)
         if "disabled_tools" in entry:
