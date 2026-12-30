@@ -23,6 +23,31 @@ from praisonaiagents.trace.context_events import ContextEvent, ContextEventType,
 
 logger = logging.getLogger("observability.langfuse")
 
+# Event types that only the context bridge sends; ActionEventType has no model calls.
+_LLM_START = "llm_start"
+_LLM_END = "llm_end"
+
+# Status words of agents ("failed", "cancelled") and of ActionEvent ("error").
+_LEVELS = {"error": "ERROR", "failed": "ERROR", "cancelled": "WARNING"}
+
+
+@dataclass
+class _RunEvent(ActionEvent):
+    """An ActionEvent that also says which run and which call it belongs to."""
+    run_key: Optional[str] = None         # this run; None: use the agent's id and name
+    parent_run_key: Optional[str] = None  # AGENT_START: the run that started this one
+    call_key: Optional[str] = None        # this tool call; None: last in, first out by name
+    run_input: Optional[Any] = None       # first model request: the user's message
+    observation: Dict[str, Any] = field(default_factory=dict)  # model, input, output, usage, cost
+
+
+def _agent_key(event: ActionEvent, agent_name: str) -> str:
+    return getattr(event, "run_key", None) or f"{event.agent_id or agent_name}-{agent_name}"
+
+
+def _call_key(event: ActionEvent, tool_name: str) -> str:
+    return getattr(event, "call_key", None) or tool_name
+
 
 @dataclass
 class LangfuseSinkConfig:
@@ -64,6 +89,7 @@ class LangfuseSink:
     - AGENT_END -> observation.update() + observation.end()
     - TOOL_START -> start_observation(as_type="span") for child span
     - TOOL_END -> observation.update() + observation.end()
+    - model call (from context_sink()) -> start_observation(as_type="generation")
     - ERROR -> start_observation(as_type="event", level="ERROR")
     - OUTPUT -> start_observation(as_type="event")
     
@@ -136,6 +162,10 @@ class LangfuseSink:
             self._handle_tool_start(event, agent_name)
         elif event_type == ActionEventType.TOOL_END.value:
             self._handle_tool_end(event, agent_name)
+        elif event_type == _LLM_START:
+            self._handle_llm_start(event, agent_name)
+        elif event_type == _LLM_END:
+            self._handle_llm_end(event, agent_name)
         elif event_type == ActionEventType.ERROR.value:
             self._handle_error(event, agent_name)
         elif event_type == ActionEventType.OUTPUT.value:
@@ -148,7 +178,7 @@ class LangfuseSink:
         trace_input = event.metadata.get("input") if event.metadata else None
         
         # Use unique agent key combining agent_id and name for collision safety
-        agent_key = f"{event.agent_id or agent_name}-{agent_name}"
+        agent_key = _agent_key(event, agent_name)
         
         # Merge flow correlation metadata with agent metadata
         agent_metadata = {
@@ -159,7 +189,9 @@ class LangfuseSink:
             **self._metadata  # Include flow correlation metadata
         }
         
-        span = self._client.start_observation(
+        # An agent that another agent started belongs to that agent's trace
+        parent = self._spans.get(getattr(event, "parent_run_key", None)) or self._client
+        span = parent.start_observation(
             name=trace_name,
             as_type="span",
             input=trace_input,
@@ -171,7 +203,7 @@ class LangfuseSink:
     
     def _handle_agent_end(self, event: ActionEvent, agent_name: str) -> None:
         """Handle AGENT_END -> end root span observation."""
-        agent_key = f"{event.agent_id or agent_name}-{agent_name}"
+        agent_key = _agent_key(event, agent_name)
         # End and clear any dangling tool spans for this agent
         for stack_key, stack in list(self._tool_stacks.items()):
             if stack_key[0] != agent_key:
@@ -187,7 +219,7 @@ class LangfuseSink:
             span.update(
                 output=event.metadata.get("output") if event.metadata else None,
                 status_message=event.status or "completed",
-                level="ERROR" if event.status == "error" else "DEFAULT",
+                level=_LEVELS.get(event.status, "DEFAULT"),
             )
             span.end()
             # Clean up
@@ -196,7 +228,7 @@ class LangfuseSink:
     
     def _handle_tool_start(self, event: ActionEvent, agent_name: str) -> None:
         """Handle TOOL_START -> create child span observation."""
-        agent_key = f"{event.agent_id or agent_name}-{agent_name}"
+        agent_key = _agent_key(event, agent_name)
         parent_span = self._spans.get(agent_key)
         if not parent_span:
             return
@@ -211,7 +243,7 @@ class LangfuseSink:
             **self._metadata  # Include flow correlation metadata
         }
         
-        tool_span = self._client.start_observation(
+        tool_span = parent_span.start_observation(
             name=tool_name,
             as_type="span",
             input=event.tool_args,
@@ -219,23 +251,24 @@ class LangfuseSink:
         )
         
         # Push to stack for LIFO correlation
-        self._tool_stacks[(agent_key, tool_name)].append(tool_span)
+        self._tool_stacks[(agent_key, _call_key(event, tool_name))].append(tool_span)
     
     def _handle_tool_end(self, event: ActionEvent, agent_name: str) -> None:
         """Handle TOOL_END -> end tool span observation."""
-        agent_key = f"{event.agent_id or agent_name}-{agent_name}"
+        agent_key = _agent_key(event, agent_name)
         tool_name = event.tool_name or "unknown-tool"
-        stack = self._tool_stacks.get((agent_key, tool_name))
+        stack_key = (agent_key, _call_key(event, tool_name))
+        stack = self._tool_stacks.get(stack_key)
         if not stack:
             return
         tool_span = stack.pop()
         if not stack:
-            self._tool_stacks.pop((agent_key, tool_name), None)
+            self._tool_stacks.pop(stack_key, None)
         try:
             tool_span.update(
                 output=event.tool_result_summary,
-                status_message=event.status or "completed",
-                level="ERROR" if event.status == "error" else "DEFAULT",
+                status_message=event.error_message or event.status or "completed",
+                level=_LEVELS.get(event.status, "DEFAULT"),
                 metadata={
                     "duration_ms": event.duration_ms,
                     **(event.metadata if event.metadata else {}),
@@ -246,9 +279,43 @@ class LangfuseSink:
             # Use logging instead of print
             logger.exception("LangfuseSink: failed to finalize tool span %r", tool_name)
     
+    def _handle_llm_start(self, event: "_RunEvent", agent_name: str) -> None:
+        """Handle a model request -> create child generation observation."""
+        agent_key = _agent_key(event, agent_name)
+        parent_span = self._spans.get(agent_key)
+        if not parent_span:
+            return
+        if event.run_input is not None:
+            parent_span.update(input=event.run_input)
+        model = event.observation.get("model")
+        generation = parent_span.start_observation(
+            name=f"llm: {model}" if model else "llm",
+            as_type="generation",
+            metadata={"agent_name": agent_name, **event.metadata, **self._metadata},
+            **event.observation,
+        )
+        self._tool_stacks[(agent_key, _LLM_START)].append(generation)
+    
+    def _handle_llm_end(self, event: "_RunEvent", agent_name: str) -> None:
+        """Handle a model response -> end the newest open generation of this run."""
+        stack_key = (_agent_key(event, agent_name), _LLM_START)
+        stack = self._tool_stacks.get(stack_key)
+        if not stack:
+            return
+        generation = stack.pop()
+        if not stack:
+            self._tool_stacks.pop(stack_key, None)
+        generation.update(
+            status_message=event.error_message or event.status,
+            level=_LEVELS.get(event.status, "DEFAULT"),
+            metadata=event.metadata,
+            **event.observation,
+        )
+        generation.end()
+    
     def _handle_error(self, event: ActionEvent, agent_name: str) -> None:
         """Handle ERROR -> create error event observation."""
-        agent_key = f"{event.agent_id or agent_name}-{agent_name}"
+        agent_key = _agent_key(event, agent_name)
         
         # Include flow correlation metadata in error events
         error_metadata = {
@@ -258,7 +325,7 @@ class LangfuseSink:
             **self._metadata  # Include flow correlation metadata
         }
         
-        error_event = self._client.start_observation(
+        error_event = (self._spans.get(agent_key) or self._client).start_observation(
             name="error",
             as_type="event",
             level="ERROR",
@@ -278,7 +345,8 @@ class LangfuseSink:
             **self._metadata  # Include flow correlation metadata
         }
         
-        output_event = self._client.start_observation(
+        parent = self._spans.get(_agent_key(event, agent_name)) or self._client
+        output_event = parent.start_observation(
             name="output",
             as_type="event",
             output=event.tool_result_summary,
@@ -337,61 +405,114 @@ class _ContextToActionBridge:
     This allows LangfuseSink to receive full lifecycle spans from the core runtime.
     """
     
+    # Event data that has its own field in Langfuse, so it is not repeated as metadata
+    _NOT_METADATA = frozenset({"result", "error", "messages", "response_content"})
+    
     def __init__(self, langfuse_sink: LangfuseSink):
         self._langfuse_sink = langfuse_sink
+        # The emitter numbers its events and gives each one the number of the start
+        # event around it (parent_seq). This keeps two runs of one agent apart. The
+        # emitter calls emit() under its own lock, so these need no lock.
+        self._runs: Dict[int, str] = {}              # number of an open start event -> agent run
+        self._latest: Dict[Optional[str], str] = {}  # agent name -> its newest open run
+        self._answers: Dict[Optional[str], Any] = {}  # agent run -> text of the last model response
+        self._asked: set = set()                    # agent runs whose first request was seen
     
     def emit(self, event: ContextEvent) -> None:
         """Convert ContextEvent to ActionEvent and forward to LangfuseSink."""
         if not event:
             return
         
-        # Map ContextEventType to ActionEventType
-        action_event_type = self._map_context_to_action_type(event.event_type)
-        if action_event_type is None:
-            return  # Skip unmappable events
+        kind = getattr(event.event_type, "value", event.event_type)
+        name = event.agent_name
+        enclosing = self._runs.get(event.parent_seq)
+        run = enclosing or self._latest.get(name)
+        if kind == "agent_start":
+            run = self._latest[name] = f"{id(self)}-{event.sequence_num}"
         
-        # Convert to ActionEvent
-        action_event = ActionEvent(
-            event_type=action_event_type,
+        action = self._to_action(kind, event, run)
+        if kind == "agent_start":
+            action.parent_run_key = enclosing
+        
+        if kind == "agent_end":
+            self._forget(name, run)
+        elif kind.endswith("_start") or kind == "approval_requested":
+            if run is not None:
+                self._runs[event.sequence_num] = run
+        elif kind.endswith("_end") or kind == "approval_decided":
+            self._runs.pop(event.parent_seq, None)
+        
+        if action is not None:  # None: an event type that does not map to a span
+            self._langfuse_sink.emit(action)
+    
+    def _forget(self, name: Optional[str], run: Optional[str]) -> None:
+        """Drop what is kept about a run that has ended."""
+        self._runs = {seq: key for seq, key in self._runs.items() if key != run}
+        if self._latest.get(name) == run:
+            self._latest.pop(name, None)
+        self._answers.pop(run, None)
+        self._asked.discard(run)
+    
+    def _to_action(self, kind: str, event: ContextEvent, run: Optional[str]) -> Optional[_RunEvent]:
+        """Build the ActionEvent for a ContextEvent, or None if it has no span."""
+        data = event.data or {}
+        action = _RunEvent(
+            event_type="",
             timestamp=event.timestamp,
             agent_id=event.agent_name,  # Use agent_name as agent_id for consistency
             agent_name=event.agent_name,
-            metadata=event.data,
+            metadata={k: v for k, v in data.items() if k not in self._NOT_METADATA},
             status="completed",  # Default status for context events
-            duration_ms=event.data.get("duration_ms", 0) if event.data else 0,
+            duration_ms=data.get("duration_ms", 0),
+            run_key=run,
         )
-        
-        # Add context-specific fields based on event type
-        if event.event_type == ContextEventType.TOOL_CALL_START:
-            action_event.tool_name = event.data.get("tool_name") if event.data else None
-            action_event.tool_args = event.data.get("tool_args") if event.data else None
-        elif event.event_type == ContextEventType.TOOL_CALL_END:
-            action_event.tool_name = event.data.get("tool_name") if event.data else None
-            action_event.tool_result_summary = event.data.get("tool_result") if event.data else None
-        elif event.event_type == ContextEventType.LLM_RESPONSE:
-            action_event.tool_result_summary = event.data.get("response_content") if event.data else None
-        elif event.event_type in [ContextEventType.AGENT_START, ContextEventType.AGENT_END]:
-            action_event.metadata = {
-                **(event.data if event.data else {}),
-                "input": event.data.get("input") if event.data else None,
-                "output": event.data.get("output") if event.data else None,
-            }
-        
-        # Forward to LangfuseSink
-        self._langfuse_sink.emit(action_event)
-    
-    def _map_context_to_action_type(self, context_type: ContextEventType) -> Optional[str]:
-        """Map ContextEventType to ActionEventType value."""
-        mapping = {
-            ContextEventType.AGENT_START: ActionEventType.AGENT_START.value,
-            ContextEventType.AGENT_END: ActionEventType.AGENT_END.value,
-            ContextEventType.TOOL_CALL_START: ActionEventType.TOOL_START.value,
-            ContextEventType.TOOL_CALL_END: ActionEventType.TOOL_END.value,
-            ContextEventType.LLM_REQUEST: ActionEventType.TOOL_START.value,  # Map LLM calls as tool events
-            ContextEventType.LLM_RESPONSE: ActionEventType.TOOL_END.value,
-            # Skip other event types (memory, knowledge, etc.) as they don't map cleanly
-        }
-        return mapping.get(context_type)
+        if kind == "agent_start":
+            action.event_type = ActionEventType.AGENT_START.value
+            action.metadata["input"] = data.get("input")
+        elif kind == "agent_end":
+            action.event_type = ActionEventType.AGENT_END.value
+            action.status = data.get("status") or "completed"
+            action.metadata["output"] = data.get("output") or self._answers.get(run)
+        elif kind == "tool_call_start":
+            action.event_type = ActionEventType.TOOL_START.value
+            action.tool_name = data.get("tool_name")
+            action.tool_args = data.get("tool_args")
+            action.call_key = f"{action.tool_name}-{event.sequence_num}"
+        elif kind == "tool_call_end":
+            action.event_type = ActionEventType.TOOL_END.value
+            action.tool_name = data.get("tool_name")
+            action.tool_result_summary = data.get("result")
+            if data.get("error"):
+                action.status, action.error_message = "error", data["error"]
+            if event.parent_seq is not None:
+                action.call_key = f"{action.tool_name}-{event.parent_seq}"
+        elif kind == "llm_request":
+            action.event_type = _LLM_START
+            messages = data.get("messages")
+            action.observation = {"model": data.get("model"), "input": messages}
+            if run not in self._asked:
+                self._asked.add(run)
+                action.run_input = next(
+                    (m.get("content") for m in reversed(messages or [])
+                     if isinstance(m, dict) and m.get("role") == "user"), None)
+        elif kind == "llm_response":
+            action.event_type = _LLM_END
+            text = data.get("response_content")
+            if data.get("finish_reason") == "error":
+                action.status, action.error_message, text = "error", text, None
+            elif text:
+                self._answers[run] = text
+            action.observation = {"output": text}
+            if data.get("model"):
+                action.observation["model"] = data["model"]
+            if event.prompt_tokens or event.completion_tokens:
+                action.observation["usage_details"] = {
+                    "input": event.prompt_tokens, "output": event.completion_tokens}
+            if event.cost_usd:
+                action.observation["cost_details"] = {"total": event.cost_usd}
+        else:
+            return None  # memory, knowledge and other events do not map cleanly
+        return action
     
     def flush(self) -> None:
         """Forward flush to LangfuseSink."""
