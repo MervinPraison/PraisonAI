@@ -204,10 +204,10 @@ class TestAGUIEndpointCORS:
         response = client.post("/agui", json={
             "thread_id": "thread-123",
             "messages": [{"role": "user", "content": "Hello"}]
-        })
+        }, headers={"Origin": "http://localhost:3000"})
         
         # Check CORS headers
-        assert response.headers.get("access-control-allow-origin") == "*"
+        assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
 
 
 class TestAGUIEndpointErrorHandling:

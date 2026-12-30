@@ -174,9 +174,13 @@ _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
 @contextlib.contextmanager
-def _isolate_agent_histories(agents, branch_agents):
-    """Keep the original agents and isolate only their histories in this scope."""
-    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+def _isolate_agent_histories(agents, branch_agents, states=None):
+    """Keep the original agents and isolate only their histories in this scope.
+
+    ``states`` holds the histories by ``id(agent)``. Pass it again to go on with them.
+    """
+    states = {} if states is None else states
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, states, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
         yield scope[0]  # an agent created in this scope joins it by its id
@@ -2910,6 +2914,11 @@ Your Role: {self.role}
             # A copy: the clone shares its ExecutionConfig with this agent.
             from dataclasses import replace
             clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
+
+        if getattr(clone_kwargs['web'], 'fetch', None) and not self.web_fetch:
+            # A default that was turned off for this model is no explicit wish of the clone.
+            from dataclasses import replace
+            clone_kwargs['web'] = replace(clone_kwargs['web'], fetch=False)
 
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;

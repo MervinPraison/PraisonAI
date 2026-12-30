@@ -8,6 +8,8 @@ import asyncio
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, TYPE_CHECKING
 
+from praisonaiagents.ui._access import access_check
+from praisonaiagents.ui._conversations import Conversations
 from praisonaiagents.ui.a2a import wire
 from praisonaiagents.ui.a2a.types import AgentCard
 from praisonaiagents.ui.a2a.agent_card import generate_agent_card
@@ -40,6 +42,10 @@ class A2A:
         # Agent Card at: GET /.well-known/agent-card.json
         # A2A endpoint at: POST /a2a
     
+    Each ``contextId`` is a conversation with a history of its own. The server
+    names a new one when a message has none; send it again to go on. Whoever
+    knows a contextId can continue it, so let the server name it.
+    
     Args:
         agent: Single PraisonAI Agent instance
         agents: Agents instance for multi-agent workflows
@@ -52,6 +58,8 @@ class A2A:
         auth_token: Optional bearer token for authentication on POST /a2a.
                     When set, requests must include Authorization: Bearer <token>.
                     Discovery (/.well-known/agent-card.json) remains public per spec.
+        allowed_origins: Origins of web pages that may call POST /a2a without a
+                    token, besides pages of this machine and of the server itself.
     """
     
     def __init__(
@@ -66,6 +74,7 @@ class A2A:
         tags: Optional[List[str]] = None,
         auth_token: Optional[str] = None,
         extended_agent_card_callback: Optional[callable] = None,
+        allowed_origins: Optional[List[str]] = None,
     ):
         if agent is None and agents is None:
             raise ValueError("A2A requires an agent or agents instance")
@@ -77,6 +86,7 @@ class A2A:
         self.prefix = prefix
         self.tags = tags or ["A2A"]
         self.auth_token = auth_token
+        self.allowed_origins = allowed_origins
         self.extended_agent_card_callback = extended_agent_card_callback
         
         # Set name from agent if not provided
@@ -99,6 +109,7 @@ class A2A:
         
         # Initialize task store
         self.task_store = TaskStore()
+        self._conversations = Conversations(self)
         # Strong refs to background tasks so they aren't GC'd and can be cancelled
         self._running: Dict[str, asyncio.Task] = {}
         
@@ -177,23 +188,10 @@ class A2A:
     
     def _create_router(self) -> "APIRouter":
         """Create FastAPI router with A2A endpoints."""
-        from fastapi import APIRouter, Header, HTTPException, Request
-        from fastapi.responses import JSONResponse, StreamingResponse
+        from fastapi import APIRouter, Depends, Request
+        from fastapi.responses import JSONResponse
         
         router = APIRouter(prefix=self.prefix, tags=self.tags)
-        
-        # Auth dependency — only applied to POST /a2a, not discovery endpoints
-        async def _verify_auth(authorization: Optional[str] = Header(None)):
-            """Verify bearer token if auth_token is configured."""
-            if self.auth_token is None:
-                return  # No auth configured — open access
-            if authorization is None:
-                raise HTTPException(status_code=401, detail="Authorization required")
-            from praisonaiagents.agent.launch_security import token_matches
-
-            parts = authorization.split(" ", 1)
-            if len(parts) != 2 or parts[0].lower() != "bearer" or not token_matches(parts[1], self.auth_token):
-                raise HTTPException(status_code=401, detail="Invalid token")
         
         # Agent Card endpoint (well-known URI; agent.json is the name before 0.3)
         @router.get("/.well-known/agent-card.json")
@@ -214,10 +212,9 @@ class A2A:
             }
         
         # JSON-RPC 2.0 endpoint for A2A protocol
-        # JSON-RPC endpoint — auth-protected when auth_token is set
-        from fastapi import Depends
-        _a2a_deps = [Depends(_verify_auth)] if self.auth_token else []
-        @router.post("/a2a", dependencies=_a2a_deps)
+        # Only this endpoint checks its caller, not the discovery endpoints
+        check = access_check("A2A", self.auth_token or None, self.allowed_origins)
+        @router.post("/a2a", dependencies=[Depends(check)])
         async def handle_jsonrpc(request: Request):
             """
             Handle A2A JSON-RPC 2.0 requests.
@@ -287,6 +284,15 @@ class A2A:
         
         return router
     
+    def _answer(self, context_id: str, user_input: str):
+        """Run the agent or team on ``context_id``'s own history. Returns the reply and that history."""
+        from praisonaiagents.ui.a2a.conversion import chat_in_turn
+
+        entity = self._conversations.get(context_id)
+        if self.agent:
+            return chat_in_turn(entity, user_input)
+        return entity.start(user_input), None
+
     async def _handle_message_send(self, request_id, params: dict, v1: bool = False):
         """Handle message/send — create task, run agent, return result."""
         from fastapi.responses import JSONResponse
@@ -297,7 +303,6 @@ class A2A:
             extract_user_input,
             praisonai_to_a2a_message,
             create_response_artifact,
-            chat_in_turn,
         )
         
         # Validate params
@@ -326,12 +331,7 @@ class A2A:
             async def _background_process(task_id, user_input_text):
                 try:
                     self.task_store.update_status(task_id, TaskState.WORKING)
-                    if self.agent:
-                        response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input_text)
-                    elif self.agents:
-                        response, history = await asyncio.to_thread(self.agents.start, user_input_text), None
-                    else:
-                        raise RuntimeError("No agent or agents configured")
+                    response, history = await asyncio.to_thread(self._answer, task.context_id, user_input_text)
                     response_msg = praisonai_to_a2a_message(str(response), task_id=task_id)
                     artifact = create_response_artifact(str(response), chat_history=history)
                     self.task_store.add_to_history(task_id, response_msg)
@@ -366,12 +366,7 @@ class A2A:
             user_input = extract_user_input([message])
             
             # Run agent or agents (offload sync call to thread pool)
-            if self.agent:
-                response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input)
-            elif self.agents:
-                response, history = await asyncio.to_thread(self.agents.start, user_input), None
-            else:
-                raise RuntimeError("No agent or agents configured")
+            response, history = await asyncio.to_thread(self._answer, task.context_id, user_input)
             
             # Create response message and artifact
             response_msg = praisonai_to_a2a_message(
@@ -424,8 +419,8 @@ class A2A:
         # Extract user input
         user_input = extract_user_input([message])
         
-        # Determine which entity to stream from
-        stream_entity = self.agent if self.agent else self.agents
+        # The agent or team, with the history of this conversation only
+        stream_entity = await asyncio.to_thread(self._conversations.get, task.context_id)
         
         config = params.get("configuration") or {}
         # Stream the response using existing streaming helper
@@ -507,10 +502,15 @@ class A2A:
         )
     
     def _handle_tasks_list(self, request_id, params: dict, v1: bool = False):
-        """Handle tasks/list — list tasks, optionally filtered by context_id."""
+        """Handle tasks/list — the tasks of a context, or with a token those of all contexts."""
         from fastapi.responses import JSONResponse
         
         context_id = params.get("contextId") or params.get("context_id")
+        if not context_id and not self.auth_token:
+            return _jsonrpc_error(
+                request_id, -32602,
+                "Invalid params: 'contextId' required, a server without auth_token cannot tell its callers apart",
+            )
         tasks = self.task_store.list_tasks(context_id=context_id)
         if v1:
             try:

@@ -234,7 +234,7 @@ class TestA2AJsonRpc:
         assert result["artifacts"] is not None
         assert len(result["artifacts"]) > 0
 
-    def test_post_a2a_message_send_a2ui_artifact(self):
+    def test_post_a2a_message_send_a2ui_artifact(self, monkeypatch):
         """message/send with A2UI tool result in chat_history → DataPart artifact."""
         import json
 
@@ -248,13 +248,12 @@ class TestA2AJsonRpc:
             "messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}],
             "a2ui_part": {"messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}]},
         }
-        a2a.agent.chat_history = []
 
-        def chat(prompt):
-            a2a.agent.chat_history.append({"role": "tool", "content": json.dumps(a2ui_payload)})
+        def chat(self, prompt):
+            self.chat_history.append({"role": "tool", "content": json.dumps(a2ui_payload)})
             return "Surface ready."
 
-        a2a.agent.chat = MagicMock(side_effect=chat)
+        monkeypatch.setattr(type(a2a.agent), "chat", chat)
 
         client = TestClient(app)
         response = client.post("/a2a", json={
@@ -889,7 +888,7 @@ class TestA2ATasksList:
             "jsonrpc": "2.0",
             "method": "tasks/list",
             "id": "list-1",
-            "params": {}
+            "params": {"contextId": "ctx"}
         })
         
         assert response.status_code == 200
@@ -899,12 +898,12 @@ class TestA2ATasksList:
         assert data["result"] == []
     
     def test_tasks_list_returns_tasks(self):
-        """tasks/list after creating tasks → returns all tasks."""
+        """tasks/list after creating tasks → returns all tasks of the token's holder."""
         from fastapi.testclient import TestClient
         
-        app, a2a = _make_app()
+        app, a2a = _make_app(auth_token="secret")
         a2a.agent.chat = MagicMock(return_value="OK")
-        client = TestClient(app)
+        client = TestClient(app, headers={"Authorization": "Bearer secret"})
         
         # Create two tasks
         for i in range(2):

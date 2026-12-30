@@ -126,7 +126,8 @@ def test_a_stream_cancelled_after_its_first_event_does_not_report_work():
 
 
 def test_list_tasks_is_paged_newest_first():
-    client, _ = _app()
+    client, _ = _app(auth_token="secret")
+    client.headers["Authorization"] = "Bearer secret"
     ids = [_call(client, "SendMessage", SEND).json()["result"]["task"]["id"] for _ in range(3)]
     first = _call(client, "ListTasks", {"pageSize": 2, "status": "TASK_STATE_COMPLETED"}).json()["result"]
     assert (first["pageSize"], first["totalSize"]) == (2, 3)
