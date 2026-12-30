@@ -703,6 +703,8 @@ class InteractiveCLIApprovalBackend:
         elif answer is _NO_ANSWER:
             reason_text = ("Plan mode is read-only, and there is no terminal to ask for approval"
                            if self._plan_forbids(request) else
+                           "No terminal to ask for approval, and allow rules do not answer in this process"
+                           if _serves_others() else
                            "No terminal to ask for approval; add an allow rule or name an --approval backend")
 
         return ApprovalDecision(

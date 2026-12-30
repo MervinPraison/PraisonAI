@@ -137,7 +137,8 @@ class SQLiteKanbanStore:
             """)
 
             # Tasks that a bot, a gateway or another server made for whoever calls it.
-            conn.execute("CREATE TABLE IF NOT EXISTS task_served (task_id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE IF NOT EXISTS task_served "
+                         "(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE)")
 
             # Run migrations for pre-existing databases
             self._migrate_schema(conn)

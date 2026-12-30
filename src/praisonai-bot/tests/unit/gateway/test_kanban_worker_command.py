@@ -93,6 +93,15 @@ def test_a_card_made_by_a_bot_or_server_does_not(store, monkeypatch):
     assert "PRAISONAI_KANBAN_SERVED" not in _worker_env(store, task.id, monkeypatch)
 
 
+def test_a_deleted_card_leaves_no_mark(store, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", False)
+    store.create_task({"id": "x", "title": "Tidy", "status": "ready"})
+    store.delete_task("x")
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
+    store.create_task({"id": "x", "title": "Tidy", "status": "ready"})
+    assert "PRAISONAI_KANBAN_SERVED" not in _worker_env(store, "x", monkeypatch)
+
+
 def test_a_card_made_in_a_chat_does_not(store, monkeypatch):
     from praisonaiagents.session.context import clear_session_context, set_session_context
 
