@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents import Agent, WebConfig
+from praisonaiagents.llm import _litellm_loader
 from praisonaiagents.llm.llm import LLM
 from praisonaiagents.llm.model_capabilities import supports_web_search
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -17,8 +18,12 @@ SEARCH = WebConfig(search=True, fetch=False)
 
 
 @pytest.fixture(autouse=True)
-def no_cached_answers():
-    """Tests that replace LiteLLM can leave their answer about a model in the cache."""
+def the_real_litellm(monkeypatch):
+    """A test that puts a stand-in LiteLLM in sys.modules can leave it, or its answers, cached."""
+    monkeypatch.setattr(_litellm_loader, "_litellm_module", None)
+    monkeypatch.setattr(_litellm_loader, "_litellm_import_attempted", False)
+    supports_web_search.cache_clear()
+    yield
     supports_web_search.cache_clear()
 
 
