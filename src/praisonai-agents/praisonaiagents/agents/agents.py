@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Any, Deque, Dict, Literal, Optional, List, Tuple, Callable, Union, overload
 from ..main import display_error, TaskOutput
 from ..agent.agent import Agent
+from ..agent.durable import RepeatKeys
 from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from ..process.process import Process, find_branches, task_choices
@@ -2058,10 +2059,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
+        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = await self._aattempt_execute_task(task_id, task)
+                with tool_keys.attempt():
+                    task_output = await self._aattempt_execute_task(task_id, task)
                 if task_output is _TERMINAL_ATTEMPT:
                     break
                 if task_output and self.completion_checker(task, task_output.raw):
@@ -2948,10 +2951,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
+        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = self._attempt_execute_task(task_id, task)
+                with tool_keys.attempt():
+                    task_output = self._attempt_execute_task(task_id, task)
                 if task_output is _TERMINAL_ATTEMPT:
                     break
                 if task_output and self.completion_checker(task, task_output.raw):

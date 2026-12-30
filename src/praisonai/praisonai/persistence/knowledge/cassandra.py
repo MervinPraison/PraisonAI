@@ -8,7 +8,7 @@ Install: pip install cassandra-driver
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_identifier, validate_dimension
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier, validate_dimension, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +167,7 @@ class CassandraKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents using ANN."""
+        refuse_filters(filters, "Cassandra", "search")
         validate_identifier(collection, name="collection name")
         result = self._session.execute(f"""
             SELECT id, content, content_hash, created_at, similarity_cosine(embedding, %s) as score
@@ -226,6 +227,7 @@ class CassandraKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "Cassandra", "delete")
         validate_identifier(collection, name="collection name")
         if ids:
             for doc_id in ids:

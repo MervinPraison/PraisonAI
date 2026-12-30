@@ -290,6 +290,15 @@ fn contents(messages: &[Message], needs_signatures: bool) -> Result<Vec<Value>, 
         if !message.content.is_empty() {
             parts.push(json!({"text": message.content}));
         }
+        for image in &message.images {
+            let Some((mime, data)) = image.data() else {
+                return Err(refused(
+                    "Gemini gets the image itself, not a web address. Use ImageInput::load with \
+                     a file, or ImageInput::bytes",
+                ));
+            };
+            parts.push(json!({"inlineData": {"mimeType": mime, "data": data}}));
+        }
         if message.role == Role::User {
             // An empty text is still the user's turn.
             if parts.is_empty() {

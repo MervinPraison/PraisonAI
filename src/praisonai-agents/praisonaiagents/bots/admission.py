@@ -158,7 +158,7 @@ def expand_access_groups(
     seen = set()
 
     def _walk(items: Iterable[str], stack: tuple) -> None:
-        if isinstance(items, str):
+        if isinstance(items, (str, int)):  # one id, unquoted in YAML
             items = (items,)
         # Split every item on commas: an env-expanded value like "${ADMINS}"
         # -> "111,222" may arrive bare or inside a list (["${ADMINS}"]).

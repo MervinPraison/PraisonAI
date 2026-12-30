@@ -53,6 +53,9 @@ What changed in each release of the `praisonai` npm package.
   Passwords and keys in the message of a failed tool are shown as `[REDACTED]`, to the model and in the log.
 - A failed request of the AI SDK is logged without the conversation: `requestBodyValues`, `responseBody` and
   `responseHeaders` of such an error can be read by name, and are not printed.
+- `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
+  through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
+  pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The

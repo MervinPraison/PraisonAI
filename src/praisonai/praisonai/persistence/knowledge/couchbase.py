@@ -8,7 +8,7 @@ Install: pip install couchbase
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import COUCHBASE_NAME_RE, KnowledgeStore, KnowledgeDocument, validate_identifier
+from .base import COUCHBASE_NAME_RE, KnowledgeStore, KnowledgeDocument, validate_identifier, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +148,7 @@ class CouchbaseKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[KnowledgeDocument]:
         """Search for similar documents using vector search."""
+        refuse_filters(filters, "Couchbase", "search")
         self._init_client()
         
         try:
@@ -198,6 +199,7 @@ class CouchbaseKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Delete documents by ID."""
+        refuse_filters(filters, "Couchbase", "delete")
         self._init_client()
         
         if not ids:
