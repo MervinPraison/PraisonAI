@@ -246,11 +246,7 @@ class Memory(MemoryCoreMixin):
         
         # Extract embedding model for legacy compatibility
         self.embedder_config = self.cfg.get("embedder", {})
-        if isinstance(self.embedder_config, dict):
-            embedder_model_config = self.embedder_config.get("config", {})
-            self.embedding_model = embedder_model_config.get("model", "text-embedding-3-small")
-        else:
-            self.embedding_model = "text-embedding-3-small"
+        self.embedding_model = self._configured_embedding_model(self.embedder_config)
         
         # Determine embedding dimensions for legacy compatibility
         self.embedding_dimensions = self._get_embedding_dimensions(self.embedding_model)
@@ -285,6 +281,22 @@ class Memory(MemoryCoreMixin):
             self.use_vector_search = False
 
     @staticmethod
+    def _configured_embedding_model(embedder_config: Any) -> str:
+        """The embedder model as LiteLLM routes it: ``<provider>/<model>`` for non-OpenAI providers.
+
+        A bare local model name (e.g. ``nomic-embed-text`` with provider ``ollama``)
+        would otherwise be sent to the OpenAI endpoint. The MongoDB adapter
+        builds the name the same way.
+        """
+        if not isinstance(embedder_config, dict):
+            return "text-embedding-3-small"
+        model = (embedder_config.get("config") or {}).get("model") or "text-embedding-3-small"
+        provider = embedder_config.get("provider")
+        if provider and provider != "openai" and not model.startswith(f"{provider}/"):
+            model = f"{provider}/{model}"
+        return model
+
+    @staticmethod
     def _path_safe_suffix(user_id: Any) -> str:
         """Return a filesystem-safe ``_<user_id>`` suffix for default store paths.
 
@@ -311,12 +323,7 @@ class Memory(MemoryCoreMixin):
         config = {}
         
         # Add embedding model configuration
-        embedder_config = self.cfg.get("embedder", {})
-        if isinstance(embedder_config, dict):
-            embedder_model_config = embedder_config.get("config", {})
-            config["embedding_model"] = embedder_model_config.get("model", "text-embedding-3-small")
-        else:
-            config["embedding_model"] = "text-embedding-3-small"
+        config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
         
         # Add project data directory paths for file-based adapters
         from ..paths import get_project_data_dir

@@ -91,3 +91,16 @@ def test_per_call_embedding_model_still_wins(embedded_with, tmp_path):
     memory = _memory(tmp_path)
     memory.memory_adapter.store_long_term("x", embedding_model="custom-model")
     assert embedded_with == ["custom-model"]
+
+
+def test_non_openai_embedder_is_routed_with_its_provider(embedded_with, tmp_path):
+    from praisonaiagents.memory.memory import Memory
+    memory = Memory(config={
+        "provider": "chroma",
+        "rag_db_path": str(tmp_path / "chroma"),
+        "embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text"}},
+    })
+    memory.store_long_term("the user prefers dark mode")
+    memory.search_long_term("dark mode", limit=3)
+
+    assert embedded_with == ["ollama/nomic-embed-text", "ollama/nomic-embed-text"]
