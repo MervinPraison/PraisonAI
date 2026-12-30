@@ -619,8 +619,8 @@ class GatewayApiEndpoints:
     def _rate_key(request: Any, auth_token: Optional[str] = None) -> str:
         """Stable caller identity that a client-chosen value cannot reset.
 
-        A bearer token is used only when it *is* the gateway's configured
-        ``auth_token`` (so it was validated); any other bearer value is
+        A bearer token is used only when it *is* ``auth_token``, a token that
+        the gateway knows (so it was validated); any other bearer value is
         attacker-chosen and would mint a fresh budget per request, so such
         callers are charged to their peer address. Never returns ``None``, so the
         budget never falls back to the client-chosen session id.
@@ -642,6 +642,10 @@ class GatewayApiEndpoints:
         """
         cfg = getattr(self._gw, "config", None)
         token = getattr(cfg, "auth_token", None)
+        auth = request.headers.get("authorization", "")
+        listed = getattr(self._gw, "_listed_operator_token", None)
+        if auth.startswith("Bearer ") and listed is not None and listed(auth[7:]):
+            token = auth[7:]
         self._rate_key_var.set(self._rate_key(request, token))
 
     @staticmethod
