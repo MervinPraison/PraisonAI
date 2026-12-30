@@ -177,6 +177,45 @@ def test_safe_fetch_follows_allowed_redirects_and_reports_final_url(monkeypatch)
     assert str(resp.url) == f"http://localhost:{port}/page"
 
 
+@pytest.mark.parametrize("url, target, same", [
+    ("https://a.test/x", "https://a.test:443/y", True),
+    ("http://a.test/x", "https://a.test/y", True),
+    ("https://a.test/x", "http://a.test/y", False),
+    ("https://a.test/x", "https://a.test:8443/y", False),
+    ("http://a.test:8080/x", "https://a.test:8443/y", False),
+    ("https://a.test/x", "https://b.test/y", False),
+])
+def test_what_counts_as_the_same_server(url, target, same):
+    assert url_safety._same_server(url, target) is same
+
+
+@pytest.mark.parametrize("other_port", [False, True])
+def test_a_redirect_keeps_credentials_only_on_the_same_server(monkeypatch, other_port):
+    seen = []
+
+    def page(handler):
+        seen.append((handler.headers.get("Authorization"), handler.headers.get("Accept-Language")))
+        _canary(handler)
+
+    def reply(handler):
+        if handler.path == "/page":
+            return page(handler)
+        handler.send_response(302)
+        handler.send_header("Location", f"http://localhost:{other}/page" if other_port else "/page")
+        handler.end_headers()
+
+    other, _, stop_other = _serve(page)
+    port, _, stop = _serve(reply)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: _answer("127.0.0.1", *a))
+    try:
+        url_safety.safe_fetch(f"http://localhost:{port}/start", allowlist=frozenset({"localhost"}),
+                              headers={"Authorization": "Bearer x", "Accept-Language": "de"})
+    finally:
+        stop()
+        stop_other()
+    assert seen == [(None if other_port else "Bearer x", "de")]
+
+
 def test_allow_local_env_is_the_documented_escape_hatch(monkeypatch):
     port, hits, stop = _serve(_canary)
     monkeypatch.setenv("ALLOW_LOCAL_CRAWL", "true")
