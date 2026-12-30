@@ -185,3 +185,13 @@ def test_rules_cover_the_code_tools_from_their_own_workspace(tmp_path, monkeypat
                 agent = _agent({rule: action}, user)
                 agent.tools = [run]
                 assert _decide(agent, tool, path=path) == action, (rule, path)
+
+
+def test_a_copy_into_a_folder_of_the_agents_workspace(tmp_path, monkeypatch):
+    (tmp_path / "work" / "alias.md").symlink_to("secret.md")
+    monkeypatch.chdir(tmp_path)
+    for rule, src in (("write:docs/new.md", "new.md"), ("write:docs/secret.md", "alias.md")):
+        agent = _agent({rule: "deny"})
+        agent._workspace = SimpleNamespace(root=tmp_path / "work")
+        assert _decide(agent, "copy_file", src=src, dst="docs") == "deny"
+        assert _decide(agent, "copy_file", src="old.md", dst="docs") is None

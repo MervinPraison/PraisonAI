@@ -345,27 +345,29 @@ def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None
     return f"tool:{tool_name}:{approval_key(arguments)}" if arguments else f"tool:{tool_name}"
 
 
-def _written_by_copy(arguments: Optional[Dict[str, Any]]) -> List[str]:
+def _written_by_copy(arguments: Optional[Dict[str, Any]], root: Any) -> List[str]:
     """``write:<path>`` for the file that a copy or move creates: in a folder, it keeps its name."""
     paths = _texts(arguments, ("dst",))
-    folders = [os.path.join(base, dst) for dst in paths
-               for base in (os.environ.get("PRAISONAI_WORKSPACE", ""), "")]
-    if any(folder.endswith(("/", os.sep)) or os.path.isdir(os.path.expanduser(folder)) for folder in folders):
-        paths += [os.path.join(dst, os.path.basename(src))
-                  for dst in list(paths) for src in _texts(arguments, _PATH_KEYS)]
+    bases = [str(root or ""), os.environ.get("PRAISONAI_WORKSPACE", ""), ""]
+    folders = [os.path.join(base, os.path.expanduser(dst)) for dst in paths for base in bases]
+    if any(folder.endswith(("/", os.sep)) or os.path.isdir(folder) for folder in folders):
+        # A link in the source is followed first, so the copy has the name of the file behind it.
+        names = {os.path.basename(path): None for src in _texts(arguments, _PATH_KEYS) for path in
+                 (src, *(os.path.realpath(os.path.join(base, os.path.expanduser(src))) for base in bases))}
+        paths += [os.path.join(dst, name) for dst in list(paths) for name in names]
     return [f"write:{path}" for path in paths]
 
 
-def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None, root: Any = None) -> List[str]:
     """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
 
     Empty for a text that is not a patch, which the tool refuses. A copy or move has the file
-    that it writes. Another tool has them only when a call names several commands or paths:
+    that it writes; *root* is the workspace its paths start from. Another tool has them only when a call names several commands or paths:
     :func:`build_permission_target` gives none of those.
     """
     if tool_name != "apply_patch":
         named = named_targets(tool_name, arguments)
-        written = _written_by_copy(arguments) if tool_name in ("copy_file", "move_file") else []
+        written = _written_by_copy(arguments, root) if tool_name in ("copy_file", "move_file") else []
         return (named if len(named) > 1 else []) + written
     from ..tools.edit_tools import EditTools
 

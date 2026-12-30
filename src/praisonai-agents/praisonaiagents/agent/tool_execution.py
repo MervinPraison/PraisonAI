@@ -1068,13 +1068,16 @@ def _fence_external_text(function_name: str, text: str) -> str:
         return text
 
 
+def _workspace_root(agent):
+    return getattr(getattr(agent, "_workspace", None), "root", None)
+
+
 def _file_root(agent, function_name) -> dict:
     """The workspace that relative paths of a tool that changes files start from, if the agent has one."""
     from ..approval.utils import _FILE_TOOL_PREFIXES
     if function_name != "apply_patch" and function_name not in _FILE_TOOL_PREFIXES:
         return {}
-    root = getattr(getattr(agent, "_workspace", None), "root", None) \
-        or _reported_by_tool(agent, function_name, "read_root")
+    root = _workspace_root(agent) or _reported_by_tool(agent, function_name, "read_root")
     root = root() if callable(root) else root
     return {"root": str(root)} if root else {}
 
@@ -3493,7 +3496,7 @@ class ToolExecutionMixin:
                          or getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
                         tool_name, getattr(self, "name", None),
                         build_permission_target(tool_name, tool_args),
-                        *patch_targets(tool_name, tool_args)) is True if manager_forces_approval
+                        *patch_targets(tool_name, tool_args, _workspace_root(self))) is True if manager_forces_approval
                         else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
@@ -3978,7 +3981,7 @@ class ToolExecutionMixin:
                     # A copy or move also has its own rules (``copy:<path>``).
                     context["call_target"] = "read:" if is_read and function_name not in (
                         "copy_file", "move_file") else build_permission_target(function_name, arguments)
-                    if also := patch_targets(function_name, arguments):
+                    if also := patch_targets(function_name, arguments, _workspace_root(self)):
                         context["also"] = also
                     context.update(_file_root(self, function_name))
                 action = self._permission_manager_tool_action(
@@ -4268,7 +4271,8 @@ class ToolExecutionMixin:
                     targets.append(scoped_target)
                 named = named_targets(function_name, arguments)
                 if function_name in ("copy_file", "move_file"):
-                    named += [t for t in patch_targets(function_name, arguments) if t not in named]
+                    named += [t for t in patch_targets(function_name, arguments, _workspace_root(self))
+                              if t not in named]
                 targets += [t for t in named if t not in targets]
                 if named and function_name != "execute_command":
                     root = _reported_by_tool(self, function_name, "read_root")
@@ -4316,7 +4320,7 @@ class ToolExecutionMixin:
             "permission_denied": True,
         }
         from ..approval.utils import patch_targets, read_tool_paths
-        targets += [t for t in patch_targets(function_name, arguments) if t not in targets]
+        targets += [t for t in patch_targets(function_name, arguments, _workspace_root(self)) if t not in targets]
         run.update(_file_root(self, function_name))
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None

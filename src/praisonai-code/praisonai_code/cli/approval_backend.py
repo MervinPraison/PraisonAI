@@ -523,6 +523,13 @@ class InteractiveCLIApprovalBackend:
                     call_targets=(name, f"tool:{name}"), consume=False, root=os.environ.get("PRAISONAI_WORKSPACE"))
                 if read in (PermissionAction.ASK, PermissionAction.DENY):
                     return PermissionResult(action=read, target=target, reason=f"A rule about reads covers {target}")
+                for written in utils.patch_targets(name, args) if name in ("copy_file", "move_file") else ():
+                    if not written.startswith("write:") or not hasattr(manager, "_weighed_by_name"):
+                        continue  # an older core names no destination
+                    with manager._set_aside(manager._weighed_by_name(name, written)):
+                        write = manager.check(written, agent)
+                    if write.rule is not None and write.action != PermissionAction.ALLOW:
+                        return write
             if shell is None or result.action != PermissionAction.ALLOW or (
                     stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
                 return result

@@ -1135,7 +1135,7 @@ class PermissionManager:
             result = view.check(target, agent)
             if shell and result.action == PermissionAction.ALLOW:
                 result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent) or result
-            also = patch_targets(tool_name, arguments)
+            also = patch_targets(tool_name, arguments, self.workspace_root)
             if target not in also and target.startswith("tool:") and tool_name != "apply_patch" and also \
                     and result.action == PermissionAction.ALLOW and result.approved is None \
                     and not (result.rule and result.rule.pattern == target):
@@ -1152,7 +1152,7 @@ class PermissionManager:
             # An allow that only the question about the name holds back still comes before a later denial.
             with view.preview(), view._set_aside(by_name):
                 if all(view.check(t, agent).action == PermissionAction.ALLOW
-                       for t in (target, *patch_targets(tool_name, arguments))):
+                       for t in (target, *also)):
                     result = PermissionResult(action=named, target=target, reason=f"A rule asks about {tool_name}")
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
