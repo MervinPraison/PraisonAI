@@ -527,6 +527,14 @@ class MemoryMixin:
         """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""
         return bool(getattr(self, "_memory_read_only", False)) or self._is_ephemeral()
 
+    def _call_db(self, name, *args, **kwargs):
+        """Call a method of the db adapter from sync code; an ``async def`` one runs to its end."""
+        result = getattr(self._db, name)(*args, **kwargs)
+        if inspect.iscoroutine(result):
+            from ..utils.async_bridge import run_on_adapter_loop
+            result = run_on_adapter_loop(result)
+        return result
+
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
         if self._db is None or self._db_initialized:
@@ -537,7 +545,8 @@ class MemoryMixin:
                 return
             self._ensure_db_session_id()
             try:
-                history = self._db.on_agent_start(
+                history = self._call_db(
+                    "on_agent_start",
                     agent_name=self.name,
                     session_id=self._session_id,
                     user_id=self.user_id,
@@ -770,7 +779,7 @@ class MemoryMixin:
         kwargs = self._prepare_db_run(input_content)
         try:
             if hasattr(self._db, "on_run_start"):
-                self._db.on_run_start(**kwargs)
+                self._call_db("on_run_start", **kwargs)
         except Exception as exc:
             logger.warning(f"Failed to start run: {exc}")
 
@@ -807,7 +816,7 @@ class MemoryMixin:
             return
         try:
             if hasattr(self._db, "on_run_end"):
-                self._db.on_run_end(**kwargs)
+                self._call_db("on_run_end", **kwargs)
         except Exception as exc:
             logger.warning(f"Failed to end run: {exc}")
         finally:
@@ -869,7 +878,7 @@ class MemoryMixin:
         if self._db is not None:
             try:
                 if role == "user":
-                    self._db.on_user_message(self._session_id, content)
+                    self._call_db("on_user_message", self._session_id, content)
                 elif role == "assistant":
                     # Faithful transcript: carry any tool calls the assistant
                     # requested so a resumed DB session replays them, matching
@@ -877,19 +886,19 @@ class MemoryMixin:
                     # ``on_assistant_message`` fall back to the text-only
                     # ``on_agent_message`` so behaviour is unchanged for them.
                     if tool_calls and hasattr(self._db, "on_assistant_message"):
-                        self._db.on_assistant_message(
-                            self._session_id, content, tool_calls=tool_calls
+                        self._call_db(
+                            "on_assistant_message", self._session_id, content, tool_calls=tool_calls
                         )
                     else:
-                        self._db.on_agent_message(self._session_id, content)
+                        self._call_db("on_agent_message", self._session_id, content)
                 elif role == "tool":
                     # Persist the tool-result turn linked to its call id so the
                     # resumed message list interleaves results in order (#3089).
                     # Adapters without ``on_tool_message`` keep the prior
                     # behaviour of dropping the raw tool turn (text-only).
                     if hasattr(self._db, "on_tool_message"):
-                        self._db.on_tool_message(
-                            self._session_id, content, tool_call_id=tool_call_id
+                        self._call_db(
+                            "on_tool_message", self._session_id, content, tool_call_id=tool_call_id
                         )
             except Exception as e:
                 logger.warning(f"Failed to persist message to DB: {e}")
