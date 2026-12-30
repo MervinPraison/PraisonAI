@@ -71,6 +71,7 @@ def test_artifact_load_round_trips_and_stays_inside_the_store(tmp_path, monkeypa
 
     store = FileSystemArtifactStore(base_dir=str(tmp_path / "store"))
     ref = store.store({"k": 1}, ArtifactMetadata(agent_id="a", run_id="r"))
+    monkeypatch.setattr(artifact_tools._artifact_stores, "stores", {}, raising=False)
     artifact_tools.set_artifact_store(store)
     assert artifact_tools.artifact_load(ref.path) == {"k": 1}
 
