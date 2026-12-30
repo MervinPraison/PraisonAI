@@ -24,6 +24,15 @@ class _Collection:
         assert all(row is None or row for row in metadatas)
         self.rows.extend(zip(ids, documents, metadatas, embeddings))
 
+    def get(self, ids, where=None, include=None):
+        return {"ids": [row[0] for row in self.rows if row[0] in ids and (
+            where is None or all((row[2] or {}).get(key) == value for key, value in where.items())
+        )]}
+
+    def delete(self, ids, where=None):
+        matched = self.get(ids=ids, where=where)["ids"]
+        self.rows = [row for row in self.rows if row[0] not in matched]
+
     def query(self, query_embeddings, n_results, include=None):
         if self.rows and len(query_embeddings[0]) != len(self.rows[0][3]):
             raise ValueError("query dimension differs from collection")
@@ -301,3 +310,84 @@ def test_agent_memory_config_opens_configured_chroma(embedded_with, tmp_path):
     result, = memory.search_short_term("configured Agent text")
     assert result["text"] == "configured Agent text"
     assert embedded_with == [LARGE, LARGE]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_chroma_short_delete_entrypoints_remove_metadata_free_records(embedded_with, tmp_path, configured):
+    memory = _memory(tmp_path, model=LARGE if configured else SMALL, chroma_use_configured_embedder=configured)
+    first = memory.store_short_term("short term selected directly")
+    second = memory.store_short_term("short term selected with tier")
+    other = memory.store_long_term("unrelated long term")
+
+    assert memory.delete_short_term(first) is True
+    assert memory.delete_memory(second, memory_type="short_term") is True
+    assert memory.delete_short_term(first) is False
+    assert memory.delete_memory(second, memory_type="short_term") is False
+    assert [row["id"] for row in memory.search_short_term("anything")] == [other]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_chroma_short_delete_is_scoped_and_keeps_legacy_sqlite_cleanup(embedded_with, tmp_path, configured):
+    memory = _memory(
+        tmp_path, model=LARGE if configured else SMALL, chroma_use_configured_embedder=configured,
+        user_id="writer",
+    )
+    foreign = memory.store_short_term("other owner's Chroma row", metadata={"user_id": "other"})
+    own = memory.store_short_term("writer's Chroma row")
+    protocol = memory._sqlite_adapter.store_short_term("legacy protocol row", {"user_id": "writer"})
+    foreign_sqlite = memory._sqlite_adapter.store_short_term("other legacy row", {"user_id": "other"})
+    long_id = memory._sqlite_adapter.store_long_term("unrelated long row", {"user_id": "writer"})
+    conn = memory._get_stm_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS short_mem (id TEXT PRIMARY KEY, content TEXT, meta TEXT)")
+    conn.execute("INSERT INTO short_mem VALUES (?, ?, ?)", ("legacy", "legacy direct row", '{"user_id":"writer"}'))
+    conn.commit()
+
+    assert memory.delete_short_term(foreign) is False
+    assert memory.delete_memory(own, memory_type="short_term") is True
+    assert memory.delete_short_term(foreign_sqlite) is False
+    assert memory.delete_short_term("legacy") is True
+    assert memory.delete_memory(protocol, memory_type="short_term") is True
+    assert memory.delete_short_term(protocol) is False
+    assert memory.chroma_col.get(ids=[foreign], include=[])["ids"] == [foreign]
+    assert [row["id"] for row in memory._sqlite_adapter.search_short_term("")] == [foreign_sqlite]
+    assert [row["id"] for row in memory._sqlite_adapter.search_long_term("")] == [long_id]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_chroma_delete_fails_closed_on_lookup_error(embedded_with, tmp_path, configured, monkeypatch):
+    memory = _memory(tmp_path, model=LARGE if configured else SMALL, chroma_use_configured_embedder=configured)
+    conn = memory._get_stm_conn()
+    conn.execute("INSERT INTO short_mem VALUES (?, ?, ?, ?)", ("legacy", "legacy record", "{}", 0.0))
+    conn.commit()
+    with monkeypatch.context() as isolated:
+        isolated.setattr(memory.chroma_col, "get", Mock(side_effect=RuntimeError("Chroma unavailable")))
+        assert memory.delete_short_term("legacy") is False
+        assert conn.execute("SELECT id FROM short_mem").fetchall() == [("legacy",)]
+    assert memory.delete_short_term("legacy") is True
+    assert memory.delete_short_term("legacy") is False
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_legacy_reset_refreshes_shared_chroma_delete_handle(embedded_with, tmp_path, tier):
+    memory = _memory(tmp_path, model=SMALL)
+    invalidated = memory.chroma_col
+    memory.store_short_term("first collection")
+    getattr(memory, f"reset_{tier}_term")()
+
+    assert memory.chroma_col is memory.memory_adapter.collection
+    assert memory.chroma_col is not invalidated
+    new_id = memory.store_short_term("replacement collection")
+    assert memory.delete_short_term(new_id) is True
+    assert memory.search_short_term("replacement collection") == []
+
+
+
+def test_memory_reset_still_delegates_without_chroma_state():
+    from praisonaiagents.memory.memory import Memory
+
+    memory = Memory.__new__(Memory)
+    memory.memory_adapter = types.SimpleNamespace(reset_short_term=Mock(), reset_long_term=Mock())
+    memory.reset_short_term()
+    memory.reset_long_term()
+    memory.memory_adapter.reset_short_term.assert_called_once_with()
+    memory.memory_adapter.reset_long_term.assert_called_once_with()

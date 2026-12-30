@@ -16,7 +16,11 @@ from .core import MemoryCoreMixin
 # Protocol-driven imports (AGENTS.md compliant)
 from .protocols import MemoryProtocol
 from .adapters import get_memory_adapter, get_first_available_memory_adapter
-from .adapters.sqlite_adapter import SqliteMemoryAdapter, _register_ltm_search_functions
+from .adapters.sqlite_adapter import (
+    SqliteMemoryAdapter,
+    _metadata_user_id,
+    _register_ltm_search_functions,
+)
 from .adapters.factories import sanitize_chroma_metadata
 from ..llm.model_providers import default_auxiliary_model
 
@@ -1134,7 +1138,7 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_short_term"):
                 self.memory_adapter.reset_short_term()
-                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                if getattr(self, "use_rag", False) and hasattr(self.memory_adapter, "collection"):
                     self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
@@ -1536,7 +1540,7 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_long_term"):
                 self.memory_adapter.reset_long_term()
-                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                if getattr(self, "use_rag", False) and hasattr(self.memory_adapter, "collection"):
                     self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
@@ -1582,6 +1586,56 @@ class Memory(MemoryCoreMixin):
     #                       Selective Deletion Methods
     # -------------------------------------------------------------------------
     
+    def _delete_chroma_memory(self, memory_id: str, *, tier: str) -> bool:
+        """Delete from the shared Chroma collection, then look for old SQLite IDs."""
+        user_id = self._default_user_id
+        selection: Dict[str, Any] = {"ids": [memory_id]}
+        if user_id:
+            selection["where"] = {"user_id": user_id}
+
+        try:
+            ids = self.chroma_col.get(**selection, include=[])["ids"]
+        except Exception as exc:
+            self._log_verbose(f"Error looking up ChromaDB memory for deletion: {exc}", logging.ERROR)
+            return False
+        if ids:
+            try:
+                self.chroma_col.delete(**selection)
+                return True
+            except Exception as exc:
+                self._log_verbose(f"Error deleting from ChromaDB: {exc}", logging.ERROR)
+                return False
+
+        # The pre-adapter fallback used short_mem; older async and structured
+        # short-term writes could also have returned an ID from short_term_memory.
+        if tier == "short":
+            tables = (("short_mem", "meta"), ("short_term_memory", "metadata"))
+        else:
+            tables = (("long_mem", "meta"),)
+        try:
+            conn = self._get_stm_conn() if tier == "short" else self._get_ltm_conn()
+            with self._write_lock, conn:
+                available = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
+                if user_id:
+                    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                for table, metadata_column in tables:
+                    if table not in available:
+                        continue
+                    if user_id:
+                        cursor = conn.execute(
+                            f"DELETE FROM {table} WHERE id = ? AND memory_user_id({metadata_column}) = ?",
+                            (memory_id, str(user_id)),
+                        )
+                    else:
+                        cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
+                    if cursor.rowcount > 0:
+                        return True
+        except Exception as exc:
+            self._log_verbose(f"Error deleting legacy SQLite {tier}-term memory: {exc}", logging.ERROR)
+        return False
+
     def delete_short_term(self, memory_id: str) -> bool:
         """
         Delete a specific short-term memory by ID.
@@ -1599,6 +1653,9 @@ class Memory(MemoryCoreMixin):
         if (getattr(self, "memory_adapter", None)
                 and hasattr(self.memory_adapter, "delete_memory")):
             return self.memory_adapter.delete_memory(memory_id, tier="short")
+
+        if self.use_rag and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id, tier="short")
 
         deleted = False
         
@@ -1649,6 +1706,9 @@ class Memory(MemoryCoreMixin):
                 and hasattr(self.memory_adapter, "delete_memory")):
             return self.memory_adapter.delete_memory(memory_id, tier="long")
 
+        if self.use_rag and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id, tier="long")
+
         deleted = False
         
         # Delete from SQLite (with write lock for concurrency safety)
@@ -1663,15 +1723,6 @@ class Memory(MemoryCoreMixin):
                 conn.commit()
         except Exception as e:
             self._log_verbose(f"Error deleting from SQLite long-term: {e}", logging.ERROR)
-        
-        # Delete from ChromaDB if enabled
-        if self.use_rag and hasattr(self, "chroma_col"):
-            try:
-                # ChromaDB delete by ID
-                self.chroma_col.delete(ids=[memory_id])
-                deleted = True  # ChromaDB doesn't raise on non-existent ID
-            except Exception as e:
-                self._log_verbose(f"Error deleting from ChromaDB: {e}", logging.ERROR)
         
         # Delete from Mem0 if enabled
         if self.use_mem0 and hasattr(self, "mem0_client"):
