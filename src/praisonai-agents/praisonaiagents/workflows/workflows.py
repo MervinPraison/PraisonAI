@@ -1152,6 +1152,13 @@ _replay_step_span: "contextvars.ContextVar[Optional[dict]]" = contextvars.Contex
 )
 
 
+# A list while a manager still has to review a top-level pattern: its executor
+# leaves the arguments of its ``step_end`` there instead of emitting it.
+_replay_held_end: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "praisonai_replay_held_end", default=None
+)
+
+
 def _replay_step_begin(flow, step, name=None, pattern=None, index=None):
     """Emit ``step_start`` for a definition object; returns a span or None.
 
@@ -1238,19 +1245,26 @@ def _replay_pattern(pattern):
             if span is None:
                 return execute(self, step, *args, **kwargs)
             token = _replay_step_span.set(span)
+            held = _replay_held_end.get()
+            held_token = _replay_held_end.set(None)  # the patterns inside end as usual
             try:
                 result = execute(self, step, *args, **kwargs)
             except BaseException:
                 _replay_step_end(span, "failed")
                 raise
             finally:
+                _replay_held_end.reset(held_token)
                 _replay_step_span.reset(token)
             is_dict = isinstance(result, dict)
-            _replay_step_end(
+            end = (
                 span,
                 "failed" if is_dict and result.get("failed", result.get("stop")) else "completed",
                 result.get("output") if is_dict else None,
             )
+            if held is None:
+                _replay_step_end(*end)
+            else:
+                held.append(end)
             return result
         wrapper.__name__ = execute.__name__
         wrapper.__qualname__ = execute.__qualname__
@@ -2996,7 +3010,9 @@ class AgentFlow:
                 current_step=step_name,
                 variables=all_variables.copy(),
             )
-            # A pattern's executor emits its own replay events.
+            # A pattern's executor emits its own replay events, but holds back
+            # the last one until the manager has decided.
+            held_ends = []
             replay = None if is_pattern else _replay_step_begin(self, raw_steps[i], step_name, index=i)
             notify_hook("on_step_start", (step_name, context), (self, step, i))
 
@@ -3012,10 +3028,14 @@ class AgentFlow:
                 if is_pattern:
                     # As in the sequential loop: no earlier output is None, not
                     # the input, and a top-level pattern runs at depth 0.
-                    step_result_internal = self._execute_single_step_internal(
-                        step, previous_output if has_output else None, input, all_variables,
-                        model, verbose, i, stream, depth=-1,
-                    )
+                    held_token = _replay_held_end.set(held_ends)
+                    try:
+                        step_result_internal = self._execute_single_step_internal(
+                            step, previous_output if has_output else None, input, all_variables,
+                            model, verbose, i, stream, depth=-1,
+                        )
+                    finally:
+                        _replay_held_end.reset(held_token)
                 else:
                     step_result_internal = self._execute_single_step_internal(
                         step, previous_output, input, all_variables, model, verbose, i, stream,
@@ -3235,6 +3255,8 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                     if status == "completed":
                         status = replay.get("status", status)
                     _replay_step_end(replay, status, output, replay.get("variables"))
+                for span, status, pattern_output in held_ends:
+                    _replay_step_end(span, "failed" if terminal_status == "failed" else status, pattern_output)
         
         if _stopped():
             self.status, failure_reason = "cancelled", failure_reason or "workflow cancelled"

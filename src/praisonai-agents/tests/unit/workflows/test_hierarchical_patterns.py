@@ -184,3 +184,22 @@ def test_a_pattern_is_never_turned_into_a_prompt(agent):
     with pytest.raises(TypeError, match="Parallel runs other steps"):
         flow._normalize_single_step(parallel([agent("p")]), 0)
     assert flow._normalize_single_step("Write a poem", 0).action == "Write a poem"
+
+
+@pytest.mark.parametrize("verdict, status", [
+    (APPROVE, "completed"), ('{"approved": false, "reason": "no"}', "failed"), (RuntimeError("down"), "failed")])
+@pytest.mark.parametrize("kind", PATTERNS)
+def test_the_trace_of_a_pattern_has_the_verdict_of_the_manager(kind, verdict, status, agent, manager):
+    from praisonaiagents.trace.context_events import ContextListSink, ContextTraceEmitter, trace_context
+
+    manager.side_effect = [verdict]
+    sink = ContextListSink()
+    with trace_context(ContextTraceEmitter(sink=sink, session_id="s", enabled=True)):
+        assert run([PATTERNS[kind][0](agent)])["status"] == status
+
+    events = [(e.event_type.value, e.data) for e in sink.get_events() if e.event_type.value.startswith("step_")]
+    started = [data["name"] for name, data in events if name == "step_start"]
+    ended = [(data["name"], data["status"]) for name, data in events if name == "step_end"]
+    assert sorted(started) == sorted(name for name, _ in ended)  # one end for each start
+    assert ended[-1] == (started[0], status)  # the pattern starts first and ends last
+    assert {s for _, s in ended[:-1]} == {"completed"}  # the steps inside it did run
