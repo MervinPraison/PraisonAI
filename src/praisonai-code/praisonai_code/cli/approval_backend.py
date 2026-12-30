@@ -537,7 +537,9 @@ class InteractiveCLIApprovalBackend:
         stored = first.rule is None and first.approved is not None or first.rule is not None and any(
             r is first.rule for r in manager._rules if r.id not in manager._declared_ids)
         bounded = copy.copy(manager)
-        bounded.workspace_root = os.path.realpath(self.project_dir)
+        workspace = request.context.get("workspace") if isinstance(request.context, dict) else None
+        started = {"workspace": workspace} if workspace else {}  # not known to an older core
+        bounded.workspace_root = os.path.realpath(workspace or self.project_dir)
 
         def covered(result: PermissionResult) -> PermissionResult:
             """An allow, unless it leaves a question about a command or a file open."""
@@ -562,7 +564,7 @@ class InteractiveCLIApprovalBackend:
                     stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
                 return result
             # An answer that was saved for a command also covers the paths in it.
-            return bounded.uncovered(name, shell.partition(":")[2], args, agent, paths=not stored) or result
+            return bounded.uncovered(name, shell.partition(":")[2], args, agent, paths=not stored, **started) or result
 
         if not first.needs_approval if first.rule is None else not (
                 first.rule.matches(target) or allowed and first.rule.matches(name)):
@@ -581,7 +583,7 @@ class InteractiveCLIApprovalBackend:
             return covered(first)  # a saved answer, or a rule on ``<tool>:<first argument>``
 
         # For a read, the rules on its paths count and not those on its name.
-        result = (bounded.check_call(name, target, agent, request.arguments) if read_tool_paths(name) is None
+        result = (bounded.check_call(name, target, agent, request.arguments, **started) if read_tool_paths(name) is None
                   else (manager if allowed else bounded).check(target, agent_name=agent))
         if allowed:
             if result.rule is None and not first.rule.matches(target) and manager.resolve_tool_action(

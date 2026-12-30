@@ -1009,6 +1009,29 @@ def test_an_allow_of_the_user_does_not_replace_a_file_rule_of_an_agent_for_other
         assert (not denied and _decide(agent, ("lookup", {"q": "x"}), False)) is approve
 
 
+@pytest.mark.parametrize("action", ["ask", "deny"])
+@pytest.mark.parametrize("built_with_it", [True, False])
+@pytest.mark.parametrize("pattern, call", [("lookup", ("lookup", {"q": "x"})), ("execute_command:*", STATUS)])
+def test_the_rule_of_a_file_is_back_when_serving_starts_later(no_answer, action, built_with_it, pattern, call):
+    set_user_permissions({pattern: "allow"})
+    rules = {"permissions": {pattern: action}}
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(**rules) if built_with_it else None)
+    attach_file_permissions(agent, {}, rules)
+    assert _outcome(agent, call) is None
+    let_user_rules_approve(False)
+    for one in (agent, agent.clone_for_channel()):
+        assert _outcome(one, call) == action
+
+
+def test_what_the_user_exempts_from_a_file_rule_ends_when_serving_starts_later():
+    set_user_permissions({"bash:git *": "allow", "bash:*": "deny"})
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {"permissions": {"bash:*": "deny"}}, {})
+    assert _outcome(agent, STATUS) is None
+    let_user_rules_approve(False)
+    assert _outcome(agent, STATUS) == "deny"
+
+
 def test_agents_launched_over_http_are_for_others(monkeypatch):
     from praisonaiagents.agent.server_registry import _AgentServerRegistry
     from praisonaiagents.permissions.user_rules import user_rules_approve

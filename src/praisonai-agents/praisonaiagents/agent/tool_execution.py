@@ -256,6 +256,12 @@ def _reported_by_tool(agent, function_name, attribute):
     return None
 
 
+def _command_workspace(agent, function_name):
+    """The folder in which the tool that a call runs starts its commands, ``None`` for the current one."""
+    folder = _reported_by_tool(agent, function_name, "command_folder")
+    return folder() if callable(folder) else None
+
+
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
 # tool's health, so they are never retried and never count toward the per-tool
@@ -3375,6 +3381,8 @@ class ToolExecutionMixin:
                 context = {"diff": diff_preview} if diff_preview else {}
                 if manager_forces_approval and inherited is not None:
                     context["ask_rule"] = True  # the backend does not know this rule
+                if workspace := _command_workspace(self, tool_name):
+                    context["workspace"] = workspace  # where the command starts
                 request = ApprovalRequest(
                     tool_name=tool_name,
                     arguments=self._in_declared_order(tool_name, tool_args),
@@ -3682,7 +3690,9 @@ class ToolExecutionMixin:
             with manager._lock:
                 everything = copy.copy(manager)
                 everything._approvals = list(manager._approvals)
-                return all(rules.check_call(tool_name, target, agent, tool_args).action == PermissionAction.ALLOW
+                workspace = _command_workspace(self, tool_name)
+                return all(rules.check_call(
+                    tool_name, target, agent, tool_args, workspace).action == PermissionAction.ALLOW
                            for rules in (manager.user_rules_only(), everything))
         except Exception as e:  # noqa: BLE001
             logger.warning("Permission check failed for %s, asking for approval: %s", tool_name, e)
