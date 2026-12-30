@@ -24,6 +24,9 @@ from praisonai_code.llm.env import (
 #: Exported saved keys that do not belong to the server that the project's ``.env`` names for all providers.
 _other_server_keys: set = set()
 
+# Variables whose stored credential gave no usable token to the last run that asked.
+_refused_vars: set = set()
+
 
 def _project_address(credential, shared: tuple = ()) -> Optional[str]:
     """Return the variable of a project's ``.env`` that names another server for *credential*.
@@ -140,10 +143,25 @@ def _credentials_to_inject(store):
             yield env_var, provider, credential
 
 
+def _can_give_a_token(credential) -> bool:
+    if not credential.is_oauth():
+        return bool(credential.api_key)
+    if credential.is_expired():
+        return bool(credential.refresh_token and credential.token_url)
+    return bool(credential.access_token or credential.api_key)
+
+
 def stored_credential_vars() -> frozenset:
-    """Names of the variables that a run would fill from the stored credentials. Sets nothing."""
+    """Names of the variables that a run would fill from the stored credentials. Sets nothing.
+
+    A login that has expired and cannot be renewed is left out, and so is one
+    that a run in this process already failed to renew.
+    """
     try:
-        return frozenset(var for var, _provider, _credential in _credentials_to_inject(CredentialStore()))
+        return frozenset(
+            var for var, _provider, credential in _credentials_to_inject(CredentialStore())
+            if var not in _refused_vars and _can_give_a_token(credential)
+        )
     except Exception:
         return frozenset()
 
@@ -161,6 +179,7 @@ def inject_credentials_into_env() -> bool:
                 token = store.get_valid_token(provider)
             else:
                 token = credential.api_key
+            (_refused_vars.discard if token else _refused_vars.add)(env_var)
             if token:
                 os.environ[env_var] = token
                 injected = True

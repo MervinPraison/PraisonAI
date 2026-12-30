@@ -28,6 +28,9 @@ def clean(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PRAISONAI_AUTH_CONTENT", "{}")
     monkeypatch.setattr(Agent, "_default_model_checked", False)
+    # An earlier test may have read the environment into the shared configuration.
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    monkeypatch.setattr("praisonai_code.llm.credentials._refused_vars", set())
     monkeypatch.chdir(tmp_path)
     return monkeypatch
 
@@ -97,6 +100,22 @@ def test_dry_run_counts_a_key_saved_by_auth_login(clean, provider):
 
     assert [preview["value"]] == sent == [PROVIDER_ENV_CATALOGUE[provider][1]]
     assert preview["source"].removeprefix("provider:") in variables
+
+
+@pytest.mark.parametrize("renewable", [False, True])
+def test_an_expired_login_does_not_hide_a_key_that_works(clean, renewable):
+    from praisonai_code.cli.configuration.credentials import CredentialStore
+
+    clean.setattr(CredentialStore, "_refresh_oauth_token", lambda self, credential: None)
+    login = {"auth_method": "oauth", "api_key": "old", "access_token": "old", "expires_at": 1}
+    if renewable:  # only the run finds out that the server refuses
+        login.update(refresh_token="r", token_url="https://auth.invalid/token")
+    clean.setenv("PRAISONAI_AUTH_CONTENT", json.dumps({"anthropic": login}))
+    clean.setenv("GEMINI_API_KEY", "test-key")
+    sent = []
+    clean.setattr(run_cmd, "_run_prompt", lambda *a, **k: sent.append(k["model"]))
+    CliRunner().invoke(run_cmd.app, ["hi"])
+    assert sent == [PROVIDER_ENV_CATALOGUE["gemini"][1]]
 
 
 @pytest.mark.parametrize("installed, chosen", [
