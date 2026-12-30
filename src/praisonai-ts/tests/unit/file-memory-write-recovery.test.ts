@@ -227,4 +227,29 @@ describe('FileMemory write recovery', () => {
     expect(await contents(memory)).toEqual(['not awaited']);
     await adding;
   });
+
+  test('a read right after update() sees the new text', async () => {
+    const memory = new FileMemory({ filePath: path.join(tempDir, 'memory.jsonl') });
+    const { id } = await memory.add('old', 'user');
+    const updating = memory.update(id, 'new');
+    expect((await memory.get(id))?.content).toBe('new');
+    await updating;
+  });
+
+  test('a slow embedding does not undo a later update()', async () => {
+    const filePath = path.join(tempDir, 'memory.jsonl');
+    let finish!: () => void;
+    const slow = new Promise<void>(resolve => { finish = resolve; });
+    const embed = async (text: string) => { if (text === 'first') await slow; return [1]; };
+    const memory = new FileMemory({ filePath, embeddingProvider: { embed, embedBatch: async () => [] } });
+    const { id } = await memory.add('old', 'user');
+
+    const updates = [memory.update(id, 'first'), memory.update(id, 'second')];
+    const read = memory.get(id);
+    await new Promise(resolve => setImmediate(resolve));
+    finish();
+    await Promise.all(updates);
+    expect((await read)?.content).toBe('second');
+    expect((await new FileMemory({ filePath }).get(id))?.content).toBe('second');
+  });
 });

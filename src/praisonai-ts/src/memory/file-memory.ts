@@ -37,6 +37,8 @@ export class FileMemory {
   private folderMade: boolean = false;
   /** How often clear() or fromJSON() has replaced all entries. */
   private replaced: number = 0;
+  /** The last update() of each entry whose embedding is being made or saved. */
+  private updating: Map<string, Promise<unknown>> = new Map();
 
   constructor(config: FileMemoryConfig) {
     this.filePath = config.filePath;
@@ -317,6 +319,7 @@ export class FileMemory {
   /** For reading: loaded, and with every write that was asked for before. */
   private async settled(): Promise<void> {
     await this.initialize();
+    if (this.updating.size) await Promise.allSettled([...this.updating.values()]);
     await this.writeQueue;
   }
 
@@ -360,10 +363,8 @@ export class FileMemory {
     if (!known || known.deleted) return null;
     const { replaced } = this;
     const timestamp = Date.now();
-    // Made before the turn, so that a slow request does not hold up other writes.
-    const embedding = await this.embeddingProvider?.embed(content);
 
-    return this.inTurn(async () => {
+    const save = (embedding?: number[]) => this.inTurn(async () => {
       // Other writes came first. An entry that the default limit has hidden is
       // still in the file and is changed there; one that is deleted stays deleted.
       const existing = this.entries.get(id) ?? (replaced === this.replaced ? known : undefined);
@@ -379,6 +380,25 @@ export class FileMemory {
       this.versions.get(id)!.push({ ...existing });
       return Object.assign(existing, changed);
     });
+
+    const provider = this.embeddingProvider;
+    if (!provider) return save();
+
+    // Embedded outside the queue, so that a slow request does not hold up other
+    // writes. Updates of one entry are still saved in the order they were asked for.
+    const embedding = (async () => provider.embed(content))();
+    embedding.catch(() => {}); // Reported below, also when an earlier update is still running
+    const earlier = this.updating.get(id);
+    const saved = (async () => {
+      await earlier?.catch(() => {});
+      return save(await embedding);
+    })();
+    this.updating.set(id, saved);
+    try {
+      return await saved;
+    } finally {
+      if (this.updating.get(id) === saved) this.updating.delete(id);
+    }
   }
 
   /**
