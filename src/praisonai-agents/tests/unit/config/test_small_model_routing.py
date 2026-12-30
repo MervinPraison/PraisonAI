@@ -39,53 +39,26 @@ def _patch_small_model(monkeypatch, small_model):
 
 
 class TestSummarizeFnRouting:
-    def test_uses_small_model_when_configured(self, monkeypatch):
-        _patch_small_model(monkeypatch, "cheap-model")
-        agent = Agent(instructions="test", llm="primary-model")
-
-        captured = {}
-        fake_client = MagicMock()
-
-        def _create(model, **kwargs):
-            captured["model"] = model
-            resp = MagicMock()
-            resp.choices[0].message.content = "summary"
-            return resp
-
-        fake_client.chat.completions.create.side_effect = _create
+    @pytest.mark.parametrize(
+        ("small_model", "expected_model"),
+        [("cheap-model", "cheap-model"), (None, "primary-model")],
+        ids=["configured-auxiliary", "primary-fallback"],
+    )
+    def test_summarizer_routes_to_expected_model(self, monkeypatch, small_model, expected_model):
+        _patch_small_model(monkeypatch, small_model)
+        agent = Agent(instructions="test", model="primary-model")
+        client = MagicMock(spec=OpenAIClient)
+        client.create_completion.return_value.choices[0].message.content = "summary"
 
         with patch(
             "praisonaiagents.agent.agent._get_llm_functions",
-            return_value={"get_openai_client": lambda *a, **k: fake_client},
+            return_value={"get_openai_client": MagicMock(return_value=client)},
         ):
-            fn = agent._create_llm_summarize_fn()
-            fn([{"role": "user", "content": "hello"}])
+            summarize = agent._create_llm_summarize_fn()
+            assert summarize([{"role": "user", "content": "hello"}]) == "summary"
 
-        assert captured["model"] == "cheap-model"
-
-    def test_falls_back_to_primary_when_unset(self, monkeypatch):
-        _patch_small_model(monkeypatch, None)
-        agent = Agent(instructions="test", llm="primary-model")
-
-        captured = {}
-        fake_client = MagicMock()
-
-        def _create(model, **kwargs):
-            captured["model"] = model
-            resp = MagicMock()
-            resp.choices[0].message.content = "summary"
-            return resp
-
-        fake_client.chat.completions.create.side_effect = _create
-
-        with patch(
-            "praisonaiagents.agent.agent._get_llm_functions",
-            return_value={"get_openai_client": lambda *a, **k: fake_client},
-        ):
-            fn = agent._create_llm_summarize_fn()
-            fn([{"role": "user", "content": "hello"}])
-
-        assert captured["model"] == "primary-model"
+        client.create_completion.assert_called_once()
+        assert client.create_completion.call_args.kwargs["model"] == expected_model
 
 
 def _models_judging(agent, guardrail_fn, base_url="http://compatible.example/v1", api="chat"):

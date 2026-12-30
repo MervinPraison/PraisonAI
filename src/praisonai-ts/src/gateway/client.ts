@@ -321,6 +321,16 @@ export class GatewayClient {
   private onFrame(frame: Record<string, any>): void {
     if (frame.type === 'ping') this.write({ type: 'pong' });
     const event = frame.type === 'replay' ? { type: frame.event.type, ...(frame.event.type === 'response' ? frame.event.data : frame.event) } : frame;
+    if (event.type === 'snapshot') {
+      const state = event.state && typeof event.state === 'object' ? event.state : undefined;
+      const snapshotCursor = state ? (state.event_cursor ?? state.cursor) : (event.cursor ?? event.data?.cursor);
+      const matchesSession = !state?.session_id || !this.sessionId || state.session_id === this.sessionId;
+      if (matchesSession && Number.isInteger(snapshotCursor) && snapshotCursor >= 0) {
+        this.cursor = snapshotCursor;
+      }
+      this.options.onFrame?.(event);
+      return;
+    }
     const cursor = event.cursor ?? event.data?.cursor;
     if (Number.isInteger(cursor)) {
       if (cursor <= this.cursor) return;

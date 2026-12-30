@@ -779,11 +779,21 @@ class Task:
                         # For standard model strings
                         llm_model = self.agent.llm
 
-                metrics = self.memory.calculate_quality_metrics(
-                    task_output.raw,
-                    self.expected_output,
-                    llm=llm_model
-                )
+                from ..memory.memory import Memory
+
+                calculate_quality = self.memory.calculate_quality_metrics
+                # The built-in evaluator makes a synchronous LLM request and
+                # does not access a memory adapter. Keep custom evaluators and
+                # adapter operations on the caller's thread.
+                if (
+                    type(self.memory) is Memory
+                    and getattr(calculate_quality, "__func__", None) is Memory.calculate_quality_metrics
+                ):
+                    metrics = await asyncio.to_thread(
+                        calculate_quality, task_output.raw, self.expected_output, llm=llm_model
+                    )
+                else:
+                    metrics = calculate_quality(task_output.raw, self.expected_output, llm=llm_model)
                 logger.info(f"Task {self.id}: Quality metrics calculated: {metrics}")
 
                 quality_score = metrics.get("accuracy", 0.0)

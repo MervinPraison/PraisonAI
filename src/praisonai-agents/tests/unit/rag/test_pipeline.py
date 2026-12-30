@@ -1,5 +1,6 @@
 """Tests for RAG pipeline."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -90,6 +91,37 @@ class TestDefaultCitationFormatter:
 
 class TestRAGPipeline:
     """Tests for RAG pipeline class."""
+
+    @pytest.mark.parametrize("formatter_kind", ["default", "instance", "overridden_default"])
+    def test_retrieve_tracks_spans_only_for_default_citation_order(self, formatter_kind):
+        from praisonaiagents.rag.models import Citation
+        from praisonaiagents.rag.pipeline import DefaultCitationFormatter, RAG
+
+        def reverse(results):
+            return [
+                Citation(id=str(i + 1), source=f"s{i}", text=results[i]["text"])
+                for i in reversed(range(len(results)))
+            ]
+
+        formatter = DefaultCitationFormatter()
+        if formatter_kind == "instance":
+            formatter = SimpleNamespace(format=reverse)
+        elif formatter_kind == "overridden_default":
+            formatter.format = reverse
+        knowledge = MagicMock()
+        knowledge.search.return_value = [
+            {"text": "A", "metadata": {"filename": "a"}, "score": 1.0},
+            {"text": "B", "metadata": {"filename": "b"}, "score": 1.0},
+        ]
+        pack = RAG(knowledge=knowledge, citation_formatter=formatter).retrieve("q")
+
+        if formatter_kind == "default":
+            assert [pack.context[start:end] for start, end in pack.metadata["chunk_spans"]] == [
+                "A", "B"
+            ]
+        else:
+            assert [citation.source for citation in pack.citations] == ["s1", "s0"]
+            assert "chunk_spans" not in pack.metadata
     
     def test_rag_init_defaults(self):
         """Test RAG initialization with defaults."""
@@ -589,3 +621,83 @@ class TestRAGImports:
         assert RAGConfig is not None
         assert RAGResult is not None
         assert Citation is not None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generation_failure_flag_distinguishes_identical_answers(asynchronous):
+    import asyncio
+    from praisonaiagents.rag.pipeline import RAG
+
+    knowledge, llm = MagicMock(), MagicMock()
+    knowledge.search.return_value = [{"text": "evidence", "score": 0.9, "metadata": {"filename": "a.txt"}}]
+    rag = RAG(knowledge=knowledge, llm=llm)
+    llm.get_response.side_effect = [RuntimeError("offline"), "Error generating response: offline"]
+
+    def ask():
+        return asyncio.run(rag.aquery("q")) if asynchronous else rag.query("q")
+
+    failed, recovered = ask(), ask()
+    assert failed.answer == recovered.answer == "Error generating response: offline"
+    assert failed.metadata["generation_failed"] is True
+    assert recovered.metadata["generation_failed"] is False
+    assert failed.citations and recovered.citations
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("interface", ["get_response", "chat", "generate", "callable", None])
+def test_generation_status_detects_missing_answers_and_preserves_empty_text(asynchronous, interface):
+    import asyncio
+    from types import SimpleNamespace
+    from praisonaiagents.rag.pipeline import RAG
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "evidence", "score": 0.9, "metadata": {"filename": "a.txt"}}]
+    respond = MagicMock(spec_set=lambda: None, side_effect=[None, ""])
+    llm = respond if interface == "callable" else SimpleNamespace()
+    if interface not in ("callable", None):
+        setattr(llm, interface, respond)
+    rag = RAG(knowledge=knowledge, llm=llm)
+
+    def ask():
+        return asyncio.run(rag.aquery("q")) if asynchronous else rag.query("q")
+
+    failed = ask()
+    assert failed.metadata["generation_failed"] is True
+    assert failed.citations
+    if interface is None:
+        assert failed.answer == str(llm)
+        respond.assert_not_called()
+    else:
+        assert failed.answer == ("None" if interface in ("chat", "get_response") else None)
+        empty = ask()
+        assert empty.metadata["generation_failed"] is False
+        assert empty.answer == ""
+        assert empty.citations
+
+
+def test_retrieve_keeps_identical_passages_from_different_filenames():
+    from praisonaiagents.knowledge.models import SearchResultItem
+    from praisonaiagents.rag.pipeline import RAG
+
+    store = MagicMock()
+    store.search.return_value = [
+        SearchResultItem(text="Net 30", filename="a.pdf", score=1.0),
+        {"text": "Net 30", "metadata": {"filename": "b.pdf"}, "score": 0.9},
+        {"text": "Net 30", "filename": "a.pdf", "score": 0.8},
+    ]
+    pack = RAG(knowledge=store).retrieve("payment terms", top_k=3)
+
+    assert [c.source for c in pack.citations] == ["a.pdf", "b.pdf"]
+    assert [pack.context[a:b] for a, b in pack.metadata["chunk_spans"]] == ["Net 30", "Net 30"]
+
+
+def test_retrieve_prefers_source_path_over_shared_basename():
+    from praisonaiagents.rag.pipeline import RAG
+
+    store = MagicMock()
+    store.search.return_value = [
+        {"text": "Net 30", "filename": "terms.pdf", "source": path, "score": 1.0}
+        for path in ("a/terms.pdf", "b/terms.pdf", "a/terms.pdf")
+    ]
+    pack = RAG(knowledge=store).retrieve("payment terms", top_k=3)
+    assert len(pack.citations) == 2

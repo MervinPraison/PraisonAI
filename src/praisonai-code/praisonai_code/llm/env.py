@@ -249,14 +249,15 @@ def resolve_llm_endpoint(
     default_base: str = _DEFAULT_BASE,
     fallback_lookup: Optional[Callable[[str], Optional[dict]]] = None,
     resolved_config: Optional["ResolvedConfig"] = None,
-    validate_model: bool = False
+    validate_model: bool = False,
+    model_override: Optional[str] = None,
 ) -> LLMEndpoint:
-    """Resolve LLM endpoint configuration from environment variables and config."""
-    env_model = _first_set(*_MODEL_VARS)
+    """Resolve an endpoint for an explicitly supplied model or the configured model."""
+    explicit_model = model_override or _first_set(*_MODEL_VARS)
 
     explicit_or_config_model = False
-    if env_model:
-        model = env_model
+    if explicit_model:
+        model = explicit_model
         explicit_or_config_model = True
     elif resolved_config and resolved_config.agent.model:
         model = resolved_config.agent.model
@@ -297,7 +298,7 @@ def resolve_llm_endpoint(
                 cred = fallback_lookup(provider)
                 if cred and cred.get("api_key"):
                     api_key = cred["api_key"]
-                    fallback_model = cred.get("model")
+                    fallback_model = None if model_override else cred.get("model")
                     fallback_base = cred.get("base_url")
                     if validate_model and fallback_model and catalogue:
                         try:

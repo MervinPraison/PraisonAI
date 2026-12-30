@@ -61,6 +61,22 @@ BOTH = {"lead": "tg_lead", "writer": "tg_writer"}
 COMBINED = "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
+def test_channel_clone_keeps_voices_and_isolates_mutable_room_state():
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    clone = room.clone_for_channel()
+
+    assert clone.config == room.config
+    assert clone.config.roster is not room.config.roster
+    assert clone.voices == room.voices and clone.voices is not room.voices
+    assert clone.agents["lead"] is not room.agents["lead"]
+    assert clone.routing == room.routing
+    assert asyncio.run(_run(clone)) == (COMBINED, True)
+    assert [channel for channel, *_ in sent] == ["tg_lead", "tg_writer"]
+    assert room.agents["lead"].calls == 0
+    assert room.chat_history == []
+
+
 def test_each_member_posts_through_its_own_bot_in_order():
     sent = []
     room = _room(BOTH, _sender(sent))

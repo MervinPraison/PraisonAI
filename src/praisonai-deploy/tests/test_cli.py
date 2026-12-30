@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch, MagicMock
 import tempfile
 import os
 
+import pytest
+
 
 @patch('praisonai_deploy.Deploy')
 def test_deploy_command_api(mock_deploy_class):
@@ -320,6 +322,142 @@ def test_build_deploy_config_from_args_merges_docker_yaml():
         os.unlink(yaml_path)
 
 
+@pytest.mark.parametrize("command, section, typo", [
+    (["run", "--type", "docker"], "type: docker\n  docker: {image_name: shop, tagg: v3}", "tagg"),
+    (["run", "--type", "cloud", "--provider", "azure"],
+     "type: cloud\n  cloud: {provider: azure, region: westeurope, service_name: shop, max_instance: 2}",
+     "max_instance"),
+    (["docker"], "type: docker\n  dockerr: {image_name: shop}", "dockerr"),
+])
+def test_a_typo_in_the_deploy_section_stops_the_deploy(tmp_path, capsys, command, section, typo):
+    """With --type the section was ignored after a typo, and defaults were deployed."""
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"deploy:\n  {section}\n", encoding="utf-8")
+    with patch("praisonai_deploy.Deploy.deploy") as deploy:
+        code = handle_deploy_command([*command, "--file", str(path), "--json"])
+    deploy.assert_not_called()
+    assert code == 1
+    assert typo in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["docker"], ["validate"]])
+@pytest.mark.parametrize("docker, shown", [
+    ('{image_name: "[/shop]"}', "[/shop]"),  # looks like a closing tag of rich
+    ("{tag: 1.2}", "input_value=1.2"),       # a number without quotes is no text
+])
+def test_the_text_of_the_file_check_is_shown_as_it_is(tmp_path, capsys, command, docker, shown):
+    """An error with brackets ended in a MarkupError, or lost the text in brackets."""
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"deploy: {{type: docker, docker: {docker}}}\n", encoding="utf-8")
+    assert handle_deploy_command([*command, "--file", str(path)]) == 1
+    assert shown in capsys.readouterr().out.replace("\n", "")
+
+
+def test_incomplete_cloud_section_is_not_deployed_with_launch_only_defaults(tmp_path, capsys):
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("deploy: {type: cloud, cloud: {service_name: shop, image: shop:v3}}\n", encoding="utf-8")
+
+    with patch("praisonai_deploy.Deploy.deploy") as deploy:
+        code = handle_deploy_command(["fly", "--region", "ams", "--file", str(path), "--json"])
+
+    deploy.assert_not_called()
+    assert code == 1
+    assert "Cloud provider is required" in capsys.readouterr().out
+
+
+def test_cloud_config_can_be_reloaded_for_deploy_status_and_destroy(tmp_path):
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult, DeployStatus, DestroyResult, ServiceState
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        "deploy: {type: cloud, cloud: {provider: fly, region: ams, service_name: shop, image: 'shop:v3'}}\n",
+        encoding="utf-8",
+    )
+
+    deployed = DeployResult(success=True, message="Deployed")
+    running = DeployStatus(state=ServiceState.RUNNING)
+    destroyed = DestroyResult(success=True, message="Destroyed")
+    with (
+        patch.object(Deploy, "deploy", autospec=True, return_value=deployed) as run,
+        patch.object(Deploy, "status", autospec=True, return_value=running) as status,
+        patch.object(Deploy, "destroy", autospec=True, return_value=destroyed) as destroy,
+    ):
+        for command in (["fly"], ["status"], ["destroy", "--yes"]):
+            assert handle_deploy_command([*command, "--file", str(path), "--json"]) == 0
+
+    assert run.call_args.args[0].config == status.call_args.args[0].config == destroy.call_args.args[0].config
+    assert destroy.call_args.kwargs["force"] is False
+
+
+
+@pytest.mark.parametrize("command", ["plan", "status", "destroy"])
+@pytest.mark.parametrize("flag, value", [("--provider", "fly"), ("-r", "lhr"),
+                                         ("--project", "other"), ("--service-name", "other")])
+def test_management_rejects_launch_target_flags_before_dispatch(capsys, command, flag, value):
+    from praisonai_deploy.cli.features.deploy import DeployHandler, handle_deploy_command
+
+    with patch.object(DeployHandler, f"handle_{command}") as manage:
+        assert handle_deploy_command([command, flag, value]) == 1
+
+    manage.assert_not_called()
+    assert f"{command} uses the target from --file" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("front_door", ["handler", "typer"])
+@pytest.mark.parametrize("provider, yaml_region, launch_region", [
+    ("fly", "ams", "lhr"), ("aws", "us-east-1", "us-west-2"),
+])
+def test_launch_reports_overridden_target_and_management_uses_yaml(
+    tmp_path, capsys, front_door, provider, yaml_region, launch_region,
+):
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.commands.deploy import app
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult, DeployStatus, DestroyResult, ServiceState
+    from typer.testing import CliRunner
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        f"deploy: {{type: cloud, cloud: {{provider: {provider}, region: {yaml_region}, "
+        "service_name: shop, image: 'shop:v3'}}\n", encoding="utf-8",
+    )
+
+    def invoke(command):
+        if front_door == "typer":
+            result = CliRunner().invoke(app, command)
+            return result.exit_code, result.output
+        code = handle_deploy_command(command)
+        return code, capsys.readouterr().out
+
+    with (
+        patch.object(Deploy, "deploy", autospec=True,
+                     return_value=DeployResult(success=True, message="Deployed")) as run,
+        patch.object(Deploy, "status", autospec=True,
+                     return_value=DeployStatus(state=ServiceState.RUNNING)) as status,
+        patch.object(Deploy, "destroy", autospec=True,
+                     return_value=DestroyResult(success=True, message="Destroyed")) as destroy,
+    ):
+        code, output = invoke([provider, str(path), "--region", launch_region])
+        assert code == 0
+        assert f"Configured target: {provider}/{launch_region}/shop" in output
+        for manage in (["status"], ["destroy", "--yes"]):
+            assert invoke([*manage, "--file", str(path), "--json"])[0] == 0
+        assert invoke(["status", "--file", str(path), "--region", launch_region])[0] != 0
+
+    assert run.call_args.args[0].config.cloud.region == launch_region
+    assert status.call_args.args[0].config.cloud.region == yaml_region
+    assert destroy.call_args.args[0].config.cloud.region == yaml_region
+    assert status.call_count == 1
+
+
 def test_build_deploy_config_from_args_api_yaml_wins_when_cli_unset():
     """API shortcut must honor deploy.api YAML when CLI flags are unset (None)."""
     from types import SimpleNamespace
@@ -494,3 +632,23 @@ def test_handle_deploy_command_fly_provider():
         assert args.type == "cloud"
         assert args.provider == "fly"
         assert args.region == "lhr"
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_deploy_launch_json_output_contains_only_result(tmp_path, capsys, success):
+    import json
+    from praisonai_deploy import Deploy
+    from praisonai_deploy.cli.features.deploy import handle_deploy_command
+    from praisonai_deploy.models import DeployResult
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("deploy: {type: docker, docker: {}}\n", encoding="utf-8")
+    def deploy(*args, **kwargs):
+        print("[docker] Building image")
+        return DeployResult(success=success, message="Done")
+
+    with patch.object(Deploy, "deploy", side_effect=deploy):
+        handle_deploy_command(["run", "--file", str(path), "--json"])
+    output = capsys.readouterr()
+    assert json.loads(output.out)["success"] is success
+    assert "[docker] Building image" in output.err

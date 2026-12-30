@@ -147,7 +147,10 @@ raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
 def _raise_if_failed(turns, agent, reply):
     """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
     reply = _raise_if_cut(turns, agent, reply)
-    reason = getattr(reply, "completion_reason", None)  # an autonomous run says so in its result
+    from .autonomy import AutonomyResult
+
+    # An adapter may use completion_reason for its own application data.
+    reason = reply.completion_reason if isinstance(reply, AutonomyResult) else None
     if reason in ("timeout", "interrupted"):
         raise InterruptedError(reply.output)
     if reason == "error":
@@ -170,7 +173,8 @@ def _chat_or_raise(agent, *args, _method="chat", **kwargs):
 async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
     """Async twin of :func:`_chat_or_raise`."""
     with _record_turns() as turns:
-        return _raise_if_failed(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+        method = getattr(agent, _method) if isinstance(_method, str) else _method
+        return _raise_if_failed(turns, agent, await method(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
@@ -4433,10 +4437,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except (ToolExecutionError, InterruptedError):
+            except (ToolExecutionError, InterruptedError, BudgetExceededError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
-                # a second time by the non-streaming fallback below.
+                # a second time by the non-streaming fallback below. A spent
+                # budget pays for no fallback either.
                 raise
             except Exception as e:
                 from ..errors import LLMError
@@ -4558,7 +4563,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             
             # Use structured error classification for all error types (replaces legacy heuristic checks)
-            from ..llm.error_classifier import classify_llm_error
+            from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
             
             model_name = self.llm if isinstance(self.llm, str) else "unknown"
             session_id = getattr(self, '_session_id', 'unknown')
@@ -4641,8 +4646,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # Apply backoff if suggested
-                    if classification.backoff_seconds and classification.backoff_seconds > 0:
+                    # A fallback to a different model can skip the rate-limit delay.
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or next_model == current_model)
+                    ):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
                             cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
@@ -4652,7 +4661,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # for this call. Serialise the mutate/restore window so a
                     # concurrent turn on a shared Agent can't observe the wrong
                     # model; only fallback turns contend on this lock.
-                    with self._get_model_fallback_lock().sync():
+                    with self._get_model_fallback_lock().sync(), _model_fallback_attempt(e):
                         original_llm = self.llm
                         original_dispatcher = getattr(self, '_unified_dispatcher', None)
                         try:
@@ -4786,11 +4795,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         Mirrors the sync error handling logic but with async-compatible primitives.
         """
         import asyncio
-        from ..llm.error_classifier import classify_llm_error
+        from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
         from ..errors import LLMError
         
         # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
-        failed_model = getattr(_dispatcher, "model", None) or self.llm
+        failed_dispatcher = _dispatcher if _dispatcher is not None else getattr(self, "_unified_dispatcher", None)
+        failed_model = getattr(failed_dispatcher, "model", None) or self.llm
         model_name = failed_model if isinstance(failed_model, str) else "unknown"
         session_id = getattr(self, '_session_id', 'unknown')
         
@@ -4870,30 +4880,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream_callback=stream_callback if emit_events else None,
                 )
 
-                # Apply backoff if suggested
-                if classification.backoff_seconds and classification.backoff_seconds > 0:
-                    if not await _abackoff(self, classification.backoff_seconds, cancel_token):
-                        _check_chat_cancelled(cancel_token)
-                        raise exc
-                
-                # Run this single retry against a throwaway dispatcher bound to
-                # the fallback model, passed per-call. This never mutates the
-                # shared self.llm / self._unified_dispatcher, so a concurrent
-                # async turn on this shared Agent keeps dispatching on the
-                # original model (correct cost / observability attribution) even
-                # while this turn is suspended on the await — no lock needed on
-                # the async path. Custom-LLM agents get None here and fall back
-                # to the shared dispatcher, matching prior behaviour.
-                _fallback_dispatcher = self._build_fallback_dispatcher(next_model)
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream,
-                    reasoning_steps, task_name, task_description, task_id, response_format,
-                    stream_callback, emit_events,
-                    _dispatcher=_fallback_dispatcher,
-                    cancel_token=cancel_token,
-                    _sync_rate_limit=_sync_rate_limit,
-                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
-                )
+                # The throwaway dispatcher keeps the shared Agent on its usual model.
+                # A custom-LLM fallback can return None and reuse the shared dispatcher.
+                with _model_fallback_attempt(exc):
+                    fallback_dispatcher = self._build_fallback_dispatcher(next_model)
+                    fallback_target = (
+                        fallback_dispatcher if fallback_dispatcher is not None
+                        else self._unified_dispatcher
+                    )
+                    fallback_model = getattr(fallback_target, "model", None) or self.llm
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or fallback_model == failed_model)
+                    ):
+                        if not await _abackoff(self, classification.backoff_seconds, cancel_token):
+                            _check_chat_cancelled(cancel_token)
+                            raise exc
+
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        stream_callback, emit_events,
+                        _dispatcher=fallback_dispatcher,
+                        cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
+                    )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
                 # Continue to error handling without retry
@@ -5058,7 +5071,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except InterruptedError:
+            except (InterruptedError, BudgetExceededError):
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
@@ -5213,7 +5226,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         # Adopts any BEFORE_LLM hook mutations (e.g. PII redactor).
-        messages, _block_reason = await self._abefore_llm_gate(messages, temperature)
+        # Gate on the model this call is actually dispatched to (a fallback
+        # dispatcher differs from ``self.llm``).
+        messages, _block_reason = await self._abefore_llm_gate(messages, temperature, dispatched_model)
         if _block_reason is not None:
             self._mark_planned_turn_blocked()
             return f"[LLM request blocked by hook: {_block_reason}]"
@@ -5992,6 +6007,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             raise
                         logger.debug(f"[proactive-context-sync] fallback to original history: {_ce}")
                         working_history = self.chat_history
+
+                    # Compact the request now and replace shared history only
+                    # after this turn succeeds.
+                    pending_compaction = None
+                    if working_history is self.chat_history:
+                        from ..hooks import HookEvent as _HE
+                        history_snapshot = list(working_history)
+                        fallback_history = list(history_snapshot)
+                        if self._apply_context_compaction(fallback_history, _HE):
+                            if getattr(self, "_compaction_view", None) is None:
+                                pending_compaction = (fallback_history, history_snapshot)
+                            working_history = fallback_history
                     
                     # Apply legacy context management on the (possibly compacted) history
                     # Zero overhead when context=False
@@ -6092,7 +6119,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             )
                         # Execute callback and display after validation
                         self._execute_callback_and_display(prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
-                        return self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        reply = self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        if pending_compaction is not None and getattr(self, "_compaction_view", None) is None:
+                            compacted, snapshot = pending_compaction
+                            self._replace_chat_history(
+                                compacted, previous_history=snapshot, require_current_prefix=True
+                            )
+                        return reply
                     except Exception as e:
                         logger.error(f"Agent {self.name}: Guardrail validation failed for custom LLM: {e}")
                         # Rollback chat history on guardrail failure
@@ -6639,17 +6672,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _prepare_before_agent_prompt(self, prompt, tools=None):
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        allowed, prompt, _ = self._prepare_before_agent_prompt_with_reason(prompt, tools)
+        return allowed, prompt
+
+    def _prepare_before_agent_prompt_with_reason(self, prompt, tools=None):
+        """Prepare the sync prompt and retain the first denial reason for observers."""
         from ..hooks import HookEvent
 
         # Load skills before tools are snapshotted for this turn.
         if getattr(self, "_skills_pending", None) and self._skills_pending():
             self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            return True, prompt
+            return True, prompt, None
         results = self._hook_runner.execute_sync(
             HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
         )
-        return self._apply_before_agent_results(results, prompt)
+        allowed, prompt = self._apply_before_agent_results(results, prompt)
+        reason = None if allowed else self._hook_runner.get_blocking_reason(results)
+        return allowed, prompt, reason
 
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
@@ -7737,9 +7777,43 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return self._using_custom_llm and _uses_builtin_llm_request_limits(
             self.llm_instance, asynchronous=False, entry="get_response_stream")
 
+    def _emit_stream_refusal_hooks(self, prompt, response, start_time, reason):
+        """Emit ON_ERROR and AFTER_AGENT observers for a refused streamed turn."""
+        self._last_stop_reason = "error"
+        runner = getattr(self, "_hook_runner", None)
+        if runner is None:
+            return
+        from ..hooks import HookEvent
+        has_error = runner.registry.has_hooks(HookEvent.ON_ERROR)
+        has_after = (
+            not getattr(self, "_in_skill_review", False)
+            and runner.registry.has_hooks(HookEvent.AFTER_AGENT)
+        )
+        refusal_error = self._last_error
+        guardrail_error = self._last_guardrail_error
+        for event, registered in ((HookEvent.ON_ERROR, has_error), (HookEvent.AFTER_AGENT, has_after)):
+            if not registered:
+                continue
+            try:
+                if event is HookEvent.ON_ERROR:
+                    from ..plugins.plugin import GuardrailBlocked
+                    data = self._on_error_input(GuardrailBlocked(reason))
+                else:
+                    data = self._build_after_agent_input(prompt, response, start_time, tools_used=[])
+                if data is not None:
+                    runner.execute_sync(event, data)
+            except Exception:
+                logger.debug("%s hook dispatch failed", event.name, exc_info=True)
+            finally:
+                # A nested turn must not replace the outer refusal's outcome.
+                self._last_stop_reason = "error"
+                self._last_error = refusal_error
+                self._last_guardrail_error = guardrail_error
+
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
+        _turn_started = time.time()
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -7758,7 +7832,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not _in_ok:
                 logger.warning(f"Agent {getattr(self, 'name', '')}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
-                yield self._guardrail_blocked_message(_in_err)
+                blocked_msg = self._guardrail_blocked_message(_in_err)
+                self._emit_stream_refusal_hooks(prompt, blocked_msg, _turn_started, str(_in_err) if _in_err else blocked_msg)
+                yield blocked_msg
                 return "failed"
             prompt = _in_prompt
 
@@ -7769,8 +7845,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         tools = kwargs.get("tools")
         if isinstance(tools, list) and not tools:
             tools = self.tools  # Match the streaming tool selection below.
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, tools)
         if not allowed:
+            self._emit_stream_refusal_hooks(
+                prompt, "", _turn_started, reason or "Execution blocked by BEFORE_AGENT hook",
+            )
             return "failed"
 
         durable_context = None
@@ -9451,6 +9530,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         client, token = self._openai_client.sync_client, self._turn_token()
 
         def send(**sent):
+            _acquire_slot(self._rate_limiter, token)
             return self._count_reflection(
                 _send_natively(client, client.beta.chat.completions.parse, token, sent), model)
         response = send(**params) if middleware is None else middleware.completion(send, **params)
@@ -9469,6 +9549,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         parse, token = self._openai_client.async_client.beta.chat.completions.parse, self._turn_token()
 
         async def send(**sent):
+            await _aacquire_slot(self._rate_limiter, token)
             return self._count_reflection(await _asend_natively(parse, token, sent), model)
         response = await (send(**params) if middleware is None else middleware.acompletion(send, **params))
         await self._aemit_after_llm_hook(params["messages"], response, start_time,

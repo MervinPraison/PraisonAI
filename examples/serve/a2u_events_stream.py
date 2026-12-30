@@ -37,6 +37,7 @@ def run_server():
     try:
         from fastapi import FastAPI
         import uvicorn
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
         from praisonai.endpoints.a2u_server import (
             create_a2u_routes,
             emit_agent_started,
@@ -89,7 +90,11 @@ def run_server():
     print("Events: http://localhost:8083/a2u/events/events")
     print("Demo: POST http://localhost:8083/demo/emit")
     
-    uvicorn.run(app, host="127.0.0.1", port=8083, log_level="warning")
+    # Without A2U_AUTH_TOKEN, the A2U routes answer only when they know that the
+    # server is local. The guard is the one that `praisonai serve` uses.
+    host = "127.0.0.1"
+    os.environ["PRAISONAI_A2U_BIND_HOST"] = host
+    uvicorn.run(guard_loopback_requests(app, host), host=host, port=8083, log_level="warning")
 
 
 def run_client():

@@ -20,6 +20,7 @@ import shutil
 import os
 import threading
 from praisonai._errors import _WrapperError
+from praisonaiagents.utils.process import end_async_process, ends_with_program
 
 
 class CLIExecutionError(_WrapperError, RuntimeError):
@@ -200,36 +201,42 @@ class BaseCLIIntegration(ABC):
         """Run a command for both methods above, so a subclass can override either."""
         timeout = timeout or self.timeout
         
+        # Reuse the process lifecycle of the CLI backends. The process group
+        # and exit guard cover POSIX. Interrupted commands use the shared
+        # platform-specific cleanup in praisonaiagents.utils.process.
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workspace,
-            env=self.get_env()
+            env=self.get_env(),
+            start_new_session=True,
         )
         
         try:
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout
-                )
-            except asyncio.TimeoutError:
-                raise TimeoutError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
-            
-            # Check exit code and raise error if non-zero
-            if proc.returncode != 0:
-                raise CLIExecutionError(cmd, proc.returncode, stderr.decode(errors="replace"))
-            
-            return stdout.decode(errors="replace"), stderr.decode(errors="replace")
-        finally:
-            # Reap the child on any exit path — including caller cancellation
-            # (CancelledError), which is not caught above — so a cancelled
-            # request never leaks a running subprocess plus its two pipes.
-            if proc.returncode is None:
-                proc.kill()
-                with contextlib.suppress(ProcessLookupError):
-                    await proc.wait()
+            with ends_with_program(proc):
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(),
+                        timeout=timeout
+                    )
+                except asyncio.TimeoutError as e:
+                    raise TimeoutError(
+                        f"Command timed out after {timeout}s: {' '.join(cmd)}"
+                    ) from e
+        except BaseException:
+            # Reap the child tree on any exit path — including caller
+            # cancellation (CancelledError), which is not caught above — so a
+            # cancelled request never leaks a running subprocess, its children
+            # or its two pipes.
+            await end_async_process(proc)
+            raise
+        
+        # Check exit code and raise error if non-zero
+        if proc.returncode != 0:
+            raise CLIExecutionError(cmd, proc.returncode, stderr.decode(errors="replace"))
+        
+        return stdout.decode(errors="replace"), stderr.decode(errors="replace")
     
     async def stream_async(
         self, 
@@ -257,13 +264,15 @@ class BaseCLIIntegration(ABC):
         deadline = (time.monotonic() + timeout) if timeout else None
         stderr_buffer = []
         stderr_task = None
+        drained = False
         
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workspace,
-            env=self.get_env()
+            env=self.get_env(),
+            start_new_session=True,
         )
         
         def _remaining():
@@ -273,44 +282,46 @@ class BaseCLIIntegration(ABC):
             return max(0.0, deadline - time.monotonic())
         
         try:
-            async def read_stderr():
-                """Read stderr into buffer for error reporting"""
+            with ends_with_program(proc):
+                async def read_stderr():
+                    """Read stderr into buffer for error reporting"""
+                    while True:
+                        line = await proc.stderr.readline()
+                        if not line:
+                            break
+                        stderr_buffer.append(line.decode(errors="replace").rstrip('\n'))
+                
+                # Start reading stderr in background
+                stderr_task = asyncio.create_task(read_stderr())
+                
                 while True:
-                    line = await proc.stderr.readline()
+                    remaining = _remaining()
+                    if remaining is not None and remaining <= 0:
+                        raise asyncio.TimeoutError
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
                     if not line:
                         break
-                    stderr_buffer.append(line.decode(errors="replace").rstrip('\n'))
-            
-            # Start reading stderr in background
-            stderr_task = asyncio.create_task(read_stderr())
-            
-            while True:
-                remaining = _remaining()
-                if remaining is not None and remaining <= 0:
-                    raise asyncio.TimeoutError
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
-                if not line:
-                    break
-                yield line.decode(errors="replace").rstrip('\n')
-            
-            # Wait for stderr reading to complete and process to finish,
-            # bounded by the remaining budget so drain cannot hang either.
-            await asyncio.wait_for(stderr_task, timeout=_remaining())
-            await asyncio.wait_for(proc.wait(), timeout=_remaining())
-            
-            # Check exit code and raise error if non-zero
-            if proc.returncode != 0:
-                stderr_text = '\n'.join(stderr_buffer)
-                raise CLIExecutionError(cmd, proc.returncode, stderr_text)
+                    yield line.decode(errors="replace").rstrip('\n')
                 
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise TimeoutError(f"Stream timed out after {timeout}s: {' '.join(cmd)}")
+                # Wait for stderr reading to complete and process to finish,
+                # bounded by the remaining budget so drain cannot hang either.
+                await asyncio.wait_for(stderr_task, timeout=_remaining())
+                await asyncio.wait_for(proc.wait(), timeout=_remaining())
+                drained = True
+                
+                # Check exit code and raise error if non-zero
+                if proc.returncode != 0:
+                    stderr_text = '\n'.join(stderr_buffer)
+                    raise CLIExecutionError(cmd, proc.returncode, stderr_text)
+                
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(
+                f"Stream timed out after {timeout}s: {' '.join(cmd)}"
+            ) from e
         finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+            if not drained:
+                # The leader may have exited while descendants still hold the pipes.
+                await end_async_process(proc)
             # Always finish the concurrent stderr reader so it cannot outlive this
             # generator as a pending task or surface an uncollected exception on
             # the caller's loop (e.g. when the timeout branch above bailed early).
