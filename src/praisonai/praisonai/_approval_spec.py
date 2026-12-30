@@ -246,7 +246,9 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     """
     name = approval.get("backend") if isinstance(approval, dict) else None
     rules = getattr(agent, "_file_permissions", None)
-    agent._permission_mode = _strict_mode(approval) or agent._permission_mode  # an ``allow`` does not lift it
+    mode = _strict_mode(approval)
+    if mode:  # an ``allow`` does not lift it; an AudioAgent and its kind have no mode of their own
+        agent._permission_mode = mode
     if not name or approval.get("enabled") is False or not (rules or chosen_by_user):
         return
     try:
@@ -254,8 +256,6 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
         user_rules = get_user_permissions()
     except ImportError:  # older core, see ``attach_file_permissions``
         user_rules = {}
-    if not (rules or user_rules):
-        return
     if user_rules and not chosen_by_user:
         import logging
         logging.getLogger(__name__).warning(
