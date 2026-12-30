@@ -1281,7 +1281,9 @@ class BotHandler:
         yaml_tools = [] if config.get("tools") is None else config["tools"]
         if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
             _fail("Error: `tools` in the agent settings must be a list of tool names")
-        all_tools = self._resolve_tools(yaml_tools) + tools
+        all_tools = self._resolve_tools(yaml_tools)
+        listed = {getattr(t, "__name__", None) for t in all_tools} - {None}
+        all_tools += [t for t in tools if getattr(t, "__name__", None) not in listed]
 
         if config.get("memory"):
             agent_kwargs.setdefault("memory", True)
@@ -1352,7 +1354,7 @@ class BotHandler:
         if names is not None:
             if capabilities.exec_enabled and "execute_command" not in names:
                 names = [*names, "execute_command"]
-            tools.extend(self._resolve_tools(names))
+            tools.extend(self._resolve_tools([n for n in names if n not in capabilities.tools]))
             logger.info("Default tools of the channel: %s", ", ".join(names) or "none")
         else:
             tools.extend(self._standard_tools())

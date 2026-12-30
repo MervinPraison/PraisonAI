@@ -12782,6 +12782,8 @@ class WebSocketGateway:
         """
         from praisonai_bot.bots._defaults import _workspace_is_set
 
+        for key in [k for k in self._shell_routed_agents if k[0] == channel_name]:
+            del self._shell_routed_agents[key]  # built from the settings before these
         if ch_cfg and ch_cfg.get("allow_shell"):
             self._channel_shell_cfg[channel_name] = (config, dict(ch_cfg))
         elif _workspace_is_set(config) or (ch_cfg and ch_cfg.get("default_tools") is not None):

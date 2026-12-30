@@ -223,7 +223,7 @@ class Bot:
 
     def _own_agent(self, agent: Any) -> Any:
         """A copy of *agent* when this platform limits it, because another one may share it."""
-        written = {k: v for k, v in self._kwargs.items() if k.startswith(("workspace_", "learn", "session_learning"))}
+        written = {k: v for k, v in self._kwargs.items() if k.startswith(("workspace_", "learn", "session_learning", "default_tools"))}
         if (self._config is None and not written) or not hasattr(agent, "clone_for_channel"):
             return agent
         from types import SimpleNamespace
@@ -232,7 +232,7 @@ class Bot:
         from ._defaults import _learning_opt_out, _workspace_is_set
 
         config = with_settings(self._config or SimpleNamespace(), written)
-        if not (_workspace_is_set(config) or _learning_opt_out(config)):
+        if not (_workspace_is_set(config) or _learning_opt_out(config) or "default_tools" in written):
             return agent
         copied = agent.clone_for_channel()
         if user_id := getattr(agent, "user_id", None):  # the copy does not carry it

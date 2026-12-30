@@ -2836,6 +2836,9 @@ Your Role: {self.role}
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
         clone._team_named_user = self._team_named_user
+        # learn=False and tools=[] keep a bot's defaults off; unset and off look the same above.
+        clone._learn_enabled = self._learn_enabled
+        clone._explicit_empty_tools = getattr(self, "_explicit_empty_tools", False)
         # Settings made on the agent after it was built are not in its configuration.
         if self._policy is not None:
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay

@@ -44,12 +44,9 @@ async def _gateway(channel, restart, monkeypatch):
          "channels": {"telegram": {"routes": {"default": "a"}, **channel}}})
     gateway = WebSocketGateway()
     gateway._agents["a"] = Agent(name="a", instructions="hi")
-    task = asyncio.ensure_future(gateway.start_channels(config["channels"]))
-    while "telegram" not in gateway._channel_bots:
-        await asyncio.sleep(0.01)
+    await gateway.start_channels(config["channels"])
     if restart:
         await gateway._restart_channel("telegram", config["channels"])
-    task.cancel()
     return gateway._channel_bots["telegram"]
 
 
@@ -348,3 +345,43 @@ def test_built_in_tools_need_no_praisonai_code(monkeypatch):
 
     monkeypatch.setattr(_code_bridge, "code_available", lambda: False)
     assert BotHandler()._resolve_tool_by_name("search_web").__name__ == "search_web"
+
+
+@pytest.mark.parametrize("settings", [{"workspace_dir": "work"}, {"default_tools": ["search_web"]}])
+def test_a_copy_for_a_platform_keeps_what_the_agent_switched_off(tmp_path, monkeypatch, settings):
+    from praisonai_bot.bots import Bot
+
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="a", instructions="hi", learn=False)
+    agent._explicit_empty_tools = True  # as the gateway notes ``tools: []``
+    built = Bot("telegram", agent=agent, token="1:a", **settings)._build_adapter()._agent
+    assert built is not agent and built._learn_config is None and not built.tools
+
+
+def test_the_default_tools_of_one_platform_stay_there():
+    from praisonai_bot.bots import Bot
+
+    agent = Agent(name="a", instructions="hi")
+    bots = [Bot("telegram", agent=agent, token="1:a", default_tools=names) for names in (["search_web"], [])]
+    assert [bool(bot._build_adapter()._agent.tools) for bot in bots] == [True, False]
+
+
+def test_a_tool_that_the_agent_lists_too_is_there_once():
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+    channel = {"default_tools": ["write_file", "search_web"]}
+    for listed, config in ((["write_file"], {}), ([], {"tools": ["write_file"]})):
+        handler = BotHandler()
+        tools = handler._build_tools(BotCapabilities(channel=channel, tools=listed))
+        agent = handler._agent_from(config, tools, {})
+        assert sorted(t.__name__ for t in agent.tools) == ["search_web", "write_file"]
+
+
+def test_new_settings_replace_the_routed_agent(tmp_path):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway, agent = WebSocketGateway(), Agent(name="a", instructions="hi")
+    for name in ("first", "second"):
+        channel = {"workspace_dir": str(tmp_path / name)}
+        gateway._register_channel_shell_cfg("telegram", with_settings(BotConfig(), channel), channel)
+        assert gateway._apply_channel_shell("telegram", agent)._workspace.root == tmp_path / name
