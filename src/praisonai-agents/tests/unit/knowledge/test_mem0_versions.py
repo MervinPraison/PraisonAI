@@ -151,7 +151,7 @@ def test_memory_searches_of_a_named_user(version):
         adapter.search_long_term("drink", limit=1, user_id="ann"),
         adapter.get_all_memories(user_id="ann", limit=1),
     ):
-        assert [row["memory"] for row in found["results"]] == ["tea"]
+        assert [row["text"] for row in found] == ["tea"]
 
 
 def test_the_hosted_client_gets_the_names_of_its_own_version():

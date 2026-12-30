@@ -959,10 +959,7 @@ class Memory(MemoryCoreMixin):
             # Over-fetch when a metadata_filter is present so scoped results
             # ranked beyond `limit` are still evaluated before truncation.
             fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
-            search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_search(query, fetch_limit, metadata_filter, rerank=rerank, **kwargs)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
             if min_quality > 0:
                 filtered = [
@@ -1330,10 +1327,7 @@ class Memory(MemoryCoreMixin):
         fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
 
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
-            search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_search(query, fetch_limit, metadata_filter, rerank=rerank, **kwargs)
             # Filter by quality
             filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
@@ -2062,10 +2056,7 @@ class Memory(MemoryCoreMixin):
         If mem0 is used, pass user_id in. Otherwise fallback to local filter on user in metadata.
         """
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": limit, "user_id": user_id, "rerank": rerank}
-            search_params.update(kwargs)
-            return self._safe_mem0_search(self.mem0_client, **search_params)
+            return self._mem0_search(query, limit, {"user_id": user_id}, rerank=rerank, **kwargs)
         elif self.use_mongodb and hasattr(self, "mongo_users"):
             try:
                 results = []
@@ -2121,24 +2112,8 @@ class Memory(MemoryCoreMixin):
         """
         # If using mem0, pass all parameters directly
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            search_params = {
-                "query": query,
-                "limit": limit,
-                "rerank": rerank
-            }
-            
-            # Add optional parameters if provided
-            if user_id is not None:
-                search_params["user_id"] = user_id
-            if agent_id is not None:
-                search_params["agent_id"] = agent_id
-            if run_id is not None:
-                search_params["run_id"] = run_id
-                
-            # Include any additional kwargs
-            search_params.update(kwargs)
-            
-            return self._safe_mem0_search(self.mem0_client, **search_params)
+            scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+            return self._mem0_search(query, limit, scope, rerank=rerank, **kwargs)
         
         # For MongoDB or local memory, use specific search methods
         if user_id:
@@ -2868,6 +2843,16 @@ class Memory(MemoryCoreMixin):
         """Ensure connections are closed when leaving a context manager block."""
         self.close_connections()
     
+    def _mem0_search(self, query, limit, scope=None, **kwargs) -> List[Dict[str, Any]]:
+        """Search mem0 within the ids of ``scope`` and return plain records."""
+        from .adapters.factories import MEM0_DEFAULT_USER, mem0_records
+
+        ids = {k: v for k in ("user_id", "agent_id", "run_id") if (v := (scope or {}).get(k)) is not None}
+        if not ids:  # what store_long_term() uses for a text that names nobody
+            ids["user_id"] = self._default_user_id or MEM0_DEFAULT_USER
+        params = {**ids, **kwargs, "query": query, "limit": limit}
+        return mem0_records(self._safe_mem0_search(self.mem0_client, **params))
+
     def _safe_mem0_search(self, mem0_client, **kwargs):
         """
         Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.
