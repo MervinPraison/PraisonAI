@@ -899,8 +899,6 @@ class TestPromptFileRouting(unittest.TestCase):
 
     # With a file, these stay on legacy; every other common option goes to ``run``.
     LEGACY_FORMS = (
-        ["--output", "jsonl"],
-        ["--output=jsonl"],
         ["--output", "editor"],
         ["--output=editor"],
         ["--output", "bogus"],  # legacy refuses it, ``run`` would answer
@@ -919,6 +917,8 @@ class TestPromptFileRouting(unittest.TestCase):
     RUN_FORMS = (
         ["--output", "json"],
         ["--output=json"],
+        ["--output", "jsonl"],
+        ["--output=jsonl"],
         ["--output", "stream"],
         ["-v"],
         ["--verbose"],
@@ -1036,7 +1036,7 @@ class TestPromptFileRouting(unittest.TestCase):
         from praisonai_code.cli.commands import run
 
         modes = {*run._IN_PROCESS_OUTPUT_MODES, *run._TEXT_OUTPUT_MODES} - {None}
-        self.assertEqual(dispatcher._RUN_OUTPUT_MODES, modes | {"text"})
+        self.assertEqual(dispatcher._RUN_OUTPUT_MODES, modes | {"text", "jsonl"})
 
     def test_run_without_file_option_keeps_legacy(self):
         # An older praisonai-code: ``run`` has no ``--file``.

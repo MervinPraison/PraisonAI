@@ -12,13 +12,46 @@ _loop = None
 _executor = None
 
 
+def _agent_for(agent_id, job=None):
+    """A new agent for one scheduled message. There are no named agents in this process.
+
+    A new one for each run, without memory, keeps the conversation of one job out
+    of the next. It has no tools, because nobody is there to approve what they do.
+    Defaults of the host's configuration and tool plugins do not change either.
+    """
+    if agent_id:
+        raise LookupError(
+            f"agent {agent_id!r} is only known to the gateway. Run "
+            "`praisonai gateway start`, or add the job without --agent"
+        )
+    from praisonaiagents import Agent
+
+    model = getattr(job, "model", None) if getattr(job, "pin_model", True) else None
+    provider = getattr(job, "provider", None)
+    # A slash alone says little: OpenRouter names its models "anthropic/...".
+    if model and provider and not model.startswith(f"{provider}/"):
+        model = f"{provider}/{model}"
+    agent = Agent(
+        name="assistant",
+        instructions=(
+            "You carry out a scheduled task. Nobody is there to answer questions, "
+            "so do what the message asks and reply with the finished result."
+        ),
+        memory=False,
+        autonomy=False,
+        web=False,
+        **({"llm": model} if model else {}),
+    )
+    agent.tools = []  # tool plugins join during construction
+    return agent
+
+
 def _build_executor(store):
     """Construct a ``ScheduledAgentExecutor`` for host-app embedding.
 
-    The host embedding has no gateway agent registry, so ``agent_id`` cannot be
-    resolved to a live agent here — message jobs are surfaced by the executor as
-    a recorded ``failed`` run with a clear reason rather than crashing the tick,
-    while ``command`` jobs (which take no model turn) execute normally. Delivery
+    The host embedding has no gateway agent registry. A message job that names no
+    agent gets a plain one (:func:`_agent_for`). One that names an agent is a
+    recorded ``failed`` run with a clear reason. Delivery
     uses the standalone sender fallback (``delivery_handler=None``) so a job's
     own delivery target still receives output with no live gateway. A default
     :class:`RunPolicy` guards the run.
@@ -42,16 +75,9 @@ def _build_executor(store):
     except ImportError as exc:  # pragma: no cover - wrapper policy optional
         log.debug("RunPolicy unavailable for host embedding: %s", exc)
 
-    def _resolve_agent(agent_id):
-        # No process-global agent registry exists in the host embedding; a
-        # message job's ``agent_id`` therefore resolves to nothing here. The
-        # executor records this as a ``failed`` run (auditable) instead of
-        # silently dropping it; ``command`` jobs never reach this resolver.
-        return None
-
     return ScheduledAgentExecutor(
         runner=ScheduleRunner(store),
-        agent_resolver=_resolve_agent,
+        agent_resolver=_agent_for,
         run_policy=run_policy,
     )
 

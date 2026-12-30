@@ -13,6 +13,7 @@ import type { AgentModelInput } from './features/model-input';
 import type { AgentUsageDetails } from './features/budget';
 import type { Agent, SimpleAgentConfig } from './simple';
 import type { Task, TaskConfig } from './types';
+import type { CoordinatorTurn } from './team-manager';
 import type { CoordinatorModel } from './team-model';
 import type { TeamTaskStatus } from './team-options';
 
@@ -144,7 +145,7 @@ function jsonSteps(reply: string): unknown[] | undefined {
  */
 export async function createTeamPlan(
   settings: TeamPlanningSettings, model: CoordinatorModel, asked: PlanRequest, verbose: boolean, signal?: AbortSignal,
-  onUsage?: (name: string, usage: AgentUsageDetails) => void,
+  onUsage?: (name: string, usage: AgentUsageDetails) => void, coordinate: CoordinatorTurn = (_agent, _prompt, ask) => ask(),
 ): Promise<Plan | null> {
   const { Agent } = await import('./simple');
   const planner = new Agent({
@@ -156,7 +157,8 @@ export async function createTeamPlan(
     markdown: false,
     stream: false,
   });
-  const reply = await planner.chat(planPrompt(asked), undefined, signal).finally(() => onUsage?.(planner.name, planner.usageDetails));
+  const prompt = planPrompt(asked);
+  const reply = await coordinate(planner, prompt, (options) => planner.chat(prompt, undefined, signal, options)).finally(() => onUsage?.(planner.name, planner.usageDetails));
   const plan = parsePlan(asked.request, reply);
   return plan.steps.length > 0 ? plan : null;
 }

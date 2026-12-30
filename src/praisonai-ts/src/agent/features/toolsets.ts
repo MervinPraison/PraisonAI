@@ -84,7 +84,19 @@ export async function loadToolsetTools(
   onWarning: (message: string) => void = () => {},
   options: { root?: string } = {},
 ): Promise<ToolsetTool[]> {
-  const tools = new Map<string, ToolsetTool>();
+  const found = await findTools(toolNames, existingToolNames, onWarning, options);
+  // One of each name: a model cannot tell two apart.
+  return [...new Map([...found.values()].map((tool) => [tool.name, tool])).values()];
+}
+
+/** The same, each tool under the name that was asked for. That of `tavily_search` is named `tavilySearch`. */
+async function findTools(
+  toolNames: readonly string[],
+  existingToolNames: ReadonlySet<string>,
+  onWarning: (message: string) => void,
+  options: { root?: string },
+): Promise<Map<string, ToolsetTool>> {
+  const found = new Map<string, ToolsetTool>();
   const made = new Map<string, Record<string, ToolsetTool>>();
   const missing: string[] = [];
   let workspace: unknown;
@@ -115,7 +127,7 @@ export async function loadToolsetTools(
     try {
       const tool = await find(toolName);
       if (!tool || typeof tool.execute !== 'function') missing.push(toolName);
-      else if (!existingToolNames.has(tool.name)) tools.set(tool.name, tool);
+      else if (!existingToolNames.has(tool.name)) found.set(toolName, tool);
     } catch (error) {
       onWarning(`The toolset tool "${toolName}" could not be loaded: ${(error as Error).message}`);
     }
@@ -124,7 +136,7 @@ export async function loadToolsetTools(
   if (missing.length > 0) {
     onWarning(`These toolset tools were not found and are not attached: ${missing.join(', ')}. Register your own with registerTool().`);
   }
-  return [...tools.values()];
+  return found;
 }
 
 /**
@@ -141,7 +153,17 @@ export async function loadTools(names: string | readonly string[], options: { ro
   const registry = getToolsetRegistry();
   const toolNames = [names].flat().flatMap((name: string) => (registry.has(name) ? registry.resolveToolset(name) : [name]));
   const problems: string[] = [];
-  const tools = await loadToolsetTools([...new Set(toolNames)], new Set(), (problem) => problems.push(problem), options);
+  const found = await findTools([...new Set(toolNames)], new Set(), (problem) => problems.push(problem), options);
   if (problems.length > 0) throw new Error(problems.join(' '));
-  return Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  const tools: Record<string, ToolsetTool> = {};
+  const listed = new Set<ToolsetTool>();
+  const add = (name: string, tool: ToolsetTool) => {
+    if (Object.prototype.hasOwnProperty.call(tools, name)) return;
+    // Under a second name it is found, but not listed again.
+    Object.defineProperty(tools, name, { value: tool, enumerable: !listed.has(tool), writable: true, configurable: true });
+    listed.add(tool);
+  };
+  for (const [name, tool] of found) add(name, tool);
+  for (const tool of found.values()) add(tool.name, tool);
+  return tools;
 }

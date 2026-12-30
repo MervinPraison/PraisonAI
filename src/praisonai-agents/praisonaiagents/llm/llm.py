@@ -31,12 +31,12 @@ from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, Idle
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
 from ..tools.call_executor import (
-    DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
+    DeferredToolResult, ToolCall, ToolCapacityError, ToolResult, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    _answer_open_calls, _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
@@ -397,15 +397,9 @@ def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     """
     if getattr(tool_result, "error", None) is not None:
         return False
-    if isinstance(tool_result, dict):
-        return "error" not in tool_result
-    if (
-        isinstance(tool_result, list)
-        and tool_result
-        and isinstance(tool_result[0], dict)
-    ):
-        return "error" not in tool_result[0]
-    return True
+    from .adapters import tool_result_error
+
+    return tool_result_error(tool_result) is None
 
 
 async def _dispatch_async_tool(
@@ -2837,20 +2831,17 @@ Respond with ONLY a valid JSON tool call in this format:
         # For Ollama, always generate summary when we have tool results
         # This prevents infinite loops caused by empty/minimal responses
             
+        from .adapters import tool_result_error
+
         # Filter out error results and collect error messages
         valid_results = []
         error_messages = []
         for result in tool_results:
-            # Check for error responses
-            if isinstance(result, dict) and 'error' in result:
-                error_messages.append(result.get('error', 'Unknown error'))
-                continue
-            if isinstance(result, list) and len(result) > 0:
-                first_item = result[0]
-                if isinstance(first_item, dict) and 'error' in first_item:
-                    error_messages.append(first_item.get('error', 'Unknown error'))
-                    continue
-            valid_results.append(result)
+            error = tool_result_error(result)
+            if error is not None:
+                error_messages.append(error)
+            else:
+                valid_results.append(result)
         
         # If no valid results but we have errors, return a friendly error message
         if not valid_results and error_messages:
@@ -3469,6 +3460,23 @@ Respond with ONLY a valid JSON tool call in this format:
             skipped_ids.add(tool_result.tool_call_id)
             self._register_deferred_if_any(tool_result)
 
+    def _keep_tool_turns(self, error, turns, messages, skipped_ids):
+        """Hand the tool rounds of a turn to the agent with the tool error that ends it."""
+        finished = getattr(error, "_praisonai_finished_calls", None) or ()
+        error._praisonai_finished_calls = None  # an outer agent has calls of its own
+        if turns is None:
+            return
+        for result in finished:  # of the batch that the error cut
+            self._track_tool_result(skipped_ids, result)
+            if not self._try_append_multimodal_tool_result(
+                    messages, result.result, result.tool_call_id, result.function_name, []):
+                messages.append(self._create_tool_message(
+                    result.function_name, result.result, result.tool_call_id, result.is_ollama))
+        start = _answer_open_calls(error, messages, skipped_ids)
+        if start is not None:
+            _stage_tool_turns(turns, messages, start, skipped_ids)
+        error._praisonai_tool_turns = turns
+
     def _register_deferred_if_any(self, tool_result: Any) -> None:
         """Register a deferred tool result so its eventual value is not lost.
 
@@ -4014,9 +4022,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 logger.debug(f"Skipping tool of unsupported type: {type(tool)}")
 
         # Our own markers, such as __praisonai_deferrable__, are not for the provider.
+        from ..tools.schema import first_of_each_name
         formatted_tools = [
             {key: value for key, value in tool.items() if not str(key).startswith("__praisonai_")}
-            for tool in formatted_tools
+            for tool in first_of_each_name(formatted_tools, self)
         ]
 
         # Validate JSON serialization before returning
@@ -4276,6 +4285,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 agent_tools=agent_tools,
                 kwargs=str(kwargs)
             )
+        messages = []  # for an error before they are built
         try:
             import litellm
             # This below **kwargs** is passed to .completion() directly. so reasoning_steps has to be popped. OR find alternate best way of handling this.
@@ -4699,9 +4709,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Answer:\n{response_text}",
-                                _display_prefix=f"Reasoning:\n{reasoning_content}",
-                                _callback_response=response_text,
+                                f"Answer:\n{response_text}" if response_text else f"Reasoning:\n{reasoning_content}",
+                                **({"_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4712,7 +4722,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = True
+                            interaction_displayed = bool(response_text)  # else the reply after the tools shows it
                             callback_executed = True
                         elif verbose and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
@@ -5819,6 +5829,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
+            if isinstance(error, ToolExecutionError):
+                self._keep_tool_turns(error, tool_turns, messages, skipped_ids)
             _get_display_functions()['display_error'](f"Error in get_response: {str(error)}")
             raise
 
@@ -5910,6 +5922,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._last_stop_reason = "max_steps"
             return answer
 
+        messages = []  # for an error before they are built
         try:
             import litellm
             
@@ -6714,6 +6727,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             yield f"Task interrupted: {cancelled}"
         except Exception as e:
+            if isinstance(e, ToolExecutionError):
+                self._keep_tool_turns(e, tool_turns, messages, skipped_ids)
             logger.error(f"Error in get_response_stream: {e}")
             raise
 
@@ -6808,6 +6823,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         def _inject_steering(msgs) -> None:
             inject_steering(msgs, steering_drain)
 
+        def _note_finished(error, dispatch_specs, results):
+            # _keep_tool_turns() gives these results to the agent.
+            error._praisonai_finished_calls = [
+                ToolResult(fn, args, result, tc_id, is_ollama=False)
+                for (fn, args, tc_id), result in zip(dispatch_specs, results)
+                if not isinstance(result, BaseException)
+            ]
+
         async def _dispatch_tool_batch(dispatch_specs, iteration_index):
             """Run a batch of (function_name, arguments, tool_call_id) dispatches.
 
@@ -6829,10 +6852,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ), return_exceptions=True)
                 for item in results:
                     if isinstance(item, BaseException):
+                        _note_finished(item, dispatch_specs, results)
                         raise item
                 return results
-            return [await _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs]
+            results = []
+            try:
+                for spec in dispatch_specs:
+                    results.append(await _dispatch_tool(*spec, iteration_index))
+            except ToolExecutionError as error:
+                _note_finished(error, dispatch_specs, results)
+                raise
+            return results
 
+        tool_turns = [] if _captured_tool_turns.get() is not None else None
+        messages = []  # for an error before they are built
         try:
             import litellm
             logger.debug(f"Getting async response from {self.model}")
@@ -6913,7 +6946,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Track the final raw LLM response so return_token_usage can extract
             # usage, mirroring the sync get_response path.
             _final_llm_response = None
-            tool_turns = [] if _captured_tool_turns.get() is not None else None
 
             def _prepare_return_value(text: str) -> Union[str, tuple]:
                 _bind_tool_turns(text, tool_turns)
@@ -7113,59 +7145,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         final_response_text = response_text.strip() if response_text else ""
                         break
 
-                # ── Chat Completions path (unchanged) ───────────────
-                if reasoning_steps and iteration_count == 0:
-                    # Non-streaming call to capture reasoning
-                    resp = await self._acompletion_with_retry(
-                        **self._build_completion_params(
-                            messages=messages,
-                            temperature=temperature,
-                            stream=False,  # force non-streaming
-                            output_json=output_json,
-                            output_pydantic=output_pydantic,
-                            **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                        )
-                    )
-                    _final_llm_response = resp
-                    message = self._first_choice_message(resp)
-                    reasoning_content = _message_reasoning(message)
-                    response_text = _field(message, "content") or ""
-                    
-                    if verbose and reasoning_content and not interaction_displayed:
-                        _get_display_functions()['display_interaction'](
-                            "Initial reasoning:",
-                            f"Answer:\n{response_text}",
-                            _display_prefix=f"Reasoning:\n{reasoning_content}",
-                            _callback_response=response_text,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
-                        interaction_displayed = True
-                    elif verbose and not interaction_displayed:
-                        _get_display_functions()['display_interaction'](
-                            "Initial response:",
-                            response_text,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
-                        interaction_displayed = True
+                # ── Chat Completions path ───────────────────────────
                 else:
-                    # Determine if we should use streaming based on tool support
-                    use_streaming = stream
+                    # Determine if we should use streaming based on tool support.
+                    # reasoning_steps needs the whole reply, as in get_response.
+                    use_streaming = stream and not reasoning_steps
                     if formatted_tools and not self._supports_streaming_tools():
                         # Provider doesn't support streaming with tools, use non-streaming
                         use_streaming = False
@@ -7246,6 +7230,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
                         tool_calls = _field(_tool_msg, "tool_calls") or []
+                        reasoning_content = _message_reasoning(_tool_msg) if reasoning_steps else None
                         reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
 
                         # Recover a tool call the provider emitted as response
@@ -7270,7 +7255,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Display the complete response at once
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                response_text,
+                                f"Answer:\n{response_text}" if reasoning_content and response_text
+                                else response_text or (f"Reasoning:\n{reasoning_content}" if reasoning_content else ""),
+                                **({} if not reasoning_content else {"_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
                                 markdown=markdown,
                                 generation_time=time.time() - start_time,
                                 console=self.console,
@@ -7281,7 +7269,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = True
+                            interaction_displayed = bool(response_text or not reasoning_content)
 
                     # Force tool usage / repair: applied AFTER both the streaming
                     # and non-streaming branches converge so a streaming-with-tools
@@ -7727,6 +7715,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
+            if isinstance(error, ToolExecutionError):
+                self._keep_tool_turns(error, tool_turns, messages, skipped_ids)
             if LLMContextLengthExceededException(str(error))._is_context_limit_error(str(error)):
                 raise LLMContextLengthExceededException(str(error))
             _get_display_functions()['display_error'](f"Error in get_response_async: {str(error)}")

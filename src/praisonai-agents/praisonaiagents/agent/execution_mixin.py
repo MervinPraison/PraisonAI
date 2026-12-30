@@ -308,6 +308,11 @@ class ExecutionMixin:
             return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
+    def _save_after_stream(self, stream):
+        """Yield from *stream*, then auto-save its turn, as ``iter_stream()`` does."""
+        yield from stream
+        self._auto_save_session()
+
     def _save_answer(self, result, turns):
         """Write ``result`` to the output file, unless a limit or a cancel cut the last of ``turns``."""
         from .chat_mixin import _raise_if_cut
@@ -1460,7 +1465,7 @@ Write the complete compiled report:"""
                         UserWarning, stacklevel=2,
                     )
                 kwargs['stream'] = True
-                result = self._start_stream(prompt, **kwargs)
+                result = self._save_after_stream(self._start_stream(prompt, **kwargs))
             else:
                 # Return regular chat response with animated working status
                 kwargs['stream'] = False

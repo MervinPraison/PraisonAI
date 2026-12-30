@@ -119,7 +119,10 @@ def deploy_status(
 def deploy_destroy(
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Path to agents.yaml"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
-    force: bool = typer.Option(False, "--force", help="Force deletion"),
+    force: bool = typer.Option(
+        False, "--force",
+        help="Also delete the AWS cluster, the Azure environment or the Docker image",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
     """Destroy the deployment selected by the YAML file."""

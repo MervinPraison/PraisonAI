@@ -92,9 +92,19 @@ NO_CHECK = "this channel does not check senders"
     ("signal", {}, EVERYONE),
     ("support", {"platform": "whatsapp"}, EVERYONE),
     ("whatsapp", {"blocklist": ["1"]}, f"{EVERYONE}, except users on the blocklist"),
-    ("whatsapp", {"whatsapp_mode": "web", "respond_to_all": True}, f"{EVERYONE}. To limit it"),
     ("whatsapp", {"respond_to": ["1"], "respond_to_all": True}, f"{EVERYONE}. To limit it"),
-    ("linear", {}, NO_CHECK),
+])
+def test_an_open_phone_channel_fails(monkeypatch, tmp_path, name, settings, text):
+    pytest.importorskip("praisonai_bot")
+    result = _run(monkeypatch, tmp_path, None, name, **settings)
+    assert result.status == CheckStatus.FAIL
+    assert text in result.details and "are dropped" not in result.details
+
+
+@pytest.mark.parametrize("name, settings, text", [
+    ("signal", {"allowed_channels": ["g1"]}, "everyone in the chats in allowed_channels"),
+    ("whatsapp", {"whatsapp_mode": "web", "respond_to_all": True}, f"{EVERYONE}. To limit it"),
+    ("linear", {}, EVERYONE),
     ("webhook", {"allowed_users": ["1"]}, NO_CHECK),
 ])
 def test_channels_that_answer_unknown_users_are_named(monkeypatch, tmp_path, name, settings, text):
@@ -102,6 +112,11 @@ def test_channels_that_answer_unknown_users_are_named(monkeypatch, tmp_path, nam
     result = _run(monkeypatch, tmp_path, None, name, **settings)
     assert result.status == CheckStatus.WARN
     assert text in result.details and "are dropped" not in result.details
+
+
+def test_a_user_list_on_linear_passes(monkeypatch, tmp_path):
+    pytest.importorskip("praisonai_bot")
+    assert _run(monkeypatch, tmp_path, None, "linear", allowed_users=["u1"]).status == CheckStatus.PASS
 
 
 @pytest.mark.parametrize("settings", [

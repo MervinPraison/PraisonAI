@@ -660,7 +660,7 @@ def handle_deploy_command(args):
         print("  praisonai deploy validate [--file FILE]")
         print("  praisonai deploy plan [--file FILE]")
         print("  praisonai deploy status [--file FILE]")
-        print("  praisonai deploy destroy [--file FILE] [--yes]")
+        print("  praisonai deploy destroy [--file FILE] [--yes] [--force]")
         print("  praisonai deploy docker [FILE] [--tag TAG]")
         print("  praisonai deploy compose up|down [--file FILE]")
         print("  praisonai deploy create --template NAME [--dir DIR]")

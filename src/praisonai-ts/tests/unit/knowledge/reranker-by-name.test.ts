@@ -49,6 +49,14 @@ it('a model of yours', async () => {
   expect(ranked.map((r) => [r.id, r.score])).toEqual([['b', 0.9], ['a', 0.1]]);
 });
 
+it.each([
+  ['claude-haiku-5-5', 'anthropic'], ['anthropic/claude-haiku-5-5', 'anthropic'], ['llama3', 'openai'],
+])('a chat model at an address of yours: %s', async (model, protocol) => {
+  server = await startModelServer([{ text: '9' }]);
+  await createReranker({ provider: 'llm', config: { model, api_key: 'k', base_url: server.url } }).rerank('q', [{ id: 'a', content: 'x' }]);
+  expect(server.requests.map((request) => [request.protocol, request.body.model])).toEqual([[protocol, model.split('/').at(-1)]]);
+});
+
 it.each(['gpt-6-luna', 'openai/gpt-6-luna'])('a chat model by its name: %s', async (rerankModel) => {
   server = await startModelServer((request) => ({ text: /two/.test(JSON.stringify(request.messages)) ? '9' : '1' }));
   Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });
@@ -117,4 +125,29 @@ it("takes Python's reranker block in the knowledge of an agent", async () => {
   const reranker: any = { default_rerank: true, config: { model: 'gpt-6-luna' } };
   const agent = new Agent({ instructions: 'Help', verbose: false, knowledge: { sources: ['refund one', 'refund two'], reranker } });
   expect((await agent.retrieve('refund')).citations.map((c) => c.text)).toEqual(['refund two', 'refund one']);
+});
+
+it('a cancelled turn or question cancels the requests of the reranker', async () => {
+  let gone = 0;
+  let waiting: () => void = () => undefined;
+  server = await startModelServer(() => { waiting(); return { hang: true }; });
+  Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });
+  const own = globalThis.fetch;
+  const fetch = (url: any, init: any) => { init.signal?.addEventListener('abort', () => { gone++; }); return own(url, init); };
+  const knowledge = { sources: ['refund one', 'refund two'], rerankModel: 'gpt-6-luna' };
+  const agent = new Agent({ instructions: 'Help', verbose: false, fetch, knowledge } as any);
+  for (const ask of [
+    (signal: AbortSignal) => agent.chat('refund', undefined, undefined, { signal }),
+    (signal: AbortSignal) => agent.query('refund', { signal }),
+  ]) {
+    const [stop, before] = [new AbortController(), gone];
+    const asked = new Promise<void>((resolve) => { waiting = resolve; });
+    const answer = ask(stop.signal);
+    answer.catch(() => undefined);
+    await asked;
+    stop.abort();
+    await expect(answer).rejects.toMatchObject({ name: 'AbortError' });
+    expect(gone).toBe(before + 1);
+  }
+  expect(server.requests).toHaveLength(2);
 });

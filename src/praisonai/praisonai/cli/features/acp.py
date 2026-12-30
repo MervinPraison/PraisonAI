@@ -12,6 +12,13 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 class ACPHandler:
     """Handler for ACP CLI commands."""
     
@@ -28,17 +35,17 @@ class ACPHandler:
             "-a", "--agent",
             type=str,
             default="default",
-            help="Agent name or configuration file"
+            help="Not supported yet: only the built-in agent, 'default'"
         )
         parser.add_argument(
             "--agents",
             type=str,
-            help="Multi-agent configuration YAML file"
+            help="Not supported yet"
         )
         parser.add_argument(
             "--router",
             action="store_true",
-            help="Enable router agent for task delegation"
+            help="Not supported yet"
         )
         parser.add_argument(
             "-m", "--model",
@@ -50,12 +57,12 @@ class ACPHandler:
             type=str,
             nargs="?",
             const="__last__",
-            help="Resume session by ID (or --resume --last for most recent)"
+            help="Continue the saved session with this ID (or --resume --last for most recent)"
         )
         parser.add_argument(
             "--last",
             action="store_true",
-            help="Resume the last session (use with --resume)"
+            help="Continue the last session of the project folder"
         )
         parser.add_argument(
             "--approve",
@@ -93,11 +100,11 @@ class ACPHandler:
         parser.add_argument(
             "--profile",
             type=str,
-            help="Use named profile from config"
+            help="Not supported yet"
         )
         parser.add_argument(
             "--max-tool-calls",
-            type=int,
+            type=_positive_int,
             default=None,
             help="Maximum tool calls per prompt (default: 10)"
         )
@@ -110,6 +117,22 @@ class ACPHandler:
         Returns:
             Exit code (0 for success, non-zero for error)
         """
+        unsupported = [
+            option for option, used in (
+                ("--agent", args.agent != "default"),
+                ("--agents", args.agents),
+                ("--router", args.router),
+                ("--profile", args.profile),
+            ) if used
+        ]
+        if unsupported:
+            print(
+                f"Error: {', '.join(unsupported)} is not supported by the ACP server yet.\n"
+                "To serve your own agent, pass it to ACPServer in Python: https://docs.praison.ai/docs/acp",
+                file=sys.stderr
+            )
+            return 2
+        
         # Check if ACP SDK is available
         try:
             import importlib.util
@@ -128,6 +151,7 @@ class ACPHandler:
         # Import ACP module
         try:
             from praisonai.acp import serve
+            from praisonai.acp.session import SessionStore
         except ImportError as e:
             print(f"Error importing ACP module: {e}", file=sys.stderr)
             return 1
@@ -143,6 +167,15 @@ class ACPHandler:
                 resume_session = args.resume
         elif args.last:
             resume_last = True
+        
+        try:
+            missing = resume_session and SessionStore().load(resume_session) is None
+        except OSError as e:
+            print(f"Error: cannot read the ACP sessions: {e}", file=sys.stderr)
+            return 1
+        if missing:
+            print(f"Error: session not found: {resume_session}", file=sys.stderr)
+            return 2
         
         # Determine read-only mode
         read_only = args.read_only and not args.allow_write

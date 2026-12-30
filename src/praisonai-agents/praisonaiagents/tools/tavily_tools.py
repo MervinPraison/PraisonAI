@@ -78,6 +78,11 @@ class TavilyTools:
     
     def _get_client(self):
         """Get or create synchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._client is None:
             is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:
@@ -92,6 +97,11 @@ class TavilyTools:
     
     def _get_async_client(self):
         """Get or create asynchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._async_client is None:
             is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:

@@ -180,10 +180,15 @@ def with_file_mode(approval: Dict[str, Any], declared: Any) -> Dict[str, Any]:
 
 
 def _strict_mode(declared: Any) -> Any:
-    """The ``plan`` or ``dont_ask`` mode of a file's ``approval`` block, else ``None``."""
+    """The ``plan`` or ``dont_ask`` mode of an ``approval`` block, else ``None``. ``backend: plan`` is that mode too."""
+    if isinstance(declared, dict):
+        if declared.get("enabled") is False:
+            return None
+        plans = str(declared.get("backend")).lower().strip() == "plan"
+        declared = "plan" if plans else declared.get("permission_mode")
     try:
         from praisonaiagents.permissions import PermissionMode
-        mode = PermissionMode.resolve(declared.get("permission_mode") if isinstance(declared, dict) else declared)
+        mode = PermissionMode.resolve(declared)
     except (ImportError, AttributeError):  # older core
         return None
     return mode if mode in (PermissionMode.PLAN, PermissionMode.DONT_ASK) else None
@@ -234,14 +239,16 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     Call after :func:`attach_file_permissions`. A file without rules, or a user
     with rules of their own, keeps the default prompt. ``auto`` and ``bypass``
     settle the file's own ``ask`` rules only: tools that need an approval
-    without any rule still need one. With ``chosen_by_user`` the block holds the
+    without any rule still need one. ``plan`` always applies, because it only
+    refuses. With ``chosen_by_user`` the block holds the
     user's own ``--approval``, which also answers the user's rules and approves
     what it does in any other run.
     """
     name = approval.get("backend") if isinstance(approval, dict) else None
     rules = getattr(agent, "_file_permissions", None)
-    if not chosen_by_user and getattr(getattr(agent, "_permission_manager", None), "_user_rules", None):
-        agent._permission_mode = _strict_mode(approval) or agent._permission_mode  # an ``allow`` does not lift it
+    mode = _strict_mode(approval)
+    if mode:  # an ``allow`` does not lift it; an AudioAgent and its kind have no mode of their own
+        agent._permission_mode = mode
     if not name or approval.get("enabled") is False or not (rules or chosen_by_user):
         return
     try:
@@ -249,8 +256,6 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
         user_rules = get_user_permissions()
     except ImportError:  # older core, see ``attach_file_permissions``
         user_rules = {}
-    if not (rules or user_rules):
-        return
     if user_rules and not chosen_by_user:
         import logging
         logging.getLogger(__name__).warning(

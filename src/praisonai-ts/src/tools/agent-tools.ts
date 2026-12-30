@@ -9,6 +9,7 @@ import { MCP_TOOL } from '../utils/mcp-pagination';
 import { askWhenNeeded } from '../agent/features/approval-gate';
 import { sameAgent } from '../agent/loop/tool-objects';
 import { describeFunction, takesValues } from './from-function';
+import { nestedDefinition } from './tool-definition';
 
 /** One entry of an Agent's `tools`: a function, a tool object, or a named set of tool objects. */
 export type AgentTool = ((...args: any[]) => any) | object;
@@ -93,8 +94,8 @@ function normalizeTool(given: Record<string, any>, place: string, key?: string):
     if (name && isObject(tool.inputSchema) && tool.type === undefined && !tool.function) {
       throw new TypeError(`${place} only describes the tool "${name}": it has no execute(). For an MCP client, pass \`await client.getToolsAsAISDK()\` instead of \`listTools()\`.`);
     }
-    // Already a definition: OpenAI's, a flat one, or a tool the provider runs itself.
-    if (name || typeof tool.type === 'string') return { name: name ?? tool.type, definition: tool };
+    // Already a definition: OpenAI's, or a tool the provider runs itself.
+    if (name || typeof tool.type === 'string') return { name: name ?? tool.type, definition: nestedDefinition(tool) };
     throw notATool(tool, place);
   }
   if (!name) {

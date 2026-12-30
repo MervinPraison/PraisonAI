@@ -6,7 +6,7 @@
  * Run: npx ts-node examples/js/embeddings/retrieval.ts
  */
 
-import { embed, embedMany, cosineSimilarity } from '../../../src/praisonai-ts/dist/llm/embeddings';
+import { embed, embedMany, cosineSimilarity } from 'praisonai';
 
 interface Document {
   id: string;

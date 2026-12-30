@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { Agent, YAMLWorkflowParser, createWorkflowFromYAML, loadWorkflowFromFile, parseYAMLWorkflow } from '../../../src';
+import { Agent, YAMLWorkflowParser, createWorkflowFromYAML, loadWorkflowFromFile, parseYAMLWorkflow, validateWorkflowDefinition } from '../../../src';
 
 let server: ModelServer;
 let env: NodeJS.ProcessEnv;
@@ -150,6 +150,63 @@ steps: [{ agent: a, action: Go, guardrail: Be kind }]
   expect(server.requests[0].body.tool_choice).toBe('required');
   expect(server.requests[0].toolNames).toEqual(['look']);
   for (const text of ["process 'hierarchical'", "no tool named 'nope'", "'max_rpm' has no effect", "'guardrail' has no effect"]) expect(warnings()).toContain(text);
+});
+
+it.each([
+  ['at the top', 'durable: true\n', "Workflow 'W'"],
+  ['in the settings', 'workflow: { durable: true }\n', "Workflow 'W'"],
+  ['in a step', '', "Step 's'"],
+])('says that `durable` %s has no effect, so that nobody counts on it after a crash', (_, line, place) => {
+  new YAMLWorkflowParser({ up: (text: string) => text }).parseString(`name: W\n${line}steps: [{ name: s, tool: up, durable: ${!line} }]`);
+  expect(warnings()).toContain(`${place}: 'durable' has no effect in a YAML workflow of the JavaScript SDK`);
+});
+
+describe('a slip in a key', () => {
+  const names = (yaml: string) => {
+    const parser = new YAMLWorkflowParser({ up: (text: string) => text });
+    for (const name of ['a', 'b']) parser.registerAgent(name, { chat: async (text: string) => text });
+    parser.parseString(yaml);
+    return warned.mock.calls.map(([line]) => String(line)).filter((line) => / (is|are) not (a key|keys) of /.test(line)).map((line) => line.replace(/^.*?(?=(Workflow|Step|Task|A step) )/, ''));
+  };
+
+  it.each([
+    ['in a step', 'steps: [{ agent: a, actoin: Write the report }]', "Step 'a': 'actoin' is not a key of a step. Did you mean 'action'?"],
+    ['two in one step', 'steps: [{ name: s, agent: a, max_retrys: 2, expected_ouput: x }]', "Step 's': 'max_retrys', 'expected_ouput' are not keys of a step. Did you mean 'max_retries', 'expected_output'?"],
+    ['that is like no key', 'steps: [{ name: s, agent: a, colour: red }]', "Step 's': 'colour' is not a key of a step."],
+    ['at the top', 'topicc: tea\nsteps: [{ agent: a }]', "Workflow 'W': 'topicc' is not a key of a workflow. Did you mean 'topic'?"],
+    ['in the settings', 'workflow: { verbos: true }\nsteps: [{ agent: a }]', "Workflow 'W': 'verbos' is not a key of 'workflow:'. Did you mean 'verbose'?"],
+    ['in the task of a role', 'roles: { r: { role: R, backstory: B, tasks: { t: { descripton: Go } } } }', "Task 't': 'descripton' is not a key of a task. Did you mean 'description'?"],
+    ['in a loop', 'steps: [{ loop: { ovr: xs, from_csv: x.csv }, agent: a }]', "Step 'a': 'ovr' is not a key of 'loop:'. Did you mean 'over'?"],
+    ['in the step of a loop', 'steps: [{ loop: { over: xs }, step: { agent: a, acton: x } }]', "Step 'a': 'acton' is not a key of a step. Did you mean 'action'?"],
+    ['in a repeat', 'steps: [{ repeat: { untl: ok }, agent: a }]', "Step 'a': 'untl' is not a key of 'repeat:'. Did you mean 'until'?"],
+    ['in a list of parallel steps', 'steps: [{ parallel: [{ agent: a, acton: x }, { agent: b }] }]', "Step 'a': 'acton' is not a key of a step. Did you mean 'action'?"],
+    ['in parallel', 'steps: [{ parallel: { max_worker: 2, steps: [{ agent: a }] } }]', "Step 'parallel': 'max_worker' is not a key of 'parallel:'. Did you mean 'max_workers'?"],
+    ['in an if', 'steps: [{ if: { condition: "1 > 0", than: [{ agent: a }], then: [{ agent: b }] } }]', "Step 'if': 'than' is not a key of 'if:'. Did you mean 'then'?"],
+    ['behind an if', 'steps: [{ if: { condition: "1 > 0", then: [{ agent: b, acton: x }] } }]', "Step 'b': 'acton' is not a key of a step. Did you mean 'action'?"],
+    ['next to a condition', 'steps: [{ condition: "1 > 0", nme: x, route: { x: a } }]', "Step 'route': 'nme' is not a key of a step. Did you mean 'name'?"],
+  ])('is named: %s', (_, yaml, said) => {
+    expect(names(`name: W\n${yaml}`)).toEqual([said]);
+  });
+
+  it('is not seen in notes of your own, in keys that only Python reads, or in the names of routes', () => {
+    expect(names(`
+name: W
+x-owner: me
+_draft: true
+metadata: { any: thing }
+steps:
+  - { agent: a, x-note: later, _why: because, context: [b], callback: none }
+  - { name: r, route: { anything: a, default: b } }
+  - { include: { recipe: other, input: x } }
+`)).toEqual([]);
+  });
+
+  it('is in the list of validateWorkflowDefinition()', () => {
+    expect(validateWorkflowDefinition(parseYAMLWorkflow('name: W\nsteps:\n  - name: s\n    typ: agent\n    agent: a\n')))
+      .toEqual(["Step 's': 'typ' is not a key of a step. Did you mean 'type'?"]);
+    expect(validateWorkflowDefinition({ name: 'W', steps: [{ name: 's', type: 'agent', agent: 'a', outptu: 'x' } as any] }))
+      .toEqual(["Step 's': 'outptu' is not a key of a step. Did you mean 'output'?"]);
+  });
 });
 
 it('reads conditions, a repeat over steps and `until` with a variable', async () => {

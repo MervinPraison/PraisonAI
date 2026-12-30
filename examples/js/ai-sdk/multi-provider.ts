@@ -12,7 +12,7 @@
  *   GOOGLE_API_KEY - Your Google API key
  */
 
-import { createAISDKBackend } from 'praisonai';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 const PROMPT = 'Explain what an API is in one sentence.';
 
@@ -45,9 +45,9 @@ async function main() {
   console.log(`Prompt: "${PROMPT}"`);
 
   const providers = [
-    'openai/gpt-4o-mini',
-    'anthropic/claude-3-haiku-20240307',
-    'google/gemini-1.5-flash',
+    'openai/gpt-6-luna',
+    'anthropic/claude-haiku-4-5',
+    'google/gemini-3.8-flash',
   ];
 
   const results = await Promise.all(providers.map(testProvider));

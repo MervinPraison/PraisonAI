@@ -98,11 +98,11 @@ const points = () => import('./hook-points');
 const isIdle = (own: HooksManager | undefined) => !own && sharedHooks.length === 0;
 
 /** Run a turn between `run_started` and `run_completed`; `run` gets the prompt as `pre_user_prompt` left it. */
-export async function runWithHooks(
+export function runWithHooks(
   agent: HookedAgent, prompt: string, signal: AbortSignal | undefined, run: (prompt: string) => Promise<string>,
 ): Promise<string> {
   if (isIdle(agent.getHooks())) return run(prompt);
-  return (await points()).hookRun(agent, prompt, signal, run);
+  return points().then((loaded) => loaded.hookRun(agent, prompt, signal, run));
 }
 
 /** `agent_start`: the prompt to go on with. Throws when a hook blocks the run. */

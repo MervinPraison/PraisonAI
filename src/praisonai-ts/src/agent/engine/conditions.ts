@@ -7,6 +7,7 @@
  *   {{score}} > 80              numbers; also >=, <, <=
  *   {{status}} == approved      the same number or text; also !=. === and !== keep "80" and 80 apart
  *   {{answer}} contains yes     yes in {{answer}}
+ *   {{answer}} not contains no  does not contain; no not in {{answer}} (beyond Python)
  *   {{premium}}                 there is a value, and it is not false, 0, no, off, none or null
  *
  * Beyond Python, a condition without any `{{ }}` names its variable directly
@@ -42,7 +43,7 @@ export function valueText(value: unknown): string {
 }
 
 const PLACEHOLDER = /\{\{([^}]+)\}\}/g;
-const OPERATOR = /\s(?:contains|in)\s|===|!==|>=|<=|==|!=|>|</i;
+const OPERATOR = /\s(?:does\s+not\s+contain|not\s+contains|contains|not\s+in|in)\s|===|!==|>=|<=|==|!=|>|</i;
 const NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
 const QUOTED = /^(["'])(.*)\1$/s;
 const JOINED = /\s(?:and|or)\s|&&|\|\|/i;
@@ -97,7 +98,8 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
 
   const op = found[0].trim().toLowerCase();
   const equality = op[0] === '=' || op[0] === '!';
-  const word = op === 'in' || op === 'contains';
+  const isIn = /\bin$/.test(op);
+  const word = isIn || op.includes('contain');
   const from = condition.slice(0, found.index).trim();
   const to = condition.slice(found.index + found[0].length).trim();
 
@@ -116,7 +118,7 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
       || parts.slice(first).some(isValue) || (bare && parts.slice(1).some((part) => OPERATOR.test(part)))));
   };
   const open = (side: string): number => side.split('(').length - side.split(')').length;
-  if (isCompound(maskedFrom, 0) || isCompound(maskedTo, 1) || (word && /\0\s+(?:is\s+)?not$/i.test(maskedFrom))
+  if (isCompound(maskedFrom, 0) || isCompound(maskedTo, 1) || (word && /\0\s+(?:is|(?:is\s+)?not)$/i.test(maskedFrom))
     || (maskedFrom[0] === '(' && open(maskedFrom) > 0 && open(maskedTo) < 0)) {
     return unreadable(oneOnly);
   }
@@ -124,7 +126,7 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
   // Without `{{ }}`, one side is the name of a variable: the left one, or the right one of
   // `yes in answer` and `80 < score`. The other side is a text.
   const isLiteral = QUOTED.test(from) || NUMBER.test(from);
-  const nameSide = op === 'in' ? (isLiteral || lookup(from) === undefined || lookup(to) !== undefined ? 'to' : 'from')
+  const nameSide = isIn ? (isLiteral || lookup(from) === undefined || lookup(to) !== undefined ? 'to' : 'from')
     : isLiteral && !word ? 'to' : 'from';
   const operand = (text: string, side: 'from' | 'to'): any => {
     if (QUOTED.test(text)) return fill(unquoted(text));
@@ -143,7 +145,7 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
   const right = operand(to, 'to');
   const leftText = valueText(left).trim();
   const rightText = valueText(right).trim();
-  const negated = op[0] === '!';
+  const negated = op[0] === '!' || (word && /\bnot\b/.test(op));
 
   const asksForNothing = (text: string): boolean => /^(null|""|'')$/.test(text);
   if (equality && (asksForNothing(from) || asksForNothing(to))) {
@@ -156,8 +158,8 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
   if (!leftText || !rightText) return bare && negated;
 
   if (word) {
-    const [needle, text] = op === 'in' ? [leftText, rightText] : [rightText, leftText];
-    return text.toLowerCase().includes(needle.toLowerCase());
+    const [needle, text] = isIn ? [leftText, rightText] : [rightText, leftText];
+    return text.toLowerCase().includes(needle.toLowerCase()) !== negated;
   }
   if (op === '===' || op === '!==') return (left === right) !== negated;
   const numbers = NUMBER.test(leftText) && NUMBER.test(rightText);
