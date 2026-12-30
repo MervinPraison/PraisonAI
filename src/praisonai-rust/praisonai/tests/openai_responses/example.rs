@@ -13,10 +13,10 @@ mod check;
 fn right(request: &Request) -> Reply {
     let image = "data:image/png;base64,";
     if request.body.to_string().contains(image) {
-        let colours = "Red, then blue.";
+        let number = "It is 4729.";
         return match request.head.starts_with("post /v1/chat/completions ") {
-            true => Reply::text(colours),
-            false => says(colours).render(request.streams()),
+            true => Reply::text(number),
+            false => says(number).render(request.streams()),
         };
     }
     if request.head.starts_with("post /v1/chat/completions ") {

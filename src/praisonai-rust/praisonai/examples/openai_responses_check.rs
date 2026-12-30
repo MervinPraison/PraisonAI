@@ -74,15 +74,16 @@ async fn a_tool_turn(config: &LlmConfig, tools: &[ToolDefinition]) -> Checked {
     Ok(format!("commentary this time: {commentary}, then {seen}"))
 }
 
-/// A PNG whose left half is red and whose right half is blue.
-const PICTURE: &str =
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAABlBMVEX/\
-    AAAAAP9sof2OAAAAKklEQVR42u3MQREAAAwCINe/9CL49yAASXFFBAKBQCAQCAQCgUAgEKwHD5QACAGx6jEAAAAAAElF\
-    TkSuQmCC";
+/// A PNG of the number 4729, 512 pixels wide. Smaller pictures, and questions about
+/// left and right, are hard for the cheapest model.
+const PICTURE: &str = "data:image/png;base64,\
+    iVBORw0KGgoAAAANSUhEUgAAAgAAAAEAAQAAAADt6/PKAAAAgUlEQVR42u3ZIQ7AIAwF0N7/0mAIydhEw2bo3jek\
+    goer+ER7mQAAAAAAAFASiMGMM2YyIwAAqAzMXfE4rq8BAAAAAAAAAAAAAAAAAAB+BFy6pduNRBEFAACKALkNsv5Q\
+    AQAAAAAAAAAAAAAAAAAAAB8XUQAA4DhgJwAAAAAAAMoBHWPOjk2wQndxAAAAAElFTkSuQmCC";
 
 /// Show the picture to the model through this provider, and to an agent if asked.
 async fn an_image(llm: Arc<dyn LlmProvider>, agent: bool) -> Checked {
-    let question = "Which colour is the left half, and which the right half?";
+    let question = "Which number is in the picture?";
     let picture = ImageInput::url(PICTURE)?;
     let answer = if agent {
         let agent = Agent::new().instructions("Be brief.").llm_provider(llm);
@@ -95,8 +96,7 @@ async fn an_image(llm: Arc<dyn LlmProvider>, agent: bool) -> Checked {
         let messages = [Message::user(question).with_images([picture])];
         llm.respond(LlmRequest::new(&messages, None)).await?.content
     };
-    let text = answer.to_lowercase();
-    let is_right = matches!((text.find("red"), text.find("blue")), (Some(r), Some(b)) if r < b);
+    let is_right = answer.replace([' ', ','], "").contains("4729");
     is_right.then_some(answer.clone()).ok_or(answer.into())
 }
 
