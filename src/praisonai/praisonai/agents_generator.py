@@ -1691,15 +1691,8 @@ class AgentsGenerator:
 
     def _is_workflow_yaml(self, config):
         """Check if configuration is workflow mode YAML."""
-        process_type = config.get('process', 'sequential')
-        has_steps = 'steps' in config
-        has_workflow_config = 'workflow' in config
-        workflow_type = config.get('type')
-        return (
-            process_type == 'workflow'
-            or (has_steps and has_workflow_config)
-            or workflow_type in {'job', 'hybrid'}
-        )
+        from .config.validator import runs_as_workflow
+        return runs_as_workflow(config)
 
     def _validate_adapter_cli_capabilities(self, adapter) -> None:
         """Reject CLI modes an adapter would otherwise silently ignore."""

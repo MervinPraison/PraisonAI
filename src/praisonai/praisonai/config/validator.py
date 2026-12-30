@@ -36,6 +36,26 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "human_input",
     "create_directory",
 }
+# Task keys that only the workflow parser reads, from tasks under a role
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, so
+# a ``guardrail`` there must warn.
+_WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
+    "action",
+    "guardrail",
+    "max_retries",
+    "on_error",
+    "retry_delay",
+    "skip_on_failure",
+}
+
+
+def runs_as_workflow(config: Dict[str, Any]) -> bool:
+    """True when ``praisonai file.yaml`` runs this configuration as a workflow, not as a team."""
+    return (
+        config.get('process', 'sequential') == 'workflow'
+        or ('steps' in config and 'workflow' in config)
+        or config.get('type') in ('job', 'hybrid')
+    )
 
 
 class ConfigValidator:
@@ -384,6 +404,10 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
+        # The workflow parser makes steps of the tasks only when the file has no steps
+        # and names its agents under ``roles``.
+        reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
+        task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -412,19 +436,22 @@ class ConfigValidator:
                                     task_config,
                                     f"{section}.{agent_name}.tasks.{task_name}",
                                     file_prefix,
+                                    task_fields,
                                 ))
 
         # Top-level tasks: list form
         if isinstance(config.get('tasks'), list):
             for index, task_config in enumerate(config['tasks']):
                 warnings.extend(self._unknown_task_fields(
-                    task_config, f"tasks[{index}]", file_prefix,
+                    task_config, f"tasks[{index}]", file_prefix, task_fields,
                 ))
 
         return warnings
 
     @staticmethod
-    def _unknown_task_fields(task_config: Any, where: str, file_prefix: str) -> List[str]:
+    def _unknown_task_fields(
+        task_config: Any, where: str, file_prefix: str, known: frozenset,
+    ) -> List[str]:
         """Warn about each task field the runtime will ignore."""
         if not isinstance(task_config, dict):
             return []
@@ -432,5 +459,5 @@ class ConfigValidator:
             f"{file_prefix}{where}: Unknown field '{field}'. "
             f"This field will be ignored."
             for field in task_config
-            if field not in _KNOWN_TASK_FIELDS
+            if field not in known
         ]
