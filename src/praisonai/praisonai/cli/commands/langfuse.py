@@ -180,16 +180,19 @@ def langfuse_start(
                 env_vars[key.strip()] = value.strip()
     
     # Set default or custom credentials
-    default_email = email or env_vars.get("LANGFUSE_INIT_USER_EMAIL") or "admin@langfuse.com"
+    saved_email = env_vars.get("LANGFUSE_INIT_USER_EMAIL")
+    default_email = email or saved_email or "admin@langfuse.com"
     # The first start creates the login, so a later one keeps what the file holds.
     saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
-    never_used = saved_password == "admin12345" and not env_vars.get("LANGFUSE_INIT_ORG_ID")
-    if never_used:
+    never_used = bool(saved_password) and not env_vars.get("LANGFUSE_INIT_ORG_ID")
+    if never_used and (password or saved_password == "admin12345"):
         saved_password = None  # Langfuse creates no login without an organisation id
+    elif saved_email and default_email != saved_email:
+        saved_password = None  # another login, so not with the password of the first
     if password and saved_password and password != saved_password:
         # Langfuse reads it only when it creates the login, so the file would name a wrong one.
-        console.print(f"[yellow]⚠️  --password is not used: this instance has the password in {env_file}. "
-                      "Change it in the web UI.[/yellow]")
+        console.print(f"[yellow]⚠️  --password is not used: the login was made with the password in "
+                      f"{env_file}. Change it in the web UI.[/yellow]")
     default_password = saved_password or password or secrets.token_urlsafe(18)
     new_password = not password and not saved_password
     default_name = "Admin User"
@@ -219,7 +222,8 @@ def langfuse_start(
         if never_used:
             console.print(f"[dim]If you already signed up as {default_email}, your own password still applies.[/dim]")
     elif default_password == "admin12345":
-        console.print("[yellow]⚠️  This login has the old default password. Change it in the web UI.[/yellow]")
+        console.print("[yellow]⚠️  This login was made with the old default password. "
+                      "If you still use it, change it in the web UI.[/yellow]")
     
     # Start Docker Compose
     console.print(f"[blue]🚀 Starting Langfuse on {host}:{port}[/blue]")

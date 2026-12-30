@@ -693,3 +693,25 @@ def test_the_login_is_created_with_an_organisation(tmp_path, empty):
     assert "LANGFUSE_INIT_ORG_ID=default-org" in env.read_text().splitlines()
     assert saved != "admin12345" and shown.count(saved) == 1
     assert "your own password still applies" in shown
+
+
+def test_another_email_gets_a_password_of_its_own(tmp_path):
+    _, first = _start(tmp_path)
+    shown, second = _start(tmp_path, "--email", "new@example.com")
+    assert second != first and shown.count(second) == 1
+    env = (tmp_path / "langfuse" / ".env").read_text().splitlines()
+    assert "LANGFUSE_INIT_USER_EMAIL=new@example.com" in env
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--email", "third@example.com", "--password", given)[1] == given
+    assert _start(tmp_path)[1] == given  # a later start keeps both
+    assert "LANGFUSE_INIT_USER_EMAIL=third@example.com" in (tmp_path / "langfuse" / ".env").read_text().splitlines()
+
+
+def test_a_given_password_counts_while_there_is_no_login(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    saved = "-".join(["from", "the", "file"])
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--password", given)[1] == given
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    assert _start(tmp_path)[1] == saved
