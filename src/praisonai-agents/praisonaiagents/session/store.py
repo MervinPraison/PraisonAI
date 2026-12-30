@@ -2666,6 +2666,8 @@ class DefaultSessionStore:
 
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """List sessions with metadata; directory read errors propagate."""
+        if limit is not None and limit <= 0:
+            return []
         sessions = []
         for stem, data in self._iter_session_files():
             sessions.append(self._session_row(data, stem))
@@ -2688,6 +2690,8 @@ class DefaultSessionStore:
         Returns:
             List of session IDs belonging to the specified agent
         """
+        if limit is not None and limit <= 0:
+            return []
         session_ids = []
         for stem, data in self._iter_session_files():
             if data.get("agent_name") == agent_name:
@@ -2805,12 +2809,15 @@ class DefaultSessionStore:
         Returns:
             List of session IDs linked to the gateway agent
         """
+        if limit == 0:
+            return []
         session_ids = []
         for stem, data in self._iter_session_files():
             if data.get("agent_id") == agent_id:
                 session_ids.append(data.get("session_id", stem))
-        
-        return session_ids[:limit]
+
+        # A negative limit means no limit, as in the SQLite stores.
+        return session_ids if limit is None or limit < 0 else session_ids[:limit]
     
     # ── Cross-Session Recall (Issue #2184) ────────────────────────────
     #
@@ -3007,8 +3014,9 @@ class DefaultSessionStore:
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or (limit is not None and limit <= 0):
             return []
+        window = max(window, 0)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]
@@ -3120,6 +3128,7 @@ class DefaultSessionStore:
             except (TypeError, ValueError):
                 anchor = len(messages) - 1
         anchor = max(0, min(anchor, len(messages) - 1))
+        window = max(window, 0)
 
         start = max(0, anchor - window)
         end = min(len(messages), anchor + window + 1)
