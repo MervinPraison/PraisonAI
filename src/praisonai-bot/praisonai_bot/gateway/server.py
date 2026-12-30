@@ -15741,8 +15741,14 @@ class WebSocketGateway:
         if gw_cfg.get("control") is not None:
             from praisonaiagents.gateway import EmergencyStopConfig
 
+            control = gw_cfg["control"]
             try:
-                self.config.control = EmergencyStopConfig.from_dict(gw_cfg["control"])
+                # A misspelt key would leave the operator without the pause.
+                if unknown := [k for k in control if k not in ("backend", "path")]:
+                    raise ValueError(f"unknown key {unknown[0]!r}; expected 'backend' and 'path'")
+                if control.get("path") and "backend" not in control:
+                    raise ValueError("'path' needs 'backend: file'")
+                self.config.control = EmergencyStopConfig.from_dict(control)
             except ValueError as e:
                 raise ValueError(f"Invalid gateway.control config: {e}") from e
             self._configure_emergency_stop()

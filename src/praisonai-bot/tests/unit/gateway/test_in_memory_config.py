@@ -221,7 +221,7 @@ def test_the_pause_of_gateway_yaml_reaches_the_gate(isolated, monkeypatch, tmp_p
     _start(monkeypatch, gw, cfg)
     assert gw._admission_gate._estop is gw._estop is kanban_dispatcher._emergency_stop
 
-    with pytest.raises(ValueError, match="gateway.control"):
-        _start(monkeypatch, WebSocketGateway(port=9999), {
-            **cfg, "gateway": {"control": {"backend": "file"}},
-        })
+    path = control["path"]
+    for wrong in ({"backend": "file"}, {"backed": "file", "path": path}, {"path": path}):
+        with pytest.raises(ValueError, match="gateway.control"):
+            _start(monkeypatch, WebSocketGateway(port=9999), {**cfg, "gateway": {"control": wrong}})
