@@ -199,6 +199,8 @@ export function planTasks(
         humanInput: task.humanInput,
         humanReviewPrompt: task.humanReviewPrompt,
         maxRetries: task.hasOwnRetryLimit ? task.maxRetries : undefined,
+        retryDelay: task.retryDelay,
+        maxRetryDelay: task.maxRetryDelay,
         outputJson: task.outputJson,
         outputPydantic: task.outputPydantic,
         config: task.config,

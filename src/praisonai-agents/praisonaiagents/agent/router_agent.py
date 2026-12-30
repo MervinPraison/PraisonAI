@@ -19,9 +19,10 @@ from ..trace.protocol import get_default_emitter
 
 logger = get_logger(__name__)
 
-# Environment variables that hold a key for each provider in ModelRouter.DEFAULT_MODELS.
+# Environment variables that make a provider in ModelRouter.DEFAULT_MODELS usable.
 _PROVIDER_KEY_VARS: Dict[str, tuple] = {
-    "openai": ("OPENAI_API_KEY",),
+    # A local server set by its address often needs no key.
+    "openai": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"),
     "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "deepseek": ("DEEPSEEK_API_KEY",),
@@ -82,7 +83,10 @@ class RouterAgent(Agent):
         if fallback_model:
             self.fallback_model = fallback_model
         elif models and self.available_models:
-            self.fallback_model = kwargs.get('llm') or next(iter(self.available_models))
+            primary = kwargs.get('llm')
+            if isinstance(primary, dict):  # a model with its settings
+                primary = primary.get('model')
+            self.fallback_model = primary or next(iter(self.available_models))
         else:
             self.fallback_model = os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
 

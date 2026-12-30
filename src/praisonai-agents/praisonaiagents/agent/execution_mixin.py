@@ -679,9 +679,13 @@ class ExecutionMixin:
         """
         self._init_db_session()
         self._init_session_store()
-        for role, content in (("user", prompt), ("assistant", answer)):
-            self._append_to_chat_history({"role": role, "content": content})
-            self._persist_message(role, content)
+        turn = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+        self._append_to_chat_history(*turn)
+        # An answer is never written without its question.
+        if self._db is None:
+            self._persist_messages([{**turn[0], "_staged_at": None}, turn[1]])
+        elif self._persist_message("user", prompt):
+            self._persist_message("assistant", answer)
         msid = getattr(self.backend, 'managed_session_id', None)
         if msid and self._session_store is not None:
             sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)

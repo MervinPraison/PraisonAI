@@ -210,9 +210,11 @@ class TestAgainstTheRealStore:
 
 class TestRecapsAndReplacedHistory:
     @pytest.fixture
-    def stores(self, tmp_path, key):
+    def stores(self, tmp_path, key, monkeypatch):
         from praisonaiagents.session import DefaultSessionStore
 
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
         inner = DefaultSessionStore(session_dir=str(tmp_path))
         return tmp_path, inner, EncryptedSessionStore(inner, key=key)
 
@@ -256,3 +258,24 @@ class TestRecapsAndReplacedHistory:
         store.add_message("s1", "user", SECRET)
         assert store.get_session("s1").messages[0].content == SECRET
         assert all(SECRET not in m.content for m in inner._cache["s1"].messages)
+
+
+def test_a_lean_store_looks_as_lean_when_it_is_wrapped(key):
+    """Callers check for a method and have another way without it."""
+    from praisonaiagents.session import DefaultSessionStore
+
+    class Lean:
+        def add_message(self, session_id, role, content, metadata=None):
+            return True
+
+        def get_chat_history(self, session_id, max_messages=None):
+            return []
+
+    wrapped = EncryptedSessionStore(Lean(), key=key)
+    for name in (
+        "get_working_history", "set_chat_history", "append_compaction_checkpoint",
+        "upsert_partial_assistant_message", "discard_partial_assistant_message",
+    ):
+        assert not hasattr(wrapped, name), name
+        assert callable(getattr(EncryptedSessionStore, name))
+        assert hasattr(DefaultSessionStore, name), name

@@ -31,6 +31,7 @@ def _chat(agent, prompt, answer):
 def _key(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
 
 
 def test_messages_go_to_the_given_store(tmp_path):

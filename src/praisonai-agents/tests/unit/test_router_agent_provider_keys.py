@@ -45,6 +45,19 @@ def test_without_any_key_all_models_stay():
     assert list(agent.available_models) == [m.name for m in ModelRouter.DEFAULT_MODELS]
 
 
+def test_a_server_set_by_its_address_needs_no_key(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a-fake")
+    agent = _agent()
+    assert _providers(agent) == {"openai", "anthropic"}
+    assert agent._select_model_for_task("What is 2+2?") == "gpt-6-luna"
+
+
+def test_a_primary_model_with_settings():
+    agent = _agent(models=["gpt-6-luna"], primary_model={"model": "gpt-6-luna", "temperature": 0.2})
+    assert agent.fallback_model == "gpt-6-luna"
+
+
 def test_own_endpoint_and_named_models_are_not_filtered(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
     gateway = _agent(base_url="http://127.0.0.1:9/v1", api_key="k")

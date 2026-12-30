@@ -47,3 +47,12 @@ def test_wait_is_capped_async(monkeypatch):
 
 def test_default_is_five_minutes():
     assert Task(description="x").max_retry_delay == 300
+
+
+def test_a_planned_task_keeps_the_waits_of_the_task_it_replaces(monkeypatch):
+    from praisonaiagents.planning import Plan, PlanStep
+
+    team = _team(monkeypatch, max_retry_delay=15)
+    plan = Plan(name="Plan", steps=[PlanStep(description="Do it", agent="Worker")])
+    planned, = team._build_plan_tasks(plan, dict(team.tasks))
+    assert (planned.retry_delay, planned.max_retry_delay) == (10, 15)

@@ -8,6 +8,12 @@ from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.session.store import DefaultSessionStore
 
 
+@pytest.fixture(autouse=True)
+def _own_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+
 class Backend:
     """The smallest managed backend."""
 
@@ -78,3 +84,43 @@ def test_a_stream_that_is_closed_early_is_not_recorded():
     next(stream)
     stream.close()
     assert db.rows == {}
+
+
+class PickyDb(MemoryDb):
+    """A database that does not take the user's messages."""
+
+    def on_user_message(self, session_id, content, metadata=None):
+        raise OSError("disk full")
+
+
+class PickyStore:
+    """A store with only the two required methods, which refuses the first message."""
+
+    def __init__(self):
+        self.rows, self.refused = [], 0
+
+    def add_message(self, session_id, role, content, metadata=None):
+        if not self.refused:
+            self.refused += 1
+            return False
+        self.rows.append((role, content))
+        return True
+
+    def get_chat_history(self, session_id, max_messages=None):
+        return []
+
+
+def test_an_answer_is_never_kept_without_its_question():
+    db = PickyDb()
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(db=db, session_id="s4"))
+    ask(agent, "sync")
+    assert db.rows == {}
+
+
+def test_auto_save_writes_a_refused_turn_again_and_in_order():
+    store = PickyStore()
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(session_store=store, session_id="s5", auto_save="s5"))
+    ask(agent, "sync")
+    assert store.rows == TURN

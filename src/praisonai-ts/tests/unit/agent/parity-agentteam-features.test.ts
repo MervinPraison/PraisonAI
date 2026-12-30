@@ -8,7 +8,8 @@
  */
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
-import { Agent, AgentTeam } from '../../../src/agent';
+import { Agent, AgentTeam, Task } from '../../../src/agent';
+import { planTasks } from '../../../src/agent/team-planning';
 import { Memory } from '../../../src/memory/memory';
 import { resetParityNotices } from '../../../src/utils/parity-notice';
 
@@ -296,6 +297,14 @@ describe('AgentTeam planning', () => {
     expect(results).toHaveLength(2);
     expect(team.getPlan()?.steps.map((s) => s.description)).toEqual(['Gather sources', 'Draft the answer']);
     expect(team.getTodoList()?.getCompleted()).toHaveLength(2);
+  });
+
+  it('a plan step waits between two tries as long as the task it replaces', () => {
+    const agent = new Agent({ name: 'one', instructions: 'a', llm: 'member-model', ...quiet });
+    const task = new Task({ name: 't', description: 'research', agent, retryDelay: 10, maxRetryDelay: 15 });
+    const plan = { steps: [{ id: 's1', description: 'Gather sources', dependencies: [], metadata: { agent: 'one' } }] } as any;
+    const [step] = planTasks(plan, [agent], [{ task, agent }], (config) => new Task(config));
+    expect([step.retryDelay, step.maxRetryDelay]).toEqual([10, 15]);
   });
 
   it('control: without planning the original task runs and no planner is asked', async () => {
