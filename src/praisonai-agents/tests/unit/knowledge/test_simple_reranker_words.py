@@ -24,6 +24,7 @@ def _score(query, text):
         ("Is it open at 10:30?", "Doors: 10:30, sharp."),
         ("Do you support C++?", "Languages: C++, Rust."),
         ("Do you support node.js?", "Runtimes (Node.js)."),
+        ("Do you support HTTP/2?", "Protocols: HTTP/2, HTTP/1.1."),
     ],
 )
 def test_the_word_asked_about_counts_whatever_punctuation_is_next_to_it(query, text):
@@ -44,6 +45,10 @@ def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
     "query, text",
     [
         ("Do you support C++?", "Languages: C#, C."),
+        # "HTTP/2" is one word: a passage about HTTP/1.1 does not answer it,
+        # and neither does one that merely contains the number 2.
+        ("Do you support HTTP/2?", "Protocols: HTTP/1.1."),
+        ("Do you support HTTP/2?", "There are 2 protocols."),
         ("Who paid $1,200.50?", "Invoice total $1,200 or 200.50."),
         ("What is the deductible?", "What is needed is the policy number."),
         ("What's the deductible?", "What's the policy number."),
@@ -68,6 +73,17 @@ def test_a_contraction_of_a_common_word_does_not_count():
     )
     assert [result.original_index for result in results] == [0, 1]
     assert results[1].score == 0
+
+
+def test_common_words_in_the_passage_do_not_dilute_the_score():
+    # Common words are left out of the query, so leaving them in the
+    # document only enlarged the union: the same answer scored less for
+    # being written as a sentence.
+    plain = _score("What is the deductible?", "Deductible: $500.")
+    sentence = _score(
+        "What is the deductible?", "What is the deductible? It is $500."
+    )
+    assert sentence == plain > 0
 
 
 def test_a_question_of_only_common_words_still_matches_them():

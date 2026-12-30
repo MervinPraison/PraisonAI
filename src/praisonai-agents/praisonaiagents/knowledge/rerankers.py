@@ -95,11 +95,12 @@ def get_reranker_registry() -> RerankerRegistry:
 
 
 # What stands between two words: spaces, brackets, quotes and sentence marks, but
-# not the marks inside "$1,200.50", "10:30", "node.js" or "co-pay", nor those of
-# "C++" and "C#".
+# not the marks inside "$1,200.50", "10:30", "node.js", "co-pay" or "HTTP/2",
+# nor those of "C++" and "C#". A slash before a digit joins a version or a
+# fraction to what precedes it; other slashes ("and/or") separate words.
 _WORD_BREAK_RE = re.compile(
     r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
-    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:/]|[,:/](?!\d)"""
+    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|/(?!\d)"""
 )
 
 
@@ -115,15 +116,9 @@ def _words(text: str) -> Set[str]:
 _CONTRACTIONS = ("'s", "'re", "'m", "'ve", "'ll", "'d")
 
 
-def _query_terms(query: str) -> Set[str]:
-    """The words a query asks about, without the common words around them.
-
-    Falls back to every word when the query is only common words, so such a
-    question still matches them. Shared with the RAG SimpleReranker.
-    """
+def _without_common_words(terms: Set[str]) -> Set[str]:
+    """``terms`` without the common words among them."""
     from ..storage.sqlite import _SEARCH_STOP_WORDS
-
-    terms = _words(query)
 
     def common(term: str) -> bool:
         term = term.replace("’", "'")
@@ -134,7 +129,17 @@ def _query_terms(query: str) -> Set[str]:
             for suffix in _CONTRACTIONS
         )
 
-    return {term for term in terms if not common(term)} or terms
+    return {term for term in terms if not common(term)}
+
+
+def _query_terms(query: str) -> Set[str]:
+    """The words a query asks about, without the common words around them.
+
+    Falls back to every word when the query is only common words, so such a
+    question still matches them. Shared with the RAG SimpleReranker.
+    """
+    terms = _words(query)
+    return _without_common_words(terms) or terms
 
 
 class SimpleReranker:
@@ -159,12 +164,17 @@ class SimpleReranker:
         """Rerank using simple term overlap."""
         # "What is the ...?" is in most passages; count the words asked about,
         # whatever punctuation stands next to them ("deductible?" must match
-        # "Deductible:").
-        query_terms = _query_terms(query)
+        # "Deductible:"). Common words are left out of the document too, or
+        # they only enlarge the union and dilute every score. A query of only
+        # common words still matches them, so then nothing is left out.
+        asked_about = _without_common_words(_words(query))
+        query_terms = asked_about or _words(query)
 
         results = []
         for i, doc in enumerate(documents):
             doc_terms = _words(doc)
+            if asked_about:
+                doc_terms = _without_common_words(doc_terms)
             
             # Calculate Jaccard similarity
             if not query_terms or not doc_terms:
