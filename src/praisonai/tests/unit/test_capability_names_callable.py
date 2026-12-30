@@ -2,6 +2,7 @@
 
 import importlib
 import inspect
+import os
 import subprocess
 import sys
 import textwrap
@@ -31,7 +32,8 @@ def test_name_is_callable_however_it_is_imported(name, statement):
             f = sys.modules["praisonai.capabilities.{name}"]
         assert f("x", timeout=1) == (("x",), {{"timeout": 1}})
     """)
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}  # this checkout
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr
 
 
