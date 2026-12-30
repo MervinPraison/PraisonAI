@@ -119,18 +119,17 @@ class TestCreateMCPFromServer:
             assert result is None
             mock_mcp.assert_not_called()
 
-    def test_sse_url_authorization_header_refused(self):
-        """Legacy SSE URLs cannot forward headers (SDK limitation): an
-        Authorization header is refused rather than connecting without it."""
+    def test_sse_url_authorization_header_sent(self):
         handler = self._patched_handler()
         with _record_mcp() as mock_mcp:
             result = handler.create_mcp_from_server(
                 {"url": "http://localhost:8080/sse", "headers": {"Authorization": "Bearer xyz"}}
             )
-        assert result is None
-        mock_mcp.assert_not_called()
+        assert result is not None
+        _, kwargs = mock_mcp.call_args
+        assert kwargs["headers"] == {"Authorization": "Bearer xyz"}
 
-    def test_sse_url_other_headers_dropped(self):
+    def test_sse_url_other_headers_sent(self):
         handler = self._patched_handler()
         with _record_mcp() as mock_mcp:
             result = handler.create_mcp_from_server(
@@ -138,7 +137,7 @@ class TestCreateMCPFromServer:
             )
         assert result is not None
         _, kwargs = mock_mcp.call_args
-        assert "headers" not in kwargs
+        assert kwargs["headers"] == {"X-A": "1"}
 
     def test_small_millisecond_timeout_stays_milliseconds(self):
         handler = self._patched_handler()
