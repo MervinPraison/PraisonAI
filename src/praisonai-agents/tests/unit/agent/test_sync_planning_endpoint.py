@@ -252,7 +252,7 @@ def test_start_planning_resolves_model_connection(
         def __init__(self, **kwargs):
             self.params = kwargs
 
-        def get_response(self, prompt):
+        def get_response(self, prompt, **kwargs):
             assert "build a thing" in prompt
             planning_params.append(self.params)
             return plan
