@@ -1,6 +1,7 @@
 """One fixed default model per provider, and `run --dry-run` names the model that `run` sends."""
 
 import json
+import os
 from itertools import permutations
 
 import pytest
@@ -76,3 +77,36 @@ def test_openai_default_is_left_to_the_agent(clean):
     clean.setattr(run_cmd, "_run_prompt", lambda *a, **k: sent.append(k["model"]))
     CliRunner().invoke(run_cmd.app, ["hi"])
     assert sent == [None]
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "anthropic", "google"])
+def test_dry_run_counts_a_key_saved_by_auth_login(clean, provider):
+    from praisonai_code.llm import local_detect
+
+    clean.setattr(local_detect, "detect_local_model", lambda *a, **k: pytest.fail("probed"))
+    clean.setenv("PRAISONAI_AUTH_CONTENT", json.dumps({provider: {"api_key": "saved-key"}}))
+    variables = PROVIDER_ENV_CATALOGUE[provider][0]
+    sent = []
+    clean.setattr(run_cmd, "_run_prompt", lambda *a, **k: sent.append(k["model"]))
+
+    preview = json.loads(CliRunner().invoke(run_cmd.app, ["--dry-run", "-o", "json", "hi"]).stdout)["model"]
+    assert not any(os.environ.get(name) for name in variables)
+    CliRunner().invoke(run_cmd.app, ["hi"])
+    for name in variables:  # exported by the run
+        clean.delenv(name, raising=False)
+
+    assert [preview["value"]] == sent == [PROVIDER_ENV_CATALOGUE[provider][1]]
+    assert preview["source"].removeprefix("provider:") in variables
+
+
+@pytest.mark.parametrize("installed, chosen", [
+    (["nomic-embed-text:latest", "qwen3:8b"], "ollama/qwen3:8b"),
+    (["qwen3:8b", "llama3.2:latest"], "ollama/llama3.2:latest"),
+    (["mxbai-embed-large"], "ollama/mxbai-embed-large"),
+])
+def test_a_local_model_that_can_chat_is_chosen(clean, installed, chosen):
+    from praisonai_code.llm import local_detect
+
+    clean.setenv("OLLAMA_HOST", "http://127.0.0.1:9")
+    clean.setattr(local_detect, "_get_json", lambda url: {"models": [{"name": name} for name in installed]})
+    assert local_detect.detect_local_model(use_cache=False).model == chosen

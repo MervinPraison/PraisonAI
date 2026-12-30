@@ -7,7 +7,7 @@ from environment variables, ensuring consistent precedence across all components
 
 import os
 from dataclasses import dataclass
-from typing import Optional, Callable, TYPE_CHECKING
+from typing import Collection, Optional, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonai_code.cli.configuration.resolver import ResolvedConfig
@@ -93,9 +93,10 @@ def _build_provider_defaults() -> tuple:
 _PROVIDER_DEFAULTS = _build_provider_defaults()
 
 
-def _first_configured_provider() -> tuple[str, str] | None:
+def _first_configured_provider(stored: Collection[str] = ()) -> tuple[str, str] | None:
     return next(
-        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS if os.environ.get(key_var)),
+        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS
+         if os.environ.get(key_var) or key_var in stored),
         None,
     )
 
@@ -111,7 +112,7 @@ def _load_model_catalogue():
 
 
 def default_model_for_available_provider(
-    *, validate: bool = False
+    *, validate: bool = False, stored: Collection[str] = ()
 ) -> str:
     """
     Choose a default model that matches an available provider credential.
@@ -120,11 +121,12 @@ def default_model_for_available_provider(
     knows about and returns the fixed default model of the first provider whose
     credential is present, so every command and every run gets the same one.
     When no supported provider credential is present, falls back to
-    ``_DEFAULT_MODEL``.
+    ``_DEFAULT_MODEL``. ``stored`` names variables that count as set, because a
+    run fills them from the credential store.
     """
     catalogue = _load_model_catalogue() if validate else None
 
-    configured = _first_configured_provider()
+    configured = _first_configured_provider(stored)
     if configured is None:
         return _DEFAULT_MODEL
     model = configured[1]
@@ -137,19 +139,20 @@ def default_model_for_available_provider(
     return model
 
 
-def has_provider_credential() -> bool:
+def has_provider_credential(stored: Collection[str] = ()) -> bool:
     """Return ``True`` if any known cloud provider credential is in the env.
 
     Uses the same credential env-vars that :func:`default_model_for_available_provider`
     inspects, so callers can cheaply tell whether a hosted provider is available
     before deciding to fall back to a locally-detected model. ``OLLAMA_HOST`` is
     intentionally excluded here — a local host being set is not a *cloud* key and
-    is handled by the local-detection path.
+    is handled by the local-detection path. ``stored`` is as in
+    :func:`default_model_for_available_provider`.
     """
     for key_var, _model in _PROVIDER_DEFAULTS:
         if key_var == "OLLAMA_HOST":
             continue
-        if os.environ.get(key_var):
+        if os.environ.get(key_var) or key_var in stored:
             return True
     # A discovered (Python-registered / entry-point) provider's conventional
     # ``<PROVIDER>_API_KEY`` also counts as a cloud credential, so a first run

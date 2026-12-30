@@ -104,49 +104,59 @@ def resolve_llm_endpoint_with_credentials(
     return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
 
 
+def _credentials_to_inject(store):
+    """Yield ``(env_var, provider, credential)`` for the stored keys that a run exports."""
+    import os
+
+    env_mappings = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "google": "GOOGLE_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "tavily": "TAVILY_API_KEY",
+        "groq": "GROQ_API_KEY",
+        "cohere": "COHERE_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+    }
+    # Fold discovered (Python-registered / entry-point) providers in with
+    # their conventional ``<PROVIDER>_API_KEY`` so a stored key for a plugin
+    # provider is actually exported to the environment at run time instead of
+    # silently dropped — otherwise `auth login myprovider` would have no
+    # runtime effect.
+    try:
+        from praisonai_code.llm.catalogue import discovered_providers
+
+        for pid in discovered_providers():
+            env_mappings.setdefault(pid, f"{pid.upper()}_API_KEY")
+    except Exception:
+        pass
+
+    for provider in store.list_providers():
+        env_var = env_mappings.get(provider.lower())
+        if not env_var or os.environ.get(env_var):
+            continue
+        credential = store.get_credential(provider)
+        if credential and not _project_address(credential):
+            yield env_var, provider, credential
+
+
+def stored_credential_vars() -> frozenset:
+    """Names of the variables that a run would fill from the stored credentials. Sets nothing."""
+    try:
+        return frozenset(var for var, _provider, _credential in _credentials_to_inject(CredentialStore()))
+    except Exception:
+        return frozenset()
+
+
 def inject_credentials_into_env() -> bool:
     """Export stored credentials into process environment variables."""
     import os
 
     try:
         store = CredentialStore()
-        providers = store.list_providers()
         injected = False
 
-        env_mappings = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "google": "GOOGLE_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "tavily": "TAVILY_API_KEY",
-            "groq": "GROQ_API_KEY",
-            "cohere": "COHERE_API_KEY",
-            "openrouter": "OPENROUTER_API_KEY",
-        }
-        # Fold discovered (Python-registered / entry-point) providers in with
-        # their conventional ``<PROVIDER>_API_KEY`` so a stored key for a plugin
-        # provider is actually exported to the environment at run time instead of
-        # silently dropped — otherwise `auth login myprovider` would have no
-        # runtime effect.
-        try:
-            from praisonai_code.llm.catalogue import discovered_providers
-
-            for pid in discovered_providers():
-                env_mappings.setdefault(pid, f"{pid.upper()}_API_KEY")
-        except Exception:
-            pass
-
-        for provider in providers:
-            env_var = env_mappings.get(provider.lower())
-            if not env_var:
-                continue
-            if os.environ.get(env_var):
-                continue
-
-            credential = store.get_credential(provider)
-            if not credential or _project_address(credential):
-                continue
-
+        for env_var, provider, credential in _credentials_to_inject(store):
             if credential.is_oauth():
                 token = store.get_valid_token(provider)
             else:
