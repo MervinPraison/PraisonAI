@@ -11178,6 +11178,7 @@ class WebSocketGateway:
         # and missing-token failures raise ``ValueError`` here, which the CLI
         # maps to the fatal-config exit code (78) so supervisors don't
         # crash-loop.
+        from praisonai_bot.bots._channel_access import whatsapp_mode
         from praisonai_bot.bots._config_schema import (
             migrate_legacy_config,
             validate_gateway_config,
@@ -11225,14 +11226,11 @@ class WebSocketGateway:
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
-                platform = str(cdef.get("platform", cname)).lower()
-                is_wa_web = (
-                    platform == "whatsapp"
-                    and str(cdef.get("mode", cdef.get("whatsapp_mode", "cloud")))
-                    .lower()
-                    .strip()
-                    == "web"
-                )
+                platform = str(_resolve(cdef.get("platform", cname))).lower()
+                is_wa_web = platform == "whatsapp" and whatsapp_mode({
+                    "mode": _resolve(cdef.get("mode")),
+                    "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
+                }) == "web"
                 if (
                     "token" not in cdef
                     and platform not in _tokenless
@@ -11317,7 +11315,7 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, "") or key == "unknown_user_policy":
+                        if existing.get(key) in (None, "") or key in ("unknown_user_policy", "mode"):
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
