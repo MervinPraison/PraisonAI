@@ -1,5 +1,6 @@
 """``gateway start --config`` applies the settings of the ``gateway:`` block."""
 
+import asyncio
 import logging
 import os
 from dataclasses import fields
@@ -316,3 +317,26 @@ def test_memory_in_use_is_read_from_statm_without_psutil(monkeypatch, statm, exp
         assert read == 2048 * resource.getpagesize() / (1024.0 * 1024.0)
     else:
         assert read and read > 0  # the peak, when statm is missing
+
+
+async def test_queued_turn_is_refused_when_memory_passed_the_limit_meanwhile():
+    from praisonai_bot.bots._admission import (
+        AdmissionRejected, build_admission_gate, build_memory_pressure_policy)
+
+    gate = build_admission_gate(max_concurrent_runs=1, queue_depth=1,
+                                resource_policy=build_memory_pressure_policy(100))
+    used = {"mb": 95.0}
+    sampler = gate._resource_sampler
+    sampler._read_rss_mb = lambda: used["mb"]
+
+    async def turn():
+        async with gate.admit(session_id="b"):
+            pass
+
+    async with gate.admit(session_id="a"):
+        queued = asyncio.ensure_future(turn())
+        await asyncio.sleep(0.05)
+        used["mb"] = 110.0
+    with pytest.raises(AdmissionRejected):
+        await queued
+    assert gate.stats()["in_flight"] == 0

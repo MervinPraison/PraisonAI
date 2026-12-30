@@ -517,9 +517,12 @@ class AdmissionGate:
                 if scope:
                     self._dec_scope(self._scope_queued, scope)
 
-        if waited:  # the pause may have come while this turn stood in the queue
+        if waited:  # a pause, or memory over the limit, may have come while queued
             try:
                 self._refuse_if_paused()
+                if self._resource_decide() is AdmissionDecision.REJECT:
+                    self.rejected += 1
+                    raise AdmissionRejected()
             except AdmissionRejected:
                 self._release(sem)
                 raise
