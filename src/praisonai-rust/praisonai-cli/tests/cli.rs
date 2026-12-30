@@ -458,6 +458,8 @@ async fn the_config_file_names_the_model_and_the_server() {
     let output = run(&alone, &empty, &["hello"]).await;
     assert!(output.status.success());
     assert!(err(&output).contains("no base_url"), "{}", err(&output));
+    let last = model.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(last["key"], KEY, "{last}");
 
     // A project can choose the model, but not where the key goes.
     let project = folder(

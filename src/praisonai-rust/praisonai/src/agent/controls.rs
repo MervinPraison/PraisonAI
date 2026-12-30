@@ -273,7 +273,7 @@ impl Controls {
         messages: &'a [Message],
         tools: &[ToolDefinition],
         schema: Option<&OutputSchema>,
-        turn: usize,
+        mut turn: usize,
     ) -> Result<Cow<'a, [Message]>> {
         let mut messages = Cow::Borrowed(messages);
         if self.has(HookEvent::BeforeLlm) {
@@ -283,9 +283,19 @@ impl Controls {
                 .await;
             checked?;
             let changed = input.extra.remove(MESSAGES).unwrap_or_default();
-            messages = Cow::Owned(serde_json::from_value(changed).map_err(|error| {
+            let changed: Vec<Message> = serde_json::from_value(changed).map_err(|error| {
                 Error::agent(format!("a hook made the messages unusable: {error}"))
-            })?);
+            })?;
+            // Hooks may add messages, or change the text of this one.
+            let question = &messages[messages.len() - turn];
+            let found = changed
+                .iter()
+                .rposition(|m| m.role == question.role && m.content == question.content);
+            turn = match found {
+                Some(index) => changed.len() - index,
+                None => (turn + changed.len()).saturating_sub(messages.len()),
+            };
+            messages = Cow::Owned(changed);
         }
         if let Some(context) = &self.context {
             let schema = schema.map(|output| output.schema.to_string());

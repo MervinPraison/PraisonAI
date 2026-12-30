@@ -1102,13 +1102,40 @@ async fn requests_are_fitted_and_the_history_is_not() {
 
 #[tokio::test]
 async fn a_second_try_still_has_the_question_and_its_images() {
+    // What a hook does to the messages, and the question that is then sent.
+    type Edit = fn(&mut Vec<Value>);
+    let cases: [(Edit, &str); 4] = [
+        (|_| (), "What is this?"),
+        (|m| m.push(json!(Message::system("Hurry"))), "What is this?"),
+        (|m| m.push(json!(Message::user("Hurry"))), "What is this?"),
+        (redact, "[redacted]"),
+    ];
+    fn redact(messages: &mut Vec<Value>) {
+        for message in messages {
+            if let Some(text) = message.pointer_mut("/content/0/text") {
+                *text = json!("[redacted]");
+            }
+        }
+    }
+    for (edit, question) in cases {
+        a_second_try(edit, question).await;
+    }
+}
+
+async fn a_second_try(edit: fn(&mut Vec<Value>), question: &str) {
     let long = "word ".repeat(200);
     let llm = mock(&["old", &long, "short"]);
     let chain = GuardrailChain::new()
         .add(LengthGuardrail::new().max(100))
         .config(on_failure(GuardrailAction::Retry));
     // Room for one of: the earlier turn, the rejected answer.
+    let edited = hook(HookEvent::BeforeLlm, move |input| {
+        let mut messages = input.extra[MESSAGES].as_array().unwrap().clone();
+        edit(&mut messages);
+        change(MESSAGES, json!(messages))
+    });
     let agent = agent(&llm)
+        .hooks(edited)
         .output_guardrails(chain)
         .context_config(
             ContextConfig::new()
@@ -1124,7 +1151,7 @@ async fn a_second_try_still_has_the_question_and_its_images() {
 
     let last = llm.requests().pop().unwrap();
     let users: Vec<_> = last.iter().filter(|m| m.role == Role::User).collect();
-    assert_eq!(users[0].content, "What is this?");
+    assert_eq!(users[0].content, question);
     assert_eq!(users[0].images.len(), 1);
     assert!(users[1].content.contains("not accepted"));
     assert!(last.iter().all(|m| m.content != long), "{last:?}");
