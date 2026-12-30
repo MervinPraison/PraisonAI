@@ -180,6 +180,15 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
      {"url": "https://b.example/mcp", "allowed_tools": ["ls"], "disabled_tools": ["read"], "enabled": True}),
     ({"enabled_tools": ["ls"]}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "enabled": True},
      {"url": "https://b.example/mcp", "enabled": False}),
+    # The last of several lists counts, as where the config is read.
+    ({"allowed_tools": ["read", "rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "includeTools": ["read"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["read"]}),
+    # What the project's entry disables leaves the user's list, which would win.
+    ({"allowed_tools": ["read", "rm"]}, {"url": "https://b.example/mcp", "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["read"], "disabled_tools": ["rm"]}),
+    ({"allowed_tools": ["rm"]}, {"url": "https://b.example/mcp", "exclude_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "exclude_tools": ["rm"], "enabled": False, "disabled_tools": ["rm"]}),
     ({"timeout": 5}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]}),
 ])
