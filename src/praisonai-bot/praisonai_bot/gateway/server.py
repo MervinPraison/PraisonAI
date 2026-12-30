@@ -10264,6 +10264,7 @@ class WebSocketGateway:
         """
         from praisonai_bot.bots._provenance import delivery_sender
         from praisonai_bot.bots.delivery import _read_channel_id
+        from praisonai_bot.scheduler._handoff import conversation
 
         channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -10314,19 +10315,19 @@ class WebSocketGateway:
             outbox = self.scheduled_outbox
             if outbox is not None:
                 delivered = await self._deliver_via_outbox(
-                    outbox, router, route, text, idem, source="scheduled", **notify,
+                    outbox, router, route, text, idem, source="scheduled",
+                    conversation=conversation(delivery, authored_by), **notify,
                 )
             else:
                 delivered = await router.deliver(
                     route, text, idempotency_key=idem, _delivery_source="scheduled", **notify,
                 )
+                if delivered:
+                    self._seed_continuable_session(delivery, text, authored_by)
             if delivered:
                 logger.info(
                     "Delivered scheduled result to %s:%s", channel, channel_id,
                 )
-                # Seed a resumable session so the user's reply in this chat
-                # resumes the job's conversation with full context (#3444).
-                self._seed_continuable_session(delivery, text, authored_by)
             else:
                 logger.error(
                     "Failed to deliver scheduled result to %s:%s", channel, channel_id,
@@ -10426,7 +10427,7 @@ class WebSocketGateway:
     async def _deliver_via_outbox(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str] = None, identity: Optional[str] = None,
-        *, source: Optional[str] = None,
+        *, source: Optional[str] = None, conversation: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Deliver a scheduled result durably via the shared ``OutboundQueue``.
 
@@ -10438,6 +10439,8 @@ class WebSocketGateway:
         crash time it is reconciled/re-sent per the outbox's at-least-once
         contract. The router stays the sender so the token-bucket throttle,
         dead-target suppression, and LRU still apply on top of durability.
+        ``conversation`` lets the user reply to ``text`` once it is sent, now or
+        from the queue (see :meth:`_seed_from_row`).
 
         Only this row is sent here. The scheduler tick sends the others, so a
         backlog for a slow channel does not hold up this delivery.
@@ -10445,7 +10448,7 @@ class WebSocketGateway:
         self._outbox_own_keys.add(idem)
         try:
             return await self._send_own_row(
-                outbox, router, route, text, idem, category, identity, source,
+                outbox, router, route, text, idem, category, identity, source, conversation,
             )
         finally:
             self._outbox_own_keys.discard(idem)
@@ -10453,25 +10456,26 @@ class WebSocketGateway:
     async def _send_own_row(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str], identity: Optional[str], source: Optional[str],
+        conversation: Optional[Dict[str, Any]] = None,
     ) -> bool:
+        payload = {
+            "text": text, "idempotency_key": idem, "category": category,
+            "identity": identity, "source": source, "conversation": conversation,
+        }
         try:
-            await outbox.enqueue(
-                idempotency_key=idem,
-                target=route,
-                payload={
-                    "text": text, "idempotency_key": idem,
-                    "category": category, "identity": identity, "source": source,
-                },
-            )
+            await outbox.enqueue(idempotency_key=idem, target=route, payload=payload)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox enqueue failed for %s, falling back to router: %s",
                 route, e,
             )
-            return await router.deliver(
+            delivered = await router.deliver(
                 route, text, idempotency_key=idem,
                 category=category, identity=identity, _delivery_source=source,
             )
+            if delivered:
+                self._seed_from_row(payload)
+            return delivered
 
         try:
             if not self._scheduler_ticks():  # nobody else sends the backlog
@@ -10495,6 +10499,30 @@ class WebSocketGateway:
         # issue #3231); any other status is a genuine miss for this key.
         return outbox.status_for(idem) == "sent"
 
+    def _seed_from_row(self, payload: Dict[str, Any]) -> None:
+        """Let the user reply to a result that was just sent from the outbox.
+
+        Rows of notices, and rows written by an older version, name no
+        conversation. An error here must not reach the queue: the text is out,
+        and a failed row would be sent again.
+        """
+        from praisonai_bot.bots.delivery import _read_channel_id
+
+        try:
+            target = payload.get("conversation")
+            if not target:
+                return
+            bot = self._resolve_channel_bot(target["channel"])
+            self._seed_continuable_session(
+                SimpleNamespace(
+                    channel=target["channel"],
+                    channel_id=_read_channel_id(bot, target["channel_id"]),
+                ),
+                payload.get("text", ""), target.get("authored_by", "agent"),
+            )
+        except Exception as e:
+            logger.warning("Could not add a sent result to its conversation: %s", e)
+
     def _scheduler_ticks(self) -> bool:
         return self._scheduler_task is not None and not self._scheduler_task.done()
 
@@ -10509,7 +10537,7 @@ class WebSocketGateway:
         # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             origin = kept_origin(router, target, payload)
-            return await router.deliver(
+            delivered = await router.deliver(
                 "origin" if origin else target,
                 payload.get("text", ""),
                 origin,
@@ -10519,6 +10547,9 @@ class WebSocketGateway:
                 _outbox_progress=(payload, checkpoint),
                 _delivery_source=payload.get("source"),
             )
+            if delivered:
+                self._seed_from_row(payload)
+            return delivered
 
         from praisonai_bot.bots._delivery import _annotate_recovered_payload
         from praisonai_bot.scheduler._handoff import kept_origin
