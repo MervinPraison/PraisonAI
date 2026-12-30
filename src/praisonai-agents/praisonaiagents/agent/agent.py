@@ -772,11 +772,11 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-5-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-5-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-5-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -7049,7 +7049,7 @@ Summary:"""
         keys in ``provider_runtime_configs``.
 
         Args:
-            model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
+            model_name: Model name string (e.g., "anthropic/claude-sonnet-5-5")
 
         Returns:
             Provider name if detectable, None otherwise

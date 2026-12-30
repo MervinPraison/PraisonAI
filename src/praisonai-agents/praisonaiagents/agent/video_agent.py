@@ -109,10 +109,9 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, Replicate, fal, DashScope).
+    with support for multiple providers (Google Veo on Vertex AI, RunwayML, Replicate, fal, DashScope).
     
     Supported Providers:
-        - Azure: azure/sora-2, azure/sora-2-pro
         - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT/VERTEXAI_LOCATION):
             - vertex_ai/veo-3.1-generate-001        # GA Standard
             - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
@@ -131,6 +130,7 @@ class VideoAgent:
 
     Switched off by the provider (naming one still sends the request, which fails):
         - openai/sora-2, openai/sora-2-pro (September 24, 2026)
+        - azure/sora-2, azure/sora-2-pro (November 2, 2026)
         - gemini/veo-3.1-*-preview (October 22, 2026)
         - gemini/veo-2.0-generate-001 (Gemini API shutdown 30 Jun 2026)
         - gemini/veo-3.0-generate-preview, gemini/veo-3.0-fast-generate-preview
@@ -189,7 +189,7 @@ class VideoAgent:
         Args:
             name: Agent name for identification
             instructions: Optional instructions (unused for video generation)
-            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001", "azure/sora-2")
+            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
