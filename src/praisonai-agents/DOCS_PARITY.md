@@ -25,7 +25,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4148 |
 | ✅ Autonomy | 3 | 7 | 3174 |
-| ✅ Bots | 7 | 42 | 17936 |
+| ✅ Bots | 7 | 42 | 17968 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 128 | 39891 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5557 |
 | ✅ Image | 1 | 12 | 1935 |
 | ✅ Knowledge | 4 | 17 | 5388 |
-| ✅ LLM | 3 | 19 | 7443 |
+| ✅ LLM | 3 | 19 | 7457 |
 | ✅ Loops | 4 | 5 | 1699 |
 | ✅ MCP | 1 | 72 | 19470 |
 | ✅ Memory | 6 | 18 | 6828 |
@@ -75,13 +75,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3328 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1811 |
-| ✅ Tools | 13 | 138 | 45370 |
+| ✅ Tools | 13 | 138 | 45421 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 2054 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 2968 |
-| ✅ Workflows | 5 | 22 | 10512 |
+| ✅ Workflows | 5 | 22 | 10529 |
 
 ## Documentation Without Features
 
