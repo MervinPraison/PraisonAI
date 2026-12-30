@@ -91,6 +91,18 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     expect(new PersonaStore({ agentName: 'New', storeDir, backend }).listAll()).toEqual([]);
   });
 
+  onNodeWithSqlite('an agent with a place of its own in SQLite gets nothing from a newer file of all agents', () => {
+    failure = unbuilt;
+    const storeDir = path.join(dir, 'notes');
+    const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend: new SQLiteLearnBackend(path.join(dir, 'learn.db')) });
+    open().add('Prefers metric units');
+    const all = new PersonaStore({ storeDir, scope: 'shared' });
+    all.add('Lives in Oslo');
+    const later = Date.now() / 1000 + 60;
+    fs.utimesSync(all.storePath, later, later);
+    expect(open().listAll().map(({ content }) => content)).toEqual(['Prefers metric units']);
+  });
+
   it('reports what is wrong with the file, and does not try another driver', () => {
     failure = Object.assign(new Error('unable to open database file'), { code: 'SQLITE_CANTOPEN' });
     const file = path.join(dir, 'learn.db');

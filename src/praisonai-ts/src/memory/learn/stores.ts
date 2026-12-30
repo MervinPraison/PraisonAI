@@ -396,8 +396,8 @@ const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`.
- * What was saved in `files` after that is added.
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`,
+ * with what was saved in `files` after that.
  */
 class JSONStore {
   readonly storagePath: string;
@@ -435,7 +435,9 @@ class JSONStore {
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      const key = this._old && !this._backend.exists(this._key) ? this._old.key : this._key;
+      // Only versions that write no file give an owner a key of its own.
+      if (this._old && this._backend.exists(this._key)) return this._backend.load(this._key) ?? {};
+      const key = this._old?.key ?? this._key;
       const since = this._files && this._files.savedAt() > (this._backend as SQLiteLearnBackend).savedAt(key);
       return { ...this._backend.load(key), ...(since && this._files!.load()) };
     }
