@@ -369,3 +369,25 @@ class TestSavedStateIsKept:
         for thread in threads:
             thread.join()
         assert len(self._saved(tmp_path)) == 10
+
+    def test_invalid_document_is_quarantined_under_file_lock(self, tmp_path, monkeypatch):
+        from praisonaiagents.session.store import FileLock
+        from praisonaiagents.utils import atomic_io
+
+        path = tmp_path / "s.json"
+        path.write_text("[]", encoding="utf-8")
+        original = atomic_io.quarantine_corrupt_file
+        observed = []
+
+        def quarantine(filepath):
+            contender = FileLock(filepath, timeout=0)
+            acquired = contender.acquire()
+            if acquired:
+                contender.release()
+            observed.append(acquired)
+            return original(filepath)
+
+        monkeypatch.setattr(atomic_io, "quarantine_corrupt_file", quarantine)
+        assert self._store(tmp_path).add(Suggestion(id="new", blueprint_name="new"))
+        assert observed == [False]
+        assert list(self._saved(tmp_path)) == ["new"]

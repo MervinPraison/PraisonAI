@@ -104,10 +104,6 @@ class Suggestion:
 # ── Suggestion store ─────────────────────────────────────────────────────────
 
 
-class _NotSuggestions(ValueError):
-    """The file is valid JSON but holds no suggestions."""
-
-
 class SuggestionStore:
     """Atomic JSON-backed store for pending automation suggestions.
 
@@ -134,16 +130,21 @@ class SuggestionStore:
             return
         try:
             with open(self._path, "r", encoding="utf-8") as f:
-                self._suggestions = self._parse(json.load(f))
+                document = json.load(f)
+            self._validate_document(document)
+            self._suggestions = self._parse(document)
         except (ValueError, OSError) as e:
             logger.warning("Cannot read the suggestions in %s: %s", self._path, e)
             self._suggestions = {}
 
     @staticmethod
-    def _parse(data: Any) -> Dict[str, Suggestion]:
-        """The valid suggestions in ``data``; fields of a newer version are ignored."""
+    def _validate_document(data: Any) -> None:
         if not isinstance(data, dict):
-            raise _NotSuggestions("it does not hold a JSON object")
+            raise ValueError("it does not hold a JSON object")
+
+    @staticmethod
+    def _parse(data: Dict[str, Any]) -> Dict[str, Suggestion]:
+        """The valid suggestions in ``data``; fields of a newer version are ignored."""
         known = {f.name for f in fields(Suggestion)}
         found = {}
         for sid, entry in data.items():
@@ -157,7 +158,7 @@ class SuggestionStore:
         Entries and fields that this version does not know are kept. A file
         that does not hold a JSON object is moved aside to ``<path>.*.corrupt``.
         """
-        from ..utils.atomic_io import quarantine_corrupt_file, update_json
+        from ..utils.atomic_io import update_json
 
         def mutate(data: Any) -> Any:
             loaded = self._parse(data)
@@ -171,12 +172,9 @@ class SuggestionStore:
 
         os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
         with self._lock:
-            try:
-                return update_json(self._path, mutate, indent=2, ensure_ascii=False)
-            except _NotSuggestions as e:
-                logger.warning("The suggestions in %s start again: %s", self._path, e)
-                quarantine_corrupt_file(self._path)
-                return update_json(self._path, mutate, indent=2, ensure_ascii=False)
+            return update_json(
+                self._path, mutate, validate=self._validate_document, indent=2, ensure_ascii=False,
+            )
 
     # -- public API ------------------------------------------------------------
 
