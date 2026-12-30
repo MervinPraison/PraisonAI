@@ -11345,7 +11345,7 @@ class WebSocketGateway:
         elif not isinstance(channels_cfg, dict):
             errors.append("'channels' must be a non-empty dictionary")
         else:
-            _tokenless = {"email", "agentmail", "signal", "local"}
+            _tokenless = {"email", "agentmail", "signal", "local", "webhook"}
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
@@ -11766,6 +11766,8 @@ class WebSocketGateway:
             # higher answer quality can opt in with `reflection: true` in YAML.
             reflection = agent_def.get("reflection", False)
             allow_delegation = agent_def.get("allow_delegation", False)
+            # Files or texts that the agent may search
+            knowledge = agent_def.get("knowledge") or None
 
             # G5: Wire guardrails if config has a matching agent_name or global rule
             guardrail_prompt = None
@@ -11828,6 +11830,7 @@ class WebSocketGateway:
                 instructions=instructions,
                 model=model_cfg,
                 memory=memory,
+                knowledge=knowledge,
                 tools=agent_tools if agent_tools else None,
                 reflection=reflection,
                 allow_delegation=allow_delegation,
@@ -12079,8 +12082,15 @@ class WebSocketGateway:
         return bindings
 
     def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
-        """The routes of a channel, or its default agent when it has none."""
+        """The routes of a channel, or its default agent when it has none.
+
+        A webhook channel has a list of event filters instead. It runs one
+        agent: the one that its routes name, or else its default agent.
+        """
         routes = ch_cfg.get("routing") or ch_cfg.get("routes")
+        if isinstance(routes, list):
+            named = [r["agent"] for r in routes if isinstance(r, dict) and r.get("agent")]
+            routes = {"default": named[0]} if named else None
         if routes:
             return routes
         order = ch_cfg.get("_default_agents", ())
@@ -12106,9 +12116,9 @@ class WebSocketGateway:
             wa_web_mode = (channel_type == "whatsapp" and
                            ch_cfg.get("mode", "cloud").lower().strip() == "web")
             # Email/AgentMail use env vars for tokens; Signal links a device via
-            # a local bridge; ``local`` is the token-free terminal channel —
-            # none require a token in YAML.
-            is_email_platform = channel_type in ("email", "agentmail", "signal", "local")
+            # a local bridge; ``local`` is the token-free terminal channel; a
+            # webhook checks a signature. None require a token in YAML.
+            is_email_platform = channel_type in ("email", "agentmail", "signal", "local", "webhook")
             if not token and not wa_web_mode and not is_email_platform:
                 logger.warning(f"No token for channel '{channel_name}', skipping")
                 # Issue #3159: keep the skipped channel queryable as degraded so
@@ -14346,9 +14356,9 @@ class WebSocketGateway:
         wa_web_mode = (channel_type == "whatsapp" and
                        ch_cfg.get("mode", "cloud").lower().strip() == "web")
         # Email/AgentMail use env vars for tokens; Signal links a device via a
-        # local bridge; ``local`` is the token-free terminal channel — none
-        # require a token in YAML.
-        is_email_platform = channel_type in ("email", "agentmail", "signal", "local")
+        # local bridge; ``local`` is the token-free terminal channel; a webhook
+        # checks a signature. None require a token in YAML.
+        is_email_platform = channel_type in ("email", "agentmail", "signal", "local", "webhook")
         
         if not token and not wa_web_mode and not is_email_platform:
             logger.warning(f"No token for channel '{channel_name}', skipping")

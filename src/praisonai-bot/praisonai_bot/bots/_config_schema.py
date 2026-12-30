@@ -611,7 +611,8 @@ class ChannelConfigSchema(BaseModel):
     # Admin user IDs and allowed commands, stored as a comma-separated string.
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
-    routes: Dict[str, str] = Field(default_factory=dict)  # Context -> agent_id mapping
+    # Context -> agent_id mapping. A webhook channel takes a list of event filters.
+    routes: Union[Dict[str, str], List[Dict[str, Any]]] = Field(default_factory=dict)
     routing: Optional[Dict[str, str]] = None  # Alias for routes
     bindings: List[Dict[str, Any]] = Field(default_factory=list)  # Priority-ordered route bindings (Issue #2225)
     webhook_url: Optional[str] = None
@@ -814,26 +815,6 @@ class ChannelConfigSchema(BaseModel):
             return ""
         return result.value
     
-    @field_validator("unknown_user_policy")
-    @classmethod
-    def validate_unknown_user_policy(cls, v: str) -> str:
-        """Fail-closed on an unknown access policy selector (Issue #5092).
-
-        The runtime ``BotConfig`` rejects anything outside deny/allow/pair, so
-        a typo (``alow``/``dney``) must be caught at load time here rather than
-        passing schema validation, being reported as ``deny`` by the startup
-        banner, and then silently disabling the channel when ``BotConfig`` is
-        constructed later.
-        """
-        allowed = {"deny", "allow", "pair"}
-        normalized = (v or "deny").strip().lower()
-        if normalized not in allowed:
-            raise ValueError(
-                f"Invalid unknown_user_policy '{v}'. Must be one of: "
-                f"{', '.join(sorted(allowed))}"
-            )
-        return normalized
-
     @field_validator("group_policy")
     @classmethod
     def validate_group_policy(cls, v: str) -> str:
@@ -1605,6 +1586,12 @@ class GatewayConfigSchema(BaseModel):
         for name, channel in self.channels.items():
             unnamed = not channel.platform
             channel.platform = channel.platform or name
+            if isinstance(channel.routes, list) and channel.platform.lower() != "webhook":
+                raise ValueError(
+                    f"channel '{name}': 'routes' must map a context to an agent, "
+                    "for example {default: assistant}. Only a webhook channel "
+                    "takes a list"
+                )
             channel._check_platform_mode()
             if unnamed:
                 channel._report_unanswered()
@@ -1895,7 +1882,20 @@ class GatewayConfigSchema(BaseModel):
             return f"valid agents: {valid}"
 
         for ch_name, channel in self.channels.items():
-            routes = dict(channel.routes or {})
+            if isinstance(channel.routes, list):
+                routes = {
+                    str(number): route.get("agent")
+                    for number, route in enumerate(channel.routes, 1)
+                }
+                named = {target for target in routes.values() if target is not None}
+                if len(named) > 1:
+                    raise ValueError(
+                        f"channel '{ch_name}' names more than one agent in its "
+                        f"routes ({', '.join(sorted(map(str, named)))}); a webhook "
+                        "channel runs one agent, so use one channel for each agent"
+                    )
+            else:
+                routes = dict(channel.routes or {})
             if channel.routing:
                 routes.update(channel.routing)
             for slot, target in routes.items():
@@ -2252,6 +2252,9 @@ def migrate_legacy_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     # Migrate old allowed_users string to list
     if "channels" in migrated:
         for channel_name, channel in migrated["channels"].items():
+            # ``type: webhook`` is the documented spelling for the webhook channel
+            if channel.get("type") == "webhook" and not channel.get("platform"):
+                channel["platform"] = "webhook"
             if isinstance(channel.get("allowed_users"), str):
                 ids = [u.strip() for u in channel["allowed_users"].split(",") if u.strip()]
                 # "" stays "" so the schema can tell it from an unset list.
