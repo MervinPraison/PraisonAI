@@ -197,3 +197,14 @@ def test_cloud_probe_keeps_the_running_adapter_session():
     create_session.assert_not_called()
     session.get.assert_called_once()
     session.__aexit__.assert_not_awaited()
+
+
+def test_a_token_that_may_only_send_does_not_stop_the_start():
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    bot = WhatsAppBot(token="fixture", phone_number_id="fixture")
+    bot._http_session = _cloud_probe_session(403)
+    response = bot._http_session.get.return_value.__aenter__.return_value
+    response.text.return_value = '{"error": {"message": "(#200) Requires a permission", "code": 200}}'
+    result = asyncio.run(bot.probe())
+    assert result.ok and "whatsapp_business_management" in result.details["warnings"][0]

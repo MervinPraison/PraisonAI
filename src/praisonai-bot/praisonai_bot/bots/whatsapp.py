@@ -1515,6 +1515,15 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
                     text = await resp.text()
+                    if resp.status == 403 and re.search(r'"code"\s*:\s*(10|2\d\d)\b', text):
+                        # Meta's codes for a missing permission. Sending needs only
+                        # whatsapp_business_messaging; reading the number needs more.
+                        return ProbeResult(
+                            ok=True, platform="whatsapp", elapsed_ms=elapsed,
+                            details={"phone_number_id": self._phone_number_id, "warnings": [
+                                "The token may not read the phone number (whatsapp_business_management), "
+                                "so the check could not confirm it"]},
+                        )
                     return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
