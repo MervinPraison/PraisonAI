@@ -399,6 +399,14 @@ class GatewayApiEndpoints:
         # ``.../cancel`` can stop the turn cooperatively.
         extra = {"interrupt": interrupt} if interrupt is not None else {}
 
+        async def _turn() -> Any:
+            from ..bots._turn_outcome import in_session
+
+            with in_session(session.session_id):
+                return await self._gw._dispatch_agent_turn(
+                    agent, content, on_complete=_capture, **extra
+                )
+
         gate = getattr(self._gw, "_admission_gate", None)
         if gate is not None and getattr(gate, "enabled", False):
             from ..bots._admission import AdmissionRejected
@@ -410,9 +418,7 @@ class GatewayApiEndpoints:
                     if getattr(gate, "_rate_limit_enabled", False) else {}
                 )
                 async with gate.admit(session_id=session.session_id, **rk):
-                    result = await self._gw._dispatch_agent_turn(
-                        agent, content, on_complete=_capture, **extra
-                    )
+                    result = await _turn()
             except AdmissionRejected as rej:
                 # Signal capacity rejection to the caller so a background run is
                 # recorded as ``failed`` (never ``completed``): the agent never
@@ -423,9 +429,7 @@ class GatewayApiEndpoints:
                     rejected["message"] = str(rej.message)
                 return str(rej.message), self._zero_usage()
         else:
-            result = await self._gw._dispatch_agent_turn(
-                agent, content, on_complete=_capture, **extra
-            )
+            result = await _turn()
         usage = holder.get("usage") or self._zero_usage()
         return ("" if result is None else str(result)), usage
 
