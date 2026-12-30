@@ -61,7 +61,13 @@ def test_a_session_without_a_creator_needs_an_open_channel(settings, admitted):
     assert _asked_by(settings) == (["linear-system"] if admitted else [])
 
 
+def test_an_issue_without_a_name_is_answered_on_an_open_channel():
+    assert _asked_by({}, creatorId="u1", issue={"title": "t"}) == ["u1"]
+    assert _asked_by({"allowed_channels": ["ENG"]}, creatorId="u1", issue={"title": "t"}) == []
+
+
 def test_the_notes_say_who_is_answered():
+    assert "pair" not in access_note(BotConfig(token="t"), "linear")
     assert "answers everyone who can message it" in access_note(BotConfig(token="t"), "linear")
     listed = BotConfig(token="t", allowed_users=["u1"])
     assert not access_note(listed, "linear")

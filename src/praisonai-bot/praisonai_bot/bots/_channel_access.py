@@ -379,7 +379,7 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
         whom += ", except users on the blocklist"
     note = (
         f"no setting limits who may write, so the bot answers {whom}. To limit it, "
-        "set allowed_users, or set unknown_user_policy to deny or pair."
+        f"set allowed_users, or set unknown_user_policy to deny{'' if platform == 'linear' else ' or pair'}."
     )
     if web or chats or platform == "linear":
         return note

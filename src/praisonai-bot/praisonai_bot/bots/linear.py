@@ -346,7 +346,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         team, name = issue.get("team") or {}, str(issue.get("identifier") or "")
         places = [issue.get("id"), name, issue.get("teamId"), team.get("id"),
                   team.get("key") or name.rpartition("-")[0]]  # "ENG-7" is an issue of the team "ENG"
-        return any(is_open_channel_sender_allowed(self, user_id, place) for place in places if place)
+        return any(is_open_channel_sender_allowed(self, user_id, place) for place in list(filter(None, places)) or [""])
 
     async def _handle_comment(self, body: Dict[str, Any]) -> None:
         """Handle Comment events."""
