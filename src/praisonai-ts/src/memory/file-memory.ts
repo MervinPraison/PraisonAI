@@ -40,7 +40,7 @@ export class FileMemory {
   /** The number of the newest clear() or fromJSON() that was carried out. */
   private replacedAt = 0;
   /** The last update() of each entry whose embedding is being made or saved. */
-  private updating: Map<string, Promise<unknown>> = new Map();
+  private updating: Map<string, { turn: number; saved: Promise<unknown> }> = new Map();
 
   constructor(config: FileMemoryConfig) {
     this.filePath = config.filePath;
@@ -211,6 +211,7 @@ export class FileMemory {
 
       await this.appendEntries([{ id, deleted: true } as FileMemoryEntry]);
       entry.deleted = true;
+      this.updating.delete(id); // An update() still being embedded changes nothing now
       return true;
     });
   }
@@ -228,7 +229,7 @@ export class FileMemory {
       await fs.writeFile(this.filePath, '');
       this.appendNeedsSeparator = false;
       this.entries.clear();
-      this.replacedAt = turn;
+      this.replacedAll(turn);
     });
   }
 
@@ -287,7 +288,7 @@ export class FileMemory {
       await this.writeCompactedFile(imported);
       this.appendNeedsSeparator = false;
       this.entries = imported;
-      this.replacedAt = turn;
+      this.replacedAll(turn);
     });
   }
 
@@ -299,6 +300,14 @@ export class FileMemory {
     return entries
       .map(e => `${e.role}: ${e.content}`)
       .join('\n');
+  }
+
+  /** After clear() or fromJSON(): no read waits for an update() asked for before. */
+  private replacedAll(turn: number): void {
+    this.replacedAt = turn;
+    this.updating.forEach((pending, id) => {
+      if (pending.turn < turn) this.updating.delete(id);
+    });
   }
 
   /** Only inside inTurn(). */
@@ -330,7 +339,7 @@ export class FileMemory {
    */
   private async settled(id?: string): Promise<void> {
     await this.initialize();
-    if (id !== undefined) await this.updating.get(id)?.catch(() => {});
+    if (id !== undefined) await this.updating.get(id)?.saved.catch(() => {});
     await this.writeQueue;
   }
 
@@ -392,6 +401,7 @@ export class FileMemory {
       // Keep the version that was there before
       if (!this.versions.has(id)) this.versions.set(id, []);
       this.versions.get(id)!.push({ ...existing });
+      this.index.clear(); // It may hold the old words; indexSearch() builds it again
       return Object.assign(existing, changed);
     });
 
@@ -402,16 +412,16 @@ export class FileMemory {
     // writes. Updates of one entry are still saved in the order they were asked for.
     const embedding = (async () => provider.embed(content))();
     embedding.catch(() => {}); // Reported below, also when an earlier update is still running
-    const earlier = this.updating.get(id);
+    const earlier = this.updating.get(id)?.saved;
     const saved = (async () => {
       await earlier?.catch(() => {});
       return save(await embedding);
     })();
-    this.updating.set(id, saved);
+    this.updating.set(id, { turn, saved });
     try {
       return await saved;
     } finally {
-      if (this.updating.get(id) === saved) this.updating.delete(id);
+      if (this.updating.get(id)?.saved === saved) this.updating.delete(id);
     }
   }
 

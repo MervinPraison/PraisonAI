@@ -245,11 +245,12 @@ describe('FileMemory write recovery', () => {
     const { id } = await memory.add('old', 'user');
 
     const updates = [memory.update(id, 'first'), memory.update(id, 'second')];
-    const read = memory.get(id);
+    // The content as it was when the read answered: the entry itself changes later
+    const read = memory.get(id).then(entry => entry?.content);
     await new Promise(resolve => setImmediate(resolve));
     finish();
     await Promise.all(updates);
-    expect((await read)?.content).toBe('second');
+    expect(await read).toBe('second');
     expect((await new FileMemory({ filePath }).get(id))?.content).toBe('second');
   });
 
@@ -298,5 +299,32 @@ describe('FileMemory write recovery', () => {
     expect(await update).toBeNull();
     expect((await memory.get(entry.id))?.content).toBe('imported');
     expect((await new FileMemory({ filePath }).get(entry.id))?.content).toBe('imported');
+  });
+
+  test.each(['delete', 'clear', 'fromJSON'])('a read does not wait for an update() that %s() has replaced', async (how) => {
+    const { memory, finish } = heldMemory();
+    const entry = await memory.add('old', 'user');
+
+    const update = memory.update(entry.id, 'slow');
+    if (how === 'delete') await memory.delete(entry.id);
+    else if (how === 'clear') await memory.clear();
+    else await memory.fromJSON([{ ...entry, content: 'imported' }]);
+
+    expect((await memory.get(entry.id))?.content).toBe(how === 'fromJSON' ? 'imported' : undefined);
+    finish();
+    expect(await update).toBeNull();
+  });
+
+  test('indexSearch() finds the text of an update() saved after the index was built', async () => {
+    const { memory, finish } = heldMemory();
+    const { id } = await memory.add('apples', 'user');
+
+    const update = memory.update(id, 'slow');
+    await memory.buildIndex();
+    finish();
+    await update;
+
+    expect((await memory.indexSearch('slow')).map(entry => entry.id)).toEqual([id]);
+    expect(await memory.indexSearch('apples')).toEqual([]);
   });
 });
