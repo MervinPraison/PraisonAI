@@ -41,12 +41,12 @@ Console script: `praisonai-bot`
 
 ## Companion infra (package-adjacent — not PyPI)
 
-Gateway Kubernetes packaging lives under `src/praisonai-bot/infra/`, outside the wheel.
+Gateway Kubernetes packaging lives under `src/praisonai-bot/praisonai_bot/infra/`, inside the wheel.
 
 | Path | Notes |
 |------|-------|
-| [`../../praisonai-bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/infra/helm/praisonai-gateway/) | Helm chart for gateway WebSocket + REST (port 8765); uses GHCR `ghcr.io/mervinpraison/praisonai` image |
-| Install | `helm install praisonai-gateway ./src/praisonai-bot/infra/helm/praisonai-gateway` from a git checkout |
+| [`../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/) | Helm chart for gateway WebSocket + REST (port 8765); uses GHCR `ghcr.io/mervinpraison/praisonai` image |
+| Install | `helm install praisonai-gateway ./src/praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway` from a git checkout |
 | Runtime | `praisonai gateway start --host 0.0.0.0` (wrapper image) or `praisonai-bot gateway start` (bot-only image) |
 | Python imports | **None** — chart is not imported by `praisonai_bot` code |
 

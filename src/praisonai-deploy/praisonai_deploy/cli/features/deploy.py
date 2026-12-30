@@ -614,7 +614,7 @@ class DeployHandler:
             self._handle_unexpected(args, e)
 
     def handle_helm(self, args):
-        """Thin helm upgrade wrapper for repo-infra charts."""
+        """Thin helm upgrade wrapper for the shipped charts."""
         try:
             from praisonai_deploy.helm import helm_upgrade_install
 

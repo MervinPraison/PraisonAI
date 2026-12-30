@@ -33,10 +33,10 @@ K8s manifests, compose stacks, and starter templates live under package-adjacent
 
 | Path | Runtime owner | Notes |
 |------|---------------|-------|
-| [`../../praisonai-bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/infra/helm/praisonai-gateway/) | `praisonai-bot` (C9) | Gateway Helm chart — primary owner is bot manifest |
-| [`../../praisonai-deploy/infra/helm/praisonai-agents-api/`](../../praisonai-deploy/infra/helm/praisonai-agents-api/) | C14 | Platform Helm (API + Postgres) |
-| [`../../praisonai-deploy/infra/compose/agents-stack/`](../../praisonai-deploy/infra/compose/agents-stack/) | C14 CLI | Docker Compose prod stack (`praisonai deploy compose up/down`) |
-| [`../../praisonai-deploy/infra/starters/`](../../praisonai-deploy/infra/starters/) | C14 CLI | Starter templates (`praisonai deploy create --template`) |
+| [`../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/) | `praisonai-bot` (C9) | Gateway Helm chart — primary owner is bot manifest |
+| [`../../praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api/`](../../praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api/) | C14 | Platform Helm (API + Postgres) |
+| [`../../praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/`](../../praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/) | C14 CLI | Docker Compose prod stack (`praisonai deploy compose up/down`) |
+| [`../../praisonai-deploy/praisonai_deploy/infra/starters/`](../../praisonai-deploy/praisonai_deploy/infra/starters/) | C14 CLI | Starter templates (`praisonai deploy create --template`) |
 
 CLI: `praisonai deploy helm --chart gateway|agents-api` wraps `helm upgrade` over these checkout paths.
 

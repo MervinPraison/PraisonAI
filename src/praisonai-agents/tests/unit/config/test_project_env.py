@@ -142,7 +142,7 @@ def test_the_warning_for_one_variable(env, monkeypatch):
 
 @pytest.mark.parametrize("name", [
     ".env.example", "docker/.env.template", "docker/bots/.env.template", "src/praisonai/.env.example",
-    "examples/recipes/creator_suite/.env.example", "src/praisonai-deploy/infra/compose/agents-stack/.env.example"])
+    "examples/recipes/creator_suite/.env.example", "src/praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/.env.example"])
 def test_shipped_env_templates_set_nothing_that_would_be_ignored(name):
     dotenv = pytest.importorskip("dotenv")
     path = Path(__file__).parents[5] / name

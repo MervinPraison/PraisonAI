@@ -11,7 +11,7 @@ From a project directory containing `agents.yaml`:
 praisonai deploy compose up --file agents.yaml
 
 # Or point at the stack explicitly
-praisonai deploy compose up --stack-dir ./src/praisonai-deploy/infra/compose/agents-stack --file agents.yaml
+praisonai deploy compose up --stack-dir ./src/praisonai-deploy/praisonai_deploy/infra/compose/agents-stack --file agents.yaml
 
 praisonai deploy compose down
 ```
@@ -25,7 +25,7 @@ praisonai deploy compose down
 
 ## Files
 
-- `docker-compose.yml` — stack definition (repo infra, not PyPI)
+- `docker-compose.yml` — stack definition (shipped in the package)
 - `.env.example` — copy to `.env` in your project to override ports and secrets
 
 The CLI generates `api_server.py` in your project directory before `docker compose up`.

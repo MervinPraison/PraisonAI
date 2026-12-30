@@ -1,7 +1,7 @@
 """
-Resolve checkout-only deployment infra paths (Helm, Compose, starters).
+Resolve deployment infra paths (Helm, Compose, starters).
 
-Infra lives outside the PyPI wheel under package-adjacent ``infra/`` trees.
+The templates ship inside the packages, under ``infra/``.
 Gateway charts are owned by praisonai-bot; compose/starters/agents-api by C14.
 """
 from __future__ import annotations
@@ -17,15 +17,21 @@ STARTERS_INDEX = "templates.yaml"
 
 
 def deploy_infra_root() -> Path:
-    """C14 infra root: src/praisonai-deploy/infra."""
-    return Path(__file__).resolve().parents[1] / "infra"
+    """The templates shipped in this package."""
+    return Path(__file__).resolve().parent / "infra"
 
 
 def bot_infra_root() -> Path:
-    """C9 infra root: src/praisonai-bot/infra (sibling package in monorepo)."""
-    deploy_pkg = Path(__file__).resolve().parents[1]
-    monorepo_src = deploy_pkg.parent
-    return monorepo_src / "praisonai-bot" / "infra"
+    """The templates shipped in praisonai-bot: the checkout's, else the installed one's."""
+    from importlib.util import find_spec
+
+    checkout = Path(__file__).resolve().parents[2] / "praisonai-bot" / "praisonai_bot" / "infra"
+    if checkout.is_dir():
+        return checkout
+    spec = find_spec("praisonai_bot")  # does not import the package
+    if spec is not None and spec.origin:
+        return Path(spec.origin).resolve().parent / "infra"
+    return checkout
 
 
 def _walk_legacy_deploy_root(start: Path) -> Optional[Path]:
@@ -164,9 +170,8 @@ def _helm_search_roots(cwd: Optional[Path] = None) -> list[Path]:
 def _helm_not_found_message(chart_name: str) -> str:
     if chart_name == GATEWAY_CHART:
         return (
-            f"Helm chart '{chart_name}' not found. Gateway charts live under "
-            "src/praisonai-bot/infra/helm/ in a full checkout. Set PRAISONAI_HELM_ROOT, "
-            "pass --chart-dir, or ensure praisonai-bot infra is present."
+            f"Helm chart '{chart_name}' not found. It comes with praisonai-bot: "
+            "pip install praisonai-bot, set PRAISONAI_HELM_ROOT, or pass --chart-dir."
         )
     return (
         f"Helm chart '{chart_name}' not found. Set PRAISONAI_HELM_ROOT or PRAISONAI_INFRA_ROOT, "
