@@ -136,3 +136,54 @@ def test_other_providers_do_not_get_the_field(server, way):
     assert ASK[way](_agent(server, "xai/grok-4.7")) == "done"
     assert len(server.seen) == 3
     assert "reasoning_content" not in json.dumps(server.seen)
+
+
+def test_reasoning_of_another_model_does_not_go_to_deepseek(server):
+    server.strict = False
+    agent = _agent(server, "xai/grok-4.7")
+    assert agent.chat("go", stream=False) == "done"
+    agent.llm_instance.model = "deepseek/deepseek-flash"
+    assert agent.chat("again", stream=False) == "done"
+    assert _reasoning(server) == [" ", " ", " ", "thought call2", "thought call3"]
+
+
+def test_reasoning_between_two_calls_that_share_an_index_keeps_them_apart():
+    from types import SimpleNamespace as NS
+
+    from praisonaiagents.llm.llm import LLM
+
+    llm = LLM(model="deepseek/deepseek-flash", api_key="k")
+
+    def delta(call_id=None, name=None, arguments=None, reasoning=None):
+        calls = [NS(index=0, id=call_id, function=NS(name=name, arguments=arguments))] if arguments else None
+        return NS(content=None, reasoning_content=reasoning, tool_calls=calls)
+
+    calls = []
+    for part in (delta("a", "lookup", "{}"), delta("b", "lookup", '{"x":'), delta(reasoning="hm"), delta(arguments="1}")):
+        _, calls = llm._process_stream_delta(part, "", calls, [{"type": "function"}])
+
+    assert [c["function"]["arguments"] for c in calls] == ["{}", '{"x":1}']
+    assert calls.reasoning == "hm"
+
+
+def test_a_trace_does_not_hold_the_kept_reasoning(server):
+    from praisonaiagents.trace.context_events import ContextTraceEmitter, trace_context
+
+    class Sink:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, event):
+            self.events.append(event)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    sink = Sink()
+    with trace_context(ContextTraceEmitter(sink=sink, session_id="s", enabled=True)):
+        assert _agent(server, "deepseek/deepseek-flash").chat("go", stream=False) == "done"
+    assert sink.events
+    assert "_reasoning_content" not in repr([e.data for e in sink.events])

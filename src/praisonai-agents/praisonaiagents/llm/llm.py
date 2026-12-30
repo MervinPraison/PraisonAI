@@ -74,7 +74,7 @@ def _replay_llm_begin(llm: Any, params: Dict[str, Any]):
     # Chat Completions sends ``messages``; the Responses API sends ``input``.
     messages = params.get("messages", params.get("input"))
     # Copy: the caller keeps appending turns to (and shrinking) the live list.
-    messages = list(messages) if isinstance(messages, list) else None
+    messages = list(_drop_private_keys({"messages": messages})["messages"]) if isinstance(messages, list) else None
     emitter._emit(emitter._llm_request_event(
         agent, len(messages) if messages else 0, 0, model=model, messages=messages,
     ))
@@ -330,11 +330,18 @@ class _ReasonedCalls(list):
     reasoning = ""
 
 
-def _reasoning_key(message, calls=None):
+def _needs_reasoning(model) -> bool:
+    """DeepSeek refuses a tool turn that comes back without the reasoning it wrote."""
+    return "deepseek" in str(model).lower()
+
+
+def _reasoning_key(model, message, calls=None):
     """The reasoning of a tool turn, as a private key of its assistant message.
 
-    ``LLM._completion_with_stream_usage`` sends it back to the models that need it.
+    ``LLM._completion_with_stream_usage`` sends it back. Nothing is kept from a model that does not need it.
     """
+    if not _needs_reasoning(model):
+        return {}
     calls = _field(message, "tool_calls") if calls is None else calls
     text = getattr(calls, "reasoning", None) or _message_reasoning(message)
     return {"_reasoning_content": text} if text and isinstance(text, str) else {}
@@ -2620,7 +2627,7 @@ Respond with ONLY a valid JSON tool call in this format:
             params["stream_options"] = {"include_usage": True}
         # With tools, DeepSeek refuses an earlier answer without its reasoning. Other providers refuse
         # the field. A space stands for reasoning that was not kept, as LiteLLM does it.
-        if params.get("tools") and "deepseek" in str(params.get("model", self.model)).lower():
+        if params.get("tools") and _needs_reasoning(params.get("model", self.model)):
             params["messages"] = [
                 {**m, "reasoning_content": m.get("_reasoning_content") or m.get("reasoning_content") or " "}
                 if isinstance(m, dict) and m.get("role") == "assistant" else m
@@ -3252,7 +3259,10 @@ Respond with ONLY a valid JSON tool call in this format:
         reasoning = getattr(delta, "reasoning_content", None)
         if formatted_tools and reasoning and isinstance(reasoning, str):
             if not isinstance(tool_calls, _ReasonedCalls):
-                tool_calls = _ReasonedCalls(tool_calls)
+                # The routes of ``_process_tool_calls_from_stream`` belong to the list by its id.
+                routes = getattr(self, "_stream_index_route", None) or {}
+                old_id, tool_calls = id(tool_calls), _ReasonedCalls(tool_calls)
+                routes[id(tool_calls)] = routes.pop(old_id, {})
             tool_calls.reasoning += reasoning
 
         # Capture tool calls from streaming chunks if provider supports it
@@ -5221,7 +5231,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 "role": "assistant",
                                 "content": response_text,
                                 "tool_calls": serializable_tool_calls,
-                                **_reasoning_key(final_response["choices"][0]["message"]),
+                                **_reasoning_key(self.model, final_response["choices"][0]["message"]),
                             })
                         
                         should_continue = False
@@ -6055,7 +6065,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             yield _answer_at_cap([])
                             return
-                        reasoning = _reasoning_key(None, tool_calls)
+                        reasoning = _reasoning_key(self.model, None, tool_calls)
                         tool_calls, _ = split_at_tool_limit(tool_calls, max_tool_calls_per_turn, 0)
                         
                         # Add assistant message with tool calls to conversation
@@ -6319,7 +6329,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         "role": "assistant",
                                         "content": follow_content or "",
                                         "tool_calls": self._serialize_tool_calls(follow_tool_calls),
-                                        **_reasoning_key(follow_message),
+                                        **_reasoning_key(self.model, follow_message),
                                     })
 
                                 follow_batch = []
@@ -6602,7 +6612,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "role": "assistant",
                                 "content": content or "",
                                 "tool_calls": self._serialize_tool_calls(tool_calls),
-                                **_reasoning_key(message),
+                                **_reasoning_key(self.model, message),
                             })
 
                         def dispatch_tool(function_name, arguments, _call_id):
@@ -7210,7 +7220,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         delta, response_text, tool_calls, formatted_tools
                                     )
                         
-                        reasoning = _reasoning_key(None, tool_calls)
+                        reasoning = _reasoning_key(self.model, None, tool_calls)
                         # Keep whitespace at a continuation seam; the stitched answer is stripped later.
                         if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
                             response_text = response_text.strip() if response_text else ""
@@ -7236,7 +7246,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
                         tool_calls = _field(_tool_msg, "tool_calls") or []
-                        reasoning = _reasoning_key(_tool_msg, tool_calls)
+                        reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
