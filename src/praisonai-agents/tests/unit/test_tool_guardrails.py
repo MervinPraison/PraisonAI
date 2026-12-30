@@ -731,3 +731,13 @@ class TestAsyncAndRetryVerdicts:
             return retry
 
         assert self._run(INPUT, check, {}) == (False, "use a corp.com address")
+
+    def test_a_protocol_method_may_return_the_retry(self):
+        from praisonaiagents import GuardrailRetry
+
+        class Guard:
+            def validate_tool_call(self, tool_name, arguments, **kwargs):
+                return GuardrailRetry("use a corp.com address")
+
+        chain = ToolGuardrailChain([Guard()], fail_open=True)
+        assert chain.validate_tool_call("send", {}) == (False, "use a corp.com address")

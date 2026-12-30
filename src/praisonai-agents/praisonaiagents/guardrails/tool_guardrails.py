@@ -234,7 +234,10 @@ class ToolGuardrailChain(GuardrailChain):
             if method is None:
                 continue
             try:
-                ok, processed = _settled(method(tool_name, value, **kwargs))
+                verdict = _settled(method(tool_name, value, **kwargs))
+                if isinstance(verdict, GuardrailRetry):
+                    return False, verdict.feedback
+                ok, processed = verdict
             except GuardrailRetry as e:
                 return False, e.feedback  # the author's message to the model, as it is
             except Exception as e:  # noqa: BLE001
