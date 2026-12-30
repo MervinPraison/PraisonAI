@@ -158,8 +158,9 @@ def resolve_tts_config(config: Any) -> TtsConfig:
     if raw is None:
         return TtsConfig()
 
-    if isinstance(raw, bool):
-        return TtsConfig(enabled=raw, mode=MODE_ALWAYS if raw else MODE_OFF)
+    if isinstance(raw, (bool, str)):  # a string comes from ``voice: ${VAR}``
+        on = _coerce_bool(raw, False)
+        return TtsConfig(enabled=on, mode=MODE_ALWAYS if on else MODE_OFF)
 
     if isinstance(raw, TtsConfig):
         return raw

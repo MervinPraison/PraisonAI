@@ -361,6 +361,23 @@ async def run_turn_test(
     return True, text[:500]
 
 
+def _preflight_settings(config_path: str) -> Dict[str, Any]:
+    """``gateway.preflight`` as the schema reads it, so ``"false"`` and ``${VAR}`` mean the same here."""
+    from praisonai_bot.bots._config_schema import GatewayPreflightSchema
+
+    try:
+        cfg = load_composed_yaml(config_path) or {}
+    except OSError:
+        return {}
+    block = (cfg.get("gateway") or {}).get("preflight") or {}
+    block = {key: resolve_env_token(value) for key, value in block.items()}
+    block = {key: value for key, value in block.items() if value not in (None, "")}
+    try:
+        return GatewayPreflightSchema(**block).model_dump(exclude_none=True)
+    except ValueError:  # the start that follows refuses the file and says why
+        return {}
+
+
 def resolve_verify_turn(config_path: str) -> Tuple[bool, str]:
     """Resolve the ``gateway.preflight.verify_turn`` toggle and its prompt.
 
@@ -368,15 +385,8 @@ def resolve_verify_turn(config_path: str) -> Tuple[bool, str]:
     path proves a real agent reply at startup; operators can opt out for
     constrained/offline environments via ``verify_turn: false``.
     """
-
-    try:
-        cfg = load_composed_yaml(config_path) or {}
-    except OSError:
-        return True, "ping"
-    pre = ((cfg.get("gateway") or {}).get("preflight") or {})
-    enabled = pre.get("verify_turn", True)
-    prompt = str(pre.get("verify_turn_prompt") or "ping")
-    return bool(enabled), prompt
+    pre = _preflight_settings(config_path)
+    return pre.get("verify_turn", True), pre.get("verify_turn_prompt", "ping")
 
 
 def resolve_strict_preflight(config_path: str) -> bool:
@@ -388,13 +398,7 @@ def resolve_strict_preflight(config_path: str) -> bool:
     (parked in ``ChannelState.CREDENTIAL_UNAVAILABLE`` by the runtime) while
     every healthy channel keeps serving (#4862).
     """
-
-    try:
-        cfg = load_composed_yaml(config_path) or {}
-    except OSError:
-        return False
-    pre = ((cfg.get("gateway") or {}).get("preflight") or {})
-    return bool(pre.get("strict", False))
+    return _preflight_settings(config_path).get("strict", False)
 
 
 def classify_preflight_action(

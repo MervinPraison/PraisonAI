@@ -88,6 +88,11 @@ class _RssSampler:
                 return proc.memory_info().rss / (1024.0 * 1024.0)
             except Exception:  # pragma: no cover — defensive
                 self._psutil_proc = None
+        try:  # Linux: the memory in use now. The peak below never goes down again.
+            with open("/proc/self/statm", encoding="ascii") as statm:
+                return int(statm.read().split()[1]) * resource.getpagesize() / (1024.0 * 1024.0)
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
         if resource is None:  # Windows / no stdlib ``resource`` and no psutil.
             return None
         try:

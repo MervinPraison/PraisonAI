@@ -2014,6 +2014,7 @@ class WebSocketGateway:
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
+        self._liveness_interval_in_file = False
 
         # Issue #2533: bounded drain window applied when a hot-reload restarts
         # a channel, so in-flight turns on that channel finish before it is
@@ -7327,20 +7328,23 @@ class WebSocketGateway:
         ``missed_beats_before_reap`` so the out-of-box gateway reaps half-open
         peers — defaults are the product. Setting ``interval_ms=0`` (or a future
         explicit opt-out) yields a disabled policy and the loop stays inert.
+        An interval that nobody set follows ``heartbeat_interval``.
         """
         cfg = getattr(self.config, "liveness", None)
         if cfg is None:
             from praisonaiagents.gateway.protocols import LivenessPolicy
 
             return LivenessPolicy()
-        if cfg.enabled:
-            return cfg.to_policy()
         # Config default is off; enable out-of-box using its window unless the
         # interval was explicitly zeroed to disable liveness.
+        interval_ms = cfg.interval_ms
+        written = self._liveness_interval_in_file or interval_ms != type(cfg)().interval_ms
+        if not written and self.config.heartbeat_interval:
+            interval_ms = int(self.config.heartbeat_interval * 1000)
         from praisonaiagents.gateway.protocols import LivenessPolicy
 
         return LivenessPolicy(
-            interval_ms=cfg.interval_ms,
+            interval_ms=interval_ms,
             missed_beats_before_reap=cfg.missed_beats_before_reap,
         )
 
@@ -11666,6 +11670,9 @@ class WebSocketGateway:
                             and isinstance(existing.get(key), dict)
                         ):
                             merged[name][key] = val
+                        # ``streaming: true`` was expanded to a block.
+                        elif key == "streaming" and isinstance(existing.get(key), (bool, str)):
+                            merged[name][key] = val
                 else:
                     merged[name] = validated_fields
                 if merged[name].get("bindings") or cls._named_routes(merged[name]):
@@ -15239,6 +15246,11 @@ class WebSocketGateway:
                 await self._close_tunnel()
             logger.warning("gateway.tunnel changed; restart the gateway to apply it fully")
 
+        at_start = [name for name in ("max_rss_mb", "push")
+                    if any(p == f"gateway.{name}" or p.startswith(f"gateway.{name}.") for p in changed_paths)]
+        if at_start:
+            logger.warning("gateway.%s changed; restart the gateway to apply it", " and gateway.".join(at_start))
+
         # The listening socket keeps its address and certificate.
         old_gw, new_gw = ((cfg or {}).get("gateway") or {} for cfg in (self._loaded_config, new_cfg))
         kept = [f"gateway.{key}" for key in ("host", "port", "ssl_cert", "ssl_key")
@@ -15545,7 +15557,7 @@ class WebSocketGateway:
         # Adopt the new secret so subsequent handshakes authenticate against it.
         self.config.auth_token = new_token
         os.environ["GATEWAY_AUTH_TOKEN"] = new_token
-        logger.info("Gateway auth secret rotated via config reload")
+        logger.info("Gateway auth secret taken from the config file")
 
         # Normalise the toggle: env-substituted YAML arrives as a string, so a
         # raw truthiness check would treat "false"/"0" as enabled. Default on.
@@ -15768,6 +15780,11 @@ class WebSocketGateway:
         """
         return self._channel_supervisor.get_health_status()
 
+    # Accepted in the file, but no code of the gateway uses the value yet.
+    _WITHOUT_EFFECT = (
+        "bind_host", "max_connections", "max_sessions_per_agent", "reconnect_timeout", "cors_origins",
+    )
+
     def _apply_gateway_section(self, gw_cfg: Dict[str, Any]) -> None:
         """Stamp settings that the server reads off ``self.config`` (#6810).
 
@@ -15799,6 +15816,9 @@ class WebSocketGateway:
             "heartbeat_interval",
             "preauth_max_connections_per_ip",
             "max_unauthorized_frames",
+            "max_connections",
+            "max_sessions_per_agent",
+            "reconnect_timeout",
         ):
             if gw_cfg.get(key) is not None:
                 setattr(self.config, key, int(gw_cfg[key]))
@@ -15816,6 +15836,15 @@ class WebSocketGateway:
                 from praisonaiagents.gateway.trace_events import EventBusGatewayTraceHook
 
                 self._trace = EventBusGatewayTraceHook()
+        self._liveness_interval_in_file = "interval_ms" in (gw_cfg.get("liveness") or {})
+        redis = {k: v for k, v in ((gw_cfg.get("push") or {}).get("redis") or {}).items() if v not in (None, "")}
+        if redis:
+            self.config.push.redis = core_config.RedisConfig(
+                **{k: int(v) if k in ("port", "db") else v for k, v in redis.items()}
+            )
+        unused = [f"gateway.{name}" for name in self._WITHOUT_EFFECT if gw_cfg.get(name)]
+        if unused:
+            logger.warning("These settings have no effect yet: %s", ", ".join(unused))
         self.apply_hot_reload({"gateway.logging.level"}, {"gateway": gw_cfg})
 
     async def start_with_config(
@@ -15881,6 +15910,8 @@ class WebSocketGateway:
             logger.warning("gateway: ssl_cert and ssl_key are set but empty (is an "
                            "environment variable unset?), so HTTPS is off")
         self._tunnel_provider = gw_cfg.get("tunnel")
+        # The same step as on a reload.
+        await self._apply_auth_secret_rotation(cfg)
         # Issue #5312: resolve the operator-declared trusted-proxy set. CLI
         # ``--trusted-proxy`` (``_trusted_proxies_override``) wins over the YAML
         # ``gateway.trusted_proxies``. Stamp the resolved set onto ``self.config``
@@ -16123,7 +16154,9 @@ class WebSocketGateway:
             # silently degrade robustness.
             raise ValueError(f"Invalid gateway reliability config: {e}") from e
 
-        from ..bots._admission import build_admission_gate, build_admission_store
+        from ..bots._admission import (
+            build_admission_gate, build_admission_store, build_memory_pressure_policy,
+        )
         try:
             # Issue #7061: optional shared store so the per-user budget holds
             # across replicas; omitted -> in-process (unchanged).
@@ -16151,6 +16184,7 @@ class WebSocketGateway:
             queue_depth=_queue_depth,
             overflow_policy=_overflow,
             max_concurrent_runs_per_scope=_max_runs_per_scope,
+            resource_policy=build_memory_pressure_policy(gw_cfg.get("max_rss_mb")),
             # Issue #6215: per-user inbound request budget (0 = unlimited).
             per_user_per_minute=gw_cfg.get("per_user_per_minute", 0),
             admission_store=_admission_store,
@@ -16160,8 +16194,9 @@ class WebSocketGateway:
             logger.info(
                 "Gateway admission control enabled "
                 "(max_concurrent_runs=%d queue_depth=%d overflow=%s "
-                "per_scope=%d)",
+                "per_scope=%d max_rss_mb=%s)",
                 _max_runs, _queue_depth, _overflow, _max_runs_per_scope,
+                gw_cfg.get("max_rss_mb") or 0,
             )
 
         # Parse health monitoring configuration

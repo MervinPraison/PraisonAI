@@ -212,6 +212,17 @@ def test_resolve_strict_preflight_opt_in(tmp_path):
     assert resolve_strict_preflight(str(cfg)) is True
 
 
+@pytest.mark.parametrize("written, enabled", [('"false"', False), ('"yes"', True), ("${CHECK}", False)])
+def test_switches_written_as_text(tmp_path, monkeypatch, written, enabled):
+    from praisonai_bot.gateway.preflight import resolve_strict_preflight, resolve_verify_turn
+
+    monkeypatch.setenv("CHECK", "off")
+    cfg = tmp_path / "bot.yaml"
+    cfg.write_text(f"gateway:\n  preflight:\n    strict: {written}\n    verify_turn: {written}\n")
+    assert resolve_strict_preflight(str(cfg)) is enabled
+    assert resolve_verify_turn(str(cfg)) == (enabled, "ping")
+
+
 def test_resolve_strict_preflight_missing_file(tmp_path):
     from praisonai_bot.gateway.preflight import resolve_strict_preflight
 
