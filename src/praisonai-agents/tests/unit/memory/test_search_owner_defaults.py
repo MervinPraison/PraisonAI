@@ -32,7 +32,7 @@ def _texts(records):
 
 @pytest.mark.parametrize("tier", ["short_term", "long_term"])
 def test_async_search_leaves_out_the_records_of_a_named_user(tier):
-    for number in range(8):  # more than the limit of a search
+    for number in range(60):  # more than a search fetches at once
         _agent(user_id="bob").store_memory(f"codename BOB {number}", memory_type=tier)
     first, second = _agent(), _agent()
     first.store_memory("codename FIRST", memory_type=tier)
@@ -46,11 +46,23 @@ def test_async_search_leaves_out_the_records_of_a_named_user(tier):
     assert found == []
 
 
+@pytest.mark.parametrize("tier", ["short_term", "long_term"])
+def test_a_user_whose_id_looks_generated_reads_only_that_user(tier):
+    from praisonaiagents.memory.memory import Memory
+    _agent().store_memory("codename OTHER", memory_type=tier)
+    store = Memory({"provider": "sqlite", "short_db": "short.db", "long_db": "long.db", "user_id": "agent-0123456789ab"})
+    named = Agent(name="A", instructions="x", llm=ScriptedModel(["ok"]), memory=store, output="silent")
+    named.store_memory("codename NAMED", memory_type=tier)
+
+    assert _texts(asyncio.run(named.asearch_memory("codename", memory_type=tier))) == ["codename NAMED"]
+
+
 @pytest.mark.parametrize("scope", [{"user_id": "bob"}, {"metadata_filter": {"user_id": "bob"}}])
 def test_a_user_named_by_the_caller_is_used(scope):
     _agent(user_id="bob").store_memory("codename BOB", memory_type="long_term")
     agent = _agent()
-    agent.store_memory("codename OWN", memory_type="long_term")
+    for number in range(60):
+        agent.store_memory(f"codename OWN {number}", memory_type="long_term")
 
     found = asyncio.run(agent.asearch_memory("codename", memory_type="long_term", **scope))
     assert _texts(found) == ["codename BOB"]

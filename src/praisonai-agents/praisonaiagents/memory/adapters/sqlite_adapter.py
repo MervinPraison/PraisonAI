@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime
 
 from ..protocols import MemoryProtocol
+from ..scope import _NoNamedUser
 
 logger = get_logger(__name__)
 
@@ -37,10 +38,12 @@ def _execute_search(conn, table, query, limit, user_id=None, category=None):
     score = " + ".join(["(content LIKE ?)"] * (len(patterns) - 1))
     if score:
         score += " DESC, "
-    user_filter = " AND memory_user_id(metadata) = ?" if user_id is not None else ""
+    nobody = isinstance(user_id, _NoNamedUser)
+    user_filter = " AND memory_has_no_user(metadata)" if nobody else (
+        " AND memory_user_id(metadata) = ?" if user_id is not None else "")
     category_filter = " AND memory_category(metadata) = ?" if category is not None else ""
     params = list(patterns)
-    if user_id is not None:
+    if user_id is not None and not nobody:
         params.append(str(user_id))
     if category is not None:
         params.append(json.dumps(category, ensure_ascii=True))
@@ -73,9 +76,15 @@ def _metadata_category(raw):
     return json.dumps(category, ensure_ascii=True) if isinstance(category, str) else None
 
 
+def _register_owner_functions(conn):
+    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+    conn.create_function(
+        "memory_has_no_user", 1, lambda raw: _NoNamedUser() == _metadata_user_id(raw), deterministic=True)
+
+
 def _register_ltm_search_functions(conn):
     # Legacy Memory methods may open the same thread-local connection first.
-    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+    _register_owner_functions(conn)
     conn.create_function("memory_category", 1, _metadata_category, deterministic=True)
 
 
@@ -154,7 +163,7 @@ class SqliteMemoryAdapter:
                     check_same_thread=False,
                     timeout=10.0
                 )
-                self._local.stm_conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                _register_owner_functions(self._local.stm_conn)
                 self._local.stm_conn.execute("""
                     CREATE TABLE IF NOT EXISTS short_term_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
