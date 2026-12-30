@@ -91,9 +91,9 @@ export function withTimeout(command: string, seconds: number): string {
   return `timeout -k 5 ${seconds} sh -c ${shellQuote(command)}`;
 }
 
-/** Whether `timeout` stopped the command: 124, or 137 after SIGKILL. A command may also exit with these itself, but not that late. */
+/** Whether `timeout` stopped the command: 124, 143 from the one of busybox, or 137 after SIGKILL. A command may also exit with these itself, but not that late. */
 export function stoppedByTimeout(exitCode: number | null, durationMs: number, seconds: number): boolean {
-  return (exitCode === 124 || exitCode === 137) && durationMs >= seconds * 1000;
+  return (exitCode === 124 || exitCode === 137 || exitCode === 143) && durationMs >= seconds * 1000;
 }
 
 /** Install `packages` and run `setup` on a new instance. A failed step ends the instance and throws. */

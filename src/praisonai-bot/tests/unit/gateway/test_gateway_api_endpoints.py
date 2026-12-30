@@ -1450,3 +1450,29 @@ def test_a_background_run_that_was_cancelled_is_not_reported_as_failed():
     gw._dispatch_agent_turn = cut
     _submit, data = _run_background_flow(gw, ep, {"input": "ping", "background": True})
     assert (ep._responses[data["id"]]["status"], ep._responses[data["id"]]["error"]) == ("cancelled", None)
+
+
+@pytest.mark.parametrize("route, body", [
+    ("openai_chat", {"model": "assistant", "messages": [{"role": "user", "content": "ping"}]}),
+    ("openai_responses", {"model": "assistant", "input": "ping"}),
+])
+def test_a_refused_request_runs_when_it_is_sent_again(tmp_path, route, body):
+    from praisonaiagents.gateway import EmergencyStopConfig
+    from praisonai_bot.bots._admission import PAUSED_MESSAGE, build_admission_gate
+
+    pause = tmp_path / "pause"
+    gw = _CountingGateway()
+    gw._admission_gate = build_admission_gate(
+        estop=EmergencyStopConfig(backend="file", path=str(pause)).to_estop())
+    ep = GatewayApiEndpoints(gw)
+
+    def ask():
+        resp = asyncio.run(getattr(ep, route)(_FakeReq(body, headers={"idempotency-key": "k"})))
+        return resp.body.decode()
+
+    pause.touch()
+    assert PAUSED_MESSAGE in ask()
+    pause.unlink()
+    first = ask()
+    assert "echo:ping" in first and ask() == first
+    assert gw._agent.calls == 1

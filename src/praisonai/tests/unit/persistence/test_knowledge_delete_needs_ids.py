@@ -32,7 +32,7 @@ def test_nothing_to_delete_sends_nothing(store_and_client, kwargs):
 @pytest.mark.parametrize("ids", [None, []])
 def test_filters_alone_are_refused(store_and_client, ids):
     store, client = store_and_client
-    with pytest.raises(NotImplementedError, match="Filter-based deletion is not supported"):
+    with pytest.raises(NotImplementedError, match="cannot apply filters to a delete"):
         store.delete("docs", ids=ids, filters={"source": "a.pdf"})
     assert client.mock_calls == []
 

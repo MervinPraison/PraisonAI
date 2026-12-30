@@ -139,7 +139,7 @@ export class SessionFileStore implements SessionStore {
     return read
       .flatMap((one) => (one ? [one.session] : []))
       .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(offset, offset + limit);
+      .slice(Math.max(0, offset), limit > 0 ? Math.max(0, offset) + limit : Math.max(0, offset));
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -153,7 +153,7 @@ export class SessionFileStore implements SessionStore {
 
   async getMessages(id: string, limit?: number): Promise<DbMessage[]> {
     const messages = (await this.read(await this.fileOf(id), id))?.messages ?? [];
-    return limit ? messages.slice(-limit) : messages;
+    return limit == null ? messages : limit > 0 ? messages.slice(-limit) : [];
   }
 
   async deleteMessages(id: string): Promise<void> {

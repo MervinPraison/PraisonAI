@@ -1476,12 +1476,17 @@ def _typed_config_to_mapping(cfg: MultiChannelGatewayConfig) -> Dict[str, Any]:
     reads from the mapping; the gateway constructor owns the other settings.
     Do not use ``to_dict()`` here: it masks secrets.
     """
+    from praisonai_bot.bots._channel_access import channel_platform
+    from praisonai_bot.gateway.preflight import resolve_env_token
+
     agents = dict(cfg.agents or {})
     channels: Dict[str, Any] = {}
     for name, ch in (cfg.channels or {}).items():
         entry = dict(ch.metadata or {})
-        entry.setdefault("platform", ch.channel_type or name)
-        routes = dict(ch.routes or {"default": "default"})
+        entry["platform"] = channel_platform(resolve_env_token(ch.channel_type) or name, entry, resolve_env_token)
+        # A webhook channel takes a list of event filters.
+        routes = list(ch.routes) if isinstance(ch.routes, list) else dict(
+            ch.routes or {"default": "default"})
         if routes == {"default": "default"} and "default" not in agents:
             # The dataclass default names an agent that does not exist.
             routes = {"default": next(iter(agents), "default")}
@@ -1774,6 +1779,7 @@ class WebSocketGateway:
                 ``gateway.tracing`` or ``--tracing`` asks for trace events.
         """
         self.config = config or GatewayConfig(host=host, port=port)
+        self._configure_emergency_stop()
 
         # Issue #7127: fire the core gateway trace seam on the live turn path.
         from praisonaiagents.gateway.protocols import resolve_trace_hook
@@ -2253,6 +2259,7 @@ class WebSocketGateway:
         if self._tunnel_provider:
             from .tunnel import assert_tunnel_safe
             assert_tunnel_safe(self._tunnel_provider, self.config)
+        self._log_operator_tokens()
 
         # Import origin checking functionality
         from .origin_check import check_origin, is_loopback, GatewayStartupError
@@ -2420,7 +2427,7 @@ class WebSocketGateway:
                 and not self._tunnel_provider  # its program connects from loopback too
             )
             if direct_local:
-                return token_matches(token, self.config.auth_token), 0.0
+                return self._operator_token_known(token), 0.0
             key = _client_subject(peer_ip, headers)
             if _operator_auth_workers is not None:
                 return await to_thread.run_sync(
@@ -2432,7 +2439,7 @@ class WebSocketGateway:
             retry = _operator_auth_rate.time_until_allowed("operator_token", key)
             if retry > 0:
                 return False, retry
-            if token_matches(token, self.config.auth_token):
+            if self._operator_token_known(token):
                 return True, 0.0
             _operator_auth_rate.allow("operator_token", key)  # record failure
             return False, 0.0
@@ -3359,7 +3366,12 @@ class WebSocketGateway:
             """
             secret = getattr(hook, "auth", None)
             if not secret:
-                return await _check_auth(request)
+                err = await _check_auth(request)
+                token = "" if err else _extract_request_token(request) or ""
+                if self._listed_operator_token(token) and not token_matches(token, self.config.auth_token):
+                    # A hook runs an agent: an operator's own token needs "write".
+                    return _require_scope(request, OperatorScope.WRITE)
+                return err
             auth_header = request.headers.get("authorization", "")
             token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
             if not token:
@@ -3680,7 +3692,7 @@ class WebSocketGateway:
             Route("/ready", ready, methods=["GET"]),
             Route("/live", live, methods=["GET"]),
             Route("/metrics", _guard(metrics, OperatorScope.READ), methods=["GET"]),
-            Route("/info", _guard(info), methods=["GET"]),
+            Route("/info", _guard(info, OperatorScope.READ), methods=["GET"]),
             Route("/api/approval/pending", _guard(approval_pending, OperatorScope.APPROVALS), methods=["GET"]),
             Route("/api/approval/resolve", _guard(approval_resolve, OperatorScope.APPROVALS), methods=["POST"]),
             Route("/api/approval/allow-list", _guard(approval_allowlist, OperatorScope.READ), methods=["GET", "POST", "DELETE"]),
@@ -9877,6 +9889,9 @@ class WebSocketGateway:
             # Other processes may add to ``scheduled_outbox``: the tick drains it.
             "accepts_scheduled_results": self._scheduler_ticks() and not self._draining,
         }
+        estop = getattr(self, "_estop", None)
+        if estop is not None:
+            result["emergency_stop"] = estop.state().to_dict()
 
         # Issue #3518: expose a single, unified degraded-owner surface so an
         # operator (or the agent) can see *every* degraded owner — not just
@@ -10876,7 +10891,9 @@ class WebSocketGateway:
                 while True:
                     try:
                         executor._run_policy = self._build_run_policy()
-                        await executor.tick_all()
+                        estop = getattr(self, "_estop", None)
+                        if estop is None or not estop.is_engaged():  # else the jobs stay due
+                            await executor.tick_all()
                         failures = 0
                     except asyncio.CancelledError:
                         raise
@@ -11366,7 +11383,7 @@ class WebSocketGateway:
         # and missing-token failures raise ``ValueError`` here, which the CLI
         # maps to the fatal-config exit code (78) so supervisors don't
         # crash-loop.
-        from praisonai_bot.bots._channel_access import whatsapp_mode
+        from praisonai_bot.bots._channel_access import channel_platform, whatsapp_mode
         from praisonai_bot.bots._config_schema import (
             migrate_legacy_config,
             validate_gateway_config,
@@ -11410,11 +11427,11 @@ class WebSocketGateway:
         elif not isinstance(channels_cfg, dict):
             errors.append("'channels' must be a non-empty dictionary")
         else:
-            _tokenless = {"email", "agentmail", "signal", "local"}
+            _tokenless = {"email", "agentmail", "signal", "local", "webhook"}
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
-                platform = str(_resolve(cdef.get("platform", cname))).lower()
+                platform = channel_platform(cname, cdef, _resolve)
                 is_wa_web = platform == "whatsapp" and whatsapp_mode({
                     "mode": _resolve(cdef.get("mode")),
                     "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
@@ -11503,7 +11520,9 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, "") or key in ("unknown_user_policy", "mode"):
+                        if existing.get(key) in (None, "") or key in (
+                            "unknown_user_policy", "mode", "platform"
+                        ):
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
@@ -11514,7 +11533,7 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
-                if any(merged[name].get(k) for k in ("routing", "routes", "bindings")):
+                if merged[name].get("bindings") or cls._named_routes(merged[name]):
                     continue  # bindings can limit tools: the rest needs a written default
                 # Who may answer a channel without routes, best first. The gateway
                 # chooses: only it knows the agents that Python code registered.
@@ -11831,6 +11850,8 @@ class WebSocketGateway:
             # higher answer quality can opt in with `reflection: true` in YAML.
             reflection = agent_def.get("reflection", False)
             allow_delegation = agent_def.get("allow_delegation", False)
+            # Files or texts that the agent may search
+            knowledge = agent_def.get("knowledge") or None
 
             # G5: Wire guardrails if config has a matching agent_name or global rule
             guardrail_prompt = None
@@ -11893,6 +11914,7 @@ class WebSocketGateway:
                 instructions=instructions,
                 model=model_cfg,
                 memory=memory,
+                knowledge=knowledge,
                 tools=agent_tools if agent_tools else None,
                 reflection=reflection,
                 allow_delegation=allow_delegation,
@@ -12143,9 +12165,27 @@ class WebSocketGateway:
                 )
         return bindings
 
-    def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
-        """The routes of a channel, or its default agent when it has none."""
+    @staticmethod
+    def _named_routes(ch_cfg: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """The routes that a channel block writes, as a map of context to agent.
+
+        A webhook channel has a list of event filters instead. It runs one
+        agent: the one that its routes name, if any.
+        """
         routes = ch_cfg.get("routing") or ch_cfg.get("routes")
+        if isinstance(routes, list):
+            named = [r["agent"] for r in routes if isinstance(r, dict) and r.get("agent")]
+            return {"default": named[0]} if named else None
+        if isinstance(routes, dict) and routes and "default" not in routes:
+            from praisonai_bot.bots._channel_access import channel_platform
+
+            if channel_platform("", ch_cfg) == "webhook":
+                return {**routes, "default": next(iter(routes.values()))}
+        return routes
+
+    def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
+        """The routes of a channel, or its default agent when it names none."""
+        routes = self._named_routes(ch_cfg)
         if routes:
             return routes
         order = ch_cfg.get("_default_agents", ())
@@ -12171,9 +12211,9 @@ class WebSocketGateway:
             wa_web_mode = (channel_type == "whatsapp" and
                            ch_cfg.get("mode", "cloud").lower().strip() == "web")
             # Email/AgentMail use env vars for tokens; Signal links a device via
-            # a local bridge; ``local`` is the token-free terminal channel —
-            # none require a token in YAML.
-            is_email_platform = channel_type in ("email", "agentmail", "signal", "local")
+            # a local bridge; ``local`` is the token-free terminal channel; a
+            # webhook checks a signature. None require a token in YAML.
+            is_email_platform = channel_type in ("email", "agentmail", "signal", "local", "webhook")
             if not token and not wa_web_mode and not is_email_platform:
                 logger.warning(f"No token for channel '{channel_name}', skipping")
                 # Issue #3159: keep the skipped channel queryable as degraded so
@@ -12481,6 +12521,26 @@ class WebSocketGateway:
             enable(stt.enabled)
         except Exception as e:  # pragma: no cover — defensive
             logger.debug("Failed to configure STT for bot: %s", e, exc_info=True)
+
+    def _configure_emergency_stop(self) -> None:
+        """Build the operator's pause from ``config.control``.
+
+        The admission gate asks it before each WebSocket, HTTP, MCP, hook and
+        channel turn; the schedule loop and the kanban dispatcher ask it too.
+        """
+        from ..bots._admission import build_admission_gate
+        from .kanban_dispatcher import add_emergency_stop, remove_emergency_stop
+
+        if getattr(self, "_estop", None) is not None:
+            remove_emergency_stop(self._estop)
+        control = getattr(self.config, "control", None)
+        if not getattr(control, "enabled", False):
+            self._estop = None
+            return
+
+        self._estop = control.to_estop()
+        self._admission_gate = build_admission_gate(estop=self._estop)
+        add_emergency_stop(self._estop)
 
     def _stamp_admission_gate(self, bot: Any) -> None:
         """Share the gateway-wide admission gate with a channel bot (Issue #2454).
@@ -14442,9 +14502,9 @@ class WebSocketGateway:
         wa_web_mode = (channel_type == "whatsapp" and
                        ch_cfg.get("mode", "cloud").lower().strip() == "web")
         # Email/AgentMail use env vars for tokens; Signal links a device via a
-        # local bridge; ``local`` is the token-free terminal channel — none
-        # require a token in YAML.
-        is_email_platform = channel_type in ("email", "agentmail", "signal", "local")
+        # local bridge; ``local`` is the token-free terminal channel; a webhook
+        # checks a signature. None require a token in YAML.
+        is_email_platform = channel_type in ("email", "agentmail", "signal", "local", "webhook")
         
         if not token and not wa_web_mode and not is_email_platform:
             logger.warning(f"No token for channel '{channel_name}', skipping")
@@ -14829,7 +14889,7 @@ class WebSocketGateway:
         try:
             new_cfg = self.load_gateway_config(config_path)
             operator_policy = self._yaml_operator_policy(new_cfg.get("gateway"))
-            self._check_reloaded_auth_token(new_cfg.get("gateway"))
+            self._check_reloaded_auth_token(new_cfg.get("gateway"), operator_policy)
         except (FileNotFoundError, ValueError) as e:
             logger.error(f"Reload failed — config invalid: {e}")
             # Issue #3049: record the failure so the operator sees the edit was
@@ -15008,6 +15068,11 @@ class WebSocketGateway:
                         mcp_servers_cfg=new_cfg.get("mcp_servers"),
                     )
                     self._register_rooms_from_config(new_cfg.get("rooms"))
+                    # Other channels look their agent up for each message. A
+                    # webhook channel keeps the one it was started with.
+                    for name, bot in self._channel_bots.items():
+                        if type(bot).__name__ == "WebhookBot":
+                            plan.add_channel_restart(name)
                 logger.info("Agents reloaded")
             
             # Issue #7957: stop revoked users' runs before any channel drains.
@@ -15096,6 +15161,30 @@ class WebSocketGateway:
         )
         logger.info("Hot-reload complete")
 
+    def _listed_operator_token(self, token: str) -> bool:
+        """Whether ``token`` is an operator's own token with at least one scope.
+
+        Compares with every listed token, in constant time each.
+        """
+        listed = [token_matches(token, str(t)) for t in self.config.auth_scopes or {}]
+        return any(listed) and bool(self.config.resolve_scopes(token))
+
+    def _operator_token_known(self, token: str) -> bool:
+        """Whether ``token`` may sign in: the shared ``auth_token`` or a listed one."""
+        shared = token_matches(token, self.config.auth_token)
+        return self._listed_operator_token(token) or shared
+
+    def _log_operator_tokens(self) -> None:
+        """Say how many listed tokens can sign in and with what, never the tokens."""
+        policy = self.config.auth_scopes
+        if not policy:
+            return
+        grants = [", ".join(self.config.resolve_scopes(t)) for t in policy]
+        logger.info(
+            "Operator tokens: %d listed (%s)", len(grants),
+            "; ".join(grant or "no scopes, cannot sign in" for grant in grants),
+        )
+
     def _yaml_operator_policy(self, gw_cfg: Any) -> Optional[Dict[str, Any]]:
         """Return the operator policy the YAML ``gateway:`` block declares, or None.
 
@@ -15152,6 +15241,7 @@ class WebSocketGateway:
         if old == new:
             return 0
         self.config.auth_scopes = policy
+        self._log_operator_tokens()
         before = {_token_principal(str(t)): grant for t, grant in old.items()}
         after = {_token_principal(str(t)): grant for t, grant in new.items()}
         stale = []
@@ -15174,20 +15264,23 @@ class WebSocketGateway:
             return self._substitute_env_vars(raw_token)
         return None if raw_token is None else str(raw_token)
 
-    def _check_reloaded_auth_token(self, gw_cfg: Any) -> None:
-        """The token rule of :func:`assert_external_bind_safe`, for a reload.
+    def _check_reloaded_auth_token(self, gw_cfg: Any, policy: Optional[Dict[str, Any]] = None) -> None:
+        """The token rules of :func:`assert_external_bind_safe`, for a reload.
 
         Raises ``ValueError`` when a gateway on an external interface, or with a
-        tunnel, would adopt a placeholder token. An empty one keeps the running token.
+        tunnel, would adopt a placeholder token or an operator token in ``policy``
+        that is easy to guess. An empty ``auth_token`` keeps the running token.
         """
-        from .auth import is_loopback, is_weak_secret
+        from .auth import GatewayStartupError, check_operator_tokens, is_loopback, is_weak_secret
 
+        if not self._tunnel_provider and is_loopback(getattr(self.config, "bind_host", None) or self._host):
+            return
         token = self._yaml_auth_token(gw_cfg) if isinstance(gw_cfg, dict) else None
-        if (
-            token and token != self.config.auth_token and is_weak_secret(token.strip())
-            and (self._tunnel_provider
-                 or not is_loopback(getattr(self.config, "bind_host", None) or self._host))
-        ):
+        try:
+            check_operator_tokens(policy, token or self.config.auth_token)
+        except GatewayStartupError as exc:
+            raise ValueError(str(exc)) from exc
+        if token and token != self.config.auth_token and is_weak_secret(token.strip()):
             raise ValueError(
                 "gateway.auth_token is a known placeholder value; the gateway listens on an "
                 "external interface or has a tunnel, and needs a strong one (openssl rand -hex 16)"
@@ -15812,6 +15905,22 @@ class WebSocketGateway:
             _admission_store = build_admission_store(gw_cfg.get("admission"))
         except ValueError as e:
             raise ValueError(f"Invalid gateway admission config: {e}") from e
+        if gw_cfg.get("control") is not None:
+            from praisonaiagents.gateway import EmergencyStopConfig
+
+            control = gw_cfg["control"]
+            try:
+                if not isinstance(control, dict):
+                    raise ValueError("expected 'backend' and 'path', such as {backend: file, path: ...}")
+                # A misspelt key would leave the operator without the pause.
+                if unknown := [k for k in control if k not in ("backend", "path")]:
+                    raise ValueError(f"unknown key {unknown[0]!r}; expected 'backend' and 'path'")
+                if control.get("path") and "backend" not in control:
+                    raise ValueError("'path' needs 'backend: file'")
+                self.config.control = EmergencyStopConfig.from_dict(control)
+            except ValueError as e:
+                raise ValueError(f"Invalid gateway.control config: {e}") from e
+            self._configure_emergency_stop()
         self._admission_gate = build_admission_gate(
             max_concurrent_runs=_max_runs,
             queue_depth=_queue_depth,
@@ -15820,6 +15929,7 @@ class WebSocketGateway:
             # Issue #6215: per-user inbound request budget (0 = unlimited).
             per_user_per_minute=gw_cfg.get("per_user_per_minute", 0),
             admission_store=_admission_store,
+            estop=getattr(self, "_estop", None),
         )
         if self._admission_gate is not None:
             logger.info(

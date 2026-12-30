@@ -8,7 +8,7 @@ Install: pip install lightrag
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +174,7 @@ class LightRAGKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search using LightRAG's query method."""
+        refuse_filters(filters, "LightRAG", "search")
         self._init_client()
         
         # LightRAG uses text query, not embeddings directly
@@ -229,6 +230,7 @@ class LightRAGKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents (not directly supported)."""
+        refuse_filters(filters, "LightRAG", "delete")
         logger.warning("LightRAG does not support individual document deletion")
         return 0
     

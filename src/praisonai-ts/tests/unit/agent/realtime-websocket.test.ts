@@ -391,7 +391,8 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await agent.connect();
       (await server.nextConnection()).close(code);
-      await until(() => !agent.isConnected(), 'client to notice the close');
+      // isConnected() is false as soon as the socket is closing. The error comes with the close event, which also lets go of the socket.
+      await until(() => !(agent as any).ws, 'client to handle the close');
 
       expect(errors).toHaveLength(times);
       if (times) expect(errors[0]).toContain(`close code ${code}`);

@@ -9,7 +9,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +260,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_ids_with_filters(ids, filters)
         Collection = self._pymilvus["Collection"]
         col = Collection(collection)
         col.load()

@@ -26,7 +26,7 @@ except ImportError:
     _HAS_FCNTL = False
 from collections import OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -349,6 +349,12 @@ class _CompactionView:
     checkpoint: Optional[CompactionCheckpoint]
 
 
+# Metadata keys that `SessionData.to_dict` also writes to the top level.
+_MIRRORED_METADATA_KEYS = (
+    "model", "llm", "total_tokens", "token_count", "cost", "source", "reasoning_effort",
+)
+
+
 @dataclass
 class SessionData:
     """Complete session data structure."""
@@ -371,6 +377,10 @@ class SessionData:
     archived_messages: List[SessionMessage] = field(default_factory=list)
     # Compaction checkpoint for cheap resume - Issue #2741 (optional, backward compatible)
     last_compaction: Optional[CompactionCheckpoint] = None
+    # Top-level fields of the saved record that this class does not know, such
+    # as the snapshots and fork links of HierarchicalSessionStore. They are
+    # written back unchanged.
+    _extra: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -389,10 +399,11 @@ class SessionData:
         }
         if self.last_compaction is not None:
             data["last_compaction"] = self.last_compaction.to_dict()
-        for key in ("model", "llm", "total_tokens", "token_count", "cost", "source",
-                    "reasoning_effort"):
+        for key in _MIRRORED_METADATA_KEYS:
             if key in self.metadata:
                 data[key] = self.metadata[key]
+        for key, value in self._extra.items():
+            data.setdefault(key, value)
         return data
     
     @classmethod
@@ -446,10 +457,20 @@ class SessionData:
         # resume can recover the recorded model instead of silently reverting to
         # the current default (Issue #3685). Existing metadata always wins.
         metadata = dict(data.get("metadata") or {})
-        for key in ("model", "llm", "total_tokens", "token_count", "cost", "source",
-                    "reasoning_effort"):
+        for key in _MIRRORED_METADATA_KEYS:
             if key not in metadata and data.get(key) is not None:
                 metadata[key] = data[key]
+        known = {f.name for f in fields(SessionData)}.union(_MIRRORED_METADATA_KEYS)
+        extra = {key: value for key, value in data.items() if key not in known}
+        if isinstance(extra.get("snapshots"), list):
+            # An old snapshot is only a position in `messages`. This class does
+            # not keep positions up to date, so it must not be restored later.
+            extra["snapshots"] = [
+                {**snap, "invalidated": True}
+                if isinstance(snap, dict) and not {"transcript", "transcript_refs"} & snap.keys()
+                else snap
+                for snap in extra["snapshots"]
+            ]
         return cls(
             session_id=data.get("session_id", ""),
             messages=messages,
@@ -463,6 +484,7 @@ class SessionData:
             runtime_state=data.get("runtime_state") or {},
             archived_messages=archived,
             last_compaction=last_compaction,
+            _extra=extra,
         )
     
     @staticmethod
@@ -2619,6 +2641,8 @@ class DefaultSessionStore:
                 session.metadata["title"] = title
             else:
                 session.metadata.pop("title", None)
+            if "title" in session._extra:
+                session._extra["title"] = title or None
 
         return self._modify_session_locked(
             session_id, _apply, error_label="rename session"

@@ -132,6 +132,18 @@ def test_other_rules_leave_a_patch_as_it_is(rules, expected):
     assert _decide(_agent(rules), "apply_patch", patch=PATCH) == expected
 
 
+def test_a_patch_is_judged_by_its_files_when_all_else_is_denied():
+    agent = _agent({"edit:a.txt": "allow", "*": "deny"})
+    patch = "*** Update File: {}\n@@\na\n===\nb"
+    assert not agent._permission_manager.is_denied("apply_patch")
+    assert _decide(agent, "apply_patch", patch=patch.format("a.txt")) != "deny"
+    assert _decide(agent, "apply_patch", patch=patch.format("b.txt")) == "deny"
+    assert _decide(agent, "apply_patch", patch=PATCH) == "deny"
+    assert _decide(agent, "apply_patch", patch="not a patch") == "deny"
+    named = _agent({"edit:a.txt": "allow", "apply_patch": "deny", "*": "deny"})
+    assert _decide(named, "apply_patch", patch=patch.format("a.txt")) == "deny"
+
+
 @pytest.mark.parametrize("user", [True, False])
 @pytest.mark.parametrize("tool", ["copy_file", "move_file"])
 @pytest.mark.parametrize("path", ["secret.md", "./secret.md", "docs/../secret.md", "{work}/secret.md", "link.md"])

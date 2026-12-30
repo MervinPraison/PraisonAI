@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 435 | **Rust Features:** 732 | **Parity:** 66.0%
+> **Python Features:** 435 | **Rust Features:** 733 | **Parity:** 66.0%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 435 |
-| Rust Features | 732 |
+| Rust Features | 733 |
 | **Actual Gap Count** | **148** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.0%** |
@@ -244,6 +244,7 @@
 - ✅ `ImageAgent`
 - ✅ `ImageAgentBuilder`
 - ✅ `ImageConfig`
+- ✅ `ImageInput`
 - ✅ `ImageResult`
 - ✅ `InMemoryAdapter`
 - ✅ `InMemorySessionStore`

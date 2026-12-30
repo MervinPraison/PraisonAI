@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use super::endpoint::{read_whole, timed_out, Deadline, Endpoint};
 use super::failure::{failure_from_error, find_error, redact, sanitize, ResponseMeta};
 use super::http::{reply_too_large, transport_failure, Service, MAX_REPLY_BYTES};
+use super::reply::refused;
 use super::retry::with_retries;
 use super::{
     events_from_response, LlmConfig, LlmEvent, LlmEventStream, LlmRequest, LlmResponse, Role,
@@ -203,6 +204,10 @@ pub(super) struct Call<'a, W> {
 
 impl<W: Wire> Call<'_, W> {
     pub fn body(&self) -> Result<Value, LlmFailure> {
+        let mut messages = self.request.messages.iter();
+        if messages.any(|m| m.role != Role::User && !m.images.is_empty()) {
+            return Err(refused("only a user message can have images"));
+        }
         W::body(self.config, self.request, &self.endpoint, self.stream)
     }
 }
@@ -569,8 +574,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::llm::test_server::{Reply, TestServer};
     use crate::llm::{
-        AnthropicProvider, GeminiProvider, LlmProvider, Message, OpenAiProvider,
+        AnthropicProvider, GeminiProvider, ImageInput, LlmProvider, Message, OpenAiProvider,
         OpenAiResponsesProvider, OutputSchema,
     };
     use crate::tools::ToolDefinition;
@@ -621,6 +627,96 @@ mod tests {
             let events: Vec<_> = events.await.unwrap().collect().await;
             assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Each provider, set up for a server of its own.
+    async fn providers() -> Vec<(TestServer, Box<dyn LlmProvider>)> {
+        let mut all: Vec<(TestServer, Box<dyn LlmProvider>)> = Vec::new();
+        for index in 0..4 {
+            // Only the requests matter here, so the replies need not be right.
+            let replies = [(); 2].map(|()| Reply::json(serde_json::json!({})));
+            let server = TestServer::start(replies).await;
+            let config = LlmConfig::new("m").api_key("k").base_url(&server.base_url);
+            let config = config.max_retries(0);
+            let provider: Box<dyn LlmProvider> = match index {
+                0 => Box::new(OpenAiProvider::new(config)),
+                1 => Box::new(OpenAiResponsesProvider::new(config)),
+                2 => Box::new(AnthropicProvider::new(config)),
+                _ => Box::new(GeminiProvider::new(config)),
+            };
+            all.push((server, provider));
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn each_api_gets_images_in_its_own_form() {
+        use serde_json::json;
+        let data = ImageInput::bytes(b"\x89PNG\r\n\x1a\n").unwrap();
+        let web = "https://example.com/a.png";
+        let messages = [Message::user("What is this?").with_images([data])];
+        let on_the_web = [Message::user("").with_images([ImageInput::url(web).unwrap()])];
+        let uri = "data:image/png;base64,iVBORw0KGgo=";
+        let expected = [
+            (
+                "/messages/0/content",
+                json!([{"type": "text", "text": "What is this?"},
+                       {"type": "image_url", "image_url": {"url": uri}}]),
+                json!([{"type": "image_url", "image_url": {"url": web}}]),
+            ),
+            (
+                "/input/0/content",
+                json!([{"type": "input_text", "text": "What is this?"},
+                       {"type": "input_image", "image_url": uri}]),
+                json!([{"type": "input_image", "image_url": web}]),
+            ),
+            (
+                "/messages/0/content",
+                json!([{"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                       {"type": "text", "text": "What is this?"}]),
+                json!([{"type": "image", "source": {"type": "url", "url": web}}]),
+            ),
+            (
+                "/contents/0/parts",
+                json!([{"text": "What is this?"},
+                       {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]),
+                Value::Null,
+            ),
+        ];
+        for ((server, provider), (path, with_data, with_url)) in
+            providers().await.into_iter().zip(expected)
+        {
+            let _ = provider.chat(&messages, None).await;
+            let refused = provider.chat(&on_the_web, None).await.unwrap_err();
+            let requests = server.requests();
+            assert_eq!(requests[0].body.pointer(path), Some(&with_data), "{path}");
+            match requests.get(1) {
+                Some(request) => assert_eq!(request.body.pointer(path), Some(&with_url)),
+                None => {
+                    assert_eq!(with_url, Value::Null, "{refused}");
+                    assert!(
+                        refused.to_string().contains("ImageInput::load"),
+                        "{refused}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn images_of_others_than_the_user_are_refused() {
+        let image = ImageInput::url("https://example.com/a.png").unwrap();
+        let messages = [
+            Message::user("Hi"),
+            Message::assistant("Look").with_images([image]),
+            Message::user("And?"),
+        ];
+        for (server, provider) in providers().await {
+            let error = provider.chat(&messages, None).await.unwrap_err();
+            assert!(error.to_string().contains("only a user message"), "{error}");
+            assert!(server.requests().is_empty());
         }
     }
 

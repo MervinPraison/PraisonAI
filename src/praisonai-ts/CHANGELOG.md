@@ -2,11 +2,14 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## 1.15.0 (unreleased)
+## 1.15.0 (December 2026)
 
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
+- `learn` with `backend: 'sqlite'` uses Node's own SQLite also when `better-sqlite3` is installed but
+  its native part is missing or was built for another version of Node. It wrote to a JSON file instead,
+  and what is in that file is taken over.
 - With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
   object. The request that asked for the object left out the tools of earlier steps, which
   Claude refuses.
@@ -51,6 +54,9 @@ What changed in each release of the `praisonai` npm package.
 - `switchModel()` on an agent with a `baseURL` of its own keeps the server when the new name has no provider in it,
   also before the first turn, and with names such as `mistralai/Mistral-Small`. A name that begins with a provider,
   such as `anthropic/claude-opus-5`, goes to that provider as before.
+- `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
+  through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
+  pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
@@ -70,6 +76,11 @@ What changed in each release of the `praisonai` npm package.
     Windows line endings.
 - The offsets of a paragraph chunk select exactly its content.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
+- With `toolsRunOn`, the file tools (`read_file`, `write_file` and so on), `edit_file`, `apply_patch`, `grep`, `glob` and
+  `execute_code` work in that place, where `execute_command` runs. Before, they worked on this machine and a warning said
+  so: a command did not find the file that the agent had just written. If your agent has to change files here, leave
+  `toolsRunOn` out. Your own functions without a command still run here, with the warning.
+- Tools that are called together share the sandbox that the first of them starts. Each could start one of its own.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
 - `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
@@ -305,6 +316,11 @@ What changed in each release of the `praisonai` npm package.
 - A tool definition without the wrapper `function: { ... }` is taken. One without a name gives an error that says so.
 - Two chats that save to one history file keep the lines of both.
 - The `signal` of a call also stops the requests that search the knowledge: the search query, the reranker and `RAG`.
+- `toolsRunOn` with an alpine image: a command that ran out of time says so. It was reported as a failure with exit code 143.
+- A reranker with `topK` of 0 or less returns nothing, and asks no provider. (Thanks to @r1shabhsharma05.)
+- `historyLimit: 0`, or `getMessages(id, 0)` on a database or a session store, gives no messages. It gave the
+  whole conversation. `PostgresSessionStorage` and `SQLiteAdapter` with a limit give the last messages in
+  the order they were said. They gave the first ones, or the last ones backwards. (Thanks to @r1shabhsharma05.)
 - An autonomous run is not finished when a guardrail or a reflection took the word out that said so.
 - `restoreSessionState()` of a team that starts to run meanwhile throws and changes nothing. It could restore a part.
 - On Node 18, `usage` and `maxBudget` of a run count handoffs and agents that are tools.
@@ -318,6 +334,8 @@ What changed in each release of the `praisonai` npm package.
   each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
   each request, not the whole answer. For one request and the first part, use
   `outputContinuation: false`. An answer that has to fit a schema is never continued.
+- **With `toolsRunOn`, the SDK's own file and code tools work in that place**, no longer on this machine with a warning.
+  To let an agent change files here, leave `toolsRunOn` out, or give it a tool of your own.
 - **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
   and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
   server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.

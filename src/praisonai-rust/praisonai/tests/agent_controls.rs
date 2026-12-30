@@ -22,8 +22,9 @@ use praisonai::policy::{PolicyAction, PolicyEngine, PolicyRule};
 use praisonai::skills::SkillProperties;
 use praisonai::tools::ToolDefinition;
 use praisonai::{
-    Agent, AgentBuilder, AgentEvent, Error, FunctionTool, InMemorySessionStore, LlmConfig,
-    LlmErrorKind, Memory, MemoryConfig, Message, MockLlmProvider, Role, Session, Tool, ToolCall,
+    Agent, AgentBuilder, AgentEvent, Error, FunctionTool, ImageInput, InMemorySessionStore,
+    LlmConfig, LlmErrorKind, Memory, MemoryConfig, Message, MockLlmProvider, Role, Session, Tool,
+    ToolCall,
 };
 use serde_json::{json, Value};
 
@@ -1097,6 +1098,36 @@ async fn requests_are_fitted_and_the_history_is_not() {
     let kind = error.llm_failure().unwrap().kind;
     assert_eq!(kind, LlmErrorKind::ContextLength);
     assert_eq!(llm.requests().len(), sent);
+}
+
+#[tokio::test]
+async fn a_second_try_still_has_the_question_and_its_images() {
+    let long = "word ".repeat(200);
+    let llm = mock(&["old", &long, "short"]);
+    let chain = GuardrailChain::new()
+        .add(LengthGuardrail::new().max(100))
+        .config(on_failure(GuardrailAction::Retry));
+    // Room for one of: the earlier turn, the rejected answer.
+    let agent = agent(&llm)
+        .output_guardrails(chain)
+        .context_config(
+            ContextConfig::new()
+                .max_tokens(1300)
+                .output_reserve_pct(0.0),
+        )
+        .build()
+        .unwrap();
+    agent.chat("before").await.unwrap();
+    let image = ImageInput::url("https://example.com/a.png").unwrap();
+    let answer = agent.execute_with_images("What is this?", [image]).await;
+    assert_eq!(answer.unwrap().content, "short");
+
+    let last = llm.requests().pop().unwrap();
+    let users: Vec<_> = last.iter().filter(|m| m.role == Role::User).collect();
+    assert_eq!(users[0].content, "What is this?");
+    assert_eq!(users[0].images.len(), 1);
+    assert!(users[1].content.contains("not accepted"));
+    assert!(last.iter().all(|m| m.content != long), "{last:?}");
 }
 
 #[test]

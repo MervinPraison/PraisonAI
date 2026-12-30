@@ -683,6 +683,11 @@ def _mask_assignments(text: str) -> str:
     return "".join(parts) + text[done:] if parts else text
 
 
+# What stands in for a text that could not be checked.
+_HELD_BACK = "This text could not be checked for secrets and was left out."
+_failure_logged = False
+
+
 def redact_outbound(text: str, *, assignments: bool = False) -> str:
     """Scrub secrets from text on its way to a chat user (safe-by-default).
 
@@ -697,15 +702,15 @@ def redact_outbound(text: str, *, assignments: bool = False) -> str:
     Logs and stored artifacts use it; chat replies do not, because there such
     pairs are mostly examples and code.
 
-    Zero dependency, never raises: a scrubber error returns the registered-value
-    result rather than blocking delivery.
+    Zero dependency, never raises: when the text cannot be checked, a short notice
+    is returned in its place.
     """
     if not text or not isinstance(text, str):
         return text
-    text = redact_secrets(text)
     try:
         import re
 
+        text = redact_secrets(text)
         shapes = _get_credential_shape_re()
         if re.search(_CREDENTIAL_START_PATTERN, text):
             text = shapes.sub(_REDACTED, text)
@@ -713,9 +718,12 @@ def redact_outbound(text: str, *, assignments: bool = False) -> str:
             text = re.sub(_URL_PASSWORD_PATTERN, _mask_url_password, text)
         if assignments:
             text = _mask_assignments(mask_credential_items(text))
-    except Exception:  # pragma: no cover — never block delivery on a regex bug
-        logger.debug("Credential-shape redaction failed; only registered secrets "
-                     "were masked", exc_info=True)
+    except Exception as exc:
+        global _failure_logged
+        if not _failure_logged:  # once: a log record is itself checked here
+            _failure_logged = True
+            logger.error("The secret filter failed (%s). Texts it cannot check are left out.", type(exc).__name__)
+        return _HELD_BACK
     return text
 
 

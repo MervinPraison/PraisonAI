@@ -697,13 +697,15 @@ def gateway_status(
                 if access.get("next_step"):
                     print(f"  Next step: {access['next_step']}")
             if deep and config and os.path.exists(config):
+                from praisonai_bot.bots._channel_access import channel_platform
                 from praisonai_bot.daemon.launchd import get_logs
+                from praisonai_bot.gateway.preflight import resolve_env_token
 
                 output.print_info("Recent log tail:")
                 print(get_logs(lines=20))
                 channels = _load_channels(config)
                 for name, ch in channels.items():
-                    platform = (ch or {}).get("platform", name)
+                    platform = channel_platform(name, ch or {}, resolve_env_token)
                     dlq_path = _resolve_platform_dlq_path(str(platform))
                     output.print_info(
                         f"DLQ ({name}): praisonai bot dlq list --path {dlq_path}"
@@ -1026,7 +1028,7 @@ def _summarise_access(host: str, info_status, info) -> dict:
     else:
         access["next_step"] = (
             "GATEWAY_AUTH_TOKEN was rejected; it does not match the "
-            "running gateway's auth token"
+            "running gateway's auth token, or gateway.auth_scopes gives it no read scope"
         )
     return access
 
