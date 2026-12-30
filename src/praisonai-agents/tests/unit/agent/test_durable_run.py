@@ -1031,6 +1031,7 @@ def rewording_model(monkeypatch, tmp_path):
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
@@ -1192,3 +1193,34 @@ def test_resumed_agent_does_not_repeat_unsafe_override(
 
     assert called == []
     assert "checked" in answer
+
+
+def test_stream_fallback_restores_committed_tool_result(rewording_model, tmp_path, monkeypatch):
+    from praisonaiagents import Agent
+
+    path = str(tmp_path / "stream-fallback.db")
+    with closing(RunJournal(path)) as journal:
+        journal.open_run("run-1", task="Tell Ann.")
+        context = DurableRunContext(journal, "run-1", replaying=False)
+        context.wrap_sync(MagicMock(return_value="stored"))(
+            "notify_ann", {"body": "first words"}, tool_call_id="completed"
+        )
+
+    def notify_ann(body: str) -> str:
+        """Return the synthetic notification status."""
+        pytest.fail("A restored result must reach the fallback request")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[notify_ann], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    completions = agent._openai_client.sync_client.chat.completions
+    original_create = completions.create
+
+    def create(**kwargs):
+        if kwargs.get("stream"):
+            raise ValueError("Synthetic streaming setup failure")
+        return original_create(**kwargs)
+
+    monkeypatch.setattr(completions, "create", create)
+    assert "checked" in "".join(agent.iter_stream("Tell Ann."))

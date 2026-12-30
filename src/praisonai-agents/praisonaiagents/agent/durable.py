@@ -286,6 +286,11 @@ class DurableRunContext:
                 self._pending_by_fingerprint.pop(self._fingerprint(name, args), None)
             self._iteration_offset = max(self._recorded_iterations, default=-1) + 1
 
+    def prepare_stream_fallback(self) -> None:
+        """Let fallback chat restore the journal into its new request history."""
+        with self._lock:
+            self._restored = False
+
     def restore_messages(
         self,
         messages: List[Dict[str, Any]],

@@ -9026,6 +9026,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # The streamed turn already records agent_start/agent_end; keep chat()
         # from recording the same turn a second time.
+        durable_context = self._get_durable_run_context()
+        if durable_context is not None:
+            durable_context.prepare_stream_fallback()
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
