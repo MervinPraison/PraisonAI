@@ -301,7 +301,7 @@ class MemoryConfig:
         self.backend = validate_memory_backend(self.backend)
         # Agent copies ``config`` with dict(), which also takes a list of pairs.
         # Config files are checked by key, so only a mapping is accepted.
-        if self.config and not isinstance(self.config, Mapping):
+        if self.config is not None and not isinstance(self.config, Mapping):
             raise TypeError(
                 "MemoryConfig.config must be a dict of provider settings, "
                 f"not {type(self.config).__name__}."

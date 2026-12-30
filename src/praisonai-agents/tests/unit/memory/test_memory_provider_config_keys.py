@@ -118,3 +118,50 @@ def test_mongodb_vector_failure_keeps_text_search(servers, monkeypatch, tier):
     assert [row["id"] for row in found] == ["coffee"]
     collection.aggregate.assert_called_once()
     collection.find.assert_called_once_with({"$text": {"$search": "coffee"}, "metadata.quality": {"$gte": 0.7}})
+
+
+
+@pytest.mark.parametrize("config", [False, 0, "", []])
+def test_empty_config_values_must_be_mappings(config):
+    with pytest.raises(TypeError, match="MemoryConfig.config must be a dict"):
+        MemoryConfig(backend="dakera", config=config)
+
+
+def test_mongodb_vector_query_runs_without_importing_optional_driver(monkeypatch):
+    from praisonaiagents.memory.memory import _mongo_vector_documents
+
+    monkeypatch.setitem(sys.modules, "pymongo.errors", None)
+    collection = MagicMock()
+    collection.aggregate.return_value = [{"_id": "first"}]
+    assert _mongo_vector_documents(collection, [{"$match": {}}]) == [{"_id": "first"}]
+
+
+@pytest.mark.parametrize("quality, expected", [(0.0, ["plain", "rated"]), (0.5, ["rated"])])
+def test_mem0_envelope_can_return_null_metadata(servers, quality, expected):
+    local = open_memory("mem0", {"graph_store": {"provider": "neo4j", "config": {}}})
+    servers.mem0.Memory.from_config.return_value.search.return_value = {
+        "results": [
+            {"id": "plain", "memory": "tea", "score": 0.8, "metadata": None},
+            {"id": "rated", "memory": "tea", "score": 0.8, "metadata": {"quality": 0.8}},
+        ],
+    }
+    assert [row["id"] for row in local.search_long_term("tea", min_quality=quality)] == expected
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+@pytest.mark.parametrize("api", ["legacy", "filters"])
+def test_mem0_local_recall_passes_explicit_user_scope(servers, tier, api):
+    local = open_memory("mem0", {"graph_store": {"provider": "neo4j", "config": {}}})
+    client = servers.mem0.Memory.from_config.return_value
+    row = {"id": "scoped", "memory": "tea", "score": 0.8, "metadata": {"user_id": "fixture-user"}}
+
+    def legacy_search(query, *, limit, rerank, user_id):
+        assert user_id == "fixture-user"
+        return [row]
+
+    def filtered_search(query, *, top_k, rerank, filters):
+        assert filters == {"user_id": "fixture-user"}
+        return {"results": [row]}
+
+    client.search = legacy_search if api == "legacy" else filtered_search
+    assert getattr(local, f"search_{tier}_term")("tea", user_id="fixture-user") == [row]

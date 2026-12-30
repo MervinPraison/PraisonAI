@@ -51,11 +51,15 @@ _ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
 def _mongo_vector_documents(collection, pipeline):
     """Fall back to text when MongoDB rejects the vector query."""
-    from pymongo.errors import OperationFailure
-
     try:
         return list(collection.aggregate(pipeline))
-    except OperationFailure as exc:
+    except Exception as exc:
+        try:
+            from pymongo.errors import OperationFailure
+        except ImportError:
+            raise exc from None
+        if not isinstance(exc, OperationFailure):
+            raise
         logger.warning("MongoDB vector search failed (%s); falling back to text search", type(exc).__name__)
         return []
 
@@ -984,6 +988,8 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
+            if user_id is not None:
+                search_params["user_id"] = user_id
             results = self._mem0_recall_rows(**search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
             if min_quality > 0:
@@ -1355,9 +1361,11 @@ class Memory(MemoryCoreMixin):
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
+            if user_id is not None:
+                search_params["user_id"] = user_id
             results = self._mem0_recall_rows(**search_params)
             # Filter by quality
-            filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
+            filtered = [r for r in results if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
             found.extend(filtered)
 
