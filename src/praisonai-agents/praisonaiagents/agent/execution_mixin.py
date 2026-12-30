@@ -14,14 +14,14 @@ import os
 import asyncio
 import contextvars
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .tool_execution import _answer_scope, approver_edits_scope
-from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn
+from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
@@ -300,17 +300,29 @@ class ExecutionMixin:
         kwargs['stream'] = stream_requested
         if (
             getattr(self, '_output_file', None)
-            and not stream_requested
             and getattr(self, 'backend', None) is None
             and getattr(self, '_cli_backend', None) is None
         ):
             return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
+    @serial_stream_turn
     def _save_after_stream(self, stream):
-        """Yield from *stream*, then auto-save its turn, as ``iter_stream()`` does."""
-        yield from stream
+        """Yield from *stream*, then save its turn and the output file, as ``start()`` does."""
+        pieces = []
+        before = self.chat_history[-1] if self.chat_history else None
+        with closing(stream):
+            for piece in stream:
+                pieces.append(piece)
+                yield piece
         self._auto_save_session()
+        if pieces and self._output_file and self._last_stop_reason not in ("error", "cancelled", "timeout"):
+            # The stored answer, as start() saves it: without the text before a tool call.
+            last = self.chat_history[-1] if self.chat_history else {}
+            stored = last.get("content") if last is not before and last.get("role") == "assistant" else None
+            answer = "".join(pieces) if stored is None else str(stored)
+            if answer:
+                self._save_output_to_file(answer)
 
     def _save_answer(self, result, turns):
         """Write ``result`` to the output file, unless a limit or a cancel cut the last of ``turns``."""
@@ -1464,7 +1476,7 @@ Write the complete compiled report:"""
                         UserWarning, stacklevel=2,
                     )
                 kwargs['stream'] = True
-                result = self._save_after_stream(self._start_stream(prompt, **kwargs))
+                return self._save_after_stream(self._start_stream(prompt, **kwargs))
             else:
                 # Return regular chat response with animated working status
                 kwargs['stream'] = False
