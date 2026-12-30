@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from ..context.budgeter import MODEL_LIMITS as _CANONICAL_LIMITS
+from ..context.budgeter import closest_entry as _closest_entry
 from ..context.budgeter import litellm_model_info as _litellm_model_info
 from ..context.tokens import estimate_tokens_heuristic
 
@@ -32,7 +33,6 @@ _RAG_EXTRA_CONTEXT_WINDOWS: Dict[str, int] = {
     "claude-3.5-haiku": 200000,
     "claude-3.7-sonnet": 200000,
     "claude-4-sonnet": 200000,
-    "claude-sonnet-4": 200000,
 
     # Google models
     "gemini-pro": 32760,
@@ -125,6 +125,11 @@ def get_model_context_window(model_name: Optional[str]) -> int:
         if model_lower.startswith(prefix):
             return tokens
     
+    # Behind a provider prefix (e.g. "anthropic/claude-opus-5-6")
+    limit = _closest_entry(_CANONICAL_LIMITS, model_lower)
+    if limit:
+        return limit
+
     # Pattern matching for common patterns
     if "gpt-4o" in model_lower or "gpt-4-turbo" in model_lower:
         return 128000

@@ -1,0 +1,57 @@
+"""Sizes of model versions that litellm does not list yet."""
+
+import pytest
+
+from praisonaiagents.context import budgeter
+from praisonaiagents.eval import tokens as eval_tokens
+from praisonaiagents.llm.model_router import ModelRouter
+from praisonaiagents.rag import budget as rag_budget
+
+
+@pytest.fixture(autouse=True)
+def without_litellm_data(monkeypatch):
+    for module in (budgeter, rag_budget, eval_tokens):
+        monkeypatch.setattr(module, "_litellm_model_info", lambda _name: None)
+
+
+@pytest.mark.parametrize("model, limit, reserve", [
+    ("claude-opus-5-6", 1000000, 32768),
+    ("anthropic/claude-sonnet-5-6", 1000000, 32768),
+    ("claude-haiku-5-9", 1000000, 32768),
+    ("claude-fable-5-2", 1000000, 32768),
+    ("claude-sonnet-4-6", 1000000, 16384),
+    ("openrouter/anthropic/claude-opus-4.6", 1000000, 16384),
+    ("claude-opus-4-5-20251101", 200000, 16384),
+    ("claude-sonnet-4-20250514", 200000, 16384),
+    ("gemini-3.9-flash", 1048576, 8192),
+    ("google/gemini-4-neon", 1048576, 8192),
+    ("gpt-4o-mini-2024-07-18", 128000, 16384),
+    ("gpt-6-sol-2026-09-01", 922000, 32768),
+])
+def test_a_version_gets_the_size_of_its_family(model, limit, reserve):
+    assert budgeter.get_model_limit(model) == limit
+    assert budgeter.get_output_reserve(model) == reserve
+    assert rag_budget.get_model_context_window(model) == limit
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "anthropic/claude-sonnet-5-6", "gemini-3.9-flash"])
+def test_eval_knows_the_families_too(model):
+    assert eval_tokens.get_context_length(model) == budgeter.get_model_limit(model)
+
+
+def test_the_longest_entry_wins_wherever_it_stands():
+    assert budgeter.closest_entry({"a-1": 1, "a-1-mini": 2, "default": 9}, "x/A-1-mini-2") == 2
+    assert budgeter.closest_entry({"a-1-mini": 2, "a-1": 1}, "a-1.5") == 1
+    assert budgeter.closest_entry({"a-1": 1, "default": 9}, "default") is None
+
+
+def test_an_unknown_model_stays_unknown():
+    assert budgeter.resolved_model_limit("my-model") is None
+    assert budgeter.get_model_limit("my-model") == 128000
+    assert rag_budget.get_model_context_window("my-model") == 8192
+
+
+def test_the_router_has_the_sizes_of_the_budgeter():
+    for profile in ModelRouter.DEFAULT_MODELS:
+        if profile.name.startswith(("claude-", "gemini/")):
+            assert profile.context_window == budgeter.get_model_limit(profile.name), profile.name
