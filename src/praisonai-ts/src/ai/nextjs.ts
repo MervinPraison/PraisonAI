@@ -19,8 +19,11 @@ export interface RouteHandlerConfig {
    * what was said, pass a function that makes one: `agent: () => new MyAgent()`.
    */
   agent?: RouteAgentSource;
-  /** Handler function, when not using `agent` */
-  handler?: (input: any) => Promise<any>;
+  /**
+   * Handler function, when not using `agent`. `signal` aborts when the visitor leaves: give it to
+   * the model call, as in `handler: (input, { signal } = {}) => agent.chat(input.message, { signal })`.
+   */
+  handler?: (input: any, context?: { signal: AbortSignal }) => Promise<any>;
   /**
    * Enable streaming (default: true for a handler that returns a stream, false for an agent).
    * `'ui-message'` streams in the format that `useChat` of the AI SDK (ai 5 and later) reads,
@@ -48,7 +51,7 @@ export interface RouteHandlerConfig {
 }
 
 /**
- * Create a Next.js App Router route handler.
+ * Create a Next.js App Router route handler. An agent stops working when the visitor leaves.
  * 
  * @example app/api/chat/route.ts
  * ```typescript
@@ -147,7 +150,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
 }
 
 /**
- * Create a Next.js Pages Router API handler.
+ * Create a Next.js Pages Router API handler. An agent stops working when the visitor leaves.
  * 
  * @example pages/api/chat.ts
  * ```typescript
@@ -258,7 +261,7 @@ function timeLimit(seconds?: number): TimeLimit {
 /** The function that answers a request body: the handler, or the agent. */
 function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal, deadline?: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
-  if (typeof handler === 'function') return body => handler(body);
+  if (typeof handler === 'function') return (body, signal) => handler(body, { signal });
   if (typeof agent === 'function' || typeof agent?.chat === 'function') {
     return async (body, signal, deadline) => {
       const { runAgentRequest } = await import('./request-agent');
@@ -278,7 +281,7 @@ async function uiMessageResponse(
     const events = await limit.race(streamAgentRequest(config.agent!, body, visitor, limit.signal));
     return toUIMessageStreamResponse(limit.stream(events), { headers, showTasks: config.showTasks });
   }
-  const result = await limit.race(config.handler(body));
+  const result = await limit.race(config.handler(body, { signal: visitor.signal }));
   if (result instanceof Response) return result;
   // An AI SDK result sends itself.
   if (result?.toUIMessageStreamResponse ?? result?.toDataStreamResponse) return toUIMessageStreamResponse(result, { headers });

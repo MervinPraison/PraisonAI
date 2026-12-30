@@ -155,6 +155,15 @@ export interface AgentOSOptions {
     workflows?: any[];
 }
 
+/** Aborts when the connection closes before `res` has been sent. */
+function leftBefore(res: any): AbortSignal {
+    const gone = new AbortController();
+    const leave = () => { if (!res.writableEnded) gone.abort(); };
+    if (res.destroyed) leave();
+    else res.on('close', leave);
+    return gone.signal;
+}
+
 /**
  * Production platform for deploying AI agents as web services.
  * 
@@ -328,17 +337,22 @@ export class AgentOS implements AgentOSProtocol {
             });
         });
 
-        // Express 4 does not catch what an async route throws.
-        const route = (run: (req: any, res: any) => Promise<unknown>) =>
-            (req: any, res: any, next: any) => run(req, res).catch(next);
+        // Express 4 does not catch what an async route throws. `gone` aborts when the caller leaves without
+        // the answer: the agent stops then, and there is nobody to tell.
+        const route = (run: (req: any, res: any, gone: AbortSignal) => Promise<unknown>) =>
+            (req: any, res: any, next: any) => {
+                const gone = leftBefore(res);
+                run(req, res, gone).catch((error) => (gone.aborted ? undefined : next(error)));
+            };
 
         // POST /api/chat - Chat with an agent
-        app.post(`${apiPrefix}/chat`, route(async (req, res) => {
+        app.post(`${apiPrefix}/chat`, route(async (req, res, gone) => {
             const { agent, message, sessionId } = this._readChat(req.body);
-            const signal = this._deadline();
-            const response = await (await this._openSessions()).chat(agent, message, sessionId, signal).catch((error) => {
-                throw this._timedOut(signal) ?? error;
-            });
+            const deadline = this._deadline();
+            const link = linkAbortSignal(gone, deadline);
+            const response = await (await this._openSessions()).chat(agent, message, sessionId, link.signal).catch((error) => {
+                throw this._timedOut(deadline) ?? error;
+            }).finally(link.unlink);
             const result: ChatResponse = {
                 response: String(response),
                 agent_name: agent.name || 'unknown',
@@ -387,19 +401,19 @@ export class AgentOS implements AgentOSProtocol {
             if (!found) throw new HttpError(404, `${kind} '${name}' not found`);
             return found;
         };
-        app.post(`${apiPrefix}/teams/:name/run`, route(async (req, res) => {
+        app.post(`${apiPrefix}/teams/:name/run`, route(async (req, res, gone) => {
             const team = find('Team', this.teams, req.params.name);
             const message = this._readMessage(req.body);
             let result = '';
             const { servedEvents } = await import('../agent/served-events');
-            for await (const event of servedEvents(team as any, message)) if (event.type === 'finish') result = event.text;
+            for await (const event of servedEvents(team as any, message, { signal: gone })) if (event.type === 'finish') result = event.text;
             res.json({ team: req.params.name, result, session_id: req.body.session_id });
         }));
-        app.post(`${apiPrefix}/flows/:name/run`, route(async (req, res) => {
+        app.post(`${apiPrefix}/flows/:name/run`, route(async (req, res, gone) => {
             const flow = find('Flow', this.flows, req.params.name);
             // One caller's answer to a pause must not count for another one, who asks the same.
             const { session_id } = req.body ?? {};
-            const own = session_id != null && (flow as { mayPause?: boolean }).mayPause ? { variables: { session_id } } : {};
+            const own = { signal: gone, ...(session_id != null && (flow as { mayPause?: boolean }).mayPause && { variables: { session_id } }) };
             const run = await flow.run(this._readMessage(req.body), separateRun(own));
             const failed = !run?.paused && run?.output === undefined && run?.results?.find((step: any) => step.status === 'failed');
             if (failed) throw failed.error ?? new Error(`Step ${failed.stepName} failed`);

@@ -96,6 +96,42 @@ describe('POST /api/chat/stream', () => {
   });
 });
 
+describe('a caller that leaves', () => {
+  /** The model holds its first answer back; the caller leaves meanwhile. Only the later answers come at once. */
+  async function leave(path: string, body: object = {}) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = 0;
+    model.setScript(() => (asked++ === 0 ? { text: 'late', waitFor: held } : { text: 'next' }));
+    const client = new AbortController();
+    const { aborted } = model;
+    const { length } = model.requests;
+    const answer = post(path, { message: 'go', ...body }, { signal: client.signal }).catch((error) => error.name);
+    await model.waitForRequests(length + 1);
+    client.abort();
+    expect(await answer).toBe('AbortError');
+    await model.waitForAborts(aborted + 1);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(model.requests).toHaveLength(length + 1);
+    expect(console.error).not.toHaveBeenCalled();
+  }
+
+  it('stops an agent, a team and a flow', async () => {
+    const team = new AgentTeam({ name: 'news', agents: [newAgent({ name: 'a' }), newAgent({ name: 'b' })], verbose: false } as any);
+    const flow = new AgentFlow({ name: 'story', steps: [newAgent({ name: 'c' }), newAgent({ name: 'd' })] });
+    await serve({ agents: [newAgent()], teams: [team], flows: [flow] });
+    for (const path of ['/api/chat', '/api/teams/news/run', '/api/flows/story/run']) await leave(path);
+  });
+
+  it('can go on with the session', async () => {
+    await serve({ agents: [newAgent()] });
+    await leave('/api/chat', { session_id: 's1' });
+    expect(await (await post('/api/chat', { message: 'again', session_id: 's1' })).json()).toMatchObject({ response: 'next' });
+    expect(said(model.requests.at(-1)!).pop()).toBe('again');
+  });
+});
+
 describe('teams and flows', () => {
   it('runs a team and a flow by name; no visitor sees another one\'s run', async () => {
     const writer = newAgent({ name: 'writer' });
