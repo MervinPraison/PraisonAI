@@ -416,7 +416,11 @@ def test_trace_events_emitted(stub, mode, route):
         assert _turn(agent, mode) == "hello"
     types = [e.event_type for e in sink.get_events()]
     assert [t for t in types if t in (E.TOOL_CALL_START, E.TOOL_CALL_END)] == [E.TOOL_CALL_START, E.TOOL_CALL_END]
-    assert E.LLM_RESPONSE in types
+    answers = [e for e in sink.get_events() if e.event_type == E.LLM_RESPONSE]
+    assert answers
+    if route != "openai_client" or mode == "stream":  # chat() and achat() there trace the loop as one call
+        assert (sum(e.prompt_tokens for e in answers), sum(e.completion_tokens for e in answers)) == (
+            2 * USAGE_IN, 2 * USAGE_OUT)
 
 
 @pytest.mark.parametrize("mode,route", _cells())

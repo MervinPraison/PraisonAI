@@ -714,7 +714,11 @@ def _load_edit_tools(config: ToolConfig) -> Dict[str, Callable]:
     if config.approval_mode == "auto":
         try:
             from praisonaiagents.approval import add_yaml_approved_tools
-            add_yaml_approved_tools(["edit_file", "apply_patch"])
+            try:
+                # The user's own ``ask`` rules still ask, as they do for the ACP tools.
+                add_yaml_approved_tools(["edit_file", "apply_patch"], unless_asked=True)
+            except TypeError:  # an older core
+                add_yaml_approved_tools(["edit_file", "apply_patch"])
         except ImportError:
             # Older core without the non-clobbering merge helper: fall back but
             # preserve every tool already approved in this context (not just the

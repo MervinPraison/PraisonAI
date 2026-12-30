@@ -10,7 +10,7 @@ Install: pip install pymongo  # or pip install azure-cosmos
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +314,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float]
     ) -> List[KnowledgeDocument]:
         """SQL API vector search (requires DiskANN index)."""
+        refuse_filters(filters, "Cosmos DB (SQL API)", "search")
         coll = self._db.get_container_client(collection)
         
         # SQL API uses VectorDistance function
@@ -368,6 +369,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "Cosmos DB", "delete")
         coll = self._open(collection)
         
         if ids:

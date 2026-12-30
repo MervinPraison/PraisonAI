@@ -10,7 +10,9 @@ use super::failure::{failure_from_error, find_error};
 use super::http::Service;
 use super::noted::{replay, Notes, Part};
 use super::reply::{invalid, refused, PartialCall, Reply};
-use super::{LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, Role, ToolCall, Usage};
+use super::{
+    ImageInput, LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, Role, ToolCall, Usage,
+};
 use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
@@ -198,7 +200,11 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
                 }
                 continue;
             }
-            Role::User => ("user", text_block(&message.content).into_iter().collect()),
+            Role::User => {
+                // Claude does best with the images in front of the question.
+                let images = message.images.iter().map(image_block);
+                ("user", images.chain(text_block(&message.content)).collect())
+            }
             Role::Assistant => ("assistant", assistant_blocks(message)?),
             Role::Tool => ("user", vec![tool_result(message)]),
         };
@@ -225,7 +231,9 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
     }
     // Without the blank message the model would go on with its own last answer.
     let last = messages.iter().rfind(|m| m.role != Role::System);
-    let asks_nothing = last.is_some_and(|m| m.role == Role::User && m.content.trim().is_empty());
+    let asks_nothing = last.is_some_and(|m| {
+        m.role == Role::User && m.content.trim().is_empty() && m.images.is_empty()
+    });
     if asks_nothing && turns.last().is_some_and(|(role, _)| *role == "assistant") {
         return Err(refused("the last message of the user is blank"));
     }
@@ -241,6 +249,14 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
 /// The API refuses blank text.
 fn text_block(text: &str) -> Option<Value> {
     (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+}
+
+fn image_block(image: &ImageInput) -> Value {
+    let source = match image.data() {
+        Some((mime, data)) => json!({"type": "base64", "media_type": mime, "data": data}),
+        None => json!({"type": "url", "url": image.as_url()}),
+    };
+    json!({"type": "image", "source": source})
 }
 
 fn tool_result(message: &Message) -> Value {

@@ -50,6 +50,22 @@ def validate_dimension(dimension: int, *, name: str = "dimension", max_dim: int 
     return dimension
 
 
+def refuse_filters(filters: Optional[Dict[str, Any]], store: str, action: str) -> None:
+    """Raise when ``filters`` is given to a store that cannot apply it to ``action``."""
+    if filters:
+        raise NotImplementedError(
+            f"The {store} store cannot apply filters to a {action}. Keep separate "
+            f"data in separate collections, use a store that filters, such as Chroma, "
+            f"Qdrant or LanceDB, or leave filters out."
+        )
+
+
+def refuse_ids_with_filters(ids: Optional[List[str]], filters: Optional[Dict[str, Any]]) -> None:
+    """Raise when a delete names ids and filters, for a store that applies only one of them."""
+    if ids is not None and filters:  # an empty list means "none of them"
+        raise ValueError("delete() takes ids or filters, not both")
+
+
 def metadata_to_text(metadata: Optional[Dict[str, Any]]) -> str:
     """Write document metadata as JSON text, for stores that keep it in one text field.
 
@@ -165,7 +181,7 @@ class KnowledgeStore(ABC):
         filters: Optional[Dict[str, Any]] = None,
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
-        """Search for similar documents by embedding."""
+        """Search for similar documents by embedding. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
     
     @abstractmethod
@@ -184,7 +200,7 @@ class KnowledgeStore(ABC):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents by IDs or filters. Returns count deleted."""
+        """Delete documents by IDs or filters. Returns count deleted. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
     
     @abstractmethod
@@ -270,7 +286,7 @@ class AsyncKnowledgeStore(ABC):
         filters: Optional[Dict[str, Any]] = None,
         score_threshold: Optional[float] = None,
     ) -> List[KnowledgeDocument]:
-        """Search for similar documents by embedding."""
+        """Search for similar documents by embedding. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
 
     @abstractmethod
@@ -289,7 +305,7 @@ class AsyncKnowledgeStore(ABC):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
-        """Delete documents by IDs or filters. Returns count deleted."""
+        """Delete documents by IDs or filters. Returns count deleted. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
 
     @abstractmethod

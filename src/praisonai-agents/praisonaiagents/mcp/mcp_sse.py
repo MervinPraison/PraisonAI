@@ -5,6 +5,8 @@ over SSE transport.
 """
 
 import sys
+from typing import Dict, Optional
+
 from praisonaiagents._logging import get_logger
 
 try:
@@ -46,8 +48,10 @@ class SSEMCPClient(LifecycleClient):
     """A client for connecting to an MCP server over SSE."""
 
     _LABEL = "SSE"
+    headers = None
 
-    def __init__(self, server_url: str, debug: bool = False, timeout: int = 60):
+    def __init__(self, server_url: str, debug: bool = False, timeout: int = 60,
+                 headers: Optional[Dict[str, str]] = None):
         """
         Initialize an SSE MCP client.
 
@@ -55,6 +59,7 @@ class SSEMCPClient(LifecycleClient):
             server_url: The URL of the SSE MCP server
             debug: Whether to enable debug logging
             timeout: Timeout in seconds for operations (default: 60)
+            headers: HTTP headers to send with every request. Never logged.
         """
         if not MCP_AVAILABLE:
             raise ImportError(
@@ -65,6 +70,7 @@ class SSEMCPClient(LifecycleClient):
         self.server_url = server_url
         self.debug = debug
         self.timeout = timeout
+        self.headers = headers or None
         self.session = None
         self.tools = []
         self._init_reconnect(server_url)
@@ -86,7 +92,7 @@ class SSEMCPClient(LifecycleClient):
         """Asynchronously initialize the connection and tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.server_url)}")
 
-        streams_context = sse_client(url=self.server_url)
+        streams_context = sse_client(url=self.server_url, headers=self.headers)
         streams = await streams_context.__aenter__()
         self._streams_context = streams_context
 

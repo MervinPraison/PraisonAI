@@ -33,6 +33,11 @@ from typing import AsyncIterator, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
+#: The event loop that ``execute()`` or ``stream()`` was called on, for the worker thread
+#: of that turn: an async callback of the user belongs there.
+caller_loop: "contextvars.ContextVar[Optional[asyncio.AbstractEventLoop]]" = contextvars.ContextVar(
+    "managed_caller_loop", default=None)
+
 
 class ManagedBackendBase:
     """Mixin providing the shared ``stream()`` queue pump.
@@ -75,6 +80,7 @@ class ManagedBackendBase:
         # Carry the caller's contextvars (trace emitter, OTEL span, tenant)
         # onto the worker thread; run_in_executor does not do this itself.
         ctx = contextvars.copy_context()
+        ctx.run(caller_loop.set, loop)
         fut = loop.run_in_executor(
             None,
             functools.partial(
@@ -136,6 +142,7 @@ class ManagedBackendBase:
         # Run the producer inside a copy of the caller's context so
         # request-scoped contextvars survive the thread hop.
         ctx = contextvars.copy_context()
+        ctx.run(caller_loop.set, loop)
         thread = threading.Thread(target=ctx.run, args=(_producer,), daemon=True)
         thread.start()
 

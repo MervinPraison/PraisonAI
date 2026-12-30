@@ -204,35 +204,17 @@ class TestMcpSyncSharedBuilder:
         assert kw["timeout"] == 20
         assert _json_result(output)["synced_servers"] == ["api"]
 
-    def test_remote_sse_authorization_header_refused(self):
+    def test_remote_sse_server_forwards_headers(self):
         from praisonai_code.cli.configuration.schema import MCPRemoteConfig
 
-        srv = MCPRemoteConfig(
-            url="https://mcp.example/sse",
-            headers={"Authorization": "Bearer tok"},
-        )
-        calls, output = _invoke_sync({"legacy": srv}, json_mode=True, expected_exit=1)
-
-        assert calls == []
-        res = _json_result(output)
-        assert res["synced_servers"] == []
-        assert res["failed_servers"] == ["legacy"]
-
-    def test_remote_sse_non_auth_header_dropped_with_warning(self, caplog):
-        from praisonai_code.cli.configuration.schema import MCPRemoteConfig
-
-        srv = MCPRemoteConfig(
-            url="https://mcp.example/sse",
-            headers={"X-Trace": "1"},
-        )
-        with caplog.at_level("WARNING"):
-            calls, output = _invoke_sync({"legacy": srv}, json_mode=True)
+        headers = {"Authorization": "Bearer tok", "X-Trace": "1"}
+        srv = MCPRemoteConfig(url="https://mcp.example/sse", headers=headers)
+        calls, output = _invoke_sync({"legacy": srv}, json_mode=True)
 
         assert len(calls) == 1
         target, _args, kw = calls[0]
         assert target == "https://mcp.example/sse"
-        assert "headers" not in kw
-        assert "SSE" in caplog.text
+        assert kw["headers"] == headers
         assert _json_result(output)["synced_servers"] == ["legacy"]
 
     def test_remote_non_url_refused(self):

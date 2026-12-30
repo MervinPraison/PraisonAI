@@ -7,6 +7,8 @@ Provides search functionality.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._callable_module import make_callable
+
 
 @dataclass
 class SearchResult:
@@ -103,3 +105,6 @@ async def asearch(
         metadata=metadata,
         **kwargs
     )
+
+
+make_callable(__name__, search)

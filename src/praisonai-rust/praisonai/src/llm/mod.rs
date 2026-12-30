@@ -32,6 +32,7 @@ mod endpoint;
 mod failure;
 mod gemini;
 mod http;
+mod image;
 mod mock;
 mod noted;
 mod openai;
@@ -53,6 +54,7 @@ pub(crate) use http::{
     warn_if_unencrypted, DEFAULT_CONNECT_TIMEOUT,
 };
 pub use gemini::GeminiProvider;
+pub use image::ImageInput;
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
 pub(crate) use output::without_fence;
@@ -84,22 +86,24 @@ impl std::fmt::Display for Role {
 }
 
 /// A message in a conversation
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Its JSON is that of Chat Completions. `content` is a list of parts when there
+/// are images, and a plain text otherwise.
+#[derive(Debug, Clone)]
 pub struct Message {
     /// The role of the message sender
     pub role: Role,
     /// The content of the message
     pub content: String,
     /// Tool call ID (for tool responses)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Tool calls made by the assistant
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// The model's reasoning behind an assistant message, returned to the
     /// provider as it came or as `AfterLlm` hooks left it. DeepSeek rejects a conversation with tools without it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Images that belong to the text. Only a user message can have some.
+    pub images: Vec<ImageInput>,
 }
 
 impl Message {
@@ -111,6 +115,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -122,7 +127,15 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
+    }
+
+    /// Add images, for a model that can see. A user message is the only one that
+    /// can have some.
+    pub fn with_images(mut self, images: impl IntoIterator<Item = ImageInput>) -> Self {
+        self.images.extend(images);
+        self
     }
 
     /// Create an assistant message
@@ -133,6 +146,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -144,6 +158,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 }

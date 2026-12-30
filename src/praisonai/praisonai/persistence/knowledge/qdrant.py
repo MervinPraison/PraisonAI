@@ -8,7 +8,7 @@ Install: pip install qdrant-client
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +259,7 @@ class QdrantKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents by IDs or filters."""
+        refuse_ids_with_filters(ids, filters)
         if ids:
             # Delete by doc_id in payload
             for doc_id in ids:

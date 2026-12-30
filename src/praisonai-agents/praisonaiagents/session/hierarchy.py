@@ -171,6 +171,8 @@ class ExtendedSessionData(SessionData):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ExtendedSessionData":
         base = SessionData.from_dict(data)
+        own = {descriptor.name for descriptor in fields(cls)} | {"snapshot_storage"}
+        base._extra = {key: value for key, value in base._extra.items() if key not in own}
         snapshots = []
         for raw in data.get("snapshots", []):
             if "transcript_refs" in raw:
@@ -235,6 +237,8 @@ class ExtendedSessionData(SessionData):
     @classmethod
     def from_session_data(cls, session: SessionData) -> "ExtendedSessionData":
         """Convert a basic SessionData to ExtendedSessionData."""
+        if session._extra:  # may hold the fields of a hierarchical session
+            return cls.from_dict(session.to_dict())
         return cls(
             **{descriptor.name: getattr(session, descriptor.name) for descriptor in fields(SessionData)},
         )

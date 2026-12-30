@@ -1852,20 +1852,20 @@ class ChatMixin:
         if owned and owned[-1].get("role") == "user":
             self._remove_unanswered_prompt(owned[-1])
 
-    def _stage_prompt(self, content, stored):
+    def _stage_prompt(self, content, stored, prompt):
         """Make the prompt visible to handoffs now, but save it with the approved reply."""
         staging = not stored and self._db is None and self._session_store is not None
-        message = self._add_to_chat_history_if_not_duplicate("user", content, staging=staging)
+        message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
         if message and not stored:  # a retried stream may have stored it already
             if staging:
                 return partial(self._commit_assistant_reply, session_prompt=(message, time.time()))
             self._persist_message("user", content)
         return self._commit_assistant_reply
 
-    async def _astage_prompt(self, content):
+    async def _astage_prompt(self, content, prompt):
         """Keep DB callbacks in run order, including native async adapters."""
         staging = self._db is None and self._session_store is not None
-        message = self._add_to_chat_history_if_not_duplicate("user", content, staging=staging)
+        message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
         if message:
             if staging:
                 return partial(self._acommit_assistant_reply, session_prompt=(message, time.time()))
@@ -2125,7 +2125,7 @@ class ChatMixin:
                     tools=tools,
                     memory_prefetch_context=memory_prefetch_context,
                 ),
-                chat_history=self._load_session_history() + list(self.chat_history or []),
+                chat_history=self._load_session_history() + self._history_with_images(self.chat_history or []),
                 output_json=None if use_native_format else output_json,
                 output_pydantic=None if use_native_format else output_pydantic
             )
@@ -2143,7 +2143,7 @@ class ChatMixin:
             
             # Add in-memory chat history (current conversation)
             if self.chat_history:
-                messages.extend(self.chat_history)
+                messages.extend(self._history_with_images(self.chat_history))
             
             # Add user prompt
             if isinstance(prompt, list):
@@ -2620,7 +2620,8 @@ class ChatMixin:
         Build a multimodal prompt from text and attachments.
         
         This is a DRY helper used by chat/achat/run/arun/start/astart.
-        Attachments are ephemeral - only text is stored in history.
+        ``chat_history`` holds the text. Images are kept beside it for the next requests
+        (``PRAISONAI_HISTORY_IMAGES``), other attachments are for this turn only.
         
         Routing lives in ``praisonaiagents.agent.attachments``. The contract is
         that an attachment is **never dropped silently**: a bad path raises
@@ -2632,7 +2633,7 @@ class ChatMixin:
         Args:
             prompt: Text query (ALWAYS stored in chat_history)
             attachments: Image/document/audio paths, URLs, or content-part
-                dicts for THIS turn only (NEVER stored)
+                dicts for this turn (never written to a stored session)
             
         Returns:
             Either a string (no attachments) or multimodal message list
@@ -3281,8 +3282,15 @@ class ChatMixin:
                 return fn(*args, **kwargs)
         return {**llm_kwargs, 'execute_tool_fn': tracked}, ran
 
-    @staticmethod
-    def _history_before_turn(history, content):
+    def _history_with_images(self, history):
+        """``history`` for a request, with the images that were sent in earlier turns."""
+        history = list(history)
+        if all(type(message) is dict for message in history):
+            return history
+        from .attachments import resolve_attachment_model_name, with_history_images
+        return with_history_images(history, resolve_attachment_model_name(self))
+
+    def _history_before_turn(self, history, content):
         """``history`` without the copy of this turn's user message stored before the call.
 
         ``LLM._build_messages`` appends ``prompt`` after ``chat_history``, so
@@ -3293,8 +3301,8 @@ class ChatMixin:
         if history:
             last = history[-1]
             if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
-                return list(history[:-1])
-        return history
+                history = history[:-1]
+        return self._history_with_images(history or [])
 
     def _custom_llm_hook_messages(self, llm_kwargs):
         """The custom-LLM request as the message list BEFORE_LLM / AFTER_LLM hooks see."""
@@ -5766,8 +5774,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         
         Args:
             prompt: Text query that WILL be stored in chat_history
-            attachments: Optional list of image/file paths that are ephemeral
-                        (used for THIS turn only, NEVER stored in history).
+            attachments: Optional list of image/file paths for this turn. Images are sent
+                        again with later turns, never written to a stored session.
                         Supports: file paths, URLs, or data URIs.
             config: Optional ``model``, ``provider`` and ``temperature`` for THIS turn only,
                         such as ``{"model": "anthropic/claude-sonnet-5-5"}``.
@@ -6062,7 +6070,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
-                commit_reply = self._stage_prompt(normalized_content, prompt_stored)
+                commit_reply = self._stage_prompt(normalized_content, prompt_stored, llm_prompt)
                 
                 try:
                     # --- Proactive Context Budget Management (sync custom LLM path) ---
@@ -6277,7 +6285,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
 
-                commit_reply = self._stage_prompt(normalized_content, prompt_stored)
+                commit_reply = self._stage_prompt(normalized_content, prompt_stored, llm_prompt)
 
                 reflection_count = 0
                 start_time = time.time()
@@ -6549,8 +6557,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         Args:
             prompt: Text query that WILL be stored in chat_history
-            attachments: Optional list of image/file paths that are ephemeral
-                        (used for THIS turn only, NEVER stored in history).
+            attachments: Optional list of image/file paths for this turn. Images are sent
+                        again with later turns, never written to a stored session.
         """
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
@@ -6879,7 +6887,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
-                commit_reply = await self._astage_prompt(normalized_content)
+                commit_reply = await self._astage_prompt(normalized_content, llm_prompt)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
                 from ..context.policy import CompactionRoute, CompactionStrategy
@@ -7084,7 +7092,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Extract text from multimodal prompts
                 normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
             
-            commit_reply = await self._astage_prompt(normalized_content)
+            commit_reply = await self._astage_prompt(normalized_content, llm_prompt)
 
             # --- Proactive Context Budget Management (async standard OpenAI path) ---
             try:
@@ -8165,7 +8173,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             compacted = compacted[:-1]
                         stream_llm_kwargs["chat_history"] = list(compacted)
 
-                    _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                    _own_prompt = self._add_to_chat_history_if_not_duplicate(
+                        "user", normalized_content, actual_prompt)
                     if _own_prompt is not None:
                         # Pair partial streamed output with its accepted prompt on resume.
                         _prompt_stored = self._persist_message("user", normalized_content)
@@ -8285,7 +8294,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
-                _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                _own_prompt = self._add_to_chat_history_if_not_duplicate(
+                    "user", normalized_content, actual_prompt)
                 if _own_prompt is not None:
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
@@ -8520,6 +8530,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self.name,
                         duration_ms=(time_module.perf_counter() - request_start_perf) * 1000,
                         response_content=response_text,
+                        prompt_tokens=_stream_prompt_tokens,
+                        completion_tokens=_stream_completion_tokens,
+                        cost_usd=_stream_cost or 0.0,
                     )
                     _open_llm_call = None
                     self._notify_llm(
@@ -8940,6 +8953,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 self.name,
                                 duration_ms=(time_module.perf_counter() - _followup_started) * 1000,
                                 response_content=followup_text,
+                                prompt_tokens=_followup_prompt_tokens,
+                                completion_tokens=_followup_completion_tokens,
+                                cost_usd=_followup_cost or 0.0,
                             )
                             _open_llm_call = None
                             self._notify_llm(

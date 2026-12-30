@@ -144,6 +144,7 @@ impl From<&SessionMessage> for Message {
             // Providers reject an empty list.
             tool_calls: stored.tool_calls.clone().filter(|calls| !calls.is_empty()),
             reasoning_content: stored.reasoning_content.clone(),
+            images: Vec::new(),
         }
     }
 }

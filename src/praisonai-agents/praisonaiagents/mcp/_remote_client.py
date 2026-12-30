@@ -179,7 +179,8 @@ class LifecycleClient(ReconnectingClient):
                 continue
             try:
                 await context.__aexit__(None, None, None)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
+                # A cancelled start can raise here again; the next context must still be left.
                 logger.debug("MCP: %s context exit failed", label, exc_info=True)
 
     def _signal_close(self):

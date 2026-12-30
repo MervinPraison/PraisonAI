@@ -509,9 +509,17 @@ praisonai-rust --model gpt-6-luna "Explain quantum computing"
 # Only JSON that matches a schema on stdout, or exit code 1
 praisonai-rust --output-schema city.json "The largest city of Japan"
 
+# With a picture
+praisonai-rust --image photo.jpg "What is this?"
+
+# Settings of the model
+praisonai-rust --reasoning-effort low --max-tokens 500 "Explain quantum computing"
+
 # Jobs server
 praisonai-rust jobs --help
 ```
+
+Without `--model`, the model comes from `[defaults]` in the PraisonAI config file (`~/.praisonai/config.toml`), else it is `gpt-6-luna`. Only the command line reads that file; the library does not.
 
 Answers go to stdout; prompts, logs, warnings and errors go to stderr. `println!` and `eprintln!` panic on a closed pipe, so use `output.rs`. Exit codes: 0 success, 1 failure, 2 wrong usage, 130 after Ctrl-C.
 
@@ -827,6 +835,8 @@ Every feature implemented must have a corresponding CLI representation:
 | Run workflow | `team.start(task)` | `praisonai-rust run workflow.yaml` |
 | Single prompt | `agent.execute_stream(prompt)` | `praisonai-rust "prompt"` |
 | Structured output | `.output_schema(schema)` | `praisonai-rust --output-schema file.json "prompt"` |
+| Images | `agent.execute_with_images(prompt, images)` | `praisonai-rust --image photo.jpg "prompt"` |
+| Model settings | `LlmConfig` | `--model`, `--reasoning-effort`, `--max-tokens`, `--http2`, or the config file |
 | Jobs | `JobsClient` | `praisonai-rust jobs` |
 
 ---

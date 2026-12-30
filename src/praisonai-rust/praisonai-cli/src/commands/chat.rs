@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use praisonai::Agent;
+use praisonai::{Agent, LlmConfig};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -26,13 +26,17 @@ const HELP: &str = "Commands:
 /// With a terminal as input a failed or interrupted answer returns to the
 /// prompt. With a pipe or file there is nobody to react: Ctrl-C ends the
 /// session, and any failed turn makes the exit code nonzero.
-pub async fn run(model: String, instructions: Option<String>, verbose: bool) -> Result<ExitCode> {
+pub async fn run(
+    config: LlmConfig,
+    instructions: Option<String>,
+    verbose: bool,
+) -> Result<ExitCode> {
     let agent = Agent::new()
         .name("assistant")
         .instructions(instructions.unwrap_or_else(|| {
             "You are a helpful AI assistant. Be concise and helpful.".to_string()
         }))
-        .model(model)
+        .llm_config(config)
         .build()?;
 
     let interactive = io::stdin().is_terminal();
