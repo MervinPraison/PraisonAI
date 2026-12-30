@@ -602,41 +602,54 @@ def serve_scheduler(
 
 @app.command("recipe")
 def serve_recipe(
-    host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
-    port: int = typer.Option(8765, "--port", "-p", help="Port to bind to"),
-    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Recipe name to execute"),
-    config: Optional[str] = typer.Option(None, "--config", "-c", help="Config file path"),
+    host: Optional[str] = typer.Option(None, "--host", "-h", help="Host to bind to (default: 127.0.0.1)"),
+    port: Optional[int] = typer.Option(None, "--port", "-p", help="Port to bind to (default: 8765)"),
+    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Serve one recipe through the gateway instead of all recipes over REST"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to a serve.yaml file"),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload"),
+    workers: Optional[int] = typer.Option(None, "--workers", "-w", help="Number of worker processes (default: 1)"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key that clients must send"),
+    cors: Optional[str] = typer.Option(None, "--cors", help="CORS origins, comma-separated or * (default: *)"),
+    metrics: bool = typer.Option(False, "--metrics", help="Enable the /metrics endpoint"),
+    admin: bool = typer.Option(False, "--admin", help="Enable the /admin endpoints"),
 ):
-    """Start recipe runner server.
-    
+    """Start the recipe server.
+
+    Without --recipe, all recipes are served as a REST API under /v1/recipes.
+    With --recipe, one recipe answers through the WebSocket gateway.
+
     Examples:
         praisonai serve recipe
         praisonai serve recipe --port 8765 --reload
+        praisonai serve recipe --api-key my-secret-key --workers 4
+        praisonai serve recipe --recipe my-recipe
     """
     output = get_output_controller()
     try:
-        if config or reload:
+        if not recipe:
             from praisonai_code._wrapper_bridge import import_wrapper_module
 
-            _mod = import_wrapper_module("praisonai.cli.features.serve")
-            handle_serve_command = getattr(_mod, "handle_serve_command")
-            args = ["recipe", "--host", host, "--port", str(port)]
-            if recipe:
-                args.extend(["--recipe", recipe])
-            if config:
-                args.extend(["--config", config])
-            if reload:
-                args.append("--reload")
-            raise typer.Exit(handle_serve_command(args) or 0)
-        if not recipe:
-            output.print_error("A recipe name is required (e.g. --recipe my-recipe)")
+            recipe_cmd = import_wrapper_module("praisonai.cli.commands.recipe")
+            recipe_cmd.start_recipe_server(
+                host=host,
+                port=port,
+                reload=reload,
+                workers=workers,
+                config=config,
+                api_key=api_key,
+                cors=cors,
+                metrics=metrics,
+                admin=admin,
+            )
+            return
+        if config or reload or workers or api_key or metrics or admin or cors:
+            output.print_error("With --recipe, only --host and --port can be used")
             raise typer.Exit(2)
         from praisonai_code._bot_bridge import import_bot_module
 
         recipe_mod = import_bot_module("praisonai_bot.cli.features.recipe_gateway")
         exit_code = recipe_mod.run_recipe_gateway(
-            host=host, port=port, recipe_name=recipe
+            host=host or "127.0.0.1", port=port or 8765, recipe_name=recipe
         )
         raise typer.Exit(exit_code)
     except typer.Exit:

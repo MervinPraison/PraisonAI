@@ -70,6 +70,23 @@ def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = N
     return normalized
 
 
+def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
+    """Copy of an entry under ``agents:`` with ``role``, ``goal`` and ``backstory`` filled in.
+
+    Used by the run and by ``praisonai validate``, so that both accept the same files.
+    """
+    filled = dict(agent_config) if agent_config else {}
+    if 'instructions' in filled and 'backstory' not in filled:
+        filled['backstory'] = filled['instructions']
+    if 'role' not in filled:
+        filled['role'] = str(agent_name).replace('_', ' ').title()
+    if 'goal' not in filled:
+        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
+    if 'backstory' not in filled:
+        filled['backstory'] = f'You are a {filled["role"]}'
+    return filled
+
+
 def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     """Normalise list-format agents/tasks YAML to dict format expected by merge/run.
 
@@ -1120,18 +1137,7 @@ class AgentsGenerator:
                 # wins; only agents-only entries are promoted.
                 if agent_name in config['roles']:
                     continue
-                role_config = dict(agent_config) if agent_config else {}
-                # Convert 'instructions' to 'backstory' if present
-                if 'instructions' in role_config and 'backstory' not in role_config:
-                    role_config['backstory'] = role_config['instructions']
-                # Ensure required fields have defaults
-                if 'role' not in role_config:
-                    role_config['role'] = agent_name.replace('_', ' ').title()
-                if 'goal' not in role_config:
-                    role_config['goal'] = role_config.get('backstory', 'Complete the assigned task')
-                if 'backstory' not in role_config:
-                    role_config['backstory'] = f'You are a {role_config["role"]}'
-                config['roles'][agent_name] = role_config
+                config['roles'][agent_name] = _agent_with_defaults(agent_name, agent_config)
             # Drop the shorthand bucket so validators and the executor agree.
             del config['agents']
 

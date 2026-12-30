@@ -165,6 +165,16 @@ def test_agents_only_recipes_are_in_the_catalog_and_validated(templates):
     assert results["plain"]["warnings"] == ["No description"] and not results["named"]["warnings"]
 
 
+def test_catalog_build_makes_the_output_folder(templates):
+    templates("catalog", "build", "--source", "src", "--out", "./new/dist")
+    plain = Path("new/dist/templates.json").read_text(encoding="utf-8")
+    assert json.loads(plain)["count"] == 1
+    templates("catalog", "build", "--source", "src", "--out", "./new/dist", "--minify")
+    minified = Path("new/dist/templates.json").read_text(encoding="utf-8")
+    assert json.loads(minified)["count"] == 1
+    assert "\n" in plain and "\n" not in minified
+
+
 def test_validate_reports_broken_templates(templates):
     assert json.loads(templates("validate", "--source", "src", "--json"))[0]["valid"] is True
     Path("src/demo/TEMPLATE.yaml").write_text("name: demo\n", encoding="utf-8")

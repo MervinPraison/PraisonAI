@@ -4,6 +4,7 @@ Recipe Core API
 Provides the main recipe execution functions.
 """
 
+import logging
 import os
 import time
 import uuid
@@ -27,6 +28,8 @@ from .exceptions import (
     RecipePolicyError,
     RecipeTimeoutError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Default denied tools (dangerous by default)
@@ -746,8 +749,7 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
     """Load a recipe by name or URI or path."""
     # Prevent path traversal vulnerabilities
     if ".." in name:
-        import logging
-        logging.getLogger(__name__).error(f"Path traversal is not allowed in recipe name: {name}")
+        logger.error(f"Path traversal is not allowed in recipe name: {name}")
         return None
         
     try:
@@ -828,12 +830,14 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
                 path=str(template.path) if template.path else None,
                 raw=template.raw,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            if name_path.is_dir():
+                logger.warning("Recipe '%s' exists but cannot be loaded: %s", name, e)
         
         return None
         
-    except Exception:
+    except Exception as e:
+        logger.warning("Recipe '%s' cannot be loaded: %s", name, e)
         return None
 
 

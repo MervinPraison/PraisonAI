@@ -102,16 +102,73 @@ def workflow_validate(
     run_wrapper_command(argv, feature="workflow")
 
 
+@app.command("show")
+def workflow_show(name: str = typer.Argument(..., help="Name of a workflow in .praison/workflows/")):
+    """Show the steps of a workflow."""
+    from praisonai_code._wrapper_bridge import run_wrapper_command
+
+    run_wrapper_command(['workflow', 'show', name], feature="workflow")
+
+
+def _write_workflow(action: str, argv: list) -> None:
+    """Let ``WorkflowHandler`` write a YAML file.
+
+    Called directly, because the options of the older command line include an
+    ``--output`` with another meaning.
+    """
+    from praisonai_code._wrapper_bridge import import_wrapper_module, wrapper_available
+
+    if not wrapper_available():
+        typer.echo("workflow requires the full wrapper. Install the full wrapper: pip install praisonai", err=True)
+        raise typer.Exit(1)
+    handler = import_wrapper_module("praisonai.cli.features.workflow").WorkflowHandler()
+    if not getattr(handler, action)(argv):
+        raise typer.Exit(1)
+
+
+@app.command("template")
+def workflow_template(
+    template: str = typer.Argument(..., help="simple, routing, parallel, loop, evaluator-optimizer or model-routing"),
+    output: str = typer.Option(None, "--output", "-o", help="File to write (default: TEMPLATE_workflow.yaml)"),
+):
+    """Write a YAML workflow from a template."""
+    _write_workflow("action_create", ['--template', template, *(['--output', output] if output else [])])
+
+
+@app.command("auto")
+def workflow_auto(
+    topic: str = typer.Argument(..., help="What the workflow is for"),
+    pattern: str = typer.Option("sequential", "--pattern", help="sequential, routing, parallel, loop, orchestrator-workers or evaluator-optimizer"),
+    output: str = typer.Option(None, "--output", "-o", help="File to write (default: named after the topic)"),
+    workflow_type: str = typer.Option("agent", "--type", help="agent or job"),
+    judge: bool = typer.Option(False, "--judge", help="Add a judge step (only with --type job)"),
+    approve: bool = typer.Option(False, "--approve", help="Add an approval step (only with --type job)"),
+):
+    """Let a model write a YAML workflow for a topic."""
+    argv = [topic, '--pattern', pattern, '--type', workflow_type]
+    if output:
+        argv.extend(['--output', output])
+    if judge:
+        argv.append('--judge')
+    if approve:
+        argv.append('--approve')
+    _write_workflow("action_auto", argv)
+
+
 @app.command("create")
 def workflow_create(
-    name: str = typer.Argument(..., help="Workflow name"),
-    template: str = typer.Option(None, "--template", "-t", help="Template to use"),
+    name: str = typer.Argument(None, help="Workflow name"),
+    template: str = typer.Option(None, "--template", "-t", help="Write a YAML file from this template instead"),
+    output: str = typer.Option(None, "--output", "-o", help="File to write with --template"),
 ):
-    """Create a new workflow."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['workflow', 'create', name]
+    """Create a new workflow in .praison/workflows/, or a YAML file with --template."""
     if template:
-        argv.extend(['--template', template])
-    
-    run_wrapper_command(argv, feature="workflow")
+        workflow_template(template, output or (f"{name}.yaml" if name else None))
+        return
+    if not name:
+        typer.echo("Error: give a workflow name or --template", err=True)
+        raise typer.Exit(2)
+
+    from praisonai_code._wrapper_bridge import run_wrapper_command
+
+    run_wrapper_command(['workflow', 'create', name], feature="workflow")

@@ -175,6 +175,8 @@ class AsyncTUIConfig:
     reflection: Optional[Any] = None
     planning: Optional[Any] = None
     context: Optional[Any] = None
+    # Fields of ContextConfig set by the --context-* options of `chat`.
+    context_options: dict = field(default_factory=dict)
     execution: Optional[Any] = None
     caching: Optional[Any] = None
     # --tools/--toolset restrict (or extend) the interactive session's callable
@@ -858,6 +860,13 @@ class AsyncTUI:
                 # Agent's own defaults. Hooks are additive so the read-only review
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
+                if self.config.context_options and agent_config.get("context") is True:
+                    mgr = self._get_context_manager()
+                    if mgr is not None:
+                        from dataclasses import replace
+
+                        # The chat writes the snapshots itself, after each turn.
+                        agent_config["context"] = replace(mgr.config, monitor_enabled=False)
 
                 # The agent asks its own backend instead of the one in the registry.
                 # It has to be the same object, because /plan changes its mode.
@@ -1177,6 +1186,7 @@ class AsyncTUI:
         "security-review": "Audit the uncommitted diff for security issues (read-only)",
         "handoff": "Delegate to specialized agent (code/research/review/docs)",
         "compact": "Compact the conversation context (free tokens)",
+        "context": "Show or change context use (/context stats, budget, config, dump, on, off)",
         "compact-display": "Toggle compact output mode",
         "multiline": "Toggle multiline input mode",
         "files": "List workspace files for @ mentions",
@@ -1430,6 +1440,7 @@ class AsyncTUI:
   /security-review [file|--staged]  Audit the uncommitted diff for security issues (read-only)
   /handoff <type> <task>  Delegate to specialized agent (code/research/review/docs)
   /compact         Compact the conversation context (free tokens)
+  /context         Show or change context use (stats, budget, config, dump, on, off)
   /compact-display Toggle compact output mode
   /git-status      Show working-tree status
   /git-diff        Show the uncommitted diff
@@ -1565,6 +1576,10 @@ Tips:
             # unreachable from this TUI. The display toggle now lives under
             # /compact-display.
             self._compact_context(args, manual=True)
+            return True
+
+        elif cmd == "context":
+            self._handle_context_command(args)
             return True
 
         elif cmd in ("compact-display", "dense"):
@@ -2164,6 +2179,8 @@ Example: /handoff code "refactor the auth module" """
                 model=current_model,
                 session_id=self.session_id or "",
                 agent_name="praisonai-code",
+                # A new model keeps what /context changed in this session.
+                cli_overrides=mgr.config.to_dict() if mgr is not None else self.config.context_options,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Context manager unavailable: %s", exc)
@@ -2173,6 +2190,43 @@ Example: /handoff code "refactor the auth module" """
         self._context_manager = mgr
         self._context_manager_model = current_model
         return mgr
+
+    def _handle_context_command(self, args: str) -> None:
+        """Run /context on the messages that the model sees."""
+        words = args.split()
+        if words and words[0].lower() == "compact":
+            self._compact_context(" ".join(w for w in words[1:] if w != "--strategy"), manual=True)
+            return
+        mgr = self._get_context_manager()
+        if mgr is None:
+            self.messages.append(ChatMessage(
+                role="system", content="/context is not available (praisonaiagents.context not installed)."
+            ))
+            return
+        import io
+
+        from rich.console import Console
+
+        from praisonai_code.cli.features.context_manager import handle_context_command
+
+        history, _set, _source = self._live_history()
+        console = Console(file=io.StringIO(), width=100)
+        try:
+            handle_context_command(console, args, {"conversation_history": history}, mgr)
+        except OSError as exc:  # the snapshot file cannot be written
+            console.print(f"Cannot write the snapshot: {exc}")
+        self.messages.append(ChatMessage(role="system", content=console.file.getvalue().strip()))
+
+    def _write_context_snapshot(self) -> None:
+        """Write the context snapshot of this turn, when the monitor is on."""
+        mgr = self._get_context_manager()
+        if mgr is None:
+            return
+        history, _set, _source = self._live_history()
+        try:
+            mgr.after_turn(history)
+        except OSError as exc:
+            self.messages.append(ChatMessage(role="system", content=f"Cannot write the snapshot: {exc}"))
 
     def _live_history(self):
         """The message list the model actually sees, and a setter for it.
@@ -2377,6 +2431,8 @@ Example: /handoff code "refactor the auth module" """
                     logger.debug(f"Agent stderr: {stderr_content[:500]}")
             
             logger.debug(f"Response received: {str(response)[:200] if response else 'None'}")
+            if not read_only:
+                self._write_context_snapshot()
 
             # Detect silent failures: some providers log an auth/permission
             # error and return None instead of raising. Surface these so the

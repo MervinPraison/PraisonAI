@@ -11,11 +11,32 @@ from typing import Optional
 import typer
 from rich.console import Console
 from rich.table import Table
+from typer.core import TyperGroup
+
+
+class _ValidateGroup(TyperGroup):
+    """Lets ``praisonai validate FILE`` stand for ``praisonai validate validate FILE``."""
+
+    def parse_args(self, ctx, args):
+        if args and args[0] not in self.commands:
+            own_options = {opt for param in self.get_params(ctx) for opt in param.opts}
+            if args[0] not in own_options:
+                args = ["validate", *args]
+        return super().parse_args(ctx, args)
+
 
 app = typer.Typer(
-    help="Validate YAML configuration files",
+    cls=_ValidateGroup,
+    help="Validate YAML configuration files: praisonai validate FILE",
     no_args_is_help=True
 )
+
+
+def _strict(option: bool) -> bool:
+    """The option, or PRAISONAI_VALIDATE_STRICT=true as for a run."""
+    from praisonai.agents_generator import _strict_validation_enabled
+
+    return option or _strict_validation_enabled()
 
 console = Console()
 
@@ -60,6 +81,7 @@ def validate(
     import json as json_module
     
     file_path = Path(file)
+    strict = _strict(strict)
     
     # Handle JSON output for missing file
     if not file_path.exists():
@@ -146,6 +168,11 @@ def check(
         "--stop-on-error",
         help="Stop checking files after first error"
     ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output validation results as JSON"
+    ),
 ):
     """
     Check all YAML configuration files in a directory.
@@ -154,13 +181,24 @@ def check(
         praisonai validate check .
         praisonai validate check ./configs --pattern "*.yml"
         praisonai validate check . --strict --stop-on-error
+        praisonai validate check . --json
     """
     from praisonai.config.validator import ConfigValidator
-    import glob
-    
+    import json as json_module
+
+    strict = _strict(strict)
+
+    def print_json(files, errors=()):
+        valid = not errors and all(entry["valid"] for entry in files)
+        output = {"valid": valid, "strict_mode": strict, "errors": list(errors), "files": files}
+        sys.stdout.write(json_module.dumps(output, indent=2) + "\n")
+        sys.exit(0 if valid else 1)
+
     # Find all matching files
     dir_path = Path(directory)
     if not dir_path.exists():
+        if json_output:
+            print_json([], [f"Directory not found: {directory}"])
         console.print(f"[red]✗ Directory not found:[/red] {directory}", style="bold")
         sys.exit(1)
     
@@ -170,12 +208,28 @@ def check(
         yaml_files.extend(dir_path.glob("*.yml"))
     
     if not yaml_files:
+        if json_output:
+            print_json([])
         console.print(f"[yellow]No YAML files found matching pattern:[/yellow] {pattern}")
         sys.exit(0)
     
     # Initialize validator
     validator = ConfigValidator()
     
+    if json_output:
+        files = []
+        for yaml_file in sorted(yaml_files):
+            result = validator.validate_yaml_file(str(yaml_file), strict=strict)
+            files.append({
+                "file": str(yaml_file),
+                "valid": result.valid,
+                "errors": result.errors,
+                "warnings": result.warnings,
+            })
+            if stop_on_error and not result.valid:
+                break
+        print_json(files)
+
     # Create results table
     table = Table(title=f"Validation Results for {len(yaml_files)} file(s)")
     table.add_column("File", style="cyan")

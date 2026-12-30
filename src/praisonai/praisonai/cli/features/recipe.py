@@ -765,7 +765,7 @@ class RecipeHandler:
             
             # Export if requested
             if parsed["export"] and result.ok:
-                self._export_run(result, parsed["export"])
+                self._export_run(result, parsed["export"], input_data, config)
             
             return result.to_exit_code()
             
@@ -861,8 +861,8 @@ class RecipeHandler:
             self._print_error(str(e))
             return self.EXIT_RUNTIME_ERROR
     
-    def _export_run(self, result, path: str):
-        """Export run result to a bundle."""
+    def _export_run(self, result, path: str, input_data: Dict[str, Any], config: Dict[str, Any]):
+        """Export a run to a bundle that ``recipe replay`` can start again."""
         import json
         
         bundle = {
@@ -870,6 +870,8 @@ class RecipeHandler:
             "recipe": result.recipe,
             "version": result.version,
             "status": result.status,
+            "input": input_data,
+            "config": config,
             "output": result.output,
             "metrics": result.metrics,
             "trace": result.trace,
@@ -976,10 +978,10 @@ OPENAI_API_KEY=your-api-key
             
             self._print_success(f"Recipe '{parsed['name']}' initialized at {output_dir}")
             print("\nNext steps:")
-            print(f"  1. cd {output_dir}")
-            print("  2. Edit agents.yaml and tools.py")
-            print(f"  3. praisonai recipe validate {parsed['name']}")
-            print(f"  4. praisonai recipe run {parsed['name']} --input 'test'")
+            folder = output_dir if output_dir.is_absolute() else f"./{output_dir}"
+            print(f"  1. Edit agents.yaml and tools.py in {folder}")
+            print(f"  2. praisonai recipe validate {folder}")
+            print(f"  3. praisonai recipe run {folder} --input 'test'")
             
             return self.EXIT_SUCCESS
             
@@ -1234,6 +1236,7 @@ OPENAI_API_KEY=your-api-key
             
             with open(bundle_path) as f:
                 bundle = json.load(f)
+            bundle = bundle.get("run", bundle)  # "recipe export" puts the run one level deeper
             
             # Re-run the recipe
             result = self.recipe.run(
@@ -1243,9 +1246,11 @@ OPENAI_API_KEY=your-api-key
             )
             
             if parsed["compare"]:
-                # Compare with original
-                original_output = bundle.get("output")
-                new_output = result.output
+                # Compare the answers only: the rest of a workflow result holds the time of the run
+                original_output, new_output = (
+                    value["output"] if isinstance(value, dict) and "output" in value else value
+                    for value in (bundle.get("output"), result.output)
+                )
                 
                 drift = original_output != new_output
                 

@@ -200,6 +200,13 @@ class DoctorHandler(CommandHandler):
             help="Path to check (skills subcommand)",
         )
         parser.add_argument(
+            "--requirements",
+            action="store_const",
+            dest="only",
+            const="skills_capabilities",
+            help="Only check the requirements of skills (skills subcommand)",
+        )
+        parser.add_argument(
             "--all-installed",
             action="store_true",
             help="Check all installed skills",
@@ -282,8 +289,8 @@ class DoctorHandler(CommandHandler):
             no_color=args.no_color,
             format="json" if args.json else args.format,
             output_path=args.output,
-            only=args.only.split(",") if args.only else [],
-            skip=args.skip.split(",") if args.skip else [],
+            only=[check.strip() for check in args.only.split(",")] if args.only else [],
+            skip=[check.strip() for check in args.skip.split(",")] if args.skip else [],
             show_keys=args.show_keys,
             require_keys=args.require.split(",") if args.require else [],
             config_file=args.file,
@@ -473,8 +480,8 @@ class DoctorHandler(CommandHandler):
         
         try:
             args = self._parse_args(all_args)
-        except SystemExit:
-            return 0  # Help was shown
+        except SystemExit as e:
+            return e.code or 0  # 0: help was shown, 2: wrong arguments
         
         # Handle special flags
         if args.version:
@@ -492,6 +499,12 @@ class DoctorHandler(CommandHandler):
         
         # Build config
         config = self._build_config(args)
+
+        # A misspelled ID would run nothing and report success
+        unknown = sorted({*config.only, *config.skip} - set(get_registry().get_check_ids()))
+        if unknown:
+            print(f"Unknown check ID: {', '.join(unknown)}. See 'praisonai doctor --list-checks'.", file=sys.stderr)
+            return 2
         
         # Handle CI mode
         if args.subcommand == "ci":

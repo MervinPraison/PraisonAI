@@ -59,7 +59,7 @@ class ConfigValidator:
                 errors=[f"YAML syntax error: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict)
+        return self.validate_config(self._as_the_run_reads_it(config_dict), strict=strict)
     
     def validate_yaml_file(self, file_path: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from file.
@@ -94,7 +94,31 @@ class ConfigValidator:
                 errors=[f"Error reading file {file_path}: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict, file_path=file_path)
+        return self.validate_config(self._as_the_run_reads_it(config_dict), strict=strict, file_path=file_path)
+
+    @staticmethod
+    def _as_the_run_reads_it(config: Any) -> Any:
+        """Fill in what the run fills in, so a file that runs is not refused.
+
+        ``agents`` and ``roles`` may be lists, and an entry under ``agents`` needs no
+        ``role`` or ``goal``. ``tasks`` stay as written, so that a task of an unknown
+        agent is still an error here.
+        """
+        if not isinstance(config, dict):
+            return config
+        from ..agents_generator import _agent_with_defaults, _list_to_dict
+
+        config = dict(config)
+        for section, prefix in (("agents", "agent"), ("roles", "role")):
+            if isinstance(config.get(section), list):
+                config[section] = _list_to_dict(config[section], prefix, prefix, strict=False)
+        agents = config.get("agents")
+        if isinstance(agents, dict):
+            config["agents"] = {
+                name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
+                for name, entry in agents.items()
+            }
+        return config
     
     def validate_config(self, config: Dict[str, Any], strict: bool = False, file_path: Optional[str] = None) -> ValidationResult:
         """Validate configuration dictionary.
