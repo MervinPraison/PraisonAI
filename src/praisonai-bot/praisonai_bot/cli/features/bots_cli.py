@@ -1425,9 +1425,11 @@ class BotHandler:
             except ImportError:
                 logger.warning("Web search tool not available. Install praisonai-tools.")
         
-        # Exec tool (code execution) - already included in default via execute_command
+        # Exec tool (code execution): among the default tools, unless an empty list left them out
         if capabilities.exec_enabled:
-            logger.info("Exec mode enabled (execute_command already included)")
+            if "execute_command" not in [*capabilities.tools, *(getattr(t, "__name__", None) for t in tools)]:
+                tools.extend(self._resolve_tools(["execute_command"]))
+            logger.info("Exec mode enabled: execute_command")
         
         # TTS tool
         if capabilities.tts:

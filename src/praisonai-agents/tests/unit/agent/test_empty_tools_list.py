@@ -143,6 +143,29 @@ def test_a_step_with_an_empty_list_gets_no_tools():
     assert not flow._action_agent(Task(name="a", action="x", tools=[]), "gpt-6-luna").tools
 
 
+def test_an_empty_list_has_a_cached_result_of_its_own():
+    from praisonaiagents import Task
+    from praisonaiagents.workflows.step_cache import make_step_key
+
+    keys = [make_step_key(Task(name="a", action="x", **given), None, "", {}) for given in ({}, {"tools": []})]
+    assert keys[0] != keys[1]
+
+
+@pytest.mark.parametrize("given, falls_back", [({"tools": []}, True), ({}, False)])
+def test_a_turn_without_tools_may_be_asked_again(monkeypatch, given, falls_back):
+    from praisonaiagents.llm import error_classifier
+
+    monkeypatch.setattr(error_classifier, "is_replay_unsafe_chain", lambda error: True)
+    agent = _agent("agent")
+    monkeypatch.setattr(agent, "chat", lambda *args, **kwargs: "done")
+    lost = TimeoutError("read timed out")
+    if falls_back:
+        assert agent._stream_fallback_chat("hi", given, lost) == "done"
+    else:
+        with pytest.raises(TimeoutError):
+            agent._stream_fallback_chat("hi", given, lost)
+
+
 def test_tools_named_for_autonomy_are_still_added():
     agent = Agent(instructions="x", tools=[], autonomy={"default_tools": [lookup]})
     assert agent.tools == [lookup]

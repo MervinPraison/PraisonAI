@@ -9147,8 +9147,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # turn must not be re-issued. Surface the original failure instead. A
         # tool-less turn (or a pre-dispatch failure) keeps falling back.
         request_tools = kwargs.get('tools')
-        instance_tools = getattr(self, 'tools', None)
-        side_effecting = bool(request_tools) or bool(instance_tools)
+        side_effecting = bool(request_tools if request_tools is not None else getattr(self, 'tools', None))
         if side_effecting:
             try:
                 from praisonaiagents.llm.error_classifier import is_replay_unsafe_chain

@@ -491,6 +491,14 @@ class TestAgentFile:
         assert bool(agent.tools) is has_tools
         assert bool(apply_bot_smart_defaults(agent).tools) is has_tools
 
+    @pytest.mark.parametrize("settings", [{"tools": []}, {}, {"tools": ["execute_command"]}])
+    def test_exec_adds_the_command_tool_once(self, tmp_path, settings):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+        path = self._write(tmp_path, {"name": "helper", "instructions": "x", **settings})
+        agent = BotHandler()._load_agent(path, BotCapabilities(exec_enabled=True))
+        assert [getattr(t, "__name__", None) for t in agent.tools].count("execute_command") == 1
+
     def test_settings_that_a_file_cannot_give_are_named(self, tmp_path, caplog):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 
