@@ -216,6 +216,23 @@ describe('MCPSecurity authentication', () => {
     expect(result.allowed).toBe(false);
   });
 
+  test.each([[[]], [['', ' ']], [[undefined as any]]])('a list without a key (%j) refuses everyone, and says so', async (apiKeys) => {
+    const warned = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const security = new MCPSecurity({ apiKeys });
+      await expect(security.check({ headers: {} })).resolves.toMatchObject({ allowed: false, code: 401 });
+      await expect(security.check({ headers: { 'x-api-key': 'undefined' } })).resolves.toMatchObject({ allowed: false });
+      expect(security.requiresAuthentication).toBe(true);
+      expect(warned).toHaveBeenCalledTimes(1);
+      security.addApiKey('late-key');
+      await expect(security.check({ headers: { 'x-api-key': 'late-key' } })).resolves.toMatchObject({ allowed: true });
+      await expect(new MCPSecurity({ apiKeys: undefined }).check({ headers: {} })).resolves.toMatchObject({ allowed: true });
+      expect(warned).toHaveBeenCalledTimes(1);
+    } finally {
+      warned.mockRestore();
+    }
+  });
+
   test('accepts valid api key', async () => {
     const security = new MCPSecurity({
       policies: [createApiKeyPolicy('api-key')],

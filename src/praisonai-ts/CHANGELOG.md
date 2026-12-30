@@ -48,6 +48,8 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- `createMCPSecurity({ apiKeys })` with a list that has no key in it, such as `[process.env.MCP_KEY ?? '']` without the
+  variable, refuses every request and says so in a warning. For a server without keys, leave `apiKeys` out.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
