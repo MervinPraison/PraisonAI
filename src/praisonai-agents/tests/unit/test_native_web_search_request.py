@@ -1,5 +1,6 @@
 """Agent(web=...) must put a web search into the request that is sent."""
 
+import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,7 +9,8 @@ import pytest
 
 pytest.importorskip("litellm")
 
-from praisonaiagents import Agent, WebConfig
+from praisonaiagents import Agent, CachingConfig, WebConfig
+from praisonaiagents.config import agent_init
 from praisonaiagents.llm import _litellm_loader
 from praisonaiagents.llm.llm import LLM
 from praisonaiagents.llm.model_capabilities import supports_web_search
@@ -71,6 +73,8 @@ def requests_seen(monkeypatch):
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):  # LiteLLM reads both
         monkeypatch.setenv(name, f"http://127.0.0.1:{server.server_port}/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")
+    # The loopback server stands in for OpenAI itself.
+    monkeypatch.setattr(agent_init, "_env_names_another_server", lambda: False)
     yield seen
     server.shutdown()
     server.server_close()
@@ -156,8 +160,31 @@ def test_search_options_reach_the_responses_tool():
 
 def test_model_dict_keeps_the_agent_options():
     claude = {"model": "anthropic/claude-sonnet-4-5", "max_tokens": 100}
-    agent = Agent(instructions="x", model=claude, web=WebConfig(search=False, fetch=True), caching=True)
+    agent = Agent(instructions="x", model=claude, web=WebConfig(search=False, fetch=True),
+                  caching=CachingConfig(prompt_caching=True))
     assert agent._llm_init_params["web_fetch"] is True
+    assert agent._llm_init_params["prompt_caching"] is True
     assert "web_fetch" not in claude
     agent = Agent(instructions="x", model={"model": "openai/gpt-6-luna", "web_search": False}, web=SEARCH)
     assert agent._llm_init_params["web_search"] is False
+
+
+@pytest.mark.parametrize("how", ["iter_stream", "achat"])
+def test_a_call_without_function_tools_keeps_the_search(requests_seen, how):
+    agent = Agent(instructions="x", model="gpt-6-luna", web=SEARCH)
+    if how == "achat":
+        answer = asyncio.run(agent.achat("hi", stream=False))
+    else:
+        answer = "".join(agent.iter_stream("hi"))
+    assert "PONG" in answer
+    path, body = requests_seen[0]
+    assert path == "responses"
+    assert body["tools"] == [{"type": "web_search"}]
+
+
+def test_a_server_named_by_the_environment_keeps_the_built_in_client(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    assert Agent(instructions="x", model="gpt-6-luna", web=SEARCH)._using_custom_llm is False
+    assert Agent(instructions="x", model="openai/gpt-6-luna", web=SEARCH)._using_custom_llm is True
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    assert Agent(instructions="x", model="gpt-6-luna", web=SEARCH)._using_custom_llm is True

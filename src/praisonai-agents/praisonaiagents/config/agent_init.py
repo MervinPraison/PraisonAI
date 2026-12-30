@@ -1072,11 +1072,19 @@ def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]
     return True
 
 
+def _env_names_another_server() -> bool:
+    """True when OPENAI_BASE_URL (or OPENAI_API_BASE) points away from OpenAI and Azure."""
+    from ..llm.model_capabilities import is_openai_hosted_url
+    url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return bool(url) and not is_openai_hosted_url(url)
+
+
 def native_web_search_needs_llm(model: str, web_search: Any) -> bool:
     """True when only the LiteLLM client can ask *model* for its own web search.
 
-    The built-in OpenAI client has no way to send the request. Without LiteLLM
-    installed the built-in client stays in use.
+    The built-in OpenAI client has no way to send the request. It stays in use
+    without LiteLLM installed, and for a server named only by the environment,
+    which may refuse a hosted tool.
     """
     if not web_search:
         return False
@@ -1084,7 +1092,13 @@ def native_web_search_needs_llm(model: str, web_search: Any) -> bool:
     if importlib.util.find_spec("litellm") is None:
         return False
     from ..llm.model_capabilities import supports_web_search
-    return supports_web_search(model)
+    if not supports_web_search(model):
+        return False
+    if _env_names_another_server():
+        logger.warning("web search is not sent to the server in OPENAI_BASE_URL; "
+                       "use llm='openai/%s' to ask for it", model)
+        return False
+    return True
 
 
 def resolve_agent_llm_init_params(

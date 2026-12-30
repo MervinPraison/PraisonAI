@@ -5964,9 +5964,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     stream_callback=collect, emit_events=True, **kwargs)
             if stream_turns is not None:
                 stream_turns.extend(_tool_turns_for_response(captured, answer))
-            if answer:
-                spoken = "".join(said)
-                yield spoken if spoken.rstrip().endswith(answer.rstrip()) else answer
+            spoken = "".join(said)
+            if answer and not spoken.rstrip().endswith(answer.rstrip()):
+                spoken = answer
+            if spoken:
+                yield spoken
             return
 
         # Extract the optional cancel token before building completion params
@@ -8779,9 +8781,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if params.get("previous_response_id"):
             return False
         from .error_classifier import _extract_status_code
-        host = urlsplit(str(self._responses_target_url(params) or "")).hostname
-        if not host or f".{host}".endswith((
-                ".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")):
+        from .model_capabilities import is_openai_hosted_url
+        url = str(self._responses_target_url(params) or "")
+        if not urlsplit(url).hostname or is_openai_hosted_url(url):
             return False
         status, seen = None, []
         current: Optional[BaseException] = error
