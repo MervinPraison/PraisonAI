@@ -5046,6 +5046,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 max_retries=(None if original_task is None or
                              getattr(original_task, "_inherit_team_retries", False)
                              else original_task.max_retries),
+                retry_delay=original_task.retry_delay if original_task else 0.0,
+                max_retry_delay=original_task.max_retry_delay if original_task else 300,
                 output_json=original_task.output_json if original_task else None,
                 output_pydantic=original_task.output_pydantic if original_task else None,
                 config=original_task.config if original_task else {}

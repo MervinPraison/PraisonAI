@@ -538,6 +538,7 @@ class YAMLWorkflowParser:
         - agent: ImageAgent  -> Creates ImageAgent for image generation
         - agent: OCRAgent    -> Creates OCRAgent for text extraction
         - agent: DeepResearchAgent -> Creates DeepResearchAgent for research
+        - agent: RouterAgent -> Creates RouterAgent, which picks a model per task
         - (no agent field)   -> Creates default Agent
         
         Args:
@@ -660,7 +661,17 @@ class YAMLWorkflowParser:
                 _templates['response'] = response_template
             if _templates:
                 agent_kwargs['templates'] = _templates
-            agent = Agent(**agent_kwargs)
+            if agent_type == 'routeragent':
+                from ..agent import RouterAgent
+                agent = RouterAgent(
+                    models=config.get('models'),
+                    routing_strategy=config.get('routing_strategy', 'auto'),
+                    primary_model=agent_kwargs.pop('llm'),
+                    fallback_model=config.get('fallback_model'),
+                    **agent_kwargs,
+                )
+            else:
+                agent = Agent(**agent_kwargs)
             # Preserve legacy YAML reflection fields for callers/tests that still
             # read the pre-consolidation attribute names.
             if reflect_llm is not None:

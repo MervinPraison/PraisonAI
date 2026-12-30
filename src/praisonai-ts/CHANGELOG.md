@@ -4,6 +4,8 @@ What changed in each release of the `praisonai` npm package.
 
 ## 1.15.0 (December 2026)
 
+- `Task` takes `maxRetryDelay`, the longest wait in seconds between two tries with `retryDelay`. It is 300 by default,
+  as before.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.

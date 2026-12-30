@@ -218,6 +218,8 @@ export interface TaskConfig<TValue = any> {
     skipOnFailure?: boolean;
     /** Python parity: retry_delay (float, default 0.0). Seconds. */
     retryDelay?: number;
+    /** Python parity: max_retry_delay (float, default 300). Longest wait in seconds between two retries. */
+    maxRetryDelay?: number;
     /** Python parity: on_error (str, default "stop"). */
     onError?: TaskOnError;
     /** Python parity: action (Optional[str], default None). Alias for `description`. */
@@ -375,6 +377,8 @@ export class Task<TValue = any> {
     skipOnFailure: boolean;
     /** Python parity: retry_delay (float, default 0.0). */
     retryDelay: number;
+    /** Python parity: max_retry_delay (float, default 300). */
+    maxRetryDelay: number;
     /** Python parity: on_error (str, default "stop"). */
     onError: TaskOnError;
     /** Python parity: action (Optional[str], default None). Always mirrors `description` once resolved. */
@@ -488,6 +492,7 @@ export class Task<TValue = any> {
         this.variables = config.variables ?? {};
         this.skipOnFailure = config.skipOnFailure ?? false;
         this.retryDelay = config.retryDelay ?? 0;
+        this.maxRetryDelay = config.maxRetryDelay ?? 300;
         this.onError = config.onError ?? 'stop';
         this.handler = config.handler;
         this.shouldRun = config.shouldRun;
