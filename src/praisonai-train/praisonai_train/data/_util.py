@@ -76,7 +76,11 @@ def apply_replacement_mode(tmp_name: str, out_path: str, *, probe_default_mode: 
     ``probe_default_mode``, read the mode from an empty sibling file.
     """
     try:
-        mode = os.stat(out_path).st_mode & 0o777
+        old = os.stat(out_path)
+        mode = old.st_mode & 0o777
+        if hasattr(os, "chown") and os.stat(tmp_name).st_gid != old.st_gid:
+            with suppress(OSError):  # a shared group keeps its access
+                os.chown(tmp_name, -1, old.st_gid)
     except OSError:
         if probe_default_mode:
             mode = _new_output_mode(tmp_name)

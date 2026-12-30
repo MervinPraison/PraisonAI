@@ -155,3 +155,24 @@ def test_fresh_export_uses_normal_file_permissions(tmp_path, monkeypatch):
     assert out.stat().st_mode & 0o777 == control.stat().st_mode & 0o777
     assert meta.stat().st_mode & 0o777 == control.stat().st_mode & 0o777
     assert {path.name for path in tmp_path.iterdir()} == {source.name, control.name, out.name, meta.name}
+
+
+def test_a_replaced_file_keeps_its_group(tmp_path):
+    import os
+
+    import pytest
+
+    from praisonai_train.data._util import write_text_atomic
+
+    if not hasattr(os, "chown"):
+        pytest.skip("no groups here")
+    out = tmp_path / "train.jsonl"
+    out.write_text("old")
+    other = next((g for g in os.getgroups() if g != out.stat().st_gid), None)
+    if other is None and os.geteuid() == 0:
+        other = out.stat().st_gid + 1
+    if other is None:
+        pytest.skip("this user has one group")
+    os.chown(out, -1, other)
+    write_text_atomic(out, "new")
+    assert (out.read_text(), out.stat().st_gid) == ("new", other)
