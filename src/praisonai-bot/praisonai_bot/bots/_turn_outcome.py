@@ -37,6 +37,18 @@ def recorded_turn() -> Iterator[Optional[list]]:
             raise
 
 
+@contextmanager
+def in_session(session_id: Optional[str]) -> Iterator[None]:
+    """Name the session of the turn in this block, for a tool's ``state.session_id``."""
+    from praisonaiagents.session.context import clear_session_context, set_session_context
+
+    token = set_session_context(session_id=session_id or "")
+    try:
+        yield
+    finally:
+        clear_session_context(token)
+
+
 def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the turn was cut or its model call failed.
 

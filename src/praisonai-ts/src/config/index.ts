@@ -369,6 +369,9 @@ export interface PraisonConfig {
 export interface MultiAgentExecutionConfig {
   maxIter?: number;
   maxRetries?: number;
+  /** USD for one run of the team; not in Python. See `execution` of `AgentTeam`. */
+  maxBudget?: number;
+  onBudgetExceeded?: 'stop' | 'warn' | ((cost: number, maxBudget: number) => void);
 }
 
 /**

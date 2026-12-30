@@ -54,8 +54,9 @@ def test_no_filter_is_no_error(empty):
 BOTH = sorted({(m, c) for m, c, n in _methods() if n.name == "delete" and "refuse_filters" not in _names(n)})
 
 
+@pytest.mark.parametrize("ids", [["1"], []])  # an empty list names no document, not every match
 @pytest.mark.parametrize("module, cls", BOTH, ids=[m for m, _ in BOTH])
-def test_a_delete_with_ids_does_not_ignore_its_filters(module, cls):
+def test_a_delete_with_ids_does_not_ignore_its_filters(module, cls, ids):
     store_class = getattr(importlib.import_module(f"praisonai.persistence.knowledge.{module}"), cls)
     with pytest.raises(ValueError, match="ids or filters"):
-        store_class.delete(object(), "docs", ids=["1"], filters={"user": "a"})
+        store_class.delete(object(), "docs", ids=ids, filters={"user": "a"})

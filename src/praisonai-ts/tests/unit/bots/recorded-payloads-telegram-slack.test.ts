@@ -219,7 +219,7 @@ describe('Telegram', () => {
   it('asks Telegram for new messages only', async () => {
     await telegram().start();
     await api.waitFor('/getUpdates');
-    expect(api.to('/getUpdates')[0].body).toEqual({ offset: 0, timeout: 30, allowed_updates: ['message'] });
+    expect(api.to('/getUpdates')[0].body).toEqual({ offset: 0, timeout: 30, allowed_updates: ['message', 'callback_query'] });
   });
 
   it('goes on after a handler that throws: the message is confirmed, logged and not tried again', async () => {

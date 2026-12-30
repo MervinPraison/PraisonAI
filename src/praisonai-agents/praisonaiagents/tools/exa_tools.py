@@ -89,6 +89,9 @@ class ExaTools:
     
     def _get_client(self):
         """Get or create Exa client."""
+        from .web_search import _check_provider_egress
+
+        _check_provider_egress("exa")
         if self._client is None:
             is_available, error = _check_exa_available(self.api_key)
             if not is_available:
@@ -558,9 +561,10 @@ async def exa_search_async(
         Dict with search results
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_search(query, num_results, type, category)
+        keep_egress_policy(lambda: exa_search(query, num_results, type, category))
     )
 
 async def exa_search_contents_async(
@@ -581,9 +585,10 @@ async def exa_search_contents_async(
         Dict with results containing content
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_search_contents(query, text, highlights, num_results)
+        keep_egress_policy(lambda: exa_search_contents(query, text, highlights, num_results))
     )
 
 async def exa_answer_async(
@@ -600,9 +605,10 @@ async def exa_answer_async(
         Dict with answer and citations
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_answer(query, text)
+        keep_egress_policy(lambda: exa_answer(query, text))
     )
 
 # Alias for simple usage

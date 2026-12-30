@@ -808,7 +808,8 @@ class Process:
             response = llm.get_response(
                 prompt=manager_prompt,
                 system_prompt=manager_task.description,
-                output_pydantic=ManagerInstructions
+                output_pydantic=ManagerInstructions,
+                verbose=False,
             )
             
             # Parse the response and validate with Pydantic
@@ -837,7 +838,8 @@ class Process:
                 response = llm.get_response(
                     prompt=enhanced_prompt,
                     system_prompt=manager_task.description,
-                    output_json=True
+                    output_json=True,
+                    verbose=False,
                 )
                 
                 # Parse JSON and validate with Pydantic
@@ -858,7 +860,8 @@ class Process:
         response = await llm.get_response_async(
             prompt=manager_prompt,
             system_prompt=manager_task.description,
-            output_pydantic=ManagerInstructions
+            output_pydantic=ManagerInstructions,
+            verbose=False,
         )
         
         # Parse the response and validate with Pydantic
@@ -872,7 +875,8 @@ class Process:
         response = await llm.get_response_async(
             prompt=enhanced_prompt,
             system_prompt=manager_task.description,
-            output_json=True
+            output_json=True,
+            verbose=False,
         )
         
         # Parse JSON and validate with Pydantic

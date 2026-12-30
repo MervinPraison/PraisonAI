@@ -704,7 +704,7 @@ def config_provenance(
                 provenance["run.model"] = dict(configured)
             else:
                 from ..configuration.model_resolver import explain_default_model
-                model, model_source = explain_default_model()
+                model, model_source = explain_default_model(use_recent=False)
                 provenance["run.model"] = {
                     "value": model,
                     "layer": "model-resolver",

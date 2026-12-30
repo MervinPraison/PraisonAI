@@ -6,13 +6,13 @@
  * 
  * @example Basic usage
  * ```typescript
- * import { createAISDKBackend, registerAISDKProviders } from 'praisonai';
+ * import { createAISDKBackend, registerAISDKProviders } from 'praisonai/llm/providers/ai-sdk';
  * 
  * // Register AI SDK providers (one-time)
  * registerAISDKProviders();
  * 
  * // Create a backend for any supported provider
- * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
+ * const backend = createAISDKBackend('anthropic/claude-sonnet-5-5');
  * const result = await backend.generateText({ messages: [...] });
  * ```
  */
@@ -116,7 +116,7 @@ export function getAISDKBackendClass(): typeof AISDKBackendClass {
  * @example
  * ```typescript
  * const backend = createAISDKBackend('openai/gpt-6-luna');
- * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
+ * const backend = createAISDKBackend('anthropic/claude-sonnet-5-5');
  * const backend = createAISDKBackend('google/gemini-2.0-flash');
  * ```
  */
@@ -138,13 +138,14 @@ export { AISDKBackend } from './backend';
  * 
  * @example
  * ```typescript
- * import { registerAISDKProviders, createProvider } from 'praisonai';
+ * import { createProvider } from 'praisonai';
+ * import { registerAISDKProviders } from 'praisonai/llm/providers/ai-sdk';
  * 
  * // Register all AI SDK providers
  * registerAISDKProviders();
  * 
  * // Now you can use AI SDK providers via createProvider
- * const provider = createProvider('aisdk:anthropic/claude-3-5-sonnet');
+ * const provider = createProvider('aisdk:anthropic/claude-sonnet-5-5');
  * ```
  */
 export function registerAISDKProviders(

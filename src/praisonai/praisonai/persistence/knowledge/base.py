@@ -7,6 +7,7 @@ KnowledgeStore handles vector embeddings and semantic search for RAG.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+import json
 import re
 import time
 import uuid
@@ -61,8 +62,31 @@ def refuse_filters(filters: Optional[Dict[str, Any]], store: str, action: str) -
 
 def refuse_ids_with_filters(ids: Optional[List[str]], filters: Optional[Dict[str, Any]]) -> None:
     """Raise when a delete names ids and filters, for a store that applies only one of them."""
-    if ids and filters:
+    if ids is not None and filters:  # an empty list means "none of them"
         raise ValueError("delete() takes ids or filters, not both")
+
+
+def metadata_to_text(metadata: Optional[Dict[str, Any]]) -> str:
+    """Write document metadata as JSON text, for stores that keep it in one text field.
+
+    Values that JSON does not know, such as dates, are written as their ``str``.
+    """
+    return json.dumps(metadata or {}, default=str)
+
+
+def metadata_from_text(value: Any) -> Dict[str, Any]:
+    """Read what :func:`metadata_to_text` wrote.
+
+    Returns ``{}`` when the field is missing, empty or not a JSON object, as in
+    documents that were saved before the store kept metadata.
+    """
+    if not isinstance(value, (str, bytes)) or not value:
+        return {}
+    try:
+        metadata = json.loads(value)
+    except ValueError:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
 
 
 @dataclass

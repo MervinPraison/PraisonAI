@@ -46,7 +46,7 @@ def _search_once(query: str, max_results: int, **options) -> List[Dict]:
     raise Exception("DuckDuckGo returned empty results")
 
 
-def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRIES) -> List[Dict]:
+def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRIES, **options) -> List[Dict]:
     """Run the search, retrying up to ``retries`` times with backoff."""
     retries = MAX_RETRIES if retries is None else min(max(0, int(retries)), RETRIES_LIMIT)
     search = retry_with_backoff(
@@ -55,7 +55,7 @@ def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRI
         exceptions=(Exception,),
         jitter_factor=0.25,
     )(_search_once)
-    return search(query, max_results)
+    return search(query, max_results, **options)
 
 
 def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES) -> List[Dict]:
@@ -75,8 +75,20 @@ def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES
         logger.error(error_msg)
         return [{"error": error_msg}]
 
+    from .url_safety import egress_policy_active
+    options = {}
+    if egress_policy_active():
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("duckduckgo")
+        if refusal:
+            logger.warning(refusal)
+            return [{"error": refusal}]
+        # The one engine whose host was checked: ddgs would ask others too.
+        options["backend"] = "duckduckgo"
+
     try:
-        return _do_duckduckgo_search(query, max_results, retries)
+        return _do_duckduckgo_search(query, max_results, retries, **options)
     except Exception as e:
         error_msg = f"DuckDuckGo search failed: {str(e)}"
         logger.warning(error_msg)

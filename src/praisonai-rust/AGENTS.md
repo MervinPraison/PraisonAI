@@ -161,12 +161,12 @@ serde = { version = "1", features = ["derive"] }  # Serialization
 serde_json = { version = "1", features = ["float_roundtrip"] }  # JSON, floats as in Python
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
-anyhow = "1"                                       # Error context
+anyhow = "1"                                       # Error context (command line only)
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
 reqwest = { version = "0.12", default-features = false, features = [
-    "json", "stream", "multipart", "charset", "http2", "macos-system-configuration",
+    "json", "stream", "multipart", "http2", "macos-system-configuration",
     "rustls-tls-native-roots", "rustls-tls-webpki-roots",
 ] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
 ```

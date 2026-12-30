@@ -90,17 +90,19 @@ def _shared_store_lock(path):
         return lock
 
 
-# The endings of "she'll", "we're" and "I've" are not words that two texts have in common.
-_CONTRACTION_RE = re.compile("['\u2019](?:ll|re|ve)$")
+# Two texts have no word in common because of the endings of "she'll", "we're" and "I've",
+# or because "won't" and "can't" start with "won" and "can".
+_CONTRACTION_RE = re.compile("(?:\\b\\w*n't|'(?:ll|re|ve))$")
 
 
 def _without_punctuation(word: str) -> Set[str]:
     """``word`` without the punctuation around it, and its parts of two or more characters.
 
-    "alice?" gives "alice", "alice's" gives "alice's" and "alice", "c++" gives "c".
+    "alice?" gives "alice", "alice's" gives "alice's" and "alice", "c++?" gives "c++".
     """
     marks = {c for c in word if unicodedata.category(c)[0] in "PS"}
-    core = word.strip("".join(marks))
+    # The marks at the end of "C++" and "C#" are part of the name.
+    core = word.lstrip("".join(marks)).rstrip("".join(marks - {"+", "#"}))
     parts = "".join(" " if c in marks else c for c in _CONTRACTION_RE.sub("", core)).split()
     return {core, *(part for part in parts if len(part) > 1)} - {""}
 
@@ -109,7 +111,7 @@ def _match_terms(text: str, as_written: bool = False) -> Set[str]:
     """Whitespace words with and without punctuation, plus bigrams of Han, kana and Hangul runs.
 
     A question ends in "?" and a fact in ".", so "alice?" has to match "alice"
-    and "alice:". The word as written stays a term: "c++" matches "c++" best.
+    and "alice:". The word as written stays a term.
     ``as_written`` leaves out the words without punctuation.
 
     Korean attaches particles to words ("서울에") and Chinese and Japanese use
@@ -117,6 +119,8 @@ def _match_terms(text: str, as_written: bool = False) -> Set[str]:
     bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
     Text without punctuation and those scripts yields exactly ``set(text.split())``.
     """
+    if not as_written:
+        text = text.replace("\u2019", "'")  # typed and typeset text use different apostrophes
     terms: Set[str] = set()
     for word in text.split():
         terms.add(word)

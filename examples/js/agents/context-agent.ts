@@ -3,7 +3,7 @@
  * Demonstrates RAG-enabled agent with knowledge base
  */
 
-import { ContextAgent, createContextAgent, KnowledgeBase } from 'praisonai';
+import { createContextAgent, KnowledgeBase } from 'praisonai';
 
 async function main() {
   // Create knowledge base
@@ -31,9 +31,8 @@ async function main() {
   // Create context agent with knowledge base
   const agent = createContextAgent({
     name: 'KnowledgeAgent',
-    llm: 'openai/gpt-4o-mini',
-    knowledgeBase: kb,
-    maxContextDocs: 3
+    instructions: 'Answer from the context you are given.',
+    knowledgeBase: kb
   });
 
   // Query with context

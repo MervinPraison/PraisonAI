@@ -9,7 +9,15 @@ import re
 import struct
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
+from .base import (
+    KnowledgeStore,
+    KnowledgeDocument,
+    metadata_from_text,
+    metadata_to_text,
+    refuse_filters,
+    validate_dimension,
+    validate_identifier,
+)
 from .._valkey_client import create_valkey_client
 
 try:
@@ -182,6 +190,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                 "content": doc.content,
                 "content_hash": doc.content_hash or "",
                 "created_at": str(doc.created_at),
+                "metadata": metadata_to_text(doc.metadata),
                 "embedding": embedding_bytes,
             })
             ids.append(doc.id)
@@ -247,6 +256,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     ReturnField("content"),
                     ReturnField("content_hash"),
                     ReturnField("created_at"),
+                    ReturnField("metadata"),
                     ReturnField("score"),
                 ],
                 params={"vec": packed},
@@ -282,7 +292,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                 id=bare_id,
                 content=field_map.get("content", ""),
                 embedding=None,
-                metadata={},
+                metadata=metadata_from_text(field_map.get("metadata")),
                 content_hash=field_map.get("content_hash", ""),
                 created_at=float(field_map.get("created_at", 0)),
             ))
@@ -326,7 +336,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     id=doc_id,
                     content=content,
                     embedding=embedding,
-                    metadata={},
+                    metadata=metadata_from_text(data.get(b"metadata", data.get("metadata"))),
                     content_hash=content_hash,
                     created_at=created_at,
                 )

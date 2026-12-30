@@ -10,7 +10,14 @@ import logging
 import struct
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, refuse_filters
+from .base import (
+    KnowledgeStore,
+    KnowledgeDocument,
+    metadata_from_text,
+    metadata_to_text,
+    refuse_filters,
+    validate_dimension,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +179,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
                 "content": doc.content,
                 "content_hash": doc.content_hash or "",
                 "created_at": doc.created_at,
+                "metadata": metadata_to_text(doc.metadata),
                 "embedding": embedding_bytes,
             })
             ids.append(doc.id)
@@ -205,7 +213,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         
         query = (
             self._Query(query_str)
-            .return_fields("content", "content_hash", "created_at", "score")
+            .return_fields("content", "content_hash", "created_at", "metadata", "score")
             .sort_by("score")
             .dialect(2)
             .paging(0, limit)  # without this Redis returns ten rows at most
@@ -232,7 +240,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
                 id=doc_id,
                 content=doc.content.decode() if isinstance(doc.content, bytes) else doc.content,
                 embedding=None,
-                metadata={},
+                metadata=metadata_from_text(getattr(doc, "metadata", None)),
                 content_hash=doc.content_hash.decode() if isinstance(doc.content_hash, bytes) else doc.content_hash,
                 created_at=float(doc.created_at) if doc.created_at else 0,
             )
@@ -261,7 +269,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
                     id=doc_id,
                     content=data.get(b"content", b"").decode(),
                     embedding=embedding,
-                    metadata={},
+                    metadata=metadata_from_text(data.get(b"metadata")),
                     content_hash=data.get(b"content_hash", b"").decode(),
                     created_at=float(data.get(b"created_at", 0)),
                 )

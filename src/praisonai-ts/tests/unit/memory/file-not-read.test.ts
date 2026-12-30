@@ -120,6 +120,24 @@ describe('prompt history', () => {
     expect(text()).toBe('');
   });
 
+  it('keeps what several chats add to one file', async () => {
+    fs.writeFileSync(file, 'old');
+    const chats = Array.from({ length: 6 }, () => new InteractiveTUI({ historyFile: file, maxHistorySize: 100 }) as any);
+    const managers = Array.from({ length: 6 }, () => createHistoryManager(100, file));
+    await Promise.all([...chats.map((chat) => chat.loadHistory()), ...managers.map((manager) => manager.load())]);
+    chats.forEach((chat, i) => { chat.addToHistory(`chat ${i} a`); chat.addToHistory(`chat ${i} b`); });
+    managers.forEach((manager, i) => manager.add(`manager ${i}`));
+    await Promise.all([...chats.map((chat) => chat.saveHistory()), ...managers.map((manager) => manager.save())]);
+    const lines = text().split('\n');
+    expect(lines[0]).toBe('old');
+    expect(lines.slice(1).sort()).toEqual([0, 1, 2, 3, 4, 5].flatMap((i) => [`chat ${i} a`, `chat ${i} b`, `manager ${i}`]).sort());
+    // The lines of one chat stay together, and are not saved twice.
+    expect(lines[lines.indexOf('chat 2 a') + 1]).toBe('chat 2 b');
+    await chats[0].saveHistory();
+    expect(text().split('\n')).toEqual(lines);
+    expect(others()).toEqual([]);
+  });
+
   it('is left alone when it could not be read', async () => {
     fs.writeFileSync(file, 'one');
     jest.spyOn(fs.promises, 'readFile').mockRejectedValue(failure);

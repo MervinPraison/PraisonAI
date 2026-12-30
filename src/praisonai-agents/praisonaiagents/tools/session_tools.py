@@ -113,6 +113,13 @@ class SessionTools:
             scope = _caller_scope()
             if scope is None:
                 raise PermissionError("session_search runs as an agent tool; no calling user or agent")
+            if limit <= 0 and (query or not session_id):
+                # Asked for no results: do not scan the store at all.
+                empty = {"success": True, "mode": "discovery" if query else "browse"}
+                if query:
+                    empty["query"] = query
+                empty.update(total_found=0, results=[])
+                return json.dumps(empty, indent=2, ensure_ascii=False)
             fetch = max(limit, 1) * 5  # other callers' sessions are filtered out below
 
             if query:  # discovery
