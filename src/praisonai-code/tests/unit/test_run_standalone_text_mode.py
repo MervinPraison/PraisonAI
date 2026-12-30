@@ -907,3 +907,17 @@ def test_an_ndjson_run_never_opens_the_session_picker(ndjson_run, monkeypatch):
     monkeypatch.setattr(stream, "isatty", lambda self: True, raising=False)
     result = ndjson_run("--pick", "--output", "jsonl")
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("mode", ["stream-json", "jsonl"])
+def test_named_agent_run_prints_only_events_on_stdout(ndjson_run, monkeypatch, mode):
+    monkeypatch.setattr(
+        "praisonai_code.cli.features.custom_definitions.load_agent_from_name",
+        lambda name: {"name": name},
+    )
+    result = ndjson_run("--agent", "researcher", "--output", mode)
+    assert result.exit_code == 0, result.output
+    assert "noise" in result.stderr
+    events = [json.loads(line)["event"] for line in result.stdout.splitlines()]
+    assert "agent.message" in events
+    assert "run.result" in events

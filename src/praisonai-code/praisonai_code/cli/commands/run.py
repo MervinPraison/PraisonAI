@@ -1879,14 +1879,14 @@ def run_main(
             typer.echo("Error: --approval stream requires stream-json output.", err=True)
             raise typer.Exit(1)
         output_mode = "stream-json"
-    # A profiled prompt, and a named agent without the global option, print their
-    # answer as text, not as an event. Keep that on stdout.
+    # A profiled prompt prints its answer as text. Keep that on stdout.
     profiled_prompt = (profile or profile_deep) and not (agent or command or _is_yaml_file(target))
     if not profiled_prompt and (output.mode == OutputMode.STREAM_JSON or (
-        output_mode == "stream-json" and output.mode == OutputMode.TEXT and not agent
+        output_mode == "stream-json" and output.mode == OutputMode.TEXT
     )):
         # LiteLLM can print before the run starts, so the redirect starts here.
-        ctx.with_resource(_events_only_on_stdout(output))
+        # Named agents use the controller mode to frame events.
+        ctx.with_resource(_events_only_on_stdout(output, use_stream_mode=bool(agent)))
 
     # Config and flag permission rules hold on every branch below.
     from praisonai_code.cli.features._approval_bridge import apply_user_permissions
@@ -2721,19 +2721,24 @@ def _yaml_json_stdout(output_mode, output):
 
 
 @contextmanager
-def _events_only_on_stdout(output):
+def _events_only_on_stdout(output, *, use_stream_mode=False):
     """Keep stdout for NDJSON events; whatever else is printed goes to stderr."""
     import sys
     from contextlib import redirect_stdout
 
-    previous = getattr(output, "event_stream", None)
+    previous_stream = getattr(output, "event_stream", None)
+    previous_mode = output.mode
+    if use_stream_mode:
+        output.mode = OutputMode.STREAM_JSON
     # Entered twice for a YAML file: the second time sys.stdout is stderr already.
-    output.event_stream = previous or sys.stdout
+    output.event_stream = previous_stream or sys.stdout
     try:
         with redirect_stdout(sys.stderr):
             yield
     finally:
-        output.event_stream = previous
+        output.event_stream = previous_stream
+        if use_stream_mode:
+            output.mode = previous_mode
 
 
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
