@@ -51,6 +51,12 @@ def user_permissions_dir(project_dir: Optional[str] = None) -> str:
 _NO_ANSWER = tuple([False, False, "command", None])
 
 
+def _visible(value: Any) -> str:
+    """*value* as text, with control codes as escapes, so that it cannot rewrite the prompt."""
+    text = str(value).replace("\r\n", "\n")
+    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in text)
+
+
 class InteractiveCLIApprovalBackend:
     """
     Interactive CLI backend for tool approvals.
@@ -152,6 +158,8 @@ class InteractiveCLIApprovalBackend:
         call = self._call_target(request) if scope == "command" else None
         return call or self._create_pattern(request, scope=scope)
 
+    _SHOWN_CHARACTERS = 300  # of each argument; ``[v]`` shows the rest
+
     def _format_tool_call(self, request: ApprovalRequest) -> str:
         """Format a tool call for display."""
         tool_name = request.tool_name
@@ -161,9 +169,11 @@ class InteractiveCLIApprovalBackend:
         if args:
             arg_strs = []
             for key, value in args.items():
-                if isinstance(value, str) and len(value) > 50:
-                    value = value[:47] + "..."
-                arg_strs.append(f"{key}={repr(value)}")
+                shown = repr(value)
+                if len(shown) > self._SHOWN_CHARACTERS:
+                    hidden = len(shown) - self._SHOWN_CHARACTERS
+                    shown = f"{shown[:self._SHOWN_CHARACTERS]}... ({hidden:,} more characters)"
+                arg_strs.append(f"{key}={shown}")
             args_display = ", ".join(arg_strs)
         else:
             args_display = ""
@@ -204,7 +214,7 @@ class InteractiveCLIApprovalBackend:
         # user approves the concrete change, not just a tool name.
         preview = self._render_preview(request)
         if preview:
-            print(preview)
+            print(_visible(preview))
 
         # Compute the narrow pattern once so the user can see exactly what a
         # persisted "always" will grant.
@@ -212,16 +222,21 @@ class InteractiveCLIApprovalBackend:
 
         print("\nOptions:")
         print("  [a] Allow once (or o)")
-        print(f"  [A] Always allow this command ({narrow_pattern})")
+        print(f"  [A] Always allow this command ({_visible(narrow_pattern)})")
         print(f"  [T] Always allow ALL uses of {request.tool_name} ({request.tool_name}:*)")
         print("  [d] Deny (or n, Enter)")
         print("  [D] Always deny (persist rule)")
+        cut = any(len(repr(v)) > self._SHOWN_CHARACTERS for v in (request.arguments or {}).values())
+        if cut:
+            print("  [v] View the whole call")
         
         while True:
             try:
                 choice = self._read_answer("\nYour choice: ")
                 
-                if choice in ("a", "o"):
+                if choice == "v" and cut:
+                    self._print_whole_call(request)
+                elif choice in ("a", "o"):
                     return (True, False, "command", None)
                 elif choice == "A":
                     return (True, True, "command", None)
@@ -241,6 +256,12 @@ class InteractiveCLIApprovalBackend:
                         sys.stdin and sys.stdin.isatty()):
                     return _NO_ANSWER
                 return (False, False, "command", None)
+
+    @staticmethod
+    def _print_whole_call(request: ApprovalRequest) -> None:
+        """Print every argument in full, with control codes as escapes."""
+        for key, value in (request.arguments or {}).items():
+            print(f"  {key}: " + _visible(value).replace("\n", "\n    "))
 
     def _read_answer(self, prompt: str) -> str:
         if self.ready_answers_only:
@@ -301,7 +322,8 @@ class InteractiveCLIApprovalBackend:
             content = args.get("content") or args.get("text")
             path = args.get("path") or args.get("file_path") or ""
             if isinstance(content, str):
-                shown = content if len(content) <= 2000 else content[:2000] + "\n... (truncated)"
+                shown = content if len(content) <= 2000 else (
+                    f"{content[:2000]}\n... ({len(content) - 2000:,} more characters)")
                 header = f" to {path}" if path else ""
                 return f"\nPreview (content{header}):\n{shown}"
 

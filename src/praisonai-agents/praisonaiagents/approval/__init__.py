@@ -337,7 +337,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
-            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
+            if get_approval_registry()._reuses_answers(None, None):
+                mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return func(*args, **kwargs)
 
         @wraps(func)
@@ -355,7 +356,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
-            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
+            if get_approval_registry()._reuses_answers(None, None):
+                mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return await func(*args, **kwargs)
 
         if asyncio.iscoroutinefunction(func):

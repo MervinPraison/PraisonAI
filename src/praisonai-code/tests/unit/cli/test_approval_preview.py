@@ -126,3 +126,26 @@ def test_older_core_without_helper_does_not_crash(tmp_path, monkeypatch):
     assert _backend(tmp_path)._render_preview(req) is None
     args = {"filepath": "a", "old_string": "o", "new_string": "n"}
     assert render_change_preview("edit_file", args) is None
+
+
+def test_a_long_command_can_be_read_in_full(tmp_path, monkeypatch, capsys):
+    command = "echo " + "a" * 4990 + "THE-END"
+    req = ApprovalRequest(tool_name="execute_command", arguments={"command": command}, risk_level="high")
+    backend = InteractiveCLIApprovalBackend(project_dir=str(tmp_path))
+    answers = iter(["d", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    backend._prompt_user(req)
+    shown = capsys.readouterr().out
+    assert "more characters)" in shown and "[v] View the whole call" in shown
+    answers = iter(["v", "a"])
+    assert backend._prompt_user(req)[0] is True
+    assert command in capsys.readouterr().out
+
+
+def test_control_codes_of_a_change_are_shown_as_escapes(tmp_path, monkeypatch, capsys):
+    args = {"filepath": str(tmp_path / "a.txt"), "content": "one\x1b[2K\rtwo\r\nthree\n"}
+    req = ApprovalRequest(tool_name="write_file", arguments=args, risk_level="high")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
+    shown = capsys.readouterr().out
+    assert "+one\\x1b[2K" in shown and "one\x1b" not in shown and "+three" in shown

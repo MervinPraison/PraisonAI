@@ -30,3 +30,38 @@ def test_console_prompts_from_distinct_backends_are_serialized(monkeypatch):
         assert first.result(timeout=5).approved
         assert second.result(timeout=5).approved
         assert second_entered.is_set()
+
+
+def _console_run(monkeypatch, capsys, arguments, answers, diff=None):
+    from praisonaiagents.approval import backends
+    from praisonaiagents.approval.protocols import ApprovalRequest
+
+    given = iter(answers)
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **k: next(given))
+    monkeypatch.setenv("COLUMNS", "200")
+    request = ApprovalRequest(tool_name="execute_command", arguments=arguments, risk_level="high",
+                              context={"diff": diff} if diff else {})
+    answer = backends.ConsoleBackend()._prompt_user(request)
+    return answer, capsys.readouterr().out
+
+
+def test_a_long_command_can_be_read_in_full(monkeypatch, capsys):
+    command = "echo " + "a" * 4990 + "THE-END"
+    answer, shown = _console_run(monkeypatch, capsys, {"command": command}, ["n"])
+    assert "(4,002 more characters)" in shown and "view the whole call" in shown
+    assert "THE-END" not in shown
+    answer, shown = _console_run(monkeypatch, capsys, {"command": command}, ["v", "o"])
+    assert "THE-END" in shown.replace("\n", "")
+    assert answer[0] is True
+
+
+def test_the_prompt_shows_control_codes_and_further_lines_as_part_of_the_value(monkeypatch, capsys):
+    _, shown = _console_run(monkeypatch, capsys, {"command": "rm x\x1b[2K\rls\n  cwd: /tmp"}, ["n"])
+    assert "\x1b[2K" not in shown and "\\x1b[2K\\rls" in shown
+    assert "      cwd: /tmp" in shown
+
+
+def test_a_long_diff_says_how_much_is_missing(monkeypatch, capsys):
+    diff = "\n".join(f"+line {i}" for i in range(60)) + "\n"
+    _, shown = _console_run(monkeypatch, capsys, {"content": "x"}, ["n"], diff)
+    assert "(20 more lines)" in shown and "view the whole call" in shown

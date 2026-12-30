@@ -63,6 +63,26 @@ def removed_names(decision: Any) -> Set[str]:
     return {match_name(name) for name in ([names] if isinstance(names, str) else names)}
 
 
+def visible(value: Any) -> str:
+    """*value* as text for a prompt: control codes as escapes, further lines indented."""
+    text = "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in str(value))
+    return text.replace("\n", "\n    ")
+
+
+def argument_lines(arguments: Optional[Dict[str, Any]], limit: Optional[int] = None) -> Tuple[str, bool]:
+    """The arguments of a call, one below the other, and whether something was cut off.
+
+    A value longer than *limit* characters says how many are missing.
+    """
+    lines, cut = [], False
+    for key, value in (arguments or {}).items():
+        text = visible(value)
+        if limit and len(text) > limit:
+            text, cut = f"{text[:limit]}... ({len(text) - limit:,} more characters)", True
+        lines.append(f"  {visible(key)}: {text}")
+    return "\n".join(lines), cut
+
+
 def approved_arguments(decision: Any, arguments: Dict[str, Any], tool_name: Optional[str] = None) -> Dict[str, Any]:
     """The arguments that an approved call runs with; ``arguments`` itself when nothing was edited.
 
