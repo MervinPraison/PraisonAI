@@ -135,6 +135,7 @@ def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
     ("hosts", ["http://localhost:9200", "127.0.0.1"], True), ("hosts", ["localhost", "store.example"], False),
     ("hosts", ["localhost", {"host": "store.example"}], False), ("hosts", ["localhost", "${STORE}"], False),
     ("hostname", "data.db", False), ("cloud_id", "localhost", False), ("bucket_name", "./data", False),
+    ("secure_connect_bundle", "./bundle.zip", False), ("proxies", "http://localhost:8080", True),
     ("service_name", "data.db", False), ("service_name", "", True),
     ("contact_points", ["127.0.0.1"], True), ("contact_points", ["store.example"], False),
 ])
