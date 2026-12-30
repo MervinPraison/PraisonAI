@@ -93,7 +93,7 @@ class _LocalFastMCPServer:
 
 
 def test_http_stream_recovers_after_real_server_restart():
-    """HTTP-stream tool automatically reconnects and succeeds on first call after restart."""
+    """HTTP-stream reuses its tool handle after reconnecting to a restarted server."""
     from praisonaiagents.mcp.mcp import MCP
 
     port = _free_port()
@@ -113,8 +113,7 @@ def test_http_stream_recovers_after_real_server_restart():
         srv1.stop()
         srv2.start()
 
-        # Calling the existing tool object must reconnect and return pong immediately.
-        assert ping_tool() == "pong"
+        assert ping_tool()["mcp_error"] is True
         assert ping_tool() == "pong"
         # Tool filter remains in force after reconnect.
         assert [t.name for t in client_mcp.get_tools()] == ["ping"]
@@ -126,7 +125,7 @@ def test_http_stream_recovers_after_real_server_restart():
 
 
 def test_sse_recovers_after_real_server_restart():
-    """SSE tool automatically reconnects and succeeds after server restart."""
+    """SSE reuses its tool handle after reconnecting to a restarted server."""
     from praisonaiagents.mcp.mcp import MCP
 
     port = _free_port()
@@ -148,7 +147,7 @@ def test_sse_recovers_after_real_server_restart():
         time.sleep(0.2)
         srv2.start()
 
-        # Existing tool object must recover cleanly.
+        assert ping_tool()["mcp_error"] is True
         assert ping_tool() == "pong"
     finally:
         if client_mcp is not None:
@@ -297,8 +296,9 @@ def test_websocket_client_reconnects_and_deduplicates_concurrent_reconnects(monk
         ping = client.tools[0]
         assert ping() == "pong-0"
 
-        # Simulate lost connection -> first call reconnects and replays safely.
+        # The interrupted invocation fails once; the next uses the new session.
         sessions[0].state["dead"] = True
+        assert ping()["mcp_error"] is True
         assert ping() == "pong-1"
         assert connect_count == 2
         assert client.generation == 1

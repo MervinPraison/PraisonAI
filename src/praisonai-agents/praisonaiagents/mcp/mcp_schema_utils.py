@@ -384,33 +384,6 @@ def is_session_lost(exc: BaseException) -> bool:
     return False
 
 
-def was_never_accepted(exc: BaseException) -> bool:
-    """True only when ``exc`` proves the server never accepted/executed the call.
-
-    - HTTP 404 / ``McpError('Session terminated')``: rejected before dispatch.
-    - ``anyio.ClosedResourceError``: client transport stream was already closed
-      before the request could be sent.
-
-    Mid-flight drops (``BrokenResourceError``, ``EndOfStream``,
-    ``ConnectionResetError``, ``McpError(CONNECTION_CLOSED)``) return False so
-    the client still reconnects for later calls without replaying a call that
-    may already have run on the server.
-    """
-    closed_resource_cls = None
-    try:
-        import anyio
-        closed_resource_cls = anyio.ClosedResourceError
-    except ImportError:
-        pass
-
-    for candidate in _iter_exception_causes(exc):
-        if _is_mcp_session_terminated(candidate):
-            return True
-        if closed_resource_cls is not None and isinstance(candidate, closed_resource_cls):
-            return True
-    return False
-
-
 def rebind_remote_tools(tools: Any, new_session: Any, new_loop: Any, tools_data: Any = None) -> None:
     """Update ``session`` and ``_loop`` in-place on existing RemoteMCPTool wrappers by name."""
     fresh_by_name = {getattr(t, "name", None): t for t in (tools_data or ())}
@@ -534,17 +507,11 @@ class RemoteMCPTool:
         except Exception as e:
             if not isinstance(e, RuntimeError) or "MCP session loop" not in str(e):
                 self._logger.error(f"Error calling tool {self.name}: {e!r}")
-            if client is None or not hasattr(client, "reconnect") or not is_session_lost(e):
-                return remote_tool_error(self.name, e, self.timeout)
-            if not client.reconnect(generation):
-                return remote_tool_error(self.name, e, self.timeout)
-            if not was_never_accepted(e):
-                return remote_tool_error(self.name, e, self.timeout)
-            try:
-                return self._call_on_session(kwargs)
-            except Exception as retry_err:
-                self._logger.error(f"Error calling tool {self.name} after reconnect: {retry_err!r}")
-                return remote_tool_error(self.name, retry_err, self.timeout)
+            if client is not None and hasattr(client, "reconnect") and is_session_lost(e):
+                # Refresh the session for the next request. A transport error by
+                # itself does not prove the server skipped this tool call.
+                client.reconnect(generation)
+            return remote_tool_error(self.name, e, self.timeout)
 
     async def _async_call(self, **kwargs):
         """Call the tool with the provided arguments."""

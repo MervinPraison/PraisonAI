@@ -258,7 +258,8 @@ class SSEMCPClient:
             if not self._closed:
                 self._signal_close()
         except Exception:
-            pass
+            if not sys.is_finalizing():
+                logger.debug("SSE MCP: could not signal cleanup", exc_info=True)
 
     def __iter__(self):
         """Return an iterator over the tools."""
