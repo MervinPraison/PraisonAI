@@ -356,3 +356,30 @@ def test_attribute_name_does_not_track_unrelated_module_setting(monkeypatch):
     before = make_step_key(step, None, "report", {})
     monkeypatch.setitem(globals(), "input", "unused")
     assert make_step_key(step, None, "report", {}) == before
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unusable_global_cache_key_runs_handler(tmp_path, monkeypatch, nested):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows.workflows import Parallel
+
+    class Prompt(str):
+        def __repr__(self):
+            raise ValueError("cannot represent prompt")
+
+    monkeypatch.setitem(globals(), "PROMPT_PREFIX", Prompt("Draft "))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def render(ctx):
+        calls.append(ctx.input)
+        return PROMPT_PREFIX + ctx.input  # noqa: F821 - injected module setting
+
+    path = tmp_path / "run.json"
+    for _ in range(2):
+        task = Task(name="render", handler=render, output_variable="report")
+        steps = [Parallel(steps=[task])] if nested else [task]
+        result = AgentFlow(steps=steps, cache=FileStepCache(path)).run("report", verbose=False)
+        assert result["variables"]["report"] == "Draft report"
+    assert calls == ["report", "report"]
+    assert not path.exists()

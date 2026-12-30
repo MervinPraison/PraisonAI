@@ -2463,16 +2463,16 @@ class AgentFlow:
             _cache_key = None
             if _step_cache is not None:
                 from .step_cache import _read_step_cache, _step_cache_keys
-                if step.handler:
-                    cache_keys = _step_cache_keys(
-                        step, context.previous_result, context.input, context.variables, linear=True
-                    )
-                else:
-                    # Agent prompts and attachments consume workflow inputs,
-                    # not the handler context prepared by lifecycle hooks.
-                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
-                _cache_key = cache_keys[0]
                 try:
+                    if step.handler:
+                        cache_keys = _step_cache_keys(
+                            step, context.previous_result, context.input, context.variables, linear=True
+                        )
+                    else:
+                        # Agent prompts and attachments consume workflow inputs,
+                        # not the handler context prepared by lifecycle hooks.
+                        cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
+                    _cache_key = cache_keys[0]
                     _cached = _read_step_cache(_step_cache, cache_keys, step, linear=True)
                 except Exception:
                     _cached = None
@@ -5757,8 +5757,9 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     if cache is None:
         return run_uncached()
     from .step_cache import _read_step_cache, _step_cache_keys
-    keys = _step_cache_keys(step, *key_args)
+    keys = None
     try:
+        keys = _step_cache_keys(step, *key_args)
         hit = _read_step_cache(cache, keys, step)
     except Exception:
         hit = None
@@ -5771,7 +5772,7 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
         # Copy: a caller mutating a returned result must not edit the cache.
         return dict(hit)
     result = run_uncached()
-    if isinstance(result, dict) and not result.get("error"):
+    if keys is not None and isinstance(result, dict) and not result.get("error"):
         try:
             cache.set(keys[0], copy.deepcopy(result))
         except Exception:
