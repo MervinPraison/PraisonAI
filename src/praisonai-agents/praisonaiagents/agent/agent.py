@@ -3329,14 +3329,17 @@ Your Role: {self.role}
             Callable that takes (messages, max_tokens) and returns summary string,
             or None if LLM is not available.
         """
-        def llm_summarize(messages: List[Dict[str, Any]], max_tokens: int = 500) -> str:
-            """Summarize messages using the agent's LLM."""
+        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
+            """Summarize conversation messages or a single raw tool result."""
+            tool_output = isinstance(messages, str)
             try:
-                # Build summarization prompt
-                conversation_text = "\n".join([
-                    f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                    for m in messages if m.get('content')
-                ])
+                if tool_output:
+                    conversation_text = f"tool: {messages}"
+                else:
+                    conversation_text = "\n".join([
+                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
+                        for m in messages if m.get('content')
+                    ])
                 
                 prompt = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
 
@@ -3366,9 +3369,15 @@ Summary:"""
                     temperature=0.3,
                 )
                 
-                return response.choices[0].message.content or "[Summary unavailable]"
+                summary = response.choices[0].message.content
+                if tool_output:
+                    # An empty summary tells the optimizer to keep the original tool result.
+                    return summary if isinstance(summary, str) and summary.strip() else ""
+                return summary or "[Summary unavailable]"
             except Exception as e:
                 logger.debug(f"LLM summarization failed: {e}")
+                if tool_output:
+                    return ""
                 return f"[Previous conversation summary - {len(messages)} messages]"
         
         return llm_summarize

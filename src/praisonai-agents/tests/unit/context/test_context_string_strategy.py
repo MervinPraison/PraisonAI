@@ -153,3 +153,67 @@ def test_yaml_context_strategy(strategy, monkeypatch):
         monkeypatch.setattr(Agent, "chat", chat)
         parser.parse_string(source).run()
         assert seen == [(OptimizerStrategy.TRUNCATE, 777)]
+
+
+@pytest.mark.parametrize("reply", ["A1 has seven units", None, "  ", TimeoutError("offline")])
+def test_agent_summarizer_handles_tool_output(reply):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents import Agent
+    from praisonaiagents.context.optimizer import SummarizeToolOutputsOptimizer
+
+    agent = Agent(instructions="Check stock", model="gpt-4o", context={"llm_summarize": True})
+    client = MagicMock()
+    create = client.chat.completions.create
+    if isinstance(reply, Exception):
+        create.side_effect = reply
+    else:
+        create.return_value.choices[0].message.content = reply
+
+    raw = "inventory row " * 500 + "A1: 7"
+    tool = {"role": "tool", "tool_call_id": "call_1", "content": raw}
+    optimizer = SummarizeToolOutputsOptimizer(
+        llm_summarize_fn=agent.context_manager._llm_summarize_fn, preserve_recent=0,
+    )
+    with patch(
+        "praisonaiagents.agent.agent._get_llm_functions",
+        return_value={"get_openai_client": lambda *a: client},
+    ):
+        result, stats = optimizer.optimize([tool], target_tokens=100)
+
+    assert result[0]["content"] == (reply if isinstance(reply, str) and reply.strip() else raw)
+    assert result[0]["tool_call_id"] == "call_1"
+    assert tool["content"] == raw
+    assert stats.tool_outputs_summarized == int(result[0]["content"] != raw)
+    create.assert_called_once()
+    assert "A1: 7" in create.call_args.kwargs["messages"][0]["content"]
+
+
+def test_smart_context_passes_tool_evidence_to_agent_summarizer():
+    from unittest.mock import MagicMock
+
+    from praisonaiagents import Agent
+
+    agent = Agent(
+        instructions="Check stock",
+        model="gpt-3.5-turbo",
+        context={"strategy": "smart", "llm_summarize": True, "keep_recent_turns": 0},
+    )
+    client = MagicMock()
+    client.chat.completions.create.return_value.choices[0].message.content = "A1 has seven units"
+    messages = [
+        {"role": "user", "content": "How many A1 units?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "stock", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "row " * 25000 + "A1: 7"},
+    ]
+    manager = agent.context_manager
+    with patch(
+        "praisonaiagents.agent.agent._get_llm_functions",
+        return_value={"get_openai_client": lambda *a: client},
+    ):
+        result = manager.process(messages)
+    assert result["optimized"]
+    assert result["messages"][-1]["content"] == "A1 has seven units"
+    assert result["messages"][-1]["tool_call_id"] == "call_1"
