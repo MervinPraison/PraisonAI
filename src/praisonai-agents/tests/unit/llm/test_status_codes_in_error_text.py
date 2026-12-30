@@ -1,5 +1,4 @@
 """Digits in an error text count as a status code only when they stand alone."""
-import httpx
 import pytest
 
 from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
@@ -30,6 +29,7 @@ def test_digits_inside_something_else_do_not_count(text):
 @pytest.mark.parametrize("code, repeated", [("rate_limit_exceeded", True), ("insufficient_quota", False)])
 def test_a_turn_with_a_time_limit_does_not_repeat_a_request_without_credit(code, repeated):
     openai = pytest.importorskip("openai")
+    httpx = pytest.importorskip("httpx")
     response = httpx.Response(429, request=httpx.Request("POST", "http://test"))
     error = openai.RateLimitError("refused", response=response, body={"code": code, "type": code})
     assert (_sdk_retry_delay(error, 1) is not None) is repeated
