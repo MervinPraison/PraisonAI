@@ -18,7 +18,7 @@ import threading
 import logging
 import warnings
 from praisonaiagents._logging import get_logger
-from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
+from ..errors import BudgetExceededError, PraisonAIError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
     inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
@@ -251,7 +251,7 @@ def _check_chat_cancelled(cancel_token):
         raise InterruptedError(f"Agent chat cancelled: {reason}")
 
 
-class _CompactionInterrupted(InterruptedError):
+class _CompactionInterrupted(InterruptedError, PraisonAIError):
     """The turn cannot safely continue with its pending compacted context."""
 
 

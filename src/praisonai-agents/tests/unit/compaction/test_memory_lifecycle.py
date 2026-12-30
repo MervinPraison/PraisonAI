@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 import pytest
 
 from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.compaction import ContextCompactor
 from praisonaiagents.compaction.strategy import CompactionStrategy
 from praisonaiagents.context.adapters import ContextCompactionPolicyAdapter
@@ -299,11 +300,12 @@ def test_pre_compress_hook_cannot_hold_turn_past_deadline(entry, custom_backend,
     try:
         with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
               patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
-            with pytest.raises(InterruptedError, match="timeout"):
+            with pytest.raises(InterruptedError, match="timeout") as stopped:
                 if entry == "chat":
                     agent.chat("continue", stream=False)
                 else:
                     asyncio.run(agent.achat("continue", stream=False))
+        assert isinstance(stopped.value, PraisonAIError)
         assert entered.is_set()
         assert time.monotonic() - start < 2.5
         create.assert_not_awaited()
@@ -644,11 +646,12 @@ def test_public_compaction_reset_aborts_all_turn_paths(entry, custom_backend, pr
 
     with (patch.object(OpenAIClient, "_use_responses_api", return_value=False),
           patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider)):
-        with pytest.raises(InterruptedError, match="history changed"):
+        with pytest.raises(InterruptedError, match="history changed") as stopped:
             if entry == "chat":
                 agent.chat("continue", stream=False)
             else:
                 asyncio.run(agent.achat("continue", stream=False))
+    assert isinstance(stopped.value, PraisonAIError)
     custom_complete.assert_not_called()
     acustom_complete.assert_not_awaited()
     native_complete.assert_not_awaited()
