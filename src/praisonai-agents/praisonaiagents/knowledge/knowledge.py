@@ -221,26 +221,9 @@ class Knowledge:
         mem0's RerankerConfig only accepts 'provider' and 'config' fields.
         PraisonAI adds 'enabled' and 'default_rerank' for internal use.
         """
-        mem0_config = config.copy()
+        from .adapters.mem0_adapter import mem0_config
         
-        # Strip PraisonAI-specific reranker fields that mem0 doesn't accept
-        if "reranker" in mem0_config:
-            reranker = mem0_config["reranker"]
-            if isinstance(reranker, dict):
-                # Keep only mem0-compatible fields: provider, config
-                mem0_reranker = {}
-                if "provider" in reranker:
-                    mem0_reranker["provider"] = reranker["provider"]
-                if "config" in reranker:
-                    mem0_reranker["config"] = reranker["config"]
-                
-                # If no valid mem0 fields, remove reranker entirely
-                if mem0_reranker:
-                    mem0_config["reranker"] = mem0_reranker
-                else:
-                    del mem0_config["reranker"]
-        
-        return mem0_config
+        return mem0_config(config)
 
     @cached_property
     def memory(self):
