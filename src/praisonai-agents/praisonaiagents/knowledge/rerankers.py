@@ -97,10 +97,10 @@ def get_reranker_registry() -> RerankerRegistry:
 # What stands between two words: spaces, brackets, quotes and sentence marks, but
 # not the marks inside "$1,200.50", "10:30", "node.js", "co-pay" or "HTTP/2",
 # nor those of "C++" and "C#". A slash between a word and a digit joins a version
-# or a fraction; other slashes ("and/or", "/2fa") separate words.
+# or a fraction; other slashes ("and/or", "/2fa", "#/2fa") separate words.
 _WORD_BREAK_RE = re.compile(
     r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
-    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|(?<![\w+#])/|/(?!\d)"""
+    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|(?<![\w+#])/|(?<!\w#)(?<=#)/|/(?!\d)"""
 )
 
 

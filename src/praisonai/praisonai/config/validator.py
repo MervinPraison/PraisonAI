@@ -350,7 +350,10 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
-        task_fields = _WORKFLOW_TASK_FIELDS if runs_as_workflow(config) else _KNOWN_TASK_FIELDS
+        # The workflow parser makes steps of the tasks only when the file has no steps
+        # and names its agents under ``roles``.
+        reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
+        task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:

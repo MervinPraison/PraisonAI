@@ -35,6 +35,8 @@ def _score(query, text):
         ("company’s deductible", "company's deductible is $500."),
         # A route keeps its name without the slash in front.
         ("2fa", "/2fa login"),
+        ("2fa", "#/2fa login"),
+        ("C#", "Needs C#/12"),
         # An acronym possessive matches however it is capitalised.
         ("NASA's mission", "NASA'S EXPLORATION MISSION"),
         ("WHO's guidelines", "WHO'S GUIDELINES"),
