@@ -37,6 +37,30 @@ describe.each(rerankers)('%s', (_name, make) => {
     expect(await rank({ threshold: 0.3 })).toEqual([result(1, 0), result(0, 1), result(2, 2)]);
     expect(await rank({ threshold: 0.3, topK: 1 })).toEqual([result(1, 0)]);
   });
+
+  it('returns nothing when topK asks for no results', async () => {
+    expect(await rank({ topK: 0 })).toEqual([]);
+    expect(await rank({ topK: -1 })).toEqual([]);
+  });
+});
+
+it.each([0, -1])('calls no provider when topK is %s', async (topK) => {
+  const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'));
+  const embedFn = jest.fn(async () => []);
+  const generateFn = jest.fn(async () => '0');
+  const savedKey = process.env.COHERE_API_KEY;
+  delete process.env.COHERE_API_KEY;
+  try {
+    expect(await new CohereReranker().rerank('query', documents, { topK })).toEqual([]);
+  } finally {
+    if (savedKey === undefined) delete process.env.COHERE_API_KEY;
+    else process.env.COHERE_API_KEY = savedKey;
+  }
+  expect(await new CrossEncoderReranker({ embedFn }).rerank('query', documents, { topK })).toEqual([]);
+  expect(await new LLMReranker({ generateFn }).rerank('query', documents, { topK })).toEqual([]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(embedFn).not.toHaveBeenCalled();
+  expect(generateFn).not.toHaveBeenCalled();
 });
 
 it('ranks by the words without embeddings', async () => {
