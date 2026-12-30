@@ -854,7 +854,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             value = tapped_id.removeprefix("reply:")
             if tapped_id.startswith("cmd:/"):
                 content = tapped_id.removeprefix("cmd:")
-            elif value in ("", tapped_title) or tapped_id.startswith("reply:#"):
+            elif value in ("", tapped_title) or re.fullmatch(r"reply:#[0-9a-f]{16}", tapped_id):
                 content = tapped_title
             else:
                 # The title may be cut to 20 characters. The value never is.

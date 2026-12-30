@@ -61,6 +61,7 @@ def test_the_agent_gets_the_choice(bot, message, prompt):
 @pytest.mark.parametrize("option, prompt", [
     ("Large", "Large"),
     (("Large", "size_l"), "Large (size_l)"),
+    (("Red", "#ff0000"), "Red (#ff0000)"),
     ("Order the large pizza now", "Order the large pizz (Order the large pizza now)"),
     ("A long answer. " * 10, "A long answer. A lon"),  # its value is too long to be sent
 ])
