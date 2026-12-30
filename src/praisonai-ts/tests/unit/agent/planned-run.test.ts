@@ -109,3 +109,20 @@ describe('start() with planning', () => {
     expect(new Set(server.requests.map((r) => r.body.model))).toEqual(new Set(['gpt-4o-mini']));
   });
 });
+
+describe('seed and temperature of the call', () => {
+  const settingsOf = () => server.requests.map(({ body }) => [body.model, body.seed, body.temperature]);
+
+  it.each<true | { llm: string }>([true, { llm: 'gpt-4.1-mini' }])('hold for the plan too, with planning: %j', async (planning) => {
+    await serve([PLAN, { text: 'a' }, { text: 'b' }, { text: 'c' }]);
+    await agent({ planning }).start('Write', { seed: 7, temperature: 0.3 });
+    const planner = planning === true ? 'gpt-4o-mini' : planning.llm;
+    expect(settingsOf()).toEqual([[planner, 7, 0.3], ...Array(3).fill(['gpt-4o-mini', 7, 0.3])]);
+  });
+
+  it('are not in the plan of a call without them', async () => {
+    await serve([{ text: '1. answer' }, { text: 'a' }]);
+    await agent().start('Write');
+    expect(settingsOf()).toEqual([['gpt-4o-mini', undefined, undefined], ['gpt-4o-mini', undefined, undefined]]);
+  });
+});

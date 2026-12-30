@@ -104,15 +104,9 @@ export function parseModel(model: ModelId): ModelConfig {
     };
   }
   
-  // Infer provider from model name
-  let provider = parseModelString(modelString).providerId;
-  if (modelString.startsWith('claude')) provider = 'anthropic';
-  else if (modelString.startsWith('gemini')) provider = 'google';
-  else if (modelString.startsWith('deepseek')) provider = 'deepseek';
-  else if (modelString.startsWith('llama')) provider = 'groq';
-  
+  // The provider that an Agent takes for the same name.
   return {
-    provider,
+    provider: parseModelString(modelString).providerId,
     modelId: modelString,
     original: model,
   };

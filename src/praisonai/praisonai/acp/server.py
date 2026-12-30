@@ -70,6 +70,12 @@ def _build_agent_instructions(config: ACPConfig) -> str:
             "tests or commands. Say plainly that tests were not run instead "
             "of presenting a test as ready to pass."
         )
+    if config.max_tool_calls:
+        parts.append(
+            f"You may make at most {config.max_tool_calls} tool calls for each "
+            "message, counting every call of a parallel batch. If that is not "
+            "enough, say what you could not check."
+        )
     return " ".join(parts)
 
 
@@ -186,6 +192,8 @@ class ACPServer:
         self._turns: Dict[str, _Turn] = {}  # running prompt per session
         self._agents_by_session: Dict[str, Any] = {}
         self._tools_by_workspace: Dict[str, List[Any]] = {}
+        # --resume and --last hold for the first session that the editor opens.
+        self._resume_pending = bool(self.config.resume_session or self.config.resume_last)
         
         _setup_stderr_logging(self.config.debug)
     
@@ -229,6 +237,27 @@ class ACPServer:
         except ImportError:
             logger.error("praisonaiagents not installed")
             raise RuntimeError("praisonaiagents package required")
+
+    def _session_to_resume(self, workspace: Path) -> Optional[ACPSession]:
+        """The saved session that --resume or --last asks for, once."""
+        if not self._resume_pending:
+            return None
+        self._resume_pending = False
+        if self.config.resume_session:
+            session = self._session_store.load(self.config.resume_session)
+        else:
+            # The editor saves a session as soon as it opens, so skip empty ones.
+            session = next(
+                (s for s in self._session_store.list_sessions(limit=1000)
+                 if s.messages and s.workspace == workspace),
+                None,
+            )
+        if session is None:
+            logger.warning("No saved session to resume, starting a new one")
+            return None
+        session.workspace = workspace
+        session.update_activity()
+        return session
 
     def _get_session_agent(self, session: ACPSession):
         """The session's own agent, which knows this conversation and no other."""
@@ -373,7 +402,7 @@ class ACPServer:
         self._warn_unsupported_mcp_servers(mcp_servers)
         
         workspace = Path(cwd).resolve()
-        session = ACPSession.create(
+        session = self._session_to_resume(workspace) or ACPSession.create(
             workspace=workspace,
             agent_id=self.config.agent,
         )
@@ -381,7 +410,7 @@ class ACPServer:
         self._sessions[session.session_id] = session
         self._session_store.save(session)
         
-        logger.info(f"Created session: {session.session_id}")
+        logger.info(f"Opened session: {session.session_id}, {len(session.messages)} earlier messages")
         
         mode = "auto" if self.config.approval_mode == "auto" else "manual"
         return {
@@ -787,8 +816,8 @@ def serve(
         workspace: Working directory for the session
         agent: Agent name or configuration
         model: LLM model to use
-        resume: Session ID to resume
-        resume_last: Resume the last session
+        resume: Session ID to resume in the first session the editor opens
+        resume_last: Resume the last session of the editor's folder instead
         debug: Enable debug logging
         read_only: Read-only mode (default True)
         allow_write: Allow file writes

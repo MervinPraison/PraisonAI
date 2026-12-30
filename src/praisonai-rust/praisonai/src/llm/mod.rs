@@ -250,7 +250,11 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 ///
 /// `Debug` output hides the API key. Serialized output contains it, so that a
 /// saved configuration can be loaded again: treat it as a secret.
+///
+/// An unknown key is an error when a configuration is read. A misspelled
+/// `max_tokens` would otherwise mean no limit without anybody noticing.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
@@ -716,6 +720,31 @@ mod tests {
             let yaml = format!("model: m\ntimeout: {bad}\n");
             assert!(serde_yaml::from_str::<LlmConfig>(&yaml).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused_by_name() {
+        let refused = |error: String| {
+            assert!(error.contains("max_token"), "{error}");
+            // It may be a secret under a wrong name.
+            assert!(!error.contains("sk-secret"), "{error}");
+        };
+        let json = r#"{"model": "m", "max_token": "sk-secret"}"#;
+        refused(serde_json::from_str::<LlmConfig>(json).unwrap_err().to_string());
+        let yaml = "model: m\nmax_token: sk-secret\n";
+        refused(serde_yaml::from_str::<LlmConfig>(yaml).unwrap_err().to_string());
+
+        // Every key that is written can be read.
+        let all = LlmConfig::new("m")
+            .api_key("k")
+            .base_url("http://localhost/v1")
+            .temperature(0.7)
+            .max_tokens(9)
+            .reasoning_effort("low")
+            .http2(true);
+        let saved = serde_json::to_value(&all).unwrap();
+        let loaded: LlmConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), saved);
     }
 
     #[test]

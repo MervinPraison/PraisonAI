@@ -146,7 +146,7 @@ describe('a schema that is no object, on a server that takes only objects', () =
     const hooked: unknown[] = [];
     const a = agent({ llm: { model: 'gpt-4o-mini', ...llm }, hooks: { post_llm_call: ({ response }: any) => { hooked.push(response); } } });
     const events = await eventsOf(a.streamEvents('1', { output: z4.array(z4.string()) }));
-    expect(events).toEqual([{ type: 'finish', text: '["x","y"]', output: ['x', 'y'] }]);
+    expect(events).toEqual([{ type: 'partial', partial: ['x', 'y'] }, { type: 'finish', text: '["x","y"]', output: ['x', 'y'] }]);
     expect(await a.start('2', { output: Fruit })).toBe('pear');
     expect(await a.chat('3', { output: z4.boolean() })).toBe(true);
     expect(await a.chat('4', { outputPydantic: Either })).toBe('{"b":2}');

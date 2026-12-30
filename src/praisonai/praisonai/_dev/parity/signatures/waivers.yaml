@@ -140,11 +140,6 @@ waivers:
     reason: 'Identical precedence: the plural wins over the singular on both sides (Python `guardrails
       if guardrails is not None else guardrail`). TS omits Python''s DeprecationWarning for the singular
       spelling and additionally exposes a `guardrails` read-back property Python lacks.'
-  Task.__init__.id:
-    owner: praisonai-ts
-    reason: 'Both sides mint a UUID at construction; Python''s `str(uuid.uuid4()) if id is None else str(id)`
-      is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by
-      TS, so `Task(id=5).id` is "5" in Python and 5 in TypeScript.'
   Task.__init__.max_retries:
     owner: praisonai-ts
     issue: https://github.com/MervinPraison/PraisonAI/issues/6903

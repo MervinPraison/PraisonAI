@@ -1,6 +1,6 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-25",
+  "lastUpdated": "2026-12-30",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "status": "IN_PROGRESS",
@@ -2014,7 +2014,9 @@
     },
     "cargoFeatures": [
       "default",
-      "tui"
+      "tui",
+      "ratatui",
+      "crossterm"
     ]
   },
   "gapMatrix": {

@@ -301,7 +301,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         from praisonaiagents.approval.protocols import ApprovalConfig
         from praisonai.cli.approval_backend import InteractiveCLIApprovalBackend
         
-        from .._approval_spec import permission_rules
+        from .._approval_spec import _strict_mode, permission_rules
         own = {} if chosen_by_user else permission_rules(details.get('permissions'), 'permissions')
 
         # Check for agent-level approval
@@ -362,6 +362,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 resolved_backend = self._resolve_approval_backend(backend_name)
                 if resolved_backend is not None:
                     core_kwargs['backend'] = resolved_backend
+                elif _strict_mode(approval_config):  # ``backend: plan``
+                    core_kwargs['permission_mode'] = _strict_mode(approval_config)
                 return ApprovalConfig(**core_kwargs)
             return approval_config
         

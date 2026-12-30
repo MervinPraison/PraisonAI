@@ -3,12 +3,11 @@
  * Demonstrates comprehensive research with citations
  */
 
-import { DeepResearchAgent, createDeepResearchAgent } from 'praisonai';
+import { createDeepResearchAgent } from 'praisonai';
 
 async function main() {
   const agent = createDeepResearchAgent({
     name: 'Scholar',
-    llm: 'openai/gpt-4o-mini',
     maxIterations: 5,
     verbose: true
   });

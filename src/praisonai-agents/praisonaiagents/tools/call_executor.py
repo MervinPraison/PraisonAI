@@ -500,13 +500,17 @@ class SequentialToolCallExecutor:
         cancel_token: Any = None,
     ) -> List[ToolResult]:
         """Execute tool calls sequentially - current behavior."""
-        return [
-            run_single_tool_call(
-                tool_call, execute_tool_fn, on_progress,
-                timeout_ms=timeout_ms, cancel_token=cancel_token,
-            )
-            for tool_call in tool_calls
-        ]
+        results = []
+        try:
+            for tool_call in tool_calls:
+                results.append(run_single_tool_call(
+                    tool_call, execute_tool_fn, on_progress,
+                    timeout_ms=timeout_ms, cancel_token=cancel_token,
+                ))
+        except ToolExecutionError as error:
+            error._praisonai_finished_calls = results
+            raise
+        return results
 
 
 class ParallelToolCallExecutor:
@@ -591,10 +595,17 @@ class ParallelToolCallExecutor:
             
             # Collect results and restore original order
             results = [None] * len(tool_calls)
+            stopped = None
             for future in concurrent.futures.as_completed(future_to_index):
                 index = future_to_index[future]
-                results[index] = future.result()
-            
+                try:
+                    results[index] = future.result()
+                except ToolExecutionError as error:
+                    stopped = stopped or error
+
+            if stopped is not None:
+                stopped._praisonai_finished_calls = [result for result in results if result is not None]
+                raise stopped
             return results
 
 

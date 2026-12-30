@@ -13,7 +13,7 @@ import {
     createValidationHooks,
     Memory,
     createMemory
-} from '../../../src/praisonai-ts/dist';
+} from 'praisonai';
 
 async function main() {
     console.log('=== MemoryHooks Integration Test ===\n');

@@ -35,3 +35,9 @@ export type { Infer, Schema } from './tools/infer';
 
 export { handoff, Handoff } from './agent/handoff';
 export type { HandoffConfig } from './agent/handoff';
+
+// What a run throws. `errors.ts` has more of them, and is larger.
+export { PraisonAIError, LLMError } from './errors-base';
+export type { AgentErrorKind } from './errors-base';
+export { ModelAnswerError } from './llm/answer-outcome';
+export { BudgetExceededError } from './tools/registry/types';

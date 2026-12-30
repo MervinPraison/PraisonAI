@@ -199,22 +199,22 @@ def test_accumulate_keeps_the_cost_the_provider_reported(temp_project_store, res
 
 
 def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collector):
-    """Flat totals larger than this run come from earlier use and are kept.
-
-    Smaller ones cannot be told apart from the agent's own save and are not
-    added; that is a known limit, not a goal.
-    """
+    """The agent has added this run to earlier totals, so they are kept as they are."""
     from praisonai.cli.features.cost_tracker import get_pricing
     from praisonai.cli.state.project_sessions import accumulate_session_usage
 
+    price = get_pricing("gpt-4o-mini").calculate_cost(100, 200)
     temp_project_store.add_user_message("u5", "hi")
     temp_project_store.update_session_metadata("u5", total_tokens=5000, cost=0.5)
+    temp_project_store.add_session_usage("u5", total_tokens=300, cost=price)
 
-    _track(100, 200)
-    usage = accumulate_session_usage("u5", model="gpt-4o-mini")
-    assert usage["total_tokens"] == 5300
-    price = get_pricing("gpt-4o-mini").calculate_cost(100, 200)
-    assert usage["cost"] == pytest.approx(0.5 + price, abs=2e-6)
+    for run in (1, 2):
+        _track(100, 200)
+        if run == 2:
+            temp_project_store.add_session_usage("u5", total_tokens=300, cost=price)
+        usage = accumulate_session_usage("u5", model="gpt-4o-mini")
+        assert usage["total_tokens"] == 5000 + 300 * run
+        assert usage["cost"] == pytest.approx(0.5 + price * run, abs=2e-6)
 
 
 def test_accumulate_adds_a_yaml_run_to_earlier_flat_totals(temp_project_store, reset_collector):
@@ -338,3 +338,29 @@ def test_format_usage_footer():
     assert "1,240 in" in footer
     assert "3,980 out" in footer
     assert "$0.0140" in footer
+
+
+@pytest.mark.parametrize("agent_saves_totals", [True, False])
+def test_a_run_keeps_the_spend_of_chat_turns_since_the_last_run(
+    temp_project_store, reset_collector, agent_saves_totals,
+):
+    from praisonai.cli.state.project_sessions import (
+        accumulate_session_usage, read_session_usage,
+    )
+    store = temp_project_store
+
+    def run():
+        _track(100, 50)
+        price = 100 * 0.15e-6 + 50 * 0.6e-6
+        if agent_saves_totals:
+            store.add_session_usage("mix", total_tokens=150, cost=price)
+        return accumulate_session_usage("mix", model="gpt-4o-mini", agent_saves_totals=agent_saves_totals)
+
+    store.add_message("mix", "user", "hi")
+    first = run()
+    store.add_session_usage("mix", total_tokens=1000, cost=0.25)  # a chat turn
+    second = run()
+    assert (first["total_tokens"], second["total_tokens"]) == (150, 1300)
+    assert second["cost"] == pytest.approx(0.25 + 2 * first["cost"], abs=1e-5)
+    assert run()["total_tokens"] == 1450
+    assert read_session_usage("mix")["total_tokens"] == 1450

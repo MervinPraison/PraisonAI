@@ -10,7 +10,7 @@ import {
     QueryEngine,
     createQueryEngine,
     createSimpleQueryEngine
-} from '../../../src/praisonai-ts/dist';
+} from 'praisonai';
 
 async function main() {
     console.log('=== QueryEngine Integration Test ===\n');

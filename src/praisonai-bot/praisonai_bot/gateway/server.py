@@ -24,7 +24,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import chain
 from types import SimpleNamespace
@@ -6431,13 +6431,16 @@ class WebSocketGateway:
                 **({"attachments": attachments} if attachments else {}),
             )
 
+        from ..bots._turn_outcome import in_session
+
         async def _turn() -> Any:
             if not trace_enabled:
-                return await _invoke()
+                with in_session(sid):
+                    return await _invoke()
 
             # Async placement can run in a fresh context. Bind the ID where the
             # agent runs so the span and nested calls see the same turn.
-            with use_correlation_id(correlation_id) as turn_id, trace.stage(
+            with in_session(sid), use_correlation_id(correlation_id) as turn_id, trace.stage(
                 "agent.run",
                 correlation_id=turn_id,
                 session=sid,
@@ -8747,8 +8750,9 @@ class WebSocketGateway:
         token-bucket rate limiting, LRU idempotency dedup, and self-healing
         dead-target suppression.
 
-        Built lazily so it always reflects the current ``_channel_bots`` and so
-        the import cost is only paid when a scheduled/hook delivery occurs.
+        Built on first use: by the first channel with a session, whose turns send
+        through it (#8562), or by a scheduled/hook delivery. It always reflects
+        the current ``_channel_bots``.
         Returns ``None`` (callers fall back to a bare send) only if the router
         cannot be imported, preserving delivery even without the bots package.
         """
@@ -8805,6 +8809,8 @@ class WebSocketGateway:
             undelivered_template=undelivered_template,
             notifications=getattr(self.config, "notifications", None),
         )
+        # The turns of ``gateway.yaml`` channels act only on chats it knows.
+        self._delivery_router.attest_actions = True
         return self._delivery_router
 
     @property
@@ -8866,9 +8872,10 @@ class WebSocketGateway:
                 channel,
             )
             return VoicePost(rest=text)
-        gate = getattr(bot, "fire_message_sending", None)
+        gate = getattr(bot, "afire_message_sending", None) or getattr(bot, "fire_message_sending", None)
         if callable(gate):
-            result = gate(chat_id, text) or {}
+            result = gate(chat_id, text)
+            result = (await result if inspect.isawaitable(result) else result) or {}
             if result.get("cancel"):
                 return VoicePost()
             text = result.get("content", text)
@@ -10243,6 +10250,45 @@ class WebSocketGateway:
             return channel
         return _format_route_key(channel, getattr(delivery, "account", None))
 
+    def _home_target(self, delivery: Any, name: str) -> Optional[Any]:
+        """``delivery`` with the home chat of channel ``name``, or the chat of an alias.
+
+        The home chat is the channel's ``home_channel`` in the config, else the one
+        that a send without a gateway uses, else the one in the router's directory.
+        """
+        from praisonai_bot.scheduler._standalone_sender import _with_home
+
+        if not name:
+            return None
+        channels = (self._loaded_config or {}).get("channels") or {}
+        directory = getattr(self.delivery_router, "directory", None)
+        found = replace(delivery, channel=name)
+        route = self._delivery_channel(found)
+        bot = self._resolve_channel_bot(route)
+        if bot is None:
+            for channel, settings in channels.items():
+                chat = ((settings or {}).get("aliases") or {}).get(name)
+                if chat:
+                    return replace(delivery, channel=channel, channel_id=str(chat))
+            alias = directory.resolve_alias(name) if directory is not None else None
+            return replace(delivery, channel=alias[0], channel_id=str(alias[1])) if alias else None
+
+        own = next(channel for channel, candidate in self._channel_bots.items() if candidate is bot)
+        found.channel_id = str((channels.get(own) or {}).get("home_channel") or "")
+        names = [route]
+        platform = str(getattr(bot, "platform", "") or "").lower()
+        # The platform's home chat is this channel's only if the platform means this channel.
+        if platform and self._resolve_channel_bot(platform) is bot:
+            names.append(platform)
+        for candidate in names:
+            if not found.channel_id and "/" not in candidate:
+                found = _with_home(found, candidate.lower(), f"{candidate.upper()}_HOME_CHANNEL")
+        for candidate in names:
+            if not found.channel_id and directory is not None:
+                found.channel_id = directory.get_home_channel(candidate) or ""
+        found.thread_id = found.thread_id or None
+        return found if found.channel_id else None
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
         run_key: Optional[str] = None,
@@ -10264,6 +10310,23 @@ class WebSocketGateway:
         """
         from praisonai_bot.bots._provenance import delivery_sender
         from praisonai_bot.bots.delivery import _read_channel_id
+        from praisonai_bot.scheduler._handoff import conversation, run_key_for
+
+        if not getattr(delivery, "channel_id", ""):
+            token = str(getattr(delivery, "deliver", "") or "").strip().lower()
+            if token == "all" and not getattr(delivery, "channel", ""):
+                homes = [home for name in self._channel_bots
+                         if (home := self._home_target(delivery, name)) is not None]
+                if not homes:
+                    logger.warning("deliver='all' found no channel with a home chat, skipping")
+                sent = [
+                    await self._deliver_scheduled_result(
+                        home, text, authored_by, run_key_for(run_key, home),
+                    )
+                    for home in homes
+                ]
+                return any(sent)
+            delivery = self._home_target(delivery, delivery.channel) or delivery
 
         channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -10271,7 +10334,10 @@ class WebSocketGateway:
         session_id = getattr(delivery, "session_id", None)
 
         if not channel or not channel_id:
-            logger.warning("Delivery target missing channel or channel_id, skipping")
+            logger.warning(
+                "No chat found for scheduled delivery target %r, skipping",
+                getattr(delivery, "deliver", "") or channel or "(empty)",
+            )
             return False
 
         # The reply session below is looked up under today's form of the id.
@@ -10314,19 +10380,19 @@ class WebSocketGateway:
             outbox = self.scheduled_outbox
             if outbox is not None:
                 delivered = await self._deliver_via_outbox(
-                    outbox, router, route, text, idem, source="scheduled", **notify,
+                    outbox, router, route, text, idem, source="scheduled",
+                    conversation=conversation(delivery, authored_by), **notify,
                 )
             else:
                 delivered = await router.deliver(
                     route, text, idempotency_key=idem, _delivery_source="scheduled", **notify,
                 )
+                if delivered:
+                    self._seed_continuable_session(delivery, text, authored_by)
             if delivered:
                 logger.info(
                     "Delivered scheduled result to %s:%s", channel, channel_id,
                 )
-                # Seed a resumable session so the user's reply in this chat
-                # resumes the job's conversation with full context (#3444).
-                self._seed_continuable_session(delivery, text, authored_by)
             else:
                 logger.error(
                     "Failed to deliver scheduled result to %s:%s", channel, channel_id,
@@ -10426,7 +10492,7 @@ class WebSocketGateway:
     async def _deliver_via_outbox(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str] = None, identity: Optional[str] = None,
-        *, source: Optional[str] = None,
+        *, source: Optional[str] = None, conversation: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Deliver a scheduled result durably via the shared ``OutboundQueue``.
 
@@ -10438,6 +10504,8 @@ class WebSocketGateway:
         crash time it is reconciled/re-sent per the outbox's at-least-once
         contract. The router stays the sender so the token-bucket throttle,
         dead-target suppression, and LRU still apply on top of durability.
+        ``conversation`` lets the user reply to ``text`` once it is sent, now or
+        from the queue (see :meth:`_seed_from_row`).
 
         Only this row is sent here. The scheduler tick sends the others, so a
         backlog for a slow channel does not hold up this delivery.
@@ -10445,7 +10513,7 @@ class WebSocketGateway:
         self._outbox_own_keys.add(idem)
         try:
             return await self._send_own_row(
-                outbox, router, route, text, idem, category, identity, source,
+                outbox, router, route, text, idem, category, identity, source, conversation,
             )
         finally:
             self._outbox_own_keys.discard(idem)
@@ -10453,25 +10521,26 @@ class WebSocketGateway:
     async def _send_own_row(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str], identity: Optional[str], source: Optional[str],
+        conversation: Optional[Dict[str, Any]] = None,
     ) -> bool:
+        payload = {
+            "text": text, "idempotency_key": idem, "category": category,
+            "identity": identity, "source": source, "conversation": conversation,
+        }
         try:
-            await outbox.enqueue(
-                idempotency_key=idem,
-                target=route,
-                payload={
-                    "text": text, "idempotency_key": idem,
-                    "category": category, "identity": identity, "source": source,
-                },
-            )
+            await outbox.enqueue(idempotency_key=idem, target=route, payload=payload)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox enqueue failed for %s, falling back to router: %s",
                 route, e,
             )
-            return await router.deliver(
+            delivered = await router.deliver(
                 route, text, idempotency_key=idem,
                 category=category, identity=identity, _delivery_source=source,
             )
+            if delivered:
+                self._seed_from_row(payload)
+            return delivered
 
         try:
             if not self._scheduler_ticks():  # nobody else sends the backlog
@@ -10495,6 +10564,30 @@ class WebSocketGateway:
         # issue #3231); any other status is a genuine miss for this key.
         return outbox.status_for(idem) == "sent"
 
+    def _seed_from_row(self, payload: Dict[str, Any]) -> None:
+        """Let the user reply to a result that was just sent from the outbox.
+
+        Rows of notices, and rows written by an older version, name no
+        conversation. An error here must not reach the queue: the text is out,
+        and a failed row would be sent again.
+        """
+        from praisonai_bot.bots.delivery import _read_channel_id
+
+        try:
+            target = payload.get("conversation")
+            if not target:
+                return
+            bot = self._resolve_channel_bot(target["channel"])
+            self._seed_continuable_session(
+                SimpleNamespace(
+                    channel=target["channel"],
+                    channel_id=_read_channel_id(bot, target["channel_id"]),
+                ),
+                payload.get("text", ""), target.get("authored_by", "agent"),
+            )
+        except Exception as e:
+            logger.warning("Could not add a sent result to its conversation: %s", e)
+
     def _scheduler_ticks(self) -> bool:
         return self._scheduler_task is not None and not self._scheduler_task.done()
 
@@ -10509,7 +10602,7 @@ class WebSocketGateway:
         # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             origin = kept_origin(router, target, payload)
-            return await router.deliver(
+            delivered = await router.deliver(
                 "origin" if origin else target,
                 payload.get("text", ""),
                 origin,
@@ -10519,6 +10612,9 @@ class WebSocketGateway:
                 _outbox_progress=(payload, checkpoint),
                 _delivery_source=payload.get("source"),
             )
+            if delivered:
+                self._seed_from_row(payload)
+            return delivered
 
         from praisonai_bot.bots._delivery import _annotate_recovered_payload
         from praisonai_bot.scheduler._handoff import kept_origin
@@ -11248,12 +11344,12 @@ class WebSocketGateway:
             raw = copy.deepcopy(dict(config_path))
             config_path = "<in-memory config>"
         else:
-            from praisonai_bot.bots._config_compose import load_composed_yaml
+            from praisonai_bot.bots._config_compose import load_config_to_run
 
             if not os.path.exists(config_path):
                 raise FileNotFoundError(f"Gateway config not found: {config_path}")
 
-            raw = load_composed_yaml(config_path)
+            raw = load_config_to_run(config_path)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")
@@ -12213,6 +12309,7 @@ class WebSocketGateway:
                 # channel bot so inbound runs are admitted through the global
                 # concurrency ceiling / fair queue. No-op when not configured.
                 self._stamp_admission_gate(bot)
+                self._stamp_delivery_router(bot)
                 # Issue #3020: stamp the shared cross-platform identity resolver
                 # so this channel keys sessions by canonical identity (unified
                 # user) instead of a per-platform key. No-op when unconfigured.
@@ -12402,6 +12499,24 @@ class WebSocketGateway:
             sess._admission_gate = gate
         elif hasattr(bot, "_admission_gate"):
             bot._admission_gate = gate
+
+    def _stamp_delivery_router(self, bot: Any) -> None:
+        """Give a channel bot the gateway's delivery router (Issue #8562).
+
+        Its turns then have an outbound messenger, as with ``BotOS``: without one
+        ``send_message`` answers "No active gateway" and a background job cannot
+        reach the chat. Called wherever ``_stamp_admission_gate`` is.
+        """
+        sess = self._channel_session(bot)
+        if sess is None or not hasattr(sess, "_delivery_router"):
+            return
+        try:
+            router = self.delivery_router
+        except Exception as e:  # the channel still answers without it
+            logger.warning("Channel turns cannot send messages of their own: %s", e)
+            return
+        if router is not None:
+            sess._delivery_router = router
 
     @staticmethod
     def _replay_inbound_journal(bot: Any) -> None:
@@ -13669,7 +13784,7 @@ class WebSocketGateway:
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
-                    send_result = bot.fire_message_sending(
+                    send_result = await bot.afire_message_sending(
                         str(chat_id), str(response), reply_to=str(update.message.message_id)
                     )
                     if send_result["cancel"]:
@@ -13707,9 +13822,9 @@ class WebSocketGateway:
                     if ack_ctx:
                         await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     return
-                if streamer is not None:
-                    bot.fire_message_sent(str(chat_id), response)
                 unanswered.pop(id(update), None)
+                if streamer is not None:
+                    await bot.afire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -13781,13 +13896,15 @@ class WebSocketGateway:
             await update.message.reply_text(bot._format_help())
 
         # Register handlers
-        app.add_handler(CommandHandler("status", handle_status))
+        app.add_handler(CommandHandler("status", handle_status, block=False))
         # Non-blocking so an agent turn awaiting tool approval does not stall
         # PTB's sequential dispatch of the button tap that resolves it (#6032);
         # ``turn_lock`` still runs turns and resets one at a time, in order.
+        # The other commands do not hold up the updates behind them either: those
+        # would be lost if a shutdown began while a command waits for its hook.
         app.add_handler(CommandHandler("new", handle_new, block=False))
-        app.add_handler(CommandHandler("help", handle_help))
-        app.add_handler(CommandHandler("stop", handle_stop))
+        app.add_handler(CommandHandler("help", handle_help, block=False))
+        app.add_handler(CommandHandler("stop", handle_stop, block=False))
         # Stickers share the non-blocking text turn handler.
         app.add_handler(MessageHandler(
             (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,
@@ -13880,6 +13997,10 @@ class WebSocketGateway:
                 logger.info(f"Stopped bot '{name}'")
             except Exception as e:
                 logger.error(f"Error stopping bot '{name}': {e}")
+            # As in ``_restart_channel``: no job starts a turn in this session now.
+            old_session = self._channel_session(bot)
+            if hasattr(old_session, "_delivery_router"):
+                old_session._delivery_router = None
 
         # Clean up supervisor state for all channels
         for name in list(self._channel_bots.keys()):
@@ -14264,6 +14385,12 @@ class WebSocketGateway:
             except Exception as e:
                 logger.error(f"Error stopping bot '{channel_name}': {e}")
             
+            # A job launched before the restart must not start a turn in the old
+            # session (#8562): its history, agent and access rules are outdated.
+            old_session = self._channel_session(bot)
+            if hasattr(old_session, "_delivery_router"):
+                old_session._delivery_router = None
+
             # Remove from tracking
             del self._channel_bots[channel_name]
             # Issue #5146: drop any shared-listener webhook mount so a reloaded
@@ -14422,6 +14549,7 @@ class WebSocketGateway:
             # Issue #2454: stamp the shared admission gate so a channel restarted
             # during hot-reload still enforces the global concurrency ceiling.
             self._stamp_admission_gate(bot)
+            self._stamp_delivery_router(bot)
             # Issue #3020: stamp the identity resolver on the hot-reloaded
             # channel too, so a restarted channel keeps cross-platform continuity.
             self._stamp_identity_resolver(bot, channel_name)

@@ -11,8 +11,9 @@ import {
   ChonkieAdapter,
   createChonkieAdapter,
   hasChonkie,
-  Chunking
-} from '../../../src/praisonai-ts/dist';
+  Chunking,
+  createChunking
+} from 'praisonai';
 
 async function main() {
   console.log('=== ChonkieAdapter Integration Test ===\n');

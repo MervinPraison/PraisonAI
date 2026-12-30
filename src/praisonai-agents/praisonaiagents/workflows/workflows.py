@@ -3086,7 +3086,8 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                     validation_response = llm_instance.get_response(
                         prompt=validation_prompt,
                         system_prompt="You are a workflow quality manager. Respond only with valid JSON.",
-                        output_json=True
+                        output_json=True,
+                        verbose=False,
                     )
                     
                     # Parse the manager's verdict with the module's own JSON

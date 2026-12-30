@@ -511,6 +511,19 @@ def read_session_usage(
     return usage
 
 
+def _flat_totals(session_id: str, project_path: Optional[str] = None) -> Dict[str, Any]:
+    """The ``total_tokens`` and ``cost`` of a session, which agents add to after every turn."""
+    try:
+        data = _resolve_usage_store(session_id, project_path).get_session(session_id)
+        metadata = getattr(data, "metadata", None) or {}
+    except Exception:
+        metadata = {}
+    return {
+        key: metadata[key] if isinstance(metadata.get(key), (int, float)) else 0
+        for key in ("total_tokens", "cost")
+    }
+
+
 def format_usage_footer(usage: Dict[str, Any]) -> str:
     """Render a compact one-line usage footer, e.g.
     ``1,240 in / 3,980 out · $0.0140``.
@@ -584,18 +597,14 @@ def accumulate_session_usage(
         delta_cost = 0.0
         full_rate_cost = 0.0
 
-    # A session without a ``usage`` record only has the flat totals, which the
-    # agent overwrites with its own spend after every turn. Totals no larger
-    # than this run's are this run, so adding them would count it twice.
+    # A session without a ``usage`` record only has the flat totals. The agent
+    # has added this run to them after every turn (an older SDK has replaced
+    # them with it), so adding it again would count it twice.
     run_total = delta_total or (delta_in + delta_out)
     has_usage_record = any(
         current[key] for key in ("input_tokens", "output_tokens", "requests")
     )
-    if (
-        agent_saves_totals
-        and not has_usage_record
-        and current["total_tokens"] <= run_total
-    ):
+    if agent_saves_totals and not has_usage_record:
         # Replace a matching full-rate estimate when the collector has a
         # discount. Other higher costs can be the provider's own figure.
         matches_full_rate_estimate = (
@@ -605,7 +614,16 @@ def accumulate_session_usage(
         )
         if not matches_full_rate_estimate:
             delta_cost = max(delta_cost, current["cost"])
+        run_total = max(run_total, current["total_tokens"])
         current = _empty_usage()
+    elif has_usage_record:
+        # Chat turns since then are only in the flat totals. If the agent saved this run
+        # at the full rate, the discount stays in the cost: better than to lose a chat.
+        saved = _flat_totals(session_id, project_path)
+        other_tokens = saved["total_tokens"] - current["total_tokens"] - agent_saves_totals * run_total
+        if other_tokens > 0:
+            current["total_tokens"] += other_tokens
+            current["cost"] += max(0.0, saved["cost"] - current["cost"] - agent_saves_totals * delta_cost)
 
     updated = {
         "input_tokens": current["input_tokens"] + delta_in,

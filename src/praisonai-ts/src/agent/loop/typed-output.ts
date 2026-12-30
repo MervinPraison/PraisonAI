@@ -25,10 +25,31 @@ export interface AgentAnswerOptions<TSchema> extends Omit<AgentStreamOptions, 'o
   output: TSchema;
 }
 
-/** The events of a call whose answer has to fit a schema: `finish` also has the value. */
-export type AgentAnswerEvent<TOutput> = 0 extends 1 & TOutput
+/**
+ * What a model has written so far of a `T`. Nothing of it is checked, and a default or
+ * a transform of the schema is not applied: only `event.output` of `finish` is the answer.
+ *
+ * Every field may still be missing, a list may still grow, and the last string may be cut.
+ * A date is the text that the model writes. A model that does not keep to the schema can
+ * also write a field of another type.
+ */
+export type PartialAnswer<T> = 0 extends 1 & T ? any
+  : T extends string | number | boolean | null | undefined ? T
+    : T extends bigint ? number
+      : T extends Date ? string
+        : T extends readonly (infer One)[] ? PartialAnswer<One>[]
+          : T extends object ? { [Field in keyof T]?: PartialAnswer<T[Field]> }
+            : unknown;
+
+/**
+ * The events of a call whose answer has to fit a schema: `finish` also has the checked value.
+ * `partial` has what was written before that; `TWritten` is the type that the schema takes.
+ */
+export type AgentAnswerEvent<TOutput, TWritten = TOutput> = 0 extends 1 & TOutput
   ? AgentEvent // for `any`: a subclass whose `streamEvents()` gives plain events still compiles
-  : Exclude<AgentEvent, { type: 'finish' }> | { type: 'finish'; text: string; output: TOutput };
+  : Exclude<AgentEvent, { type: 'finish' | 'partial' }>
+    | { type: 'partial'; partial: PartialAnswer<TWritten> }
+    | { type: 'finish'; text: string; output: TOutput };
 
 /** What `fitAnswer()` needs to know of a turn. */
 export interface AnswerToFit {
@@ -41,11 +62,19 @@ export interface AnswerToFit {
 export class TypedOutput {
   /** The schema as the model, and a managed backend, get it. */
   readonly json: Record<string, any>;
-  private checked?: { text: string; value: unknown };
+  /** Hears, for each request, what is written of the answer so far. None of it is checked. */
+  onPartial?: (partial: unknown) => void;
+  private checked?: { text: string; value: unknown; isString?: boolean };
 
   /** `templates`: of the agent, whose `response` may stand around the answer that a caller gets. */
   constructor(readonly schema: any, private readonly templates?: TemplateConfig) {
     this.json = jsonSchemaOf(schema);
+  }
+
+  /** For one request: takes the text of the answer, and tells `onPartial`. `undefined` when nobody listens. */
+  get watchObject(): (() => Promise<(piece: string) => void>) | undefined {
+    const { json, onPartial } = this;
+    return onPartial && (async () => (await import('../../schema/partial-json')).watchJson(json, onPartial));
   }
 
   /** Stands for the schema in the key of the response cache. */
@@ -58,7 +87,7 @@ export class TypedOutput {
     const { type, properties, required, additionalProperties } = this.json ?? {};
     const isObject = !type && (properties ?? required ?? additionalProperties) !== undefined;
     const checked = await checkAnswer(this.schema, answer, decoded && !isObject);
-    if ('text' in checked) this.checked = checked;
+    if ('text' in checked) this.checked = { ...checked, isString: decoded && !isObject };
     return checked;
   }
 
@@ -79,6 +108,18 @@ export class TypedOutput {
     // The caller of the turn reads the same text once more.
     this.checked = { text, value: checked.value };
     return checked.value;
+  }
+
+  /** What {@link read} makes its value of: JSON can hold it, and the schema can read it again. */
+  async readJson(answer: string): Promise<unknown> {
+    await this.read(answer);
+    const { text, isString } = this.checked!;
+    if (isString) return text;
+    try {
+      // A string without its quotes can look like other JSON.
+      if ('text' in await checkAnswer(this.schema, text)) return JSON.parse(text);
+    } catch { /* it is a string */ }
+    return text;
   }
 
   /** Whether a provider had decoded this text is not known any more. */

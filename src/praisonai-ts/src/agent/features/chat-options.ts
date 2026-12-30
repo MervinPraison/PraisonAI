@@ -86,7 +86,7 @@ export function readPromptParts<T extends object>(
 export const RUN_OPTIONS: ReadonlySet<string> = new Set(Object.keys({
   temperature: 1, tools: 1, signal: 1, output: 1, stream: 1, attachments: 1, toolChoice: 1, seed: 1, outputJson: 1, outputPydantic: 1,
   previousResult: 1, skipRetrieval: 1, forceRetrieval: 1, reasoningSteps: 1, taskName: 1, taskDescription: 1, taskId: 1, config: 1,
-  returnOutcome: 1, errorsAsNull: 1,
+  returnOutcome: 1, errorsAsNull: 1, resumeRunId: 1,
 } satisfies Record<keyof AgentChatCallOptions, 1>));
 
 /** Options that only some of the methods read. */

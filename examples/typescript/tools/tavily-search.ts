@@ -10,9 +10,8 @@
  */
 
 // For local development, use relative imports
-// For production, use: import { Agent, tavilySearch } from 'praisonai-ts'
-import { Agent } from '../../../src/praisonai-ts/src';
-import { tavilySearch, tavilyExtract, tavilyCrawl } from '../../../src/praisonai-ts/src/tools/builtins';
+import { Agent } from 'praisonai';
+import { tavilySearch, tavilyExtract, tavilyCrawl } from 'praisonai/tools/builtins';
 
 async function main() {
   console.log('=== Tavily Search Tool Example ===\n');
