@@ -166,9 +166,13 @@ def test_same_definition_twice_is_quiet(model, caplog, route, mode):
     assert warnings(caplog) == []
 
 
-def test_an_unavailable_function_leaves_the_name_to_the_server(model, caplog, route, mode):
+def test_an_unavailable_function_leaves_the_name_to_the_server(model, caplog, route, mode, monkeypatch):
     """It is not offered, so the server's tool is, and gets the call."""
     from praisonaiagents import tool
+    from praisonaiagents.tools.registry import get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_tools", dict(registry._tools))  # @tool registers the function
 
     mine = tool(search, availability=lambda: (False, "no key"))
     with caplog.at_level(logging.WARNING):
@@ -176,6 +180,18 @@ def test_an_unavailable_function_leaves_the_name_to_the_server(model, caplog, ro
     assert "answer of one" in out
     assert model.offered[0] == [("search", "search on one")]
     assert warnings(caplog) == []
+
+
+def test_the_order_counts_after_a_change_on_the_same_agent(model, route, mode):
+    options = {} if route == "native" else {"base_url": model.url}
+    one, two = mcp("one", "search"), mcp("two", "search")
+    agent = Agent(name="t", instructions="x", llm=ROUTES[route], output="silent", tools=[one, two], **options)
+    for tools, server in (([one, two], "one"), ([two, one], "two")):
+        agent.tools = tools
+        agent.clear_history()
+        out = agent.chat("go") if mode == "chat" else asyncio.run(agent.achat("go"))
+        assert f"answer of {server}" in out
+        assert model.offered[-1] == [("search", f"search on {server}")]
 
 
 def test_the_order_counts_for_the_tools_of_one_turn(model, route, mode):

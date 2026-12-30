@@ -857,10 +857,11 @@ def tools_cache_key(tools: Any) -> str:
 
     Two different tools sharing a name (factory closures, redefined or
     hot-reloaded functions, MCP tools whose schema changed) must not share a
-    formatted-schema cache entry, or the model is sent the wrong schema.
+    formatted-schema cache entry, or the model is sent the wrong schema. The
+    order counts too: the first of two tools with one name is offered.
     """
     if tools is None:
         return "none"
     if not tools:
         return "empty"
-    return "|".join(sorted(_tool_fingerprint(t) for t in tools))
+    return "|".join(_tool_fingerprint(t) for t in tools)
