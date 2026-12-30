@@ -151,6 +151,43 @@ def test_loop_over_a_missing_file_fails_with_its_reason(names, run, agent):
 
 
 @both
+def test_a_missing_file_at_the_end_does_not_look_like_an_answer(run, agent):
+    team = make_team(agent, ["a", "loop"], input_file="missing.txt")
+
+    result = run(team)
+
+    assert isinstance(result, dict)
+    assert "missing.txt" in " ".join(result["task_errors"].values())
+    assert team._team_stopped
+
+
+@both
+def test_on_error_continue_goes_on_after_a_missing_file(run, agent):
+    team = make_team(agent, ["a", "loop", "z"], input_file="missing.txt", on_error="continue")
+
+    assert run(team) == "done"
+    assert agent.asked == ["STEP a", "STEP z"]
+
+
+@both
+@pytest.mark.parametrize("route", [{"condition": {"done": ["z"]}}, {"when": "1 == 1", "then_task": "z"}], ids=["done", "when"])
+def test_a_task_reached_only_by_a_condition_gets_the_result_of_the_loop(run, agent, route):
+    agent.answers = {"ROW two": "answer of the second row"}
+    team = make_team(agent, ["a", "loop", "z"])
+    tasks = list(team.tasks.values())
+    loop = Task(name="loop", description="each row", expected_output="x", agent=agent,
+                task_type="loop", input_file="rows.txt", **route)
+    team = AgentTeam(agents=[agent], tasks=[tasks[0], loop, tasks[2]], process="workflow", output="silent")
+    loop.next_tasks = []
+
+    for _ in range(2):  # a second run too
+        agent.prompts.clear()
+        run(team)
+        assert len(agent.prompts) == 4
+        assert agent.prompts[-1].count("answer of the second row") == 1
+
+
+@both
 def test_loop_without_a_file_reads_tasks_csv(run, agent, tmp_path):
     (tmp_path / "tasks.csv").write_text("ROW one\nROW two\n")
     team = make_team(agent, ["a", "loop", "z"], input_file=None)

@@ -220,6 +220,8 @@ class Process:
             # The last of ``previous_tasks`` counts as the input of a task.
             task.previous_tasks.remove(previous.name)
             task.previous_tasks.append(previous.name)
+        elif task is next_task and getattr(previous, "_loop_rows", None):
+            task.previous_tasks.append(previous.name)  # reached by a condition
         return task
 
     def _routes(self, choices=True):
@@ -1102,6 +1104,8 @@ Tasks by type:
             if current_task is not start_task and self._reached_mid_loop(current_task):
                 loop_task, current_task = current_task, self._enter_loop(current_task)
                 if current_task is None:
+                    if getattr(loop_task, "_loop_rows", None) is None and loop_task.status == "failed":
+                        yield loop_task.id  # no row ran, so the team applies on_error here
                     current_task = self._go_on(loop_task, self._task_after_loop(loop_task), pending)
                     await self._set_workflow_finished(current_task is None)
                     continue
@@ -1782,6 +1786,8 @@ Tasks by type:
             if current_task is not start_task and self._reached_mid_loop(current_task):
                 loop_task, current_task = current_task, self._enter_loop(current_task)
                 if current_task is None:
+                    if getattr(loop_task, "_loop_rows", None) is None and loop_task.status == "failed":
+                        yield loop_task.id  # no row ran, so the team applies on_error here
                     current_task = self._go_on(loop_task, self._task_after_loop(loop_task), pending)
                     self._set_workflow_finished_sync(current_task is None)
                     continue
