@@ -182,6 +182,26 @@ class InboundDebouncer:
         """Number of conversations with buffered messages."""
         return len(self._buffers)
 
+    def discard(self, user_id: str, chat_id: str) -> int:
+        """Drop the text this sender has waiting in this chat.
+
+        Keys start with the sender and the chat. The waiting callers get
+        ``None``, as superseded ones do, so no turn starts. Returns how many
+        messages were dropped.
+        """
+        dropped = 0
+        for key in list(self._buffers):
+            if (str(key[0]), str(key[1])) != (str(user_id), str(chat_id)):
+                continue
+            self._timers.pop(key).cancel()
+            dropped += len(self._buffers.pop(key))
+            self._items.pop(key, None)
+            self._first_enqueued.pop(key, None)
+            for future in self._futures.pop(key, []):
+                if not future.done():
+                    future.set_result(None)
+        return dropped
+
     def cancel_all(self) -> int:
         """Cancel all pending debounce timers.  Returns count cancelled."""
         count = 0

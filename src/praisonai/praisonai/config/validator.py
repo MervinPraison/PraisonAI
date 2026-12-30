@@ -422,6 +422,16 @@ class ConfigValidator:
             if section in config and isinstance(config[section], dict):
                 for agent_name, agent_config in config[section].items():
                     if isinstance(agent_config, dict):
+                        tasks = agent_config.get("tasks")
+                        entries = {"": agent_config}
+                        if isinstance(tasks, dict):
+                            entries.update({f".tasks.{name}": task for name, task in tasks.items()})
+                        for where, entry in entries.items():
+                            if isinstance(entry, dict) and entry.get("guardrail") and entry.get("guardrails") is not None:
+                                warnings.append(
+                                    f"{file_prefix}{section}.{agent_name}{where}: 'guardrail' is ignored, "
+                                    f"because 'guardrails' is set too."
+                                )
                         for field in agent_config:
                             if field not in _KNOWN_AGENT_FIELDS:
                                 warnings.append(

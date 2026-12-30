@@ -368,8 +368,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # Check permissions
             if not self._command_policy.can_run(ctx.user_id, cmd_name):
                 await query.edit_message_text(
-                    text=f"{query.message.text}\n\n⛔ You are not permitted to run /{cmd_name}",
-                    parse_mode="Markdown"
+                    text=f"{query.message.text}\n\n⛔ You are not permitted to run /{cmd_name}"
                 )
                 return "Permission denied"
             
@@ -397,15 +396,13 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     
                     # Update the message to show command was executed
                     await query.edit_message_text(
-                        text=f"{query.message.text}\n\n✅ Command executed: /{cmd_name}",
-                        parse_mode="Markdown"
+                        text=f"{query.message.text}\n\n✅ Command executed: /{cmd_name}"
                     )
                     return f"Command {cmd_name} executed"
                 except Exception as e:
                     logger.error(f"Command handler error: {e}")
                     await query.edit_message_text(
-                        text=f"{query.message.text}\n\n❌ Error executing command",
-                        parse_mode="Markdown"
+                        text=f"{query.message.text}\n\n❌ Error executing command"
                     )
                     return f"Error: {e}"
             
@@ -429,8 +426,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             query = ctx.platform_data.get("query")
             if query and query.message:
                 await query.edit_message_text(
-                    text=f"{query.message.text}\n\n{result.message}",
-                    parse_mode="Markdown"
+                    text=f"{query.message.text}\n\n{result.message}"
                 )
             
             return f"Pairing {result.action}"
@@ -581,8 +577,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
                 # Update the message with result
                 await query.edit_message_text(
-                    text=f"{query.message.text}\n\n{result.message}",
-                    parse_mode="Markdown"
+                    text=f"{query.message.text}\n\n{result.message}"
                 )
             else:
                 logger.debug(f"Unhandled callback: {query.data}")
@@ -1364,7 +1359,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 await update.message.reply_text("⛔ You are not permitted to run /stop")
                 return
             response = handle_stop_command(
-                self._session, user_id, str(update.message.chat_id)
+                self._session, user_id, str(update.message.chat_id), self._debouncer
             )
             await update.message.reply_text(response)
         
@@ -2649,7 +2644,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             return None
         
         try:
-            from telegram import InlineKeyboardMarkup
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
             
             keyboard = PairingUIBuilder.create_telegram_keyboard(
                 user_name=user_name,
@@ -2660,9 +2655,11 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             
             message = await self._application.bot.send_message(
                 chat_id=owner_user_id,
-                text=f"*{user_name}* wants to chat. Approve access?",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup.from_dict(keyboard)
+                text=f"{user_name} wants to chat. Approve access?",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(**button) for button in row]
+                    for row in keyboard["inline_keyboard"]
+                ]),
             )
             
             return str(message.message_id)

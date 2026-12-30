@@ -222,7 +222,7 @@ class YAMLWorkflowParser:
                     # Copy other task fields
                     for field in ['expected_output', 'context', 'output_file', 
                                   'output_json', 'create_directory', 'callback',
-                                  'async_execution', 'guardrail', 'max_retries',
+                                  'async_execution', 'guardrail', 'guardrails', 'max_retries',
                                   'skip_on_failure', 'retry_delay', 'on_error']:
                         if field in task_config:
                             step[field] = task_config[field]
@@ -494,6 +494,10 @@ class YAMLWorkflowParser:
             if 'planning' in role_config:
                 agent['planning'] = role_config['planning']
             
+            for key in ('guardrail', 'guardrails'):
+                if key in role_config:
+                    agent[key] = role_config[key]
+
             if 'reasoning' in role_config:
                 agent['reasoning'] = role_config['reasoning']
 
@@ -661,6 +665,9 @@ class YAMLWorkflowParser:
                 _templates['response'] = response_template
             if _templates:
                 agent_kwargs['templates'] = _templates
+            guardrail = self._read_guardrail(config)
+            if guardrail not in (None, ''):
+                agent_kwargs['guardrails'] = guardrail
             if agent_type == 'routeragent':
                 from ..agent import RouterAgent
                 agent = RouterAgent(
@@ -1047,6 +1054,12 @@ class YAMLWorkflowParser:
                 "'on_error' on a '%s' step has no effect: %s.", form, self._ON_ERROR_ADVICE[form]
             )
 
+    @staticmethod
+    def _read_guardrail(data: Dict[str, Any]) -> Any:
+        """The guardrail of an agent, a task or a step: ``guardrails``, else ``guardrail``, as in ``Task``."""
+        value = data.get("guardrails")
+        return value if value is not None else data.get("guardrail")
+
     def _parse_agent_step(
         self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
         position: Optional[int] = None,
@@ -1069,8 +1082,9 @@ class YAMLWorkflowParser:
         on_error = self._read_on_error(step_data)
         if on_error is not None:
             options["on_error"] = on_error
-        if step_data.get("guardrail") is not None:
-            options["guardrails"] = step_data["guardrail"]
+        guardrail = self._read_guardrail(step_data)
+        if guardrail:
+            options["guardrails"] = guardrail
         name = step_data.get("name")
         default_name = getattr(agent, "name", f"agent_{index + 1}")
         if not name and step_names is not None:

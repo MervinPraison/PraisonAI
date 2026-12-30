@@ -686,7 +686,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             elif text == "/stop":
                 user_id = event.get("user", "unknown")
                 response = handle_stop_command(
-                    self._session, user_id, str(event.get("channel", ""))
+                    self._session, user_id, str(event.get("channel", "")), self._debouncer
                 )
                 await say(text=response, thread_ts=event.get("ts"))
                 return

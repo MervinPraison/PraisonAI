@@ -785,7 +785,9 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
+def handle_stop_command(
+    session_manager, user_id: str, chat_id: str = "", debouncer=None
+) -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -795,10 +797,15 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
         chat_id: Chat the command came from; a run there is cancelled first
+        debouncer: The channel's InboundDebouncer, so that text still waiting in
+            the ``debounce_ms`` window is dropped as well
 
     Returns:
         Response message: success, failure, or that other replicas were asked to stop
     """
+    # Text still in the ``debounce_ms`` window has no run to cancel yet.
+    waiting = debouncer.discard(user_id, chat_id) if debouncer is not None else 0
+
     # Handle SessionRunControl (newer approach)
     if hasattr(session_manager, 'stop'):
         try:
@@ -825,7 +832,7 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         was_cancelled = session_manager.cancel_run(
             user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
         )
-        if was_cancelled:
+        if was_cancelled or waiting:
             return "✅ Current task cancelled. Send a new message to start fresh."
         # With a shared turn lock the run may be on another gateway replica.
         request_remote_stop = getattr(session_manager, "request_remote_stop", None)

@@ -24,7 +24,13 @@ logger = logging.getLogger(__name__)
 _STRUCTURAL_FIELDS = {"tools", "tasks", "role", "goal", "backstory"}
 
 # Explicit safety gates: an adapter that cannot honour them must not run.
-_SAFETY_FIELDS = frozenset({"approval", "guardrails", "permissions"})
+_SAFETY_FIELDS = frozenset({"approval", "guardrail", "guardrails", "permissions"})
+
+
+def yaml_guardrail(details: Dict[str, Any]) -> Any:
+    """The guardrail of an agent or a task in YAML: ``guardrails``, else the older ``guardrail``."""
+    value = details.get("guardrails")
+    return value if value is not None else details.get("guardrail")
 
 
 def _is_active_gate(field: str, value: Any) -> bool:
@@ -48,6 +54,19 @@ def _is_active_gate(field: str, value: Any) -> bool:
     return spec.enabled and spec.backend not in ("auto", "none")
 
 
+def dropped_safety_fields(details: Dict[str, Any], supported: FrozenSet[str]) -> List[str]:
+    """Names of the active safety fields of an agent and its tasks that ``supported`` leaves out."""
+    dropped = sorted(
+        f for f in _SAFETY_FIELDS - supported if f in details and _is_active_gate(f, details[f])
+    )
+    tasks = details.get("tasks")
+    dropped += [
+        f"tasks.{name}.guardrails" for name, task in (tasks.items() if isinstance(tasks, dict) else ())
+        if isinstance(task, dict) and yaml_guardrail(task)
+    ]
+    return dropped
+
+
 def warn_unsupported_fields(adapter: Any, spec_extras: Dict[str, Any]) -> None:
     """Warn once per agent when a backend ignores declared YAML fields.
 
@@ -65,9 +84,7 @@ def warn_unsupported_fields(adapter: Any, spec_extras: Dict[str, Any]) -> None:
     if not supported:
         return
     unhandled = set(spec_extras.keys()) - supported - _STRUCTURAL_FIELDS
-    dropped_safety = sorted(
-        f for f in unhandled & _SAFETY_FIELDS if _is_active_gate(f, spec_extras[f])
-    )
+    dropped_safety = dropped_safety_fields(spec_extras, supported)
     if dropped_safety:
         raise ValueError(
             f"framework={getattr(adapter, 'name', '?')!r} cannot enforce safety "

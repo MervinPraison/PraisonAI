@@ -16,7 +16,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
-from .base import BaseFrameworkAdapter
+from .base import BaseFrameworkAdapter, yaml_guardrail
 
 logger = logging.getLogger(__name__)
 
@@ -770,13 +770,16 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             forwardable_fields = {
                 'planning': 'planning',
                 'reflection': 'reflection',
-                'guardrails': 'guardrails',
                 'web': 'web',
                 'skills': 'skills',
             }
             for yaml_field, core_kwarg in forwardable_fields.items():
                 if details.get(yaml_field) is not None:
                     agent_kwargs[core_kwarg] = details[yaml_field]
+
+            guardrail = yaml_guardrail(details)
+            if guardrail not in (None, ''):
+                agent_kwargs['guardrails'] = guardrail
 
             # `autonomy` needs translation, not a raw forward: the wrapper YAML
             # schema types it as an int 0-10 (config/schema.py), but core Agent
@@ -881,6 +884,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     if output_file:
                         task_kwargs['output_file'] = output_file
                         task_kwargs['create_directory'] = bool(os.path.dirname(output_file))
+                    task_guardrail = yaml_guardrail(task_spec.extras)
+                    if task_guardrail:
+                        task_kwargs['guardrails'] = task_guardrail
                     task = PraisonTask(**task_kwargs)
                     
                     if task_callback:

@@ -235,3 +235,17 @@ class TestBotConfigDebounce:
         d = cfg.to_dict()
         assert "debounce_ms" in d
         assert d["debounce_ms"] == 500
+
+
+@pytest.mark.asyncio
+async def test_discard_drops_only_this_senders_waiting_text():
+    from praisonai_bot.bots._debounce import InboundDebouncer
+
+    d = InboundDebouncer(debounce_ms=50)
+    tasks = [asyncio.create_task(d.debounce(key, text)) for key, text in [
+        (("u", 5, None), "a"), (("u", 5, None), "b"), (("u", 6, None), "c"), (("v", 5, None), "d")]]
+    await asyncio.sleep(0.01)
+    assert d.discard("u", "5") == 2
+    a, b, c, other = await asyncio.gather(*tasks)
+    assert a is None and b is None and c.final == "c" and other.final == "d"
+    assert d.pending_count == 0 and d.discard("u", "5") == 0
