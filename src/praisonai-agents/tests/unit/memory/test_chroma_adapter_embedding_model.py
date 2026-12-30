@@ -17,6 +17,9 @@ class _Collection:
     def add(self, documents, metadatas, ids, embeddings):
         if self.rows and len(embeddings[0]) != len(self.rows[0][3]):
             raise ValueError("embedding dimension differs from collection")
+        if metadatas is None:
+            metadatas = [None] * len(ids)
+        assert all(row is None or row for row in metadatas)
         self.rows.extend(zip(ids, documents, metadatas, embeddings))
 
     def query(self, query_embeddings, n_results, include=None):

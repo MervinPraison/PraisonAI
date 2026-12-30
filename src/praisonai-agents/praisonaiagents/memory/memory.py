@@ -1050,7 +1050,7 @@ class Memory(MemoryCoreMixin):
                 results = []
                 if resp["ids"]:
                     for i in range(len(resp["ids"][0])):
-                        metadata = resp["metadatas"][0][i] if "metadatas" in resp else {}
+                        metadata = (resp["metadatas"][0][i] or {}) if resp.get("metadatas") else {}
                         quality = metadata.get("quality", 0.0)
                         score = 1.0 - (resp["distances"][0][i] if "distances" in resp else 0.0)
                         if quality >= min_quality and score >= relevance_cutoff:
@@ -1278,7 +1278,7 @@ class Memory(MemoryCoreMixin):
                 # Store in ChromaDB with embedding
                 self.chroma_col.add(
                     documents=[text],
-                    metadatas=[sanitized_metadata],
+                    metadatas=[sanitized_metadata] if sanitized_metadata else None,
                     ids=[ident],
                     embeddings=[embedding]
                 )
@@ -1419,7 +1419,7 @@ class Memory(MemoryCoreMixin):
                     results = []
                     if resp["ids"]:
                         for i in range(len(resp["ids"][0])):
-                            metadata = resp["metadatas"][0][i] if "metadatas" in resp else {}
+                            metadata = (resp["metadatas"][0][i] or {}) if resp.get("metadatas") else {}
                             text = resp["documents"][0][i]
                             # Add memory record citation
                             text = f"{text} (Memory record: {resp['ids'][0][i]})"

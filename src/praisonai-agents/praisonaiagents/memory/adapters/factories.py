@@ -385,7 +385,7 @@ class ChromaMemoryAdapter:
         
         self.collection.add(
             documents=[text],
-            metadatas=[sanitized_metadata],
+            metadatas=[sanitized_metadata] if sanitized_metadata else None,
             ids=[doc_id],
             embeddings=[text_embedding]
         )
@@ -413,7 +413,7 @@ class ChromaMemoryAdapter:
         results = []
         if response["ids"]:
             for i in range(len(response["ids"][0])):
-                metadata = response["metadatas"][0][i] if "metadatas" in response else {}
+                metadata = (response["metadatas"][0][i] or {}) if response.get("metadatas") else {}
                 text = response["documents"][0][i]
                 score = 1.0 - (response["distances"][0][i] if "distances" in response else 0.0)
                 
@@ -436,7 +436,7 @@ class ChromaMemoryAdapter:
                 results.append({
                     "id": doc_id,
                     "text": response["documents"][i],
-                    "metadata": response["metadatas"][i] if "metadatas" in response else {},
+                    "metadata": (response["metadatas"][i] or {}) if response.get("metadatas") else {},
                     "type": "long_term"
                 })
         
