@@ -125,3 +125,45 @@ def test_other_providers_get_their_options_unchanged(model):
 def test_a_missing_picture_is_an_error():
     with pytest.raises(FileNotFoundError):
         veo_request_options({"model": VEO, "last_frame": "no-such-file.png"})
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_several_videos_need_a_storage_folder(sent, use_async):
+    with pytest.raises(ValueError, match="needs storage_uri"):
+        generate(use_async, sample_count=2)
+    assert sent == []  # nothing is billed
+    generate(use_async, sample_count=2, storage_uri="gs://bucket/out/")
+    assert sent[0]["parameters"] == {
+        "sampleCount": 2, "storageUri": "gs://bucket/out/", "durationSeconds": 8,
+    }
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_video_in_a_storage_folder_is_not_saved_to_a_file(sent, tmp_path, use_async):
+    agent = VideoAgent(llm=VEO, verbose=False)
+    options = {"output": str(tmp_path / "video.mp4"), "storage_uri": "gs://bucket/out/"}
+    with pytest.raises(ValueError, match="not both"):
+        asyncio.run(agent.astart("sunrise", **options)) if use_async else agent.start("sunrise", **options)
+    assert sent == []
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_download_says_that_the_video_is_in_the_storage_folder(sent, monkeypatch, use_async):
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+    video = {"gcsUri": "gs://bucket/out/1.mp4", "mimeType": "video/mp4"}
+    operation = {"done": True, "response": {"videos": [video]}}
+
+    def answer(self, url, **kwargs):
+        return httpx.Response(200, json=operation, request=httpx.Request("POST", url))
+
+    async def async_answer(self, url, **kwargs):
+        return answer(self, url)
+
+    job = generate(False)
+    monkeypatch.setattr(HTTPHandler, "post", answer)
+    monkeypatch.setattr(AsyncHTTPHandler, "post", async_answer)
+    agent = VideoAgent(llm=VEO, verbose=False)
+    with pytest.raises(ValueError, match="given as storage_uri"):
+        asyncio.run(agent.acontent(job.id)) if use_async else agent.content(job.id)
