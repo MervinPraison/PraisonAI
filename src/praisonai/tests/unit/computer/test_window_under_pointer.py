@@ -69,11 +69,8 @@ def _sandbox(monkeypatch):
     return driver
 
 
-@pytest.mark.parametrize("make", [_linux, _sandbox])
-def test_the_window_at_the_point_through_xdotool(monkeypatch, xdotool, make):
-    driver = make(monkeypatch)
-    if make is _linux:
-        monkeypatch.setattr(driver, "_try_xlib", lambda: None)
+def test_the_window_at_the_point_in_a_guest(monkeypatch, xdotool):
+    driver = _sandbox(monkeypatch)
     assert driver.frontmost_app() == (11, "Editor")
     assert driver.window_at(EDITOR) == (11, "Editor")
     assert driver.window_at(BANK) == (22, "Bank")
@@ -122,6 +119,13 @@ def test_the_window_at_the_point_through_xlib(monkeypatch):
     assert driver.window_at(NormPoint(100, 10)) == (None, "")  # the frame has no name
 
 
+def test_the_pointer_of_the_user_never_moves(monkeypatch, xdotool):
+    driver = _linux(monkeypatch)
+    monkeypatch.setattr(driver, "_try_xlib", lambda: None)
+    assert driver.frontmost_app() == (11, "Editor")
+    assert driver.window_at(BANK) == (None, "")
+
+
 def test_wayland_cannot_tell(monkeypatch):
     assert _linux(monkeypatch, "wayland").window_at(BANK) == (None, "")
 
@@ -143,8 +147,7 @@ def _run(driver, action, asked, scope=("Editor",)):
 
 
 def test_app_scope_counts_for_the_window_at_the_point(monkeypatch, xdotool):
-    driver, asked = _linux(monkeypatch), []
-    monkeypatch.setattr(driver, "_try_xlib", lambda: None)
+    driver, asked = _sandbox(monkeypatch), []
     assert _run(driver, ComputerAction(verb="click", point=EDITOR), asked) is None
     refused = _run(driver, ComputerAction(verb="click", point=BANK), asked)
     assert refused.blocked_reason == "app_scope_violation:target_window=Bank"

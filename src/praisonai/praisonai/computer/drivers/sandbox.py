@@ -26,10 +26,12 @@ from praisonaiagents.computer.protocols import (
 )
 from praisonai.computer.drivers.base import BaseComputerDriver
 from praisonai.computer.drivers.base import _parse_png_dimensions as _parse_png_size
-from praisonai.computer.drivers.linux import XDOTOOL_WINDOW_AT
 from praisonai.computer.privacy import redact_a11y_tree
 
 logger = logging.getLogger(__name__)
+
+# Asks for the window at a pixel of the guest and puts its pointer back.
+XDOTOOL_WINDOW_AT = "mousemove --sync {x} {y} getmouselocation --shell mousemove restore"
 
 _T = TypeVar("_T")
 

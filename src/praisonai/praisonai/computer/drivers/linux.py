@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -100,16 +99,6 @@ def _key_name_to_keysym(name: str) -> Optional[int]:
         ks, _ = _char_to_keysym(cleaned)
         return ks
     return None
-
-
-# Asks for the window at a pixel and puts the pointer back.
-XDOTOOL_WINDOW_AT = "mousemove --sync {x} {y} getmouselocation --shell mousemove restore"
-
-
-def window_id_of(location: str) -> str:
-    """The window id in the output of ``xdotool getmouselocation --shell``."""
-    found = re.search(r"^WINDOW=(\d+)$", location, re.MULTILINE)
-    return found.group(1) if found else ""
 
 
 def detect_linux_compositor(
@@ -756,40 +745,47 @@ class LinuxComputerDriver(BaseComputerDriver):
                 return res
             if shutil.which("xdotool"):
                 try:
-                    return self._xdotool_label(self._xdotool("getactivewindow").strip())
+                    wid = subprocess.run(
+                        ["xdotool", "getactivewindow"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                    )
+                    if wid.returncode == 0 and wid.stdout.strip():
+                        win_id = wid.stdout.strip()
+                        pid_p = subprocess.run(
+                            ["xdotool", "getwindowpid", win_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                        )
+                        name_p = subprocess.run(
+                            ["xdotool", "getwindowname", win_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                        )
+                        pid_val = int(pid_p.stdout.strip()) if pid_p.returncode == 0 and pid_p.stdout.strip().isdigit() else None
+                        return (pid_val, name_p.stdout.strip() if name_p.returncode == 0 else "")
                 except Exception as exc:
                     logger.debug("xdotool frontmost_app fallback failed: %s", exc)
         return (None, "")
-
-    @staticmethod
-    def _xdotool(*args: str) -> str:
-        done = subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=2.0)
-        return done.stdout if done.returncode == 0 else ""
-
-    def _xdotool_label(self, win_id: str) -> Tuple[Optional[int], str]:
-        if not win_id:
-            return (None, "")
-        pid = self._xdotool("getwindowpid", win_id).strip()
-        return (int(pid) if pid.isdigit() else None, self._xdotool("getwindowname", win_id).strip())
 
     def window_at(
         self,
         point: NormPoint,
         display_id: Optional[str] = None,
     ) -> Tuple[Optional[int], str]:
-        """The window under ``point``; ``(None, "")`` when it cannot be told (Wayland)."""
+        """The window under ``point``; ``(None, "")`` when it cannot be told (Wayland).
+
+        No fallback to ``xdotool`` here: it would have to move the user's pointer.
+        """
         self._require_linux()
         if self.tier != "x11":
             return (None, "")
         gx, gy = self.layout().norm_to_global_point(point)
         x, y = int(round(gx)), int(round(gy))
         res = self._x11_window_at_via_xlib(x, y)
-        if res is None and shutil.which("xdotool"):
-            try:
-                place = self._xdotool(*XDOTOOL_WINDOW_AT.format(x=x, y=y).split())
-                res = self._xdotool_label(window_id_of(place))
-            except Exception as exc:
-                logger.debug("xdotool window query at a point failed: %s", exc)
         if res is None:
             return (None, "")
         front = self.frontmost_app()
