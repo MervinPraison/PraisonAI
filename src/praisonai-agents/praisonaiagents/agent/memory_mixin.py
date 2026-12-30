@@ -1443,16 +1443,17 @@ class MemoryMixin:
                     live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
 
                 if self._session_store is not None:
-                    # Per-turn writes already cover the shared session. A separate
-                    # archive must save completed turns even past a pending prompt.
                     shared = self.auto_save == self._session_id
+                    # Shared writes advance by the number of committed messages.
+                    # Count in that same order so a pending prompt cannot hide
+                    # an unsaved nudge after a completed turn.
+                    if shared and live:
+                        history = [msg for msg in history if id(msg) not in live]
                     saved_tail = getattr(self, "_auto_save_tail", {})
                     cursor = len(history)
                     for index, msg in enumerate(history):
                         if id(msg) in live:
                             cursor = min(cursor, index)
-                            if shared:
-                                break
                             continue
                         if index < last_saved or id(msg) in saved_tail:
                             continue

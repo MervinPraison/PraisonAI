@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from praisonaiagents import Agent, tool
-from praisonaiagents.config import GuardrailConfig, ReflectionConfig, ToolConfig
+from praisonaiagents.config import GuardrailConfig, LearnConfig, ReflectionConfig, ToolConfig
 from praisonaiagents.hooks import after_model
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.session import DefaultSessionStore
@@ -360,16 +360,19 @@ def test_prompt_write_result_controls_reply_persistence(tmp_path, reject, auto_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
     "same-text", "checkpoint", "retention", "null-meta", "auto-save", "auto-save-both",
+    "auto-save-nudge", "auto-save-nudge-rollback",
 ])
 async def test_overlapping_turn_preserves_the_successful_prompt(tmp_path, scenario):
     entered, release = asyncio.Event(), asyncio.Event()
+    rollback = scenario in ("same-text", "auto-save", "auto-save-nudge-rollback")
+    nudges = scenario.startswith("auto-save-nudge")
 
     class PausedClient(_ScriptedClient):
         async def acreate_completion(self, messages, **kwargs):
             if not entered.is_set():
                 entered.set()
                 await release.wait()
-                if scenario in ("same-text", "auto-save"):
+                if rollback:
                     raise RuntimeError("first turn failed")
                 return _response("Outer answer")
             return _response("Inner answer")
@@ -380,12 +383,19 @@ async def test_overlapping_turn_preserves_the_successful_prompt(tmp_path, scenar
     agent = _agent(PausedClient(), "overlap", store)
     if scenario.startswith("auto-save"):
         agent.auto_save = "overlap"
+    if nudges:
+        agent._learn_config = LearnConfig(nudge_interval=1, nudge_min_tool_iters=0)
     pending = asyncio.create_task(agent.achat("Outer", stream=False))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         prompt = "Outer" if scenario == "same-text" else "Inner"
-        assert await asyncio.to_thread(agent.chat, prompt, stream=False) == "Inner answer"
-        if scenario.startswith("auto-save"):
+        chat = agent.run if nudges else agent.chat
+        assert await asyncio.to_thread(chat, prompt, stream=False) == "Inner answer"
+        if nudges:
+            nudge = agent.chat_history[-1]["content"]
+            assert nudge.startswith("[System nudge]")
+            assert [m["content"] for m in store.get_chat_history("overlap")] == [prompt, "Inner answer", nudge]
+        elif scenario.startswith("auto-save"):
             agent._auto_save_session()
         if scenario == "null-meta":
             rows = store.get_chat_history("overlap")
@@ -405,9 +415,13 @@ async def test_overlapping_turn_preserves_the_successful_prompt(tmp_path, scenar
         assert [m.content for m in session.archived_messages] == ["Earlier", "Outer", "Inner"]
         assert session.messages[0].metadata["compacted_count"] == 3
     else:
-        expected = [prompt, "Inner answer"] if scenario in ("same-text", "auto-save") else [
+        expected = [prompt, "Inner answer"] if rollback else [
             "Outer", "Inner", "Inner answer", "Outer answer",
         ]
+        if nudges:
+            if not rollback:
+                expected.insert(3, nudge)
+            expected.append(nudge)
         assert [m["content"] for m in agent.chat_history] == expected
         assert [m["content"] for m in resumed.get_working_history("overlap")] == expected
 
