@@ -2578,12 +2578,7 @@ Write the complete compiled report:"""
                 elif decision.action == GuardAction.HALT and self._turn_is_over():
                     return self._tool_not_started(function_name)
                 elif decision.action == GuardAction.HALT:
-                    raise ToolExecutionError(
-                        f"[loop-guard] {decision.message}",
-                        tool_name=function_name,
-                        agent_id=self.name,
-                        is_retryable=False,
-                    )
+                    raise self._turn_error(f"[loop-guard] {decision.message}", function_name, False)
                 elif decision.action == GuardAction.WARN:
                     logger.warning(f"Loop guard warning for {function_name}: {decision.message}")
 
@@ -2671,6 +2666,8 @@ Write the complete compiled report:"""
                             return await call_target(**call_arguments)
                     logger.debug(f"Executing sync function in executor: {function_name}")
                     from ..trace.context_events import copy_context_to_callable
+                    from .chat_mixin import _stop_scope
+                    from .tool_execution import abandoned_stop
 
                     def call():
                         nonlocal bind_target
@@ -2680,7 +2677,14 @@ Write the complete compiled report:"""
                         return (bind_target if method_name else call_target)(**call_arguments)
 
                     async def _invoke_sync():
-                        result = await _run_sync(copy_context_to_callable(call))
+                        abandoned = abandoned_stop()
+                        with _stop_scope(abandoned):
+                            run = copy_context_to_callable(call)
+                        try:
+                            result = await _run_sync(run)
+                        except asyncio.CancelledError:  # cancelled, or out of time (wait_for)
+                            abandoned.set()
+                            raise
                         # Sync wrappers such as FunctionTool.run can return an awaitable.
                         result = await result if inspect.isawaitable(result) else result
                         # An MCP transport timeout arrives as text: make it an error dict.
@@ -2776,8 +2780,10 @@ Write the complete compiled report:"""
                     # half-open one. Unwrapped in _invoke_guarded.
                     try:
                         r = await _invoke()
-                    except _CALLER_ERROR_TYPES as e:
-                        raise _NeutralOutcome(e)
+                    except Exception as e:
+                        if _raised_retry_verdict(e) is False:
+                            raise _NeutralOutcome(e)
+                        raise
                     if isinstance(r, dict) and r.get("error") and \
                        r.get("_praison_retryable") is False:
                         raise _NeutralOutcome(r)
@@ -3028,15 +3034,7 @@ Write the complete compiled report:"""
                 # the caller only sees an opaque error string, classifies it as
                 # "unknown" (never in RetryPolicy.retry_on) and gives up — while
                 # the sync path, which still has the exception object, retries.
-                # Mirror the sync path exactly: a ToolExecutionError already
-                # carries an explicit is_retryable verdict (e.g. a terminal
-                # non-retryable failure) and must be honoured verbatim; for any
-                # other exception apply the same terminal rule — programming
-                # errors are terminal, everything else may be retried.
-                if isinstance(e, ToolExecutionError):
-                    retryable = e.is_retryable
-                else:
-                    retryable = _raised_retry_verdict(e)
+                # _raised_error() adds the verdict, the same as on the sync path.
                 # Private control-plane key: a tool's own result may legitimately
                 # contain "retryable" (common for HTTP-API wrappers) and must not
                 # collide with the framework's verdict nor leak to the model.
@@ -3045,12 +3043,10 @@ Write the complete compiled report:"""
                 # ``_praison_retryable`` but did not raise), so the retry loop can
                 # surface it as ToolExecutionError exactly like the sync path.
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
-                error.pop("_praison_retryable")
                 # The retry loop decides on this raw error; what the model gets of
                 # it goes through _raised_error_for_model_async.
                 return {
                     **error,
-                    "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }
 

@@ -266,6 +266,17 @@ _CALLER_ERROR_TYPES = (
 )
 
 
+def abandoned_stop():
+    """A stop for the thread of one tool call, to be set when nobody waits for that call any more.
+
+    A thread cannot be ended. Bound with ``_stop_scope`` while the thread's context is copied,
+    the stop reaches the turns that the tool runs there (``chat()`` of another agent, a handoff).
+    """
+    stop = threading.Event()
+    stop.ends_with_scope = True  # background work that the tool started goes on: leave_turn()
+    return stop
+
+
 def leave_turn():
     """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
     from .chat_mixin import _run_loop_window, _run_stops, _turn_counters
@@ -296,9 +307,15 @@ def _raised_retry_verdict(exc):
     False: a caller error, neutral for the circuit breaker.
     None: any other failure; counts toward the breaker, runs once and is
     reported to the model.
+    A ``ToolExecutionError`` whose author gave ``is_retryable`` is taken at its word.
     """
     if _stopped_inside(exc):
         return None
+    if isinstance(exc, ToolExecutionError) and not exc._from_agent:
+        if not exc.is_retryable:
+            return False
+        if exc._asked_for_retry:
+            return True
     if isinstance(exc, (TimeoutError, ConnectionError)) or any(
             "Timeout" in c.__name__ or "Connection" in c.__name__
             for c in type(exc).__mro__):
@@ -306,8 +323,8 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
-class _ToolUnavailable(dict):
-    """The error of a call refused by the tool's own availability check: never retried, whatever its text says."""
+class _FinalToolError(dict):
+    """An error that is never retried, whatever its text says: the tool is unavailable, or its author said so."""
 
 
 def _raised_error(exc):
@@ -317,6 +334,8 @@ def _raised_error(exc):
         error["interrupted"] = True
     if getattr(exc, "policy_denied", False) is True:  # final, although its text says "network"
         error["policy_denied"] = True
+    if isinstance(exc, ToolExecutionError) and error["_praison_retryable"] is False:
+        return _FinalToolError(error)
     return error
 
 
@@ -1967,8 +1986,16 @@ class ToolExecutionMixin:
         current = _active_turn_cancel.get()
         token = current[1] if current and current[0] is self else None
         # A controller forgets a cancel once its turn has returned; what the turn left behind must not.
-        return (time_left() == 0 or getattr(token, "_observed", False) is True
+        from .chat_mixin import _run_is_over
+        return (_run_is_over() or getattr(token, "_observed", False) is True
                 or bool(getattr(token, "is_set", lambda: False)()))
+
+    def _turn_error(self, message, function_name, is_retryable=True):
+        """An error that ends this agent's turn. For a tool of another agent it is an ordinary failure."""
+        error = ToolExecutionError(
+            message, tool_name=function_name, agent_id=self.name, is_retryable=is_retryable)
+        error._from_agent = True
+        return error
 
     @staticmethod
     def _tool_not_started(function_name):
@@ -2274,12 +2301,7 @@ class ToolExecutionMixin:
                     blocked_result = self._tool_not_started(function_name)
                 elif decision.action == GuardAction.HALT:
                     # Halt execution with exception
-                    raise ToolExecutionError(
-                        f"[loop-guard] {decision.message}",
-                        tool_name=function_name,
-                        agent_id=self.name,
-                        is_retryable=False
-                    )
+                    raise self._turn_error(f"[loop-guard] {decision.message}", function_name, False)
 
             # Result-aware tool-loop detection (name + args + result-hash).
             # Record this call, then run the detector on the pre-execution
@@ -2397,7 +2419,10 @@ class ToolExecutionMixin:
                             # sink propagates into the executor thread via contextvars.
                             with tool_progress_channel(_attempt_sink):
                                 # Use copy_context to preserve injection context in executor thread
-                                ctx = contextvars.copy_context()
+                                from .chat_mixin import _stop_scope
+                                abandoned = abandoned_stop()
+                                with _stop_scope(abandoned):
+                                    ctx = contextvars.copy_context()
                                 started = threading.Event()
 
                                 def execute_with_context():
@@ -2436,6 +2461,7 @@ class ToolExecutionMixin:
                                     if _progress_active is not None:
                                         _progress_active.clear()
                                     future.cancel()
+                                    abandoned.set()
                                     logger.warning(f"Tool {function_name} timed out after {tool_timeout}s")
                                     # Tag as an OUTER wall-clock timeout: unlike an
                                     # inner-loop timeout (already retried to
@@ -2456,7 +2482,9 @@ class ToolExecutionMixin:
                         if isinstance(result, dict) and result.get("error"):
                             # Approval/permission/policy/guardrail denials are
                             # legitimate non-retryable outcomes: stop immediately.
-                            if result.get("approval_denied") or result.get("permission_denied") or result.get("approval_error") or result.get("policy_denied") or result.get("guardrail_denied"):
+                            # So is an open circuit breaker: it recovers after a
+                            # minute, not within this call's retries.
+                            if result.get("approval_denied") or result.get("permission_denied") or result.get("approval_error") or result.get("policy_denied") or result.get("guardrail_denied") or result.get("circuit_open"):
                                 result.pop("_praison_retryable", None)  # private, see below
                                 break
                             # ONE budget: the inner loop
@@ -2477,8 +2505,6 @@ class ToolExecutionMixin:
                             #     a no-op once started), so retrying a mutating tool
                             #     would duplicate its side effects. Only re-drive it
                             #     when the tool is known idempotent/read-only.
-                            #   • circuit_open — returned by the inner loop WITHOUT a
-                            #     body run, so retrying costs no duplicate side effect.
                             #   • _praison_retryable — a raised exception was flattened
                             #     into this error dict (see _execute_tool_impl); honour
                             #     that verdict, but ONLY for error types the inner loop
@@ -2496,7 +2522,6 @@ class ToolExecutionMixin:
                             is_retryable = bool(
                                 (result.get("_outer_timeout")
                                     and self._is_tool_idempotent(function_name))
-                                or result.get("circuit_open")
                                 or (result.get("_praison_retryable") is True
                                     and error_type not in inner_policy.retry_on
                                     # The body already ran and may have completed
@@ -2505,17 +2530,6 @@ class ToolExecutionMixin:
                                     # the _outer_timeout clause above already does.
                                     and not self._tool_declares_not_idempotent(function_name))
                             )
-                            # A tool that *raised* is flattened into an error dict
-                            # tagged with ``_praison_retryable`` (see
-                            # _execute_tool_impl). A raised exception is a
-                            # framework-level tool FAILURE — it must surface as a
-                            # ToolExecutionError so the run is finalized failed and
-                            # a genuine RuntimeError/SMTP-down/rate-limit-text tool
-                            # is never silently downgraded to a success (parity with
-                            # the base behaviour and test_tool_failure_not_relabelled).
-                            # ``is_retryable`` above decides only whether the outer
-                            # loop retries, not whether it raises.
-                            raised_exception = "_praison_retryable" in result
                             # NOTE: an unknown tool is deliberately NOT escalated
                             # here. GHSA-gmjg-hv98-qggq's regression tests in
                             # tests/unit/agent/test_tool_resolution_boundary.py
@@ -2529,16 +2543,13 @@ class ToolExecutionMixin:
                             # Strip the private control-plane tag before it can reach
                             # the model or be re-surfaced as the tool's payload.
                             result.pop("_praison_retryable", None)
-                            # D-03: a raised error is retried only while it is
-                            # transient and attempts remain; otherwise it falls
-                            # through to ``break`` and reaches the model once.
-                            if is_retryable and (attempt < max_attempts or not raised_exception):
-                                raise ToolExecutionError(
-                                    result.get("error", f"Tool '{function_name}' failed"),
-                                    tool_name=function_name,
-                                    agent_id=self.name,
-                                    is_retryable=is_retryable,
-                                )
+                            # D-03: an error is retried only while it is transient
+                            # and attempts remain; otherwise it falls through to
+                            # ``break`` and reaches the model once. That includes a
+                            # time limit that an idempotent tool misses every time.
+                            if is_retryable and attempt < max_attempts:
+                                raise self._turn_error(
+                                    result.get("error", f"Tool '{function_name}' failed"), function_name)
                             # A plain tool-authored {"error": ...} with none of the
                             # transient/denial markers and no raised-exception tag is
                             # the tool's own documented way of *returning* a
@@ -2571,12 +2582,8 @@ class ToolExecutionMixin:
                         # Wrap unexpected exceptions in ToolExecutionError
                         # Most tool errors are considered retryable unless they're programming errors
                         is_retryable = not isinstance(e, (ValueError, TypeError, AttributeError))
-                        tool_error = ToolExecutionError(
-                            f"Tool '{function_name}' failed: {e}",
-                            tool_name=function_name,
-                            agent_id=self.name,
-                            is_retryable=is_retryable,
-                        )
+                        tool_error = self._turn_error(
+                            f"Tool '{function_name}' failed: {e}", function_name, is_retryable)
                         last_exception = tool_error
 
                         if not is_retryable or attempt >= max_attempts:
@@ -2824,12 +2831,8 @@ class ToolExecutionMixin:
             # Wrap the exception if it's not already a ToolExecutionError
             if not isinstance(e, ToolExecutionError):
                 is_retryable = not isinstance(e, (ValueError, TypeError, AttributeError))
-                raise ToolExecutionError(
-                    f"Tool '{function_name}' failed: {e}",
-                    tool_name=function_name,
-                    agent_id=self.name,
-                    is_retryable=is_retryable,
-                ) from e
+                raise self._turn_error(
+                    f"Tool '{function_name}' failed: {e}", function_name, is_retryable) from e
             raise  # Re-raise if already wrapped
 
     def _build_after_agent_input(self, prompt, response, start_time, tools_used=None):
@@ -4608,7 +4611,7 @@ class ToolExecutionMixin:
                         result.get("policy_denied") or
                         result.get("guardrail_denied") or
                         result.get("circuit_open") or
-                        isinstance(result, _ToolUnavailable)):
+                        isinstance(result, _FinalToolError)):
                         return result
 
                     # The body already ran and may have completed its side effect
@@ -4662,12 +4665,8 @@ class ToolExecutionMixin:
             except Exception as e:
                 # Wrap in ToolExecutionError for consistency
                 is_retryable = not isinstance(e, (ValueError, TypeError, AttributeError))
-                wrapped_error = ToolExecutionError(
-                    f"Tool '{function_name}' failed: {e}",
-                    tool_name=function_name,
-                    agent_id=self.name,
-                    is_retryable=is_retryable,
-                )
+                wrapped_error = self._turn_error(
+                    f"Tool '{function_name}' failed: {e}", function_name, is_retryable)
                 
                 # Check if retryable and not last attempt
                 if not is_retryable or attempt == retry_policy.max_attempts - 1:
@@ -5010,7 +5009,7 @@ class ToolExecutionMixin:
         if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
             error = f"Tool '{function_name}' is not available" + (f": {reason}" if reason else "")
             logger.info(error)
-            return _ToolUnavailable(error=error, _praison_retryable=False)
+            return _FinalToolError(error=error, _praison_retryable=False)
 
         offered, own, remote = function_name, (), ()
         if getattr(self, "_policy", None) is not None or getattr(self, "_tool_call_guardrails", None):
@@ -5204,6 +5203,12 @@ class ToolExecutionMixin:
         if isinstance(policy_result, dict):
             return policy_result  # Error dict
         _, arguments = policy_result
+
+        # A person may answer (or a guardrail finish) after the tool's time limit or the
+        # turn has ended. The model has been told so by then: do not start the tool any more.
+        if self._turn_is_over():
+            logger.warning(f"Tool {function_name} was not started: its time limit or the turn had ended")
+            return {**self._tool_not_started(function_name), "_praison_retryable": False}
 
         # Resolve MCP-backed tools via the shared helper (also used by the async
         # path) so chat()/achat() behave identically for MCP tool calls. MCP

@@ -162,7 +162,14 @@ class ToolExecutionError(PraisonAIError):
     
     Includes tool name and execution context for better debugging
     and selective retry policies.
+
+    Raised by a tool, ``is_retryable=True`` runs the tool again and
+    ``is_retryable=False`` never does. Without it the retry policy decides, as
+    for any other exception; the attribute then reads ``True``.
     """
+
+    _asked_for_retry = False  # True only when is_retryable=True was given
+    _from_agent = False  # raised by an agent about a turn, not by a tool: its verdict is no author's word
     
     def __init__(
         self, 
@@ -171,7 +178,7 @@ class ToolExecutionError(PraisonAIError):
         agent_id: str = "unknown",
         run_id: Optional[str] = None,
         error_category: AgentErrorKind = "unknown",
-        is_retryable: bool = True,  # Most tool errors are retryable
+        is_retryable: Optional[bool] = None,  # None: not said, reads as True
         context: Optional[Dict[str, Any]] = None
     ):
         context = context or {}
@@ -181,10 +188,11 @@ class ToolExecutionError(PraisonAIError):
             agent_id=agent_id, 
             run_id=run_id, 
             error_category=error_category,
-            is_retryable=is_retryable,
+            is_retryable=is_retryable is not False,
             context=context
         )
         self.tool_name = tool_name
+        self._asked_for_retry = is_retryable is True
 
 
 class LLMError(PraisonAIError):
