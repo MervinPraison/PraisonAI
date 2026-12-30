@@ -73,6 +73,8 @@ def _stays_here(address: Any) -> bool:
         return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address)  # nothing where a server's name stands
     if re.search(r"[?&;\s]\s*(host|hostaddr|service|servicefile)\s*=", unquote(unquote(address)), re.I):
         return False  # a setting behind the address that names another server
+    if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])|[\w-]+\.(db|sqlite3?)$", address, re.I):
+        return True  # the path of a file; "a.example/x.db" could be a server, so write "./a.example/x.db"
     try:
         _check_address(address, "", [("", "", None)])  # no server of the user's list counts here
     except ValueError:
