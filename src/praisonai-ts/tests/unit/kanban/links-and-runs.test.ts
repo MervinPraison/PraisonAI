@@ -98,6 +98,21 @@ describe('links', () => {
     expect([await statusOf(blocked), await statusOf(waits), await statusOf(alone)]).toEqual(['ready', 'todo', 'todo']);
   });
 
+  it.each(['unlink', 'delete'])('promotes a waiting child after its final unfinished parent is removed by %s', async (way) => {
+    const [one, two, child, staged] = [
+      await add('one', 'ready'), await add('two', 'ready'), await add('child', 'ready'), await add('staged'),
+    ];
+    await board.linkTasks(one, child);
+    await board.linkTasks(two, child);
+    const remove = (parent: string) => way === 'unlink' ? board.unlinkTasks(parent, child) : board.deleteTask(parent);
+
+    expect(await remove(one)).toBe(true);
+    expect(await statusOf(child)).toBe('todo');
+    expect(await remove(two)).toBe(true);
+    expect(await statusOf(child)).toBe('ready');
+    expect(await statusOf(staged)).toBe('todo');
+  });
+
   it('go with a deleted task', async () => {
     const [parent, child] = [await add('parent'), await add('child')];
     await board.linkTasks(parent, child);

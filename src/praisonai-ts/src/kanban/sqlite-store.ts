@@ -191,6 +191,20 @@ function promote(db: SqliteConnection, from: KanbanStatus[], parentId: string | 
   return ids;
 }
 
+/** Children waiting on the particular unfinished parent whose link is about to go away. */
+function waitingChildren(db: SqliteConnection, parentId: string, childId: string | null = null): string[] {
+  return db.prepare(`SELECT child_id FROM task_links JOIN tasks AS parent ON parent.id = task_links.parent_id
+    WHERE parent_id = ? AND child_id = COALESCE(?, child_id) AND parent.status NOT IN ('done', 'archived')`)
+    .all(parentId, childId).map(({ child_id }) => child_id as string);
+}
+
+function promoteAfterRemovingLinks(db: SqliteConnection, children: string[]): void {
+  const ready = db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND status = 'todo' AND NOT ${WAITS_FOR_PARENT}`);
+  for (const id of children) {
+    if (ready.get(id)) setStatus(db, id, 'ready', 'promoted');
+  }
+}
+
 function move(db: SqliteConnection, id: string, status: KanbanStatus): void {
   checkStatus(status);
   if (status === 'ready' && db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND ${WAITS_FOR_PARENT}`).get(id)) {
@@ -392,8 +406,12 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
 
   deleteTask(id: string): Promise<boolean> {
     return this.write((db) => {
+      const waiting = waitingChildren(db, id);
       const deleted = change(db, 'DELETE FROM tasks WHERE id = ?', id) > 0;
-      if (deleted) log(db, id, 'deleted', { task_id: id });
+      if (deleted) {
+        log(db, id, 'deleted', { task_id: id });
+        promoteAfterRemovingLinks(db, waiting);
+      }
       return deleted;
     });
   }
@@ -500,8 +518,12 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
 
   unlinkTasks(parentId: string, childId: string): Promise<boolean> {
     return this.write((db) => {
+      const waiting = waitingChildren(db, parentId, childId);
       const removed = change(db, 'DELETE FROM task_links WHERE parent_id = ? AND child_id = ?', parentId, childId) > 0;
-      if (removed) log(db, childId, 'unlinked', { parent_id: parentId, child_id: childId });
+      if (removed) {
+        log(db, childId, 'unlinked', { parent_id: parentId, child_id: childId });
+        promoteAfterRemovingLinks(db, waiting);
+      }
       return removed;
     });
   }
