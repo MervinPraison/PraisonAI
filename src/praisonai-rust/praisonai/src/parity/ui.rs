@@ -465,6 +465,10 @@ impl AGUIEvent {
                 serde_json::Value::String(run_id) => Some(run_id),
                 other => Some(other.to_string()),
             };
+            // An event that was built by hand may have it there.
+            if let Some(serde_json::Value::Object(fields)) = &mut self.data {
+                fields.remove("runId");
+            }
             return self;
         }
         let mut fields = match self.data.take() {
@@ -609,6 +613,15 @@ mod tests {
         let text = serde_json::to_string(&event.clone().with("runId", "run-9")).unwrap();
         assert_eq!(text.matches("runId").count(), 1, "{text}");
         assert!(text.contains("run-9"), "{text}");
+
+        let by_hand = AGUIEvent {
+            event_type: AGUIEventType::RunStarted,
+            data: Some(serde_json::json!({"runId": "old", "threadId": "t"})),
+            run_id: None,
+        };
+        let text = serde_json::to_string(&by_hand.with("runId", "run-9")).unwrap();
+        assert_eq!(text.matches("runId").count(), 1, "{text}");
+        assert!(text.contains("run-9") && text.contains("threadId"), "{text}");
 
         let in_thread = serde_json::json!(event.with("threadId", "t"));
         assert_eq!(in_thread["threadId"], "t");

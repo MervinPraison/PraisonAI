@@ -319,6 +319,15 @@ const MODEL_LIMITS: &[(&str, usize, usize)] = &[
     ("o3", 200_000, 32_768),
     ("o4", 200_000, 32_768),
     ("claude-", 200_000, 8_192),
+    ("claude-opus-4-6", 1_000_000, 32_768),
+    ("claude-opus-4-7", 1_000_000, 32_768),
+    ("claude-opus-4-8", 1_000_000, 32_768),
+    ("claude-opus-5", 1_000_000, 32_768),
+    ("claude-sonnet-4-6", 1_000_000, 32_768),
+    ("claude-sonnet-5", 1_000_000, 32_768),
+    ("claude-haiku-5", 1_000_000, 32_768),
+    ("claude-fable-5", 1_000_000, 32_768),
+    ("claude-mythos-5", 1_000_000, 32_768),
     ("claude-3-", 200_000, 4_096),
     ("claude-2", 100_000, 4_096),
     ("claude-instant", 100_000, 4_096),
@@ -1121,6 +1130,23 @@ mod tests {
         assert_eq!(get_model_limit("gpt-4o"), 128_000);
         assert_eq!(get_model_limit("gpt-4"), 8_192);
         assert_eq!(get_model_limit("claude-3-opus"), 200_000);
+        for old in ["claude-3-5-sonnet-20241022", "claude-opus-4-5", "claude-haiku-4-5"] {
+            assert_eq!(get_model_limit(old), 200_000, "{old}");
+        }
+        for new in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "anthropic/claude-opus-5-6",
+            "claude-sonnet-4-6",
+            "us.anthropic.claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            assert_eq!(get_model_limit(new), 1_000_000, "{new}");
+            assert_eq!(get_output_reserve(new), 32_768, "{new}");
+        }
         assert_eq!(get_model_limit("unknown"), 8_192);
 
         assert_eq!(get_output_reserve("gpt-6-luna"), 32_768);
