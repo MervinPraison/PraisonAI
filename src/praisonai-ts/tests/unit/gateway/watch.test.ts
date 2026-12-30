@@ -23,7 +23,8 @@ const start = (files: string[], since?: number) => {
 };
 
 beforeEach(() => {
-  folder = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-watch-'));
+  // The temporary folder of macOS is a link.
+  folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-watch-')));
   calls = [];
 });
 afterEach(() => {

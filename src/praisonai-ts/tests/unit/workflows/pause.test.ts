@@ -393,6 +393,18 @@ describe('inside', () => {
   });
 });
 
+it('says that a run in a `db` cannot wait, before a step runs when it can know', async () => {
+  const runs = { db: db('sqlite::memory:'), runId: 'r1' };
+  await expect(flowOf([step('one'), check()]).run('x', runs)).rejects.toThrow('keeps its run in its `cache`, not in a `db`');
+  expect(took()).toEqual([]);
+  await expect(flowOf([step('one'), check()]).answer({ ok: true }, undefined, { db: runs.db, resume: 'r1' })).rejects.toThrow('not in a `db`');
+  // Only the flow that is included waits.
+  setRecipeResolver(() => new AgentFlow({ name: 'inner', steps: [check()] }));
+  await expect(flowOf([step('one'), new Include('inner')], new InMemoryStepCache()).run('x', { ...runs, runId: 'r2' })).rejects.toThrow('not in a `db`');
+  setRecipeResolver(null);
+  expect(took()).toEqual(['one']);
+});
+
 it('a variable that a step changed in place is what it was when the same flow goes on', async () => {
   const notes: string[] = [];
   const add = step('add', (_input, context) => { context.get('notes').push('one'); return 'added'; });
@@ -595,16 +607,4 @@ steps:
       process.chdir(cwd);
     }
   });
-});
-
-it('says that a run in a `db` cannot wait, before a step runs when it can know', async () => {
-  const runs = { db: db('sqlite::memory:'), runId: 'r1' };
-  await expect(flowOf([step('one'), check()]).run('x', runs)).rejects.toThrow('keeps its run in its `cache`, not in a `db`');
-  expect(took()).toEqual([]);
-  await expect(flowOf([step('one'), check()]).answer({ ok: true }, undefined, { db: runs.db, resume: 'r1' })).rejects.toThrow('not in a `db`');
-  // Only the flow that is included waits.
-  setRecipeResolver(() => flowOf([check()]));
-  await expect(flowOf([step('one'), new Include({ recipe: 'inner' })]).run('x', { ...runs, runId: 'r2' })).rejects.toThrow('not in a `db`');
-  setRecipeResolver(null);
-  expect(took()).toEqual(['one']);
 });

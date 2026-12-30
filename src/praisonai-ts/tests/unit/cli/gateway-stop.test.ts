@@ -77,6 +77,8 @@ describe('praisonai-ts gateway stop', () => {
     await crashed.ended;
     const lines = fs.readFileSync(lockFile, 'utf8').split('\n');
     expect(lines[0]).toBe(String(crashed.process.pid));
+    // It ran a minute ago: no system gives its number to another program within two seconds, which is as exactly as macOS tells.
+    lines[3] = String(Number(lines[3]) - 60);
 
     const other = start(bundle("console.log('up'); setInterval(() => {}, 1000)", path.join(home, 'other.js')), []);
     await other.printed('up');

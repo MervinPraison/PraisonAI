@@ -66,7 +66,12 @@ export async function startAlone(gateway: WebSocketGateway): Promise<() => void>
   const anyPort = gateway.port === 0;
   const at = { host, port: gateway.port };
   const taken = (pid?: number) => new Error(`A gateway is already running on ${written(at)}${pid ? ` (PID ${pid})` : ''}. Stop it with: ${stopCommand(at)}`);
-  if (!anyPort && !(await claim())) throw taken((await lock!.getLockInfo())?.pid);
+  if (!anyPort) {
+    // macOS lets a second program listen on 127.0.0.1 beside one that has the port on every address.
+    const other = (await findGateway(at).catch(() => undefined))?.info;
+    if (other?.isRunning && other.pid !== process.pid) throw taken(other.pid);
+    if (!(await claim())) throw taken((await lock!.getLockInfo())?.pid);
+  }
   try {
     await gateway.start();
   } catch (error) {
