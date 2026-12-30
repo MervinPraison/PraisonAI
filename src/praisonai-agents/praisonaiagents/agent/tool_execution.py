@@ -89,6 +89,17 @@ def _with_tool_idempotency_key(target, arguments, state):
     return {**arguments, "idempotency_key": key}
 
 
+def _retry_key_for(function_name, arguments):
+    """One key for all tries of a tool call. A retried task gives the call its earlier key."""
+    new_key = lambda: uuid4().hex  # noqa: E731
+    try:
+        from .durable import get_durable_idempotency_key, repeat_key
+    except ImportError:
+        return new_key()
+    # A durable run chose the key before it called the tool.
+    return get_durable_idempotency_key() or repeat_key(function_name, arguments, new_key)
+
+
 def _loaded_mcp_class():
     """The ``MCP`` class if its module is already imported, else ``None`` (X-16).
 
@@ -1754,7 +1765,7 @@ class ToolExecutionMixin:
         # Do NOT call it here to avoid duplicate output
         
         # Set up injection context for tools with Injected parameters
-        state = self._build_agent_state()
+        state = self._build_agent_state(_retry_key_for(function_name, arguments))
         cancel_event = state.cancel_event
         
         # Route through user-supplied tool middleware (Agent(hooks=[...])) when
