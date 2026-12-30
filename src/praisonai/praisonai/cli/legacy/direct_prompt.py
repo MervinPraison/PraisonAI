@@ -71,6 +71,12 @@ def _legacy_json_error_text(exc: BaseException) -> str:
         return str(exc)
 
 
+def _write_legacy_json_envelope(envelope: dict) -> None:
+    """Emit a one-line JSON object without Rich markup or wrapping on stdout."""
+    sys.stdout.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
     """
     Rewrite query using QueryRewriterAgent.
@@ -1242,11 +1248,13 @@ def handle_direct_prompt(self, prompt):
                         "model": agent_config.get("llm"),
                         "duration_ms": round((time.time() - start_time) * 1000),
                     }
-                    print(json_mod.dumps(envelope, separators=(",", ":")))
+                    _write_legacy_json_envelope(envelope)
                     sys.exit(1)
 
                 if result is None:
                     output_text = None
+                elif isinstance(result, str):
+                    output_text = result
                 elif hasattr(result, "output"):
                     output_text = result.output
                 else:
@@ -1260,17 +1268,16 @@ def handle_direct_prompt(self, prompt):
                     "model": agent_config.get("llm"),
                     "duration_ms": round((time.time() - start_time) * 1000),
                 }
-                if hasattr(result, "completion_reason"):
-                    envelope["completion_reason"] = result.completion_reason
-                if hasattr(result, "iterations"):
-                    envelope["iterations"] = result.iterations
-                try:
-                    stop = getattr(agent, "last_stop_reason", None)
-                    if stop:
-                        envelope["stop_reason"] = stop
-                except Exception:
-                    pass
-                print(json_mod.dumps(envelope, separators=(",", ":")))
+                completion_reason = getattr(result, "completion_reason", None)
+                if isinstance(completion_reason, str):
+                    envelope["completion_reason"] = completion_reason
+                iterations = getattr(result, "iterations", None)
+                if isinstance(iterations, int):
+                    envelope["iterations"] = iterations
+                stop = getattr(agent, "last_stop_reason", None)
+                if isinstance(stop, str):
+                    envelope["stop_reason"] = stop
+                _write_legacy_json_envelope(envelope)
                 if status == "failed":
                     sys.exit(1)
                 if status != "ok":
