@@ -7113,59 +7113,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         final_response_text = response_text.strip() if response_text else ""
                         break
 
-                # ── Chat Completions path (unchanged) ───────────────
-                if reasoning_steps and iteration_count == 0:
-                    # Non-streaming call to capture reasoning
-                    resp = await self._acompletion_with_retry(
-                        **self._build_completion_params(
-                            messages=messages,
-                            temperature=temperature,
-                            stream=False,  # force non-streaming
-                            output_json=output_json,
-                            output_pydantic=output_pydantic,
-                            **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                        )
-                    )
-                    _final_llm_response = resp
-                    message = self._first_choice_message(resp)
-                    reasoning_content = _message_reasoning(message)
-                    response_text = _field(message, "content") or ""
-                    
-                    if verbose and reasoning_content and not interaction_displayed:
-                        _get_display_functions()['display_interaction'](
-                            "Initial reasoning:",
-                            f"Answer:\n{response_text}",
-                            _display_prefix=f"Reasoning:\n{reasoning_content}",
-                            _callback_response=response_text,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
-                        interaction_displayed = True
-                    elif verbose and not interaction_displayed:
-                        _get_display_functions()['display_interaction'](
-                            "Initial response:",
-                            response_text,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
-                        interaction_displayed = True
+                # ── Chat Completions path ───────────────────────────
                 else:
-                    # Determine if we should use streaming based on tool support
-                    use_streaming = stream
+                    # Determine if we should use streaming based on tool support.
+                    # reasoning_steps needs the whole reply, as in get_response.
+                    use_streaming = stream and not reasoning_steps
                     if formatted_tools and not self._supports_streaming_tools():
                         # Provider doesn't support streaming with tools, use non-streaming
                         use_streaming = False
@@ -7246,6 +7198,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
                         tool_calls = _field(_tool_msg, "tool_calls") or []
+                        reasoning_content = _message_reasoning(_tool_msg) if reasoning_steps else None
                         reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
 
                         # Recover a tool call the provider emitted as response
@@ -7270,7 +7223,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Display the complete response at once
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                response_text,
+                                f"Answer:\n{response_text}" if reasoning_content else response_text,
+                                **({"_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text} if reasoning_content else {}),
                                 markdown=markdown,
                                 generation_time=time.time() - start_time,
                                 console=self.console,
