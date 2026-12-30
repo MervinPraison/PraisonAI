@@ -328,7 +328,7 @@ export class GatewayClient {
       if (matchesSession && Number.isInteger(snapshotCursor) && snapshotCursor >= 0) {
         this.cursor = snapshotCursor;
       }
-      this.options.onFrame?.(event);
+      this.tell('onFrame', () => this.options.onFrame?.(event));
       return;
     }
     const cursor = event.cursor ?? event.data?.cursor;
