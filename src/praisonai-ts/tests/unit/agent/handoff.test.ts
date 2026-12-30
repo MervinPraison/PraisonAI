@@ -147,3 +147,11 @@ describe('Handoff Filters', () => {
     expect(transfer.shouldTrigger(said('hello'))).toBe(false);
   });
 });
+
+it.each([undefined, null, 'billing', { agent: 'x' }, { start: async () => 'x' }])('an entry of `handoffs` that is %j is refused at once', (entry) => {
+  const other = new Agent({ name: 'Other', instructions: 'x', llm: 'gpt-4o-mini' });
+  expect(() => new Agent({ instructions: 'x', llm: 'gpt-4o-mini', handoffs: [other, entry as any] }))
+    .toThrow('handoffs[1] is no Agent and no handoff(). Give the agent itself, or handoff({ agent }).');
+  const like = { name: 'Like', chat: async () => 'x' };
+  expect(new Agent({ instructions: 'x', llm: 'gpt-4o-mini', handoffs: [other, handoff({ agent: other, name: 'b' }), like as any] }).handoffs).toHaveLength(3);
+});

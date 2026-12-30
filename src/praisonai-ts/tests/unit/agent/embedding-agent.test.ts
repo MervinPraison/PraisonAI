@@ -140,3 +140,15 @@ describe('agent.embed()', () => {
     expect(sent()).toEqual([['shared', 'Bearer mine'], ['shared', 'Bearer shared-key']]);
   });
 });
+
+it('asks the provider in the settings, unless the call names another', async () => {
+  server.setScript(() => ({ body: { data: [{ index: 0, embedding: [1, 0] }], usage: { total_tokens: 1 } } }));
+  const agent = agentWith({ embedding: { provider: 'voyage', model: 'some-model' } });
+  expect(await agent.embed('cat')).toMatchObject({ embedding: [1, 0], model: 'some-model' });
+  await agent.embed('cat', { model: 'openai/text-embedding-3-small', dimensions: 2 });
+  expect(server.requests.map(({ body }) => body.model)).toEqual(['some-model', 'text-embedding-3-small']);
+  // Their keys and packages are not here: the error says who was asked.
+  await expect(new EmbeddingAgent({ verbose: false, embedding: { provider: 'voyage' } }).embed('cat')).rejects.toThrow('VOYAGE_API_KEY');
+  await expect(agentWith({ embedding: { provider: 'cohere', model: 'embed-v4.0' } }).embed('cat')).rejects.toThrow('@ai-sdk/cohere');
+  await expect(agent.embed('cat', { provider: 'cohere', model: 'embed-v4.0' })).rejects.toThrow('@ai-sdk/cohere');
+});

@@ -27,14 +27,15 @@ async function main() {
   const agents = new Agents({
     agents: [researcher, writer],
     tasks: [
-      { agent: researcher, description: 'Research: {topic}' },
+      { agent: researcher, description: 'Research: {{topic}}' },
       { agent: writer, description: 'Summarize the research findings' }
-    ]
+    ],
+    variables: { topic: 'TypeScript best practices' }
   });
 
   console.log('Running multi-agent workflow with attribution...\n');
 
-  await agents.start({ topic: 'TypeScript best practices' });
+  await agents.start();
 
   // View traces with attribution
   const traces = obs.getAllTraces();

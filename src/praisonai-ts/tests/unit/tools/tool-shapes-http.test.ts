@@ -393,3 +393,37 @@ describe('what is not a tool', () => {
     expect(seen.result).toBe('ran');
   });
 });
+
+describe('a definition without a function to call', () => {
+  const parameters = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] };
+  const nested = { type: 'function', function: { name: 'weather', description: 'The weather', parameters } };
+  it.each([
+    ['nested', nested, nested], ['flat, as the Responses API has it', { type: 'function', name: 'weather', description: 'The weather', parameters }, nested],
+    ['flat and strict', { type: 'function', name: 'weather', description: 'The weather', parameters, strict: true }, { ...nested, function: { ...nested.function, strict: true } }],
+    ['without a type', { name: 'weather', description: 'The weather', parameters }, nested],
+  ])('%s', async (_, definition, sent) => {
+    for (const llm of ['gpt-4o-mini', 'anthropic/claude-haiku-4-5']) {
+      model.setScript([{ text: 'done' }]);
+      const agent = new Agent({ instructions: 'x', llm, apiKey: 'test', baseURL: llm.startsWith('gpt') ? model.url : model.url.replace(/\/v1$/, ''), stream: false, verbose: false, tools: [definition] } as any);
+      await agent.chat('go');
+      const [offered] = model.requests.at(-1)!.body.tools;
+      if (llm.startsWith('gpt')) expect(offered).toEqual(sent);
+      else expect(offered).toMatchObject({ name: 'weather', description: 'The weather', input_schema: parameters });
+    }
+  });
+
+  it('of a flat one, `toolFunctions` may take the values themselves or the object', async () => {
+    const seen: unknown[] = [];
+    const callbacks = [(city: string) => { seen.push(city.trim()); return 'dry'; }, ({ city }: { city: string }) => { seen.push(city.trim()); return 'dry'; }];
+    for (const weather of callbacks) {
+      model.setScript([{ tools: [{ name: 'weather', args: { city: 'Paris ' } }] }, { text: 'done' }]);
+      const agent = new Agent({
+        instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: model.url, stream: false, verbose: false,
+        tools: [{ type: 'function', name: 'weather', description: 'The weather', parameters }], toolFunctions: { weather },
+      } as any);
+      await agent.chat('go');
+      expect(model.requests.at(-1)!.body.tools).toEqual([nested]);
+    }
+    expect(seen).toEqual(['Paris', 'Paris']);
+  });
+});

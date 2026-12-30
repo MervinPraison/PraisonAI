@@ -1,0 +1,27 @@
+{
+  // Checks the samples in examples/js and examples/typescript against the built package:
+  //
+  //   cd src/praisonai-ts && npm run build && npm run check:samples
+  //
+  // Not called tsconfig.json, since `tsx` and other runners would follow its `paths` to type files.
+  // The workflow "praisonai-ts tests" runs it. It only compiles them: most need a key,
+  // and some a server or a package of their own.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "node16",
+    "moduleResolution": "node16",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "typeRoots": ["../../src/praisonai-ts/node_modules/@types"],
+    "paths": {
+      "praisonai": ["../../src/praisonai-ts/dist/index.d.ts"],
+      "praisonai/*": ["../../src/praisonai-ts/dist/*"],
+      "ai": ["../../src/praisonai-ts/node_modules/ai"],
+      "@ai-sdk/openai": ["../../src/praisonai-ts/node_modules/@ai-sdk/openai"],
+      "zod": ["../../src/praisonai-ts/node_modules/zod"]
+    }
+  },
+  "include": ["./**/*.ts", "../typescript/**/*.ts"]
+}

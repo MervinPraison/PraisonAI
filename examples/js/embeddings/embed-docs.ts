@@ -6,7 +6,7 @@
  * Run: npx ts-node examples/js/embeddings/embed-docs.ts
  */
 
-import { embedMany, cosineSimilarity } from '../../../src/praisonai-ts/dist/llm/embeddings';
+import { embed, embedMany, cosineSimilarity } from 'praisonai';
 
 // Sample documents
 const documents = [
@@ -62,7 +62,7 @@ async function main() {
 
   // Step 2: Search function
   async function search(query: string, topK: number = 3): Promise<Array<{ doc: EmbeddedDocument; score: number }>> {
-    const { embedding: queryEmbedding } = await (await import('../../../src/praisonai-ts/dist/llm/embeddings')).embed(query);
+    const { embedding: queryEmbedding } = await embed(query);
     
     const results = embeddedDocs.map(doc => ({
       doc,

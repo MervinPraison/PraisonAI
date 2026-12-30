@@ -9,6 +9,7 @@
  * fails the step instead of the whole run.
  */
 
+import { isSchema } from '../../schema/to-json-schema';
 import type { Task } from '../types';
 
 /** Python `WorkflowContext`: what a handler is handed. */
@@ -25,6 +26,8 @@ export interface HandlerContext {
     task?: Task;
     /** Aborts when the run is cancelled. Pass it on to `fetch` and the like. */
     signal?: AbortSignal;
+    /** The handler had begun when a `durable` team was cut off, and runs again: it may have done some of its work. */
+    resumed?: true;
 }
 
 /** Python `StepResult`. */
@@ -53,9 +56,18 @@ function isStepResult(value: unknown): value is HandlerStepResult {
     return 'output' in v || 'variables' in v || 'stopWorkflow' in v || 'stop_workflow' in v;
 }
 
+/** Whether null is an answer that the schema of the task allows, and not the absence of one. */
+async function nullFits(task: Task): Promise<boolean> {
+    const schema = task.outputJson ?? task.outputPydantic;
+    if (!isSchema(schema)) return false;
+    const { checkValue } = await import('../../schema/check-answer');
+    return 'text' in await checkValue(schema, null, 'null', false);
+}
+
 /** What the handler gave as the text of the task's answer. A task with a schema reads it as JSON. */
-function textOf(value: unknown, task: Task): string | null {
-    if (value === undefined || value === null) return null;
+async function textOf(value: unknown, task: Task): Promise<string | null> {
+    if (value === undefined) return null;
+    if (value === null) return await nullFits(task) ? 'null' : null;
     if (typeof value !== 'object') return String(value);
     if ((task.outputJson ?? task.outputPydantic) != null) return JSON.stringify(value);
     const text = String(value);
@@ -80,7 +92,7 @@ export async function runTaskHandler(
             const step = returned;
             const result: HandlerResult = {
                 success: true,
-                output: textOf(step.output, task),
+                output: await textOf(step.output, task),
                 stop: Boolean(step.stopWorkflow ?? step.stop_workflow),
             };
             if (step.variables) result.variables = { ...step.variables };
@@ -88,10 +100,12 @@ export async function runTaskHandler(
         }
         return {
             success: true,
-            output: textOf(returned, task),
+            output: await textOf(returned, task),
             stop: false,
         };
     } catch (err) {
+        // A limit of the whole run was reached inside: that is not a failure of this one task.
+        if ((err as Error | null)?.name === 'BudgetExceededError') throw err;
         return {
             success: false,
             output: null,
