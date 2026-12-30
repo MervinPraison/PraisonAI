@@ -24,6 +24,8 @@ export interface OtlpDestination {
   resource?: Record<string, string | undefined>;
   /** Default: protobuf, which every OTLP backend takes except where its documentation says JSON. */
   format?: 'protobuf' | 'json';
+  /** Said beside a status of 404. */
+  notFound?: string;
   /** Most spans in a request. Default 512. */
   batchSize?: number;
   /** Longest wait before spans are sent, in milliseconds. Default 5000. */
@@ -117,7 +119,8 @@ export class OtlpExporter implements Tracer {
     return { traceId, spanId };
   }
 
-  private add(span: OtlpSpan): void {
+  /** Take in a span that has ended. */
+  add(span: OtlpSpan): void {
     if (this.waiting.length >= MAX_WAITING) return this.fail(1, 'too many spans were waiting to be sent');
     this.waiting.push({ span, chars: JSON.stringify(span).length });
     this.added++;
@@ -154,7 +157,7 @@ export class OtlpExporter implements Tracer {
   }
 
   private async deliver(spans: OtlpSpan[]): Promise<void> {
-    const { url, headers, resource, format } = this.destination;
+    const { url, headers, resource, format, notFound } = this.destination;
     try {
       const request = traceRequest({ ...resource, 'service.name': resource?.['service.name'] ?? 'praisonai' }, { name: 'praisonai' }, spans);
       const json = format === 'json';
@@ -174,7 +177,7 @@ export class OtlpExporter implements Tracer {
       }
       if (!response.ok) {
         await response.body?.cancel();
-        return this.fail(spans.length, `the server answered with status ${response.status}`);
+        return this.fail(spans.length, `the server answered with status ${response.status}${response.status === 404 && notFound ? `; ${notFound}` : ''}`);
       }
       const rejected = rejectedSpans(new Uint8Array(await response.arrayBuffer()), response.headers.get('content-type') ?? '');
       if (rejected > 0) this.fail(rejected, 'the server refused some spans');

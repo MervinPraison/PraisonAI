@@ -9,7 +9,7 @@
 
 import type { Span, Tracer } from '../../ai/telemetry';
 import type { TraceTarget } from '../tracer';
-import type { ProviderMetadata, SpanContext, SpanKind } from '../types';
+import type { AttributionContext, ProviderMetadata, SpanContext, SpanKind } from '../types';
 
 type Primitive = string | number | boolean;
 
@@ -101,15 +101,23 @@ function vendorModelAttributes({ model, promptTokens, completionTokens, totalTok
   };
 }
 
+/** The attribute names of one vendor, for what the shared names do not tell it. */
+export interface OwnNames {
+  /** What a span starts with. An `event` is a span that takes no time. */
+  span(kind: SpanKind | 'event', traceName: string, metadata?: Record<string, unknown>, attribution?: AttributionContext): Record<string, Primitive>;
+  values(values?: Record<string, unknown>): Record<string, Primitive>;
+  level(level: 'WARNING' | 'ERROR', message?: string): Record<string, Primitive>;
+}
+
 /** The first span of a trace has the caller's active span as its parent, so runs join the trace of a request. */
 export function openTelemetryTarget(
   tracer: Tracer,
   api: OtelApi | undefined,
   /** Also use the attribute names that trace vendors read. */
-  { forVendors = false } = {},
+  { forVendors = false, names }: { forVendors?: boolean; names?: OwnNames } = {},
 ): TraceTarget {
   return {
-    startTrace(_name, metadata, attribution) {
+    startTrace(traceName, metadata, attribution) {
       const trace = {};
       const spans = new Map<string, Span>();
       let count = 0;
@@ -127,6 +135,7 @@ export function openTelemetryTarget(
             ...(!parent && attribution?.sessionId ? { 'gen_ai.conversation.id': attribution.sessionId } : {}),
             ...(forVendors && !parent && attribution?.sessionId ? { 'session.id': attribution.sessionId } : {}),
             ...(forVendors && !parent && attribution?.userId ? { 'user.id': attribution.userId } : {}),
+            ...names?.span(kind, traceName, metadata, attribution),
           };
           const start = tracer.startSpan as (...args: unknown[]) => Span;
           const spanKind = kind === 'llm' ? 'CLIENT' : 'INTERNAL';
@@ -139,20 +148,30 @@ export function openTelemetryTarget(
           return {
             spanId,
             traceId: '',
-            addEvent: (event, values) => { span.addEvent(event, values && flat(values)); },
+            addEvent: (event, values) => {
+              if (!names) return void span.addEvent(event, values && flat(values));
+              const about = { ...names.span('event', traceName, metadata, attribution), ...names.values(values) };
+              start.call(tracer, event, { attributes: about, kind: 'internal', parent: span, trace }).end();
+            },
             setAttributes: ({ input, output, ...values }) => {
-              span.setAttributes(forVendors ? { ...flat(values), ...contentAttributes(kind, input, output) } : flat({ ...values, input, output }));
+              span.setAttributes(forVendors
+                ? { ...flat(values), ...names?.values(values), ...contentAttributes(kind, input, output) }
+                : flat({ ...values, input, output }));
             },
             setProviderMetadata: (values) => {
               span.setAttributes({ ...modelAttributes(values), ...(forVendors ? vendorModelAttributes(values) : {}) });
             },
-            recordError: (thrown) => { error = thrown; span.recordException(thrown); },
+            recordError: (thrown) => {
+              error = thrown;
+              span.recordException(thrown);
+              if (names) span.setAttributes(names.level('ERROR', thrown.message));
+            },
             end: (status) => {
               if (error) span.setAttribute('error.type', error.name);
               if (status === 'failed') {
                 span.setStatus({ code: api?.SpanStatusCode.ERROR ?? 'error', message: error?.message } as any);
               } else if (status === 'cancelled') {
-                span.setAttribute('praisonai.cancelled', true);
+                span.setAttributes({ 'praisonai.cancelled': true, ...names?.level('WARNING') });
               }
               span.end();
             },

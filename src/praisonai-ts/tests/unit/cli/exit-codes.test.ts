@@ -83,10 +83,10 @@ it('names the profiles there are, and goes on without an unknown one of the envi
   expect(await runCli('guardrail', 'help')).toMatchObject({ code: 0, err: expect.stringContaining('PRAISONAI_PROFILE names an unknown profile') });
 });
 
-it('observability list says which package has to be installed', async () => {
+it('observability list names no package that has to be installed', async () => {
   const { json } = await runCli('observability', 'list', '--json');
   const needed = json.data.providers.filter((tool: any) => tool.needsPackage).map((tool: any) => tool.name);
-  expect(needed).toEqual(['langfuse']);
+  expect(needed).toEqual([]);
 });
 
 it('llm validate ends with 1 when a check failed, also with --json', async () => {

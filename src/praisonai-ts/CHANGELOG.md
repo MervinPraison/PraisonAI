@@ -4,6 +4,12 @@ What changed in each release of the `praisonai` npm package.
 
 ## 1.15.0 (December 2026)
 
+- Langfuse gets the traces of agents again. They went through the `langfuse` package, which sends to a
+  route that Langfuse Cloud has removed. They are now sent by OpenTelemetry, and no package is needed.
+  A server of your own needs Langfuse 3.22.0 or later. Spans recorded by hand with
+  `createLangfuseObservability()` arrive too, and a refused batch is reported.
+- `context: true` uses the full context of current Claude and Gemini models, and the real one of the
+  smaller GPT-5 models. Long chats with these Claude and Gemini models send more tokens than before.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.

@@ -79,10 +79,6 @@ export async function createObservabilityAdapter(
       adapter = new ConsoleObservabilityAdapter({ verbose: config?.debug });
       break;
       
-    case 'langfuse':
-      adapter = await createLangfuseAdapter(config);
-      break;
-
     case 'langsmith':
       adapter = await createLangSmithAdapter(config);
       break;
@@ -122,6 +118,7 @@ export function clearAdapterCache(): void {
 type ExternalAdapterCtor = new (config?: ObservabilityToolConfig) => ObservabilityAdapter;
 
 const VENDOR_ADAPTER_LOADERS: Record<string, () => Promise<ExternalAdapterCtor>> = {
+  langfuse: async () => (await import('./external/langfuse')).LangfuseObservabilityAdapter,
   langwatch: async () => (await import('./external/langwatch')).LangWatchObservabilityAdapter,
   arize: async () => (await import('./external/arize')).ArizeObservabilityAdapter,
   axiom: async () => (await import('./external/axiom')).AxiomObservabilityAdapter,
@@ -135,19 +132,6 @@ const VENDOR_ADAPTER_LOADERS: Record<string, () => Promise<ExternalAdapterCtor>>
   traceloop: async () => (await import('./external/traceloop')).TraceloopObservabilityAdapter,
   weave: async () => (await import('./external/weave')).WeaveObservabilityAdapter,
 };
-
-async function createLangfuseAdapter(config?: ObservabilityToolConfig): Promise<ObservabilityAdapter> {
-  try {
-    const { LangfuseObservabilityAdapter } = await import('./external/langfuse');
-    return new LangfuseObservabilityAdapter(config);
-  } catch (error) {
-    // This only fires if the local module itself fails to load. Whether the
-    // optional `langfuse` SDK is installed is decided in initialize(), which
-    // is what makes the adapter report isEnabled true or false.
-    console.warn('[OBSERVABILITY] Failed to load the langfuse adapter module, falling back to the memory adapter (traces are not delivered).');
-    return new MemoryObservabilityAdapter();
-  }
-}
 
 async function createLangSmithAdapter(config?: ObservabilityToolConfig): Promise<ObservabilityAdapter> {
   try {
