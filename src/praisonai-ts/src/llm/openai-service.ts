@@ -446,6 +446,9 @@ export class OpenAIService {
                 else if (refusesToStream(error)) this.structuredOnlyWhole = true;
                 // Half of such an answer is of no use to anybody, so it is asked for again, as it would be without a stream.
                 else if (!stream || this.options.maxRetries === 0 || !brokeOff(error)) throw error;
+
+                // The stream may have reported enough usage to block this separate request.
+                this.options.beforeRequest?.();
             }
         }
 
