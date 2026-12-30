@@ -6,7 +6,7 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 435,
-    "rustFeatures": 732,
+    "rustFeatures": 733,
     "gapCount": 152,
     "parityPercentage": 65.1
   },
@@ -674,6 +674,7 @@
       "ImageAgent",
       "ImageAgentBuilder",
       "ImageConfig",
+      "ImageInput",
       "ImageResult",
       "InMemoryAdapter",
       "InMemorySessionStore",
@@ -1917,6 +1918,7 @@
       "llm": [
         "AnthropicProvider",
         "GeminiProvider",
+        "ImageInput",
         "LlmConfig",
         "LlmEvent",
         "LlmEventStream",

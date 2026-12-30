@@ -265,13 +265,15 @@ impl Controls {
     }
 
     /// Hooks may rewrite the messages; then they are fitted to the window, beside
-    /// the schema if one is sent through the API.
+    /// the schema if one is sent through the API. The last `turn` messages are
+    /// those of this run.
     pub(super) async fn check_request<'a>(
         &self,
         about: impl FnOnce() -> HookInput,
         messages: &'a [Message],
         tools: &[ToolDefinition],
         schema: Option<&OutputSchema>,
+        turn: usize,
     ) -> Result<Cow<'a, [Message]>> {
         let mut messages = Cow::Borrowed(messages);
         if self.has(HookEvent::BeforeLlm) {
@@ -288,7 +290,7 @@ impl Controls {
         if let Some(context) = &self.context {
             let schema = schema.map(|output| output.schema.to_string());
             let reserved = schema.as_deref().map_or(0, estimate_tokens_heuristic);
-            messages = Cow::Owned(context.fit_beside(reserved, &messages, tools)?);
+            messages = Cow::Owned(context.fit_beside(reserved, &messages, tools, turn)?);
         }
         Ok(messages)
     }
