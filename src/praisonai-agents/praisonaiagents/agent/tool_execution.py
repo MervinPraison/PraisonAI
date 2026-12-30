@@ -1127,7 +1127,7 @@ class ToolExecutionMixin:
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
         if event_type is not StreamEventType.TOOL_CALL_START:
             # Truncate result for stream event (keep it reasonable for UI display)
-            tool_call["result"] = str(result)[:500] if result else None
+            tool_call["result"] = str(result)[:500] if result is not None else None
         return StreamEvent(
             type=event_type,
             tool_call=tool_call,
@@ -2151,7 +2151,7 @@ class ToolExecutionMixin:
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result else None, _duration_ms)
+                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
