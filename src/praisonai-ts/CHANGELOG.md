@@ -35,7 +35,7 @@ What changed in each release of the `praisonai` npm package.
 - A Discord bot whose address for resuming does not answer tries the general address and that one in turn. It tried the
   same one again and again before, and stayed offline.
 - A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
-  connection has ended, so the bot waited 30 seconds each time.
+  connection has ended, so the bot waited 30 seconds each time. The gateway client tries again at once too.
 - These failures no longer end the program. They are logged, and the work goes on: a callback
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
@@ -185,7 +185,6 @@ What changed in each release of the `praisonai` npm package.
   when the gateway is healthy. `GATEWAY_AUTH_TOKEN` is sent to this machine only.
 - A second `praisonai-ts gateway start` on the same address names the process that has it. In a
   folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
-- The gateway client does so too.
 - `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
   changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
   conversations, and a running answer is finished by the agent that began it. The bot from
@@ -201,19 +200,16 @@ What changed in each release of the `praisonai` npm package.
   <path>` in `gateway.yaml`. Operators see a question again after a restart, marked `orphaned`, and their
   answer is recorded; the run that asked is gone, so it starts nothing. The file keeps every decision for seven
   days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. The first answer
-  counts, but a refusal always refuses. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
-  instead of the terminal.
+  counts, but a refusal always refuses, wherever it is given. A tool runs only after a yes at the gateway that
+  asked. A relative path starts at the directory of `gateway.yaml`. With `approval_store` in the file, `praisonai-ts
+  gateway start` asks the operators instead of the terminal. With a store `gateway.approvals.answer()` returns a
+  promise, so await it.
 - The gateway goes on with a turn that ended at an approval, for agents with `durable` and `onApproval: 'suspend'`.
   The client gets a final `response` with `outcome.status: 'suspended'`, and `GatewayClient.send()` throws an error
   that says so. The operators see the question until one of them answers, with an `approvalStore` also after a
   restart. Then the run goes on in its session, and the answer comes as a `response` with the same `request_id`
   (`onFrame` of the client). Not for webhooks and chat bots. A gateway that is started again goes on by itself with a
   turn that had its answers when the one before ended.
-- The gateway asks about arguments that JSON cannot hold, such as a `BigInt`; until now the call failed.
-  days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. A tool runs
-  only after a yes at the gateway that asked; a no counts wherever it is given. A relative path starts at the
-  directory of `gateway.yaml`. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
-  instead of the terminal. With a store `gateway.approvals.answer()` returns a promise, so await it.
 - The gateway asks about arguments with a `BigInt`, a `Map` or a `Set`; until now the call failed. Arguments that
   cannot be shown in full are refused.
 - Several people can write in one session of the gateway: `sessionVisibility: 'shared'`, and
@@ -274,6 +270,42 @@ What changed in each release of the `praisonai` npm package.
 - Conditions read `not contains`, `does not contain` and `not in`. They took the wrong way without a warning.
   `evaluateCondition()` from the main import reads `contains` and `in` too.
 - A second gateway on macOS no longer starts on a port that another one uses.
+- With `runtime: 'praisonai'`, `lastStopReason`, `returnOutcome` and the errors are the same as without a runtime.
+  An answer cut off at the token limit read as complete there.
+- When the caller of a JSON route leaves, the agent, team or flow stops. This holds for `AgentOS`,
+  `createRouteHandler()` and `createPagesHandler()`. Only the streaming routes did so before.
+- An error of a run has the `agentId` of the agent that failed and the `runId`. Both were `unknown` when the model failed.
+- A structured answer may have `null` for a field that may be left out. The field is left out then. Arguments of
+  tools could do so already.
+- A handoff works when it was made by the CommonJS build of the package and the agent by the ES module build, or
+  the other way round.
+- `import { Agent } from 'praisonai'` works on Cloudflare Workers with the flag `nodejs_compat`, and from
+  compatibility date 2026-09-01 without it. A flow may be a constant of the module. `praisonai/core` needs neither.
+- `RAG` answers with every provider that an `Agent` can use. It asked for an OpenAI key.
+- `GatewayClient` notices a connection that is gone without a close, and connects again. `send()` waited for ever.
+- A second `run()` of an `AgentLoop` answers its own prompt. It returned the answer to the first.
+- A key in a workflow file that nothing reads gives a warning, with the key that was meant: `actoin`, did you
+  mean `action`?
+- `getModel()` and `generateText()` send a plain model name to the provider that an `Agent` sends it to, and to your
+  own server when `OPENAI_BASE_URL` is set. For `llama3.2` at OpenAI, the error says to write `ollama/llama3.2`.
+- Claude through the AI SDK, also on Vertex, answers schemas with a `z.record()` or other parts that its API does not
+  take as a schema. They came back empty.
+- `seed` and `temperature` of a call count for its plan too.
+- `new EnhancedAgent({ stream: true })` streams, and its `tools` take an `Agent`.
+- `embedding.provider` of an `EmbeddingAgent` chooses the provider. It was ignored.
+- `loadTools(['tavily_search'])` gives the tool under that name.
+- `praisonai/core` and `praisonai/mobile` export the error classes, so `instanceof` works there.
+- `promptCaching: true` works for Claude on Bedrock.
+- Requests to an MCP server that find the token expired at the same time share one refresh. Each used up the refresh
+  token before, and some failed.
+- A tool definition without the wrapper `function: { ... }` is taken. One without a name gives an error that says so.
+- Two chats that save to one history file keep the lines of both.
+- The `signal` of a call also stops the requests that search the knowledge: the search query, the reranker and `RAG`.
+- An autonomous run is not finished when a guardrail or a reflection took the word out that said so.
+- `restoreSessionState()` of a team that starts to run meanwhile throws and changes nothing. It could restore a part.
+- On Node 18, `usage` and `maxBudget` of a run count handoffs and agents that are tools.
+- An answer of Claude or Gemini that is only an empty JSON string is an error, as an empty answer is.
+- A `handler` of a task may return `null` when its schema allows it.
 
 ### Behaviour changes in 1.15.0
 
