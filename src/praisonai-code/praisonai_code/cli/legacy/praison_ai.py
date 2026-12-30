@@ -1945,11 +1945,13 @@ class PraisonAI:
                 goal=step_action,
                 llm=workflow_llm,
                 tools=workflow_tools,
-                verbose=1 if workflow_verbose else 0
+                output="verbose" if workflow_verbose else None
             )
             
             try:
                 output = agent.chat(full_prompt)
+                if output is None and (error := getattr(agent, "_last_error", None)) is not None:
+                    raise error  # the model call failed: the next step has nothing to go on
                 results.append({"step": step_name, "status": "success", "output": output})
                 context = output  # Pass output to next step
                 print(f"[green]  ✓ Completed: {step_name}[/green]")
