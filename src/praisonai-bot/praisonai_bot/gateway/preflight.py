@@ -114,14 +114,21 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
     apply_probe_ca_bundle()
 
     from praisonai_bot.bots import Bot
-    from praisonai_bot.bots._channel_access import whatsapp_mode
+    from praisonai_bot.bots._channel_access import channel_platform, whatsapp_mode
     from praisonaiagents.bots import ProbeResult
 
+    def _resolve_all(value):
+        """``value`` with each nested reference filled in, as ``verify.hmac.secret``."""
+        value = resolve_env_token(value)
+        if isinstance(value, dict):
+            return {k: _resolve_all(v) for k, v in value.items()}
+        return [_resolve_all(v) for v in value] if isinstance(value, list) else value
+
     async def _probe_one(name: str, ch_cfg: dict):
-        platform = str(resolve_env_token(ch_cfg.get("platform", name)) or "").strip().lower()
+        platform = channel_platform(name, ch_cfg, resolve_env_token)
         token = resolve_env_token(ch_cfg.get("token", ""))
         extras = {
-            k: resolve_env_token(v)
+            k: _resolve_all(v)
             for k, v in ch_cfg.items()
             if k not in ("platform", "token")
         }
@@ -184,7 +191,7 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
     from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.approval.backends import CallbackBackend
     from praisonaiagents.bots.config import BotConfig
-    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.bots._channel_access import channel_access_kwargs, channel_platform
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
 
     cfg = load_composed_yaml(config_path) or {}
@@ -207,8 +214,7 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
 
     for channel_name in shell_channels:
         ch_cfg = dict(channels[channel_name] or {})
-        ch_cfg.setdefault("platform", channel_name)
-        platform = str(ch_cfg.get("platform") or channel_name).lower()
+        platform = ch_cfg["platform"] = channel_platform(channel_name, ch_cfg, resolve_env_token)
         bot_config = BotConfig(**channel_access_kwargs(ch_cfg))
 
         routing = ch_cfg.get("routing") or cfg.get("routing") or {}
@@ -276,7 +282,7 @@ async def run_turn_test(
     """
     from praisonaiagents import Agent
     from praisonaiagents.bots.config import BotConfig
-    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.bots._channel_access import channel_access_kwargs, channel_platform
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
     from praisonai_bot.bots._session import BotSessionManager
 
@@ -290,7 +296,6 @@ async def run_turn_test(
         return False, f"Channel '{channel_name}' not found in config"
 
     ch_cfg = dict(channels[channel_name] or {})
-    ch_cfg.setdefault("platform", channel_name)
 
     agents_cfg = cfg.get("agents") or {}
     routing = ch_cfg.get("routing") or cfg.get("routing") or {}
@@ -326,7 +331,7 @@ async def run_turn_test(
     agent = Agent(**agent_kwargs)
     bot_config = BotConfig()
     agent = apply_bot_smart_defaults(agent, bot_config)
-    platform = str(ch_cfg.get("platform") or channel_name).lower()
+    platform = channel_platform(channel_name, ch_cfg, resolve_env_token)
     if ch_cfg.get("allow_shell"):
         # The gateway's view of the channel, except that a default group policy does
         # not make this test turn wait for an approval.
