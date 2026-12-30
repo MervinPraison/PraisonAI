@@ -362,11 +362,12 @@ export function invokeTool(
     const tool = toolObjects.get(fn);
     const handoff = handoffTools.get(fn);
     const input = place ? await askBeforePlacing(name, tool, args, { agentName: host.agent.name, signal, toolCallId: callId }) : args;
+    const context = tool && contextOf(host, input, signal, callId, key);
     const run = handoff
       ? () => host.handOff(handoff, input, turn, signal)
-      : async () => (tool ? fn(input, contextOf(host, input, signal, callId, key)) : fn(input));
+      : async () => (tool ? fn(input, context) : fn(input));
     const here = key ? () => durableCalls.during!(key, run) : run;
-    const placed = place ? () => place.runTool(name, input, here, tool) : here;
+    const placed = place ? () => place.runTool(name, input, here, tool, context) : here;
     return config ? executeWithToolConfig(config, name, placed, (ms) => wait(ms, signal), signal) : placed();
   });
 }

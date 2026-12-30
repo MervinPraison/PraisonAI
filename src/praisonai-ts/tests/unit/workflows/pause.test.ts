@@ -623,7 +623,10 @@ steps:
       const [one, two] = ['one.yaml', 'two.yaml'].map((name) => path.join(folder, name));
       for (const name of [one, two]) fs.writeFileSync(name, 'steps:\n  - pause: { name: check }\n  - pause: { name: sure }\n');
       const run = async (name: string, ...more: string[]) => (await runCli('workflow', name, 'tea', '--cache', '--json', ...more)).json;
+      expect(JSON.stringify(await run(one, '--pause-id', 'x'))).toContain('--pause-id goes with --answer');
+      expect(fs.existsSync(path.join(folder, 'runs'))).toBe(false); // nothing ran
       const { id } = (await run(one)).data.paused;
+      expect(fs.existsSync(path.join(folder, 'runs'))).toBe(true);
       const next = await run(one, '--answer', 'null', '--pause-id', id);
       expect(next.data).toMatchObject({ results: { check: { status: 'completed', output: null } }, paused: { step: 'sure' } });
       expect(JSON.stringify(await run(one, '--answer', 'null', '--pause-id', id))).toContain('was answered already');

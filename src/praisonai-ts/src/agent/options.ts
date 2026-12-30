@@ -326,7 +326,10 @@ export interface AgentOptions {
   runtime?: boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig;
   /** Where the whole agent runs, model calls and tools included: a registered managed runtime, or its name. Default: here. */
   runOn?: string | ManagedBackendLike | Record<string, unknown>;
-  /** Where only the tools run: a registered place, or its name. Default: in this process. */
+  /**
+   * Where only the tools run: a registered place, or its name. The SDK's tools for commands, files and code work there;
+   * your own need a command for it. Default: in this process.
+   */
   toolsRunOn?: string | ToolPlaceLike | Record<string, unknown>;
   /** The managed runtime itself, as an object; `runOn` also takes a name. Default: none. */
   backend?: unknown;
