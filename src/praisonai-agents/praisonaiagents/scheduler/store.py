@@ -12,7 +12,7 @@ from praisonaiagents._logging import get_logger
 import os
 import threading
 import time
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .models import ScheduleJob, RunRecord
 from .due import is_due as _is_due, is_misfire as _is_misfire, lease_state as _lease_state, past_until as _past_until
@@ -88,7 +88,11 @@ class _ScheduleStoreQueries:
         self, job_id: str, owner_id: str, lease_until: Optional[float] = None
     ) -> None:
         with self._lock, self._file_lock():
-            self._reload_locked()
+            try:
+                self._reload_locked()
+            except OSError as e:
+                logger.warning("Lease of schedule job '%s' not released: %s", job_id, e)
+                return
             held = self._held_leases.get(job_id)
             if held is not None and held[0] == owner_id and (
                 lease_until is None or held[1] == lease_until
@@ -257,6 +261,9 @@ class FileScheduleStore(_ScheduleStoreQueries):
         self._max_history = max_history
         self._lock = threading.RLock()
         self._jobs: Dict[str, ScheduleJob] = {}
+        # Saved entries that are not valid jobs; written back unchanged.
+        self._unread_entries: List[Any] = []
+        self._load_error: Optional[str] = None  # last one logged by claim_due
         self._history: List[RunRecord] = []
         # Run records whose history write failed; merged into the next save.
         self._unsaved: List[RunRecord] = []
@@ -371,7 +378,15 @@ class FileScheduleStore(_ScheduleStoreQueries):
 
         with self._lock, self._file_lock():
             # Re-read from disk so we observe cross-process claims/leases.
-            self._reload_locked()
+            try:
+                self._reload_locked()
+            except OSError as e:
+                # This runs on every tick: claim nothing, and log it once.
+                if self._load_error != str(e):
+                    self._load_error = str(e)
+                    logger.error("No schedule runs until this is repaired: %s", e)
+                return []
+            self._load_error = None
             changed = False
             for job in list(self._jobs.values()):
                 if not job.enabled:
@@ -513,24 +528,48 @@ class FileScheduleStore(_ScheduleStoreQueries):
         """Re-read jobs from disk (caller must hold both thread + file lock).
 
         Ensures a claim decision is based on the latest cross-process state so
-        a job already claimed/leased by another process is observed.
+        a job already claimed/leased by another process is observed. Raises
+        ``OSError`` and keeps the jobs in memory if the file cannot be read, so
+        that no caller writes a file without the saved jobs.
         """
-        self._jobs = {}
-        self._load()
+        self._jobs, self._unread_entries = self._read_jobs()
 
     # ── persistence ──────────────────────────────────────────────────
 
     def _load(self) -> None:
+        try:
+            self._jobs, self._unread_entries = self._read_jobs()
+        except OSError as e:
+            logger.warning("Failed to load schedule store from %s: %s", self._path, e)
+
+    def _read_jobs(self) -> Tuple[Dict[str, ScheduleJob], List[Any]]:
+        """Read jobs.json: the jobs, and the entries that are not valid jobs."""
         if not os.path.exists(self._path):
-            return
+            return {}, []
         try:
             with open(self._path, "r") as f:
                 data = json.load(f)
-            for d in data:
-                job = ScheduleJob.from_dict(d)
-                self._jobs[job.id] = job
-        except Exception as e:
-            logger.warning("Failed to load schedule store from %s: %s", self._path, e)
+            if not isinstance(data, list):
+                raise ValueError("it does not hold a list of jobs")
+        except (OSError, ValueError) as e:
+            raise OSError(
+                f"Cannot read the saved schedules in {self._path}: {e}. The file was left "
+                "as it is. Repair it, or move it away to start without schedules."
+            ) from e
+        jobs: Dict[str, ScheduleJob] = {}
+        unread: List[Any] = []
+        for position, entry in enumerate(data, 1):
+            try:
+                job = ScheduleJob.from_dict(entry)
+            except Exception as e:
+                if entry not in self._unread_entries:  # log each one once
+                    logger.warning(
+                        "Entry %d in %s is not a valid schedule and is kept as it is: %s",
+                        position, self._path, e)
+                unread.append(entry)
+            else:
+                jobs[job.id] = job
+        return jobs, unread
 
     def _save(self) -> bool:
         """Persist jobs to disk.
@@ -540,7 +579,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         """
         try:
             os.makedirs(self._dir, exist_ok=True)
-            data = [j.to_dict() for j in self._jobs.values()]
+            data = [j.to_dict() for j in self._jobs.values()] + self._unread_entries
             atomic_write_json(self._path, data, indent=2)
             return True
         except Exception as e:

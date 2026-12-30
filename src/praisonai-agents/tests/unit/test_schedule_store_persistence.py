@@ -6,7 +6,9 @@ Regression tests for FileScheduleStore persistence (issue #5899).
   disk, and does not fire lifecycle hooks.
 """
 
+import json
 import os
+import time
 from unittest import mock
 
 import pytest
@@ -152,3 +154,73 @@ def test_mark_run_contains_store_write_error(tmp_path):
     s.add(job)
     with mock.patch("praisonaiagents.utils.atomic_io.os.replace", _fail_replace):
         ScheduleRunner(s).mark_run(job)  # must not raise
+
+
+# ── A file that is damaged or holds a bad entry ──────────────────────
+
+def _names(tmp_path):
+    return [e["name"] if isinstance(e, dict) else e
+            for e in json.loads((tmp_path / "jobs.json").read_text())]
+
+
+@pytest.mark.parametrize("damaged", ["[{", "", '{"jobs": []}'], ids=["cut", "empty", "no-list"])
+def test_a_damaged_file_is_never_overwritten(tmp_path, damaged):
+    s = FileScheduleStore(store_dir=str(tmp_path))
+    kept = _make_job("one")
+    s.add(kept)
+    path = tmp_path / "jobs.json"
+    path.write_text(damaged)
+
+    for store in (s, FileScheduleStore(store_dir=str(tmp_path))):
+        for change in (lambda: store.add(_make_job("two")), lambda: store.update(kept),
+                       lambda: store.remove(kept.id), lambda: store.remove_by_name("one")):
+            with pytest.raises(OSError, match="jobs.json"):
+                change()
+        assert store.claim_due(time.time() + 3600, "me") == []
+        store.complete(kept.id, "me")
+        assert path.read_text() == damaged
+    assert [j.name for j in s.list()] == ["one"]  # still known in memory
+
+
+def test_claiming_from_a_damaged_file_is_logged_once(tmp_path, caplog):
+    s = FileScheduleStore(store_dir=str(tmp_path))
+    s.add(_make_job())
+    path = tmp_path / "jobs.json"
+    good = path.read_text()
+    path.write_text(good[:-3])
+    later = time.time() + 3600
+    for _ in range(3):
+        assert s.claim_due(later, "me") == []
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+    path.write_text(good)
+    assert [j.name for j in s.claim_due(later, "me")] == ["job"]
+
+
+def test_one_bad_entry_costs_no_other_job_and_is_kept(tmp_path, caplog):
+    s = FileScheduleStore(store_dir=str(tmp_path))
+    s.add(_make_job("one"))
+    s.add(_make_job("two"))
+    path = tmp_path / "jobs.json"
+    data = json.loads(path.read_text())
+    data.insert(1, "oops")
+    path.write_text(json.dumps(data))
+
+    s.add(_make_job("three"))
+    assert [j.name for j in s.list()] == ["one", "two", "three"]
+    assert sorted(_names(tmp_path)) == ["one", "oops", "three", "two"]
+
+    assert s.remove_by_name("two")
+    assert sorted(_names(tmp_path)) == ["one", "oops", "three"]
+    assert len([r for r in caplog.records if "Entry 2" in r.getMessage()]) == 1
+
+
+def test_the_schedule_tool_reports_a_damaged_file(tmp_path, monkeypatch):
+    from praisonaiagents.tools import schedule_tools
+
+    s = FileScheduleStore(store_dir=str(tmp_path))
+    s.add(_make_job("one"))
+    (tmp_path / "jobs.json").write_text("[{")
+    monkeypatch.setattr(schedule_tools, "_get_store", lambda: s)
+    answer = schedule_tools.schedule_add(name="two", schedule="hourly", message="hi")
+    assert "Cannot read the saved schedules" in answer
