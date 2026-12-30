@@ -170,6 +170,7 @@ class ImageHandler(FlagHandler):
         if not available:
             return VisionResult(model=model, error=f"Error: {message}")
 
+        import praisonaiagents.agent  # noqa: F401  (installs the project .env policy)
         import litellm
 
         try:
