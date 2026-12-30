@@ -105,8 +105,13 @@ def _approve(
         if decision.approved is not True:
             return None
         names = {match_name(name): name for name in arguments}  # an edit may say ``Button`` or ``button=``
-        return {names.get(match_name(name), name): value
-                for name, value in approved_arguments(decision, arguments, tool_name).items()}
+        approved = {names.get(match_name(name), name): value
+                    for name, value in approved_arguments(decision, arguments, tool_name).items()}
+        unknown = sorted(str(name) for name in approved if name not in arguments)
+        if unknown:  # the approver wanted another action than the one that would run
+            logger.warning("The approver of %s set %s, which it does not have: not run", tool_name, unknown)
+            return None
+        return approved
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Computer Use approval registry check errored: %s", exc)
         return None
@@ -153,9 +158,10 @@ def computer_screenshot(path: str = "", return_image: bool = False) -> Union[str
         except ValueError as exc:
             return f"Action denied: {exc}"
         action = f"screenshot_save({path!r})"
-        args = _approve(action, tool_name="computer_screenshot", arguments={"path": path})
+        args = _approve(action, tool_name="computer_screenshot", arguments={"path": path, "return_image": return_image})
         if args is None:
             return f"Action denied: {action}"
+        return_image = args.get("return_image") is True
         if args.get("path") != path:
             path = args.get("path")  # without one, nothing is saved
             try:

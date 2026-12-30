@@ -69,6 +69,11 @@ def visible(value: Any) -> str:
     return text.replace("\n", "\n    ")
 
 
+def visible_name(value: Any) -> str:
+    """*value* on one line, so that a name cannot pass for another line of a prompt."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(value))
+
+
 def argument_lines(arguments: Optional[Dict[str, Any]], limit: Optional[int] = None) -> Tuple[str, bool]:
     """The arguments of a call, one below the other, and whether something was cut off.
 
@@ -79,7 +84,7 @@ def argument_lines(arguments: Optional[Dict[str, Any]], limit: Optional[int] = N
         text = visible(value)
         if limit and len(text) > limit:
             text, cut = f"{text[:limit]}... ({len(text) - limit:,} more characters)", True
-        lines.append(f"  {visible(key)}: {text}")
+        lines.append(f"  {visible_name(key)}: {text}")
     return "\n".join(lines), cut
 
 

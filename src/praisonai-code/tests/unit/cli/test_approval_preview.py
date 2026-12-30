@@ -166,3 +166,17 @@ def test_a_command_cannot_pass_for_an_option_of_the_prompt(tmp_path, monkeypatch
     InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
     options = [line[:5] for line in capsys.readouterr().out.splitlines() if line.startswith("  [")]
     assert options == ["  [a]", "  [A]", "  [T]", "  [d]", "  [D]"]
+
+
+@pytest.mark.parametrize("tool, arguments", [
+    ("write", {"content": "a\n  [d] Allow nothing\n", "path": "x\n  [d] y"}),
+    ("edit", {"diff": "a\n  [d] Allow nothing\n"}),
+])
+def test_what_a_file_tool_writes_cannot_either(tmp_path, monkeypatch, capsys, tool, arguments):
+    req = ApprovalRequest(tool_name=tool, arguments=arguments, risk_level="high", agent_name="a\n  [d] z")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
+    shown = capsys.readouterr().out
+    assert "Allow nothing" in shown
+    options = [line[:5] for line in shown.splitlines() if line.startswith("  [")]
+    assert options == ["  [a]", "  [A]", "  [T]", "  [d]", "  [D]"]

@@ -479,22 +479,23 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
+        from .utils import argument_lines, visible_name
+        tool_name = visible_name(request.tool_name)
         tool_info = Text.assemble(
             ("Function: ", "bold"),
-            f"{request.tool_name}\n",
+            f"{tool_name}\n",
             ("Risk Level: ", "bold"),
             (str(request.risk_level).upper(), risk_color),
             "\n",
         )
         if request.agent_name:
             tool_info.append("Agent: ", "bold")
-            tool_info.append(f"{request.agent_name}\n")
+            tool_info.append(f"{visible_name(request.agent_name)}\n")
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
         # +/- hunks) instead of a truncated argument dump. Fall back to the
         # argument summary when no diff is present (non-edit tools).
-        from .utils import argument_lines, visible
         diff, cut = (request.context or {}).get("diff"), True  # a diff leaves out options such as ``force``
         if diff:
             tool_info.append("Diff:\n", "bold")
@@ -516,7 +517,7 @@ class ConsoleBackend:
         ))
 
         suggested = _suggest_scope_pattern(request)
-        always_label = f"always ({visible(suggested)})" if suggested else "always"
+        always_label = f"always ({visible_name(suggested)})" if suggested else "always"
         source: dict = {}
         if self._ready_answers_only and not _stdin_is_terminal():
             from types import SimpleNamespace
@@ -524,7 +525,7 @@ class ConsoleBackend:
 
         try:
             console.print(Text.assemble(
-                (f"Allow {request.tool_name}?", risk_color),
+                (f"Allow {tool_name}?", risk_color),
                 f"  [o] once   [s] this session   [a] {always_label}   "
                 "[n] no   [d] deny & redirect" + ("   [v] view the whole call" if cut else ""),
             ))
