@@ -610,7 +610,7 @@ class YAMLWorkflowParser:
                 'instructions': instructions,
                 'backstory': backstory,
                 'llm': llm,
-                'tools': tools if tools else None,
+                'tools': tools if tools or config.get('tools') is not None else None,
             }
             if planning:
                 agent_kwargs['planning'] = planning

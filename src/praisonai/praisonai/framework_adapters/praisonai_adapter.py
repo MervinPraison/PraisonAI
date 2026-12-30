@@ -716,7 +716,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 'instructions': details.get('instructions'),
                 'llm': agent_llm,
                 'allow_delegation': details.get('allow_delegation', False),
-                'tools': agent_tool_list,
+                'tools': agent_tool_list if agent_tool_list or details.get('tools') is not None else None,
                 'toolsets': agent_toolsets,
                 'runtime': agent_runtime,
             }

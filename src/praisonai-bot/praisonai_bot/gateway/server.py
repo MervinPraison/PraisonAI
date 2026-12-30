@@ -11952,10 +11952,6 @@ class WebSocketGateway:
                 instructions = agent_def.get("system_prompt", "") or ""
 
             # Resolve tools from YAML config
-            # Track if tools key was explicitly set (even as empty list) vs omitted
-            tools_key_present = "tools" in agent_def
-            explicit_empty_tools = tools_key_present and not agent_def.get("tools")
-            
             agent_tools = []
             yaml_tool_names = agent_def.get("tools", [])
             if yaml_tool_names and (tool_resolver or mcp_servers_cfg):
@@ -12050,7 +12046,8 @@ class WebSocketGateway:
                 model=model_cfg,
                 memory=memory,
                 knowledge=knowledge,
-                tools=agent_tools if agent_tools else None,
+                # A tools key means what it lists, defaults are for an omitted one
+                tools=agent_tools if agent_tools or "tools" in agent_def else None,
                 reflection=reflection,
                 allow_delegation=allow_delegation,
                 role=role,
@@ -12073,7 +12070,7 @@ class WebSocketGateway:
                 agent._yaml_tool_choice = tool_choice
             
             # Store explicit empty tools flag to prevent smart defaults injection
-            if explicit_empty_tools:
+            if "tools" in agent_def and not agent_tools:
                 agent._explicit_empty_tools = True
 
             self.register_agent(agent, agent_id=agent_id)

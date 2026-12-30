@@ -145,6 +145,8 @@ def _config(obj: Any) -> Dict[str, Any]:
             t if isinstance(t, str) else str(getattr(t, "name", None) or getattr(t, "__name__", type(t).__name__))
             for t in tools
         )
+    if getattr(obj, "_no_tools", False) is True:  # an empty list was given: not even default tools
+        config["no_tools"] = True
     return config
 
 
