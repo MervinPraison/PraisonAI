@@ -1231,6 +1231,19 @@ def test_an_ask_rule_counts_for_an_edit_in_every_command(built, files, monkeypat
     assert note.read_text() == "hello"
 
 
+@pytest.mark.parametrize("rules, changed", [
+    ('"edit:a.txt": allow\n  "*": ask', True), ('"edit:b.txt": allow\n  "*": ask', False),
+    ('"edit:a.txt": ask\n  "*": allow', False), ('"apply_patch": ask\n  "edit:*": allow', False)])
+def test_a_rule_on_the_file_of_a_patch_comes_before_a_catch_all(built, files, monkeypatch, rules, changed):
+    (files / "home/.praisonai/config.yaml").write_text(f"permissions:\n  {rules}\n")
+    note = files / "work/a.txt"
+    note.write_text("hello\n")
+    _invoke(monkeypatch, ["run", "go"])
+    patch = "*** Begin Patch\n*** Update File: a.txt\n@@\nhello\n===\nbye\n*** End Patch"
+    out = built[0].execute_tool("apply_patch", {"patch": patch})
+    assert (note.read_text() == "bye\n") is changed, out
+
+
 def test_an_edit_in_run_still_needs_no_answer_without_a_rule(built, files, monkeypatch):
     note = files / "work" / "a.txt"
     note.write_text("hello")

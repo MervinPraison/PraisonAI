@@ -1789,6 +1789,8 @@ class PermissionManager:
         from ..approval.utils import target_prefixes
 
         kinds = target_prefixes(tool_name) if by_args else ()
+        if by_args and tool_name == "apply_patch":
+            kinds = ("edit:", "write:", "delete:", "move:")
         allow = PermissionAction.ALLOW
         for rules in () if self._rules_unavailable else (self._user_rules, self._rules):
             # Only such a pattern can match both names, and these checks are cheap.
@@ -1984,7 +1986,8 @@ class PermissionManager:
 
         agent = agent_name or self.agent_name
         by_args = bool(call_target) and call_target.startswith(target_prefixes(tool_name) or "\0")
-        aside = self._defaults(tool_name, agent, by_args)
+        # The files that a patch names are its arguments, so a rule on them comes first too.
+        aside = self._defaults(tool_name, agent, by_args or tool_name == "apply_patch" and bool(also))
         best = self._name_action(tool_name, agent_name, aside, consume)
         judged = [*([call_target] if by_args and not call_target.startswith("read:") else []), *also]
         if best in (None, PermissionAction.ALLOW) and judged and any(
