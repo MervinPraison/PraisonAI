@@ -300,5 +300,169 @@ class TestWebSocketPerformance:
         assert callable(calculate_backoff)
 
 
+@pytest.fixture
+def ws_server():
+    """A real local MCP-over-WebSocket server; yields (url, handshake headers)."""
+    import json
+    import threading
+    from websockets.sync.server import serve
+
+    seen = []
+
+    def handler(ws):
+        for raw in ws:
+            msg = json.loads(raw)
+            if "id" not in msg:
+                continue
+            if msg["method"] == "initialize":
+                result = {
+                    "protocolVersion": msg["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test", "version": "1"},
+                }
+            elif msg["method"] == "tools/list":
+                result = {"tools": [{"name": "echo", "inputSchema": {
+                    "type": "object", "properties": {"text": {"type": "string"}}}}]}
+            else:
+                text = msg["params"]["arguments"]["text"]
+                if text == "bye":
+                    ws.close()  # normal closure with the call still pending
+                    return
+                result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
+            ws.send('{"jsonrpc": "2.0"}')  # invalid frames; the client must skip them
+            ws.send('null')
+            ws.send('{"error": "bad"}')
+            ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+
+    # recorded before the handshake response, so the client cannot outrun it
+    def record(conn, request):
+        seen.append(request.headers)
+
+    with serve(handler, "127.0.0.1", 0, subprotocols=["mcp"], process_request=record) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", seen
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+class TestWebSocketLiveConnection:
+    """Round trips against a local server, using the installed websockets."""
+
+    async def test_transport_sends_session_header(self, ws_server):
+        from praisonaiagents.mcp.mcp_websocket import WebSocketTransport
+
+        url, seen = ws_server
+        transport = WebSocketTransport(url, session_id="abc", max_retries=0)
+        await transport.connect()
+        await transport.close()
+
+        assert seen[0]["Mcp-Session-Id"] == "abc"
+
+    def test_mcp_lists_and_calls_tools(self, ws_server, caplog):
+        pytest.importorskip("mcp")
+        from praisonaiagents import MCP
+        from praisonaiagents.mcp.mcp_websocket import logger
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=10)
+        # set after construction, which resets the logger level
+        caplog.set_level("DEBUG", logger=logger.name)
+        try:
+            tools = list(mcp)
+            assert [t.__name__ for t in tools] == ["echo"]
+            assert "echo: hi" in str(tools[0](text="hi"))
+        finally:
+            mcp.shutdown()
+        assert "session context exit failed" not in caplog.text
+
+    def test_server_close_fails_calls_without_waiting_for_timeout(self, ws_server):
+        pytest.importorskip("mcp")
+        import time
+        from praisonaiagents import MCP
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=20)
+        try:
+            tool = list(mcp)[0]
+            start = time.monotonic()
+            pending = str(tool(text="bye"))
+            later = str(tool(text="hi"))
+            assert time.monotonic() - start < 10
+            assert "rror" in pending and "rror" in later
+        finally:
+            mcp.shutdown()
+
+    def test_dropped_mcp_is_collected_and_disconnects(self, ws_server):
+        pytest.importorskip("mcp")
+        import gc
+        import time
+        import weakref
+
+        from praisonaiagents import MCP
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=10)
+        transport = mcp.websocket_client.transport
+        ref = weakref.ref(mcp)
+        del mcp
+
+        # the finalizer closes on the client's loop, so give it a moment
+        deadline = time.monotonic() + 5
+        while (ref() is not None or transport._ws is not None) and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.05)
+
+        assert ref() is None
+        assert transport._ws is None
+
+    async def test_failed_write_ends_the_read_stream(self):
+        pytest.importorskip("mcp")
+        import asyncio
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from mcp.types import JSONRPCMessage
+        from praisonaiagents.mcp.mcp_websocket import WebSocketMCPClient
+
+        class BrokenTransport:
+            _closed = False
+
+            async def receive(self):
+                await asyncio.Event().wait()
+
+            async def send(self, message):
+                raise OSError("broken pipe")
+
+        client = object.__new__(WebSocketMCPClient)
+        client.transport = BrokenTransport()
+        read_stream, write_stream = client._create_streams()
+        ping = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        try:
+            await write_stream.send(SessionMessage(ping))
+            with anyio.fail_after(2):
+                with pytest.raises(anyio.EndOfStream):
+                    await read_stream.receive()
+        finally:
+            client._cancel_pumps()
+
+    async def test_cancelled_enter_stops_the_owner_task(self):
+        import asyncio
+        import contextlib
+        from praisonaiagents.mcp.mcp_websocket import _OwnedContext
+
+        @contextlib.asynccontextmanager
+        async def never_enters():
+            await asyncio.Event().wait()
+            yield
+
+        context = _OwnedContext(never_enters())
+        entering = asyncio.create_task(context.__aenter__())
+        await asyncio.sleep(0.01)
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        assert context._task.done()
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
