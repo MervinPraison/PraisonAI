@@ -134,8 +134,13 @@ def _provider_for_model(model: str) -> Optional[str]:
     return None
 
 
-def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
+def explain_default_model(
+    explicit: Optional[str] = None, *, use_recent: bool = True
+) -> Tuple[str, str]:
     """Return ``(model, source)`` for the model a run will actually dispatch.
+
+    ``praisonai run`` passes ``use_recent=False``: a script must not change its
+    model because someone chose another one in ``praisonai chat``.
 
     Side-effect free (no persistence, no notice) so it can back introspection
     such as ``praisonai config provenance``. ``source`` is one of
@@ -147,7 +152,7 @@ def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
     if explicit:
         return explicit, "explicit"
 
-    recent = get_recent_model()
+    recent = get_recent_model() if use_recent else None
     if recent:
         return recent, f"state:{_model_state_path()}"
 

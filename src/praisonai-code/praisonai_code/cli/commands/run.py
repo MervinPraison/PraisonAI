@@ -2251,6 +2251,14 @@ def run_main(
         )
         if not (agent and model is None and custom_agent_model):
             model = resolved_model
+        if model is None and not (agent or command or is_yaml_target):
+            # The same function answers --dry-run. A name without a provider is
+            # the SDK's own default: leave it to the agent, so its route stays.
+            from ..configuration.model_resolver import explain_default_model
+
+            default_model, _source = explain_default_model(use_recent=False)
+            if "/" in default_model:
+                model = default_model
         # A YAML file is a workflow target only when no named custom agent or
         # command is selected. In the latter cases the file is merely the
         # prompt/argument source and the named definition still needs its own

@@ -406,6 +406,9 @@ def _rank_score(model: "ModelInfo") -> tuple:
         model.max_context or 0,
         1 if model.supports_reasoning else 0,
         1 if model.supports_vision else 0,
+        # Ties: the newest version, then the id. Without this the order of a set decides.
+        tuple(int(number) for number in re.findall(r"\d+", mid)),
+        mid,
     )
 
 
