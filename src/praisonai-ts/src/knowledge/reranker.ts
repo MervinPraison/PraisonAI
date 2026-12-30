@@ -84,10 +84,10 @@ export class CohereReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     if (!this.apiKey) {
       throw new Error('Cohere API key required for reranking');
     }
-    if (noneWanted(config)) return [];
 
     const response = await fetch('https://api.cohere.ai/v1/rerank', {
       method: 'POST',

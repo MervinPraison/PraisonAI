@@ -44,6 +44,25 @@ describe.each(rerankers)('%s', (_name, make) => {
   });
 });
 
+it.each([0, -1])('calls no provider when topK is %s', async (topK) => {
+  const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'));
+  const embedFn = jest.fn(async () => []);
+  const generateFn = jest.fn(async () => '0');
+  const savedKey = process.env.COHERE_API_KEY;
+  delete process.env.COHERE_API_KEY;
+  try {
+    expect(await new CohereReranker().rerank('query', documents, { topK })).toEqual([]);
+  } finally {
+    if (savedKey === undefined) delete process.env.COHERE_API_KEY;
+    else process.env.COHERE_API_KEY = savedKey;
+  }
+  expect(await new CrossEncoderReranker({ embedFn }).rerank('query', documents, { topK })).toEqual([]);
+  expect(await new LLMReranker({ generateFn }).rerank('query', documents, { topK })).toEqual([]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(embedFn).not.toHaveBeenCalled();
+  expect(generateFn).not.toHaveBeenCalled();
+});
+
 it('ranks by the words without embeddings', async () => {
   const found = await new CrossEncoderReranker().rerank('three', documents);
   expect(found.map(({ id, originalRank, newRank }) => [id, originalRank, newRank])).toEqual([['id-2', 2, 0], ['id-0', 0, 1], ['id-1', 1, 2], ['id-3', 3, 3]]);
