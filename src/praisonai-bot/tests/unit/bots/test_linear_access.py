@@ -106,3 +106,23 @@ def test_bot_start_applies_the_access_settings(settings, admitted, tmp_path, mon
     bot = started[0]
     bot = bot._build_adapter() if hasattr(bot, "_build_adapter") else bot
     assert bot._is_admitted("u1", ISSUE) is admitted
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_the_hooks_see_a_comment_before_it_is_posted(monkeypatch, cancel):
+    bot, posted, sent = LinearBot(token="t", agent=object(), config=BotConfig(token="t")), [], []
+
+    async def chat(*_args, **_kwargs):
+        return "answer"
+
+    async def post(issue_id, comment, session_id=None):
+        posted.append((issue_id, comment))
+
+    bot._session_mgr.chat, bot._send_comment = chat, post
+    monkeypatch.setattr(bot, "fire_message_sending", lambda _channel, content, *_a, **_kw: {
+        "content": f"checked {content}", "cancel": cancel})
+    monkeypatch.setattr(bot, "fire_message_sent", lambda _channel, content, *_a, **_kw: sent.append(content))
+    body = {"action": "create", "data": {"id": "s1", "issue": ISSUE, "creatorId": "u1"}}
+    asyncio.run(bot._process_webhook("AgentSession", body))
+    assert posted == ([] if cancel else [("issue-1", "checked answer")])
+    assert sent == ([] if cancel else ["checked answer"])

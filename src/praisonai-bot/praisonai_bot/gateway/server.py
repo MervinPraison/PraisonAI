@@ -13821,18 +13821,20 @@ class WebSocketGateway:
                     return
                 draft_failed = False
                 send_text = True
+                send_result = await bot.afire_message_sending(
+                    str(chat_id), str(response), reply_to=str(update.message.message_id)
+                )
+                if send_result["cancel"]:
+                    unanswered.pop(id(update), None)
+                    if streamer is not None:
+                        await streamer.abort()
+                    if ack_ctx:
+                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                    return
+                response = send_result["content"]
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
-                    send_result = await bot.afire_message_sending(
-                        str(chat_id), str(response), reply_to=str(update.message.message_id)
-                    )
-                    if send_result["cancel"]:
-                        await streamer.abort()
-                        if ack_ctx:
-                            await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
-                        return
-                    response = send_result["content"]
                     text = split_media_from_output(response)["text"]
                     if text:
                         draft_failed = not await streamer.finalize(text)
@@ -13863,8 +13865,7 @@ class WebSocketGateway:
                         await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     return
                 unanswered.pop(id(update), None)
-                if streamer is not None:
-                    await bot.afire_message_sent(str(chat_id), response)
+                await bot.afire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
