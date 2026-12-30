@@ -1,0 +1,87 @@
+"""``on_tool_confirmation`` of the local managed agent."""
+
+import asyncio
+
+import pytest
+
+from praisonai.integrations.managed_local import LocalManagedAgent, LocalManagedConfig
+
+NOTE = {
+    "type": "custom", "name": "note", "description": "Keep a note.",
+    "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+}
+
+
+def _managed(confirm, ran, **kwargs):
+    return LocalManagedAgent(
+        config={"tools": [NOTE], "name": "helper"},
+        on_custom_tool=lambda name, args: ran.append((name, args)) or "saved",
+        **({"on_tool_confirmation": confirm} if confirm else {}), **kwargs)
+
+
+def _async(function):
+    async def confirm(info):
+        await asyncio.sleep(0)
+        return function(info)
+    return confirm
+
+
+def _fail(info):
+    raise RuntimeError("no answer")
+
+
+def _sync_call(agent):
+    return agent.execute_tool("note", {"text": "hi"}, tool_call_id="call_1")
+
+
+def _async_call(agent):
+    return asyncio.run(agent.execute_tool_async("note", {"text": "hi"}, tool_call_id="call_1"))
+
+
+@pytest.mark.parametrize("call", [_sync_call, _async_call])
+@pytest.mark.parametrize("wrap", [lambda f: f, _async], ids=["plain", "async"])
+@pytest.mark.parametrize("answer", [lambda info: False, lambda info: None, _fail], ids=["no", "none", "error"])
+def test_the_tool_does_not_run_without_a_yes(call, wrap, answer):
+    ran = []
+    result = call(_managed(wrap(answer), ran)._ensure_agent())
+    assert ran == []
+    assert "denied by on_tool_confirmation" in str(result)
+
+
+@pytest.mark.parametrize("call", [_sync_call, _async_call])
+@pytest.mark.parametrize("wrap", [lambda f: f, _async], ids=["plain", "async"])
+def test_a_yes_runs_the_tool_and_the_callback_sees_the_call(call, wrap):
+    ran, asked = [], []
+    result = call(_managed(wrap(lambda info: asked.append(info) or True), ran)._ensure_agent())
+    assert "saved" in str(result)
+    assert ran == [("note", {"text": "hi"})]
+    assert asked == [{"name": "note", "input": {"text": "hi"}, "tool_use_id": "call_1"}]
+
+
+def test_an_async_callback_runs_on_the_loop_of_the_caller():
+    loops = []
+
+    async def confirm(info):
+        loops.append(asyncio.get_running_loop())
+        return True
+
+    async def main():
+        await _managed(confirm, [])._ensure_agent().execute_tool_async("note", {"text": "hi"})
+        return asyncio.get_running_loop()
+
+    assert loops == [asyncio.run(main())]
+
+
+def test_a_built_in_tool_asks_too(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_text("content of a")
+    managed = LocalManagedAgent(config=LocalManagedConfig(tools=["read_file"], on_tool_confirmation=lambda info: False))
+    result = managed._ensure_agent().execute_tool("read_file", {"filepath": "a.txt"})
+    assert "denied by on_tool_confirmation" in str(result)
+
+
+def test_without_a_callback_tools_run_as_before():
+    ran = []
+    agent = _managed(None, ran)._ensure_agent()
+    assert "saved" in str(_sync_call(agent))
+    assert len(ran) == 1

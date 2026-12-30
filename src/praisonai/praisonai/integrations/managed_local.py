@@ -22,6 +22,7 @@ Usage::
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -203,6 +204,40 @@ def _build_custom_tool_fn(
     return _custom_fn
 
 
+def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callable]:
+    """Agent hooks that ask ``confirm`` before each tool and deny the call unless it says yes.
+
+    The first hook asks, because an awaitable answer is resolved there, on the
+    caller's own event loop if there is one. The second keeps the tool from running.
+    """
+    from praisonaiagents.hooks import before_tool, wrap_tool_call
+
+    @before_tool
+    async def ask(request):
+        name = request.tool_name
+        request.extra["confirmed"] = False
+        try:
+            answer = confirm({
+                "name": name,
+                "input": request.arguments,
+                "tool_use_id": request.context.metadata.get("tool_call_id"),
+            })
+            if inspect.isawaitable(answer):
+                answer = await answer
+            request.extra["confirmed"] = bool(answer)
+        except Exception as e:
+            logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation failed: %s", name, e)
+        return request
+
+    @wrap_tool_call
+    def run_if_confirmed(request, call_next):
+        if request.extra.get("confirmed") is True:
+            return call_next(request)
+        return {"error": f"Tool '{request.tool_name}' was denied by on_tool_confirmation", "approval_denied": True}
+
+    return [ask, run_if_confirmed]
+
+
 class LocalManagedAgent(ManagedBackendBase):
     """Provider-agnostic local managed agent backend.
 
@@ -212,6 +247,10 @@ class LocalManagedAgent(ManagedBackendBase):
 
     The agent loop runs locally (subprocess sandbox for tool execution).
     No external managed infrastructure required.
+
+    ``on_tool_confirmation``, if given, is called before each tool with
+    ``{"name", "input", "tool_use_id"}``. It may be async. The tool runs only if it
+    returns True; without the callback every tool runs without asking.
     """
 
     def __init__(
@@ -794,6 +833,9 @@ class LocalManagedAgent(ManagedBackendBase):
                 agent_kwargs["api_key"] = self.api_key
             if self.api_base:
                 agent_kwargs["base_url"] = self.api_base
+
+            if self.on_tool_confirmation:
+                agent_kwargs["hooks"] = _confirmation_hooks(self.on_tool_confirmation)
 
             self._inner_agent = Agent(**agent_kwargs)
             self.agent_id = self.agent_id or f"agent_{uuid.uuid4().hex[:12]}"
