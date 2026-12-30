@@ -26,8 +26,11 @@ from importlib import util
 logger = logging.getLogger(__name__)
 
 
-def _check_tavily_available() -> tuple[bool, Optional[str]]:
+def _check_tavily_available(api_key: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Check if Tavily is available and API key is set.
+    
+    Args:
+        api_key: A key given directly; when empty, TAVILY_API_KEY must be set.
     
     Returns:
         Tuple of (is_available, error_message)
@@ -37,8 +40,7 @@ def _check_tavily_available() -> tuple[bool, Optional[str]]:
         return False, "Tavily package is not installed. Please install it using: pip install tavily-python"
     
     # Check if API key is set
-    api_key = os.environ.get("TAVILY_API_KEY")
-    if not api_key:
+    if not (api_key or os.environ.get("TAVILY_API_KEY")):
         return False, "TAVILY_API_KEY environment variable is not set. Please set it to use Tavily tools."
     
     return True, None
@@ -76,8 +78,13 @@ class TavilyTools:
     
     def _get_client(self):
         """Get or create synchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._client is None:
-            is_available, error = _check_tavily_available()
+            is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:
                 return None, error
             
@@ -90,8 +97,13 @@ class TavilyTools:
     
     def _get_async_client(self):
         """Get or create asynchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._async_client is None:
-            is_available, error = _check_tavily_available()
+            is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:
                 return None, error
             

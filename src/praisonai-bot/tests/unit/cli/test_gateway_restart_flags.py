@@ -323,6 +323,9 @@ def _start_and_restart(tmp_path, monkeypatch, with_config, *flags):
 @pytest.mark.parametrize("with_config", [True, False])
 def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_config):
     """``--tunnel`` is applied in both start modes, and ``restart`` repeats it (#8519)."""
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/opt/{name}")
     saved, started = _start_and_restart(tmp_path, monkeypatch, with_config, "--tunnel", "ngrok")
     assert saved["tunnel"] == "ngrok"
     assert [gateway._tunnel_override for gateway in started] == ["ngrok", "ngrok"]

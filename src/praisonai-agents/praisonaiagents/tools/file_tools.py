@@ -222,6 +222,7 @@ class FileTools:
         """
         safe_path = None
         try:
+            self._require_workspace_access(write=False)
             # Validate path to prevent traversal attacks
             safe_path = self._validate_path(filepath)
             # Serialise with concurrent writers on this path so the read does
@@ -384,6 +385,7 @@ class FileTools:
             List[Dict]: List of file information dictionaries
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate directory path
             safe_dir = self._validate_path(directory)
             path = Path(safe_dir)
@@ -431,6 +433,7 @@ class FileTools:
             Dict: File information including size, dates, etc.
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate file path
             safe_path = self._validate_path(filepath)
             path = Path(safe_path)
@@ -597,11 +600,15 @@ class FileTools:
             dest_dir = os.path.dirname(safe_path) or "."
             os.makedirs(dest_dir, exist_ok=True)
 
-            # Download into a temp file next to the destination and only
-            # replace the destination on success, so a failed or oversized
-            # download never clobbers an existing file.
+            # Download into a private (0600) temp file next to the destination
+            # and only replace the destination on success, so a failed or
+            # oversized download never clobbers an existing file and partial
+            # data is never readable by other users. Short fixed-length name so
+            # long destination names don't hit the filename length limit.
             import tempfile
-            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".part")
+            from ..utils.atomic_io import set_replacement_mode
+            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-", suffix=".part")
+            mode = None
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -619,11 +626,16 @@ class FileTools:
                         if progress_callback and total_size:
                             progress_callback(downloaded, total_size)
 
+                    if downloaded <= max_bytes:
+                        mode = set_replacement_mode(f, safe_path)
+
                 if downloaded > max_bytes:
                     return {
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
+                if mode is not None:
+                    os.chmod(tmp_path, mode)
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):

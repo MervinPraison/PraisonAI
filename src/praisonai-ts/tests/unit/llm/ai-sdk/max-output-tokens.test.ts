@@ -76,8 +76,8 @@ describe('AISDKBackend sends the output-token cap as maxOutputTokens', () => {
   });
 
   it('generateObject: the safe default cap and a caller override', async () => {
-    await backend().generateObject({ messages, schema: {} } as any);
-    await backend().generateObject({ messages, schema: {}, maxTokens: 64 } as any);
+    await backend().generateObject({ messages, schema: { type: 'object', properties: { ok: { type: 'boolean' } } } } as any);
+    await backend().generateObject({ messages, schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, maxTokens: 64 } as any);
     expect(calls.generateObject[0].maxOutputTokens).toBe(SAFE_DEFAULTS.maxOutputTokens);
     expect(calls.generateObject[1].maxOutputTokens).toBe(64);
   });

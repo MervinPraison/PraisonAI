@@ -319,6 +319,15 @@ const MODEL_LIMITS: &[(&str, usize, usize)] = &[
     ("o3", 200_000, 32_768),
     ("o4", 200_000, 32_768),
     ("claude-", 200_000, 8_192),
+    ("claude-opus-4-6", 1_000_000, 32_768),
+    ("claude-opus-4-7", 1_000_000, 32_768),
+    ("claude-opus-4-8", 1_000_000, 32_768),
+    ("claude-opus-5", 1_000_000, 32_768),
+    ("claude-sonnet-4-6", 1_000_000, 32_768),
+    ("claude-sonnet-5", 1_000_000, 32_768),
+    ("claude-haiku-5", 1_000_000, 32_768),
+    ("claude-fable-5", 1_000_000, 32_768),
+    ("claude-mythos-5", 1_000_000, 32_768),
     ("claude-3-", 200_000, 4_096),
     ("claude-2", 100_000, 4_096),
     ("claude-instant", 100_000, 4_096),
@@ -519,6 +528,12 @@ impl OptimizerStrategy {
     /// results. If that alone is over the budget, the error is a
     /// [`LlmErrorKind::ContextLength`] failure.
     pub fn fit(self, messages: &[Message], budget: usize) -> Result<Vec<Message>> {
+        self.fit_turn(messages, budget, 0)
+    }
+
+    /// [`fit`](Self::fit) that also keeps the first of the last `turn` messages:
+    /// the question of this run, which a request to answer again follows.
+    fn fit_turn(self, messages: &[Message], budget: usize, turn: usize) -> Result<Vec<Message>> {
         let mut messages = drop_incomplete_tool_turns(messages);
         let total: usize = messages.iter().map(estimate_message_tokens).sum();
         if total <= budget {
@@ -544,7 +559,7 @@ impl OptimizerStrategy {
             Self::SlidingWindow => (total, true),
             Self::Smart => (prune_tool_outputs(&mut messages, total, budget), true),
         };
-        drop_oldest(&messages, total, budget, whole_turns)
+        drop_oldest(&messages, total, budget, whole_turns, turn)
     }
 }
 
@@ -584,14 +599,19 @@ fn drop_oldest(
     mut total: usize,
     budget: usize,
     whole_turns: bool,
+    turn: usize,
 ) -> Result<Vec<Message>> {
     let groups = message_groups(messages);
     let newest_user = groups.iter().rposition(|g| g[0].role == Role::User);
     let mut kept = Vec::with_capacity(messages.len());
     let mut in_dropped_turn = false;
+    let mut left = messages.len();
     for (i, group) in groups.iter().enumerate() {
-        let protected =
-            group[0].role == Role::System || Some(i) == newest_user || i + 1 == groups.len();
+        let protected = group[0].role == Role::System
+            || Some(i) == newest_user
+            || i + 1 == groups.len()
+            || left == turn;
+        left -= group.len();
         if group[0].role == Role::User || newest_user.is_some_and(|n| i > n) {
             in_dropped_turn = false;
         }
@@ -710,16 +730,18 @@ impl ContextManager {
     ///
     /// See [`OptimizerStrategy::fit`] for what is kept.
     pub fn fit(&self, messages: &[Message], tools: &[ToolDefinition]) -> Result<Vec<Message>> {
-        self.fit_beside(0, messages, tools)
+        self.fit_beside(0, messages, tools, 0)
     }
 
     /// [`fit`](Self::fit), with `reserved` tokens for what is sent beside
-    /// messages and tools.
+    /// messages and tools. The last `turn` messages are those of this run, and
+    /// the first of them is kept.
     pub(crate) fn fit_beside(
         &self,
         reserved: usize,
         messages: &[Message],
         tools: &[ToolDefinition],
+        turn: usize,
     ) -> Result<Vec<Message>> {
         self.config.validate()?;
         let schemas = tools
@@ -731,7 +753,7 @@ impl ContextManager {
             .available()
             .saturating_sub(estimate_tool_schema_tokens(&schemas))
             .saturating_sub(reserved);
-        self.config.strategy.fit(messages, budget)
+        self.config.strategy.fit_turn(messages, budget, turn)
     }
 
     /// Create with default config
@@ -1121,6 +1143,23 @@ mod tests {
         assert_eq!(get_model_limit("gpt-4o"), 128_000);
         assert_eq!(get_model_limit("gpt-4"), 8_192);
         assert_eq!(get_model_limit("claude-3-opus"), 200_000);
+        for old in ["claude-3-5-sonnet-20241022", "claude-opus-4-5", "claude-haiku-4-5"] {
+            assert_eq!(get_model_limit(old), 200_000, "{old}");
+        }
+        for new in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "anthropic/claude-opus-5-6",
+            "claude-sonnet-4-6",
+            "us.anthropic.claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            assert_eq!(get_model_limit(new), 1_000_000, "{new}");
+            assert_eq!(get_output_reserve(new), 32_768, "{new}");
+        }
         assert_eq!(get_model_limit("unknown"), 8_192);
 
         assert_eq!(get_output_reserve("gpt-6-luna"), 32_768);
@@ -1134,7 +1173,7 @@ mod tests {
     fn test_token_estimation() {
         let text = "Hello, world!"; // 13 chars
         let tokens = estimate_tokens_heuristic(text);
-        assert!(tokens >= 3 && tokens <= 5);
+        assert!((3..=5).contains(&tokens));
     }
 
     #[test]

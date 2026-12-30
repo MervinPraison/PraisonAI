@@ -698,11 +698,13 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
 // 1.10.0 / 4.10.0 are the first releases whose default speech and chat models
-// outlive January 2027, when OpenAI switches off `tts-1` and `gpt-4o`. Pillow is for images.
+// outlive January 2027, when OpenAI switches off `tts-1` and `gpt-4o`. Pillow is for images,
+// google-auth for Veo on Vertex AI: LiteLLM signs in with it and does not install it.
 pub const ENGINE_PACKAGES: &[&str] = &[
     "praisonaiagents>=1.10.0",
     "praisonai>=4.10.0",
     "pillow>=10.0.0",
+    "google-auth>=2.47.0",
 ];
 
 /// Fallback installer used when `uv` cannot be located after an app upgrade.
@@ -1303,6 +1305,7 @@ mod tests {
         assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.10.0"));
         assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.10.0"));
         assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
+        assert!(ENGINE_PACKAGES.contains(&"google-auth>=2.47.0"));
     }
 
     #[test]

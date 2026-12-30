@@ -18,8 +18,11 @@ from telegram.ext import Application
 from telegram.request import BaseRequest
 
 from praisonaiagents.bots import BotConfig
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunner
 from praisonai_bot.bots import telegram as module
 from praisonai_bot.bots._debounce import ArrivalOrder
+from praisonai_bot.bots._session import RESTART_NOTICE
+from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.gateway.pairing import PairingStore
 from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -29,7 +32,7 @@ class FakeTelegram(BaseRequest):
     ids = itertools.count(1)  # unique across tests: redelivered ids are deduplicated
 
     def __init__(self):
-        self.updates, self.sent, self.reactions = [], [], []
+        self.updates, self.sent, self.chats, self.reactions = [], [], [], []
 
     async def initialize(self):
         pass
@@ -48,6 +51,7 @@ class FakeTelegram(BaseRequest):
             result, self.updates = self.updates, []
         elif name == "sendMessage":
             self.sent.append(params["text"])
+            self.chats.append(int(params["chat_id"]))
             result = {"message_id": 999, "date": 1, "chat": {"id": 5, "type": "private"}}
         elif name == "setMessageReaction":
             self.reactions += [(params["message_id"], r["emoji"]) for r in params["reaction"]]
@@ -92,6 +96,7 @@ class SlowAgent:
                 self.cancelled = True
                 break
             time.sleep(0.005)
+        self.chat_history.append({"role": "user", "content": prompt})
         return f"answer to {prompt}"
 
 
@@ -173,6 +178,84 @@ async def test_stop_finds_the_turn_of_a_route_with_a_profile(start):
 
 
 @pytest.mark.asyncio
+async def test_a_shared_group_names_each_speaker_and_keeps_topics_apart(start):
+    api, agent, stop = await start("per_chat", group_policy="respond_all")
+    agent.release.set()
+    histories = api.bot._session._histories
+    ann, bob = ({"from": {"id": n, "is_bot": False, "first_name": name}, "is_topic_message": True}
+                for n, name in ((5, "Ann"), (6, "Bob")))
+    try:
+        for text, who, thread in (("one", ann, 3), ("two", bob, 3), ("three", bob, 4)):
+            count = len(agent.calls)
+            api.say(text, chat=-77, message_thread_id=thread, **who)
+            await api.until(lambda: len(api.sent) > count)
+        assert agent.calls == ["[Ann] one", "[Bob] two", "[Bob] three"]
+        assert sorted(key.rsplit(":", 1)[1] for key in histories) == ["3", "4"]
+        # /new clears the topic it is written in, for everyone.
+        api.say("/new", chat=-77, message_thread_id=3, **bob)
+        await api.until(lambda: any("Session reset" in text for text in api.sent))
+        assert [key.rsplit(":", 1)[1] for key in histories] == ["4"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_an_observed_reply_is_in_the_transcript_of_the_next_turn(start):
+    api, agent, stop = await start("per_chat", group_policy="observe")
+    agent.release.set()
+    try:
+        # Outside a forum, a reply has a thread id but is not in a topic.
+        api.say("lunch at one", chat=-77, message_thread_id=40)
+        api.say("@b_bot when?", chat=-77)
+        await api.until(lambda: api.sent)
+        (history,) = api.bot._session._histories.values()
+        assert [m["content"] for m in history][:2] == ["[A] lunch at one", "[A] @b_bot when?"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_a_turn_per_user_gets_no_topic_and_no_name(start):
+    api, agent, stop = await start(group_policy="respond_all")
+    agent.release.set()
+    turn, given = api.bot._session.chat, []
+
+    async def chat(*args, **kwargs):
+        given.append({"thread_id", "user_name"} & set(kwargs))
+        return await turn(*args, **kwargs)
+
+    api.bot._session.chat = chat
+    try:
+        api.say("one", chat=-77, message_thread_id=3, is_topic_message=True)
+        await api.until(lambda: api.sent)
+        assert given == [set()]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_retry_and_recap_use_this_chat(start):
+    api, agent, stop = await start("per_chat", group_policy="respond_all")
+    agent.release.set()
+    try:
+        for text, chat in (("in the group", -77), ("in private", 5)):
+            api.say(text, chat=chat)
+            await api.until(lambda: agent.calls[-1:] and text in agent.calls[-1])
+        await api.until(lambda: len(api.sent) == 2)  # answered, so the history is saved
+        api.say("/recap", chat=-77)
+        await api.until(lambda: any("in the group" in text for text in api.sent[2:]))
+        api.say("/retry", chat=-77)
+        await api.until(lambda: len(agent.calls) == 3)
+        assert agent.calls == ["[A] in the group", "in private", "[A] in the group"]
+        assert not any("in private" in text for text in api.sent[2:])
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
 async def test_burst_runs_as_one_turn(start):
     api, agent, stop = await start(debounce_ms=100)
     agent.release.set()
@@ -240,10 +323,15 @@ async def test_group_messages_that_address_the_bot_are_acknowledged(start):
         await stop()
 
 
+@pytest.mark.parametrize("hooked", [False, True])
 @pytest.mark.asyncio
-async def test_messages_keep_their_side_of_new(start):
+async def test_messages_keep_their_side_of_new(start, hooked):
     """Text sent after /new is answered, even when the reset waited for a turn."""
     api, agent, stop = await start(debounce_ms=100)
+    if hooked:
+        registry = HookRegistry()
+        registry.register_function(HookEvent.MESSAGE_RECEIVED, lambda data: time.sleep(0.02), name="slow")
+        agent._hook_runner = HookRunner(registry)
     try:
         api.say("first")
         await api.until(lambda: agent.calls)
@@ -444,6 +532,143 @@ async def test_leaving_early_does_not_open_the_way_for_later_ones():
     release.set()
     await asyncio.wait_for(asyncio.gather(waiting, last), 1)
     assert ran == ["first", "last"]
+
+
+class SlowHook:
+    """A message hook that waits until it is released, and needs the loop of the bot."""
+
+    def __init__(self, agent, event, *quick):
+        self.entered, self.release, self.loop = [], threading.Event(), asyncio.get_running_loop()
+        registry = HookRegistry()
+        registry.register_function(event, self, name="slow")
+        for other in quick:
+            registry.register_function(other, self.needs_the_loop, name="quick")
+        agent._hook_runner = HookRunner(registry)
+
+    def __call__(self, data):
+        self.needs_the_loop(data)
+        self.entered.append(data.content)
+        if data.content == "/status":
+            return HookResult.deny("not now")
+        self.release.wait(5)
+
+    def needs_the_loop(self, data):
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), self.loop).result(5)
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_tells_the_sender_of_a_message_whose_hook_still_runs(start):
+    api, agent, stop = await start(group_policy="respond_all", unknown_user_policy="deny")
+    hook = SlowHook(agent, HookEvent.MESSAGE_RECEIVED)
+    try:
+        api.say("/status", user=8, chat=8)
+        await api.until(lambda: hook.entered == ["/status"])
+        api.say("/help", user=6, chat=6)  # its hook runs, the others wait behind it
+        api.say("a stranger", user=7, chat=7)
+        api.say("a group", chat=-77)
+        api.say("hello")
+        await api.until(lambda: api.bot._session.running_turns() == 4)
+        assert await BotOS(bots=[api.bot]).drain(0.2)
+        assert api.sent == [RESTART_NOTICE] * 2 and sorted(api.chats) == [5, 6]
+    finally:
+        hook.release.set()
+        await stop()
+    assert not api.bot._unanswered and not agent.calls  # a message that is sent again must not run twice
+
+
+@pytest.mark.parametrize("start, text, streaming", [
+    ("standalone", "hello", False), ("standalone", "/whatever", False),
+    ("standalone", "hello", True), ("gateway", "hello", True),
+], indirect=["start"])
+@pytest.mark.asyncio
+async def test_a_shutdown_does_not_ask_again_for_an_answered_message(start, text, streaming):
+    api, agent, stop = await start(streaming=streaming)
+    hook = SlowHook(agent, HookEvent.MESSAGE_SENT, HookEvent.MESSAGE_SENDING)
+
+    async def chat(*args, **kwargs):
+        return "the answer"
+
+    api.bot._session.chat = chat
+    try:
+        api.say(text)
+        await api.until(lambda: hook.entered)
+        assert await api.bot.drain(0.2)
+        assert RESTART_NOTICE not in api.sent
+    finally:
+        hook.release.set()
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_an_album_stays_one_turn_when_a_hook_takes_longer_than_its_window(start):
+    api, agent, stop = await start(metadata={"media_group_window_ms": 50, "max_inbound_media_bytes": 0})
+    registry = HookRegistry()
+    registry.register_function(HookEvent.MESSAGE_RECEIVED, lambda data: time.sleep(0.15), name="slow")
+    agent._hook_runner = HookRunner(registry)
+    agent.release.set()
+    try:
+        photo = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
+        for caption in ("two photos", None):
+            api.say("", photo=photo, caption=caption, media_group_id="album")
+        await api.until(lambda: api.sent)
+        await asyncio.sleep(0.3)
+        assert len(agent.calls) == len(api.sent) == 1
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.parametrize("starts_with_text", [True, False], ids=["mixed", "album-only"])
+@pytest.mark.asyncio
+async def test_slow_hooks_preserve_album_grouping(start, monkeypatch, starts_with_text):
+    api, agent, stop = await start(
+        metadata={"media_group_window_ms": 400, "max_inbound_media_bytes": 0}
+    )
+    first = "plain text" if starts_with_text else "first photo"
+    entered = {
+        label: asyncio.Event()
+        for label in (first, "photo album", "[Media received]")
+    }
+    release_first = asyncio.Event()
+    release_last = asyncio.Event()
+    hook = api.bot._fire_off_loop
+
+    async def fire(event, *args, **kwargs):
+        if event != "message_received":
+            return await hook(event, *args, **kwargs)
+        label = args[0].content
+        entered[label].set()
+        await (release_last if label == "[Media received]" else release_first).wait()
+        return {}
+
+    monkeypatch.setattr(api.bot, "_fire_off_loop", fire)
+    agent.release.set()
+    try:
+        photo = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
+        if starts_with_text:
+            api.say(first)
+        else:
+            api.say("", photo=photo, caption=first, media_group_id="album")
+        await asyncio.wait_for(entered[first].wait(), timeout=2)
+        await asyncio.sleep(0.24)
+        api.say("", photo=photo, caption="photo album", media_group_id="album")
+        await asyncio.wait_for(entered["photo album"].wait(), timeout=2)
+        await asyncio.sleep(0.24)
+        api.say("", photo=photo, media_group_id="album")
+        await asyncio.wait_for(entered["[Media received]"].wait(), timeout=2)
+
+        release_first.set()
+        await asyncio.sleep(0.5)
+        release_last.set()
+        expected = [first, "photo album"] if starts_with_text else [first]
+        await api.until(lambda: len(api.sent) >= len(expected))
+        await asyncio.sleep(0.5)
+        assert agent.calls == expected
+    finally:
+        release_first.set()
+        release_last.set()
+        await stop()
 
 
 def test_cancel_run_prefers_the_run_of_the_chat():

@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import sys
 import types
 
@@ -43,6 +44,7 @@ def _saved_rules(tmp_path, monkeypatch):
 def built(tmp_path, monkeypatch):
     """Run in clean folders with a stubbed model; collect the agents that ran."""
     from praisonaiagents import Agent
+    from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.permissions.manager import set_user_permissions
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -76,6 +78,7 @@ def built(tmp_path, monkeypatch):
     monkeypatch.setattr(Agent, "achat", _aturn)
     monkeypatch.setattr(Agent, "astart", _aturn)
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", None)  # ``chat --approval`` sets it for good
     previous = set_user_permissions(None)
     yield agents
     set_user_permissions(previous)
@@ -149,15 +152,6 @@ def test_a_config_that_cannot_be_loaded_is_reported_once(built, files, monkeypat
     assert caplog.text.count("No permission rules read") == 1
 
 
-@pytest.mark.parametrize("target", ["go", "agents.yaml"])
-def test_an_invalid_rule_is_reported_once(built, files, monkeypatch, caplog, target):
-    monkeypatch.setattr("praisonaiagents.permissions.manager._reported", set())
-    (files / "work/bad.yaml").write_text('"bash:*": nope\n')
-    result = _invoke(monkeypatch, ["run", "--permissions", "bad.yaml", target])
-    assert built, result.output
-    assert caplog.text.count("Skipping invalid permission rule") == 1
-
-
 def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, monkeypatch):
     monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "")
     monkeypatch.delenv("PRAISONAI_CONFIG_CONTENT")  # both, so that it is unset again afterwards
@@ -168,35 +162,32 @@ def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, mon
     assert _all_deny(built), result.output
 
 
-UNREADABLE = "Failed to load permissions file"
-
-
-RUN_TARGETS = [
-    ["go"], ["--profile", "go"], ["--agent", "r", "go"], ["--command", "c", "go"], ["--dry-run", "go"],
-    ["agents.yaml"], ["--profile", "agents.yaml"],
-]
-
-
-@pytest.mark.parametrize("before, after, stream, target", [
-    *(([], [], "stdout", target) for target in RUN_TARGETS),
-    *(([], ["--output", "json"], "stderr", target) for target in RUN_TARGETS),
-    ([], ["--output", "stream-json"], "stderr", ["go"]),
-    ([], ["--approval", "stream"], "stderr", ["go"]),
-    (["--json"], [], "stderr", ["go"]),
-    (["--quiet"], ["--output", "json"], None, ["go"]),
-], ids=lambda value: " ".join(value) if isinstance(value, list) else str(value))
-def test_unreadable_permissions_file_is_reported_once(
-    built, tmp_path, monkeypatch, before, after, stream, target
-):
-    (tmp_path / "work/.praisonai/commands").mkdir()
-    (tmp_path / "work/.praisonai/commands/c.md").write_text("do it")
-    (tmp_path / "work/agents.yaml").write_text(AGENTS)
-    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
-    argv = [*before, "run", *after, "--permissions", "missing.yaml", *target]
-    result = _invoke(monkeypatch, argv)
-    assert built or "--dry-run" in target, result.output
-    assert result.stdout.count(UNREADABLE) == (stream == "stdout"), result.stdout
-    assert result.stderr.count(UNREADABLE) == (stream == "stderr"), result.stderr
+@pytest.mark.parametrize("before, after, target", [
+    *(([], [], target) for target in (
+        ["go"], ["--profile", "go"], ["--agent", "r", "go"], ["--command", "c", "go"], ["--dry-run", "go"],
+        ["agents.yaml"], ["--profile", "agents.yaml"])),
+    ([], ["--output", "json"], ["go"]),
+    ([], ["--output", "json"], ["agents.yaml"]),
+    ([], ["--output", "stream-json"], ["go"]),
+    ([], ["--approval", "stream"], ["go"]),
+    (["--json"], [], ["go"]),
+    (["--quiet"], ["--output", "json"], ["go"]),
+], ids=lambda value: " ".join(value))
+@pytest.mark.parametrize("source", ["missing.yaml", "bad.yaml", "config"])
+def test_rules_that_cannot_be_read_stop_the_run(built, files, monkeypatch, before, after, target, source):
+    (files / "work/.praisonai/commands").mkdir()
+    (files / "work/.praisonai/commands/c.md").write_text("do it")
+    (files / "work/agents.yaml").write_text(AGENTS)
+    (files / "work/.praisonai/agents/r.md").write_text(NAMED)
+    (files / "work/bad.yaml").write_text('"read:*": allow\n"bash:*": nope\n')
+    if source == "config":
+        (files / "home/.praisonai/config.yaml").write_text('permissions:\n  "bash:*": nope\n')
+    else:
+        after = [*after, "--permissions", source]
+    result = _invoke(monkeypatch, [*before, "run", *after, *target])
+    assert result.exit_code == 2 and not built and not result.stdout, result.output
+    shown = " ".join(re.sub("[│╭╮╰╯─]", " ", result.stderr).split())
+    assert ("config.yaml, line 2: " if source == "config" else source) in shown
 
 
 @pytest.mark.parametrize("argv", [
@@ -263,10 +254,10 @@ def test_acp_passes_allow_and_the_default_action(built, acp_calls, monkeypatch, 
 
 
 @ACP_COMMANDS
-def test_acp_reports_an_unreadable_permissions_file_on_stderr(built, acp_calls, monkeypatch, command):
+def test_acp_does_not_start_with_an_unreadable_permissions_file(built, acp_calls, monkeypatch, command):
     result = _invoke(monkeypatch, [*command, "--permissions", "missing.yaml"])
-    assert built and result.stdout == "", result.output
-    assert result.stderr.count(UNREADABLE) == 1
+    assert result.exit_code == 2 and not built and not acp_calls and result.stdout == "", result.output
+    assert "missing.yaml" in result.stderr
 
 
 @ACP_COMMANDS
@@ -1213,3 +1204,102 @@ def test_a_denial_by_tool_name_and_argument_holds(built, files, monkeypatch, arg
     monkeypatch.setattr("sys.stdin", io.StringIO())
     assert _allows(built[0], tool, **runs)
     assert built[0]._check_permission_manager_deny(tool, refused) or not _allows(built[0], tool, **refused)
+
+
+@pytest.mark.parametrize("rules", ['"*": ask', '"edit:*": ask', "default: ask"])
+@pytest.mark.parametrize("command", [["run"], ["run", "--approval", "none"], ["chat"], ["code", "-p"]], ids=" ".join)
+def test_an_ask_rule_counts_for_an_edit_in_every_command(built, files, monkeypatch, command, rules):
+    config = files / "home" / ".praisonai" / "config.yaml"
+    config.write_text(f"permissions:\n  {rules}\n")
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    result = _invoke(monkeypatch, [*command, "go"])
+    assert built, result.output
+    for agent in built:
+        agent.execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "hello"
+
+
+@pytest.mark.parametrize("rules, changed", [
+    ('"edit:a.txt": allow\n  "*": ask', True), ('"edit:b.txt": allow\n  "*": ask', False),
+    ('"edit:a.txt": ask\n  "*": allow', False), ('"apply_patch": ask\n  "edit:*": allow', False)])
+def test_a_rule_on_the_file_of_a_patch_comes_before_a_catch_all(built, files, monkeypatch, rules, changed):
+    (files / "home/.praisonai/config.yaml").write_text(f"permissions:\n  {rules}\n")
+    note = files / "work/a.txt"
+    note.write_text("hello\n")
+    _invoke(monkeypatch, ["run", "go"])
+    patch = "*** Begin Patch\n*** Update File: a.txt\n@@\nhello\n===\nbye\n*** End Patch"
+    out = built[0].execute_tool("apply_patch", {"patch": patch})
+    assert (note.read_text() == "bye\n") is changed, out
+
+
+def test_an_edit_in_run_still_needs_no_answer_without_a_rule(built, files, monkeypatch):
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    _invoke(monkeypatch, ["run", "go"])
+    built[0].execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "bye"
+
+
+CHANGES = {
+    "write_file": {"filepath": "b.txt", "content": "x"},
+    "edit_file": {"filepath": "a.txt", "old_string": "a", "new_string": "b"},
+    "execute_command": {"command": "touch c.txt"},
+}
+PLAN_ROUTES = [
+    ["run", "--plan", "go"], ["run", "--approval", "plan", "go"], ["run", "--plan", "--profile", "go"],
+    ["run", "--plan", "--output", "json", "go"], ["run", "--plan", "--agent", "r", "go"],
+    ["run", "--approval", "plan", "agents.yaml"], ["run", "--approval", "plan", "--profile", "agents.yaml"],
+    ["run", "--approval", "plan", "f.yaml"], ["workflow", "run", "w.yaml", "--approval", "plan"],
+    ["run", "--approval", "plan", "--allow", "write:*", "agents.yaml"],
+    ["run", "--approval", "plan", "--allow", "write:*", "f.yaml"],
+    ["code", "--plan", "-p", "go"], ["chat", "--approval", "plan", "go"],
+    ["run", "own_agents.yaml"], ["run", "own_flow.yaml"], ["workflow", "run", "own_flow.yaml"],
+    ["run", "--deny", "x", "own_agents.yaml"], ["run", "--deny", "x", "own_flow.yaml"],
+]
+
+
+@pytest.mark.parametrize("variable", [None, "true"])
+@pytest.mark.parametrize("argv", PLAN_ROUTES, ids=" ".join)
+def test_plan_mode_changes_nothing_on_any_route(built, files, monkeypatch, argv, variable):
+    work = files / "work"
+    (work / "f.yaml").write_text("process: workflow\n" + WORKFLOW)
+    (work / "own_flow.yaml").write_text("process: workflow\n" + WORKFLOW.replace("a: {", "a: {approval: {backend: plan}, "))
+    (work / "own_agents.yaml").write_text(AGENTS.replace("role: A", "role: A\n    approval: {backend: plan}"))
+    if variable:
+        monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", variable)
+    else:
+        monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    for agent in built:
+        for tool, arguments in CHANGES.items():
+            assert not _allows(agent, tool, **arguments), tool
+        assert _allows(agent, "read_file", filepath="a.txt")
+
+
+@pytest.mark.parametrize("argv, options", [
+    (["run", "f.yaml"], []), (["run", "f.yaml"], ["--approval", "auto"]),
+    (["workflow", "run", "w.yaml"], []), (["workflow", "run", "w.yaml"], ["--approval", "auto"]),
+    (["workflow", "run", "w.yaml"], ["--trust"]),
+    (["workflow", "run", "w.yaml"], ["--approval", "auto", "--approve-all-tools"]),
+], ids=" ".join)
+def test_the_approval_options_count_in_a_workflow_without_rules(built, files, monkeypatch, argv, options):
+    (files / "work/f.yaml").write_text("process: workflow\n" + WORKFLOW)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    result = _invoke(monkeypatch, [*argv, *options])
+    assert built, result.output
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert _allows(built[0], "write_file", **CHANGES["write_file"]) is bool(options)
+
+
+def test_a_workflow_may_hold_an_agent_without_a_permission_mode():
+    from types import SimpleNamespace
+
+    from praisonaiagents import AudioAgent
+
+    from praisonai._approval_spec import apply_workflow_approvals
+
+    for approval in (None, {"backend": "auto"}, {"backend": "plan"}):
+        apply_workflow_approvals(SimpleNamespace(_file_approvals=[(AudioAgent(), approval)]))
+        apply_workflow_approvals(SimpleNamespace(_file_approvals=[(AudioAgent(), None)]), approval)

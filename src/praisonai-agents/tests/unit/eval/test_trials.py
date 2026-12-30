@@ -266,3 +266,22 @@ def test_tool_assertion_scoring():
     resp2 = agent2.chat("i")
     score2 = _score_attempt(case_missing, "done", agent2, resp2)
     assert score2.passed is False
+
+
+def test_criteria_are_judged_next_to_an_expected_output(monkeypatch):
+    """A case may set both; breaking a criterion must fail the attempt."""
+    from types import SimpleNamespace
+    from praisonaiagents.eval import Judge
+
+    def completion(messages, **_):
+        score = 2 if "exactly one word" in messages[0]["content"] else 10
+        message = SimpleNamespace(content=f"SCORE: {score}\nREASONING: ok")
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(Judge, "_get_litellm", lambda self: SimpleNamespace(completion=completion))
+    cases = [
+        EvalCase(name="both", input="hi", expected="Paris", criteria=["exactly one word"]),
+        EvalCase(name="expected", input="hi", expected="Paris"),
+    ]
+    report = run_trials(FakeAgent(), EvalPackage(name="p", cases=cases))
+    assert report.pass_rates() == {"both": 0.0, "expected": 1.0}

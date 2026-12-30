@@ -2,12 +2,17 @@
 Basic example of using Google Vertex AI with PraisonAI
 """
 
+import os
+
 from praisonaiagents import Agent
+
+# Current Gemini models are served from "global", "us" and "eu", not from every region
+os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("VERTEX_LOCATION", "global"))
 
 # Initialize Agent with Google Vertex AI
 agent = Agent(
     instructions="You are a helpful assistant",
-    model="vertex_ai/gemini-1.5-pro",
+    model="vertex_ai/gemini-3.8-flash",
 )
 
 # Example conversation

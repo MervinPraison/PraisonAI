@@ -409,6 +409,16 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
+    @field_validator("channel_id", "thread_id", mode="before")
+    @classmethod
+    def coerce_channel_id(cls, value):
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) or
+        # topic id (``thread_id: 42``) as an int; the schedule loader accepts
+        # both.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
 
 class ScheduleConfigSchema(BaseModel):
     """Schema for a declarative recurring agent→channel delivery (Issue #4913).
@@ -446,6 +456,17 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("every", mode="before")
+    @classmethod
+    def coerce_every(cls, value):
+        # ``every: 3600`` is read by YAML as an int; the schedule loader takes
+        # it as a raw number of seconds.
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 1:
+                raise ValueError("every must be at least 1 second")
+            return str(value)
+        return value
 
     @field_validator("tz")
     @classmethod
@@ -527,6 +548,11 @@ def _coerce_owner_user_id(v):
 _IdList = str | int | list[str | int] | None
 
 
+def _is_number(v) -> bool:
+    """An int from YAML, but not a bool (``True`` is an int in Python)."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 class ChannelConfigSchema(BaseModel):
     """Schema for a single channel configuration.
 
@@ -557,7 +583,10 @@ class ChannelConfigSchema(BaseModel):
     # resolver and the resolved value is registered for log redaction.
     token: Union[str, Dict[str, Any]] = ""
     app_token: Optional[Union[str, Dict[str, Any]]] = None  # For Slack Socket Mode
-    mode: str = "poll"  # poll | ws | webhook | hybrid
+    mode: str = Field(
+        default="poll",
+        description='One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.',
+    )
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only, observe (record unmentioned msgs as context)
     system_prompt_hint: Optional[str] = Field(
         default=None,
@@ -587,7 +616,8 @@ class ChannelConfigSchema(BaseModel):
     # Admin user IDs and allowed commands, stored as a comma-separated string.
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
-    routes: Dict[str, str] = Field(default_factory=dict)  # Context -> agent_id mapping
+    # Context -> agent_id mapping. A webhook channel takes a list of event filters.
+    routes: Union[Dict[str, str], List[Dict[str, Any]]] = Field(default_factory=dict)
     routing: Optional[Dict[str, str]] = None  # Alias for routes
     bindings: List[Dict[str, Any]] = Field(default_factory=list)  # Priority-ordered route bindings (Issue #2225)
     webhook_url: Optional[str] = None
@@ -658,12 +688,45 @@ class ChannelConfigSchema(BaseModel):
     @classmethod
     def validate_mode(cls, v: str) -> str:
         allowed = {"poll", "ws", "webhook", "hybrid"}
-        if v not in allowed:
+        # "cloud" and "web" are for WhatsApp only: ``_check_platform_mode`` decides.
+        if v not in allowed and v.strip().lower() not in ("cloud", "web"):
             raise ValueError(
-                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}"
+                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}, "
+                "or for WhatsApp: cloud, web"
             )
         return v
-    
+
+    @model_validator(mode="after")
+    def check_mode_of_named_platform(self):
+        if self.platform:  # else ``GatewayConfigSchema`` sets it and then checks
+            self._check_platform_mode()
+        return self
+
+    def _check_platform_mode(self) -> None:
+        """WhatsApp runs in mode "cloud" or "web"; no other platform has these."""
+        from ._channel_access import whatsapp_mode
+
+        if self.platform.lower() == "whatsapp":
+            mode = whatsapp_mode(vars(self))
+            if mode not in ("cloud", "web"):
+                raise ValueError(f"Invalid whatsapp_mode '{self.whatsapp_mode}'. Must be cloud or web")
+            self.mode = self.whatsapp_mode = mode
+        elif self.mode.strip().lower() in ("cloud", "web"):
+            raise ValueError(
+                f"Invalid mode '{self.mode}' for {self.platform}. "
+                "Must be one of: hybrid, poll, webhook, ws"
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_type_webhook(cls, data):
+        """``type: webhook`` is the documented spelling of ``platform: webhook``."""
+        from ._channel_access import channel_platform
+
+        if isinstance(data, dict) and channel_platform("", data) == "webhook":
+            data = {**data, "platform": "webhook"}
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def deny_when_user_list_names_nobody(cls, data):
@@ -691,6 +754,25 @@ class ChannelConfigSchema(BaseModel):
         """
         if isinstance(v, str):
             return [item.strip() for item in v.split(",") if item.strip()]
+        # YAML reads an unquoted Telegram/Discord/WhatsApp id as an int.
+        if _is_number(v):
+            return [str(v)]
+        if isinstance(v, list):
+            return [str(item) if _is_number(item) else item for item in v]
+        return v
+
+    @field_validator("home_channel", "approval_channel", "phone_number_id", mode="before")
+    @classmethod
+    def coerce_numeric_id(cls, v):
+        """Accept an unquoted numeric chat or phone number id from YAML."""
+        return str(v) if _is_number(v) else v
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def coerce_numeric_alias_targets(cls, v):
+        """Accept ``aliases: {ops: -1001234567890}`` with an unquoted id."""
+        if isinstance(v, dict):
+            return {k: str(t) if _is_number(t) else t for k, t in v.items()}
         return v
 
     @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
@@ -767,26 +849,6 @@ class ChannelConfigSchema(BaseModel):
             return ""
         return result.value
     
-    @field_validator("unknown_user_policy")
-    @classmethod
-    def validate_unknown_user_policy(cls, v: str) -> str:
-        """Fail-closed on an unknown access policy selector (Issue #5092).
-
-        The runtime ``BotConfig`` rejects anything outside deny/allow/pair, so
-        a typo (``alow``/``dney``) must be caught at load time here rather than
-        passing schema validation, being reported as ``deny`` by the startup
-        banner, and then silently disabling the channel when ``BotConfig`` is
-        constructed later.
-        """
-        allowed = {"deny", "allow", "pair"}
-        normalized = (v or "deny").strip().lower()
-        if normalized not in allowed:
-            raise ValueError(
-                f"Invalid unknown_user_policy '{v}'. Must be one of: "
-                f"{', '.join(sorted(allowed))}"
-            )
-        return normalized
-
     @field_validator("group_policy")
     @classmethod
     def validate_group_policy(cls, v: str) -> str:
@@ -990,7 +1052,7 @@ class TokenGrantSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     token: str
-    scopes: List[str] = Field(default_factory=list)
+    scopes: Optional[List[str]] = None  # none: the token cannot sign in
     agents: Optional[List[str]] = None
 
 
@@ -1329,7 +1391,7 @@ class GatewayConfigSchema(BaseModel):
     # Named sender sets referenced from channel allow/block lists as
     # ``group:<name>`` (Issue #5775); expanded by the gateway loader.
     # Built-in generics keep the published union order independent of typing's cache.
-    access_groups: dict[str, str | list[str]] | None = None
+    access_groups: dict[str, str | int | list[str | int]] | None = None
 
     # Credential-presence auto-enablement (Issue #4779). When true (default),
     # the gateway auto-registers a channel for any known platform whose
@@ -1603,8 +1665,16 @@ class GatewayConfigSchema(BaseModel):
 
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
-            if not channel.platform:
-                channel.platform = name
+            unnamed = not channel.platform
+            channel.platform = channel.platform or name
+            if isinstance(channel.routes, list) and channel.platform.lower() != "webhook":
+                raise ValueError(
+                    f"channel '{name}': 'routes' must map a context to an agent, "
+                    "for example {default: assistant}. Only a webhook channel "
+                    "takes a list"
+                )
+            channel._check_platform_mode()
+            if unnamed:
                 channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
@@ -1640,15 +1710,19 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers an explicit ``routing.default``; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
-        if self.routing and self.routing.default:
-            return self.routing.default
+        default = self.routing.default if self.routing else ""
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
+            return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"
@@ -1889,7 +1963,24 @@ class GatewayConfigSchema(BaseModel):
             return f"valid agents: {valid}"
 
         for ch_name, channel in self.channels.items():
-            routes = dict(channel.routes or {})
+            if isinstance(channel.routes, list):
+                routes = {
+                    str(number): route.get("agent")
+                    for number, route in enumerate(channel.routes, 1)
+                }
+                named = {
+                    target
+                    for target in (*routes.values(), *(channel.routing or {}).values())
+                    if target is not None
+                }
+                if len(named) > 1:
+                    raise ValueError(
+                        f"channel '{ch_name}' names more than one agent in its "
+                        f"routes ({', '.join(sorted(map(str, named)))}); a webhook "
+                        "channel runs one agent, so use one channel for each agent"
+                    )
+            else:
+                routes = dict(channel.routes or {})
             if channel.routing:
                 routes.update(channel.routing)
             for slot, target in routes.items():
@@ -2199,9 +2290,9 @@ def load_and_validate_gateway_yaml(path: str, apply_env_substitution: bool = Tru
     load_env_file = import_code_module("praisonai_code.cli.utils.env_utils").load_env_file
     load_env_file()
     
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
-    raw = load_composed_yaml(path) or {}
+    raw = load_config_to_run(path) or {}
 
     return validate_gateway_config(raw, apply_env_substitution)
 

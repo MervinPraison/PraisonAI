@@ -7,7 +7,7 @@
  * Run: npx ts-node audio-agent.ts
  */
 
-import { AudioAgent, createAudioAgent } from '../../../src/praisonai-ts/dist';
+import { AudioAgent, createAudioAgent } from 'praisonai';
 import * as fs from 'fs';
 import * as path from 'path';
 

@@ -212,6 +212,7 @@
         },
         "mode": {
           "default": "poll",
+          "description": "One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.",
           "title": "Mode",
           "type": "string"
         },
@@ -394,11 +395,22 @@
           "title": "User Allowed Commands"
         },
         "routes": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Routes",
-          "type": "object"
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Routes"
         },
         "routing": {
           "anyOf": [
@@ -1722,11 +1734,19 @@
           "type": "string"
         },
         "scopes": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Scopes",
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scopes"
         },
         "agents": {
           "anyOf": [
@@ -2845,8 +2865,18 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "items": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
                 },
                 "type": "array"
               }

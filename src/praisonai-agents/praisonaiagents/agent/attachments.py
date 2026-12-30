@@ -27,6 +27,9 @@ Escape hatches (both default to the behaviour described above):
 - ``PRAISONAI_ATTACHMENTS_STRICT=1`` escalates capability degrades to raises,
   for pipelines that would rather fail than get a partial answer.
 
+The images of earlier turns are sent again with each request, the newest 10.
+``PRAISONAI_HISTORY_IMAGES`` sets another number, and ``0`` turns this off.
+
 Part shapes emitted (OpenAI/LiteLLM chat-completions style):
 
 - image      -> ``{"type": "image_url", "image_url": {"url": "data:...;base64,..."}}``
@@ -63,6 +66,70 @@ class AttachmentError(ValueError, PraisonAIError):
     Subclasses ``ValueError`` so existing ``except ValueError`` handlers around
     ``chat()`` keep working.
     """
+
+
+# --- Images of earlier turns -------------------------------------------------
+
+class ImageTurn(dict):
+    """A user message of the chat history that remembers the images sent with it.
+
+    As a dict it holds the role and the text only, so sessions, exports and
+    copies of the history carry no image data.
+    """
+
+    images: tuple = ()
+    model: str = ""
+
+
+def _history_image_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("PRAISONAI_HISTORY_IMAGES", "").strip() or 10))
+    except ValueError:
+        return 10
+
+
+def remember_images(message: Dict[str, Any], prompt: Any, model_name: str) -> Dict[str, Any]:
+    """``message`` for the chat history, with the images of ``prompt`` if it has any."""
+    images = tuple(
+        part for part in prompt if isinstance(part, dict) and part.get("type") == "image_url"
+    ) if isinstance(prompt, list) else ()
+    if not images or not _history_image_limit():
+        return message
+    turn = ImageTurn(message)
+    turn.images, turn.model = images, model_name
+    return turn
+
+
+def with_history_images(messages: List[Dict[str, Any]], model_name: str) -> List[Dict[str, Any]]:
+    """``messages`` for a request: earlier user turns get their images back, the newest first.
+
+    An image goes only to the model that has seen it, or to one that is known to
+    read images, so switching to a text model does not break the conversation.
+    """
+    if not any(isinstance(message, ImageTurn) for message in messages):
+        return messages
+    left, vision, result = _history_image_limit(), None, []
+    for message in reversed(messages):
+        if isinstance(message, ImageTurn) and left:
+            if message.model != model_name and vision is None:
+                from ..llm.model_capabilities import supports_vision
+                vision = supports_vision(model_name)
+            images = message.images[-left:] if message.model == model_name or vision else ()
+            left -= len(images)
+            if images:
+                text = [text_part(message["content"])] if message["content"] else []
+                message = {**message, "content": [*text, *images]}
+        result.append(message)
+    return result[::-1]
+
+
+def forget_old_images(messages: List[Dict[str, Any]]) -> None:
+    """Free the images that are too old to be sent again."""
+    left = _history_image_limit()
+    for message in reversed(messages):
+        if isinstance(message, ImageTurn):
+            message.images = message.images[-left:] if left else ()
+            left -= len(message.images)
 
 
 # --- Type tables -----------------------------------------------------------

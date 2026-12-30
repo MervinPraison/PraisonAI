@@ -11,7 +11,7 @@ import inspect
 import logging
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterable, List, Mapping
+from typing import Any, Dict, Iterable, List, Mapping, get_type_hints
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +38,46 @@ _ID_FORMS = {
 }
 # Channels that refuse unknown users under ``unknown_user_policy: pair`` and cannot
 # send them a pairing code, and channels that use neither that setting nor a user list.
-_NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail")
-_NO_USER_POLICY = ("linear", "webhook", "local")
+_NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail", "linear")
+_NO_USER_POLICY = ("webhook", "local")
+# Channels that answer everyone until an access setting limits them.
+_OPEN_PLATFORMS = (*_PHONE_PLATFORMS, "linear")
+# ``BotConfig`` fields that the loaders fill themselves, or pass on in another way.
+_SET_BY_LOADERS = frozenset((
+    "token", "mode", "webhook_url", "webhook_path", "webhook_port", "polling_interval",
+    "allowed_users", "allowed_channels", "unknown_user_policy", "owner_user_id",
+    "allow_bots", "bot_loop_protection", "group_policy", "mention_required",
+    "streaming", "metadata",
+))
+# ``BotConfig`` fields with checks of their own, see ``_turn_settings``.
+_TURN_SETTINGS = ("busy_mode", "ack_emoji", "done_emoji", "ack_scope", "debounce_ms")
+# Channel settings without a ``BotConfig`` field. The adapters read them as
+# attributes of the config, each as an object of the channel schema.
+SCHEMA_SETTINGS = (
+    "session", "delivery", "outbound_resilience", "commands", "max_history",
+    "max_inbound_media_bytes",
+)
+# Schema fields that ``Bot`` takes as keywords for the config, not for the adapter.
+CONFIG_ONLY = (
+    *SCHEMA_SETTINGS, "allow_silence", "silence_token", "stt", "voice",
+    "workspace_dir", "workspace_access", "workspace_scope", "auto_approve_tools",
+)
+# Settings that travel in ``BotConfig.metadata``, with the names a file may use.
+_METADATA_SETTINGS = {
+    "stt": ("stt",), "voice": ("voice", "tts"), "learn": ("learn", "session_learning"),
+    "events": ("events",),
+}
+
+
+def channel_platform(name: str, block: Mapping[str, Any], resolve=lambda value: value) -> str:
+    """The platform of a channel block: ``platform``, else ``type: webhook``, else its name.
+
+    ``resolve`` fills in ``${VAR}`` for a block that is still as written.
+    """
+    platform = resolve(block.get("platform"))
+    if not platform and str(resolve(block.get("type")) or "").strip().lower() == "webhook":
+        platform = "webhook"
+    return str(platform or name).strip().lower()
 
 
 def split_ids(value: Any) -> List[str]:
@@ -63,6 +101,16 @@ def user_ids(cfg: Mapping[str, Any]) -> List[str]:
     """Ids in ``allowed_users`` and ``allowlist`` (a second name for it: both admit)."""
     ids = split_ids([*split_ids(cfg.get("allowed_users")), *split_ids(cfg.get("allowlist"))])
     return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
+
+
+def whatsapp_mode(cfg: Mapping[str, Any]) -> str:
+    """How a WhatsApp channel block connects: "cloud" (the default) or "web".
+
+    ``whatsapp_mode`` goes before ``mode``. The modes of other platforms mean the
+    Cloud API, which has only its webhook. Any other word comes back as written.
+    """
+    mode = str(cfg.get("whatsapp_mode") or cfg.get("mode") or "").strip().lower()
+    return "cloud" if mode in ("", "poll", "ws", "webhook", "hybrid") else mode
 
 
 def _names_nobody(value: Any) -> bool:
@@ -204,6 +252,81 @@ def with_numbers(config: Any, only: Mapping[str, Any]) -> Any:
     if not only["allowed_numbers"] or only["respond_to_all"]:
         return config
     return with_access(config, channel_access_kwargs({"allowed_users": only["allowed_numbers"]}))
+
+
+def _turn_settings(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """The busy mode, debounce and acknowledgement settings that *cfg* writes."""
+    settings: Dict[str, Any] = {}
+    busy_mode = cfg.get("busy_mode")
+    if busy_mode in ("queue", "interrupt", "steer"):
+        settings["busy_mode"] = busy_mode
+    elif busy_mode is not None:
+        logger.warning("Ignoring busy_mode %r: use queue, interrupt or steer", busy_mode)
+    for key in ("ack_emoji", "done_emoji", "ack_scope"):
+        value = cfg.get(key)
+        if value is not None:
+            # YAML reads a bare ``off`` as False.
+            settings[key] = "off" if key == "ack_scope" and value is False else value
+    raw = cfg.get("debounce_ms")
+    if raw is None:
+        return settings
+    try:
+        # A ``${VAR}`` arrives as text.
+        debounce_ms = int(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        debounce_ms = None
+    if isinstance(debounce_ms, int) and not isinstance(debounce_ms, bool) and debounce_ms >= 0:
+        settings["debounce_ms"] = debounce_ms
+    else:
+        logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
+    return settings
+
+
+@lru_cache(maxsize=1)
+def _setting_types() -> Dict[str, Any]:
+    """The other settings that ``channel_settings`` passes on, with their types."""
+    from praisonaiagents.bots import BotConfig
+
+    from ._config_schema import ChannelConfigSchema
+
+    fields = ChannelConfigSchema.model_fields
+    skip = _SET_BY_LOADERS.union(_TURN_SETTINGS)
+    types = {k: v for k, v in get_type_hints(BotConfig).items() if k not in skip}
+    return {**types, **{k: fields[k].annotation for k in SCHEMA_SETTINGS}}
+
+
+def channel_settings(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """The settings in *cfg* that belong on the bot's config, in the type it expects.
+
+    A value that does not fit is reported and left out, so the default stays.
+    """
+    from pydantic import TypeAdapter, ValidationError
+
+    settings = _turn_settings(cfg)
+    for key, kind in _setting_types().items():
+        if (value := cfg.get(key)) is None:
+            continue
+        try:
+            settings[key] = TypeAdapter(kind).validate_python(value)
+        except ValidationError as exc:
+            logger.warning("Ignoring the channel setting %s: %s", key, exc.errors()[0]["msg"])
+    metadata = {
+        key: value for key, names in _METADATA_SETTINGS.items()
+        if (value := next((cfg[n] for n in names if cfg.get(n) is not None), None)) is not None
+    }
+    return {**settings, "metadata": metadata} if metadata else settings
+
+
+def with_settings(config: Any, cfg: Mapping[str, Any]) -> Any:
+    """A copy of *config* with the ``channel_settings`` of *cfg*, or *config* when it has none."""
+    if not (settings := channel_settings(cfg)) or not hasattr(config, "__dict__"):
+        return config
+    merged = copy.copy(config)
+    if added := settings.pop("metadata", None):
+        merged.metadata = {**(getattr(config, "metadata", None) or {}), **added}
+    for key, value in settings.items():
+        setattr(merged, key, value)
+    return merged
 
 
 def accepts(adapter_cls: Any, name: str) -> bool:
@@ -361,7 +484,7 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
     if everyone is None:
         block = not hasattr(type(config), "unknown_user_policy")  # there, an unset policy is None
         users = user_ids({k: getattr(config, k, None) for k in ("allowed_users", "allowlist")})
-        everyone = (relayed or platform in _PHONE_PLATFORMS) and not (
+        everyone = (relayed or platform in _OPEN_PLATFORMS) and not (
             users or policy in ("allow", "pair") or denies_unknown(config) or (block and policy == "deny"))
         if everyone and block and platform == "whatsapp":
             web = str(getattr(config, "whatsapp_mode", None)).strip().lower() == "web"
@@ -377,9 +500,9 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
         whom += ", except users on the blocklist"
     note = (
         f"no setting limits who may write, so the bot answers {whom}. To limit it, "
-        "set allowed_users, or set unknown_user_policy to deny or pair."
+        f"set allowed_users, or set unknown_user_policy to deny{'' if platform == 'linear' else ' or pair'}."
     )
-    if web or chats:
+    if web or chats or platform == "linear":
         return note
     return note + (" In a later release this channel answers only listed users by default. To keep "
                    "answering everyone, set unknown_user_policy: allow for it in bot.yaml, "

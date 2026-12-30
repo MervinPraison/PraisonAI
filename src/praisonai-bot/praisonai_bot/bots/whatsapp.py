@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -80,6 +81,20 @@ def graph_api_base(version: Any = "") -> str:
     if not re.fullmatch(r"v?[0-9]+\.[0-9]+", chosen):
         raise ValueError(f"Invalid Graph API version {chosen!r}. Use the form 'v26.0'.")
     return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
+
+
+def _tapped_choice(msg: dict) -> tuple[str, str]:
+    """The id and the visible title of the button or list row that was tapped.
+
+    ``interactive`` answers a message with buttons or a list. ``button`` answers
+    a template with quick-reply buttons. Both are empty for any other kind.
+    """
+    if msg.get("type") == "button":
+        button = msg.get("button") or {}
+        return str(button.get("payload") or ""), str(button.get("text") or "")
+    interactive = msg.get("interactive") or {}
+    choice = interactive.get("button_reply") or interactive.get("list_reply") or {}
+    return str(choice.get("id") or ""), str(choice.get("title") or "")
 
 
 def _jid_bare(jid_str: str) -> str:
@@ -553,7 +568,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     quoted=_web_quote(ext_text),
                 )
 
-                decision = self.fire_message_received(bot_message)
+                decision = await self.afire_message_received(bot_message)
                 if decision.get("drop"):
                     logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                     return
@@ -587,15 +602,16 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         response = await self._session_mgr.chat(
                             self._agent, sender_jid, self._with_quote(bot_message, content),
                             chat_id=chat_jid,
+                            chat_type=channel.channel_type,
                             user_name=sender_name or "",
                             message_id=msg_id,
                             account=getattr(self.config, "account", "default"),
                         )
                         if response:
-                            send_result = self.fire_message_sending(chat_jid, str(response))
+                            send_result = await self.afire_message_sending(chat_jid, str(response))
                             if not send_result["cancel"]:
                                 await self._web_send(chat_jid_obj or chat_jid, send_result["content"])
-                                self.fire_message_sent(chat_jid, send_result["content"])
+                                await self.afire_message_sent(chat_jid, send_result["content"])
                     except Exception as e:
                         logger.error(f"Agent chat error: {e}")
                         await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
@@ -821,223 +837,242 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             channel_type="dm",
         )
 
-        # Extract message content
-        content = ""
-        bot_message_type = MessageType.TEXT
-        # Inbound media paths threaded to the agent's vision capability (Issue #2350).
         attachments: List[str] = []
-
-        if msg_type == "text":
-            content = msg.get("text", {}).get("body", "")
-        elif msg_type == "image":
-            content = msg.get("image", {}).get("caption", "")
-            bot_message_type = MessageType.IMAGE
-            path = await self._cache_inbound_media(msg.get("image", {}).get("id"), "image")
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Image received]"
-        elif msg_type == "audio":
+        try:
+            # Extract message content
             content = ""
-            bot_message_type = MessageType.AUDIO
-            path = await self._cache_inbound_media(msg.get("audio", {}).get("id"), "audio")
-            # Issue #2721: transcribe inbound voice notes and feed the transcript
-            # to the agent. On failure/disable, fall back to a visible placeholder
-            # (and still forward the cached audio) rather than dropping the turn.
-            transcript = None
-            if path and self._stt_enabled:
-                from ._stt import resolve_stt_config, transcribe_media_path
-                stt_cfg = resolve_stt_config(self.config)
-                transcript = await asyncio.to_thread(
-                    transcribe_media_path,
-                    path,
-                    language=stt_cfg.language,
-                    model=stt_cfg.model,
-                )
-                if transcript and stt_cfg.echo_transcripts:
-                    transcript = f"[Voice message]: {transcript}"
-            if transcript:
-                content = transcript
-            if path:
-                attachments.append(path)
-            if not content:
-                from ._stt import DEFAULT_VOICE_PLACEHOLDER
-                content = DEFAULT_VOICE_PLACEHOLDER
-        elif msg_type == "video":
-            content = msg.get("video", {}).get("caption", "")
-            bot_message_type = MessageType.VIDEO
-            path = await self._cache_inbound_media(msg.get("video", {}).get("id"), "video")
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Video received]"
-        elif msg_type == "document":
-            content = msg.get("document", {}).get("caption", "")
-            bot_message_type = MessageType.FILE
-            path = await self._cache_inbound_media(
-                msg.get("document", {}).get("id"),
-                "document",
-                filename=msg.get("document", {}).get("filename"),
-            )
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Document received]"
-        elif msg_type == "sticker":
-            # Often the whole message. A static one is a WEBP image (Issue #7786).
-            sticker = msg.get("sticker", {})
-            content = "[sticker]"
-            bot_message_type = MessageType.STICKER
-            if not sticker.get("animated"):
-                path = await self._cache_inbound_media(sticker.get("id"), "image", filename="sticker.webp")
+            bot_message_type = MessageType.TEXT
+            metadata: Dict[str, Any] = {}
+            tapped_id, tapped_title = _tapped_choice(msg)
+            if msg_type == "text":
+                content = msg.get("text", {}).get("body", "")
+            elif tapped_id or tapped_title:
+                bot_message_type = MessageType.CALLBACK
+                metadata = {"callback_id": tapped_id, "callback_title": tapped_title}
+                # The renderer writes a command button as ``cmd:/name arguments`` and a
+                # quick reply as ``reply:value``, or as ``reply:#digest`` when the value
+                # is too long to be sent.
+                value = tapped_id.removeprefix("reply:")
+                if tapped_id.startswith("cmd:/"):
+                    content = tapped_id.removeprefix("cmd:")
+                elif value in ("", tapped_title) or re.fullmatch(r"reply:#[0-9a-f]{16}", tapped_id):
+                    content = tapped_title
+                else:
+                    # The title may be cut to 20 characters. The value never is.
+                    content = f"{tapped_title} ({value})" if tapped_title else value
+            elif msg_type == "image":
+                content = msg.get("image", {}).get("caption", "")
+                bot_message_type = MessageType.IMAGE
+                path = await self._cache_inbound_media(msg.get("image", {}).get("id"), "image")
                 if path:
                     attachments.append(path)
-        elif msg_type == "location":
-            loc = msg.get("location", {})
-            content = f"Location: {loc.get('latitude', 0)}, {loc.get('longitude', 0)}"
-            bot_message_type = MessageType.LOCATION
-        elif msg_type == "reaction":
-            content = msg.get("reaction", {}).get("emoji", "")
-            bot_message_type = MessageType.REACTION
-        else:
-            content = f"[{msg_type} message received]"
-
-        bot_message = BotMessage(
-            message_id=msg_id,
-            content=content,
-            message_type=bot_message_type,
-            sender=sender,
-            channel=channel,
-            timestamp=float(timestamp) if timestamp else time.time(),
-        )
-        # A Cloud API reply names the message it answers, never its text.
-        context = msg.get("context") or {}
-        quoted_text = getattr(self, "_sent_messages", {}).get((sender_id, str(context.get("id"))))
-        if quoted_text:
-            bot_message.quoted = QuotedRef(
-                message_id=str(context["id"]), text=quoted_text,
-                author="user" if context.get("from") == sender_id else "bot",
-            )
-
-        decision = self.fire_message_received(bot_message)
-        if decision.get("drop"):
-            logger.debug("Message dropped by MESSAGE_RECEIVED hook")
-            return
-        content = decision.get("content", content)
-        self._record_sent(sender_id, msg_id, content)
-
-        # Fire registered message handlers (e.g., gateway routing)
-        for handler in self._message_handlers:
-            try:
-                await handler(bot_message)
-            except Exception as e:
-                logger.error(f"Message handler error: {e}")
-
-        # Check for commands
-        text = content.strip()
-        if text.startswith("/"):
-            cmd_name = text.split()[0][1:].lower()
-            handler = self._command_handlers.get(cmd_name)
-            if handler:
-                try:
-                    response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
-                    if response:
-                        await self.send_message(sender_id, response)
-                except Exception as e:
-                    logger.error(f"Command '{cmd_name}' error: {e}")
-                    await self.send_message(sender_id, f"Error: {e}")
-                return
-
-        # Route to agent
-        if self._agent and (content or attachments):
-            hold = self.config.debounce_ms > 0 and should_debounce_inbound(
-                content, has_media=bool(attachments) or msg_type != "text"
-            )
-            if hold and msg_id:
-                # A turn records only the id of its burst's last message, so a
-                # redelivered one would run again, or take a new text down with it.
-                if msg_id in self._held_ids:
-                    return
-                self._held_ids[msg_id] = None
-                if len(self._held_ids) > 1024:
-                    del self._held_ids[next(iter(self._held_ids))]
-            async def _wa_react(emoji, **kw):
-                try:
-                    await self.send_reaction(sender_id, msg_id, emoji)
-                except Exception:
-                    pass
-            async def _wa_unreact(emoji, **kw):
-                try:
-                    # WhatsApp doesn't have unreact, send empty reaction to clear
-                    await self.send_reaction(sender_id, msg_id, "")
-                except Exception:
-                    pass
-            async def _start_ack():
-                # Ack reaction - show processing indicator
-                # (scope-gated: quiet on ambient group chatter)
-                if self._ack.enabled and self._ack.should_ack_message(bot_message):
-                    return await self._ack.ack(react_fn=_wa_react)
-                return None
-
-            held: List[str] = []
-            try:
-                # Quoted before a burst is merged, so each message keeps its referent.
-                prompt = self._with_quote(bot_message, content)
-                if hold:
-                    # Side by side: a slow reaction must not keep a text out of its burst.
-                    ack_ctx, batch = await asyncio.gather(
-                        _start_ack(),
-                        join_burst(
-                            self._debouncer, self._session_mgr, (sender_id,), prompt,
-                            item=(arrival, prompt, msg_id),
-                            user_id=sender_id, chat_id=sender_id, message_id=msg_id,
-                            account=getattr(self.config, "account", "default"),
-                        ),
+                elif not content:
+                    content = "[Image received]"
+            elif msg_type == "audio":
+                content = ""
+                bot_message_type = MessageType.AUDIO
+                path = await self._cache_inbound_media(msg.get("audio", {}).get("id"), "audio")
+                if path:
+                    attachments.append(path)
+                # Issue #2721: transcribe inbound voice notes and feed the transcript
+                # to the agent. On failure/disable, fall back to a visible placeholder
+                # (and still forward the cached audio) rather than dropping the turn.
+                transcript = None
+                if path and self._stt_enabled:
+                    from ._stt import resolve_stt_config, transcribe_media_path
+                    stt_cfg = resolve_stt_config(self.config)
+                    transcript = await asyncio.to_thread(
+                        transcribe_media_path,
+                        path,
+                        language=stt_cfg.language,
+                        model=stt_cfg.model,
                     )
-                    if batch is None:
-                        # A later message of the burst carries this text in its turn.
-                        if ack_ctx:
-                            await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
-                        return
-                    # A slow message handler may have let a later text pass.
-                    items = sorted(batch.items)
-                    prompt = "\n".join(text for _, text, _ in items)
-                    held = [held_id for *_, held_id in items]
-                else:
-                    ack_ctx = await _start_ack()
-                response = await self._session_mgr.chat(
-                    self._agent, sender_id, prompt,
-                    chat_id=sender_id,
-                    user_name=sender.display_name or "",
-                    message_id=msg_id,
-                    account=getattr(self.config, "account", "default"),
-                    attachments=attachments or None,
+                    if transcript and stt_cfg.echo_transcripts:
+                        transcript = f"[Voice message]: {transcript}"
+                if transcript:
+                    content = transcript
+                if not content:
+                    from ._stt import DEFAULT_VOICE_PLACEHOLDER
+                    content = DEFAULT_VOICE_PLACEHOLDER
+            elif msg_type == "video":
+                content = msg.get("video", {}).get("caption", "")
+                bot_message_type = MessageType.VIDEO
+                path = await self._cache_inbound_media(msg.get("video", {}).get("id"), "video")
+                if path:
+                    attachments.append(path)
+                elif not content:
+                    content = "[Video received]"
+            elif msg_type == "document":
+                content = msg.get("document", {}).get("caption", "")
+                bot_message_type = MessageType.FILE
+                path = await self._cache_inbound_media(
+                    msg.get("document", {}).get("id"),
+                    "document",
+                    filename=msg.get("document", {}).get("filename"),
                 )
-                if response:
-                    send_result = self.fire_message_sending(sender_id, str(response))
-                    if not send_result["cancel"]:
-                        await self.send_message(sender_id, send_result["content"])
-                        await self._maybe_send_voice_reply(
-                            sender_id, send_result["content"], inbound_was_voice=msg_type == "audio",
-                        )
-                        self.fire_message_sent(sender_id, send_result["content"])
-                        # Done reaction - show completion
-                        if ack_ctx:
-                            await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
-            except Exception as e:
-                logger.error(f"Agent chat error: {e}")
-                # Like without debounce, a message delivered again after this may retry.
-                for held_id in held:
-                    self._held_ids.pop(held_id, None)
-                await self.send_message(sender_id, failure_reply_text(e))
-            finally:
-                # Inbound media is cached to temp files for this turn only;
-                # remove them so media-heavy bots don't fill the temp volume.
-                for _path in attachments:
+                if path:
+                    attachments.append(path)
+                elif not content:
+                    content = "[Document received]"
+            elif msg_type == "sticker":
+                # Often the whole message. A static one is a WEBP image (Issue #7786).
+                sticker = msg.get("sticker", {})
+                content = "[sticker]"
+                bot_message_type = MessageType.STICKER
+                if not sticker.get("animated"):
+                    path = await self._cache_inbound_media(sticker.get("id"), "image", filename="sticker.webp")
+                    if path:
+                        attachments.append(path)
+            elif msg_type == "location":
+                loc = msg.get("location", {})
+                content = f"Location: {loc.get('latitude', 0)}, {loc.get('longitude', 0)}"
+                bot_message_type = MessageType.LOCATION
+            elif msg_type == "reaction":
+                content = msg.get("reaction", {}).get("emoji", "")
+                bot_message_type = MessageType.REACTION
+            else:
+                content = f"[{msg_type} message received]"
+
+            bot_message = BotMessage(
+                message_id=msg_id,
+                content=content,
+                message_type=bot_message_type,
+                sender=sender,
+                channel=channel,
+                timestamp=float(timestamp) if timestamp else time.time(),
+                metadata=metadata,
+            )
+            # A Cloud API reply names the message it answers, never its text.
+            context = msg.get("context") or {}
+            quoted_text = getattr(self, "_sent_messages", {}).get((sender_id, str(context.get("id"))))
+            if quoted_text:
+                bot_message.quoted = QuotedRef(
+                    message_id=str(context["id"]), text=quoted_text,
+                    author="user" if context.get("from") == sender_id else "bot",
+                )
+
+            decision = await self.afire_message_received(bot_message)
+            if decision.get("drop"):
+                logger.debug("Message dropped by MESSAGE_RECEIVED hook")
+                return
+            content = decision.get("content", content)
+            self._record_sent(sender_id, msg_id, content)
+
+            # Fire registered message handlers (e.g., gateway routing)
+            for handler in self._message_handlers:
+                try:
+                    await handler(bot_message)
+                except Exception as e:
+                    logger.error(f"Message handler error: {e}")
+
+            # Check for commands
+            text = content.strip()
+            if text.startswith("/"):
+                cmd_name = text.split()[0][1:].lower()
+                handler = self._command_handlers.get(cmd_name)
+                if handler:
                     try:
-                        os.remove(_path)
-                    except OSError:
+                        response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
+                        if response:
+                            await self.send_message(sender_id, response)
+                    except Exception as e:
+                        logger.error(f"Command '{cmd_name}' error: {e}")
+                        await self.send_message(sender_id, f"Error: {e}")
+                    return
+                # A button for a command that nobody registered: the agent gets its title.
+                content = tapped_title or content
+
+            # Route to agent
+            if self._agent and (content or attachments):
+                hold = self.config.debounce_ms > 0 and should_debounce_inbound(
+                    content, has_media=bool(attachments) or msg_type != "text"
+                )
+                if hold and msg_id:
+                    # A turn records only the id of its burst's last message, so a
+                    # redelivered one would run again, or take a new text down with it.
+                    if msg_id in self._held_ids:
+                        return
+                    self._held_ids[msg_id] = None
+                    if len(self._held_ids) > 1024:
+                        del self._held_ids[next(iter(self._held_ids))]
+                async def _wa_react(emoji, **kw):
+                    try:
+                        await self.send_reaction(sender_id, msg_id, emoji)
+                    except Exception:
                         pass
+                async def _wa_unreact(emoji, **kw):
+                    try:
+                        # WhatsApp doesn't have unreact, send empty reaction to clear
+                        await self.send_reaction(sender_id, msg_id, "")
+                    except Exception:
+                        pass
+                async def _start_ack():
+                    # Ack reaction - show processing indicator
+                    # (scope-gated: quiet on ambient group chatter)
+                    if self._ack.enabled and self._ack.should_ack_message(bot_message):
+                        return await self._ack.ack(react_fn=_wa_react)
+                    return None
+
+                held: List[str] = []
+                try:
+                    # Quoted before a burst is merged, so each message keeps its referent.
+                    prompt = self._with_quote(bot_message, content)
+                    if hold:
+                        # Side by side: a slow reaction must not keep a text out of its burst.
+                        ack_ctx, batch = await asyncio.gather(
+                            _start_ack(),
+                            join_burst(
+                                self._debouncer, self._session_mgr, (sender_id,), prompt,
+                                item=(arrival, prompt, msg_id),
+                                user_id=sender_id, chat_id=sender_id, message_id=msg_id,
+                                account=getattr(self.config, "account", "default"),
+                            ),
+                        )
+                        if batch is None:
+                            # A later message of the burst carries this text in its turn.
+                            if ack_ctx:
+                                await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
+                            return
+                        # A slow message handler may have let a later text pass.
+                        items = sorted(batch.items)
+                        prompt = "\n".join(text for _, text, _ in items)
+                        held = [held_id for *_, held_id in items]
+                    else:
+                        ack_ctx = await _start_ack()
+                    response = await self._session_mgr.chat(
+                        self._agent, sender_id, prompt,
+                        chat_id=sender_id,
+                        chat_type="dm",
+                        user_name=sender.display_name or "",
+                        message_id=msg_id,
+                        account=getattr(self.config, "account", "default"),
+                        attachments=attachments or None,
+                    )
+                    if response:
+                        send_result = await self.afire_message_sending(sender_id, str(response))
+                        if not send_result["cancel"]:
+                            await self.send_message(sender_id, send_result["content"])
+                            await self._maybe_send_voice_reply(
+                                sender_id, send_result["content"], inbound_was_voice=msg_type == "audio",
+                            )
+                            await self.afire_message_sent(sender_id, send_result["content"])
+                            # Done reaction - show completion
+                            if ack_ctx:
+                                await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
+                except Exception as e:
+                    logger.error(f"Agent chat error: {e}")
+                    # Like without debounce, a message delivered again after this may retry.
+                    for held_id in held:
+                        self._held_ids.pop(held_id, None)
+                    await self.send_message(sender_id, failure_reply_text(e))
+        finally:
+            # Cached inbound media belongs to one message, including commands
+            # and messages interrupted before the agent starts.
+            for path in attachments:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ── Sending messages ────────────────────────────────────────────
 
@@ -1494,10 +1529,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if self._mode == "web":
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
+            from contextlib import nullcontext
+
             import aiohttp
             url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
-            async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            session = self._http_session
+            timeout = aiohttp.ClientTimeout(total=10)
+            # Preflight creates an adapter without starting its webhook server.
+            # Health checks on a running adapter must keep its session open.
+            client = nullcontext(session) if session is not None else aiohttp.ClientSession()
+            async with client as http:
+                async with http.get(url, headers=headers, timeout=timeout) as resp:
                     elapsed = (time.time() - started) * 1000
                     if resp.status == 200:
                         data = await resp.json()
@@ -1506,9 +1549,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             bot_username=data.get("display_phone_number", self._phone_number_id),
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
-                    else:
-                        text = await resp.text()
-                        return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
+                    text = await resp.text()
+                    if resp.status == 403 and re.search(r'"code"\s*:\s*(10|2\d\d)\b', text):
+                        # Meta's codes for a missing permission. Sending needs only
+                        # whatsapp_business_messaging; reading the number needs more.
+                        return ProbeResult(
+                            ok=True, platform="whatsapp", elapsed_ms=elapsed,
+                            details={"phone_number_id": self._phone_number_id, "warnings": [
+                                "The token may not read the phone number (whatsapp_business_management), "
+                                "so the check could not confirm it"]},
+                        )
+                    return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
 

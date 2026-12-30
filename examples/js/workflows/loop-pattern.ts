@@ -6,7 +6,7 @@
  * Run: npx ts-node loop-pattern.ts
  */
 
-import { Loop, loopPattern, Agent, Workflow } from '../../../src/praisonai-ts/dist';
+import { Loop, loopPattern, Agent, Workflow } from 'praisonai';
 
 async function main() {
     console.log('=== Loop Pattern Integration Test ===\n');
@@ -39,8 +39,7 @@ async function main() {
         try {
             const agent = new Agent({
                 name: 'Summarizer',
-                instructions: 'Summarize the given topic in one sentence.',
-                llm: 'openai/gpt-4o-mini'
+                instructions: 'Summarize the given topic in one sentence.'
             });
 
             const topics = ['AI', 'TypeScript'];

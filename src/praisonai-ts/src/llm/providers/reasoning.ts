@@ -157,10 +157,19 @@ export function aiSdkReasoning(
   return { providerOptions: { [vendor]: options, [isOpenAI ? 'openai' : 'openaiCompatible']: options } };
 }
 
+/** Where the mark for the cache goes: on the call, and the server picks the place, or on the messages up to which it is to keep. */
+export interface CacheMarks {
+  onCall?: { anthropic: { cacheControl: { type: 'ephemeral' } } };
+  onMessages?: Record<string, object>;
+}
+
 /** `promptCaching` for a model of the AI SDK. OpenAI, Gemini and most others cache by themselves. */
-export function aiSdkCaching(provider: string, model: string): { anthropic: { cacheControl: { type: 'ephemeral' } } } | undefined {
+export function aiSdkCaching(provider: string, model: string): CacheMarks | undefined {
   if (!/claude/i.test(model)) return undefined;
-  if (/anthropic|vertex/i.test(provider) && !/bedrock/i.test(provider)) return { anthropic: { cacheControl: { type: 'ephemeral' } } };
+  const anthropic = { cacheControl: { type: 'ephemeral' as const } };
+  // Bedrock's own format, and Claude's for the package's second client. Each ignores the other.
+  if (/bedrock/i.test(provider)) return { onMessages: { bedrock: { cachePoint: { type: 'default' } }, anthropic } };
+  if (/anthropic|vertex/i.test(provider)) return { onCall: { anthropic } };
   hasNoEffect('Agent', 'llm.promptCaching', `It does not reach Claude through ${provider}: mark the prompts there yourself.`);
   return undefined;
 }

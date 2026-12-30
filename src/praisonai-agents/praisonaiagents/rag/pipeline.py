@@ -6,12 +6,14 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import BudgetExceededError
 import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
 from .context import DefaultContextBuilder, _extract_metadata_value, _extract_value, build_context, deduplicate_chunks, search_knowledge
+from .context import _TRUNCATION_MARKER, truncate_context
 
 logger = get_logger(__name__)
 
@@ -289,6 +291,8 @@ class RAG:
     def _build_context(
         self,
         results: List[Dict[str, Any]],
+        *,
+        spans: Optional[list] = None,
     ) -> tuple:
         """
         Build context from results.
@@ -300,6 +304,7 @@ class RAG:
             results=results,
             max_tokens=self.config.max_context_tokens,
             deduplicate=True,
+            spans=spans,
         )
     
     def _format_citations(
@@ -316,6 +321,8 @@ class RAG:
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        *,
+        _metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> str:
         """
@@ -328,9 +335,12 @@ class RAG:
         Returns:
             Generated answer
         """
+        if _metadata is not None:
+            _metadata["generation_failed"] = self.llm is None
         if self.llm is None:
             return "LLM not available. Please configure an LLM."
         
+        coerce_answer = True
         try:
             # Try different LLM interfaces
             if hasattr(self.llm, 'get_response'):
@@ -350,21 +360,33 @@ class RAG:
                         stream=False,
                         **kwargs
                     )
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'chat'):
                 messages = []
                 if system_prompt:
                     messages.append({"role": "system", "content": system_prompt})
                 messages.append({"role": "user", "content": prompt})
                 response = self.llm.chat(messages=messages, **kwargs)
-                return response if isinstance(response, str) else str(response)
             elif hasattr(self.llm, 'generate'):
-                return self.llm.generate(prompt, **kwargs)
+                response = self.llm.generate(prompt, **kwargs)
+                coerce_answer = False
             elif callable(self.llm):
-                return self.llm(prompt, **kwargs)
+                response = self.llm(prompt, **kwargs)
+                coerce_answer = False
             else:
+                if _metadata is not None:
+                    _metadata["generation_failed"] = True
                 return str(self.llm)
+
+            if _metadata is not None:
+                _metadata["generation_failed"] = response is None
+            if coerce_answer and not isinstance(response, str):
+                return str(response)
+            return response
+        except (BudgetExceededError, InterruptedError):
+            raise  # A stopped agent is not an answer
         except Exception as e:
+            if _metadata is not None:
+                _metadata["generation_failed"] = True
             logger.error(f"LLM generation failed: {e}")
             return f"Error generating response: {e}"
     
@@ -412,6 +434,35 @@ class RAG:
         Returns:
             ContextPack with context string and citations (no LLM call)
         """
+        return self._retrieve_pack(
+            None,
+            query=query,
+            top_k=top_k,
+            hybrid=hybrid,
+            rerank=rerank,
+            filters=filters,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            **kwargs,
+        )
+
+    def _retrieve_pack(
+        self,
+        context_budget: Optional[int],
+        /,
+        query: str,
+        *,
+        top_k: Optional[int] = None,
+        hybrid: Optional[bool] = None,
+        rerank: Optional[bool] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        **kwargs,
+    ) -> ContextPack:
+        """Build a context pack, optionally fitting its budget before formatting citations."""
         start_time = time.time()
         
         # Resolve per-call overrides without mutating the shared config:
@@ -434,26 +485,62 @@ class RAG:
         )
         
         # 3. Build context
-        context, used_results = self._build_context(results)
+        build_context_for_results = self._build_context
+        spans: Optional[list] = None
+        if getattr(build_context_for_results, "__func__", None) is __class__._build_context:
+            spans = []
+            context, used_results = build_context_for_results(results, spans=spans)
+            if context_budget is not None:
+                trimmed = truncate_context(context, context_budget)
+                if trimmed != context:
+                    retained = len(trimmed.removesuffix(_TRUNCATION_MARKER))
+                    kept_entries = [
+                        (result, (start, min(end, retained)))
+                        for result, (start, end) in zip(used_results, spans)
+                        if start < retained and context[start:min(end, retained)].strip()
+                    ]
+                    used_results = [result for result, _ in kept_entries]
+                    spans = [span for _, span in kept_entries]
+                    context = trimmed[:spans[-1][1]] + trimmed[retained:] if spans else ""
+        else:
+            context, used_results = build_context_for_results(results)
         
         # 4. Format citations
-        citations = self._format_citations(used_results)
+        citations = (
+            [] if context_budget is not None and not used_results
+            else self._format_citations(used_results)
+        )
         
         elapsed = time.time() - start_time
         
-        return ContextPack(
-            context=context,
-            citations=citations,
-            query=query,
-            metadata={
-                "elapsed_seconds": elapsed,
-                "num_results": len(results),
-                "num_citations": len(citations),
-                "retrieval_strategy": self._strategy_name(hybrid),
-                "reranked": self._reranked(rerank),
-                "top_k": eff_top_k,
-            },
-        )
+        metadata = {
+            "elapsed_seconds": elapsed,
+            "num_results": len(results),
+            "num_citations": len(citations),
+            "retrieval_strategy": self._strategy_name(hybrid),
+            "reranked": self._reranked(rerank),
+            "top_k": eff_top_k,
+        }
+        if (
+            spans
+            and len(citations) == len(spans)
+            and getattr(self._format_citations, "__func__", None) is __class__._format_citations
+            and isinstance(self.citation_formatter, DefaultCitationFormatter)
+            and getattr(self.citation_formatter.format, "__func__", None) is DefaultCitationFormatter.format
+        ):
+            metadata["chunk_spans"] = spans
+        return ContextPack(context=context, citations=citations, query=query, metadata=metadata)
+
+    def _retrieve_with_budget(self, budget: int, /, **options) -> ContextPack:
+        """Apply an AutoRag budget early when retrieval uses the native builder."""
+        # Compare with this method's defining class so another import of the
+        # module cannot hide an existing instance's native methods.
+        if (
+            getattr(self.retrieve, "__func__", None) is __class__.retrieve
+            and getattr(self._build_context, "__func__", None) is __class__._build_context
+        ):
+            return self._retrieve_pack(budget, **options)
+        return self.retrieve(**options)
     
     async def aretrieve(
         self,
@@ -507,7 +594,9 @@ class RAG:
             **kwargs: ``temperature`` goes to the model, the rest to the search
             
         Returns:
-            RAGResult with answer and citations
+            RAGResult with answer and citations. Metadata key generation_failed
+            indicates a missing or unsupported LLM, an exception, or a None
+            response. An empty string is a generated answer.
         """
         start_time = time.time()
         
@@ -525,7 +614,9 @@ class RAG:
         
         # 4. Generate answer
         prompt = self._build_prompt(question, context)
+        generation_metadata = {}
         answer = self._generate(
+            _metadata=generation_metadata,
             prompt=prompt,
             system_prompt=self.config.system_prompt,
             **_model_options(kwargs),
@@ -543,6 +634,7 @@ class RAG:
             context_used=context,
             query=question,
             metadata={
+                **generation_metadata,
                 "elapsed_seconds": elapsed,
                 "num_results": len(results),
                 "num_citations": len(citations),
@@ -640,6 +732,8 @@ class RAG:
                 # Simulate streaming while preserving newlines and indentation
                 for token in re.findall(r'\S+\s*|\s+', str(answer)):
                     yield token
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"
@@ -704,6 +798,8 @@ class RAG:
                     if chunk is sentinel:
                         break
                     yield chunk
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Async streaming failed: {e}")
             yield f"Error: {e}"

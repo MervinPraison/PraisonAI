@@ -9,7 +9,15 @@ import re
 import struct
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import (
+    KnowledgeStore,
+    KnowledgeDocument,
+    metadata_from_text,
+    metadata_to_text,
+    refuse_filters,
+    validate_dimension,
+    validate_identifier,
+)
 from .._valkey_client import create_valkey_client
 
 try:
@@ -17,7 +25,7 @@ try:
     from glide_sync import (
         TextField, NumericField, VectorField, VectorFieldAttributesHnsw,
         VectorAlgorithm, DistanceMetricType, VectorType,
-        FtCreateOptions, DataType, FtSearchOptions, ReturnField,
+        FtCreateOptions, DataType, FtSearchLimit, FtSearchOptions, ReturnField,
     )
     from glide_sync import Batch
 except ImportError:
@@ -25,7 +33,7 @@ except ImportError:
     Batch = None
     TextField = NumericField = VectorField = VectorFieldAttributesHnsw = None
     VectorAlgorithm = DistanceMetricType = VectorType = None
-    FtCreateOptions = DataType = FtSearchOptions = ReturnField = None
+    FtCreateOptions = DataType = FtSearchLimit = FtSearchOptions = ReturnField = None
 
 
 _SEARCH_SPECIAL_RE = re.compile(r'([,.<>{}\[\]"\'\\:;!@#$%^&*()\-+=~?/| \t])')
@@ -182,6 +190,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                 "content": doc.content,
                 "content_hash": doc.content_hash or "",
                 "created_at": str(doc.created_at),
+                "metadata": metadata_to_text(doc.metadata),
                 "embedding": embedding_bytes,
             })
             ids.append(doc.id)
@@ -247,9 +256,11 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     ReturnField("content"),
                     ReturnField("content_hash"),
                     ReturnField("created_at"),
+                    ReturnField("metadata"),
                     ReturnField("score"),
                 ],
                 params={"vec": packed},
+                limit=FtSearchLimit(0, limit),  # without this Valkey returns ten rows at most
             )
             raw = ft.search(client, index_name, query, options)
         except Exception as e:
@@ -281,7 +292,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                 id=bare_id,
                 content=field_map.get("content", ""),
                 embedding=None,
-                metadata={},
+                metadata=metadata_from_text(field_map.get("metadata")),
                 content_hash=field_map.get("content_hash", ""),
                 created_at=float(field_map.get("created_at", 0)),
             ))
@@ -325,7 +336,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     id=doc_id,
                     content=content,
                     embedding=embedding,
-                    metadata={},
+                    metadata=metadata_from_text(data.get(b"metadata", data.get("metadata"))),
                     content_hash=content_hash,
                     created_at=created_at,
                 )
@@ -340,8 +351,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Delete documents by IDs. Filter-based deletion is not supported."""
-        if filters and not ids:
-            raise NotImplementedError("Filter-based deletion is not supported by the Valkey backend")
+        refuse_filters(filters, "Valkey", "delete")
         if not ids:
             return 0
 

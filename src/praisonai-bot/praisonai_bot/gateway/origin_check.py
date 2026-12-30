@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 # One implementation, in core (G-21); re-exported so old imports keep working.
-from praisonaiagents.gateway.protocols import is_loopback  # noqa: F401
+from praisonaiagents.gateway.protocols import FatalConfigError, is_loopback  # noqa: F401
 
 
 def check_origin(origin: Optional[str], allowed_origins: List[str], bind_host: str) -> bool:
@@ -54,6 +54,6 @@ def check_origin(origin: Optional[str], allowed_origins: List[str], bind_host: s
     return origin in allowed_origins or "*" in allowed_origins
 
 
-class GatewayStartupError(Exception):
+class GatewayStartupError(FatalConfigError):
     """Raised when gateway cannot start due to configuration issues."""
     pass

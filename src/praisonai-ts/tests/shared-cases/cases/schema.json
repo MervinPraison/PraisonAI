@@ -69,7 +69,7 @@
     },
     "differs": {
       "javascript": {
-        "why": "JavaScript asks for the schema in a request of its own, after the tools.",
+        "why": "A server that is not OpenAI's gets the schema in a request of its own, after the tools.",
         "expect": {
           "order": ["request", "weather Rome", "request", "request"],
           "requests": [

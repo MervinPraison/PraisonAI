@@ -52,23 +52,9 @@ def resolve_mcp_approval_risk(annotations: Any, approval: Optional[str] = None) 
 
 
 def _is_transport_closed(exc):
-    """True when ``exc`` means the stdio session is gone for good."""
-    try:
-        import anyio
-        if isinstance(exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)):
-            return True
-    except ImportError:
-        pass
-    if isinstance(exc, (BrokenPipeError, ConnectionResetError, EOFError)):
-        return True
-    try:
-        from mcp.shared.exceptions import McpError
-        from mcp.types import CONNECTION_CLOSED
-        if isinstance(exc, McpError) and getattr(getattr(exc, "error", None), "code", None) == CONNECTION_CLOSED:
-            return True
-    except ImportError:
-        pass
-    return False
+    """True when ``exc`` means the MCP transport/session is gone for good."""
+    from .mcp_schema_utils import is_session_lost
+    return is_session_lost(exc)
 
 
 # Runners that stop() has told to end their server. It may give up waiting for them.
@@ -835,7 +821,12 @@ class MCP:
                     raise ValueError("max_response_bytes is only supported for Streamable HTTP MCP servers")
                 # Legacy SSE URL - use SSE transport for backward compatibility
                 from .mcp_sse import SSEMCPClient
-                self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout)
+                headers = kwargs.pop('headers', None)
+                ignored = sorted(kwargs) + (['oauth'] if oauth else [])
+                if ignored:
+                    get_logger("mcp-wrapper").warning(
+                        "MCP over SSE does not support these options, they are ignored: %s", ", ".join(ignored))
+                self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout, headers=headers)
                 self._tools = self._own_remote_tools(self.sse_client.tools)
                 self.is_sse = True
                 self.is_http_stream = False
@@ -1757,13 +1748,17 @@ class MCP:
     def _close_transport_clients(self, wait: bool = True) -> None:
         """Close SSE / HTTP-stream / WebSocket clients (best effort).
 
-        ``wait=False`` (finalizer path) signals HTTP-stream and WebSocket
-        cleanup without waiting for their event loops."""
+        ``wait=False`` (finalizer path) signals the cleanup without waiting for
+        the clients' event loops."""
         # Shutdown SSE client if present
         if hasattr(self, 'sse_client') and self.sse_client is not None:
             try:
-                if hasattr(self.sse_client, 'shutdown'):
+                if not wait and hasattr(self.sse_client, '_force_cleanup'):
+                    self.sse_client._force_cleanup()
+                elif hasattr(self.sse_client, 'shutdown'):
                     self.sse_client.shutdown()
+                elif hasattr(self.sse_client, 'close'):
+                    self.sse_client.close()
             except Exception:
                 pass
         

@@ -36,8 +36,12 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass, asdict, field
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, asdict, field, fields
+from typing import Any, Callable, Dict, List, Optional
+
+from praisonaiagents._logging import get_logger
+
+logger = get_logger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -103,9 +107,9 @@ class Suggestion:
 class SuggestionStore:
     """Atomic JSON-backed store for pending automation suggestions.
 
-    Thread-safe via :class:`threading.RLock`.  Suggestions are persisted
-    to ``~/.praisonai/suggestions.json`` with atomic writes (write to
-    ``.tmp``, then ``os.replace``).
+    Suggestions are persisted to ``~/.praisonai/suggestions.json``. Each
+    change reads the newest saved state, applies the change and writes the
+    file atomically, all under a lock across threads and processes.
     """
 
     def __init__(self, path: Optional[str] = None):
@@ -126,29 +130,51 @@ class SuggestionStore:
             return
         try:
             with open(self._path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                new_suggestions = {}
-                for sid, d in data.items():
-                    if isinstance(d, dict):
-                        try:
-                            new_suggestions[sid] = Suggestion(**d)
-                        except TypeError:
-                            pass  # skip malformed entries
-                self._suggestions = new_suggestions
-        except (json.JSONDecodeError, OSError):
-            self._suggestions = {}  # corrupt file → start fresh
+                document = json.load(f)
+            self._validate_document(document)
+            self._suggestions = self._parse(document)
+        except (ValueError, OSError) as e:
+            logger.warning("Cannot read the suggestions in %s: %s", self._path, e)
+            self._suggestions = {}
 
-    def _save(self) -> None:
-        """Atomically persist the current state to disk."""
-        parent = os.path.dirname(self._path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        data = {sid: asdict(s) for sid, s in self._suggestions.items()}
-        tmp = self._path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, self._path)
+    @staticmethod
+    def _validate_document(data: Any) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("it does not hold a JSON object")
+
+    @staticmethod
+    def _parse(data: Dict[str, Any]) -> Dict[str, Suggestion]:
+        """The valid suggestions in ``data``; fields of a newer version are ignored."""
+        known = {f.name for f in fields(Suggestion)}
+        found = {}
+        for sid, entry in data.items():
+            if isinstance(entry, dict) and {"id", "blueprint_name"} <= entry.keys():
+                found[sid] = Suggestion(**{k: v for k, v in entry.items() if k in known})
+        return found
+
+    def _change(self, change: Callable[[], Any]) -> Any:
+        """Apply ``change`` to the newest saved suggestions, save, return its result.
+
+        Entries and fields that this version does not know are kept. A file
+        that does not hold a JSON object is moved aside to ``<path>.*.corrupt``.
+        """
+        from ..utils.atomic_io import update_json
+
+        def mutate(data: Any) -> Any:
+            loaded = self._parse(data)
+            self._suggestions = dict(loaded)
+            result = change()
+            for sid in loaded.keys() - self._suggestions.keys():
+                del data[sid]
+            for sid, suggestion in self._suggestions.items():
+                data[sid] = {**data.get(sid, {}), **asdict(suggestion)}
+            return result
+
+        os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
+        with self._lock:
+            return update_json(
+                self._path, mutate, validate=self._validate_document, indent=2, ensure_ascii=False,
+            )
 
     # -- public API ------------------------------------------------------------
 
@@ -165,7 +191,7 @@ class SuggestionStore:
             ``True`` if the suggestion was added, ``False`` if it was
             rejected due to the (per-principal) pending cap or dedup window.
         """
-        with self._lock:
+        def change() -> bool:
             now = time.time()
 
             # Only count active (non-dismissed, non-accepted, non-expired)
@@ -193,8 +219,9 @@ class SuggestionStore:
                     return False
 
             self._suggestions[suggestion.id] = suggestion
-            self._save()
             return True
+
+        return self._change(change)
 
     def get(self, suggestion_id: str) -> Optional[Suggestion]:
         """Return a suggestion by ID, or ``None``."""
@@ -219,6 +246,17 @@ class SuggestionStore:
                 and (principal is None or s.principal == principal)
             ]
 
+    def _mark(self, suggestion_id: str, principal: Optional[str], flag: str) -> bool:
+        """Set ``flag`` on a suggestion; False if it is missing or belongs to someone else."""
+        def change() -> bool:
+            s = self._suggestions.get(suggestion_id)
+            if s is None or (principal is not None and s.principal != principal):
+                return False
+            setattr(s, flag, True)
+            return True
+
+        return self._change(change)
+
     def accept(self, suggestion_id: str, principal: Optional[str] = None) -> bool:
         """Mark a suggestion as accepted.
 
@@ -233,15 +271,7 @@ class SuggestionStore:
             ``False`` if the suggestion was not found or is owned by a
             different principal.
         """
-        with self._lock:
-            s = self._suggestions.get(suggestion_id)
-            if s is None:
-                return False
-            if principal is not None and s.principal != principal:
-                return False
-            s.accepted = True
-            self._save()
-            return True
+        return self._mark(suggestion_id, principal, "accepted")
 
     def dismiss(self, suggestion_id: str, principal: Optional[str] = None) -> bool:
         """Mark a suggestion as dismissed (user declined).
@@ -256,26 +286,17 @@ class SuggestionStore:
             ``False`` if the suggestion was not found or is owned by a
             different principal.
         """
-        with self._lock:
-            s = self._suggestions.get(suggestion_id)
-            if s is None:
-                return False
-            if principal is not None and s.principal != principal:
-                return False
-            s.dismissed = True
-            self._save()
-            return True
+        return self._mark(suggestion_id, principal, "dismissed")
 
     def prune_expired(self) -> int:
         """Remove expired suggestions.  Returns count of pruned entries."""
-        now = time.time()
-        with self._lock:
+        def change() -> int:
+            now = time.time()
             before = len(self._suggestions)
             self._suggestions = {
                 sid: s for sid, s in self._suggestions.items()
                 if s.expires_at == 0 or s.expires_at > now
             }
-            pruned = before - len(self._suggestions)
-            if pruned:
-                self._save()
-            return pruned
+            return before - len(self._suggestions)
+
+        return self._change(change)

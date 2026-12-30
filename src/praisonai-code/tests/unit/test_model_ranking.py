@@ -1,15 +1,12 @@
-"""Regression tests for issue #5408 — capability-ranked zero-config default.
+"""Tests for the capability ranking of the model catalogue (issue #5408).
 
-The per-provider zero-config default must pick the *best available* (most
-capable) model rather than a fixed, often-weak representative like
-``gpt-4o-mini``. These tests cover:
+The ranking backs ``ModelCatalogue.best_available()``. The default model of a run
+does not use it: ``default_model_for_available_provider`` returns a fixed model
+for each provider (see ``test_default_model_is_stable.py``). These tests cover:
 
 1. ``ModelCatalogue.best_available`` ranks a capable model above a ``-mini`` one.
-2. ``default_model_for_available_provider`` returns the ranked capable model
-   when only ``OPENAI_API_KEY`` is present (not ``gpt-4o-mini``), and keeps the
-   provider prefix for prefixed providers (Anthropic).
-3. ``ModelCatalogue.refresh`` rebuilds the cache on demand.
-4. The catalogue cache lives under the canonical ``~/.praisonai`` home, not the
+2. ``ModelCatalogue.refresh`` rebuilds the cache on demand.
+3. The catalogue cache lives under the canonical ``~/.praisonai`` home, not the
    legacy ``~/.praison``.
 """
 

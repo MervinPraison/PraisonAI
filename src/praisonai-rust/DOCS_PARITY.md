@@ -18,7 +18,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 161 |
-| ✅ Agent | 44 | 6 | 903 |
+| ✅ Agent | 44 | 6 | 904 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 4 | 1 | 247 |
 | ✅ Audio | 3 | 1 | 168 |
@@ -32,7 +32,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Code Execution | 5 | 1 | 132 |
 | ✅ Conditions | 1 | 1 | 165 |
 | ✅ Configuration | 2 | 1 | 209 |
-| ✅ Context Management | 21 | 1 | 138 |
+| ✅ Context Management | 21 | 1 | 143 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 13 | 1 | 64 |
@@ -41,19 +41,19 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Evaluation | 5 | 1 | 178 |
 | ✅ Events | 3 | 1 | 163 |
 | ✅ Execution | 3 | 1 | 103 |
-| ✅ Failover | 4 | 1 | 219 |
+| ✅ Failover | 4 | 1 | 272 |
 | ✅ Files | 3 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
 | ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
 | ✅ Handoffs | 14 | 1 | 376 |
 | ✅ Hooks | 14 | 1 | 388 |
-| ✅ Image | 4 | 1 | 108 |
+| ✅ Image | 5 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 235 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 453 |
+| ✅ LLM | 16 | 1 | 461 |
 | ✅ Loops | 7 | 1 | 134 |
-| ✅ MCP | 12 | 1 | 222 |
+| ✅ MCP | 12 | 1 | 289 |
 | ✅ Memory | 11 | 1 | 273 |
 | ✅ OCR | 5 | 1 | 96 |
 | ✅ Optimizer | 1 | 1 | 317 |
@@ -83,7 +83,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 64 |
-| ✅ Vision | 3 | 1 | 137 |
+| ✅ Vision | 3 | 1 | 178 |
 | ✅ Web | 5 | 2 | 182 |
 | ✅ Workflows | 6 | 1 | 105 |
 
@@ -91,7 +91,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 260 lines)
+- ℹ️ CLI (1 docs, 282 lines)
 
 ---
 

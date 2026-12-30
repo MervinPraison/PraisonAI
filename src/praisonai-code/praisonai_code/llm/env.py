@@ -7,7 +7,7 @@ from environment variables, ensuring consistent precedence across all components
 
 import os
 from dataclasses import dataclass
-from typing import Optional, Callable, TYPE_CHECKING
+from typing import Collection, Optional, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonai_code.cli.configuration.resolver import ResolvedConfig
@@ -83,8 +83,8 @@ def _build_provider_defaults() -> tuple:
             ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
             ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
             ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-            ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-            ("COHERE_API_KEY", "cohere/command-r"),
+            ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+            ("COHERE_API_KEY", "cohere/command-a-03-2025"),
             ("OPENROUTER_API_KEY", f"openrouter/openai/{DEFAULT_FALLBACK_MODEL}"),
             ("OLLAMA_HOST", "ollama/llama3.2"),
         )
@@ -93,9 +93,10 @@ def _build_provider_defaults() -> tuple:
 _PROVIDER_DEFAULTS = _build_provider_defaults()
 
 
-def _first_configured_provider() -> tuple[str, str] | None:
+def _first_configured_provider(stored: Collection[str] = ()) -> tuple[str, str] | None:
     return next(
-        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS if os.environ.get(key_var)),
+        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS
+         if os.environ.get(key_var) or key_var in stored),
         None,
     )
 
@@ -110,57 +111,25 @@ def _load_model_catalogue():
         return None
 
 
-def _best_available_for_key(key_var: str, representative: str) -> str:
-    """Return the best-ranked model for the provider behind ``key_var``.
-
-    Ranks the provider's catalogued models by capability (tool-use, context,
-    …) so a zero-config run lands on a *capable* default instead of the fixed,
-    often-weak representative. The ranked bare id is re-prefixed to match the
-    runtime routing of the representative (e.g. ``anthropic/<id>``). Returns the
-    original ``representative`` unchanged if ranking yields nothing or errors,
-    so behaviour degrades to today's fixed default rather than failing.
-    """
-    try:
-        from praisonai_code.llm.catalogue import (
-            ModelCatalogue,
-            provider_for_model,
-        )
-
-        provider = provider_for_model(representative)
-        if not provider:
-            return representative
-        best = ModelCatalogue().best_available(provider)
-        if not best:
-            return representative
-        # Preserve the representative's provider prefix so runtime routing is
-        # unchanged; the catalogue stores bare ids (e.g. ``gpt-4o``), while the
-        # representative may be prefixed (e.g. ``anthropic/claude-...``).
-        prefix = representative[: -len(representative.split("/", 1)[-1])]
-        if prefix and not best.startswith(prefix):
-            return prefix + best.split("/", 1)[-1]
-        return best
-    except Exception:
-        return representative
-
-
 def default_model_for_available_provider(
-    *, validate: bool = False
+    *, validate: bool = False, stored: Collection[str] = ()
 ) -> str:
     """
     Choose a default model that matches an available provider credential.
 
     Inspects the same credential environment variables that ``is_configured``
-    knows about and returns a provider-appropriate default model. For the first
-    provider whose credential is present, the best-ranked (most capable) model
-    is chosen over the fixed representative. When no supported provider
-    credential is present, falls back to ``_DEFAULT_MODEL``.
+    knows about and returns the fixed default model of the first provider whose
+    credential is present, so every command and every run gets the same one.
+    When no supported provider credential is present, falls back to
+    ``_DEFAULT_MODEL``. ``stored`` names variables that count as set, because a
+    run fills them from the credential store.
     """
     catalogue = _load_model_catalogue() if validate else None
 
-    configured = _first_configured_provider()
+    configured = _first_configured_provider(stored)
     if configured is None:
         return _DEFAULT_MODEL
-    model = _best_available_for_key(*configured)
+    model = configured[1]
     if catalogue is not None:
         bare = model.split("/", 1)[-1]
         try:
@@ -170,19 +139,20 @@ def default_model_for_available_provider(
     return model
 
 
-def has_provider_credential() -> bool:
+def has_provider_credential(stored: Collection[str] = ()) -> bool:
     """Return ``True`` if any known cloud provider credential is in the env.
 
     Uses the same credential env-vars that :func:`default_model_for_available_provider`
     inspects, so callers can cheaply tell whether a hosted provider is available
     before deciding to fall back to a locally-detected model. ``OLLAMA_HOST`` is
     intentionally excluded here — a local host being set is not a *cloud* key and
-    is handled by the local-detection path.
+    is handled by the local-detection path. ``stored`` is as in
+    :func:`default_model_for_available_provider`.
     """
     for key_var, _model in _PROVIDER_DEFAULTS:
         if key_var == "OLLAMA_HOST":
             continue
-        if os.environ.get(key_var):
+        if os.environ.get(key_var) or key_var in stored:
             return True
     # A discovered (Python-registered / entry-point) provider's conventional
     # ``<PROVIDER>_API_KEY`` also counts as a cloud credential, so a first run
@@ -249,14 +219,15 @@ def resolve_llm_endpoint(
     default_base: str = _DEFAULT_BASE,
     fallback_lookup: Optional[Callable[[str], Optional[dict]]] = None,
     resolved_config: Optional["ResolvedConfig"] = None,
-    validate_model: bool = False
+    validate_model: bool = False,
+    model_override: Optional[str] = None,
 ) -> LLMEndpoint:
-    """Resolve LLM endpoint configuration from environment variables and config."""
-    env_model = _first_set(*_MODEL_VARS)
+    """Resolve an endpoint for an explicitly supplied model or the configured model."""
+    explicit_model = model_override or _first_set(*_MODEL_VARS)
 
     explicit_or_config_model = False
-    if env_model:
-        model = env_model
+    if explicit_model:
+        model = explicit_model
         explicit_or_config_model = True
     elif resolved_config and resolved_config.agent.model:
         model = resolved_config.agent.model
@@ -297,7 +268,7 @@ def resolve_llm_endpoint(
                 cred = fallback_lookup(provider)
                 if cred and cred.get("api_key"):
                     api_key = cred["api_key"]
-                    fallback_model = cred.get("model")
+                    fallback_model = None if model_override else cred.get("model")
                     fallback_base = cred.get("base_url")
                     if validate_model and fallback_model and catalogue:
                         try:

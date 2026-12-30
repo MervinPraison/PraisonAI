@@ -135,21 +135,16 @@ impl FileSearchCall {
 }
 
 /// Supported Deep Research providers
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     /// OpenAI Deep Research
+    #[default]
     OpenAI,
     /// Gemini Deep Research
     Gemini,
     /// LiteLLM unified interface
     LiteLLM,
-}
-
-impl Default for Provider {
-    fn default() -> Self {
-        Self::OpenAI
-    }
 }
 
 impl std::fmt::Display for Provider {
@@ -236,7 +231,10 @@ impl DeepResearchResponse {
 // RAG Types
 // =============================================================================
 
-/// RAG citation (alias for Citation)
+/// Another name for [`Citation`], the source of a deep research answer.
+///
+/// [`RAG`](crate::rag::RAG) returns [`rag::Citation`](crate::rag::Citation),
+/// which has other fields.
 pub type RAGCitation = Citation;
 
 /// Retrieval policy for RAG

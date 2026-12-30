@@ -23,6 +23,7 @@ Server Types:
 - openai: OpenAI API compatibility layer
 """
 
+from pathlib import Path
 from typing import List, Optional
 import re
 
@@ -328,7 +329,7 @@ def serve_mcp(
 def serve_acp(
     ctx: typer.Context,
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    agent: str = typer.Option("default", "--agent", "-a", help="Agent name or config file"),
+    agent: str = typer.Option("default", "--agent", "-a", help="Not supported yet: only the built-in agent, 'default'"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
     allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
@@ -352,8 +353,9 @@ def serve_acp(
     if allow or deny or permissions or permission_default:
         from praisonai_code.cli.commands.run import _parse_permissions
         from praisonai_code.cli.features._approval_bridge import apply_user_permissions
-        # "json": warnings go to stderr, because stdout carries the protocol
-        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default, "json"), ctx)
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+    from praisonai_code.cli.features._approval_bridge import check_user_permissions
+    check_user_permissions()
 
     try:
         # The ACP handler stays in the praisonai wrapper (its dependency
@@ -516,12 +518,14 @@ def serve_rag(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(9000, "--port", "-p", help="Port to bind to"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection name"),
+    config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path, also for the user, agent or run to search"),
 ):
     """Start RAG query server.
     
     Examples:
         praisonai serve rag
         praisonai serve rag --collection research --port 9000
+        praisonai serve rag --config rag.yaml
     """
     output = get_output_controller()
     
@@ -529,7 +533,7 @@ def serve_rag(
         from praisonai_code._wrapper_bridge import import_wrapper_module
 
         _mod = import_wrapper_module("praisonai.cli.commands.rag")
-        _mod._run_rag_server(host=host, port=port, collection=collection)
+        _mod._run_rag_server(host=host, port=port, collection=collection, config=config)
     except typer.Exit:
         raise
     except ImportError as e:
@@ -599,41 +603,54 @@ def serve_scheduler(
 
 @app.command("recipe")
 def serve_recipe(
-    host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
-    port: int = typer.Option(8765, "--port", "-p", help="Port to bind to"),
-    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Recipe name to execute"),
-    config: Optional[str] = typer.Option(None, "--config", "-c", help="Config file path"),
+    host: Optional[str] = typer.Option(None, "--host", "-h", help="Host to bind to (default: 127.0.0.1)"),
+    port: Optional[int] = typer.Option(None, "--port", "-p", help="Port to bind to (default: 8765)"),
+    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Serve one recipe through the gateway instead of all recipes over REST"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to a serve.yaml file"),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload"),
+    workers: Optional[int] = typer.Option(None, "--workers", "-w", help="Number of worker processes (default: 1)"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key that clients must send"),
+    cors: Optional[str] = typer.Option(None, "--cors", help="CORS origins, comma-separated or * (default: *)"),
+    metrics: bool = typer.Option(False, "--metrics", help="Enable the /metrics endpoint"),
+    admin: bool = typer.Option(False, "--admin", help="Enable the /admin endpoints"),
 ):
-    """Start recipe runner server.
-    
+    """Start the recipe server.
+
+    Without --recipe, all recipes are served as a REST API under /v1/recipes.
+    With --recipe, one recipe answers through the WebSocket gateway.
+
     Examples:
         praisonai serve recipe
         praisonai serve recipe --port 8765 --reload
+        praisonai serve recipe --api-key my-secret-key --workers 4
+        praisonai serve recipe --recipe my-recipe
     """
     output = get_output_controller()
     try:
-        if config or reload:
+        if not recipe:
             from praisonai_code._wrapper_bridge import import_wrapper_module
 
-            _mod = import_wrapper_module("praisonai.cli.features.serve")
-            handle_serve_command = getattr(_mod, "handle_serve_command")
-            args = ["recipe", "--host", host, "--port", str(port)]
-            if recipe:
-                args.extend(["--recipe", recipe])
-            if config:
-                args.extend(["--config", config])
-            if reload:
-                args.append("--reload")
-            raise typer.Exit(handle_serve_command(args) or 0)
-        if not recipe:
-            output.print_error("A recipe name is required (e.g. --recipe my-recipe)")
+            recipe_cmd = import_wrapper_module("praisonai.cli.commands.recipe")
+            recipe_cmd.start_recipe_server(
+                host=host,
+                port=port,
+                reload=reload,
+                workers=workers,
+                config=config,
+                api_key=api_key,
+                cors=cors,
+                metrics=metrics,
+                admin=admin,
+            )
+            return
+        if config or reload or workers or api_key or metrics or admin or cors:
+            output.print_error("With --recipe, only --host and --port can be used")
             raise typer.Exit(2)
         from praisonai_code._bot_bridge import import_bot_module
 
         recipe_mod = import_bot_module("praisonai_bot.cli.features.recipe_gateway")
         exit_code = recipe_mod.run_recipe_gateway(
-            host=host, port=port, recipe_name=recipe
+            host=host or "127.0.0.1", port=8765 if port is None else port, recipe_name=recipe
         )
         raise typer.Exit(exit_code)
     except typer.Exit:
@@ -648,6 +665,7 @@ def serve_a2a(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(8001, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start Agent-to-Agent protocol server.
     
@@ -658,6 +676,8 @@ def serve_a2a(
         praisonai serve a2a --port 8001
     """
     args = ["a2a", "--host", host, "--port", str(port), "--file", file]
+    if api_key:
+        args.append(f"--api-key={api_key}")
     _serve(args, "A2A serve")
 
 
@@ -708,6 +728,7 @@ def serve_unified(
     port: int = typer.Option(8765, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start unified server with all providers.
     
@@ -720,6 +741,8 @@ def serve_unified(
     args = ["unified", "--host", host, "--port", str(port), "--file", file]
     if reload:
         args.append("--reload")
+    if api_key:
+        args.append(f"--api-key={api_key}")
     _serve(args, "Unified serve")
 
 

@@ -18,6 +18,7 @@ Storage Structure:
 
 import os
 import json
+import re
 import time
 import sys
 import hashlib
@@ -26,6 +27,7 @@ from praisonaiagents._logging import get_logger
 from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 from praisonaiagents.utils.safe_path import safe_child
 import threading
+import unicodedata
 import weakref
 from collections import Counter
 from pathlib import Path
@@ -88,17 +90,42 @@ def _shared_store_lock(path):
         return lock
 
 
-def _match_terms(text: str) -> Set[str]:
-    """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
+# Two texts have no word in common because of the endings of "she'll", "we're" and "I've",
+# or because "won't" and "can't" start with "won" and "can".
+_CONTRACTION_RE = re.compile("(?:\\b\\w*n't|'(?:ll|re|ve))$")
+
+
+def _without_punctuation(word: str) -> Set[str]:
+    """``word`` without the punctuation around it, and its parts of two or more characters.
+
+    "alice?" gives "alice", "alice's" gives "alice's" and "alice", "c++?" gives "c++".
+    """
+    marks = {c for c in word if unicodedata.category(c)[0] in "PS"}
+    # The marks at the end of "C++" and "C#" are part of the name.
+    core = word.lstrip("".join(marks)).rstrip("".join(marks - {"+", "#"}))
+    parts = "".join(" " if c in marks else c for c in _CONTRACTION_RE.sub("", core)).split()
+    return {core, *(part for part in parts if len(part) > 1)} - {""}
+
+
+def _match_terms(text: str, as_written: bool = False) -> Set[str]:
+    """Whitespace words with and without punctuation, plus bigrams of Han, kana and Hangul runs.
+
+    A question ends in "?" and a fact in ".", so "alice?" has to match "alice"
+    and "alice:". The word as written stays a term.
+    ``as_written`` leaves out the words without punctuation.
 
     Korean attaches particles to words ("서울에") and Chinese and Japanese use
     no spaces, so a query word is usually only part of a written word. The
     bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
-    Text without those scripts yields exactly ``set(text.split())``.
+    Text without punctuation and those scripts yields exactly ``set(text.split())``.
     """
+    if not as_written:
+        text = text.replace("\u2019", "'")  # typed and typeset text use different apostrophes
     terms: Set[str] = set()
     for word in text.split():
         terms.add(word)
+        if not as_written and not word.isalnum():
+            terms.update(_without_punctuation(word))
         for run in CJK_RUN_RE.findall(word):
             terms.update(cjk_terms(run))
     return terms
@@ -993,6 +1020,7 @@ class FileMemory:
         query: str,
         memory_types: Optional[List[str]] = None,
         limit: int = 10,
+        as_written: bool = False,
         **kwargs
     ) -> List[Dict[str, Any]]:
         """
@@ -1002,6 +1030,7 @@ class FileMemory:
             query: Search query
             memory_types: List of types to search (short_term, long_term, entity, episodic)
             limit: Maximum results
+            as_written: Compare words with the punctuation next to them
             **kwargs: Accepted and ignored, as in the other search methods. This
                 store is one directory per instance and does not filter by user
             
@@ -1013,7 +1042,7 @@ class FileMemory:
         
         results = []
         query_lower = query.lower()
-        query_words = _match_terms(query_lower)
+        query_words = _match_terms(query_lower, as_written)
         single_cjk = {
             word for word in query_words
             if len(word) == 1 and CJK_RUN_RE.fullmatch(word)
@@ -1028,7 +1057,7 @@ class FileMemory:
                 return 1.0
             
             # Word overlap
-            text_words = _match_terms(text_lower)
+            text_words = _match_terms(text_lower, as_written)
             overlap = len(query_words & text_words)
             if single_cjk:
                 # Stored runs have bigrams, so check singleton query terms directly.
@@ -1468,8 +1497,8 @@ class FileMemory:
         Returns:
             Number of memories deleted
         """
-        # Search for matching memories
-        results = self.search(query, memory_types=memory_types, limit=limit)
+        # A deleted memory is gone, so match strictly: "Alice's birthday" must not take "Alice: ..."
+        results = self.search(query, memory_types=memory_types, limit=limit, as_written=True)
         
         # Extract IDs and delete
         deleted = 0

@@ -218,6 +218,8 @@ export interface TaskConfig<TValue = any> {
     skipOnFailure?: boolean;
     /** Python parity: retry_delay (float, default 0.0). Seconds. */
     retryDelay?: number;
+    /** Python parity: max_retry_delay (float, default 300). Longest wait in seconds between two retries. */
+    maxRetryDelay?: number;
     /** Python parity: on_error (str, default "stop"). */
     onError?: TaskOnError;
     /** Python parity: action (Optional[str], default None). Alias for `description`. */
@@ -327,7 +329,10 @@ export class Task<TValue = any> {
     /** Python parity: create_directory (Optional[bool], default False). */
     createDirectory: boolean;
     /** Python parity: id (Optional[int], default None → uuid4). */
-    id: number | string;
+    private _id?: number | string;
+    /** Made at the first use: Cloudflare Workers have no random values while a module loads. */
+    get id(): number | string { return (this._id ??= randomUUID()); }
+    set id(id: number | string) { this._id = id; }
     /** Python parity: images (Optional[List[str]], default None). */
     images: string[];
     /** Python parity: next_tasks (Optional[List[str]], default None). */
@@ -372,6 +377,8 @@ export class Task<TValue = any> {
     skipOnFailure: boolean;
     /** Python parity: retry_delay (float, default 0.0). */
     retryDelay: number;
+    /** Python parity: max_retry_delay (float, default 300). */
+    maxRetryDelay: number;
     /** Python parity: on_error (str, default "stop"). */
     onError: TaskOnError;
     /** Python parity: action (Optional[str], default None). Always mirrors `description` once resolved. */
@@ -461,7 +468,7 @@ export class Task<TValue = any> {
         this.status = config.status ?? 'not started';
         this.result = config.result ?? null;
         this.createDirectory = config.createDirectory ?? false;
-        this.id = config.id ?? randomUUID();
+        this._id = config.id;
         this.images = config.images ?? [];
         this.nextTasks = config.nextTasks ?? [];
         this.taskType = config.taskType ?? 'task';
@@ -485,6 +492,7 @@ export class Task<TValue = any> {
         this.variables = config.variables ?? {};
         this.skipOnFailure = config.skipOnFailure ?? false;
         this.retryDelay = config.retryDelay ?? 0;
+        this.maxRetryDelay = config.maxRetryDelay ?? 300;
         this.onError = config.onError ?? 'stop';
         this.handler = config.handler;
         this.shouldRun = config.shouldRun;
@@ -552,7 +560,7 @@ export class Task<TValue = any> {
             notYetHonoured('Task', 'taskType');
         }
 
-        Logger.debug(`Task created: ${this.name ?? this.id}`);
+        Logger.debug(`Task created: ${this.name ?? this._id ?? this.description}`);
     }
 
     /**

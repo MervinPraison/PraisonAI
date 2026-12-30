@@ -39,53 +39,20 @@ def _patch_small_model(monkeypatch, small_model):
 
 
 class TestSummarizeFnRouting:
-    def test_uses_small_model_when_configured(self, monkeypatch):
-        _patch_small_model(monkeypatch, "cheap-model")
+    @pytest.mark.parametrize("small_model, asked", [("cheap-model", "cheap-model"), (None, "primary-model")])
+    def test_asks_the_small_model_or_the_primary(self, monkeypatch, small_model, asked):
+        _patch_small_model(monkeypatch, small_model)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         agent = Agent(instructions="test", llm="primary-model")
+        models = []
 
-        captured = {}
-        fake_client = MagicMock()
+        async def complete(_dispatcher=None, **kwargs):
+            models.append(_dispatcher.model if _dispatcher else agent.llm)
+            return "summary"
 
-        def _create(model, **kwargs):
-            captured["model"] = model
-            resp = MagicMock()
-            resp.choices[0].message.content = "summary"
-            return resp
-
-        fake_client.chat.completions.create.side_effect = _create
-
-        with patch(
-            "praisonaiagents.agent.agent._get_llm_functions",
-            return_value={"get_openai_client": lambda *a, **k: fake_client},
-        ):
-            fn = agent._create_llm_summarize_fn()
-            fn([{"role": "user", "content": "hello"}])
-
-        assert captured["model"] == "cheap-model"
-
-    def test_falls_back_to_primary_when_unset(self, monkeypatch):
-        _patch_small_model(monkeypatch, None)
-        agent = Agent(instructions="test", llm="primary-model")
-
-        captured = {}
-        fake_client = MagicMock()
-
-        def _create(model, **kwargs):
-            captured["model"] = model
-            resp = MagicMock()
-            resp.choices[0].message.content = "summary"
-            return resp
-
-        fake_client.chat.completions.create.side_effect = _create
-
-        with patch(
-            "praisonaiagents.agent.agent._get_llm_functions",
-            return_value={"get_openai_client": lambda *a, **k: fake_client},
-        ):
-            fn = agent._create_llm_summarize_fn()
-            fn([{"role": "user", "content": "hello"}])
-
-        assert captured["model"] == "primary-model"
+        monkeypatch.setattr(agent, "_execute_unified_achat_completion", complete)
+        assert agent._create_llm_summarize_fn()([{"role": "user", "content": "hello"}]) == "summary"
+        assert models == [asked]
 
 
 def _models_judging(agent, guardrail_fn, base_url="http://compatible.example/v1", api="chat"):

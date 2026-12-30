@@ -8,9 +8,15 @@ MessageHookMixin — fire MESSAGE_RECEIVED / MESSAGE_SENDING / MESSAGE_SENT hook
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 import os
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
@@ -21,6 +27,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MAX_SENT_MESSAGES = 1_024
+
+# One thread for each event loop: message hooks run one at a time, as they did on the loop.
+_HOOK_THREADS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Set while a message hook runs. A message that the hook sends must not wait for the hook to end.
+_IN_MESSAGE_HOOK: contextvars.ContextVar[bool] = contextvars.ContextVar("in_message_hook", default=False)
 
 
 class ChatAdapterMixin:
@@ -130,6 +141,7 @@ class ChatCommandMixin:
                 route = {
                     "account": getattr(self.config, "account", "default"),
                     "chat_id": msg.channel.channel_id if msg.channel else "",
+                    "chat_type": msg.channel.channel_type if msg.channel else "",
                 }
             getattr(self, session_attr).reset(_user(msg), **route)
             return "Session reset. Send a message to start a new conversation."
@@ -495,6 +507,95 @@ class MessageHookMixin:
         self._bot_loop_guard = guard
         return guard
 
+    async def _fire_off_loop(self, event: str, *args: Any, **kwargs: Any) -> Any:
+        """Call ``fire_<event>()`` without holding up the event loop."""
+        fire = getattr(self, f"fire_{event}")
+        registry = getattr(self._get_hook_runner(), "registry", None)
+        loop = asyncio.get_running_loop()
+        thread = _HOOK_THREADS.get(loop)
+        if (
+            registry is None or not registry.has_hooks(event)
+            or (thread is None and _IN_MESSAGE_HOOK.get())  # already on a thread for hooks
+            # An adapter's own version may use the loop, and is called as before.
+            or getattr(fire, "__func__", None) is not getattr(MessageHookMixin, f"fire_{event}")
+        ):
+            return fire(*args, **kwargs)
+        if thread is None:
+            thread = _HOOK_THREADS[loop] = ThreadPoolExecutor(1, thread_name_prefix="message-hooks")
+        elif _IN_MESSAGE_HOOK.get():
+            thread = ThreadPoolExecutor(1)  # a hook sends this message, and may wait for it
+        context = contextvars.copy_context()
+        context.run(_IN_MESSAGE_HOOK.set, True)
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        track_work = getattr(session, "sending", nullcontext)
+        if event == "message_received":
+            track_work = getattr(session, "receiving_hook", track_work)
+        with track_work():  # a shutdown waits for it
+            # In a loop of its own: there, a time limit also ends the wait for a hook that blocks.
+            return await loop.run_in_executor(
+                thread, lambda: context.run(asyncio.run, self._fire_off_loop(event, *args, **kwargs)))
+
+    async def afire_message_received(self, message: Any) -> Dict[str, Any]:
+        """:meth:`fire_message_received` for async code: slow hooks do not hold up the event loop."""
+        from ._debounce import should_debounce_inbound
+        from ._session import clear_routed_turn
+
+        # Here too: the hooks run in a copy of the context.
+        clear_routed_turn()
+        self._use_profile_of(message)
+        album_id = getattr(message, "_inbound_media_group_id", None)
+        if album_id is None:
+            debouncer = getattr(self, "_debouncer", None)
+            window = getattr(debouncer, "_debounce_s", 0)
+            max_wait = getattr(debouncer, "_max_wait_s", 0) or window
+        else:
+            album = getattr(self, "_album", None)
+            window = getattr(album, "_window_s", 0)
+            max_wait = window * getattr(album, "_max_items", 1)
+        # Album siblings and text bursts have independent deadlines.
+        key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
+               getattr(message, "thread_id", None), album_id)
+        bursts = self.__dict__.setdefault("_inbound_hooks", {})
+        if not window or (album_id is None and not should_debounce_inbound(message.content or "")):
+            bursts.pop(key, None)  # a command does not wait for later messages, and ends the burst
+            return await self._fire_off_loop("message_received", message)
+        now = asyncio.get_running_loop().time()
+        burst = bursts.get(key)
+        if burst is None or now >= burst.deadline:
+            burst = bursts[key] = SimpleNamespace(
+                hooks=0, joined=False, done=asyncio.Event(),
+                deadline=now + max_wait, max_deadline=now + max_wait,
+            )
+        if album_id is not None:
+            # Follow the collector's silence window, with a finite total span
+            # even if more parts keep arriving while the hooks are pending.
+            burst.deadline = min(now + window, burst.max_deadline)
+        burst.hooks += 1
+        try:
+            result = await self._fire_off_loop("message_received", message)
+        finally:
+            burst.hooks -= 1
+            if not burst.hooks:
+                burst.done.set()
+                if bursts.get(key) is burst:
+                    del bursts[key]
+        if burst.hooks:
+            burst.joined = True
+            await burst.done.wait()
+        elif burst.joined:
+            await asyncio.sleep(0)  # the earlier messages go first
+        return result
+
+    async def afire_message_sending(
+        self, channel_id: str, content: str, reply_to: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """:meth:`fire_message_sending` for async code: slow hooks do not hold up the event loop."""
+        return await self._fire_off_loop("message_sending", channel_id, content, reply_to=reply_to)
+
+    async def afire_message_sent(self, channel_id: str, content: str, message_id: str = "") -> None:
+        """:meth:`fire_message_sent` for async code: slow hooks do not hold up the event loop."""
+        await self._fire_off_loop("message_sent", channel_id, content, message_id)
+
     @staticmethod
     def _run_hooks_blocking(runner: Any, event: Any, event_input: Any) -> List[Any]:
         """Execute hooks and return their results, safe from any context.
@@ -508,8 +609,6 @@ class MessageHookMixin:
         thread (its own loop) so the blocking/redaction decision is always
         available synchronously. Outside a loop we use the fast ``execute_sync``.
         """
-        import asyncio
-
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -527,7 +626,7 @@ class MessageHookMixin:
             return asyncio.run(runner.execute(event, event_input))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(_run).result()
+            return pool.submit(contextvars.copy_context().run, _run).result()
 
     @staticmethod
     def _extract_modified_content(hook_results: List[Any]) -> Optional[str]:
@@ -670,6 +769,17 @@ class MessageHookMixin:
             if getattr(handler, "resolves_route", False):
                 await handler(message)
 
+    def _use_profile_of(self, message: Any) -> None:
+        """Act on the history that a gateway route gives to the chat of ``message``.
+
+        It is chosen as soon as the message arrives, because a command such as
+        /new must act on that history too.
+        """
+        profile_of = getattr(self, "_profile_of", None)
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        if profile_of is not None and session is not None:
+            session.use_profile(profile_of(message))
+
     def fire_message_received(self, message: Any) -> Dict[str, Any]:
         """Fire MESSAGE_RECEIVED hook when an incoming message arrives.
 
@@ -729,6 +839,7 @@ class MessageHookMixin:
             logger.debug("Message dropped: sender is on the channel blocklist")
             result["drop"] = True
             return result
+        self._use_profile_of(message)
         if username := getattr(author, 'username', None):
             # Sender -> username, so a config reload can judge runs by ``@name`` entries.
             self.__dict__.setdefault('_usernames', {})[str(author.user_id)] = username
@@ -911,27 +1022,10 @@ class MessageHookMixin:
         return result
 
     def _redact_outbound(self, content: str) -> str:
-        """Scrub secrets/credentials from outbound text before it leaves.
+        """Scrub secrets from outbound text; see :func:`._redact.redact_outbound_text`."""
+        from ._redact import redact_outbound_text
 
-        Uses an injected :class:`OutboundRedactor` when present (e.g. one that
-        also applies a PII policy), otherwise the core safe-by-default
-        :func:`redact_outbound` primitive. Opt-out via ``_redact_secrets_outbound
-        = False``. Never raises — a scrubber error returns the text unchanged
-        rather than blocking delivery.
-        """
-        if not content or not isinstance(content, str):
-            return content
-        if not getattr(self, "_redact_secrets_outbound", True):
-            return content
-        redactor = getattr(self, "_outbound_redactor", None)
-        try:
-            if redactor is not None:
-                return redactor.redact(content)
-            from praisonaiagents.secrets import redact_outbound
-            return redact_outbound(content)
-        except Exception as e:  # pragma: no cover — never block delivery
-            logger.debug(f"Outbound redaction skipped (non-fatal): {e}")
-            return content
+        return redact_outbound_text(content, self)
 
     _DEFAULT_EMPTY_FINAL = "Task completed — no message to show."
 

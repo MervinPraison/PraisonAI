@@ -17,6 +17,7 @@ from typing import (
     Protocol,
     Set,
     Tuple,
+    Union,
     runtime_checkable,
 )
 
@@ -159,6 +160,9 @@ _TRUSTED_PROXY_AUTH_KEYS = frozenset({
 })
 
 
+_MAX_IDENTITY_LENGTH = 256  # an e-mail address has at most 254
+
+
 def _filter_valid_scopes(scopes: Any) -> List[str]:
     """Return validated ``OperatorScope`` names, warning on unknown entries."""
     from .protocols import OperatorScope
@@ -211,8 +215,10 @@ class TrustedProxyAuthConfig:
         normalised: Dict[str, Any] = {}
         for user_id, grant in self.scopes_by_user.items():
             key = str(user_id).strip()
-            if not key:
-                raise ValueError("trusted_proxy.scopes_by_user keys must be non-empty")
+            if not key or len(key) > _MAX_IDENTITY_LENGTH:
+                raise ValueError(
+                    f"trusted_proxy.scopes_by_user keys must have 1 to {_MAX_IDENTITY_LENGTH} characters"
+                )
             if isinstance(grant, str) or (
                 isinstance(grant, Mapping) and isinstance(grant.get("scopes"), str)
             ):
@@ -240,7 +246,7 @@ class TrustedProxyAuthConfig:
         if "\r" in identity or "\n" in identity:
             return None
         clean = identity.strip()
-        if not clean:
+        if not clean or len(clean) > _MAX_IDENTITY_LENGTH:
             return None
 
         if clean in self.scopes_by_user:
@@ -313,9 +319,6 @@ def parse_trusted_proxy_auth(
     if isinstance(raw, TrustedProxyAuthConfig):
         return raw
     return TrustedProxyAuthConfig.from_dict(raw)
-
-
-_parse_trusted_proxy_auth = parse_trusted_proxy_auth
 
 
 def _parse_auth_scopes(gw_data: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1808,6 +1811,7 @@ class ChannelRouteConfig:
         routes: Mapping of context → agent_id
                 Keys: "dm", "group", "channel", "default"
                 Values: agent ID strings
+                A webhook channel takes a list of event filters instead.
         enabled: Whether this channel is enabled
         metadata: Additional channel-specific configuration
     """
@@ -1815,7 +1819,8 @@ class ChannelRouteConfig:
     channel_type: str
     token_env: str = ""
     app_token_env: Optional[str] = None
-    routes: Dict[str, str] = field(default_factory=lambda: {"default": "default"})
+    routes: Union[Dict[str, str], List[Dict[str, Any]]] = field(
+        default_factory=lambda: {"default": "default"})
     enabled: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
     
@@ -1828,6 +1833,8 @@ class ChannelRouteConfig:
         Returns:
             The agent ID for the given context, falling back to "default" route.
         """
+        if isinstance(self.routes, list):
+            return next((r["agent"] for r in self.routes if r.get("agent")), "default")
         return self.routes.get(context, self.routes.get("default", "default"))
     
     def to_dict(self) -> Dict[str, Any]:
@@ -1836,7 +1843,7 @@ class ChannelRouteConfig:
             "channel_type": self.channel_type,
             "token_env": self.token_env,
             "app_token_env": self.app_token_env,
-            "routes": dict(self.routes),
+            "routes": self.routes.copy(),
             "enabled": self.enabled,
             "metadata": dict(self.metadata),
         }
@@ -1945,6 +1952,10 @@ class MultiChannelGatewayConfig:
             _check_unknown_keys(
                 gw_data, set(cls._KNOWN_GATEWAY_KEYS), "gateway", strict
             )
+            if isinstance(gw_data.get("auth"), dict):
+                _check_unknown_keys(
+                    gw_data["auth"], {"tokens", "trusted_proxy"}, "gateway.auth", strict
+                )
         
         gateway_config = GatewayConfig._from_mapping(
             gw_data if isinstance(gw_data, dict) else {},

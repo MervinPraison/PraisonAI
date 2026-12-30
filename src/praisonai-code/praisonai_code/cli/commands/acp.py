@@ -18,18 +18,18 @@ app = typer.Typer(help="Agent Client Protocol server")
 def acp_main(
     ctx: typer.Context,
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    agent: str = typer.Option("default", "--agent", "-a", help="Agent name or configuration file"),
-    agents_file: Optional[str] = typer.Option(None, "--agents", help="Multi-agent configuration YAML file"),
-    router: bool = typer.Option(False, "--router", help="Enable router agent for task delegation"),
+    agent: str = typer.Option("default", "--agent", "-a", help="Not supported yet: only the built-in agent, 'default'"),
+    agents_file: Optional[str] = typer.Option(None, "--agents", help="Not supported yet"),
+    router: bool = typer.Option(False, "--router", help="Not supported yet"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
-    resume: Optional[str] = typer.Option(None, "--resume", "-r", help="Resume session by ID"),
-    last: bool = typer.Option(False, "--last", help="Resume the last session"),
+    resume: Optional[str] = typer.Option(None, "--resume", "-r", help="Continue the saved session with this ID"),
+    last: bool = typer.Option(False, "--last", help="Continue the last session of the project folder"),
     approve: str = typer.Option("manual", "--approve", help="Approval mode: manual, auto, scoped"),
     read_only: bool = typer.Option(True, "--read-only/--allow-write", help="Read-only mode"),
     allow_shell: bool = typer.Option(False, "--allow-shell", help="Allow shell command execution"),
     allow_network: bool = typer.Option(False, "--allow-network", help="Allow network requests"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
-    profile: Optional[str] = typer.Option(None, "--profile", help="Use named profile from config"),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Not supported yet"),
     allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
     deny: Optional[List[str]] = typer.Option(None, "--deny", help="Permission pattern to deny (e.g., 'bash:rm *'). Can be repeated."),
     permissions: Optional[str] = typer.Option(None, "--permissions", help="Permission file path (YAML or JSON) with allow/deny rules"),
@@ -50,8 +50,9 @@ def acp_main(
     if allow or deny or permissions or permission_default:
         from praisonai_code.cli.commands.run import _parse_permissions
         from praisonai_code.cli.features._approval_bridge import apply_user_permissions
-        # "json": warnings go to stderr, because stdout carries the protocol
-        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default, "json"), ctx)
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+    from praisonai_code.cli.features._approval_bridge import check_user_permissions
+    check_user_permissions()
 
     # Build args for existing handler
     args = [

@@ -714,7 +714,11 @@ def _load_edit_tools(config: ToolConfig) -> Dict[str, Callable]:
     if config.approval_mode == "auto":
         try:
             from praisonaiagents.approval import add_yaml_approved_tools
-            add_yaml_approved_tools(["edit_file", "apply_patch"])
+            try:
+                # The user's own ``ask`` rules still ask, as they do for the ACP tools.
+                add_yaml_approved_tools(["edit_file", "apply_patch"], unless_asked=True)
+            except TypeError:  # an older core
+                add_yaml_approved_tools(["edit_file", "apply_patch"])
         except ImportError:
             # Older core without the non-clobbering merge helper: fall back but
             # preserve every tool already approved in this context (not just the
@@ -868,10 +872,15 @@ def _load_acp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
+        runtime, all_tools = _get_shared_runtime(config)
         
         for tool in all_tools:
             name = tool.__name__
+            if name == "acp_execute_command":
+                from praisonaiagents.tools.path_safety import start_folder
+
+                # The folder a call starts in, for the agent's permission check.
+                tool.command_folder = functools.partial(start_folder, os.path.realpath(runtime.config.workspace))
             if name.startswith("acp_"):
                 tools[name] = tool
         

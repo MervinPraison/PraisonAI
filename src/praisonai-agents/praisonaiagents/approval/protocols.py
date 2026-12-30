@@ -37,6 +37,8 @@ class ApprovalRequest:
                      is true when an ``ask`` rule of another agent caused the
                      request. Only the backend can honour that: it should ask a
                      person, not apply a mode or an allow rule of its own.
+                     ``context["workspace"]`` is the folder in which a shell
+                     command starts, where that is not the current one.
         approval_id: Stable correlation id that survives a process restart
                      and can be matched to an inbound channel callback.
                      Auto-generated when not supplied.

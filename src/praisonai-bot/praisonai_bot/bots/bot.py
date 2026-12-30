@@ -111,7 +111,6 @@ class Bot:
         **kwargs: Any,
     ):
         self._platform = platform.lower().strip()
-        self._agent = agent
         self._explicit_token = token
         self._config = config
         # Issue #2485: optional out-of-process relay transport. When provided,
@@ -126,6 +125,7 @@ class Bot:
         # ``_session`` attribute).
         self._identity_resolver = identity_resolver
         self._kwargs = kwargs
+        self._agent = self._own_agent(agent)
 
         # Issue #2372: optional delivery router, set by the owning BotOS so the
         # adapter's ``_session`` can register a concrete ``BotOutboundMessenger``
@@ -173,9 +173,11 @@ class Bot:
 
     @agent.setter
     def agent(self, value: Any) -> None:
-        self._agent = value
+        self._agent = own = self._own_agent(value)
         if self._adapter and hasattr(self._adapter, 'set_agent'):
-            self._adapter.set_agent(value)
+            if own is not value:  # a copy for the limits that this platform sets
+                own = self._apply_smart_defaults(own)
+            self._adapter.set_agent(own)
 
     @property
     def token(self) -> str:
@@ -209,18 +211,48 @@ class Bot:
         if session_key is None:
             import uuid
             session_key = str(uuid.uuid4())[:8]
-        return apply_bot_smart_defaults(agent, self._config, session_key=session_key)
+        return apply_bot_smart_defaults(agent, self._agent_settings(), session_key=session_key)
+
+    def _agent_settings(self) -> Any:
+        """What the config and the settings passed next to it write for the agent."""
+        if self._config is None:
+            from ._defaults import written_settings
+            return written_settings(self._kwargs)
+        from ._channel_access import with_settings
+        return with_settings(self._config, self._kwargs)
+
+    def _own_agent(self, agent: Any) -> Any:
+        """A copy of *agent* when this platform limits it, because another one may share it."""
+        written = {k: v for k, v in self._kwargs.items() if k.startswith(("workspace_", "learn", "session_learning", "default_tools"))}
+        if (self._config is None and not written) or not hasattr(agent, "clone_for_channel"):
+            return agent
+        from types import SimpleNamespace
+
+        from ._channel_access import with_settings
+        from ._defaults import _learning_opt_out, _workspace_is_set
+
+        config = with_settings(self._config or SimpleNamespace(), written)
+        if not (_workspace_is_set(config) or _learning_opt_out(config) or "default_tools" in written):
+            return agent
+        copied = agent.clone_for_channel()
+        if user_id := getattr(agent, "user_id", None):  # the copy does not carry it
+            copied.user_id = user_id
+        return copied
 
     def _adapter_config(self) -> Optional[Any]:
-        """The given config with the channel's access settings, else one built from them."""
-        from ._channel_access import channel_access_kwargs, with_access
+        """The given config with the settings passed next to it, else one built from them."""
+        from ._channel_access import (
+            channel_access_kwargs, channel_settings, with_access, with_settings,
+        )
 
         access = channel_access_kwargs(self._kwargs)
-        if self._config is not None or not access:
-            return with_access(self._config, access)
+        if self._config is not None:
+            return with_settings(with_access(self._config, access), self._kwargs)
+        if not access and not channel_settings(self._kwargs):
+            return None
         from praisonaiagents.bots import BotConfig
 
-        return BotConfig(token=self.token, **access)
+        return with_settings(BotConfig(token=self.token, **access), self._kwargs)
 
     def _build_adapter(self) -> Any:
         """Lazy-resolve and instantiate the platform adapter."""
@@ -246,7 +278,7 @@ class Bot:
             self._apply_pending_commands(relay)
             return relay
 
-        from ._channel_access import ACCESS_KEYS, accepts
+        from ._channel_access import ACCESS_KEYS, CONFIG_ONLY, accepts
         from ._registry import resolve_adapter
 
         adapter_cls = resolve_adapter(self._platform)
@@ -283,7 +315,7 @@ class Bot:
         # Merge user kwargs (override defaults)
         init_kwargs.update({
             key: value for key, value in self._kwargs.items()
-            if key not in ACCESS_KEYS or accepts(adapter_cls, key)
+            if key not in (*ACCESS_KEYS, *CONFIG_ONLY) or accepts(adapter_cls, key)
         })
         supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
         streaming = init_kwargs.pop("streaming", None) if supports_streaming else None

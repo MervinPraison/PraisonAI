@@ -216,6 +216,8 @@ async def join_burst(
     """
     from ._ingress import InboundJournal
 
+    if getattr(session, "_draining", False) is True:  # each sender is told at once, before the bot stops
+        return DebouncedBatch(final=text, items=(item,))
     journal = getattr(session, "_ingress_journal", None)
     if not isinstance(journal, InboundJournal) or not message_id or debouncer._debounce_s <= 0:
         return await debouncer.debounce(key, text, *(() if item is None else (item,)))
@@ -269,6 +271,12 @@ class _Place:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.leave()
+
+    def leave(self) -> None:
+        """Let the next one in. Only the first call counts."""
+        if self.left.done():
+            return
         # One that leaves early does not let the next one past those before it.
         if self._before is None or self._before.done():
             self.left.set_result(None)

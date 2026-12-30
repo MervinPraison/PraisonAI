@@ -35,20 +35,15 @@ use std::path::PathBuf;
 // =============================================================================
 
 /// Status of a plan step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
+    #[default]
     Pending,
     InProgress,
     Completed,
     Failed,
     Skipped,
-}
-
-impl Default for StepStatus {
-    fn default() -> Self {
-        StepStatus::Pending
-    }
 }
 
 impl StepStatus {
@@ -338,19 +333,14 @@ impl Plan {
 // =============================================================================
 
 /// Priority of a todo item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoPriority {
     Low,
+    #[default]
     Medium,
     High,
     Critical,
-}
-
-impl Default for TodoPriority {
-    fn default() -> Self {
-        TodoPriority::Medium
-    }
 }
 
 /// A todo item.

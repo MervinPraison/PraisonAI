@@ -204,9 +204,9 @@ def test_from_config_refuses_disabled_server(entry):
         MCP.from_config(entry, name="s")
 
 
-def test_sse_authorization_header_is_refused():
-    with pytest.raises(ValueError, match="SSE"):
-        _build({"url": "https://x.dev/sse", "headers": {"Authorization": "Bearer t"}})
+def test_sse_headers_reach_the_client():
+    headers = {"Authorization": "Bearer t", "X-A": "1"}
+    assert _build({"url": "https://x.dev/sse", "headers": headers}).kw == {"headers": headers}
 
 
 def test_sse_check_matches_client_routing():
@@ -223,13 +223,6 @@ def test_explicit_http_type_on_sse_path_keeps_headers():
 
 def test_timeout_string_from_yaml():
     assert _build({"command": "x", "timeout": "30"}).kw["timeout"] == 30
-
-
-def test_sse_other_headers_warn_and_are_dropped(caplog):
-    with caplog.at_level("WARNING"):
-        rec = _build({"url": "https://x.dev/sse", "headers": {"X-A": "1"}})
-    assert "headers" not in rec.kw
-    assert "SSE" in caplog.text
 
 
 @pytest.mark.parametrize("field", ["name", "description", "trust", "alwaysAllow",

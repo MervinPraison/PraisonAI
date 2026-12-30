@@ -9,6 +9,7 @@ Follows the Agent() class patterns:
 - Async-safe with both sync and async methods
 - Multi-agent safe (no shared state)
 """
+import base64
 import os
 import time
 import logging
@@ -100,6 +101,123 @@ def google_setup_error(error: Exception) -> Optional[VideoProviderSetupError]:
     )
 
 
+# Options of Google's Veo API that LiteLLM only sends inside a "parameters" block.
+_VEO_PARAMETERS = {
+    "aspect_ratio": "aspectRatio",
+    "generate_audio": "generateAudio",
+    "negative_prompt": "negativePrompt",
+    "person_generation": "personGeneration",
+    "sample_count": "sampleCount",
+    "seed": "seed",
+    "storage_uri": "storageUri",
+}
+
+
+def _veo_parameters(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Veo's "parameters" block, from named options and from ``extra_body``."""
+    found = {
+        google_name: options[key]
+        for name, google_name in _VEO_PARAMETERS.items()
+        for key in (name, google_name)
+        if options.get(key) is not None
+    }
+    for source in (options, options.get("extra_body")):
+        block = source.get("parameters") if isinstance(source, dict) else None
+        if isinstance(block, dict):
+            found.update(block)
+    return found
+
+
+def _stored_elsewhere_error(error: Exception) -> Optional[ValueError]:
+    """The error to raise when Veo wrote a video to Cloud Storage, else None.
+
+    LiteLLM reports that only as "No base64 encoded video data found".
+    """
+    if "No base64 encoded video data" not in str(error):
+        return None
+    return ValueError(
+        "Veo did not send this video: it is in the Cloud Storage folder that was "
+        "given as storage_uri. Download it from there."
+    )
+
+
+def _veo_image(image: Any) -> Dict[str, Any]:
+    """A picture in Veo's form: from a file path, a gs:// address, bytes or an open file."""
+    if isinstance(image, dict):
+        return image
+    if isinstance(image, str) and image.startswith("gs://"):
+        kind = "image/jpeg" if image.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        return {"gcsUri": image, "mimeType": kind}
+    if isinstance(image, (str, os.PathLike)):
+        with open(image, "rb") as f:
+            data = f.read()
+    elif isinstance(image, (bytes, bytearray)):
+        data = bytes(image)
+    else:
+        if hasattr(image, "seek"):
+            image.seek(0)
+        data = image.read()
+    kind = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png"
+    return {"bytesBase64Encoded": base64.b64encode(data).decode("ascii"), "mimeType": kind}
+
+
+def veo_request_options(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Put Veo's own options where LiteLLM passes them on to Vertex AI.
+
+    LiteLLM drops names such as ``aspect_ratio`` or ``last_frame`` without an
+    error, but it sends ``parameters`` and ``instances`` from ``extra_body``.
+    Options for any other provider come back unchanged.
+    """
+    model = str(options.get("model") or "")
+    if not model.startswith("vertex_ai/") and options.get("custom_llm_provider") != "vertex_ai":
+        return options
+    options = dict(options)
+    extra = dict(options.get("extra_body") or {})
+
+    parameters = _veo_parameters(options)
+    for name, google_name in _VEO_PARAMETERS.items():
+        options.pop(name, None)
+        options.pop(google_name, None)
+    if parameters:
+        options.pop("parameters", None)
+        if int(parameters.get("sampleCount") or 1) > 1 and not parameters.get("storageUri"):
+            raise ValueError(
+                "sample_count above 1 needs storage_uri: every video is billed, "
+                "but without a storage folder only the first can be downloaded."
+            )
+        extra["parameters"] = parameters
+    duration = options.pop("duration", None)
+    if duration is not None:
+        options["seconds"] = str(duration)
+
+    instance: Dict[str, Any] = {}
+    last_frame = options.pop("last_frame", None)
+    if last_frame is not None:
+        instance["lastFrame"] = _veo_image(last_frame)
+    references = options.pop("reference_images", None)
+    if references:
+        instance["referenceImages"] = [
+            {"referenceType": "asset", **item, "image": _veo_image(item["image"])}
+            if isinstance(item, dict) and "image" in item
+            else {"referenceType": "asset", "image": _veo_image(item)}
+            for item in references
+        ]
+    if isinstance(extra.get("instances"), dict):
+        instance.update(extra["instances"])
+    if instance:
+        # LiteLLM leaves the first frame out when "instances" is given.
+        first_frame = options.pop("input_reference", None)
+        if first_frame is not None and "image" not in instance:
+            instance["image"] = _veo_image(first_frame)
+        extra["instances"] = instance
+    elif isinstance(options.get("input_reference"), (str, os.PathLike, bytes)):
+        options["input_reference"] = _veo_image(options["input_reference"])
+
+    if extra:
+        options["extra_body"] = extra
+    return options
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # VideoAgent Class - Agent-centric video generation
 # ─────────────────────────────────────────────────────────────────────────────
@@ -109,10 +227,9 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, Replicate, fal, DashScope).
+    with support for multiple providers (Google Veo on Vertex AI, RunwayML, Replicate, fal, DashScope).
     
     Supported Providers:
-        - Azure: azure/sora-2, azure/sora-2-pro
         - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT/VERTEXAI_LOCATION):
             - vertex_ai/veo-3.1-generate-001        # GA Standard
             - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
@@ -131,6 +248,7 @@ class VideoAgent:
 
     Switched off by the provider (naming one still sends the request, which fails):
         - openai/sora-2, openai/sora-2-pro (September 24, 2026)
+        - azure/sora-2, azure/sora-2-pro (November 2, 2026)
         - gemini/veo-3.1-*-preview (October 22, 2026)
         - gemini/veo-2.0-generate-001 (Gemini API shutdown 30 Jun 2026)
         - gemini/veo-3.0-generate-preview, gemini/veo-3.0-fast-generate-preview
@@ -189,7 +307,7 @@ class VideoAgent:
         Args:
             name: Agent name for identification
             instructions: Optional instructions (unused for video generation)
-            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001", "azure/sora-2")
+            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -201,8 +319,10 @@ class VideoAgent:
             verbose: Verbosity level for output
             output: Output preset ("silent", "verbose", etc.)
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "VideoAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "VideoAgent", base_url, api_key
+        )
         
         # Store core identity
         self.name = name or "VideoAgent"
@@ -425,10 +545,16 @@ class VideoAgent:
             size: Video dimensions (e.g., "720x1280"). Defaults to config value.
             input_reference: Reference image for image-to-video (first-frame) generation
             **kwargs: Additional provider-specific parameters, forwarded to LiteLLM.
-                For Veo 3.1 interpolation/reference features, pass them here (no
-                dedicated params are added to keep the surface lightweight):
-                - last_frame=<image>        # first + last frame (Veo 3.1 only)
-                - reference_images=[...]     # up to 3 reference images
+                For vertex_ai/ models these Veo names work too. An <image>, also
+                for input_reference, is a file path, a gs:// address, bytes, an
+                open file or Google's own dict:
+                - last_frame=<image>          # with input_reference= as first frame
+                - reference_images=[<image>]  # up to 3 reference images
+                - aspect_ratio="9:16"         # size= wins when both are given
+                - generate_audio, negative_prompt, person_generation,
+                  seed, storage_uri (a gs:// folder; download the videos from
+                  there), sample_count (each video is billed; above 1 it needs
+                  storage_uri)
             
         Returns:
             VideoObject with id, status, and metadata
@@ -447,8 +573,8 @@ class VideoAgent:
             veo = VideoAgent(llm="vertex_ai/veo-3.1-generate-001")
             veo.generate(
                 prompt="Sunrise timelapse",
-                input_reference=start_image,  # first frame
-                last_frame=end_image,         # last frame (Veo 3.1)
+                input_reference="first.png",  # first frame
+                last_frame="last.png",        # last frame (Veo 3.1)
             )
             ```
         """
@@ -482,7 +608,7 @@ class VideoAgent:
         ) as progress:
             try:
                 task = progress.add_task(f"[cyan]Generating video with {self.llm}...", total=None)
-                response = self.video_module["video_generation"](**params)
+                response = self.video_module["video_generation"](**veo_request_options(params))
                 progress.update(task, completed=True)
                 return response
             except Exception as e:
@@ -518,7 +644,7 @@ class VideoAgent:
         params.pop("max_wait_time", None)
         
         try:
-            return await self.video_module["avideo_generation"](**params)
+            return await self.video_module["avideo_generation"](**veo_request_options(params))
         except Exception as e:
             self._raise_if_unsupported_video_backend(e)
             raise
@@ -555,15 +681,25 @@ class VideoAgent:
         Returns:
             Raw video bytes (MP4 format)
         """
-        return self.video_module["video_content"](
-            video_id=video_id, **self._job_params(kwargs, video_id)
-        )
+        try:
+            return self.video_module["video_content"](
+                video_id=video_id, **self._job_params(kwargs, video_id)
+            )
+        except Exception as e:
+            if stored := _stored_elsewhere_error(e):
+                raise stored from e
+            raise
     
     async def acontent(self, video_id: str, **kwargs) -> bytes:
         """Async version of content()."""
-        return await self.video_module["avideo_content"](
-            video_id=video_id, **self._job_params(kwargs, video_id)
-        )
+        try:
+            return await self.video_module["avideo_content"](
+                video_id=video_id, **self._job_params(kwargs, video_id)
+            )
+        except Exception as e:
+            if stored := _stored_elsewhere_error(e):
+                raise stored from e
+            raise
     
     def list(self, **kwargs) -> List[Any]:
         """
@@ -695,6 +831,15 @@ class VideoAgent:
             f"Video generation did not complete within {max_wait_time} seconds"
         )
     
+    @staticmethod
+    def _check_output(output: Optional[str], options: Dict[str, Any]) -> None:
+        """Say before a video is billed that it cannot be saved to ``output``."""
+        if output and _veo_parameters(options).get("storageUri"):
+            raise ValueError(
+                "Use output or storage_uri, not both: with storage_uri Veo writes "
+                "the video to that folder and does not send it."
+            )
+    
     def start(
         self,
         prompt: str,
@@ -739,6 +884,7 @@ class VideoAgent:
             ```
         """
         # Step 1: Generate
+        self._check_output(wait and output, kwargs)
         video = self.generate(prompt, **kwargs)
         
         if self.verbose:
@@ -773,6 +919,7 @@ class VideoAgent:
         **kwargs
     ) -> Union[Any, bytes]:
         """Async version of start()."""
+        self._check_output(wait and output, kwargs)
         video = await self.agenerate(prompt, **kwargs)
         
         if not wait:

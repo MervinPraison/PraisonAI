@@ -199,20 +199,20 @@ describe('DockerCompute', () => {
     expect(await docker.getStatus(instance.id)).toBeNull();
   });
 
-  it('a container-side timeout (exit 124) is surfaced as timedOut, not a plain non-zero exit', async () => {
-    // The timeout is enforced INSIDE the container via `timeout`; its 124 exit
+  it.each([[124, 'most images'], [143, 'busybox, as in alpine']])('a container-side timeout (exit %i, %s) is surfaced as timedOut, not a plain non-zero exit', async (exitCode) => {
+    // The timeout is enforced INSIDE the container via `timeout`; its exit code
     // must map back to the provider's timeout outcome.
     const docker = fakeDocker((cmd) =>
       cmd.startsWith('docker run')
         ? ok('container123')
-        : { stdout: '', stderr: '', exitCode: 124, timedOut: false, durationMs: 1005 }
+        : { stdout: '', stderr: '', exitCode, timedOut: false, durationMs: 1005 }
     );
     const instance = await docker.provision();
     const result = await docker.execute(instance.id, 'sleep 100', { timeoutSeconds: 1 });
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
-    // A command that exits with 124 by itself, well within its time, did not time out.
-    expect(await docker.execute(instance.id, 'exit 124', { timeoutSeconds: 60 })).toMatchObject({ timedOut: false, exitCode: 124 });
+    // A command that exits with this code by itself, well within its time, did not time out.
+    expect(await docker.execute(instance.id, `exit ${exitCode}`, { timeoutSeconds: 60 })).toMatchObject({ timedOut: false, exitCode });
   });
 
   it('wraps the in-container command in `timeout` so the process is killed, not just the host client', async () => {

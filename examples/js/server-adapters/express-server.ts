@@ -1,10 +1,10 @@
 /**
- * Express Server Adapter Example
+ * HTTP Server Example
  * 
- * Demonstrates deploying an AI agent as an Express HTTP server.
+ * Demonstrates serving an AI agent over HTTP, with nothing but Node.js.
  * 
  * Prerequisites:
- *   npm install praisonai-ts express
+ *   npm install praisonai
  *   export OPENAI_API_KEY=your-api-key
  * 
  * Run:
@@ -16,16 +16,14 @@
  *     -d '{"message": "Hello!"}'
  */
 
-import { Agent } from '../../../src/praisonai-ts/src';
-
-// Simple HTTP server without Express dependency for this example
+import { Agent } from 'praisonai';
 import http from 'http';
 
 async function main() {
-  console.log('=== Express Server Adapter Example ===\n');
+  console.log('=== HTTP Server Example ===\n');
 
-  // Create an agent
-  const agent = new Agent({
+  // One agent for each request: an agent remembers its conversation
+  const createAgent = () => new Agent({
     name: 'APIAgent',
     instructions: 'You are a helpful API assistant. Keep responses concise.',
   });
@@ -49,7 +47,7 @@ async function main() {
       req.on('end', async () => {
         try {
           const { message } = JSON.parse(body);
-          const response = await agent.chat(message);
+          const response = await createAgent().chat(message);
           
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ response }));

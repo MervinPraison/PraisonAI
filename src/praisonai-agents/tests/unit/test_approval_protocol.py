@@ -239,6 +239,13 @@ class TestDiffPreview:
         assert "[green]" in out and "[red]" in out and "[cyan]" in out
         assert "\\[bold]" in out
 
+    @pytest.mark.parametrize("line", ["-a\\", "-a\\\\", "+[b]x\\\\\\"])
+    def test_a_diff_line_keeps_its_last_backslashes(self, line):
+        from rich.text import Text
+
+        from praisonaiagents.approval.backends import ConsoleBackend
+        assert Text.from_markup(ConsoleBackend._render_diff_markup(line)).plain == line + "\n"
+
     def test_prompt_renders_diff_when_present(self):
         from praisonaiagents.approval.backends import ConsoleBackend
         from praisonaiagents.approval.protocols import ApprovalRequest

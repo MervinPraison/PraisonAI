@@ -17,6 +17,19 @@ from typing import Dict, Any, List, Optional
 _logger = logging.getLogger(__name__)
 
 
+def tool_result_error(tool_result: Any) -> Any:
+    """The error that a tool result reports, or ``None``.
+
+    Many tools always return an ``error`` key and leave it empty on success, so
+    the value decides, not the key. A list counts when its first entry has an error.
+    """
+    if isinstance(tool_result, list) and tool_result:
+        tool_result = tool_result[0]
+    if isinstance(tool_result, dict):
+        return tool_result.get("error") or None
+    return None
+
+
 def resolve_ollama_chained_arguments(
     arguments: Dict[str, Any],
     tool_result_mapping: Dict[str, Any],
@@ -63,14 +76,7 @@ def record_ollama_tool_result(
     # The agent executor represents failures as an ``error`` mapping (or a
     # one-item list containing one). Never feed that diagnostic back as a
     # successful value to a dependent call in the same turn.
-    if isinstance(tool_result, dict) and tool_result.get("error"):
-        return
-    if (
-        isinstance(tool_result, list)
-        and tool_result
-        and isinstance(tool_result[0], dict)
-        and tool_result[0].get("error")
-    ):
+    if tool_result_error(tool_result) is not None:
         return
     tool_result_mapping[function_name] = tool_result
 
@@ -231,6 +237,26 @@ def _recover_tool_call_tags(response_text: str, tools: List[Dict[str, Any]]) -> 
         if found:
             calls.append(_make_tool_call(*found, response_text, len(calls)))
     return calls or None
+
+
+def _text_without_tool_calls(text: str) -> str:
+    """What ``text`` says besides the tool calls that were recovered from it."""
+    try:
+        json.loads(text)
+        return ""  # the whole text is the call
+    except json.JSONDecodeError:
+        pass
+    scan_text = _mask_protected_ranges(text)
+    spans = [m.span() for tag in (_TOOL_CALL_TAG_RE, _BRACKET_TAG_RE, _FUNCTION_TAG_RE)
+             for m in tag.finditer(scan_text)]
+    spans += [(m.start(), _json_object_at(scan_text, m.end())[1]) for tag in (_PYTHON_TAG_RE, _REACT_RE)
+              for m in tag.finditer(scan_text)]
+    kept, position = [], 0
+    for start, end in sorted(spans):
+        if start >= position:
+            kept.append(text[position:start])
+            position = end
+    return "".join([*kept, text[position:]]).strip()
 
 
 def _recover_json_tool_calls(response_text: str, tools: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
@@ -400,12 +426,9 @@ class DefaultAdapter:
         error rather than dumping it as data, and leaves the encoding to the
         serializer shared with the native loops.
         """
-        if isinstance(tool_result, dict) and 'error' in tool_result:
-            content = (f"Error: {tool_result.get('error', 'Unknown error')}. "
-                       "Please inform the user that the operation could not be completed.")
-        elif (isinstance(tool_result, list) and tool_result
-                and isinstance(tool_result[0], dict) and 'error' in tool_result[0]):
-            content = (f"Error: {tool_result[0].get('error', 'Unknown error')}. "
+        error = tool_result_error(tool_result)
+        if error is not None:
+            content = (f"Error: {error}. "
                        "Please inform the user that the operation could not be completed.")
         else:
             from ...tools.result_encoding import serialize_tool_result
@@ -503,18 +526,8 @@ class OllamaAdapter(DefaultAdapter):
         # Ollama uses natural language format for tool results.
         # Error results get a distinct, apology-oriented instruction so the model
         # explains the failure rather than echoing the raw error.
-        is_error = False
-        error_message = None
-        if isinstance(tool_result, dict) and 'error' in tool_result:
-            is_error = True
-            error_message = tool_result.get('error', 'Unknown error')
-        elif isinstance(tool_result, list) and len(tool_result) > 0:
-            first_item = tool_result[0]
-            if isinstance(first_item, dict) and 'error' in first_item:
-                is_error = True
-                error_message = first_item.get('error', 'Unknown error')
-
-        if is_error:
+        error_message = tool_result_error(tool_result)
+        if error_message is not None:
             return {
                 "role": "user",
                 "content": f"""The tool "{function_name}" encountered an error:

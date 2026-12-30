@@ -6,15 +6,18 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::specialized_agents::{PromptExpanderAgent, ExpandStrategy};
+//! ```rust,no_run
+//! use praisonai::specialized_agents::{ExpandStrategy, PromptExpanderAgent};
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let expander = PromptExpanderAgent::new()
 //!     .model("gpt-6-luna")
 //!     .build();
 //!
 //! let result = expander.expand("Write a blog post", ExpandStrategy::Detailed, None).await?;
 //! println!("Expanded: {}", result.expanded_prompt);
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -173,6 +176,7 @@ impl ExpandStrategy {
     }
 
     /// Parse from string
+    #[allow(clippy::should_implement_trait)] // public, and it returns an `Option`
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "basic" => Some(ExpandStrategy::Basic),
@@ -508,6 +512,7 @@ impl RewriteStrategy {
     }
 
     /// Parse from string
+    #[allow(clippy::should_implement_trait)] // public, and it returns an `Option`
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "basic" => Some(RewriteStrategy::Basic),
@@ -1410,9 +1415,8 @@ mod tests {
             set.map_or(builder.clone(), |t| builder.temperature(t)).build().llm_config()
         };
         for (config, usual) in [(&expander as &dyn Fn(_) -> LlmConfig, 0.7), (&rewriter, 0.3)] {
-            // A gateway set in the environment does take one.
-            let takes_one = crate::llm::takes_temperature(&LlmConfig::new(CLAUDE));
-            assert_eq!(config(None).has_custom_temperature(), takes_one);
+            // Also with a gateway set in the environment.
+            assert!(!config(None).temperature_explicit);
             for chosen in [usual, 1.1] {
                 let config = config(Some(chosen));
                 assert_eq!((config.temperature, config.temperature_explicit), (chosen, true));

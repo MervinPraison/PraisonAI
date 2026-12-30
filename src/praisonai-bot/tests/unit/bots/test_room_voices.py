@@ -61,6 +61,22 @@ BOTH = {"lead": "tg_lead", "writer": "tg_writer"}
 COMBINED = "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
+def test_channel_clone_keeps_voices_and_isolates_mutable_room_state():
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    clone = room.clone_for_channel()
+
+    assert clone.config == room.config
+    assert clone.config.roster is not room.config.roster
+    assert clone.voices == room.voices and clone.voices is not room.voices
+    assert clone.agents["lead"] is not room.agents["lead"]
+    assert clone.routing == room.routing
+    assert asyncio.run(_run(clone)) == (COMBINED, True)
+    assert [channel for channel, *_ in sent] == ["tg_lead", "tg_writer"]
+    assert room.agents["lead"].calls == 0
+    assert room.chat_history == []
+
+
 def test_each_member_posts_through_its_own_bot_in_order():
     sent = []
     room = _room(BOTH, _sender(sent))
@@ -433,9 +449,18 @@ def test_post_room_voice_uses_the_delivery_router_after_the_gate():
     assert router.calls[-1] == ("tg:-100", "hi")
 
 
-def test_post_room_voice_cancelled_by_the_gate_counts_as_handled():
+class _AsyncBot(_Bot):
+    async def afire_message_sending(self, chat_id, content, reply_to=None):
+        return super().fire_message_sending(chat_id, content)
+
+    def fire_message_sending(self, *args, **kwargs):
+        raise AssertionError("a slow hook would hold up the gateway")
+
+
+@pytest.mark.parametrize("bot", [_Bot, _AsyncBot])
+def test_post_room_voice_cancelled_by_the_gate_counts_as_handled(bot):
     router = _Router()
-    gw = _gateway(_Bot(cancel=True), router)
+    gw = _gateway(bot(cancel=True), router)
     assert asyncio.run(gw._post_room_voice("tg", "-100", "", "NO_REPLY")) == VoicePost()
     assert router.calls == []
 

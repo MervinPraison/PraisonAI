@@ -26,7 +26,7 @@
 //!
 //! # The manager alone
 //!
-//! ```rust,ignore
+//! ```rust
 //! use praisonai::{FailoverManager, AuthProfile, FailoverConfig};
 //!
 //! let mut manager = FailoverManager::new(FailoverConfig::default());
@@ -52,22 +52,25 @@ mod provider;
 pub use provider::FailoverProvider;
 
 /// Status of an LLM provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The name in JSON is that of `Display`. The names that 0.5.1 and earlier wrote,
+/// such as `RateLimited`, can still be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderStatus {
     /// Provider is available for use
+    #[default]
+    #[serde(alias = "Available")]
     Available,
     /// Provider is rate limited
+    #[serde(alias = "RateLimited")]
     RateLimited,
     /// Provider encountered an error
+    #[serde(alias = "Error")]
     Error,
     /// Provider is disabled
+    #[serde(alias = "Disabled")]
     Disabled,
-}
-
-impl Default for ProviderStatus {
-    fn default() -> Self {
-        Self::Available
-    }
 }
 
 impl std::fmt::Display for ProviderStatus {
@@ -324,7 +327,7 @@ pub struct FailoverConfig {
     pub cooldown_on_rate_limit: f64,
     /// Cooldown duration for errors (seconds)
     pub cooldown_on_error: f64,
-    /// Whether profiles of equal priority take turns, one success each,
+    /// Whether profiles of equal priority take turns, one request each,
     /// instead of the first taking all requests
     pub rotate_on_success: bool,
 }
@@ -423,7 +426,7 @@ pub struct FailoverManager {
     pub config: FailoverConfig,
     /// Registered profiles
     profiles: Vec<AuthProfile>,
-    /// Turns so far: successes, and requests that no other profile could answer
+    /// Turns so far: calls of `mark_success`, and requests of a [`FailoverProvider`]
     current_index: usize,
     /// Failover callbacks. Shared, so that they can be called without a lock.
     callbacks: Vec<SharedCallback>,
@@ -484,12 +487,16 @@ impl FailoverManager {
     /// rate limited or in cooldown. If all are, it returns the one whose
     /// cooldown ends first; `None` means that there is no enabled profile.
     pub fn get_next_profile(&mut self) -> Option<&AuthProfile> {
-        self.next_profile_except(|_| false)
+        self.next_profile_except(self.current_index, |_| false)
     }
 
     /// [`get_next_profile`](Self::get_next_profile) among the profiles whose
-    /// name is not to be skipped.
-    fn next_profile_except(&mut self, skip: impl Fn(&str) -> bool) -> Option<&AuthProfile> {
+    /// name is not to be skipped, for the given turn.
+    fn next_profile_except(
+        &mut self,
+        turn: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> Option<&AuthProfile> {
         let now = Instant::now();
         for profile in &mut self.profiles {
             if profile.cooldown_until.is_some_and(|until| now >= until) {
@@ -513,7 +520,7 @@ impl FailoverManager {
             .iter()
             .take_while(|p| p.cooldown_until.is_none() && p.priority == first.priority)
             .count();
-        enabled.get(self.current_index % equals.max(1)).copied()
+        enabled.get(turn % equals.max(1)).copied()
     }
 
     /// Mark a profile as failed.
@@ -555,15 +562,18 @@ impl FailoverManager {
 
     /// Mark a profile as successful.
     pub fn mark_success(&mut self, profile_name: &str) {
-        self.end_turn();
+        self.take_turn();
         if let Some(profile) = self.get_profile_mut(profile_name) {
             profile.recover();
         }
     }
 
-    /// With `rotate_on_success`, the next request goes to the next profile.
-    fn end_turn(&mut self) {
-        self.current_index = self.current_index.wrapping_add(1);
+    /// The current turn. The next caller gets the one after it, which with
+    /// `rotate_on_success` belongs to the next profile.
+    fn take_turn(&mut self) -> usize {
+        let turn = self.current_index;
+        self.current_index = turn.wrapping_add(1);
+        turn
     }
 
     /// Register a callback for failover events.
@@ -640,6 +650,23 @@ mod tests {
         assert_eq!(ProviderStatus::default(), ProviderStatus::Available);
         assert_eq!(ProviderStatus::Available.to_string(), "available");
         assert_eq!(ProviderStatus::RateLimited.to_string(), "rate_limited");
+    }
+
+    #[test]
+    fn a_status_has_one_name_and_the_old_one_can_be_read() {
+        for (status, name, old) in [
+            (ProviderStatus::Available, "available", "Available"),
+            (ProviderStatus::RateLimited, "rate_limited", "RateLimited"),
+            (ProviderStatus::Error, "error", "Error"),
+            (ProviderStatus::Disabled, "disabled", "Disabled"),
+        ] {
+            assert_eq!(status.to_string(), name);
+            assert_eq!(serde_json::json!(status), name);
+            for written in [name, old] {
+                let read: ProviderStatus = serde_json::from_value(written.into()).unwrap();
+                assert_eq!(read, status, "{written}");
+            }
+        }
     }
 
     #[test]
@@ -928,7 +955,7 @@ mod tests {
         manager.mark_failure("a", "busy", true);
         manager.mark_failure("b", "down", false);
         assert_eq!(manager.get_next_profile().unwrap().name, "b");
-        let next = manager.next_profile_except(|name| name == "b");
+        let next = manager.next_profile_except(0, |name| name == "b");
         assert_eq!(next.unwrap().name, "a");
         assert_eq!(manager.get_profile("a").unwrap().last_error.as_deref(), Some("busy"));
     }

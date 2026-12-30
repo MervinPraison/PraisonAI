@@ -47,8 +47,8 @@ export const MODEL_ALIASES: Record<string, string> = {
   'gemini-1.5-flash': 'google/gemini-1.5-flash',
   
   // DeepSeek
-  'deepseek-r1': 'deepseek/deepseek-reasoner',
-  'deepseek-v3': 'deepseek/deepseek-chat',
+  'deepseek-r1': 'deepseek/deepseek-flash',
+  'deepseek-v3': 'deepseek/deepseek-flash',
   'deepseek-v3.2': 'deepseek/deepseek-chat-v3.2',
   
   // Meta Llama
@@ -104,15 +104,9 @@ export function parseModel(model: ModelId): ModelConfig {
     };
   }
   
-  // Infer provider from model name
-  let provider = parseModelString(modelString).providerId;
-  if (modelString.startsWith('claude')) provider = 'anthropic';
-  else if (modelString.startsWith('gemini')) provider = 'google';
-  else if (modelString.startsWith('deepseek')) provider = 'deepseek';
-  else if (modelString.startsWith('llama')) provider = 'groq';
-  
+  // The provider that an Agent takes for the same name.
   return {
-    provider,
+    provider: parseModelString(modelString).providerId,
     modelId: modelString,
     original: model,
   };

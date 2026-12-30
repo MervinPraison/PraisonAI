@@ -39,10 +39,19 @@ def sanitize_chroma_metadata(metadata: Dict) -> Dict:
     return sanitized
 
 
+_MEM0_SCOPE = ("user_id", "agent_id", "run_id")
+MEM0_DEFAULT_USER = "praison"  # mem0 refuses a call without a scope id
+
+
+def mem0_parameters(method) -> Dict[str, Any]:
+    """The parameters that ``method`` of the installed mem0 accepts."""
+    return dict(inspect.signature(method).parameters)
+
+
 @lru_cache(maxsize=16)
 def _mem0_limit_name(method) -> Optional[str]:
     """What mem0 2.x calls ``limit`` in ``method``; ``None`` for 0.1.x and 1.x."""
-    params = inspect.signature(method).parameters
+    params = mem0_parameters(method)
     if "top_k" in params:  # Memory
         return "top_k"
     if "options" in params:  # MemoryClient, whose get_all() has pages
@@ -50,26 +59,77 @@ def _mem0_limit_name(method) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=16)
+def _mem0_reranks(method) -> bool:
+    params = mem0_parameters(method)
+    return "rerank" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
+def _names_scope(filters) -> bool:
+    if isinstance(filters, dict):
+        return any(key in _MEM0_SCOPE or _names_scope(value) for key, value in filters.items())
+    return isinstance(filters, list) and any(map(_names_scope, filters))
+
+
+def mem0_scoped(params: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+    """``params`` with ``user_id``, or the default user, when they name no scope of their own."""
+    if any(params.get(key) for key in _MEM0_SCOPE) or _names_scope(params.get("filters")):
+        return params
+    return {**params, "user_id": user_id or MEM0_DEFAULT_USER}
+
+
 def mem0_call(method, **kwargs):
     """Call ``search`` or ``get_all`` of a mem0 object of any version.
 
     ``kwargs`` are those of mem0 1.x. mem0 2.x refuses ``user_id``, ``agent_id``
-    and ``run_id`` as arguments and reads them from ``filters``; its signature
-    says so, and is read once for each method.
+    and ``run_id`` as arguments and reads them from ``filters``, and 0.1.x has no
+    ``rerank``; the signature says so, and is read once for each method.
     """
-    limit_name = _mem0_limit_name(getattr(method, "__func__", method))
+    function = getattr(method, "__func__", method)
+    limit_name = _mem0_limit_name(function)
     if limit_name:
-        scope = {key: kwargs.pop(key, None) for key in ("user_id", "agent_id", "run_id")}
+        scope = {key: kwargs.pop(key, None) for key in _MEM0_SCOPE}
         # As in 1.x: an empty id is no scope, and an id wins over one in filters.
         kwargs["filters"] = {**(kwargs.get("filters") or {}), **{k: v for k, v in scope.items() if v}}
         if "limit" in kwargs:
             kwargs[limit_name] = kwargs.pop("limit")
+    else:  # these versions want an id as an argument, also when filters has it
+        for key, value in (kwargs.get("filters") or {}).items():
+            if key in _MEM0_SCOPE and isinstance(value, str) and not kwargs.get(key):
+                kwargs[key] = value
+    if "rerank" in kwargs and not _mem0_reranks(function):
+        del kwargs["rerank"]
     return method(**kwargs)
 
 
-def safe_mem0_search(mem0_client, **kwargs) -> List[Dict[str, Any]]:
+def mem0_records(raw) -> List[Dict[str, Any]]:
+    """mem0's answer as the list of records that the other memory backends return."""
+    items = raw.get("results") if isinstance(raw, dict) else raw
+    records = []
+    for item in items or []:
+        # mem0 keeps the scope ids beside the metadata; the filters of Memory read them there.
+        ids = {key: item[key] for key in _MEM0_SCOPE if item.get(key) is not None}
+        records.append({
+            **item,
+            "text": item.get("text") or item.get("memory") or "",
+            "metadata": {**ids, **(item.get("metadata") or {})},
+        })
+    return records
+
+
+def mem0_added_id(result) -> str:
+    """Id of the first entry that ``add()`` wrote, or "" when mem0 names none."""
+    if isinstance(result, dict):
+        result = result["results"] if "results" in result else [result]
+    for item in result or []:
+        if isinstance(item, dict) and item.get("id") and item.get("event") != "DELETE":
+            return str(item["id"])
+    return ""
+
+
+def safe_mem0_search(mem0_client, **kwargs) -> Any:
     """
-    Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.
+    Search mem0 with the argument names of its version; returns mem0's own answer.
 
     Catches the specific TypeError about an unexpected 'vectors' kwarg and falls back
     gracefully by returning an empty result set. This addresses the upstream mem0 bug:
@@ -115,7 +175,7 @@ def create_mem0_memory_adapter(**kwargs) -> MemoryProtocol:
     except ImportError:
         raise ImportError(
             "mem0ai is not installed. "
-            "Run: pip install 'praisonaiagents[memory]'"
+            "Run: pip install mem0ai"
         )
     
     return Mem0MemoryAdapter(mem0_config=kwargs)
@@ -265,20 +325,20 @@ class Mem0MemoryAdapter:
         return self.search_long_term(query, limit, **kwargs)
     
     def store_long_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-        """Store text in mem0."""
-        result = self.mem0_client.add(text, metadata=metadata or {})
-        return str(result[0]["id"]) if result else ""
+        """Store text in mem0, under the ids named in the metadata."""
+        metadata = dict(metadata or {})
+        ids = {key: metadata.pop(key) for key in _MEM0_SCOPE if metadata.get(key)}
+        ids.setdefault("user_id", MEM0_DEFAULT_USER)
+        return mem0_added_id(self.mem0_client.add(text, metadata=metadata, **ids))
     
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search mem0 for relevant memories."""
-        search_params = {"query": query, "limit": limit}
-        search_params.update(kwargs)
-
-        return safe_mem0_search(self.mem0_client, **search_params)
+        params = mem0_scoped({**kwargs, "query": query, "limit": limit})
+        return mem0_records(safe_mem0_search(self.mem0_client, **params))
     
     def get_all_memories(self, **kwargs) -> List[Dict[str, Any]]:
         """Get all memories from mem0."""
-        return mem0_call(self.mem0_client.get_all, **kwargs)
+        return mem0_records(mem0_call(self.mem0_client.get_all, **mem0_scoped(kwargs)))
 
 
 def _create_chroma_client(chromadb, chroma_settings, path):
@@ -299,6 +359,17 @@ def _create_chroma_client(chromadb, chroma_settings, path):
         ) from exc
 
 
+_CHROMA_MEMORY_TIER = "praisonai:memory_tier:v1"
+_CHROMA_RECORD_MODEL = "praisonai:record_embedding_model:v1"
+
+
+def _chroma_public_metadata(metadata):
+    return {
+        key: value for key, value in (metadata or {}).items()
+        if key not in (_CHROMA_MEMORY_TIER, _CHROMA_RECORD_MODEL)
+    }
+
+
 class ChromaMemoryAdapter:
     """
     Memory adapter that uses ChromaDB to implement MemoryProtocol.
@@ -309,8 +380,11 @@ class ChromaMemoryAdapter:
         self.chromadb = chromadb
         self.chroma_settings = chroma_settings
         
-        # Configuration
         rag_path = kwargs.get("rag_db_path", "chroma_db")
+        self.configured_embedding_model = None
+        if kwargs.get("use_configured_embedder") is True:
+            rag_path = os.path.join(rag_path, "configured-embeddings-v1")
+            self.configured_embedding_model = kwargs.get("embedding_model") or "text-embedding-3-small"
         os.makedirs(rag_path, exist_ok=True)
         
         # Initialize ChromaDB client
@@ -319,27 +393,55 @@ class ChromaMemoryAdapter:
         # Initialize collection
         collection_name = kwargs.get("collection_name", "memory_store")
         self.collection_name = collection_name
+        if self.configured_embedding_model is not None:
+            self.collection = self.client.get_or_create_collection(
+                name=collection_name, metadata=self._metadata_for_collection(),
+            )
+            recorded_model = (self.collection.metadata or {}).get("praisonai:embedding_model")
+            if recorded_model != self.configured_embedding_model:
+                raise ValueError(
+                    f"Chroma collection {collection_name!r} has a different or unknown embedding model. "
+                    "Use its original model or select a fresh collection for the configured embedder."
+                )
+            return
         try:
             self.collection = self.client.get_collection(name=collection_name)
         except Exception:
             self.collection = self.client.create_collection(
                 name=collection_name,
-                metadata={"hnsw:space": "cosine"}
+                metadata=self._metadata_for_collection()
             )
     
+    def _metadata_for_collection(self) -> Dict[str, str]:
+        metadata = {"hnsw:space": "cosine"}
+        model = getattr(self, "configured_embedding_model", None)
+        if model is not None:
+            metadata["praisonai:embedding_model"] = model
+        return metadata
+
+    def _embedding_model_for_call(self, options: Dict[str, Any]) -> Any:
+        if self.configured_embedding_model is None:
+            return options.get("embedding_model", "text-embedding-3-small")
+        model = options.get("embedding_model", self.configured_embedding_model)
+        if model != self.configured_embedding_model:
+            raise ValueError("Chroma per-call embedding model must match the collection model")
+        return model
+
     def store_short_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-        """Store in ChromaDB (short-term and long-term treated the same)."""
-        return self.store_long_term(text, metadata, **kwargs)
+        """Store short-term memory in ChromaDB's shared collection."""
+        return self._store_with_tier(text, metadata, "short", kwargs)
     
     def search_short_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB."""
         return self.search_long_term(query, limit, **kwargs)
     
     def store_long_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-        """Store text in ChromaDB with embedding."""
-        # Get embedding
+        """Store long-term memory in ChromaDB's shared collection."""
+        return self._store_with_tier(text, metadata, "long", kwargs)
+
+    def _store_with_tier(self, text, metadata, tier, options):
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model", "text-embedding-3-small")
+        embedding_model = self._embedding_model_for_call(options)
         
         result = embedding(text, model=embedding_model)
         text_embedding = result.embeddings[0] if result.embeddings else None
@@ -353,6 +455,11 @@ class ChromaMemoryAdapter:
         
         # Sanitize metadata for ChromaDB
         sanitized_metadata = self._sanitize_metadata(metadata or {})
+        sanitized_metadata[_CHROMA_MEMORY_TIER] = tier
+        # A legacy override may use a different vector space with the same dimensions.
+        sanitized_metadata.pop(_CHROMA_RECORD_MODEL, None)
+        if isinstance(embedding_model, str) and embedding_model:
+            sanitized_metadata[_CHROMA_RECORD_MODEL] = embedding_model
         
         self.collection.add(
             documents=[text],
@@ -365,8 +472,20 @@ class ChromaMemoryAdapter:
     
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB using vector similarity."""
+        return self._search_vectors(query, limit, kwargs)
+
+    def _search_vectors_for_deletion(self, query, limit, where):
+        """Select only rows comparable to the adapter's default query model."""
+        options = {}
+        if self.configured_embedding_model is None:
+            # The legacy collection can contain per-call overrides or unknown models.
+            model_filter = {_CHROMA_RECORD_MODEL: self._embedding_model_for_call(options)}
+            where = {"$and": [where, model_filter]} if where else model_filter
+        return self._search_vectors(query, limit, options, where=where)
+
+    def _search_vectors(self, query, limit, options, where=None):
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model", "text-embedding-3-small")
+        embedding_model = self._embedding_model_for_call(options)
         
         result = embedding(query, model=embedding_model)
         query_embedding = result.embeddings[0] if result.embeddings else None
@@ -378,13 +497,14 @@ class ChromaMemoryAdapter:
         response = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=limit,
-            include=["documents", "metadatas", "distances"]
+            include=["documents", "metadatas", "distances"],
+            **({"where": where} if where else {}),
         )
         
         results = []
         if response["ids"]:
             for i in range(len(response["ids"][0])):
-                metadata = response["metadatas"][0][i] if "metadatas" in response else {}
+                metadata = _chroma_public_metadata(response["metadatas"][0][i]) if response.get("metadatas") else {}
                 text = response["documents"][0][i]
                 score = 1.0 - (response["distances"][0][i] if "distances" in response else 0.0)
                 
@@ -404,11 +524,12 @@ class ChromaMemoryAdapter:
         results = []
         if response["ids"]:
             for i, doc_id in enumerate(response["ids"]):
+                metadata = (response["metadatas"][i] or {}) if response.get("metadatas") else {}
                 results.append({
                     "id": doc_id,
                     "text": response["documents"][i],
-                    "metadata": response["metadatas"][i] if "metadatas" in response else {},
-                    "type": "long_term"
+                    "metadata": _chroma_public_metadata(metadata),
+                    "type": "short_term" if metadata.get(_CHROMA_MEMORY_TIER) == "short" else "long_term",
                 })
         
         return results
@@ -430,7 +551,7 @@ class ChromaMemoryAdapter:
             logger.debug("Could not delete Chroma collection %r before reset", self.collection_name, exc_info=True)
         self.collection = self.client.create_collection(
             name=self.collection_name,
-            metadata={"hnsw:space": "cosine"}
+            metadata=self._metadata_for_collection()
         )
 
     def reset_short_term(self) -> None:

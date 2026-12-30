@@ -29,7 +29,7 @@ import base64
 import logging
 import os
 import time
-from dataclasses import replace
+from copy import copy
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 from urllib.parse import quote
 
@@ -131,7 +131,8 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
         # DM allowlist: ``allowed_users`` adds to the config's own list.
         listed = self.config.allowed_users or []
         if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
-            self.config = replace(self.config, allowed_users=[*listed, *more])
+            self.config = copy(self.config)  # keeps settings that are no BotConfig field
+            self.config.allowed_users = [*listed, *more]
         warn_if_nobody_matches(self.config.allowed_users or [], "signal")
         # Sender -> every id of that account, so a config reload can judge its runs.
         self._sender_ids: Dict[str, List[str]] = {}
@@ -392,7 +393,7 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                 author="bot" if by_bot else "user",
             )
 
-        decision = self.fire_message_received(bot_message)
+        decision = await self.afire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Signal message dropped by MESSAGE_RECEIVED hook")
             return
@@ -424,18 +425,19 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                 response = await self._session.chat(
                     self._agent, source, self._with_quote(bot_message, content),
                     chat_id=chat_id,
+                    chat_type=bot_message.channel.channel_type,
                     user_name=source_name or "",
                     message_id=bot_message.message_id,
                     account=getattr(self.config, "account", "default"),
                 )
                 if response:
-                    send_result = self.fire_message_sending(chat_id, str(response))
+                    send_result = await self.afire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(chat_id, send_result["content"], group=is_group)
                         await self._maybe_send_voice_reply(
                             chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
                         )
-                        self.fire_message_sent(chat_id, send_result["content"])
+                        await self.afire_message_sent(chat_id, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Signal agent chat error: %s", e)
                 await self.send_message(chat_id, failure_reply_text(e), group=is_group)

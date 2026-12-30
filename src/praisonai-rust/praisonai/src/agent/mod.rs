@@ -39,7 +39,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
-use crate::llm::{Message, OutputSchema};
+use crate::llm::{ImageInput, Message, OutputSchema};
 use crate::tools::Tool;
 
 use events::Emitter;
@@ -134,7 +134,38 @@ impl Agent {
         let schema = self.engine.output_schema.clone();
         let prompt = prompt.to_string();
         Arc::clone(&self.engine)
-            .run(prompt, schema, Emitter::silent(), progress.clone())
+            .run(prompt, Vec::new(), schema, Emitter::silent(), progress.clone())
+            .await
+    }
+
+    /// [`execute`](Self::execute) with images for the model to look at.
+    ///
+    /// Every model call of this run gets them, but the history keeps only the
+    /// text, as in the Python SDK: images are large, and would be paid for again
+    /// in every later run. Give them again with a question that needs them. Hooks
+    /// and guardrails on the prompt see the text, and an agent that takes over
+    /// through a [`Handoff`](crate::Handoff) gets no images.
+    ///
+    /// ```rust,no_run
+    /// use praisonai::{Agent, ImageInput};
+    ///
+    /// # async fn demo() -> praisonai::Result<()> {
+    /// let agent = Agent::simple("Be brief")?;
+    /// let photo = ImageInput::load("photo.jpg").await?;
+    /// let answer = agent.execute_with_images("What is this?", [photo]).await?;
+    /// println!("{}", answer.content);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn execute_with_images(
+        &self,
+        prompt: &str,
+        images: impl IntoIterator<Item = ImageInput>,
+    ) -> Result<RunOutput> {
+        let schema = self.engine.output_schema.clone();
+        let (prompt, images) = (prompt.to_string(), images.into_iter().collect());
+        Arc::clone(&self.engine)
+            .run(prompt, images, schema, Emitter::silent(), Progress::default())
             .await
     }
 
@@ -190,7 +221,7 @@ impl Agent {
         let schema = Some(Arc::new(schema.clone()));
         let (prompt, progress) = (prompt.to_string(), Progress::default());
         let run = Arc::clone(&self.engine)
-            .run(prompt, schema, Emitter::silent(), progress)
+            .run(prompt, Vec::new(), schema, Emitter::silent(), progress)
             .await?;
         match serde_json::from_str(&run.content) {
             Ok(value) => Ok((value, run)),
@@ -229,10 +260,22 @@ impl Agent {
     /// # }
     /// ```
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream {
+        self.execute_stream_with_images(prompt, [])
+    }
+
+    /// [`execute_stream`](Self::execute_stream) with images. See
+    /// [`execute_with_images`](Self::execute_with_images).
+    pub fn execute_stream_with_images(
+        &self,
+        prompt: &str,
+        images: impl IntoIterator<Item = ImageInput>,
+    ) -> AgentEventStream {
         let engine = Arc::clone(&self.engine);
-        let prompt = prompt.to_string();
+        let (prompt, images) = (prompt.to_string(), images.into_iter().collect());
         let schema = engine.output_schema.clone();
-        events::stream_run(|emitter| engine.run(prompt, schema, emitter, Progress::default()))
+        events::stream_run(|emitter| {
+            engine.run(prompt, images, schema, emitter, Progress::default())
+        })
     }
 
     /// Start a conversation (alias for chat)

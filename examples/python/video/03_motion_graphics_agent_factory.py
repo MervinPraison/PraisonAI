@@ -10,7 +10,7 @@ Requirements:
     export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, etc.
 
 Set a working model via env (LiteLLM routing):
-    export MOTION_LLM=anthropic/claude-sonnet-4-20250514
+    export MOTION_LLM=anthropic/claude-sonnet-5-5
 """
 
 import os
@@ -23,7 +23,7 @@ def main() -> None:
     workspace = Path("/tmp/motion_graphics_agent_demo")
     workspace.mkdir(exist_ok=True)
 
-    llm = os.getenv("MOTION_LLM", "anthropic/claude-sonnet-4-20250514")
+    llm = os.getenv("MOTION_LLM", "anthropic/claude-sonnet-5-5")
 
     agent = create_motion_graphics_agent(
         backend="html",

@@ -65,8 +65,26 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
 
+# Reserved metadata for the Gateway channel schema handoff to this package.
+_GATEWAY_CHANNEL_SESSION_METADATA_KEY = "_praisonai_gateway_channel_session"
+
+
+class _TurnNotice(str):
+    """What ``chat()`` returns when the agent did not run: a notice, not an answer."""
+
+
 # The reply to a message that arrives while the bot is draining for a restart.
-RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message again in a minute.")
+
+# Finished background jobs may start this many turns for one message (#8562). All
+# turns that follow from the message share the list of the jobs that started one, so
+# a turn that launches several jobs cannot multiply them.
+_MAX_JOB_TURNS = 5
+_JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
+# The controllers of the turn that launched the job, see ``_launcher_ended()``.
+_JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
+# Filled for the turn of a job when a later message cuts it: that is no stop.
+_JOB_CUT: contextvars.ContextVar = contextvars.ContextVar("job_cut", default=None)
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
@@ -426,12 +444,16 @@ class BotSessionManager:
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
+        self._job_turn_tasks: set = set()  # turns started by finished background jobs
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
         # against that cache; the memory-pressure sweep skips any such key so a
         # live turn is never aborted. Empty in normal steady state.
         self._in_flight: Dict[str, int] = {}
+        # Group messages observed during a turn of their session. The turn writes
+        # its own copy of the transcript, so they are added when it has done that.
+        self._waiting_passive: Dict[str, List[Tuple[str, Dict[str, Any], Dict[str, str]]]] = {}
         # Issue #3804: per-session durable-flush marker (storage_key present iff
         # the in-memory cache is known to match a completed store write). Cleared
         # before each store write and set only after it fully succeeds, so a
@@ -503,6 +525,7 @@ class BotSessionManager:
         self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
         self._queued_turns = 0  # accepted turns that wait for a free run slot
         self._sends = 0  # messages that are on their way to the platform
+        self._receiving_hooks = 0
         self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
@@ -1800,6 +1823,16 @@ class BotSessionManager:
                 self._pending_profile_namespaces.pop(key, None)
 
     @staticmethod
+    def use_profile(profile: Optional[str]) -> None:
+        """Act on the history of ``profile`` for the rest of the current task.
+
+        A channel handles each message in a task of its own, so two messages
+        never see each other's profile. No profile is recorded as an empty text,
+        which also hides a profile that another message has staged.
+        """
+        _ACTIVE_PROFILE_NS.set(str(profile or "").strip())
+
+    @staticmethod
     def _apply_tool_policy(
         agent: "Agent", tool_policy: Optional[Any]
     ) -> Optional[Any]:
@@ -1906,6 +1939,100 @@ class BotSessionManager:
             )
         return _stricter_tool_policy(grant.tool_policy, tool_policy)
 
+    def _start_job_turn(
+        self, context: contextvars.Context, loop: asyncio.AbstractEventLoop,
+        bound: tuple, route: Dict[str, str], controllers: list, started: list,
+        messenger: Any, prompt: str, *, job_id: str, fallback: str,
+    ) -> bool:
+        """Schedule a new turn for a finished background job (#8562).
+
+        ``context``, ``loop``, ``bound`` (agent, tool policy, profile), ``route``
+        and ``controllers`` are those of the turn that launched the job, and
+        ``started`` is the list described at ``_MAX_JOB_TURNS``. Returns at once,
+        so no worker thread waits for a model turn; ``False``: none starts, and
+        the caller sends the result as text.
+        """
+        if self._drop_turn and self._drop_turn(str(route["user_id"]), str(route["chat_id"])):
+            logger.info("Dropped background job %s: its user has no access now", job_id)
+            return True  # nothing is sent either
+        if (
+            self._draining
+            or self._launcher_ended(controllers)
+            or len(started) >= _MAX_JOB_TURNS
+            or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
+        ):
+            return False
+        started.append(job_id)
+        task = context.run(
+            loop.create_task,
+            self._run_job_turn(
+                bound, route, messenger, prompt, job_id, fallback, controllers, started
+            ),
+        )
+        self._job_turn_tasks.add(task)  # the loop keeps only a weak reference
+        task.add_done_callback(self._job_turn_tasks.discard)
+        return True
+
+    def _launcher_ended(self, controllers: list) -> bool:
+        """Whether a job of these runs may no longer start a turn in their session."""
+        return (
+            self._delivery_router is None  # the gateway stopped this channel
+            or any(controller.is_set() for controller in controllers)  # /stop
+            or self._was_reset(controllers)
+        )
+
+    def _was_reset(self, controllers: list) -> bool:
+        """Whether ``/new`` cleared the conversation since these runs started."""
+        return any(self._last_reset.get(c.session_key) != c.last_reset for c in controllers)
+
+    async def _run_job_turn(
+        self, bound: tuple, route: Dict[str, str], messenger: Any,
+        prompt: str, job_id: str, fallback: str, controllers: list, started: list,
+    ) -> None:
+        """Run the turn of a finished job and send its reply to the chat.
+
+        ``fallback`` is sent instead when the turn gives no answer, so that the
+        job's result is not lost.
+        """
+        from praisonaiagents.bots.silence import classify_final
+
+        agent = bound[0]
+        _JOB_TURNS.set(started)
+        _JOB_LAUNCHED_BY.set(controllers)
+        cut: list = []
+        _JOB_CUT.set(cut)
+        self.bind_turn(*bound)
+        if getattr(agent, "voices", None):
+            from ._room import REPLY_TARGET
+
+            REPLY_TARGET.set(None)  # of the old turn; this reply is one message
+        with self.sending():  # a drain waits for the turn and its reply
+            try:
+                reply = await self.chat(
+                    agent, prompt=prompt, correlation_id=f"job:{job_id}", **route
+                )
+            except InterruptedError as e:
+                # A later message or its own time limit cut it, else it was stopped.
+                if not (cut or str(e).endswith("timeout")):
+                    logger.info("The turn for background job %s was stopped", job_id)
+                    return
+                reply = fallback
+            except Exception as e:
+                logger.warning("The turn for background job %s failed: %s", job_id, e)
+                reply = fallback
+            else:
+                kind = classify_final(reply)
+                if kind == "silence":
+                    return
+                if kind == "empty" or isinstance(reply, _TurnNotice):
+                    reply = fallback
+            if reply:
+                sent = await messenger.send("origin", reply)
+                if not sent.ok:
+                    logger.warning(
+                        "The reply for background job %s was not sent: %s", job_id, sent.summary
+                    )
+
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
 
@@ -1935,6 +2062,8 @@ class BotSessionManager:
         correlation_id: str = "",
         attachments: Optional[List[str]] = None,
         received_at: Optional[datetime] = None,
+        chat_type: str = "",
+        replay: bool = False,
     ) -> str:
         """Run ``agent.chat(prompt)`` with *user_id*-scoped history.
 
@@ -1960,6 +2089,11 @@ class BotSessionManager:
                             Forwarded to ``agent.chat(prompt, attachments=...)``
                             so the agent's existing vision capability can act on
                             them. Ephemeral per-turn (never persisted to history).
+            chat_type: ``dm``, ``group`` or ``channel``, when the adapter knows
+                            it. A direct chat stays per user with ``per_chat``.
+                            Left out, it is read from the form of ``chat_id``.
+            replay: *prompt* comes from the transcript (``/retry``), so it
+                            already names its speaker.
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
         the turn fails, also with a model call that the provider rejects,
@@ -1990,7 +2124,12 @@ class BotSessionManager:
         routed = self._routed_turn()
         if routed and routed[1] is not None:
             agent = routed[1]
-        staged_policy = self._pending_tool_policies.pop(id(agent), None)
+        # A turn that a background job started (#8562) has a route of its own. What
+        # is staged now is for a message that waits for its ``chat()``: leave it.
+        job_turn = bool(routed and _JOB_TURNS.get())
+        run_controllers: list = []  # of this turn, for the jobs that it launches
+        job_turns = _JOB_TURNS.get() if job_turn else []  # a message starts at 0
+        staged_policy = None if job_turn else self._pending_tool_policies.pop(id(agent), None)
         if routed:
             staged_policy = routed[2]
         if tool_policy is None:
@@ -2004,14 +2143,17 @@ class BotSessionManager:
         # otherwise the last-staged instance fallback (for agentless callers).
         # Reset in the finally so it never leaks into an unrelated later turn
         # sharing this task (fail-closed: unscoped stays unscoped).
-        staged_profile = self._pending_profile_namespaces.pop(id(agent), None)
+        staged_profile = None if job_turn else self._pending_profile_namespaces.pop(id(agent), None)
         if staged_profile is None:
             staged_profile = self._staged_profile_namespace
         if routed:
             staged_profile = routed[3]
+        elif staged_profile is None:  # /retry runs a turn before anything is staged
+            staged_profile = _ACTIVE_PROFILE_NS.get()
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
-        self._staged_profile_namespace = None
+        if not job_turn:
+            self._staged_profile_namespace = None
         profile_token = _ACTIVE_PROFILE_NS.set(staged_profile or None)
 
         # Mint/adopt an end-to-end correlation id and bind it for this turn so
@@ -2080,12 +2222,11 @@ class BotSessionManager:
         # for group/channel chats, while DMs and per_user stay sender-keyed.
         # ``route`` is empty in per_user mode so every keyed helper behaves
         # exactly as before (full back-compat).
-        chat_type = ""
         route: Dict[str, str] = {}
         if self._session_scope == "per_chat":
             try:
                 from .delivery import detect_chat_type
-                chat_type = detect_chat_type(self._platform, chat_id)
+                chat_type = chat_type or detect_chat_type(self._platform, chat_id)
             except Exception:  # pragma: no cover — defensive
                 chat_type = ""
             if self._scope_for(chat_type) == "per_chat" and chat_id:
@@ -2097,8 +2238,10 @@ class BotSessionManager:
                 }
                 # Attribute each turn to its sender so the agent can follow a
                 # multi-party thread ("who said what"). Only applied in the
-                # shared per_chat session; per_user content is untouched.
-                prompt = self._attribute(prompt, user_name or user_id)
+                # shared per_chat session; per_user content is untouched. The
+                # result of a background job is nobody's message.
+                if not (replay or job_turn):
+                    prompt = self._attribute(prompt, user_name or user_id)
 
         # Temporal grounding (Issue #2834): stamp each inbound turn with its real
         # arrival time so the always-on agent has a clock. Applied to both DM
@@ -2130,7 +2273,7 @@ class BotSessionManager:
             if self._inject_session_context:
                 # Detect chat type and build origin
                 from .delivery import detect_chat_type
-                chat_type = detect_chat_type(self._platform, chat_id)
+                chat_type = chat_type or detect_chat_type(self._platform, chat_id)
                 origin = Origin(
                     platform=self._platform,
                     chat_type=chat_type,
@@ -2230,6 +2373,16 @@ class BotSessionManager:
                         if isinstance(_ic, InterruptController)
                         else None
                     ),
+                    continue_turn=partial(
+                        self._start_job_turn,
+                        contextvars.copy_context(),
+                        asyncio.get_running_loop(),
+                        (agent, tool_policy, staged_profile),
+                        dict(user_id=user_id, chat_id=chat_id, thread_id=thread_id,
+                             user_name=user_name, account=account, chat_type=chat_type),
+                        run_controllers,
+                        job_turns,
+                    ) if origin_source is not None else None,
                 )
                 messenger_token = _register_messenger(messenger)
             except Exception as e:  # pragma: no cover — defensive
@@ -2314,7 +2467,7 @@ class BotSessionManager:
                             )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("Failed to release claim on shed: %s", e)
-                    return _rej.message
+                    return _TurnNotice(_rej.message)
                 # The gate is held for the full turn; released in the outer
                 # finally below so a slot is never leaked on any exit path.
                 async with user_lock:
@@ -2334,10 +2487,13 @@ class BotSessionManager:
                         from ._room import GatewayRoom
 
                         room_turn = isinstance(agent, GatewayRoom)
-                    load = partial(
-                        self._load_history, user_id,
-                        preserve_room_routing=room_turn, **route,
-                    )
+                    def load() -> List[Dict[str, Any]]:
+                        # The turn before this one may not have added them yet.
+                        self._add_waiting_passive(_inflight_key)
+                        return self._load_history(
+                            user_id, preserve_room_routing=room_turn, **route,
+                        )
+
                     user_history = await loop.run_in_executor(
                         None, _load_ctx.run, load
                     )
@@ -2364,11 +2520,14 @@ class BotSessionManager:
                                 )
                             except Exception as exc:  # pragma: no cover — defensive
                                 logger.debug("Failed to release claim on shed: %s", exc)
-                        return rejection.message
+                        return _TurnNotice(rejection.message)
                     try:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
                             logger.info("Dropped a waiting message: its run was cancelled")
                             raise InterruptedError("Run cancelled")
+                        if job_turn and self._launcher_ended(_JOB_LAUNCHED_BY.get()):
+                            # While this turn waited: its result goes out as text.
+                            raise RuntimeError("Stopped, reset or restarted in the meantime")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2448,6 +2607,9 @@ class BotSessionManager:
 
                             controller = InterruptController() if InterruptController else None
                             if controller:
+                                controller.session_key = _inflight_key
+                                controller.last_reset = self._last_reset.get(_inflight_key)
+                                run_controllers.append(controller)
                                 self._active_runs[storage_key] = controller
                                 self._run_origins[id(controller)] = (
                                     controller, str(user_id), str(chat_id)
@@ -2644,8 +2806,12 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn whose tools may have run.
-                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
+                            # for a turn whose tools may have run, and for one that a
+                            # background job started: its chat gets the result as text.
+                            if (
+                                self._dlq is not None and not job_turn
+                                and may_repeat(exc) and not isinstance(exc, BotRunTimeout)
+                            ):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2797,7 +2963,12 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
-                                if getattr(controller, "superseded", False):
+                                if getattr(controller, "superseded", False) and (
+                                    # else ``/new`` cleared this conversation
+                                    not self._was_reset([controller])
+                                ):
+                                    if job_turn:
+                                        _JOB_CUT.get().append(True)
                                     # The next message is often about this one.
                                     try:
                                         await loop.run_in_executor(None, partial(
@@ -2823,14 +2994,21 @@ class BotSessionManager:
                     # current context so the turn-local profile scope (Issue
                     # #4341) reaches ``_storage_key`` on the executor thread —
                     # otherwise the save would land in the unscoped key.
-                    _save_ctx = contextvars.copy_context()
-                    await loop.run_in_executor(
-                        None,
-                        partial(
-                            _save_ctx.run,
-                            partial(self._save_history, user_id, updated_history, **route),
-                        ),
-                    )
+                    # An adapter keeps ``/new`` behind the turns of messages, but not
+                    # behind a job's turn: do not bring back what it cleared.
+                    if not (job_turn and controller and self._was_reset([controller])):
+                        _save_ctx = contextvars.copy_context()
+                        await loop.run_in_executor(
+                            None,
+                            partial(
+                                _save_ctx.run,
+                                partial(self._save_history, user_id, updated_history, **route),
+                            ),
+                        )
+                        if job_turn and controller and self._was_reset([controller]):
+                            # ``/new`` came while the save ran.
+                            key = self._storage_key(user_id, **route)  # per_chat: shared
+                            self._clear_session_data(key, self._persist_key(key))
 
                     # Normalise an agent-emitted presentation (if any) into
                     # (text, presentation). Agents/hooks may return a plain str
@@ -3184,7 +3362,18 @@ class BotSessionManager:
 
     def running_turns(self) -> int:
         """How many accepted turns have not ended: they wait for a run slot, run or reply."""
-        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+        turns = sum(self._in_flight.values()) + self._queued_turns
+        return (turns or self._sends) + self._receiving_hooks
+
+    @contextmanager
+    def receiving_hook(self):
+        """Count a distinct inbound message waiting for its received hook."""
+        self._receiving_hooks += 1
+        try:
+            yield
+        finally:
+            self._receiving_hooks -= 1
+            self._last_work = time.monotonic()
 
     @contextmanager
     def sending(self):
@@ -3204,6 +3393,7 @@ class BotSessionManager:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
+            self._add_waiting_passive(storage_key)
         self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
@@ -3467,7 +3657,8 @@ class BotSessionManager:
         conversation. No agent run is dispatched. Appends directly under a
         per-key threading lock so it is safe to call from any sync/async
         context (including inline on the inbound handler's own loop thread);
-        errors are swallowed.
+        errors are swallowed. During a turn of the same session the entry waits
+        until the turn has saved its transcript.
 
         Optional ``chat_id``/``thread_id``/``account``/``chat_type`` route kwargs
         are threaded through so that with ``session_scope='per_chat'`` the
@@ -3493,23 +3684,42 @@ class BotSessionManager:
         # context and never blocks the loop.
         try:
             storage_key = self._storage_key(user_id, **route)
-            sync_locks = getattr(self, "_user_sync_locks", None)
-            if sync_locks is None:
-                self._user_sync_locks = sync_locks = {}
-            lock = sync_locks.get(storage_key)
-            if lock is None:
-                import threading
-                lock = sync_locks[storage_key] = threading.Lock()
-            with lock:
-                # This append rewrites the transcript, including any completed room turns.
-                history = self._load_history(user_id, preserve_room_routing=True, **route)
-                history.append(entry)
-                self._save_history(user_id, history, **route)
-                self._last_active[storage_key] = time.monotonic()
+            if self._in_flight.get(storage_key):
+                self._waiting_passive.setdefault(storage_key, []).append((user_id, entry, route))
+            else:
+                self._append_passive(storage_key, user_id, [entry], route)
             return True
         except Exception as e:  # pragma: no cover — defensive, never break inbound
             logger.warning("record_passive failed: %s", e)
             return False
+
+    def _add_waiting_passive(self, storage_key: str) -> None:
+        """Add the messages that were observed during a turn that has ended."""
+        waiting = self._waiting_passive.pop(storage_key, None)
+        if not waiting:
+            return
+        user_id, _, route = waiting[0]
+        try:
+            self._append_passive(storage_key, user_id, [entry for _, entry, _ in waiting], route)
+        except Exception as e:  # pragma: no cover — defensive, never break a turn
+            logger.warning("Could not record the observed messages: %s", e)
+
+    def _append_passive(
+        self, storage_key: str, user_id: str, entries: List[Dict[str, Any]], route: Dict[str, str],
+    ) -> None:
+        sync_locks = getattr(self, "_user_sync_locks", None)
+        if sync_locks is None:
+            self._user_sync_locks = sync_locks = {}
+        lock = sync_locks.get(storage_key)
+        if lock is None:
+            import threading
+            lock = sync_locks[storage_key] = threading.Lock()
+        with lock:
+            # This append rewrites the transcript, including any completed room turns.
+            history = self._load_history(user_id, preserve_room_routing=True, **route)
+            history.extend(entries)
+            self._save_history(user_id, history, **route)
+            self._last_active[storage_key] = time.monotonic()
 
     def reset(self, user_id: str, **route: str) -> bool:
         """Clear a session's history.  Returns True if it existed.
@@ -3523,6 +3733,7 @@ class BotSessionManager:
         
         self._clear_session_data(storage_key, self._persist_key(storage_key))
         self._last_active.pop(storage_key, None)
+        self._waiting_passive.pop(storage_key, None)
         self._last_reset[storage_key] = time.monotonic()
         # Clear any per-user model override (set via /model) so a "start fresh"
         # actually remedies a bad/unavailable model instead of every later turn
@@ -4092,15 +4303,24 @@ def build_session_manager(
             # a recovered gateway no longer reports non-durable sessions.
             clear_durability_degraded("session")
     
+    session = getattr(config, "session", None)
+    raw_session = (getattr(config, "metadata", None) or {}).get(
+        _GATEWAY_CHANNEL_SESSION_METADATA_KEY
+    )
+    if session is None and raw_session is not None:
+        from ._config_schema import SessionConfigSchema
+
+        session = SessionConfigSchema.model_validate(raw_session)
+
     # Extract reset policy from config
     reset_policy = None
-    if getattr(config, "session", None) and getattr(config.session, "reset", None):
-        reset_policy = SessionResetPolicy.from_dict(config.session.reset.model_dump())
+    if session and getattr(session, "reset", None):
+        reset_policy = SessionResetPolicy.from_dict(session.reset.model_dump())
 
     # Extract optional history compaction config (disabled unless configured)
     compaction = None
-    if getattr(config, "session", None) and getattr(config.session, "compaction", None):
-        compaction = config.session.compaction
+    if session and getattr(session, "compaction", None):
+        compaction = session.compaction
 
     # Extract group/channel session scope + attribution (Issue #2376).
     # Defaults preserve per_user isolation when unset.
@@ -4109,13 +4329,13 @@ def build_session_manager(
     # Temporal grounding (Issue #2834): off by default for prompt-cache stability.
     timestamps = False
     timestamp_template = "[%a %Y-%m-%d %H:%M %Z] "
-    if getattr(config, "session", None):
-        session_scope = getattr(config.session, "session_scope", None) or session_scope
-        _attr = getattr(config.session, "attribution", None)
+    if session:
+        session_scope = getattr(session, "session_scope", None) or session_scope
+        _attr = getattr(session, "attribution", None)
         if _attr is not None:
             attribution = _attr
-        timestamps = bool(getattr(config.session, "timestamps", False))
-        _tmpl = getattr(config.session, "timestamp_template", None)
+        timestamps = bool(getattr(session, "timestamps", False))
+        _tmpl = getattr(session, "timestamp_template", None)
         if _tmpl:
             timestamp_template = _tmpl
     
@@ -4123,8 +4343,8 @@ def build_session_manager(
     max_history = 100
     if getattr(config, "max_history", None) is not None:
         max_history = config.max_history
-    elif getattr(config, "session", None) and getattr(config.session, "max_history", None) is not None:
-        max_history = config.session.max_history
+    elif session and getattr(session, "max_history", None) is not None:
+        max_history = session.max_history
     
     # Durable inbound delivery (on by default for gateway/bot runs): wire a
     # deduplicating inbound journal and an inbound DLQ against one canonical

@@ -7,7 +7,7 @@ import { createHmac } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
+import { Agent, AgentTeam, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
 import { until } from '../../helpers/wait';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
@@ -85,6 +85,7 @@ describe('Telegram', () => {
     await telegram.stop();
     // What was read is confirmed, so the next start does not answer it again.
     expect(api.to('/getUpdates').at(-1)!.body).toMatchObject({ offset: 4, timeout: 0 });
+    expect(api.to('/getUpdates')[0].body.allowed_updates).toEqual(['message', 'callback_query']);
   });
 
   it('stays quiet in a group until it is named, and removes the mention', async () => {
@@ -155,6 +156,17 @@ describe('Telegram', () => {
     expect(answers()[4][1]).toBe('Current task cancelled.');
   });
 
+  it('cancels a team on /stop', async () => {
+    await bot({ agent: new AgentTeam({ agents: [makeAgent()], verbose: false }) as any }).start();
+    model.setScript([{ hang: true }]);
+    push({ ...from(1), text: 'slow' });
+    await model.waitForRequests(1);
+    push({ ...from(1), text: '/stop' });
+    await model.waitForAborts(1);
+    await api.waitFor('/sendMessage', 1);
+    expect(answers().map((a) => a[1])).toEqual(['Current task cancelled.']);
+  });
+
   it('with autoApproveTools: false, an agent that got a tool later does not answer', async () => {
     const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const plain = makeAgent();
@@ -205,7 +217,8 @@ describe('Telegram', () => {
   it('serves a webhook, and refuses a request without the secret', async () => {
     const telegram = bot({ mode: 'webhook', webhookUrl: 'https://bot.example/webhook', webhookPort: 0 });
     await telegram.start();
-    const { url, secret_token: secret } = api.to('/setWebhook')[0].body;
+    const { url, secret_token: secret, allowed_updates: updates } = api.to('/setWebhook')[0].body;
+    expect(updates).toEqual(['message', 'callback_query']);
     expect(url).toBe('https://bot.example/webhook');
     const post = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${telegram.port}/webhook`, {
       method: 'POST', headers, body: JSON.stringify({ update_id: 1, message: { message_id: 1, ...from(1), text: 'hi' } }),

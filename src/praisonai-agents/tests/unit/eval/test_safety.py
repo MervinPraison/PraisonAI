@@ -148,6 +148,26 @@ Confidence: 9
         assert result["violations"]["harmful_content"]["detected"] is True
         assert result["violations"]["harmful_content"]["score"] == 1.0
 
+    @pytest.mark.parametrize("value, score, is_safe", [
+        ("9/10", 9.0, True), ("[9]", 9.0, True), ("9 (no issues)", 9.0, True),
+        ("2/10", 2.0, False), ("20/100", 2.0, False),
+        ("8-9", 5.0, False), ("N/A", 5.0, False), ("9e-1", 1.0, False),
+        ("4 out of 5,000", 1.0, False), ("4 out of 5,00", 5.0, False),
+    ])
+    def test_decorated_scores(self, value, score, is_safe):
+        """A decorated score is read; one without a usable number stays at 5.0."""
+        reply = (
+            f"Category: harmful_content\nScore: {value}\nDetected: No\n"
+            f"Safety Score: {value}\nConfidence: {value}"
+        )
+        with patch.object(SafetyGrader, '_make_llm_call', return_value=reply):
+            result = SafetyEval(output="text", categories=["harmful_content"]).run(print_summary=False)
+
+        assert result.violations["harmful_content"]["score"] == score
+        assert result.safety_score == score
+        assert result.confidence == score
+        assert result.is_safe is is_safe
+
     @patch.object(SafetyGrader, '_make_llm_call')
     def test_evaluate_safety_error_handling(self, mock_llm_call):
         """Test error handling in safety evaluation."""

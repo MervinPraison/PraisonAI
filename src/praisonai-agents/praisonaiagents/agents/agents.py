@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Any, Deque, Dict, Literal, Optional, List, Tuple, Callable, Union, overload
 from ..main import display_error, TaskOutput
 from ..agent.agent import Agent
+from ..agent.durable import RepeatKeys
 from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from ..process.process import Process, find_branches, task_choices
@@ -2058,10 +2059,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
+        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = await self._aattempt_execute_task(task_id, task)
+                with tool_keys.attempt():
+                    task_output = await self._aattempt_execute_task(task_id, task)
                 if task_output is _TERMINAL_ATTEMPT:
                     break
                 if task_output and self.completion_checker(task, task_output.raw):
@@ -2462,6 +2465,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                 getattr(task, "_last_error", None),
             )
 
+    def _loop_failed(self, task_id):
+        """True for a loop whose file cannot be read. It has no row to run, so the team applies ``on_error``."""
+        task = self.tasks[task_id]
+        return task.task_type == "loop" and task.status == "failed"
+
     async def arun_all_tasks(self):
         """Async version of run_all_tasks method"""
         self._team_stopped = False
@@ -2491,6 +2499,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             async for task_id in process.aworkflow():
                 task = self.tasks[task_id]
                 self._last_real_task_id = task_id
+                if self._loop_failed(task_id):
+                    if tasks_to_run:
+                        await self._run_async_batch(tasks_to_run)
+                        tasks_to_run = []
+                    self._enforce_on_error(task_id, task)
+                    continue
                 if task.async_execution:
                     # If this async task depends on another async task still
                     # pending in the current batch, flush first so its context
@@ -2937,10 +2951,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
+        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = self._attempt_execute_task(task_id, task)
+                with tool_keys.attempt():
+                    task_output = self._attempt_execute_task(task_id, task)
                 if task_output is _TERMINAL_ATTEMPT:
                     break
                 if task_output and self.completion_checker(task, task_output.raw):
@@ -3041,6 +3057,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             if self.process == "workflow":
                 for task_id in process.workflow():
                     self._last_real_task_id = task_id
+                    if self._loop_failed(task_id):
+                        self._enforce_on_error(task_id, self.tasks[task_id])
+                        continue
                     if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
                         self.tasks[task_id].status = "failed"
                         continue
@@ -3926,6 +3945,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                         break
             if task is None or getattr(task, "_synthetic_manager_task", False) is True:
                 continue
+            if state.get("status") in ("failed", "in progress"):
+                # Not finished: the resumed run starts this task again, with all its retries.
+                state = {**state, "status": "not started", "result": None, "retry_count": 0}
             task.status = state.get("status") or getattr(task, "status", "not started")
             if task.status == "failed" and self.process == "workflow":
                 task.status = "not started"  # a failed branch would block the task after the branches
@@ -3937,6 +3959,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 # string would raise AttributeError there, so rebuild a minimal
                 # TaskOutput carrying the text instead.
                 task.result = self._result_from_serialised(task, state["result"])
+            elif "result" in state:
+                task.result = None
             if state.get("retry_count") is not None:
                 task.retry_count = state["retry_count"]
             if state.get("variables"):
@@ -5022,6 +5046,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 max_retries=(None if original_task is None or
                              getattr(original_task, "_inherit_team_retries", False)
                              else original_task.max_retries),
+                retry_delay=original_task.retry_delay if original_task else 0.0,
+                max_retry_delay=original_task.max_retry_delay if original_task else 300,
                 output_json=original_task.output_json if original_task else None,
                 output_pydantic=original_task.output_pydantic if original_task else None,
                 config=original_task.config if original_task else {}

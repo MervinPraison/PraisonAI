@@ -160,10 +160,10 @@ def main():
     print("=== Model String Parsing ===\n")
     
     test_strings = [
-        "openai/gpt-4o-mini",
-        "gpt-4o-mini",
-        "claude-3-5-sonnet-latest",
-        "gemini-2.0-flash",
+        "openai/gpt-6-luna",
+        "gpt-6-luna",
+        "claude-sonnet-5-5",
+        "gemini-3.8-flash",
         "ollama/llama2",
         "cloudflare/workers-ai-model"
     ]

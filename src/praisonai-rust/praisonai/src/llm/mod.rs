@@ -32,6 +32,7 @@ mod endpoint;
 mod failure;
 mod gemini;
 mod http;
+mod image;
 mod mock;
 mod noted;
 mod openai;
@@ -53,6 +54,7 @@ pub(crate) use http::{
     warn_if_unencrypted, DEFAULT_CONNECT_TIMEOUT,
 };
 pub use gemini::GeminiProvider;
+pub use image::ImageInput;
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
 pub(crate) use output::without_fence;
@@ -84,22 +86,24 @@ impl std::fmt::Display for Role {
 }
 
 /// A message in a conversation
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Its JSON is that of Chat Completions. `content` is a list of parts when there
+/// are images, and a plain text otherwise.
+#[derive(Debug, Clone)]
 pub struct Message {
     /// The role of the message sender
     pub role: Role,
     /// The content of the message
     pub content: String,
     /// Tool call ID (for tool responses)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Tool calls made by the assistant
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// The model's reasoning behind an assistant message, returned to the
     /// provider as it came or as `AfterLlm` hooks left it. DeepSeek rejects a conversation with tools without it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Images that belong to the text. Only a user message can have some.
+    pub images: Vec<ImageInput>,
 }
 
 impl Message {
@@ -111,6 +115,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -122,7 +127,15 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
+    }
+
+    /// Add images, for a model that can see. A user message is the only one that
+    /// can have some.
+    pub fn with_images(mut self, images: impl IntoIterator<Item = ImageInput>) -> Self {
+        self.images.extend(images);
+        self
     }
 
     /// Create an assistant message
@@ -133,6 +146,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -144,6 +158,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 }
@@ -250,7 +265,11 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 ///
 /// `Debug` output hides the API key. Serialized output contains it, so that a
 /// saved configuration can be loaded again: treat it as a secret.
+///
+/// An unknown key is an error when a configuration is read. A misspelled
+/// `max_tokens` would otherwise mean no limit without anybody noticing.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
@@ -523,6 +542,10 @@ pub enum LlmEvent {
 pub type LlmEventStream = futures::stream::BoxStream<'static, Result<LlmEvent>>;
 
 /// Trait for LLM providers
+///
+/// Messages can have [`images`](Message::images). A provider that cannot send
+/// them should return [`Error::Unsupported`](crate::Error::Unsupported) instead
+/// of leaving them out.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Send a chat completion request
@@ -716,6 +739,31 @@ mod tests {
             let yaml = format!("model: m\ntimeout: {bad}\n");
             assert!(serde_yaml::from_str::<LlmConfig>(&yaml).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused_by_name() {
+        let refused = |error: String| {
+            assert!(error.contains("max_token"), "{error}");
+            // It may be a secret under a wrong name.
+            assert!(!error.contains("sk-secret"), "{error}");
+        };
+        let json = r#"{"model": "m", "max_token": "sk-secret"}"#;
+        refused(serde_json::from_str::<LlmConfig>(json).unwrap_err().to_string());
+        let yaml = "model: m\nmax_token: sk-secret\n";
+        refused(serde_yaml::from_str::<LlmConfig>(yaml).unwrap_err().to_string());
+
+        // Every key that is written can be read.
+        let all = LlmConfig::new("m")
+            .api_key("k")
+            .base_url("http://localhost/v1")
+            .temperature(0.7)
+            .max_tokens(9)
+            .reasoning_effort("low")
+            .http2(true);
+        let saved = serde_json::to_value(&all).unwrap();
+        let loaded: LlmConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), saved);
     }
 
     #[test]

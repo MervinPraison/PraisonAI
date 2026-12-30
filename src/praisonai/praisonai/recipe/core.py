@@ -4,6 +4,7 @@ Recipe Core API
 Provides the main recipe execution functions.
 """
 
+import logging
 import os
 import time
 import uuid
@@ -27,6 +28,8 @@ from .exceptions import (
     RecipePolicyError,
     RecipeTimeoutError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Default denied tools (dangerous by default)
@@ -146,15 +149,22 @@ def _history_enabled() -> bool:
     return value not in ("0", "false", "no", "off")
 
 
-def _persist_history(result: RecipeResult, input_data: Any) -> None:
-    """Persist a RecipeResult to run history. Never raises."""
+def _data_policy_of(recipe_config: RecipeConfig) -> Dict[str, Any]:
+    policy = getattr(recipe_config, "data_policy", None) or {}
+    if not isinstance(policy, dict):
+        raise ValueError("data_policy in TEMPLATE.yaml must be a mapping, such as data_policy: {pii: {mode: redact}}")
+    return policy
+
+
+def _persist_history(result: RecipeResult, input_data: Any, data_policy: Optional[Dict[str, Any]] = None) -> None:
+    """Persist a RecipeResult to run history, as the recipe's data policy says. Never raises."""
     if not _history_enabled():
         return
     try:
         from . import history
 
         payload = input_data if isinstance(input_data, dict) else {"input": input_data}
-        history.store_run(result, input_data=payload or None)
+        history.store_run(result, input_data=payload or None, data_policy=data_policy)
     except Exception as e:  # pragma: no cover - defensive, must not fail the run
         import logging
         logging.getLogger(__name__).warning(f"Failed to persist recipe run history: {e}")
@@ -193,8 +203,10 @@ def run(
         >>> if result.ok:
         ...     print(result.output["reply"])
     """
-    result = _run_impl(name, input=input, config=config, session_id=session_id, options=options)
-    _persist_history(result, input)
+    data_policy: Dict[str, Any] = {}
+    result = _run_impl(name, input=input, config=config, session_id=session_id, options=options,
+                       data_policy=data_policy)
+    _persist_history(result, input, data_policy)
     return result
 
 
@@ -204,8 +216,12 @@ def _run_impl(
     config: Optional[Dict[str, Any]] = None,
     session_id: Optional[str] = None,
     options: Optional[Dict[str, Any]] = None,
+    data_policy: Optional[Dict[str, Any]] = None,
 ) -> RecipeResult:
-    """Internal recipe execution (history persistence handled by run())."""
+    """Internal recipe execution (history persistence handled by run()).
+
+    ``data_policy`` is filled with that of the recipe, for the history.
+    """
     options = options or {}
     config = config or {}
     input = input or {}
@@ -263,6 +279,11 @@ def _run_impl(
                 metrics={"duration_sec": time.time() - start_time},
                 trace=trace,
             )
+        if data_policy is not None:
+            data_policy["pii"] = {"mode": "deny"}  # when it cannot be read, the input is not stored
+            policy = _data_policy_of(recipe_config)
+            data_policy.clear()
+            data_policy.update(policy)
         
         # Check dependencies
         if not options.get("force", False):
@@ -449,6 +470,8 @@ def run_stream(
     
     trace = {"run_id": run_id, "trace_id": trace_id, "session_id": session_id}
 
+    recipe_config = None
+
     def _record(recipe_name, version, status, error=None, output=None):
         _persist_history(
             RecipeResult(
@@ -461,6 +484,7 @@ def run_stream(
                 trace=trace,
             ),
             input,
+            getattr(recipe_config, "data_policy", None),
         )
 
     # Started event
@@ -490,6 +514,7 @@ def run_stream(
                 data={"code": "not_found", "message": f"Recipe not found: {name}"},
             )
             return
+        _data_policy_of(recipe_config)
         
         # Check dependencies
         yield RecipeEvent(
@@ -579,6 +604,7 @@ def run_stream(
             event_type="completed",
             data={
                 "run_id": run_id,
+                "version": recipe_config.version,
                 "status": RecipeStatus.SUCCESS,
                 "duration_sec": round(duration, 2),
             },
@@ -746,8 +772,7 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
     """Load a recipe by name or URI or path."""
     # Prevent path traversal vulnerabilities
     if ".." in name:
-        import logging
-        logging.getLogger(__name__).error(f"Path traversal is not allowed in recipe name: {name}")
+        logger.error(f"Path traversal is not allowed in recipe name: {name}")
         return None
         
     try:
@@ -828,12 +853,14 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
                 path=str(template.path) if template.path else None,
                 raw=template.raw,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            if name_path.is_dir():
+                logger.warning("Recipe '%s' exists but cannot be loaded: %s", name, e)
         
         return None
         
-    except Exception:
+    except Exception as e:
+        logger.warning("Recipe '%s' cannot be loaded: %s", name, e)
         return None
 
 
@@ -971,8 +998,8 @@ def _tool_list(tools: Any) -> list:
 def _agent_tool_names(data: Dict[str, Any]) -> set:
     """Tool names listed by the agents and tasks of a workflow config.
 
-    Agents may be a mapping, a list, or the classic ``roles:`` mapping, and
-    tasks a mapping or a list, inside an agent or beside them; the policy
+    Agents may be a mapping, a list, the classic ``roles:`` mapping or part of
+    a step, and tasks a mapping or a list, inside an agent or beside them; the policy
     check must see the tools of every layout.
     """
     def entries(group: Any) -> list:
@@ -981,7 +1008,16 @@ def _agent_tool_names(data: Dict[str, Any]) -> set:
 
     agents = entries(data.get("agents")) + entries(data.get("roles"))
     tasks = [task for owner in (data, *agents) for task in entries(owner.get("tasks"))]
-    return {str(tool) for cfg in (*agents, *tasks) for tool in _tool_list(cfg.get("tools"))}
+    pending, steps, seen = [data.get("steps")], [], set()
+    while pending:  # a step may hold an agent, or further steps
+        node = pending.pop()
+        if id(node) in seen:  # a YAML alias may lead back to a step around it
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            steps.append(node)
+        pending += node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+    return {str(tool) for cfg in (*agents, *tasks, *steps) for tool in _tool_list(cfg.get("tools"))}
 
 
 def _tool_name_key(name: Any) -> str:
@@ -993,6 +1029,7 @@ def _check_tool_policy(
     recipe_config: RecipeConfig,
     options: Optional[Dict[str, Any]] = None,
     workflow_config: Optional[Dict[str, Any]] = None,
+    default_denied: Any = tuple(DEFAULT_DENIED_TOOLS),
 ) -> Optional[str]:
     """Check if recipe uses denied tools. Returns error message or None.
 
@@ -1005,7 +1042,7 @@ def _check_tool_policy(
         return None
     allowed = {_tool_name_key(t) for t in recipe_config.get_allowed_tools()}
     denied = {_tool_name_key(t) for t in recipe_config.get_denied_tools()}
-    denied_by_default = {_tool_name_key(t) for t in DEFAULT_DENIED_TOOLS}
+    denied_by_default = {_tool_name_key(t) for t in default_denied}
     if workflow_config is None:
         declared = _collect_workflow_declared_tools(recipe_config)
     else:

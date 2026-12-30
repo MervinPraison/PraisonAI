@@ -10,13 +10,30 @@ from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
+from typer.core import TyperGroup
 
 from ..output.console import get_output_controller, OutputMode
 from ..state.identifiers import get_current_context
 from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
-app = typer.Typer(help="Run agents")
+_JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+
+
+class _RunGroup(TyperGroup):
+    """``praisonai run submit|status|result|cancel|list|stream`` manage jobs on a
+    jobs server. Every other argument is a prompt or a file for ``run_main``."""
+
+    def parse_args(self, ctx, args):
+        if args and args[0] in _JOB_COMMANDS:
+            from ..features.jobs import handle_run_command
+
+            handle_run_command(list(args))
+            ctx.exit(0)
+        return super().parse_args(ctx, args)
+
+
+app = typer.Typer(help="Run agents", cls=_RunGroup)
 
 
 _FRAMEWORK_HELP = "Framework: praisonai, crewai, autogen"
@@ -127,6 +144,30 @@ def _start_agent(agent: Any, prompt: str) -> Any:
     from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
 
     return chat_or_raise_if_cut(agent, prompt, _method="start")
+
+
+def _suppress_agent_display_errors_cm(enabled: bool):
+    """Bracket agent runs; no-op when the installed SDK lacks the helper."""
+    from contextlib import nullcontext
+
+    if not enabled:
+        return nullcontext()
+    try:
+        from praisonaiagents.main import suppress_agent_display_errors
+    except ImportError:
+        return nullcontext()
+    return suppress_agent_display_errors(True)
+
+
+def _wrapper_result_text(result: Any) -> Optional[str]:
+    """Text rendered for wrapper return-only paths (e.g. vision)."""
+    if result is None:
+        return None
+    if hasattr(result, "output"):
+        out = result.output
+        return str(out) if out not in (None, "") else None
+    text = str(result).strip()
+    return text or None
 
 
 def _run_was_truncated(agent: Any) -> bool:
@@ -565,7 +606,47 @@ def _wire_run_agent_config(
     )
 
 
-def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str], output_mode: Optional[str] = None) -> Optional[dict]:
+def _line_of(text: str, entry: Any) -> str:
+    """``", line N"`` for the first place in the YAML or JSON *text* that holds *entry*, else nothing."""
+    import yaml
+
+    try:
+        nodes = [yaml.compose(text)]
+    except yaml.YAMLError:
+        return ""
+    seen = set()
+    while nodes:
+        node = nodes.pop(0)
+        if id(node) in seen:  # a YAML alias may lead back to a node around it
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.ScalarNode):
+            if node.value == str(entry):
+                return f", line {node.start_mark.line + 1}"
+        elif node is not None:
+            nodes[:0] = [part for item in node.value for part in (item if isinstance(item, tuple) else (item,))]
+    return ""
+
+
+def _read_permissions_file(path: str) -> dict:
+    """The rules of a ``--permissions`` file (YAML or JSON). One that cannot be read ends the command."""
+    import json
+    import yaml
+
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    text = ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        return read_permission_rules(json.loads(text) if path.endswith(".json") else yaml.safe_load(text))
+    except PermissionRulesError as e:
+        raise typer.BadParameter(f"--permissions {path}{_line_of(text, e.entry)}: {e}") from e
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        raise typer.BadParameter(f"--permissions {path} cannot be read: {e}") from e
+
+
+def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
     """Parse permission flags into a config dict.
     
     Args:
@@ -573,40 +654,18 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
         deny: Pattern to deny
         permissions_file: Path to permissions file (YAML or JSON)
         default: Default action (allow/deny/ask)
-        output_mode: The command's ``--output`` value. Warnings go to stderr
-            when it, or the global mode, reserves stdout for JSON.
         
     Returns:
         Dict mapping patterns to actions, or None if no permissions specified
+
+    Raises:
+        typer.BadParameter: for a file or an action that cannot be read, so that
+            nothing runs without the rules the user asked for
     """
     if not any([allow, deny, permissions_file, default]):
         return None
     
-    import json
-    import yaml
-    
-    config = {}
-    
-    # Load from file if provided
-    if permissions_file:
-        try:
-            with open(permissions_file, 'r') as f:
-                if permissions_file.endswith('.json'):
-                    file_config = json.load(f)
-                else:
-                    file_config = yaml.safe_load(f)
-                if isinstance(file_config, dict):
-                    config.update(file_config)
-                elif file_config is not None:
-                    raise ValueError("it must map patterns to allow, deny or ask")
-        except (IOError, ValueError, yaml.YAMLError) as e:
-            from ..output.console import get_output_controller
-            output = get_output_controller()
-            message = f"Failed to load permissions file: {e}"
-            if output.is_json_mode or (output_mode in ("json", "stream-json") and not output.is_quiet):
-                typer.echo(f"WARNING: {message}", err=True)
-            else:
-                output.print_warning(message)
+    config = _read_permissions_file(permissions_file) if permissions_file else {}
     
     # Add CLI patterns (override file config)
     if allow:
@@ -615,6 +674,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
     if deny:
         for pattern in deny:
             config[pattern] = "deny"
+    if "*" in config:
+        config["*"] = config.pop("*")  # the file's default comes after the flags
     
     # Add default pattern if specified
     if default:
@@ -930,13 +991,6 @@ _RULE_ACTIONS = ("allow", "deny", "ask")
 
 
 @lru_cache(maxsize=None)  # a command reads its config several times
-def _warn_ignored_rule(pattern: str, action: str) -> None:
-    logging.getLogger(__name__).warning(
-        "Ignoring the permission rule for %r in the config: the action must be allow, deny or ask, got %s.",
-        pattern, action)
-
-
-@lru_cache(maxsize=None)
 def _warn_unread_field(pattern: str, field: str, ignored: bool) -> None:
     logging.getLogger(__name__).warning(
         "%s the permission rule for %r in the config: '%s' is not supported there.",
@@ -952,53 +1006,64 @@ def _warn_policy_first(pattern: str) -> None:
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
-    Supports both the rule-list form::
+    Reads the forms of ``praisonaiagents.permissions.config_rules``, as the
+    ``--permissions`` file does. A rule here is only a pattern and an action.
 
-        permissions:
-          default: ask
-          rules:
-            - { pattern: "bash:git *", action: allow }
-
-    and a flat ``pattern: action`` mapping. Actions may be in any case; a rule with
-    an unknown one is reported and left out. The flat mapping mirrors the format
-    produced by ``_parse_permissions`` (used by ``--allow``/``--deny`` and
-    ``--permissions``), so both paths converge on the same structure.
+    Raises:
+        PermissionRulesError: for a section that cannot be read. It names the file.
     """
-    permissions = getattr(config, "permissions", None) or {}
-    if not isinstance(permissions, dict) or not permissions:
+    permissions = getattr(config, "permissions", None)
+    if permissions is None or permissions in ({}, []):
         return None
 
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    try:
+        if isinstance(permissions, dict) and isinstance(listed := permissions.get("rules"), list):
+            # The lists of the config files are joined: a later file has the last word on a pattern.
+            for entry in listed:
+                read_permission_rules({"rules": [entry]})
+            last = {r["pattern"]: r for r in listed if r.get("enabled", True)}
+            permissions = {**permissions, "rules": list(last.values())}
+        rules = read_permission_rules(permissions)
+    except PermissionRulesError as e:
+        raise _named_after_its_file(e, getattr(config, "sources", None) or []) from None
+
     result: dict = {}
-
-    def add(pattern, value) -> None:
-        action = value.strip().lower() if isinstance(value, str) else value
-        if action in _RULE_ACTIONS:
-            result[pattern] = action
-        elif value is not None:
-            _warn_ignored_rule(str(pattern), repr(value))
-
-    rules = permissions.get("rules")
-    if isinstance(rules, list):
-        for rule in rules:
-            if not (isinstance(rule, dict) and rule.get("pattern") and rule.get("enabled", True)):
+    for pattern, rule in rules.items():
+        if isinstance(rule, dict):
+            if not rule.get("enabled", True):
                 continue
-            # A rule here is only pattern and action: an allow meant for one agent is not one for all.
-            allows = str(rule.get("action")).strip().lower() == "allow"
+            action = str(rule.get("action", "ask")).strip().lower()
+            # An allow meant for one agent is not one for all.
+            allows = action == "allow"
             narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
             if narrowed:
-                _warn_unread_field(str(rule["pattern"]), narrowed, allows)
-            if not (narrowed and allows):  # a deny or ask still stops what its text names
-                add(rule["pattern"], rule.get("action"))
-
-    # Allow a flat pattern->action mapping alongside the structured form.
-    for key, value in permissions.items():
-        if key not in ("rules", "default"):
-            add(key, value)
-
-    if "*" not in result:  # last: the first matching rule decides
-        add("*", permissions.get("default"))
-
+                _warn_unread_field(pattern, narrowed, allows)
+                if allows:
+                    continue  # a deny or ask still stops what its text names
+            rule = action
+        result[pattern] = rule
     return result or None
+
+
+def _named_after_its_file(error: ValueError, sources: List[str]) -> ValueError:
+    """*error* with the config file and line it comes from, if one of the *sources* has it too."""
+    import yaml
+
+    from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
+
+    for source in reversed(sources):
+        path, text = source.partition(":")[2], ""
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            read_permission_rules((yaml.safe_load(text) or {}).get("permissions"))
+        except PermissionRulesError as e:
+            return PermissionRulesError(f"{path}{_line_of(text, e.entry)}: {e}", e.entry)
+        except Exception:  # noqa: BLE001 -- not a file, or another one is at fault
+            continue
+    return error
 
 
 def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
@@ -1754,7 +1819,7 @@ def run_main(
     max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="Maximum output tokens (defaults to the known model limit; 16000 when unknown)"),
     profile: bool = typer.Option(False, "--profile", help="Enable CLI profiling (timing breakdown)"),
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
-    output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream"),
+    output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream, stream-json (also: jsonl)"),
     approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, stream (NDJSON approval.request on stdout, approval.reply on stdin), plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
@@ -1846,14 +1911,31 @@ def run_main(
 
     # `--approval stream` reserves stdin for approval replies.
     stream_approval = str(approval).strip().lower() == "stream"
+    if output_mode == "jsonl":  # the old parser's name for the same format
+        output_mode = "stream-json"
+    if stream_approval:
+        if output_mode not in (None, "stream-json") or output.mode not in (
+            OutputMode.TEXT, OutputMode.STREAM_JSON
+        ):
+            typer.echo("Error: --approval stream requires stream-json output.", err=True)
+            raise typer.Exit(1)
+        output_mode = "stream-json"
+    # A profiled prompt prints its answer as text. Keep that on stdout.
+    profiled_prompt = (profile or profile_deep) and not (agent or command or _is_yaml_file(target))
+    if not profiled_prompt and (output.mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and output.mode == OutputMode.TEXT
+    )):
+        # LiteLLM can print before the run starts, so the redirect starts here.
+        # Named agents use the controller mode to frame events.
+        ctx.with_resource(_events_only_on_stdout(output, use_stream_mode=bool(agent)))
 
     # Config and flag permission rules hold on every branch below.
-    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions, check_user_permissions
     flag_rules = _parse_permissions(
         allow, deny, permissions, permission_default,
-        output_mode="stream-json" if stream_approval else output_mode,
     )
     apply_user_permissions(flag_rules, ctx)
+    check_user_permissions()
     # The key of a project's .env counts for the checks below.
     from praisonai_code.cli.legacy.env_security import load_env_after_rules
     load_env_after_rules()
@@ -1990,13 +2072,6 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    if stream_approval:
-        if output_mode not in (None, "stream-json") or output.mode not in (
-            OutputMode.TEXT, OutputMode.STREAM_JSON
-        ):
-            typer.echo("Error: --approval stream requires stream-json output.", err=True)
-            raise typer.Exit(1)
-        output_mode = "stream-json"
     if (
         not (agent or command) and not _is_yaml_file(target)
         and not stream_approval and resume_run_id is None
@@ -2067,7 +2142,8 @@ def run_main(
     if pick and not session and not continue_session and not create_session:
         import sys as _sys
 
-        if not output.is_json_mode and _sys.stdin.isatty() and _sys.stdout.isatty():
+        # With stream-json, sys.stdout is stderr by now and says nothing about a pipe.
+        if not output.is_json_mode and output_mode != "stream-json" and _sys.stdin.isatty() and _sys.stdout.isatty():
             from .session import _pick_session
 
             picked = _pick_session(output)
@@ -2251,6 +2327,14 @@ def run_main(
         )
         if not (agent and model is None and custom_agent_model):
             model = resolved_model
+        if model is None and not (agent or command or is_yaml_target):
+            # The same function answers --dry-run. A name without a provider is
+            # the SDK's own default: leave it to the agent, so its route stays.
+            from ..configuration.model_resolver import explain_default_model
+
+            default_model, _source = explain_default_model(use_recent=False)
+            if "/" in default_model:
+                model = default_model
         # A YAML file is a workflow target only when no named custom agent or
         # command is selected. In the latter cases the file is merely the
         # prompt/argument source and the named definition still needs its own
@@ -2334,6 +2418,9 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
+        if output.mode == OutputMode.STREAM_JSON:
+            _emit_run_start(output, run_label or agent, model or custom_agent_model, framework)
+
         # Run with custom agent. Invocation-level permission flags override
         # its definition.
         _run_custom_agent(
@@ -2458,7 +2545,6 @@ def run_main(
     # neutral TEXT controller is upgraded, so an explicit global
     # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
     # switch in ``_run_yaml_with_output``.
-    from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
         and not (agent or command)
@@ -2467,16 +2553,7 @@ def run_main(
     if _frame_start_as_ndjson:
         output.mode = OutputMode.STREAM_JSON
     try:
-        # Emit start event
-        output.emit_start(
-            message=f"Starting run: {run_label[:50]}..." if len(run_label) > 50 else f"Starting run: {run_label}",
-            data={
-                "schema_version": SCHEMA_VERSION,
-                "target": run_label,
-                "model": model,
-                "framework": framework,
-            }
-        )
+        _emit_run_start(output, run_label, model, framework)
     finally:
         if _frame_start_as_ndjson:
             output.mode = OutputMode.TEXT
@@ -2650,7 +2727,10 @@ def _print_effective_config(output, output_mode: Optional[str], target, **option
     """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
     from ..configuration.effective import resolve_effective_config
 
-    report = resolve_effective_config(target, output_mode=output_mode, **options)
+    try:
+        report = resolve_effective_config(target, **options)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if output_mode == "json" or output.is_json_mode:
         import json
 
@@ -2685,6 +2765,42 @@ def _yaml_json_stdout(output_mode, output):
     )
 
 
+def _emit_run_start(output, target, model, framework):
+    from ..output.event_bridge import SCHEMA_VERSION
+
+    label = f"{target[:50]}..." if len(target) > 50 else target
+    output.emit_start(
+        message=f"Starting run: {label}",
+        data={
+            "schema_version": SCHEMA_VERSION,
+            "target": target,
+            "model": model,
+            "framework": framework,
+        },
+    )
+
+
+@contextmanager
+def _events_only_on_stdout(output, *, use_stream_mode=False):
+    """Keep stdout for NDJSON events; whatever else is printed goes to stderr."""
+    import sys
+    from contextlib import redirect_stdout
+
+    previous_stream = getattr(output, "event_stream", None)
+    previous_mode = output.mode
+    if use_stream_mode:
+        output.mode = OutputMode.STREAM_JSON
+    # Entered twice for a YAML file: the second time sys.stdout is stderr already.
+    output.event_stream = previous_stream or sys.stdout
+    try:
+        with redirect_stdout(sys.stderr):
+            yield
+    finally:
+        output.event_stream = previous_stream
+        if use_stream_mode:
+            output.mode = previous_mode
+
+
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
     """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
     import sys
@@ -2696,12 +2812,10 @@ def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str],
         output_mode == "stream-json" and previous_mode == OutputMode.TEXT
     ):
         output.mode = OutputMode.STREAM_JSON
-        output.event_stream = sys.stdout
         try:
-            with redirect_stdout(sys.stderr):
+            with _events_only_on_stdout(output):
                 return runner(file_path, output_mode=output_mode, **kwargs)
         finally:
-            output.event_stream = None
             output.mode = previous_mode
 
     if not _yaml_json_stdout(output_mode, output):
@@ -3218,7 +3332,8 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = _start_agent(agent, prompt)
+                with _suppress_agent_display_errors_cm(_json_stdout):
+                    result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 
@@ -3380,17 +3495,48 @@ def _run_prompt(
         # existing users see no change.
         result = praison.handle_direct_prompt(prompt)
 
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name,
+            model,
+            output,
+            suppress_info=_json_stdout or getattr(output, "is_quiet", False),
+        )
         succeeded = _run_succeeded(result)
         if not succeeded:
-            _report_run_failure(output)
+            # ``handle_direct_prompt`` already prints a JSON envelope on failure
+            # when ``display_mode == 'json'``; don't add a second human/Rich layer.
+            try:
+                _wrapper_display = praison._resolve_display_mode()
+            except Exception:
+                _wrapper_display = None
+            if _wrapper_display == "json":
+                raise typer.Exit(1)
+            _suppress_failure_human = _json_stdout or getattr(
+                output, "is_quiet", False
+            ) or _wrapper_display in ("quiet", "silent", "jsonl")
+            _report_run_failure(output, suppress_human=_suppress_failure_human)
         output.emit_result(
             message="Prompt completed",
             data={"result": str(result) if result else None}
         )
 
-        if result and not output.is_json_mode:
-            print(result)
+        # ``handle_direct_prompt`` owns stdout for normal agent display modes. Vision
+        # returns early without printing; restore stdout for ``--image`` only.
+        if image and succeeded:
+            try:
+                _wrapper_display = praison._resolve_display_mode()
+            except Exception:
+                _wrapper_display = None
+            if (
+                _wrapper_display not in ("silent", "json", "jsonl")
+                and not _json_stdout
+                and not getattr(output, "is_json_mode", False)
+            ):
+                _vision_text = _wrapper_result_text(result)
+                if _vision_text:
+                    print(_vision_text)
+
+        # Text paths: ``handle_direct_prompt`` already printed (no duplicate echo).
     
     except typer.Exit:
         raise

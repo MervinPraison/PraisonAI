@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from .._logging import get_logger
 from ..memory.mcp_config import MCPConfig, MCPConfigManager
 from .mcp import MCP
+from .mcp_transport import get_transport_type
 from .trust import is_mcp_url
 
 logger = get_logger(__name__)
@@ -58,7 +59,7 @@ def _normalize_entry(name: str, raw: Any) -> Dict[str, Any]:
     if not url and not entry.get("command"):
         raise ValueError(f"MCP server '{name}' needs a 'command' or a 'url'")
     kind = entry.get("type") or ("stdio" if not url else "ws" if str(url).startswith("ws") else
-                                 "sse" if str(url).endswith("/sse") else "http")
+                                 "sse" if get_transport_type(str(url)) == "sse" else "http")
     entry["type"] = _TYPE_ALIASES.get(kind, kind)
     return entry
 
@@ -119,12 +120,7 @@ def build_mcp(entry: Any, name: str = "server", cls: type = MCP, expand_env: boo
         if sse and entry["type"] == "http":  # explicit Streamable HTTP on a /sse path
             kwargs["transport_type"], sse = "http_stream", False
         headers = entry.get("headers")
-        if headers and sse:
-            # The legacy SSE client cannot send headers; never connect without auth.
-            if any(k.lower() == "authorization" for k in headers):
-                raise ValueError(f"MCP server '{name}': legacy SSE URLs cannot send an Authorization header")
-            logger.warning("MCP server '%s': headers are not supported for legacy SSE URLs and are ignored", name)
-        elif headers:
+        if headers:
             kwargs["headers"] = _expand(headers, name)
         oauth = entry.get("oauth")
         if oauth is not None:

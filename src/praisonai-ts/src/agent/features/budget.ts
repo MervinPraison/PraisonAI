@@ -11,7 +11,7 @@
  *   `start`/`chat` call, as in Python (`_total_cost` is never reset).
  * - Cost: provider-reported token usage priced as by `CostTracker`
  *   (`MODEL_PRICING`). A model with no pricing entry is priced at the
- *   `default` entry, so it still counts against the cap. A call whose
+ *   `default` entry, so it still counts against the cap, with one warning. A call whose
  *   provider reports no usage costs nothing.
  * - With `'stop'` a turn whose estimated cost would reach the cap is refused before
  *   its first request: the messages, and an answer of `maxTokens` (1024 when unset).
@@ -23,10 +23,14 @@
  *   critique, a summary or the verdict of a guardrail given as text.
  */
 import { BudgetExceededError } from '../../tools/registry/types';
-import { costOf, pricingOf } from '../../cli/features/model-prices';
+import { costOf, hasPrice, pricingOf } from '../../cli/features/model-prices';
 import { estimateTokensHeuristic } from '../../context/token-estimate';
 import { withPartialText } from '../../llm/answer-outcome';
+import { checkBeforeRetry } from '../../llm/retry';
 import { Logger } from '../../utils/logger';
+
+/** The next request is estimated to cost more than the remaining agent budget. */
+export class BudgetEstimateExceededError extends BudgetExceededError {}
 
 /** What to do once the budget is reached: throw, log, or call back. */
 export type BudgetExceededAction = 'stop' | 'warn' | ((totalCost: number, maxBudget: number) => void);
@@ -94,6 +98,30 @@ export function onModelUsage(listener: UsageListener): void {
   usageListener = listener;
 }
 
+/** What watches the model calls of all agents, for a limit that several of them share (`team-budget.ts`). */
+export interface CallWatcher {
+  /** Before a request is sent. Throws to refuse it. */
+  beforeCall(): void;
+  /** After a call. No tokens: its provider did not report them. `model` may also name what else answered. */
+  afterCall(model: string, tokensIn: number, tokensOut: number, cost: number): void;
+}
+let watcher: CallWatcher | undefined;
+
+export function watchModelCalls(one: CallWatcher): void {
+  watcher = one;
+  checkBeforeRetry(() => one.beforeCall());
+}
+
+/** Refuses a model call once a limit that this agent shares with others is spent. */
+export function ensureSharedBudget(): void {
+  watcher?.beforeCall();
+}
+
+/** `model` has answered, and nobody knows with how many tokens. */
+export function noteUncounted(model: string): void {
+  watcher?.afterCall(model, 0, 0, 0);
+}
+
 /**
  * `input` as it is billed: what came from the provider's cache costs a tenth (a quarter with
  * GPT-4.1, half with older OpenAI models), and what Claude or a newer GPT put there a quarter more. Checked 25 December 2026.
@@ -117,6 +145,7 @@ export class AgentBudget {
   // Made by the first call and kept small: a program may hold thousands of agents.
   private models?: AgentUsageDetails['models'];
   private recent?: ModelCall[];
+  private guessed?: Set<string>;
 
   constructor(
     private readonly agentName: string,
@@ -143,8 +172,9 @@ export class AgentBudget {
     };
   }
 
-  /** Refuse a new model call once a `'stop'` budget is spent. */
+  /** Refuse a new model call once a `'stop'` budget is spent, this agent's own or its team's. */
   ensureAvailable(): void {
+    ensureSharedBudget();
     if (this.onExceeded === 'stop' && this.totalCost >= this.maxBudget) {
       throw new BudgetExceededError(this.agentName, this.totalCost, this.maxBudget);
     }
@@ -162,25 +192,36 @@ export class AgentBudget {
     const estimate = priceOf(model, estimateTokensHeuristic(text), maxTokens || EXPECTED_ANSWER_TOKENS);
     if (this.totalCost + estimate < this.maxBudget) return;
     this.ensureAvailable();
-    throw new BudgetExceededError(
+    throw new BudgetEstimateExceededError(
       `Agent '${this.agentName}' would exceed budget before call: ` +
       `$${this.totalCost.toFixed(4)} + est $${estimate.toFixed(4)} >= $${this.maxBudget.toFixed(4)}`,
       { budgetType: 'cost', limit: this.maxBudget, used: this.totalCost, agentId: this.agentName },
     );
   }
 
-  /** Add one call's provider usage (OpenAI or AI SDK field names). */
+  /** Add one call's provider usage (OpenAI or AI SDK field names), or note that there is none. */
   add(model: string, usage: unknown): void {
+    // A provider that chooses between models says which one it was (`RouterAgent`).
+    const { model: chosen, alsoPaid } = (usage ?? {}) as { model?: unknown; alsoPaid?: unknown[] };
+    for (const one of alsoPaid ?? []) this.add(model, one);
+    if (typeof chosen === 'string') model = chosen;
     const input = tokens(usage, 'promptTokens', 'prompt_tokens', 'inputTokens', 'input_tokens');
     const output = tokens(usage, 'completionTokens', 'completion_tokens', 'outputTokens', 'output_tokens');
-    if (input === 0 && output === 0) return;
+    if (input === 0 && output === 0) return noteUncounted(model);
     this.onUsage?.(model, input, output);
     this.tokensIn += input;
     this.tokensOut += output;
     this.llmCalls++;
     const cost = priceOf(model, billedInput(model, input, usage), output);
     this.totalCost += cost;
+    if (this.capped && !this.guessed?.has(model) && !hasPrice(model)) {
+      (this.guessed ??= new Set()).add(model);
+      const { inputCostPer1k, outputCostPer1k } = pricingOf(model);
+      void Logger.warnAlways(`Agent '${this.agentName}': no price is known for '${model}', so maxBudget counts it at `
+        + `$${inputCostPer1k * 1000} / $${outputCostPer1k * 1000} per million tokens.`);
+    }
     usageListener?.(this, input, output, cost);
+    watcher?.afterCall(model, input, output, cost);
     const total = ((this.models ??= {})[model] ??= { inputTokens: 0, outputTokens: 0, calls: 0 });
     total.inputTokens += input;
     total.outputTokens += output;
@@ -220,7 +261,19 @@ export class AgentBudget {
         if (typeof prop !== 'string' || !METERED.has(prop)) return value.bind(obj);
         return async (...args: unknown[]) => {
           this.ensureAvailable();
-          const result = await value.apply(obj, args);
+          let result;
+          try {
+            result = await value.apply(obj, args);
+          } catch (error) {
+            // An answer that was of no use, such as one that misses its schema, is paid for too.
+            const usage = (error as { usage?: unknown } | null)?.usage;
+            if (readUsage && usage) {
+              this.add(model, usage);
+              // To warn, or to call the caller's function. The caller gets the error of the model.
+              try { this.settle(); } catch { /* the next call is refused */ }
+            }
+            throw error;
+          }
           if (prop === 'streamText' && result && typeof result[Symbol.asyncIterator] === 'function') {
             return this.meterStream(result, model);
           }
@@ -236,14 +289,17 @@ export class AgentBudget {
     // A stream may repeat its usage as it grows: the last one is the call's.
     let usage: unknown;
     let text = '';
+    let answered = false;
     try {
       for await (const chunk of stream) {
+        answered = true;
         if (chunk?.usage) usage = chunk.usage;
         if (typeof chunk?.text === 'string') text += chunk.text;
         yield chunk;
       }
     } finally {
-      this.add(model, usage);
+      // Also when the answer broke off, or nobody read on.
+      if (answered) this.add(model, usage);
     }
     this.settle(text);
   }

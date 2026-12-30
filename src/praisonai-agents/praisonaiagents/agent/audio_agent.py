@@ -89,7 +89,7 @@ class AudioAgent(_MediaAgentHelpers):
         - Azure: `azure/whisper`
         - Groq: `groq/whisper-large-v3`
         - Deepgram: `deepgram/nova-2`
-        - Gemini: `gemini/gemini-2.0-flash`
+        - Gemini: `gemini/gemini-3.8-flash`
     
     Example:
         ```python
@@ -141,8 +141,10 @@ class AudioAgent(_MediaAgentHelpers):
                 - AudioConfig: Full configuration object
             verbose: Verbosity level for output
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "AudioAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "AudioAgent", base_url, api_key
+        )
         
         self.name = name or "AudioAgent"
         self.instructions = instructions

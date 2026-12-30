@@ -10,7 +10,7 @@ Install: pip install llama-index-core
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +159,7 @@ class LlamaIndexKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
+        refuse_filters(filters, "LlamaIndex", "search")
         self._init_client()
         
         try:
@@ -233,6 +234,7 @@ class LlamaIndexKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "LlamaIndex", "delete")
         self._init_client()
         
         if ids and hasattr(self._vector_store, 'delete'):

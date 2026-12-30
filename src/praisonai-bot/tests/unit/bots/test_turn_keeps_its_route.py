@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from praisonaiagents.bots import BotConfig
 from praisonaiagents.gateway import RouteBinding
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookRunner
 
 from praisonai_bot.gateway import WebSocketGateway
 
@@ -105,7 +106,7 @@ class _Discord:
     async def start(self):
         await self.bot.start()
 
-    async def send(self, user, text, ts):
+    async def send(self, user, text, ts, group=""):
         async def _react(*_a):
             await asyncio.sleep(0.01)
 
@@ -115,8 +116,8 @@ class _Discord:
         author = SimpleNamespace(id=int(user), name=user, display_name=user, bot=False)
         await self.handlers["on_message"](
             SimpleNamespace(
-                id=ts, author=author, guild=None, content=text, attachments=[],
-                channel=SimpleNamespace(id=int(user) * 10, name="dm"), created_at=None,
+                id=ts, author=author, guild=group or None, content=text, attachments=[],
+                channel=SimpleNamespace(id=group or int(user) * 10, name="dm"), created_at=None,
                 reference=None, add_reaction=_react, remove_reaction=_react, reply=_reply,
             )
         )
@@ -164,7 +165,7 @@ class _Slack:
     async def start(self):
         await self.bot.start()
 
-    async def send(self, user, text, ts):
+    async def send(self, user, text, ts, group=""):
         async def _say(text="", **_kw):
             self.sent.setdefault(user, []).append(text)
 
@@ -172,7 +173,8 @@ class _Slack:
             lambda channel, say, response, **_kw: say(text=response)
         )
         await self.handlers["message"](
-            {"user": user, "channel": f"D{user}", "channel_type": "im", "ts": str(ts), "text": text},
+            {"user": user, "channel": group or f"D{user}", "channel_type": "channel" if group else "im",
+             "ts": str(ts), "text": text},
             _say,
         )
 
@@ -230,6 +232,22 @@ async def test_retry_runs_on_the_route_of_its_message(monkeypatch, adapter, prof
 
 
 @ADAPTERS
+async def test_retry_repeats_the_last_message_of_this_chat(monkeypatch, adapter):
+    chat = adapter(monkeypatch, group_policy="respond_all")
+    await chat.start()
+    chat.bot._session._session_scope = "per_chat"
+    chat.bot.set_agent(_Agent("main"))
+    await chat.send(ALICE, "in the group", 1, group="C7")
+    first = chat.sent[ALICE][-1]
+    assert "] in the group with" in first  # it names Alice
+    await chat.send(BOB, "in private", 2)
+    await chat.send(BOB, "/retry", 3, group="C7")
+    assert chat.sent[BOB][-1] == first
+    await chat.send(BOB, "/retry", 4)
+    assert chat.sent[BOB][-1].startswith("main answers in private with")
+
+
+@ADAPTERS
 async def test_retry_does_not_call_other_message_handlers(monkeypatch, adapter):
     chat = adapter(monkeypatch)
     await chat.start()
@@ -241,12 +259,38 @@ async def test_retry_does_not_call_other_message_handlers(monkeypatch, adapter):
     assert seen == ["hi"]
 
 
+def _hook(chat, hook, *events):
+    registry = HookRegistry()
+    for event in events:
+        registry.register_function(event, hook, name=event.value)
+    chat.bot._agent._hook_runner = HookRunner(registry)
+
+
 @ADAPTERS
-async def test_a_route_ends_with_its_message(monkeypatch, adapter):
+async def test_message_hooks_leave_the_loop_free(monkeypatch, adapter):
+    chat, loop, free = adapter(monkeypatch), asyncio.get_running_loop(), []
+    await chat.start()
+    _route(chat.bot, _bindings())
+
+    def hook(data):
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(5)
+        free.append(data.event_name)
+
+    events = [HookEvent.MESSAGE_RECEIVED, HookEvent.MESSAGE_SENDING, HookEvent.MESSAGE_SENT]
+    _hook(chat, hook, *events)
+    await chat.send(BOB, "hi", 1)
+    assert free == events and len(chat.sent[BOB]) == 1
+
+
+@ADAPTERS
+@pytest.mark.parametrize("hooked", [False, True])
+async def test_a_route_ends_with_its_message(monkeypatch, adapter, hooked):
     """Adapters that read messages in one loop share one context between them."""
     chat = adapter(monkeypatch)
     await chat.start()
     _route(chat.bot, _bindings())
+    if hooked:
+        _hook(chat, lambda data: None, HookEvent.MESSAGE_RECEIVED)
     await chat.send(ALICE, "hi", 1)
     await chat.send(BOB, "hi", 2)
     await chat.send(ALICE, "hi", 3)

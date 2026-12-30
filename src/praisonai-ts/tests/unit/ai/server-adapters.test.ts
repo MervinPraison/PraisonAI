@@ -5,7 +5,7 @@ import type { AddressInfo } from 'net';
 import { createOpenAI } from '@ai-sdk/openai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { Agent } from '../../../src';
+import { Agent, AgentTeam } from '../../../src';
 import {
   createExpressHandler, createFastifyHandler, createHonoHandler, createHttpHandler, createNestHandler, createPagesHandler,
   createRouteHandler, streamText, type ServerHandlerConfig,
@@ -298,6 +298,35 @@ describe('Next.js handlers', () => {
     await stop!();
     model.setScript(() => ({ status: 401, error: { message: 'bad key' } }));
     for (const response of await ask({ handler: viaStreamText() })) expect(events(await response.text())).toEqual([{ error: 'The model call failed: auth (status 401).' }]);
+  });
+
+  it('stops the agent when the visitor leaves before a JSON answer, in both routers', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const seen: AbortSignal[] = [];
+    const handler = (input: any, context?: { signal: AbortSignal }) => {
+      seen.push(context!.signal);
+      return newAgent().chat(input.message, { signal: context!.signal });
+    };
+    const team = () => new AgentTeam({ agents: [newAgent()], verbose: false });
+    for (const config of [{ agent: newAgent() }, { agent: team }, { handler }]) {
+      for (const router of ['app', 'pages']) {
+        model.setScript([{ chunks: (async function* () { await new Promise(() => {}); })() }]);
+        const { aborted, requests: { length } } = model;
+        const visitor = new AbortController();
+        const init = { method: 'POST', body: '{"message":"hi"}', signal: visitor.signal };
+        const answer = router === 'app'
+          ? createRouteHandler(config)(new Request('http://localhost/', init))
+          : fetch(await pages(config), { ...init, headers: { 'Content-Type': 'application/json' } }).catch((error) => error.name);
+        await model.waitForRequests(length + 1);
+        visitor.abort();
+        await answer;
+        await model.waitForAborts(aborted + 1);
+        expect(model.requests).toHaveLength(length + 1);
+        if (router === 'pages') await stop!();
+      }
+    }
+    expect(seen.map(({ aborted }) => aborted)).toEqual([true, true]);
+    expect(log).not.toHaveBeenCalled();
   });
 
   describe('maxDuration', () => {

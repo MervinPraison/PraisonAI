@@ -132,12 +132,50 @@ fn mock_server_process() {
             eprintln!("{}", "noise ".repeat(20));
         }
     }
+    if mode == "late" {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     let mut held = Vec::new();
     let mut cancelled = Vec::new();
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let (id, params) = (&message["id"], &message["params"]);
+        let stateless = matches!(mode.as_str(), "stateless" | "late" | "input");
+        if stateless && message["method"] != "initialize" {
+            let meta = &params["_meta"];
+            assert_eq!(
+                meta["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            assert!(meta["io.modelcontextprotocol/clientInfo"]["name"].is_string());
+            assert!(meta["io.modelcontextprotocol/clientCapabilities"].is_object());
+        }
         match message["method"].as_str() {
+            Some("server/discover") => match mode.as_str() {
+                "mute" | "silent" => {}
+                "strict" => std::process::exit(4),
+                "stateless" | "late" | "input" => answer(
+                    id,
+                    json!({"resultType": "complete", "supportedVersions": ["2026-07-28"],
+                           "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private"}),
+                ),
+                "newest" => send(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32022, "message": "Unsupported protocol version",
+                              "data": {"supported": ["2999-01-01"]}}})),
+                "newest and old" => answer(
+                    id,
+                    json!({"supportedVersions": ["2999-01-01", "2025-06-18"], "capabilities": {}}),
+                ),
+                _ => send(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32601, "message": "Method not found"}})),
+            },
+            Some("tools/call") if mode == "input" => answer(
+                id,
+                json!({"resultType": "input_required", "inputRequests": {}, "content": []}),
+            ),
+            // Comes when this process took long to start.
+            Some("initialize") if stateless => send(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32602, "message": "_meta is missing"}})),
             Some("initialize") if mode == "silent" => {}
             Some("initialize") if mode == "modern" => send(json!({
                 "jsonrpc": "2.0", "id": id,
@@ -571,6 +609,111 @@ async fn crash_fails_all_pending_calls_then_reconnects() {
 }
 
 #[tokio::test]
+async fn stdio_client_finds_out_what_the_server_speaks() {
+    // A new server, also one that takes its time to start; an old one that
+    // answers the question with an error (as "normal" does), ignores it, or ends;
+    // and one whose only common revision is an old one.
+    for (mode, stateless) in [
+        ("stateless", true),
+        ("late", true),
+        ("normal", false),
+        ("mute", false),
+        ("strict", false),
+        ("newest and old", false),
+    ] {
+        let config = MCPConfig::new("mock").transport(mock_transport(mode));
+        let session = session::Session::open(&config).await.unwrap();
+        assert_eq!(session.is_stateless(), stateless, "{mode}");
+        let tools: Vec<MCPTool> = session.list("tools").await.unwrap();
+        assert_eq!(tools.len(), 4, "{mode}");
+        let echo = json!({"name": "echo", "arguments": {"x": 1}});
+        let answer = session.request("tools/call", echo).await.unwrap();
+        assert_eq!(answer["content"][0]["text"], r#"{"x":1}"#, "{mode}");
+        session.close().await;
+    }
+
+    let mut mcp = MCP::new()
+        .transport(mock_transport("newest"))
+        .build()
+        .unwrap();
+    let error = mcp.connect().await.unwrap_err().to_string();
+    assert!(error.contains("2999-01-01"), "{error}");
+}
+
+/// A new server that needs long for its first answer, as one that has to be
+/// woken up over HTTP. It gets `initialize` first, and refuses or ignores it.
+struct SlowServer {
+    asked: tokio::sync::Notify,
+    refuses: bool,
+    /// Whether it answers the question about the revision at all
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl session::Connection for SlowServer {
+    async fn request(&self, _: u64, method: &str, _: Value) -> session::CallResult<Value> {
+        if method == "initialize" {
+            self.asked.notify_one();
+            if self.refuses {
+                return Err(Error::tool("refused").into());
+            }
+            std::future::pending::<()>().await;
+        }
+        self.asked.notified().await;
+        if !self.answers {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        Ok(json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}))
+    }
+    async fn notify(&self, _: Value) -> Result<()> {
+        Ok(())
+    }
+    fn notify_detached(&self, _: Value) {}
+    fn closed(&self) -> Option<String> {
+        None
+    }
+    async fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_late_answer_about_the_revision_counts() {
+    let connect = |refuses, answers| {
+        let server = Arc::new(SlowServer {
+            asked: tokio::sync::Notify::new(),
+            refuses,
+            answers,
+        });
+        session::Session::agree(server, Duration::from_secs(600))
+    };
+    let all = async {
+        tokio::join!(
+            connect(true, true),
+            connect(false, true),
+            connect(true, false)
+        )
+    };
+    // Long before the request would time out.
+    let (refused, ignored, never) = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .unwrap();
+    let error = never.err().unwrap().to_string();
+    assert!(error.contains("refused"), "{error}");
+    for session in [refused.unwrap(), ignored.unwrap()] {
+        assert!(session.is_stateless());
+        assert!(session.offers("tools"));
+    }
+}
+
+/// The result has content, but it is not the answer yet.
+#[tokio::test]
+async fn a_request_for_more_input_is_not_taken_for_the_answer() {
+    let mcp = connect_mock("input").await;
+    let error = call(&mcp, "echo", json!({})).await.unwrap_err().to_string();
+    assert!(error.contains("asks for more input"), "{error}");
+}
+
+#[tokio::test]
 async fn no_reconnect_when_switched_off() {
     let mut config = MCPConfig::new("mock").transport(mock_transport("normal"));
     config.auto_reconnect = false;
@@ -605,7 +748,7 @@ async fn timeouts_end_the_wait_and_cancel_the_request() {
     let given_up = tokio::time::timeout(Duration::from_millis(50), call(&mcp, "hang", json!({})));
     assert!(given_up.await.is_err());
     let cancelled = call(&mcp, "cancelled", json!({})).await.unwrap();
-    assert_eq!(cancelled, "[2,3]");
+    assert_eq!(cancelled, "[3,4]");
 
     let zero = TransportConfig::stdio("x", &[]).timeout(0);
     let mut mcp = MCP::new().transport(zero).build().unwrap();
@@ -732,8 +875,17 @@ fn http_events(body: &str) -> String {
     )
 }
 
-/// Answers the handshake, and everything else with `respond`.
+/// An older server: answers the handshake, and everything else with `respond`.
+/// The question whether it is a new one is refused, and not listed.
 async fn http_mock(
+    respond: impl Fn(&Seen) -> String + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    http_listener(true, respond).await
+}
+
+/// Answers everything with `respond`, unless it is `old`.
+async fn http_listener(
+    old: bool,
     respond: impl Fn(&Seen) -> String + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -769,6 +921,11 @@ async fn http_mock(
                     headers,
                     body,
                 };
+                if old && request.body["method"] == "server/discover" {
+                    let refusal = http("400 Bad Request", "", "no session");
+                    stream.write_all(refusal.as_bytes()).await.unwrap();
+                    return;
+                }
                 log.lock().unwrap().push(request.clone());
                 let session = log
                     .lock()
@@ -777,7 +934,7 @@ async fn http_mock(
                     .filter(|r| r.body["method"] == "initialize")
                     .count();
                 let answer = match request.body["method"].as_str() {
-                    Some("initialize") => http(
+                    Some("initialize") if old => http(
                         "200 OK",
                         &format!(
                             "content-type: application/json\r\nMcp-Session-Id: s{session}\r\n"
@@ -787,7 +944,7 @@ async fn http_mock(
                             "serverInfo": {"name": "h", "version": "1"}}})
                         .to_string(),
                     ),
-                    Some("notifications/initialized") => http("202 Accepted", "", ""),
+                    Some("notifications/initialized") if old => http("202 Accepted", "", ""),
                     _ => respond(&request),
                 };
                 stream.write_all(answer.as_bytes()).await.unwrap();
@@ -1005,6 +1162,131 @@ async fn http_failures_are_errors_without_secrets() {
     assert!(!error.contains("SECRET"), "{error}");
 }
 
+/// A new server with two tools, one of which no client may use.
+fn stateless_answer(request: &Seen) -> String {
+    let meta = &request.body["params"]["_meta"];
+    let version = &meta["io.modelcontextprotocol/protocolVersion"];
+    assert_eq!(request.headers["mcp-protocol-version"], *version);
+    assert_eq!(request.headers["mcp-method"], request.body["method"]);
+    assert!(!request.headers.contains_key("mcp-session-id"));
+    let id = &request.body["id"];
+    let result = match request.body["method"].as_str().unwrap() {
+        "server/discover" => json!({"supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools": {}, "resources": {}}}),
+        "tools/list" => json!({"tools": [
+            {"name": "query", "inputSchema": {"type": "object", "properties": {
+                "region": {"type": "string", "x-mcp-header": "Region"},
+                "sql": {"type": "string"}}}},
+            {"name": "broken", "inputSchema": {"type": "object", "properties": {
+                "x": {"type": "number", "x-mcp-header": "X"}}}},
+        ]}),
+        "resources/read" => json!({"contents": [{"uri": "mem://ä", "text": "text"}]}),
+        "tools/call" => {
+            let region = request.body["params"]["arguments"]["region"].as_str();
+            if request.headers.get("mcp-param-region").map(String::as_str) != region {
+                let error = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32020, "message": "Header mismatch"}});
+                return http("400 Bad Request", "", &error.to_string());
+            }
+            return http_json(text_answer(id, "rows"));
+        }
+        other => panic!("unexpected {other}"),
+    };
+    http_json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+#[tokio::test]
+async fn http_client_speaks_the_stateless_revision() {
+    let (url, seen) = http_listener(false, stateless_answer).await;
+    let mut mcp = connect_http(&url).await;
+    // The server refuses the first try. The tool list then says what it needs.
+    let arguments = json!({"region": "eu", "sql": "select 1"});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&mcp, "query", arguments.clone()).await.unwrap(),
+            "rows"
+        );
+    }
+    let tools = mcp.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    mcp.read_resource("mem://ä").await.unwrap();
+    mcp.disconnect().await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let methods: Vec<_> = seen
+        .iter()
+        .map(|r| r.body["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "server/discover",
+            "tools/call",
+            "tools/list",
+            "tools/call",
+            "tools/call",
+            "tools/list",
+            "resources/read",
+        ]
+    );
+    assert_eq!(seen[3].headers["mcp-name"], "query");
+    assert_eq!(seen[6].headers["mcp-name"], "=?base64?bWVtOi8vw6Q=?=");
+    let ids: std::collections::HashSet<_> = seen.iter().map(|r| r.body["id"].as_u64()).collect();
+    assert_eq!(ids.len(), seen.len(), "every request has its own id");
+    for request in seen.iter() {
+        assert_eq!(request.headers["authorization"], "Bearer SECRET");
+    }
+}
+
+/// The server refuses a call, and then does not say which headers it wants.
+#[tokio::test]
+async fn http_refusal_is_named_when_the_tool_list_fails() {
+    let (url, _) = http_listener(false, |r| match r.body["method"].as_str() {
+        Some("tools/list") => http("500 Internal Server Error", "", ""),
+        _ => stateless_answer(r),
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    let arguments = json!({"region": "eu", "sql": "select 1"});
+    let error = call(&mcp, "query", arguments)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Header mismatch") && error.contains("500"),
+        "{error}"
+    );
+}
+
+/// Neither resumed nor repeated: the tool may have run.
+#[tokio::test]
+async fn http_stateless_stream_that_breaks_is_an_error() {
+    let (url, seen) = http_listener(false, |r| match r.body["method"].as_str() {
+        Some("tools/call") => http_events("id: e1\nretry: 50\ndata:\n\n"),
+        _ => stateless_answer(r),
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    let error = call(&mcp, "t", json!({})).await.unwrap_err().to_string();
+    assert!(error.contains("ended before the answer"), "{error}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn http_server_without_a_common_revision_is_unsupported() {
+    let (url, seen) = http_listener(false, |r| {
+        let error = json!({"jsonrpc": "2.0", "id": r.body["id"],
+            "error": {"code": -32022, "message": "Unsupported protocol version",
+                      "data": {"supported": ["2999-01-01"]}}});
+        http("400 Bad Request", "", &error.to_string())
+    })
+    .await;
+    let mut mcp = MCP::new().http(&url).build().unwrap();
+    let error = mcp.connect().await.unwrap_err().to_string();
+    assert!(error.contains("2999-01-01"), "{error}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "no initialize");
+}
+
 #[tokio::test]
 async fn http_needs_permission_and_a_valid_url() {
     let (url, seen) = http_mock(|_| String::new()).await;
@@ -1098,6 +1380,27 @@ async fn client_and_server_understand_each_other() {
         _ = slow => panic!("a slow call finished first"),
         _ = others => {}
     }
+    session.close().await;
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn client_and_server_need_no_handshake() {
+    let (ours, theirs) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(theirs);
+    let serving = tokio::spawn(async move { test_server().serve_on(read, write).await });
+    let (read, write) = tokio::io::split(ours);
+    let connection = Arc::new(stdio::StdioConnection::start(read, write, None));
+    let session = session::Session::agree(connection, Duration::from_secs(20))
+        .await
+        .unwrap();
+
+    assert!(session.is_stateless());
+    let tools: Vec<MCPTool> = session.list("tools").await.unwrap();
+    assert_eq!(tools.len(), 3);
+    let add = json!({"name": "add", "arguments": {"a": 2, "b": 3}});
+    let sum = session.request("tools/call", add).await.unwrap();
+    assert_eq!(sum["content"][0]["text"], "5");
     session.close().await;
     serving.await.unwrap().unwrap();
 }
@@ -1208,4 +1511,89 @@ async fn test_mcp_server_lifecycle() {
 
     server.stop().await.unwrap();
     assert!(!server.is_running());
+}
+
+/// A request of the stateless revision, which says all about its client itself.
+fn stateless(id: u64, method: &str, version: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+#[tokio::test]
+async fn server_answers_stateless_requests_without_a_handshake() {
+    let new = "2026-07-28";
+    let add = json!({"name": "add", "arguments": {"a": 2, "b": 3}});
+    let input = [
+        stateless(1, "server/discover", new, json!({})),
+        stateless(2, "tools/list", new, json!({})),
+        stateless(3, "ping", new, json!({})),
+        stateless(4, "server/discover", "1900-01-01", json!({})),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover"}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {
+            "_meta": {"io.modelcontextprotocol/protocolVersion": new}}}),
+        // Stateless requests are no handshake for the others.
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        stateless(8, "tools/list", "2025-11-25", json!({})),
+        stateless(9, "tools/call", new, add),
+    ];
+    let input: Vec<_> = input.iter().map(Value::to_string).collect();
+    let answers = serve(&input.join("\n")).await;
+    assert_eq!(answers.len(), 9, "{answers:?}");
+
+    let versions = json!([new, "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
+    let found = &answers[0]["result"];
+    assert_eq!(found["supportedVersions"], versions);
+    assert_eq!(found["capabilities"], json!({"tools": {}}));
+    let listed = &answers[1]["result"];
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 3);
+    for result in [found, listed] {
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["cacheScope"], "private");
+    }
+
+    assert_eq!(answers[2]["error"]["code"], -32601, "ping was removed");
+    let unsupported = &answers[3]["error"];
+    assert_eq!(unsupported["code"], -32022);
+    assert_eq!(
+        unsupported["data"],
+        json!({"supported": versions, "requested": "1900-01-01"})
+    );
+    for malformed in &answers[4..6] {
+        assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
+    }
+    for early in &answers[6..8] {
+        assert_eq!(early["error"]["message"], "initialize first");
+    }
+
+    let sum = &answers[8]["result"];
+    assert_eq!(sum["content"][0]["text"], "5");
+    for result in [found, listed, sum] {
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "ours"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_speaks_both_kinds_of_revision_over_one_pipe() {
+    let input = [
+        initialize("2025-11-25"),
+        stateless(2, "tools/list", "2026-07-28", json!({})),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+    ];
+    let input: Vec<_> = input.iter().map(Value::to_string).collect();
+    let answers = serve(&input.join("\n")).await;
+    assert_eq!(answers[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(answers[1]["result"]["resultType"], "complete");
+    // Exactly what clients of the older revisions got before.
+    let old = answers[2]["result"].as_object().unwrap();
+    assert_eq!(old.keys().collect::<Vec<_>>(), ["tools"]);
+    assert_eq!(answers[3]["result"], json!({}));
 }

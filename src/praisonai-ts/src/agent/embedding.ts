@@ -20,6 +20,8 @@ import { setHidden } from '../utils/hidden';
 export interface EmbeddingConfig {
   /** Embedding model to use, when the agent names none */
   model?: string;
+  /** Provider of the model, such as `cohere`. Without a model, its default one is used. A model such as `openai/...` names its own. */
+  provider?: string;
   /** Dimensions for the embedding */
   dimensions?: number;
   /** Most texts in one request (default: as many as the vendor takes) */
@@ -142,9 +144,9 @@ export class EmbeddingAgent {
    * it may reject.
    */
   private embedOptions(own: EmbeddingOptions): EmbeddingOptions {
-    const { dimensions, apiKey, apiBase, timeout } = this.embeddingConfig;
+    const { provider, dimensions, apiKey, apiBase, timeout } = this.embeddingConfig;
     const signals = [own.abortSignal, timeout ? AbortSignal.timeout(timeout * 1000) : undefined].filter((each) => each !== undefined);
-    const named = mergeSettings({ model: this.model, dimensions, apiKey: apiKey || undefined, baseUrl: apiBase || undefined }, own);
+    const named = mergeSettings({ model: this.model, provider, dimensions, apiKey: apiKey || undefined, baseUrl: apiBase || undefined }, own);
     return {
       ...(named.model ? named : mergeSettings(this.sharedSettings(Boolean(named.apiKey || named.baseUrl)), named)),
       ...(signals.length > 0 ? { abortSignal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),

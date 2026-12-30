@@ -53,7 +53,7 @@ _LEGACY_COLLIDING_SHORT_OPTS = frozenset({"-s", "-f"})
 # For a prompt with a file only, see ``_file_prompt_needs_legacy``: the values of
 # ``--output`` that ``run`` has, and the options of both parsers that do less there.
 _RUN_OUTPUT_MODES = frozenset(
-    {"actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"}
+    {"actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
 _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
 # The options of the modern engine that legacy knows too. It ignores any other one.
@@ -729,10 +729,10 @@ def main():
         return
 
     # 2. Help flags → always Typer (global help or command help)
-    #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
-    #    print their own help.
+    #    ``migrate`` and the capability verbs (``videos``, ``audio`` ...) are not
+    #    Typer commands and print their own help.
     if "--help" in argv or "-h" in argv:
-        if _is_capability_command(argv):
+        if argv[0] == "migrate" or _is_capability_command(argv):
             _run_legacy(argv)
         else:
             _run_typer(argv)

@@ -490,14 +490,15 @@ def test_run_yaml_refuses_plan(monkeypatch, tmp_path, options):
     assert seen == {}
 
 
+@pytest.mark.parametrize("mode", ["stream-json", "jsonl"])
 @pytest.mark.parametrize("options", [[], ["--profile"]])
-def test_run_yaml_stream_json_prints_only_events(monkeypatch, tmp_path, options):
+def test_run_yaml_stream_json_prints_only_events(monkeypatch, tmp_path, options, mode):
     import json
 
     from praisonai_code.cli.output.console import OutputMode
 
     result, seen, controller = _run_yaml_for_real(
-        monkeypatch, tmp_path, ["--output", "stream-json", *options]
+        monkeypatch, tmp_path, ["--output", mode, *options]
     )
 
     assert result.exit_code == 0, result.output

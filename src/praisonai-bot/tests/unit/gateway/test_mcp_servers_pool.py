@@ -140,25 +140,16 @@ def test_bad_url_never_starts_as_command(monkeypatch):
     assert gw._mcp_pool == {}
 
 
-def test_legacy_sse_headers_handled_by_shared_builder(monkeypatch, caplog):
+def test_legacy_sse_headers_are_sent(monkeypatch):
     calls = []
     monkeypatch.setattr(praisonaiagents, "MCP", _fake_mcp_factory(calls), raising=False)
     gw = WebSocketGateway()
 
-    assert gw._get_pooled_mcp(
-        "auth_sse",
-        {"url": "https://mcp.example/sse", "headers": {"Authorization": "Bearer tok"}},
-    ) is None
-    assert calls == []
-
-    with caplog.at_level("WARNING"):
-        client = gw._get_pooled_mcp(
-            "hdr_sse",
-            {"url": "https://mcp.example/sse", "headers": {"X-Trace": "1"}},
-        )
+    headers = {"Authorization": "Bearer tok", "X-Trace": "1"}
+    client = gw._get_pooled_mcp("auth_sse", {"url": "https://mcp.example/sse", "headers": headers})
     assert client is not None
-    assert "headers" not in calls[0][1]
-    assert "SSE" in caplog.text
+    assert calls[0][0] == "https://mcp.example/sse"
+    assert calls[0][1]["headers"] == headers
 
 
 def test_does_not_double_expand_env_vars(monkeypatch):

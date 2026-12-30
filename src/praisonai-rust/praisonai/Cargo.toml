@@ -15,6 +15,10 @@ exclude = ["build.rs"] # only for the workspace, see there
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(in_workspace)"] }
 
+[lints.clippy]
+# `Agent::new()` and its siblings return a builder.
+new_ret_no_self = "allow"
+
 [dependencies]
 # Async runtime
 tokio = { workspace = true }
@@ -28,7 +32,6 @@ serde_yaml = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # HTTP client
 reqwest = { workspace = true }
@@ -65,20 +68,16 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 praisonai-derive = { path = "../praisonai-derive", version = "=0.5.1" }
 
 [dev-dependencies]
+# The examples and the test for tools that return `anyhow::Result`
+anyhow = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-# Optional TUI support
-tui = ["ratatui", "crossterm"]
-
-[dependencies.ratatui]
-version = "0.29"
-optional = true
-
-[dependencies.crossterm]
-version = "0.28"
-optional = true
+# These do nothing. They stay so that a manifest that names them still builds.
+tui = []
+ratatui = []
+crossterm = []
 
 [[example]]
 name = "basic_agent"

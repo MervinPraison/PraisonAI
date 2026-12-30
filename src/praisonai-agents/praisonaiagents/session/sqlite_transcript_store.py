@@ -309,6 +309,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
         )
 
     def _read_session_fresh(self, session_id: str) -> SessionData:
+        # SQLite read errors already propagate; there is no stale fallback here.
         stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
         if not stored:
@@ -316,6 +317,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
             self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
+        strict_read = self._strict_read_for(session_id)
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _load_session(self, session_id: str) -> SessionData:
@@ -514,6 +518,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 continue
 
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
         sessions = []
         for data in self._all_rows():
             sessions.append(self._session_row(data, ""))
@@ -522,6 +528,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         return sessions
 
     def list_sessions_by_agent(self, agent_name: str, limit: int = 50) -> List[str]:
+        if limit is not None and limit <= 0:
+            return []
         conn = self._connect()
         with self._db_lock:
             rows = conn.execute(
@@ -546,6 +554,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return None
 
     def list_sessions_by_gateway_agent(self, agent_id: str, limit: int = 50) -> List[str]:
+        if limit == 0:
+            return []
         conn = self._connect()
         with self._db_lock:
             rows = conn.execute(
@@ -591,8 +601,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or (limit is not None and limit <= 0):
             return []
+        window = max(window, 0)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]

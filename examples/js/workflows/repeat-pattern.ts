@@ -6,7 +6,7 @@
  * Run: npx ts-node repeat-pattern.ts
  */
 
-import { Repeat, repeatPattern, Agent } from '../../../src/praisonai-ts/dist';
+import { Repeat, repeatPattern, Agent } from 'praisonai';
 
 async function main() {
     console.log('=== Repeat Pattern Integration Test ===\n');
@@ -68,8 +68,7 @@ async function main() {
         try {
             const agent = new Agent({
                 name: 'Optimizer',
-                instructions: 'Improve the given text. Add more detail and clarity. Say "DONE" when satisfied.',
-                llm: 'openai/gpt-4o-mini'
+                instructions: 'Improve the given text. Add more detail and clarity. Say "DONE" when satisfied.'
             });
 
             const repeat4 = new Repeat(agent, {

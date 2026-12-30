@@ -26,6 +26,9 @@ def _make_fake_mcp_class(tools):
         def get_tools(self):
             return list(tools)
 
+        def shutdown(self):
+            pass
+
     return FakeMCP, calls
 
 
@@ -83,7 +86,7 @@ class TestCapabilitiesMcpSharedBuilder:
         assert kw["timeout"] == 30.0
         assert "s3cret-value" not in repr(calls)
 
-    def test_mcp_list_tools_remote_url_and_sse_auth_refused(self):
+    def test_mcp_list_tools_sends_headers_to_remote_and_sse_urls(self):
         from praisonai.capabilities.mcp import mcp_list_tools
 
         FakeMCP, calls = _make_fake_mcp_class([])
@@ -100,12 +103,12 @@ class TestCapabilitiesMcpSharedBuilder:
 
         FakeMCP2, calls2 = _make_fake_mcp_class([])
         with patch("praisonaiagents.mcp.MCP", FakeMCP2):
-            with pytest.raises(ValueError, match="SSE"):
-                mcp_list_tools(
-                    "https://mcp.example/sse",
-                    headers={"Authorization": "Bearer tok"},
-                )
-        assert calls2 == []
+            mcp_list_tools(
+                "https://mcp.example/sse",
+                headers={"Authorization": "Bearer tok"},
+            )
+        assert calls2[0][0] == ("https://mcp.example/sse",)
+        assert calls2[0][1]["headers"] == {"Authorization": "Bearer tok"}
 
     def test_mcp_list_tools_rejects_bad_url_kwarg(self):
         from praisonai.capabilities.mcp import mcp_list_tools

@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -32,6 +32,7 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -92,6 +93,23 @@ def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
     if "agent_id" in kwargs:  # The caller chose, also with None: every entry of the user
         scope.pop("visible_to", None)
     return {**scope, **kwargs}
+
+
+class _AgentAnswerModel:
+    """The model of an agent's own RAG: one call without tools, on the route ``chat()`` uses."""
+
+    def __init__(self, agent: "Agent"):
+        self._agent = agent
+
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None) -> str:
+        response = self._agent._chat_completion(
+            messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
+        )
+        if isinstance(response, str):  # a hook or model middleware answered
+            return response
+        if response is None:
+            raise RuntimeError("The model call returned no response; the log has the cause.")
+        return self._agent._extract_llm_response_content(response) or ""
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
@@ -297,7 +315,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -386,8 +404,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "cohere/command-r"),
+        ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "cohere/command-a-03-2025"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
     )
 
@@ -525,7 +543,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):
@@ -753,11 +772,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-5-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-5-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-5-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -975,6 +994,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "max_retry_limit": "moved into execution=; use execution=ExecutionConfig(max_retry_limit=...).",
                 "max_execution_time": "moved into execution=; use execution=ExecutionConfig(max_execution_time=...).",
                 "user_id": "moved into memory=; use memory=MemoryConfig(user_id=...).",
+                "session_store": (
+                    "it belongs to memory=; use "
+                    "memory=MemoryConfig(session_store=..., session_id=...)."
+                ),
                 # Same migration, different container: these two were flat
                 # kwargs before they were grouped into tool_config. Without a
                 # hint the user gets a bare "unexpected keyword argument" and
@@ -1044,9 +1067,9 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                     "Please install with: pip install \"praisonaiagents[memory]\""
                 )
 
-        # Handle backward compatibility for required fields
+        # Agent(tools=[...]) or Agent(model=...) alone is a plain assistant
         if all(x is None for x in [name, role, goal, backstory, instructions]):
-            raise ValueError("At least one of name, role, goal, backstory, or instructions must be provided")
+            instructions = "You are a helpful assistant."
 
         # Configure logging only once at the class level
         if not hasattr(Agent, '_logging_configured'):
@@ -2137,21 +2160,16 @@ Your Role: {self.role}
                         agent_name=self.name,
                         workspace_root=working_folder(),
                     )
-                    if isinstance(self._approval_permissions, dict):
-                        _mgr.load_rules_from_config(self._approval_permissions)
-                    elif isinstance(self._approval_permissions, (list, tuple)):
+                    if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
-                            if isinstance(_rule, PermissionRule):
-                                _mgr.add_rule(_rule, persist=False)  # for this agent only
+                            if not isinstance(_rule, PermissionRule):
+                                raise ValueError(f"a list of rules must hold PermissionRule objects, got {_rule!r}")
+                            _mgr.add_rule(_rule, persist=False)  # for this agent only
+                    elif self._approval_permissions:
+                        _mgr.load_rules_from_config(self._approval_permissions)
                 self._permission_manager = _mgr
-            except Exception as _e:
-                if _operator_rules or get_user_permissions():
-                    raise ValueError(
-                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
-                    ) from _e
-                logging.getLogger(__name__).warning(
-                    "Could not initialize PermissionManager from permissions config: %s", _e
-                )
+            except Exception as _e:  # never run without rules that someone wrote
+                raise ValueError(f"The permission rules could not be applied to agent {self.name!r}: {_e}") from _e
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}
@@ -2308,7 +2326,7 @@ Your Role: {self.role}
         
         # Session store for JSON-based persistence (lazy - no imports until used)
         # Used when session_id is provided but no DB adapter
-        self._session_store = None
+        self._session_store = getattr(_memory_config, "session_store", None)
         self._session_store_initialized = False
         
         # History injection settings (for auto-injecting session history into context)
@@ -2817,6 +2835,9 @@ Your Role: {self.role}
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
         clone._team_named_user = self._team_named_user
+        # learn=False and tools=[] keep a bot's defaults off; unset and off look the same above.
+        clone._learn_enabled = self._learn_enabled
+        clone._explicit_empty_tools = getattr(self, "_explicit_empty_tools", False)
         # Settings made on the agent after it was built are not in its configuration.
         if self._policy is not None:
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
@@ -2941,13 +2962,21 @@ Your Role: {self.role}
             if owned is not None:
                 owned.extend(messages)
     
-    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
+    def _replace_chat_history(
+        self, new_history: List[Dict[str, Any]], *, previous_history=None, require_current_prefix=False
+    ):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
             if previous_history is not None:
+                # A pending compaction must not undo a concurrent rollback or rewrite.
+                if require_current_prefix and (
+                    len(history) < len(previous_history)
+                    or any(current is not original for current, original in zip(history, previous_history))
+                ):
+                    return
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
                 appended = [message for message in history if id(message) not in known]
@@ -3310,59 +3339,43 @@ Your Role: {self.role}
             monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
-    def _create_llm_summarize_fn(self) -> Optional[Callable]:
+    def _create_llm_summarize_fn(self) -> Callable:
         """
-        Create an LLM summarization function using the agent's LLM.
-        
-        Returns a function that can be used by the context optimizer to
-        intelligently summarize conversation history.
-        
+        Create the summarization function of the context manager.
+
         Returns:
-            Callable that takes (messages, max_tokens) and returns summary string,
-            or None if LLM is not available.
+            ``summarize(content, max_tokens)`` for a list of old messages or the text of
+            one long tool output. It raises when the model gives no summary: the optimizers
+            then shorten the messages without a model. ``summarize.ask(prompt)`` sends a
+            prompt as it is, for the conversation analyzer.
         """
-        def llm_summarize(messages: List[Dict[str, Any]], max_tokens: int = 500) -> str:
-            """Summarize messages using the agent's LLM."""
+        def ask(prompt: str, max_tokens: Optional[int] = None) -> str:
             try:
-                # Build summarization prompt
-                conversation_text = "\n".join([
-                    f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                    for m in messages if m.get('content')
-                ])
-                
-                prompt = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{conversation_text}
-
-Summary:"""
-                
-                # Use agent's LLM to generate summary. Route this internal,
-                # non-user-facing call through the configured auxiliary
-                # ``small_model`` when set; otherwise fall back to the primary
-                # model (unchanged behaviour).
-                client = _get_llm_functions()['get_openai_client'](self.llm, self.base_url, self.api_key)
-                primary_model = self.llm if isinstance(self.llm, str) else None
-                try:
-                    from ..config.loader import get_small_model
-                    model_name = get_small_model(
-                        primary_model=primary_model, fallback=DEFAULT_MODEL
-                    ) or DEFAULT_MODEL
-                except Exception:
-                    model_name = primary_model or DEFAULT_MODEL
-                
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=max_tokens,
-                    temperature=0.3,
-                )
-                
-                return response.choices[0].message.content or "[Summary unavailable]"
+                return self._ask_helper_model(prompt, max_tokens=max_tokens)
             except Exception as e:
-                logger.debug(f"LLM summarization failed: {e}")
-                return f"[Previous conversation summary - {len(messages)} messages]"
-        
+                logger.warning("The model gave no summary, so the context is only shortened: %s", e)
+                raise
+
+        def llm_summarize(content: Any, max_tokens: int = 500) -> str:
+            """Summarize messages or one text with this agent's model, or its ``small_model``."""
+            is_tool_output = isinstance(content, str)
+            kind = "tool output" if is_tool_output else "conversation"
+            template = (
+                f"Summarize the following {kind} in a concise way that preserves key information, "
+                f"decisions, and context. Keep the summary under {max_tokens} tokens.\n\n"
+                f"{kind.capitalize()}:\n{{}}\n\nSummary:"
+            )
+            if is_tool_output:
+                content = self._fit_helper_input(content, template.format(""), max_tokens)
+                if content is None:
+                    return ""  # no room for any of it: the optimizer keeps the original
+            else:
+                content = "\n".join(
+                    f"{m.get('role', 'unknown')}: {str(m['content'])[:500]}" for m in content if m.get("content")
+                )
+            return ask(template.format(content), max_tokens)
+
+        llm_summarize.ask = ask
         return llm_summarize
 
     @property
@@ -3670,8 +3683,16 @@ Summary:"""
             from ..approval.utils import approved_arguments, read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
+            from .tool_execution import _checking_tools
 
             def policy_hook(name, arguments):
+                # Judge the tool that code reaches, also when the turn has another one of that name.
+                tool = scoped_registry.get(name)
+                runs = None if tool is None else [tool]
+                with _checking_tools(self, runs):
+                    return judge(name, arguments, runs)
+
+            def judge(name, arguments, runs):
                 if self._turn_is_over():  # code left behind by a cut turn may still be running
                     return self._tool_not_started(name)["error"], arguments
                 deny = self._check_permission_manager_deny(name, arguments)
@@ -3693,7 +3714,7 @@ Summary:"""
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments
-                verdict = self._check_tool_policy_and_guardrails(name, arguments)
+                verdict = self._check_tool_policy_and_guardrails(name, arguments, runs)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 if self._turn_is_over():  # the checks can take long
@@ -5826,11 +5847,6 @@ Summary:"""
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # Get LLM instance for RAG
-                    llm = None
-                    if hasattr(self, 'llm_instance') and self.llm_instance:
-                        llm = self.llm_instance
-                    
                     # rerank=True without rerank_model has no backend reranker,
                     # so use the zero-dependency keyword reranker; with
                     # rerank_model the vector store already reranks.
@@ -5842,7 +5858,7 @@ Summary:"""
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,
                         config=rag_config_obj,
-                        llm=llm,
+                        llm=_AgentAnswerModel(self),
                         reranker=reranker,
                     )
                 except ImportError:
@@ -6055,21 +6071,22 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # The context gets the same input check as the message, by itself.
+        allowed, text, error = self._validate_input_with_guardrail(context.context)
+        if not allowed:
+            logger.warning("Agent %s: context blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._guardrail_blocked_message(error)
+        # For the request of this turn only: the history keeps the message itself.
+        token = _turn_context.set((self, text))
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context.reset(token)
 
-Context:
-{context.context}
-
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if citations_mode == "append" and context.has_citations:
+        answered = isinstance(response, str) and response != self._guardrail_blocked_message()
+        if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
@@ -6309,6 +6326,8 @@ Answer:"""
         it stays auditable without reaching the caller. The rejection is also
         exposed programmatically via :attr:`last_guardrail_error`.
         """
+        if isinstance(error, (BudgetExceededError, InterruptedError)):
+            raise error  # the turn was stopped; no guardrail refused anything
         self._mark_db_run_error()
         self._mark_planned_turn_blocked()
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
@@ -6590,7 +6609,7 @@ Answer:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            time.sleep(total_delay)
+            self._wait_in_turn(total_delay)
 
             # Regenerate response for retry
             try:
@@ -6614,6 +6633,8 @@ Answer:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -6638,6 +6659,7 @@ Answer:"""
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .retry_utils import interruptible_sleep
         from .tool_execution import _active_turn_cancel
 
         turn = _active_turn_cancel.get()
@@ -6687,7 +6709,7 @@ Answer:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            await asyncio.sleep(total_delay)
+            await interruptible_sleep(total_delay, check_interval=0.05, interrupt_fn=self._turn_is_over)
 
             # Regenerate response for retry (async version)
             try:
@@ -6712,6 +6734,8 @@ Answer:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -7001,7 +7025,7 @@ Answer:"""
         keys in ``provider_runtime_configs``.
 
         Args:
-            model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
+            model_name: Model name string (e.g., "anthropic/claude-sonnet-5-5")
 
         Returns:
             Provider name if detectable, None otherwise
@@ -7048,7 +7072,7 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7134,7 +7158,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=self._apply_prompt_templates(prompt),
+                prompt=self._apply_prompt_templates(self._with_context_block(prompt, context)),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

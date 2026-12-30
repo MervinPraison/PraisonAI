@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from itertools import chain, combinations
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +229,39 @@ def _hold_rules(rules: Callable[[], dict]) -> Callable[[], None]:
     return release
 
 
+def _opened(folder: Optional[str], sources: tuple, left_out: tuple) -> List[str]:
+    """The config files of the sources that were *left_out*."""
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+    names: List[str] = []
+    for source in left_out:
+        needed = (source, "global") if source == "managed" else (source,)  # the user's config names the managed one
+        resolver = ConfigResolver(folder, skip=tuple(s for s in sources if s not in needed))
+        with warnings.catch_warnings(), suppress(Exception):
+            warnings.simplefilter("ignore")
+            resolver.resolve()
+        names += resolver.opened
+    return names
+
+
+def _refuse_without_rules(left_out: Dict[str, str]) -> None:
+    """Raise for a config that was *left_out* although it has a ``permissions`` section."""
+    for source, problem in left_out.items():
+        text: Optional[bytes] = os.environ.get(source, "").encode("utf-8", "replace")  # the variable with a config in it
+        if not text:
+            try:
+                with open(source, "rb") as f:
+                    text = f.read().replace(b"\0", b"")  # as in UTF-16
+            except FileNotFoundError:
+                pass
+            except OSError:
+                text = None  # nobody can tell whether it has rules
+        if text is None or re.search(
+                rb"""(?m)^[^#\n]*\bpermissions["']?[ \t]*[:=]|^[ \t]*\[[ \t]*["']?permissions["']?[ \t]*[].]""", text):
+            from praisonaiagents.permissions.config_rules import PermissionRulesError
+            raise PermissionRulesError(f"The permission rules in {source} cannot be read: {problem}")
+
+
 def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
     """Loader of the config's rules under ``flag_rules``; it reads the config once."""
     try:
@@ -239,20 +273,31 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
     def load() -> dict:
         from praisonai_code.cli.commands.run import _layer_flag_rules
         from praisonai_code.cli.configuration.resolver import ConfigResolver
+        try:
+            from praisonaiagents.permissions.config_rules import PermissionRulesError as Unreadable
+        except ImportError:  # older core, which cannot read any rules: a config without rules still works
+            Unreadable = ImportError
 
         # A file that cannot be loaded does not switch off the rules of the others.
         # The managed one goes before the user's own, which names it.
         sources = ("env", "personal", "project", "managed", "global")
+        reason = ""
         for skip in chain.from_iterable(combinations(sources, n) for n in range(len(sources))):
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings
                     warnings.simplefilter("ignore")
                     resolver = ConfigResolver(folder, skip=skip)
                     rules = _layer_flag_rules(resolver.resolve(), flag_rules) or {}
+            except Unreadable:
+                raise
             except Exception as e:  # noqa: BLE001 -- commands that need no config still run
                 if not skip:
+                    reason = str(e)
                     logger.warning("No permission rules read from the config file that could not be loaded: %s", e)
                 continue
+            _refuse_without_rules({
+                **{name: reason for name in _opened(folder, sources, skip) if name not in resolver.opened},
+                **resolver.unread})
             for source, problem in resolver.unread.items():
                 logger.warning("No permission rules read from %s, which could not be loaded: %s", source, problem)
             return rules
@@ -283,6 +328,19 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
         set_user_permissions(load)
     else:
         ctx.call_on_close(_hold_rules(load))
+
+
+def check_user_permissions() -> None:
+    """End the command now if the rules of the config cannot be read, not when the first agent is built."""
+    try:
+        from praisonaiagents.permissions.user_rules import get_user_permissions
+    except ImportError:  # older core
+        return
+    try:
+        get_user_permissions()
+    except (ImportError, ValueError) as exc:  # ImportError: a core that cannot read the rules
+        import typer
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def mark_served_to_others() -> None:

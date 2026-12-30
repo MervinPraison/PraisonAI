@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 
 class MemoryCoreMixin:
     """Mixin class containing core memory functionality for the Memory class."""
+
+    def _uses_configured_chroma(self) -> bool:
+        """Opted-in Chroma writes must stay in their model-bound collection."""
+        adapter = getattr(self, "memory_adapter", None)
+        return (
+            getattr(self, "provider", None) == "chroma"
+            and getattr(adapter, "configured_embedding_model", None) is not None
+        )
     
     def store_short_term(self, content: str, metadata: Optional[Dict] = None, quality_score: Optional[float] = None, 
                         user_id: Optional[str] = None, auto_promote: bool = True, **kwargs) -> str:
@@ -161,6 +169,12 @@ class MemoryCoreMixin:
                 }
             )
         
+        if self._uses_configured_chroma():
+            return MemoryResult.failed_result(
+                error_message=primary_error or "Configured Chroma storage returned no memory ID",
+                context={"primary_error": primary_error, "quality_score": quality_score},
+            )
+
         # Fallback to SQLite if available and different from primary adapter
         fallback_error = None
         if hasattr(self, '_sqlite_adapter') and self._sqlite_adapter != getattr(self, 'memory_adapter', None):
@@ -238,16 +252,26 @@ class MemoryCoreMixin:
         clean_metadata = self._sanitize_metadata(metadata)
         
         # Protocol-driven storage: Delegate to adapter first
+        primary_only = self._uses_configured_chroma()
         memory_id = None
         try:
             if hasattr(self, 'memory_adapter') and self.memory_adapter:
                 memory_id = self.memory_adapter.store_long_term(content, metadata=clean_metadata, **kwargs)
                 self._log_verbose(f"Stored in {self.provider} LTM via adapter: {content[:100]}...")
         except Exception as e:
+            if primary_only:
+                raise
             self._log_verbose(f"Failed to store in {self.provider} LTM: {e}", logging.WARNING)
-        
-        # Backward compatibility: Also store in SQLite if not using SQLite adapter  
-        if hasattr(self, '_sqlite_adapter') and self._sqlite_adapter != getattr(self, 'memory_adapter', None):
+
+        if primary_only and not memory_id:
+            return ""
+
+        # Preserve the SQLite copy for existing, non-configured routes.
+        if (
+            not primary_only
+            and hasattr(self, '_sqlite_adapter')
+            and self._sqlite_adapter != getattr(self, 'memory_adapter', None)
+        ):
             try:
                 fallback_id = self._sqlite_adapter.store_long_term(content, metadata=clean_metadata, **kwargs)
                 if not memory_id:
@@ -471,6 +495,7 @@ class MemoryCoreMixin:
         clean_metadata = self._sanitize_metadata(raw_metadata)
 
         # Try primary adapter first (async version)
+        primary_only = self._uses_configured_chroma()
         memory_id = ""
         try:
             if hasattr(self, 'memory_adapter') and self.memory_adapter:
@@ -479,8 +504,13 @@ class MemoryCoreMixin:
                 )
                 self._log_verbose(f"Stored in {self.provider} async STM via adapter: {content[:100]}...")
         except Exception as e:
+            if primary_only:
+                raise
             self._log_verbose(f"Failed to store in {self.provider} async STM: {e}", logging.WARNING)
-        
+
+        if primary_only and not memory_id:
+            return ""
+
         # Only use SQLite fallback if primary storage failed completely
         if not memory_id and hasattr(self, '_sqlite_adapter') and self._sqlite_adapter != getattr(self, 'memory_adapter', None):
             try:

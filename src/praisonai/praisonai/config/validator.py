@@ -6,10 +6,10 @@ import os
 
 import yaml
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from pydantic import ValidationError
 
-from .schema import YAMLConfig, ValidationResult, AgentConfig
+from .schema import YAMLConfig, ValidationResult, AgentConfig, TaskConfig
 from ..tool_resolver import ToolResolver
 
 
@@ -23,6 +23,39 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 # runtime ignores, so it must still warn. ``name`` is accepted as an alias the
 # runtime tolerates but the schema doesn't declare.
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
+# Task fields, likewise schema-derived. The extras are task keys the runtime
+# reads beyond TaskConfig, so they must not warn: ``name`` names a task in the
+# top-level ``tasks:`` list form, and the CrewAI adapter reads the rest from
+# the task mapping (framework_adapters/crewai_adapter.py).
+_KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
+    "name",
+    "config",
+    "output_json",
+    "output_pydantic",
+    "callback",
+    "human_input",
+    "create_directory",
+}
+# Task keys that only the workflow parser reads, from tasks under a role
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, so
+# a ``guardrail`` there must warn.
+_WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
+    "action",
+    "guardrail",
+    "max_retries",
+    "on_error",
+    "retry_delay",
+    "skip_on_failure",
+}
+
+
+def runs_as_workflow(config: Dict[str, Any]) -> bool:
+    """True when ``praisonai file.yaml`` runs this configuration as a workflow, not as a team."""
+    return (
+        config.get('process', 'sequential') == 'workflow'
+        or ('steps' in config and 'workflow' in config)
+        or config.get('type') in ('job', 'hybrid')
+    )
 
 
 class ConfigValidator:
@@ -59,7 +92,7 @@ class ConfigValidator:
                 errors=[f"YAML syntax error: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict)
+        return self._validate_as_run(config_dict, strict)
     
     def validate_yaml_file(self, file_path: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from file.
@@ -94,7 +127,61 @@ class ConfigValidator:
                 errors=[f"Error reading file {file_path}: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict, file_path=file_path)
+        return self._validate_as_run(config_dict, strict, file_path)
+
+    def _validate_as_run(self, config: Any, strict: bool, file_path: Optional[str] = None) -> ValidationResult:
+        """Validate the configuration that a run makes of the YAML."""
+        prefix = f"{file_path}: " if file_path else ""
+        try:
+            config, duplicates = self._as_the_run_reads_it(config)
+        except ValueError as e:
+            return ValidationResult(valid=False, errors=[f"{prefix}{e}"])
+        result = self.validate_config(config, strict=strict, file_path=file_path)
+        # A strict run refuses a name that is used twice, another one renames the second.
+        if strict and duplicates:
+            result.errors.extend(f"[strict mode] {prefix}{text}" for text in duplicates)
+            result.valid = False
+        else:
+            result.warnings.extend(prefix + text for text in duplicates)
+        return result
+
+    @staticmethod
+    def _as_the_run_reads_it(config: Any) -> Tuple[Any, List[str]]:
+        """Fill in what the run fills in, so a file that runs is not refused.
+
+        ``agents`` and ``roles`` may be lists, and an entry under ``agents`` needs no
+        ``role`` or ``goal``. ``tasks`` stay as written, so that a task of an unknown
+        agent is still an error here. Also returns a message for each section that uses a
+        name twice. Raises ``ValueError`` for a name that is no text.
+        """
+        if not isinstance(config, dict):
+            return config, []
+        from ..agents_generator import _agent_with_defaults, _list_to_dict
+
+        config = dict(config)
+        duplicates = []
+        for section, prefix in (("agents", "agent"), ("roles", "role")):
+            entries = config.get(section)
+            if not isinstance(entries, list):
+                continue
+            names = []
+            for i, entry in enumerate(entries):
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if name and not isinstance(name, str):
+                    raise ValueError(f"{section}.{i}.name: Input should be a valid string")
+                if name:
+                    names.append(name)
+            repeated = sorted({name for name in names if names.count(name) > 1})
+            if repeated:
+                duplicates.append(f"Duplicate {prefix} name(s): {', '.join(repeated)}")
+            config[section] = _list_to_dict(entries, prefix, prefix, strict=False)
+        agents = config.get("agents")
+        if isinstance(agents, dict):
+            config["agents"] = {
+                name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
+                for name, entry in agents.items()
+            }
+        return config, duplicates
     
     def validate_config(self, config: Dict[str, Any], strict: bool = False, file_path: Optional[str] = None) -> ValidationResult:
         """Validate configuration dictionary.
@@ -317,6 +404,10 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
+        # The workflow parser makes steps of the tasks only when the file has no steps
+        # and names its agents under ``roles``.
+        reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
+        task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -337,5 +428,36 @@ class ConfigValidator:
                                     f"{file_prefix}{section}.{agent_name}: Unknown field '{field}'. "
                                     f"This field will be ignored."
                                 )
+                        # Tasks nested under the agent: roles.<agent>.tasks.<task>
+                        tasks = agent_config.get('tasks')
+                        if isinstance(tasks, dict):
+                            for task_name, task_config in tasks.items():
+                                warnings.extend(self._unknown_task_fields(
+                                    task_config,
+                                    f"{section}.{agent_name}.tasks.{task_name}",
+                                    file_prefix,
+                                    task_fields,
+                                ))
+
+        # Top-level tasks: list form
+        if isinstance(config.get('tasks'), list):
+            for index, task_config in enumerate(config['tasks']):
+                warnings.extend(self._unknown_task_fields(
+                    task_config, f"tasks[{index}]", file_prefix, task_fields,
+                ))
 
         return warnings
+
+    @staticmethod
+    def _unknown_task_fields(
+        task_config: Any, where: str, file_prefix: str, known: frozenset,
+    ) -> List[str]:
+        """Warn about each task field the runtime will ignore."""
+        if not isinstance(task_config, dict):
+            return []
+        return [
+            f"{file_prefix}{where}: Unknown field '{field}'. "
+            f"This field will be ignored."
+            for field in task_config
+            if field not in known
+        ]

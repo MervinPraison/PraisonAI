@@ -52,7 +52,11 @@ def _build_call_kwargs(
     if aspect_ratio is not None:
         call_kwargs['aspect_ratio'] = aspect_ratio
     call_kwargs.update(kwargs)
-    return call_kwargs
+    try:
+        from praisonaiagents.agent.video_agent import veo_request_options
+    except ImportError:  # praisonaiagents without this function
+        return call_kwargs
+    return veo_request_options(call_kwargs)
 
 
 def _raise_if_google_auth_missing(error: Exception) -> None:
@@ -87,12 +91,16 @@ def video_generate(
             Videos API field) unless ``seconds`` is passed explicitly.
             When None, a call without a model makes 4 seconds, and a named
             model uses its provider's default.
-        aspect_ratio: Aspect ratio (e.g., "16:9", "9:16", "1:1"). Only
-            forwarded when set; OpenAI-style providers take ``size`` instead.
+        aspect_ratio: Aspect ratio (e.g., "16:9", "9:16"). Only forwarded
+            when set. Veo makes "16:9" and "9:16"; OpenAI-style providers
+            take ``size`` instead, and ``size`` wins when both are given.
         timeout: Request timeout in seconds
         api_key: Optional API key override
         api_base: Optional API base URL override
         metadata: Optional metadata for tracing
+        **kwargs: More options for the provider. With a ``vertex_ai/`` model
+            the names listed in ``VideoAgent.generate`` work, for example
+            ``last_frame``, ``reference_images`` and ``generate_audio``.
         
     Returns:
         VideoResult with video URL or ID

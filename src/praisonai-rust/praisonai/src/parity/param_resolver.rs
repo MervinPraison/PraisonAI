@@ -38,9 +38,10 @@ pub enum ArrayMode {
 // =============================================================================
 
 /// Result of parameter resolution
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum ResolvedValue {
     /// No value (disabled or unset)
+    #[default]
     None,
     /// Boolean value
     Bool(bool),
@@ -99,12 +100,6 @@ impl ResolvedValue {
             Self::Dict(d) => serde_json::json!(d),
             Self::Json(v) => v.clone(),
         }
-    }
-}
-
-impl Default for ResolvedValue {
-    fn default() -> Self {
-        Self::None
     }
 }
 

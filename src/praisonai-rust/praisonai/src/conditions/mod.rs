@@ -50,7 +50,7 @@ pub trait ConditionProtocol: Send + Sync {
     /// # Arguments
     ///
     /// * `context` - Dictionary containing variables for evaluation.
-    ///               May include workflow variables, previous outputs, etc.
+    ///   May include workflow variables, previous outputs, etc.
     ///
     /// # Returns
     ///

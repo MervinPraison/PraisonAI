@@ -208,10 +208,15 @@ impl FailoverProvider {
         lock(&self.manager).status()
     }
 
-    /// The next provider to ask that `skip` does not rule out.
-    fn pick(&self, skip: impl Fn(&str) -> bool) -> Option<(String, Arc<dyn LlmProvider>)> {
+    /// The next provider to ask that `skip` does not rule out, for a request
+    /// that has the given `turn`.
+    fn pick(
+        &self,
+        turn: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> Option<(String, Arc<dyn LlmProvider>)> {
         let mut manager = lock(&self.manager);
-        let profile = manager.next_profile_except(skip)?;
+        let profile = manager.next_profile_except(turn, skip)?;
         let provider = self
             .providers
             .iter()
@@ -226,9 +231,12 @@ impl FailoverProvider {
         F: Fn(Arc<dyn LlmProvider>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let (max_retries, first_delay) = {
-            let manager = lock(&self.manager);
-            (manager.config.max_retries, manager.get_retry_delay(0))
+        // One turn per request, taken before anyone is asked. Requests that
+        // overlap would all get the same one if it were counted at the end.
+        let (turn, max_retries, first_delay) = {
+            let mut manager = lock(&self.manager);
+            let turn = manager.take_turn();
+            (turn, manager.config.max_retries, manager.get_retry_delay(0))
         };
         let mut delay = first_delay;
         let mut failed: Vec<Attempts> = Vec::new();
@@ -238,7 +246,7 @@ impl FailoverProvider {
             let mut asked: Vec<String> = Vec::new();
             let mut left: Option<String> = None;
             loop {
-                let next = self.pick(|name| {
+                let next = self.pick(turn, |name| {
                     asked.iter().any(|asked| asked == name)
                         || failed.iter().any(|f| {
                             f.name == name && f.again_at.is_none_or(|at| at > round_started)
@@ -254,8 +262,6 @@ impl FailoverProvider {
                     Err(error) => error,
                 };
                 if !is_worth_switching(&error) {
-                    // Or one that refuses would keep its turn for good.
-                    lock(&self.manager).end_turn();
                     return Err(all_failed(failed, name, error));
                 }
                 note_failure(&self.manager, &name, &error);
@@ -345,8 +351,11 @@ fn note_success(manager: &Mutex<FailoverManager>, name: &str, started: Instant) 
         .get_profile(name)
         .and_then(|profile| profile.last_error_time)
         .is_some_and(|failed_at| failed_at > started);
-    if !failed_since {
-        manager.mark_success(name);
+    if failed_since {
+        return;
+    }
+    if let Some(profile) = manager.get_profile_mut(name) {
+        profile.recover();
     }
 }
 
@@ -448,8 +457,7 @@ impl LlmProvider for FailoverProvider {
         Ok(Box::pin(events.inspect(move |event| match event {
             Ok(LlmEvent::Completed(_)) => note_success(&manager, &name, started),
             Err(error) if is_worth_switching(error) => note_failure(&manager, &name, error),
-            Err(_) => lock(&manager).end_turn(),
-            Ok(_) => {}
+            Err(_) | Ok(_) => {}
         })))
     }
 
@@ -841,6 +849,84 @@ mod tests {
         off.status = ProviderStatus::Disabled;
         assert!(build(off).is_err());
         assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    /// Answers after a pause, so that requests overlap.
+    struct Slow {
+        asked: AtomicU32,
+        refuses: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for Slow {
+        async fn chat(&self, _: &[Message], _: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if self.refuses {
+                return Err(failure(ContentFilter));
+            }
+            Ok(LlmResponse {
+                content: "ok".into(),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            })
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+            Err(Error::unsupported("events only"))
+        }
+        fn model(&self) -> &str {
+            "slow"
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_requests_get_different_turns() {
+        for refuses in [false, true] {
+            for streams in [false, true] {
+                let slow: Vec<_> = (0..2)
+                    .map(|_| {
+                        let asked = AtomicU32::new(0);
+                        Arc::new(Slow { asked, refuses })
+                    })
+                    .collect();
+                let providers = slow.iter().map(|p| p.clone() as Arc<dyn LlmProvider>);
+                let config = one_pass().rotate_on_success(true);
+                let pool = FailoverProvider::with_config(providers.collect(), config).unwrap();
+                let ask = || async {
+                    if streams {
+                        // Read to the end, as an agent does.
+                        if let Ok(events) = pool.chat_events(&[Message::user("Hi")], None).await {
+                            events.collect::<Vec<_>>().await;
+                        }
+                    } else {
+                        let _ = self::ask(&pool).await;
+                    }
+                };
+                for _ in 0..3 {
+                    tokio::join!(ask(), ask());
+                }
+                let asked: Vec<_> =
+                    slow.iter().map(|p| p.asked.load(Ordering::SeqCst)).collect();
+                assert_eq!(asked, [3, 3], "refuses: {refuses}, streams: {streams}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_takes_no_turn_of_its_own() {
+        let config = one_pass().rotate_on_success(true).cooldown_on_error(0.0);
+        let (pool, mocks) = pool(3, config);
+        mocks[0].add_error(failure(Server));
+        let mut answers = Vec::new();
+        for _ in 0..4 {
+            answers.push(ask(&pool).await.unwrap());
+        }
+        // The first request has turn 0, whose provider fails. The next has turn 1.
+        assert_eq!(answers, ["1", "1", "2", "0"]);
     }
 
     #[tokio::test]

@@ -56,9 +56,9 @@ def test_gateway_doctor_runs_repairs_and_revalidates_registered_check(
 
     assert result.exit_code == 0, result.stdout
     payload = json.loads(result.stdout)
-    assert payload["health"]["checksRun"] == 3
+    assert payload["health"]["checksRun"] == 4
     assert payload["health"]["repaired"] == 1
-    assert payload["health"]["validated"] == 3
+    assert payload["health"]["validated"] == 4
     plugin = next(
         item for item in payload["health"]["results"]
         if item["id"] == "channel/example/webhook"
@@ -98,7 +98,7 @@ def test_gateway_doctor_json_stays_pure_when_auth_token_env_is_weak(
 
     assert result.exit_code == 0, result.stdout
     payload = json.loads(result.stdout)
-    assert payload["health"]["checksRun"] == 2
+    assert payload["health"]["checksRun"] == 3
     assert "known-weak" in result.stderr
 
 

@@ -171,3 +171,23 @@ class TestSessionGrantIsRemembered:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_a_default_approval_leaves_ask_rules_in_force():
+    import contextvars
+
+    from praisonaiagents.approval.registry import ApprovalRegistry
+
+    def check():
+        reg = ApprovalRegistry()
+        reg.add_yaml_approved_tools(["edit_file"], unless_asked=True)
+        assert reg.is_yaml_approved("edit_file")
+        assert not reg.is_yaml_approved("edit_file", asked=True)
+        # A list that a person wrote also answers a rule, before or after the default.
+        token = reg.add_yaml_approved_tools(["edit_file"])
+        reg.add_yaml_approved_tools(["edit_file"], unless_asked=True)
+        assert reg.is_yaml_approved("edit_file", asked=True)
+        reg.reset_yaml_approved_tools(token)
+        assert not reg.is_yaml_approved("edit_file", asked=True)
+
+    contextvars.copy_context().run(check)

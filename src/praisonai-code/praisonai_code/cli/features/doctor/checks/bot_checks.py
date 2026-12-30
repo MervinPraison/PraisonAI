@@ -332,7 +332,7 @@ def check_multi_channel_tokens(config: DoctorConfig) -> CheckResult:
                 duration_ms=(time.time() - start) * 1000,
             )
         elif warnings or missing_tokens:
-            all_issues = warnings + [f"Missing token: {token}" for token in missing_tokens]
+            all_issues = warnings + [f"Token variable not set: {token}" for token in missing_tokens]
             return CheckResult(
                 id="multi_channel_tokens",
                 title="Multi-Channel Token Configuration",

@@ -126,8 +126,8 @@ def is_env_auto_approve() -> bool:
 def set_yaml_approved_tools(tools: List[str]) -> contextvars.Token:
     return get_approval_registry().set_yaml_approved_tools(tools)
 
-def add_yaml_approved_tools(tools: List[str]) -> contextvars.Token:
-    return get_approval_registry().add_yaml_approved_tools(tools)
+def add_yaml_approved_tools(tools: List[str], unless_asked: bool = False) -> contextvars.Token:
+    return get_approval_registry().add_yaml_approved_tools(tools, unless_asked)
 
 def reset_yaml_approved_tools(token: contextvars.Token) -> None:
     get_approval_registry().reset_yaml_approved_tools(token)
@@ -337,7 +337,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
-            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
+            if get_approval_registry()._reuses_answers(None, None):
+                mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return func(*args, **kwargs)
 
         @wraps(func)
@@ -355,7 +356,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
-            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
+            if get_approval_registry()._reuses_answers(None, None):
+                mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return await func(*args, **kwargs)
 
         if asyncio.iscoroutinefunction(func):

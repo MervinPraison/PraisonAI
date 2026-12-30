@@ -9,7 +9,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -229,20 +229,15 @@ class UpstashVectorKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
+        """Delete documents by IDs. Filter-based deletion is not supported."""
+        refuse_filters(filters, "Upstash", "delete")
+        if not ids:
+            return 0
         self._init_client()
         
         try:
-            if ids:
-                self._index.delete(ids, namespace=collection)
-                return len(ids)
-            elif filters:
-                # Upstash doesn't support filter-based delete directly
-                logger.warning("Filter-based delete not supported, use IDs")
-                return 0
-            else:
-                self._index.delete_namespace(collection)
-                return -1  # Unknown count
+            self._index.delete(ids, namespace=collection)
+            return len(ids)
         except Exception as e:
             logger.error(f"Delete failed: {e}")
             return 0

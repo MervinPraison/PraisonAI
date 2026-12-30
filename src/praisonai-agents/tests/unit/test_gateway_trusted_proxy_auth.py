@@ -299,3 +299,16 @@ class TestGatewayConfigTrustedProxyYaml:
         assert cfg.allowed_origins == ["https://origin.example"]
         assert cfg.auth_token == "strong-secret-token-value"
         assert cfg.trusted_proxy_auth is None
+
+
+def test_a_misspelled_auth_key_is_named():
+    with pytest.raises(ValueError, match="trusted_proxi"):
+        MultiChannelGatewayConfig.from_dict({"gateway": {"auth": {"trusted_proxi": {}}}}, strict=True)
+
+
+def test_identities_have_a_maximum_length():
+    policy = TrustedProxyAuthConfig(allow_unlisted=True, default_scopes=["read"])
+    assert policy.authenticate("x" * 256) is not None
+    assert policy.authenticate("x" * 257) is None
+    with pytest.raises(ValueError, match="256"):
+        TrustedProxyAuthConfig(scopes_by_user={"x" * 257: ["read"]})

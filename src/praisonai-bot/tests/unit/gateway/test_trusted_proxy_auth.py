@@ -19,7 +19,7 @@ pytest.importorskip("starlette")
 pytest.importorskip("uvicorn")
 
 from praisonai_bot.bots._config_schema import GatewayConfigSchema
-from praisonai_bot.gateway.admin import _check_gateway_secret_strength
+from praisonai_bot.gateway.admin import _check_gateway_secret_strength, _check_trusted_proxy_policy
 from praisonai_bot.gateway.auth import GatewayStartupError, assert_external_bind_safe
 from praisonai_bot.gateway.exec_approval import ExecApprovalManager
 from praisonai_bot.gateway.server import WebSocketGateway
@@ -683,8 +683,15 @@ class TestTrustedProxyWebSocketAndReload:
         assert gateway.config.trusted_proxy_auth.authenticate("bob@example.com") is None
         assert gateway.config.trusted_proxy_auth.authenticate("alice@example.com") is not None
 
-        # 3. Removing gateway.auth.trusted_proxy disables proxy mode and closes alice's WS.
+        # 3. Without a token nothing would guard the gateway, so removal is refused.
         removed = {**base_sections, "gateway": {"host": "127.0.0.1", "port": 8765}}
+        cfg_file.write_text(yaml.safe_dump(removed), encoding="utf-8")
+        await gateway.reload_config(str(cfg_file))
+        assert gateway.config.trusted_proxy_auth is not None
+        assert ws_alice.code is None
+
+        # 4. With one, removal disables proxy mode and closes alice's WS.
+        removed["gateway"]["auth_token"] = "a-token-of-the-operators-0123"
         cfg_file.write_text(yaml.safe_dump(removed), encoding="utf-8")
         await gateway.reload_config(str(cfg_file))
         assert gateway.config.trusted_proxy_auth is None
@@ -784,5 +791,211 @@ class TestTrustedProxySchemaAndDoctor:
             ),
             encoding="utf-8",
         )
-        err = _check_gateway_secret_strength(str(bad_file))
-        assert err is not None and "trusted_proxies" in err
+        # A finding of its own: a new token would not repair the policy.
+        assert _check_gateway_secret_strength(str(bad_file)) is None
+        assert _check_trusted_proxy_policy(str(cfg_file)) is None
+        assert "trusted_proxies" in _check_trusted_proxy_policy(str(bad_file))
+
+    def test_gateway_doctor_fix_keeps_the_policy_finding(self, monkeypatch, tmp_path):
+        from praisonai_bot.gateway.admin import _run_gateway_health_checks
+
+        _stub_runtime(monkeypatch, tmp_path)
+        cfg_file = tmp_path / "gateway.yaml"
+        cfg_file.write_text(yaml.safe_dump({"gateway": {
+            "host": "0.0.0.0", "auth": {"trusted_proxy": {"scopes_by_user": {}}},
+        }}), encoding="utf-8")
+        before = cfg_file.read_text(encoding="utf-8")
+        results = {r.check_id: r for r in _run_gateway_health_checks(str(cfg_file), fix=True, dry_run=False)}
+        assert results["core/gateway/trusted-proxy"].residual_findings
+        assert not results["core/gateway/auth-token"].findings
+        assert "trusted_proxy" in before and "auth_token" not in cfg_file.read_text(encoding="utf-8")
+
+    def test_token_entries_keep_their_null_scopes(self):
+        from praisonai_bot.bots._config_schema import GatewayAuthSchema
+
+        GatewayAuthSchema(tokens=[{"token": "t", "scopes": None}])
+        with pytest.raises(ValueError, match="scopes"):
+            GatewayAuthSchema(tokens=[{"token": "t", "scopes": "read"}])
+
+
+class _Socket:
+    code = None
+
+    async def send_json(self, data):
+        pass
+
+    async def close(self, code=None, reason=None):
+        self.code = code
+
+
+def _proxy_yaml(**gateway):
+    return yaml.safe_dump({
+        "agents": {"default": {"name": "default", "instructions": "Be helpful."}},
+        "channels": {"local": {}},
+        "gateway": {"host": "127.0.0.1", "port": 8765, **gateway},
+    })
+
+
+ALICE = {"trusted_proxy": {"scopes_by_user": {"alice": ["admin"]}}}
+
+
+async def _gateway_from(monkeypatch, tmp_path, config=None, **gateway):
+    _stub_runtime(monkeypatch, tmp_path, disable_loopback_env=False)
+    file = tmp_path / "gateway.yaml"
+    file.write_text(_proxy_yaml(**gateway), encoding="utf-8")
+    gw = WebSocketGateway(config=config or GatewayConfig(host="127.0.0.1", port=8765))
+    monkeypatch.setattr(gw, "_create_agents_from_config", lambda *a, **k: None)
+    monkeypatch.setattr(gw, "start_channels", AsyncMock())
+    monkeypatch.setattr(gw, "stop_channels", AsyncMock())
+    gw._channel_bots["local"] = object()
+    return gw, file
+
+
+def _connect(gw, client_id, identity=None):
+    gw._clients[client_id] = socket = _Socket()
+    gw._client_scopes[client_id] = ["admin"]
+    if identity:
+        gw._client_principals[client_id] = f"operator:{identity}"
+        gw._client_proxy_identities[client_id] = identity
+    return socket
+
+
+class TestProxySignInFollowsTheConfig:
+    @pytest.mark.asyncio
+    async def test_a_changed_proxy_list_closes_the_sockets_of_the_old_one(self, monkeypatch, tmp_path):
+        gw, file = await _gateway_from(monkeypatch, tmp_path, trusted_proxies=["10.0.0.1"], auth=ALICE)
+        await gw.start_with_config(str(file))
+        alice = _connect(gw, "a", "alice")
+        file.write_text(_proxy_yaml(trusted_proxies=["10.0.0.2"], auth=ALICE), encoding="utf-8")
+        await gw.reload_config(str(file))
+        assert alice.code is not None
+
+    @pytest.mark.asyncio
+    async def test_a_removed_proxy_list_is_refused(self, monkeypatch, tmp_path):
+        gw, file = await _gateway_from(monkeypatch, tmp_path, trusted_proxies=["10.0.0.1"], auth=ALICE)
+        await gw.start_with_config(str(file))
+        file.write_text(_proxy_yaml(auth=ALICE), encoding="utf-8")
+        with pytest.raises(ValueError, match="trusted_proxies"):
+            gw._yaml_trusted_proxy_auth(yaml.safe_load(file.read_text(encoding="utf-8"))["gateway"])
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_left_its_session_is_still_closed(self, monkeypatch, tmp_path):
+        gw, file = await _gateway_from(monkeypatch, tmp_path, trusted_proxies=["10.0.0.1"], auth=ALICE)
+        await gw.start_with_config(str(file))
+        alice = _connect(gw, "a", "alice")
+        gw._release_client_session("a", defer_if_executing=False)  # the ``leave`` frame
+        nobody = {"trusted_proxy": {"scopes_by_user": {"bob": ["read"]}}}
+        file.write_text(_proxy_yaml(trusted_proxies=["10.0.0.1"], auth=nobody), encoding="utf-8")
+        await gw.reload_config(str(file))
+        assert alice.code is not None
+        assert "a" not in gw._client_proxy_identities and "a" not in gw._client_principals
+
+    @pytest.mark.asyncio
+    async def test_a_policy_set_in_python_survives_a_reload(self, monkeypatch, tmp_path):
+        config = GatewayConfig(
+            host="127.0.0.1", port=8765, trusted_proxies=["10.0.0.1"],
+            trusted_proxy_auth=TrustedProxyAuthConfig(scopes_by_user={"alice": ["admin"]}),
+        )
+        gw, file = await _gateway_from(monkeypatch, tmp_path, config)
+        await gw.start_with_config(str(file))
+        file.write_text(_proxy_yaml(max_connections=7), encoding="utf-8")
+        await gw.reload_config(str(file))
+        assert gw._loaded_config["gateway"]["max_connections"] == 7
+        assert gw.config.trusted_proxy_auth.authenticate("alice") is not None
+
+    @pytest.mark.asyncio
+    async def test_the_first_reload_adopts_the_policy(self, monkeypatch, tmp_path):
+        gw, file = await _gateway_from(monkeypatch, tmp_path, trusted_proxies=["10.0.0.1"], auth=ALICE)
+        generated = gw.config.auth_token
+        local = _connect(gw, "local")
+        await gw.reload_config(str(file))
+        assert gw.config.trusted_proxy_auth.authenticate("alice") is not None
+        assert generated and gw.config.auth_token is None  # the made-up token is gone
+        assert local.code is not None
+
+    @pytest.mark.asyncio
+    async def test_a_reload_while_the_socket_opens_counts(self, monkeypatch, tmp_path):
+        from starlette.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect
+
+        app, gw = await _build_trusted_proxy_app(monkeypatch, tmp_path)
+
+        async def reload_on_accept(scope, receive, send):
+            async def _send(message):
+                await send(message)
+                if message["type"] == "websocket.accept":
+                    gw.config.trusted_proxy_auth = TrustedProxyAuthConfig(scopes_by_user={"other": ["read"]})
+            await app(scope, receive, _send)
+
+        client = TestClient(_PeerInjectMiddleware(reload_on_accept, "10.0.0.5"))
+        headers = {"Origin": "https://gw.example.com", "X-Operator-Id": "alice@example.com"}
+        with client.websocket_connect("/ws", headers=headers) as ws:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+        assert closed.value.code == 4003
+        assert not gw._clients
+
+
+class TestProxyOperatorsStayApart:
+    @pytest.mark.asyncio
+    async def test_a_tunnel_is_not_the_proxy(self, monkeypatch, tmp_path):
+        app, gw = await _build_trusted_proxy_app(monkeypatch, tmp_path, trusted_proxies=("127.0.0.1",))
+        headers = {"X-Operator-Id": "alice@example.com"}
+        transport = httpx.ASGITransport(app=_PeerInjectMiddleware(app, "127.0.0.1"))
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
+            assert (await client.get("/info", headers=headers)).status_code == 200
+            gw._tunnel_provider = "cloudflared"
+            assert (await client.get("/info", headers=headers)).status_code == 403
+
+    def test_operator_and_session_never_share_a_key(self):
+        from praisonai_bot.gateway.api_endpoints import GatewayApiEndpoints as Api
+
+        def key(operator, session=None):
+            token = Api._operator_identity_var.set(operator)
+            try:
+                return Api._caller_key(SimpleNamespace(headers={"x-session-id": session} if session else {}))
+            finally:
+                Api._operator_identity_var.reset(token)
+
+        mine = key("operator:alice", "work")
+        assert mine == key("operator:alice", "work")
+        assert len({mine, key("operator:alice:work"), key("operator:alice"), key(None, mine)}) == 4
+        assert key(None, "my-session") == "my-session"  # as before for token callers
+
+    @pytest.mark.asyncio
+    async def test_only_the_operator_opens_its_api_session_on_a_socket(self, monkeypatch, tmp_path):
+        from praisonai_bot.gateway.server import _SessionNotOwned
+
+        app, gw = await _build_trusted_proxy_app(monkeypatch, tmp_path)
+        _connect(gw, "a", "alice@example.com")
+        _connect(gw, "b", "bob@example.com")
+        with pytest.raises(_SessionNotOwned):  # nobody creates it in advance
+            gw.resume_or_create_session("api:operator:0123:agent-a", "agent-a", "b")
+        transport = httpx.ASGITransport(app=_PeerInjectMiddleware(app, "10.0.0.5"))
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
+            answer = await client.post(
+                "/v1/responses", headers={"X-Operator-Id": "alice@example.com"},
+                json={"model": "agent-a", "input": "hello"},
+            )
+        assert answer.status_code == 200
+        sid = next(s for s in gw._sessions if s.startswith("api:operator:"))
+        with pytest.raises(_SessionNotOwned):
+            gw.resume_or_create_session(sid, "agent-a", "b")
+        assert gw.resume_or_create_session(sid, "agent-a", "a")[0].session_id == sid
+
+    def test_a_long_identity_keeps_its_request_receipts(self):
+        from praisonai_bot.gateway.server import GatewaySession, _RequestReceipt
+
+        session = GatewaySession(_session_id="s", _agent_id="a")
+        owner = "operator:" + "x" * 256
+        session._request_receipts["r"] = _RequestReceipt("f" * 64, owner, None)
+        assert GatewaySession.from_dict(session.to_dict())._request_receipts["r"].principal == owner
+
+    def test_weak_operator_tokens_are_refused_beside_the_proxy(self):
+        config = GatewayConfig(
+            host="0.0.0.0", trusted_proxies=["10.0.0.1"], auth_token="a-token-of-the-operators-0123",
+            auth_scopes={"short": ["admin"]},
+            trusted_proxy_auth=TrustedProxyAuthConfig(scopes_by_user={"alice": ["admin"]}),
+        )
+        with pytest.raises(GatewayStartupError, match="Operator token"):
+            assert_external_bind_safe(config)

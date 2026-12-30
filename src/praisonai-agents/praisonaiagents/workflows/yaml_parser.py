@@ -538,6 +538,7 @@ class YAMLWorkflowParser:
         - agent: ImageAgent  -> Creates ImageAgent for image generation
         - agent: OCRAgent    -> Creates OCRAgent for text extraction
         - agent: DeepResearchAgent -> Creates DeepResearchAgent for research
+        - agent: RouterAgent -> Creates RouterAgent, which picks a model per task
         - (no agent field)   -> Creates default Agent
         
         Args:
@@ -660,7 +661,17 @@ class YAMLWorkflowParser:
                 _templates['response'] = response_template
             if _templates:
                 agent_kwargs['templates'] = _templates
-            agent = Agent(**agent_kwargs)
+            if agent_type == 'routeragent':
+                from ..agent import RouterAgent
+                agent = RouterAgent(
+                    models=config.get('models'),
+                    routing_strategy=config.get('routing_strategy', 'auto'),
+                    primary_model=agent_kwargs.pop('llm'),
+                    fallback_model=config.get('fallback_model'),
+                    **agent_kwargs,
+                )
+            else:
+                agent = Agent(**agent_kwargs)
             # Preserve legacy YAML reflection fields for callers/tests that still
             # read the pre-consolidation attribute names.
             if reflect_llm is not None:
@@ -951,6 +962,8 @@ class YAMLWorkflowParser:
         """
         self._warn_unused_on_error(step_data)
 
+        self._refuse_pause(step_data)
+
         # Check for pattern types
         if 'route' in step_data:
             return self._parse_route_step(step_data)
@@ -1005,6 +1018,15 @@ class YAMLWorkflowParser:
         "if": "set it on the agent steps under 'then' and 'else'",
         "include": "set it on the steps of the included recipe",
     }
+
+    @staticmethod
+    def _refuse_pause(step_data: Any) -> None:
+        """Raise for a step that waits for an answer: ignored, the flow would go on without it."""
+        if isinstance(step_data, dict) and 'pause' in step_data:
+            raise ValueError(
+                "A 'pause:' step works only in the JavaScript SDK: "
+                "run the file with `praisonai-ts workflow <file> --cache`"
+            )
 
     def _warn_unused_on_error(self, step_data: Dict) -> None:
         """Say so when ``on_error`` sits on a step that only holds other steps."""
@@ -1183,6 +1205,7 @@ class YAMLWorkflowParser:
         # Build list of parallel steps
         parallel_steps = []
         for item in parallel_config:
+            self._refuse_pause(item)
             if isinstance(item, dict) and item.get('agent') in self._agents:
                 # position 0: only the run knows whether earlier output exists, so
                 # a specialized agent's default prompt is settled there.

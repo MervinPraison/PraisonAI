@@ -10,8 +10,10 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Set
@@ -47,6 +49,24 @@ def _positive_int_env(name: str, default: int) -> int:
 
 _MAX_SUBS = _positive_int_env("PRAISONAI_A2U_MAX_SUBS", 1024)
 _QUEUE_MAX = _positive_int_env("PRAISONAI_A2U_QUEUE_MAX", 1000)
+# A subscription that nobody reads for this long is removed. Until then a
+# client can connect again and get the events that came in between.
+_IDLE_SECONDS = 3600
+
+
+def _to_json(data: Dict[str, Any]) -> str:
+    """JSON of ``data``; a field that JSON cannot hold becomes its text."""
+    try:
+        return json.dumps(data, default=str)
+    except (TypeError, ValueError, RecursionError):  # such as a tuple as a key, or a loop
+        parts = []
+        for key, value in data.items():
+            try:
+                text = json.dumps(value, default=str)
+            except (TypeError, ValueError, RecursionError):
+                text = json.dumps(str(value))
+            parts.append(f"{json.dumps(str(key))}: {text}")
+        return "{" + ", ".join(parts) + "}"
 
 
 @dataclass
@@ -59,7 +79,7 @@ class A2UEvent:
     
     def to_sse(self) -> str:
         """Convert to SSE format."""
-        return f"event: {self.event_type}\ndata: {json.dumps(self.data)}\nid: {self.event_id}\n\n"
+        return f"event: {self.event_type}\ndata: {_to_json(self.data)}\nid: {self.event_id}\n\n"
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -78,6 +98,8 @@ class A2USubscription:
     stream_name: str
     filters: List[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    readers: int = 0
+    idle_since: float = field(default_factory=time.monotonic)
     
     def matches_event(self, event: A2UEvent) -> bool:
         """Check if event matches subscription filters."""
@@ -110,6 +132,9 @@ class A2UEventBus:
         # instead of being dropped, then drain into the queue on first consume.
         # Bounded by _QUEUE_MAX so an idle subscription can't grow without limit.
         self._pending: Dict[str, Deque[A2UEvent]] = {}
+        # subscription_id -> events on their way to another loop. While that loop
+        # is busy they count towards _QUEUE_MAX as well.
+        self._in_flight: Dict[str, int] = {}
         self._streams: Dict[str, Set[str]] = {}  # stream_name -> subscription_ids
     
     def subscribe(
@@ -135,6 +160,9 @@ class A2UEventBus:
         )
 
         with self._lock:
+            for old in list(self._subscriptions.values()):
+                if not old.readers and time.monotonic() - old.idle_since > _IDLE_SECONDS:
+                    self.unsubscribe(old.subscription_id)
             if len(self._subscriptions) >= _MAX_SUBS:
                 raise RuntimeError("A2U subscription limit reached")
 
@@ -204,6 +232,7 @@ class A2UEventBus:
             self._streams.get(subscription.stream_name, set()).discard(subscription_id)
             self._queues.pop(subscription_id, None)  # May not exist due to lazy creation
             self._pending.pop(subscription_id, None)  # Discard any undrained buffer
+            self._in_flight.pop(subscription_id, None)
         
         logger.debug(f"Removed subscription {subscription_id}")
         return True
@@ -218,6 +247,35 @@ class A2UEventBus:
             
         Returns:
             Number of subscribers that received the event
+        """
+        count, deferred = self._deliver(event, stream_name)
+
+        # Resolve deferred cross-loop puts (outside the lock) so the count is
+        # accurate. Wrapping each concurrent.futures.Future keeps publish()
+        # non-blocking on its own loop while the puts complete on their owners'.
+        for done in deferred:
+            try:
+                if await asyncio.wrap_future(done):
+                    count += 1
+            except Exception:
+                logger.debug("A2U deferred delivery failed", exc_info=True)
+
+        logger.debug(f"Published event {event.event_type} to {count} subscribers")
+        return count
+
+    def post(self, event: A2UEvent, stream_name: str = "events") -> None:
+        """Publish an event from any thread without waiting for its delivery.
+
+        An agent may hold the server's event loop while its hooks run. Waiting
+        for that loop from a hook would never end.
+        """
+        self._deliver(event, stream_name)
+
+    def _deliver(self, event: A2UEvent, stream_name: str) -> tuple:
+        """Hand the event to every subscriber.
+
+        Returns how many have it, and a future for each delivery that still
+        waits for another event loop.
         """
         # Snapshot the target subscriptions + their bound queues under the lock,
         # then deliver outside it so put_nowait cannot race against
@@ -273,9 +331,18 @@ class A2UEventBus:
                     # A completion Future carries the real outcome back so the
                     # returned count reflects events actually enqueued, not merely
                     # scheduled — a deferred put can still hit QueueFull.
+                    if self._in_flight.get(sub_id, 0) + queue.qsize() >= _QUEUE_MAX:
+                        logger.warning(
+                            "A2U queue full for %s — dropping event %s",
+                            sub_id, event.event_type,
+                        )
+                        continue
                     done: "concurrent.futures.Future" = concurrent.futures.Future()
 
                     def _put(q=queue, e=event, sid=sub_id, fut=done):
+                        with self._lock:
+                            if sid in self._in_flight:
+                                self._in_flight[sid] -= 1
                         try:
                             q.put_nowait(e)
                             fut.set_result(True)
@@ -290,23 +357,13 @@ class A2UEventBus:
 
                     try:
                         owner_loop.call_soon_threadsafe(_put)
+                        self._in_flight[sub_id] = self._in_flight.get(sub_id, 0) + 1
                         deferred.append(done)
                     except RuntimeError:
                         # Owning loop is closed/stopped — consumer is gone.
                         logger.debug("A2U owning loop unavailable for %s", sub_id)
 
-        # Resolve deferred cross-loop puts (outside the lock) so the count is
-        # accurate. Wrapping each concurrent.futures.Future keeps publish()
-        # non-blocking on its own loop while the puts complete on their owners'.
-        for done in deferred:
-            try:
-                if await asyncio.wrap_future(done):
-                    count += 1
-            except Exception:
-                logger.debug("A2U deferred delivery failed", exc_info=True)
-
-        logger.debug(f"Published event {event.event_type} to {count} subscribers")
-        return count
+        return count, deferred
     
     def publish_sync(self, event: A2UEvent, stream_name: str = "events") -> int:
         """
@@ -372,18 +429,25 @@ class A2UEventBus:
         Yields:
             A2UEvent objects
         """
-        if subscription_id not in self._subscriptions:
-            return
+        with self._lock:
+            subscription = self._subscriptions.get(subscription_id)
+            if subscription is None:
+                return
+            subscription.readers += 1
         
-        queue = self._bind_queue(subscription_id, asyncio.get_running_loop())
-        
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=timeout)
-                yield event
-            except asyncio.TimeoutError:
-                # Send keepalive
-                yield A2UEvent(event_type="keepalive", data={})
+        try:
+            queue = self._bind_queue(subscription_id, asyncio.get_running_loop())
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    yield event
+                except asyncio.TimeoutError:
+                    # Send keepalive
+                    yield A2UEvent(event_type="keepalive", data={})
+        finally:
+            with self._lock:
+                subscription.readers -= 1
+                subscription.idle_since = time.monotonic()
 
 
 # Global event bus instance
@@ -412,10 +476,12 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
     bus = event_bus or get_event_bus()
     
     try:
+        from starlette.requests import Request
         from starlette.responses import JSONResponse, StreamingResponse
         from starlette.routing import Route
     except ImportError:
         try:
+            from fastapi import Request
             from fastapi.responses import JSONResponse, StreamingResponse
         except ImportError:
             raise ImportError("Starlette or FastAPI required for A2U routes")
@@ -462,7 +528,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
                 status_code=403,
             )
     
-    async def a2u_info(request):
+    async def a2u_info(request: Request):
         """GET /a2u/info - Get A2U server info."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -481,18 +547,25 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             ],
         })
     
-    async def a2u_subscribe(request):
+    async def a2u_subscribe(request: Request):
         """POST /a2u/subscribe - Subscribe to an event stream."""
         auth_error = _authenticate_request(request)
         if auth_error:
             return auth_error
+        raw = await request.body()
         try:
-            body = await request.json()
-        except Exception:
-            body = {}
+            body = json.loads(raw) if raw else {}
+        except (ValueError, RecursionError):
+            return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         
-        stream_name = body.get("stream", "events")
-        filters = body.get("filters", [])
+        stream_name = body.get("stream", "events") if isinstance(body, dict) else None
+        filters = body.get("filters", []) if isinstance(body, dict) else None
+        if (not isinstance(stream_name, str) or not isinstance(filters, list)
+                or any(not isinstance(value, str) for value in filters)):
+            return JSONResponse(
+                {"error": "Send a JSON object: 'stream' is text, 'filters' is a list of text values"},
+                status_code=400,
+            )
         
         try:
             subscription = bus.subscribe(stream_name, filters)
@@ -504,11 +577,11 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         return JSONResponse({
             "subscription_id": subscription.subscription_id,
             "stream_name": subscription.stream_name,
-            "stream_url": f"{base_url}/events/{subscription.subscription_id}",
+            "stream_url": f"{base_url}/events/sub/{subscription.subscription_id}",
             "created_at": subscription.created_at,
         })
     
-    async def a2u_unsubscribe(request):
+    async def a2u_unsubscribe(request: Request):
         """POST /a2u/unsubscribe - Unsubscribe from an event stream."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -518,8 +591,8 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         except Exception:
             return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         
-        subscription_id = body.get("subscription_id")
-        if not subscription_id:
+        subscription_id = body.get("subscription_id") if isinstance(body, dict) else None
+        if not isinstance(subscription_id, str) or not subscription_id:
             return JSONResponse({"error": "subscription_id required"}, status_code=400)
         
         if bus.unsubscribe(subscription_id):
@@ -527,7 +600,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         else:
             return JSONResponse({"error": "Subscription not found"}, status_code=404)
     
-    async def a2u_events_stream(request):
+    async def a2u_events_stream(request: Request):
         """GET /a2u/events/{stream_name} - Stream events via SSE."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -557,7 +630,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             },
         )
     
-    async def a2u_events_subscription(request):
+    async def a2u_events_subscription(request: Request):
         """GET /a2u/events/sub/{subscription_id} - Stream events for subscription."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -581,7 +654,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             },
         )
     
-    async def a2u_health(request):
+    async def a2u_health(request: Request):
         """GET /a2u/health - A2U health check."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -592,6 +665,8 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             "active_streams": len(bus._streams),
         })
     
+    # FastAPI needs the ``Request`` type on each handler; without it, it reads
+    # ``request`` as a required query parameter and answers 422.
     # Add routes based on app type
     if hasattr(app, 'add_api_route'):
         # FastAPI
@@ -611,6 +686,48 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             Route("/a2u/events/sub/{subscription_id}", a2u_events_subscription, methods=["GET"]),
             Route("/a2u/health", a2u_health, methods=["GET"]),
         ])
+
+
+_agent_hooks_added = False
+
+# The run that the agents of this context work for; it is in every event of the run.
+current_run_id: ContextVar[Optional[str]] = ContextVar("a2u_run_id", default=None)
+
+
+def publish_agent_events() -> None:
+    """Send the starts and tool calls of every agent in this process to the stream.
+
+    The answer of an agent is left out: hooks of the application may still
+    withhold it. The code that runs the agent publishes the final answer.
+    Agents of another framework, such as CrewAI, do not run these hooks.
+    """
+    global _agent_hooks_added
+    from praisonaiagents.hooks import HookEvent, HookResult, get_default_registry
+
+    def publish(event_type: str, hook_input: Any, **data: Any) -> HookResult:
+        try:
+            if run_id := current_run_id.get():
+                data["run_id"] = run_id
+            get_event_bus().post(A2UEvent(event_type, {
+                "agent_id": hook_input.agent_name, "agent_name": hook_input.agent_name, **data}))
+        except Exception:  # a hook that raises would stop the agent
+            logger.warning("Could not publish %s", event_type, exc_info=True)
+        return HookResult.allow()
+
+    def agent_started(hook_input: Any) -> HookResult:
+        return publish("agent.started", hook_input)
+
+    def tool_called(hook_input: Any) -> HookResult:
+        return publish("agent.tool_call", hook_input,
+                       tool_name=hook_input.tool_name, arguments=dict(hook_input.tool_input or {}))
+
+    with _event_bus_lock:
+        if _agent_hooks_added:
+            return
+        registry = get_default_registry()
+        registry.register_function(HookEvent.BEFORE_AGENT, agent_started, priority=1000)
+        registry.register_function(HookEvent.AFTER_TOOL, tool_called, priority=1000)
+        _agent_hooks_added = True
 
 
 # Helper functions for publishing events

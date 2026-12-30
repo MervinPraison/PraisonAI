@@ -72,35 +72,10 @@ def _check_gateway_secret_strength(config_path: str):
     bind_host = gw.get("bind_host") or gw.get("host") or "127.0.0.1"
     is_local = resolve_auth_mode(str(bind_host)) == "local"
 
-    # Issue #8279: a gateway configured with ``gateway.auth.trusted_proxy`` and
-    # non-empty ``gateway.trusted_proxies`` authenticates operators via the
-    # fronting proxy and does not require a shared ``gateway.auth_token``.
-    auth_block = gw.get("auth")
-    has_trusted_proxy_auth = (
-        isinstance(auth_block, dict) and auth_block.get("trusted_proxy") is not None
-    )
-    if has_trusted_proxy_auth:
-        trusted_proxies = [
-            str(p).strip()
-            for p in (gw.get("trusted_proxies") or [])
-            if str(p).strip()
-        ]
-        if not trusted_proxies:
-            return (
-                "Refusing to start: gateway.auth.trusted_proxy requires "
-                "non-empty gateway.trusted_proxies."
-            )
-        try:
-            from praisonaiagents.gateway.config import parse_trusted_proxy_auth
-        except ImportError:
-            pass
-        else:
-            try:
-                parse_trusted_proxy_auth(gw)
-            except ValueError as exc:
-                return f"Refusing to start: invalid gateway.auth.trusted_proxy: {exc}"
-        if not token:
-            return None
+    # Operators who sign in at a fronting proxy need no shared token (#8279);
+    # ``_check_trusted_proxy_policy`` looks at that policy.
+    if not token and (gw.get("auth") or {}).get("trusted_proxy") is not None:
+        return None
 
     # Absent token: only a concern on an external bind, where startup fails
     # closed for a missing required secret. Doctor must agree (#3259).
@@ -496,6 +471,7 @@ def edit_gateway_channel(
 def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
     from copy import deepcopy
 
+    from praisonai_bot.bots._channel_access import channel_platform
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
     before = deepcopy(cfg)
@@ -507,7 +483,8 @@ def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
         block: dict = {}
     else:
         block = dict(channels.get(name) or {})
-        block.setdefault("platform", name)
+        if not block.get("platform"):
+            block["platform"] = channel_platform(name, {**block, **(settings or {})}, _resolve_env_token)
         block.update(settings or {})
         channels[name] = block
     cfg["channels"] = channels
@@ -618,6 +595,50 @@ def _repair_gateway_secret(
         value = "${GATEWAY_AUTH_TOKEN}" if _auth_token_is_included(config_path) else new_token
         _persist_yaml_auth_token(config_path, value, repair_backup=repair_backup)
     return "repaired"
+
+
+def _check_trusted_proxy_policy(config_path: str):
+    """Return why ``gateway.auth.trusted_proxy`` cannot start, or ``None``."""
+    from praisonai_bot.bots._config_compose import load_composed_yaml
+
+    try:
+        cfg = load_composed_yaml(config_path) or {}
+    except Exception:  # an unreadable file is another check's finding
+        return None
+    gw = cfg.get("gateway", cfg) or {}
+    if (gw.get("auth") or {}).get("trusted_proxy") is None:
+        return None
+    try:
+        from praisonaiagents.gateway.config import parse_trusted_proxy_auth
+    except ImportError:
+        return "gateway.auth.trusted_proxy needs a newer praisonaiagents."
+    if not any(str(p).strip() for p in gw.get("trusted_proxies") or []):
+        return "gateway.auth.trusted_proxy requires non-empty gateway.trusted_proxies."
+    try:
+        parse_trusted_proxy_auth(gw)
+    except ValueError as exc:
+        return f"invalid gateway.auth.trusted_proxy: {exc}"
+    return None
+
+
+class _TrustedProxyHealthCheck:
+    """Adapter that exposes the proxy sign-in policy check to the registry."""
+
+    check_id = "core/gateway/trusted-proxy"
+
+    def detect(self, context):
+        from praisonaiagents.runtime.doctor_protocol import Finding
+
+        config_path = context.get("config_path")
+        message = _check_trusted_proxy_policy(str(config_path)) if config_path else None
+        if not message:
+            return []
+        return [Finding(rule_id=self.check_id, severity="error", message=message, fix_description=None)]
+
+    def repair(self, context, findings):
+        from praisonaiagents.runtime.health_check import HealthRepairResult
+
+        return HealthRepairResult(changed=False, message=f"{findings[0].message} Edit the file.")
 
 
 class _GatewaySecretHealthCheck:
@@ -746,7 +767,7 @@ def _run_gateway_health_checks(config_path: str, *, fix: bool, dry_run: bool):
     # Register the mandatory gateway checks as protected BEFORE plugin
     # discovery so an installed extension cannot shadow the required
     # auth-token/config-version validation and repair.
-    for check in (_GatewaySecretHealthCheck(), _GatewayConfigVersionHealthCheck()):
+    for check in (_GatewaySecretHealthCheck(), _TrustedProxyHealthCheck(), _GatewayConfigVersionHealthCheck()):
         if check.check_id not in registry.protected_ids():
             registry.register_check(check, protected=True)
     return registry.run(

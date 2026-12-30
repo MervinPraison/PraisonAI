@@ -595,6 +595,16 @@ class TemplatesHandler:
             if config:
                 workflow_config = {**workflow_config, **config}
             
+            # The tools the template itself forbids
+            from praisonai.recipe.core import _check_tool_policy
+            from praisonai.recipe.models import RecipeConfig
+            refused = _check_tool_policy(
+                RecipeConfig(name=template.name, tools=template.raw.get("tools") or {}),
+                workflow_config=workflow_config, default_denied=())
+            if refused:
+                print(f"\n✗ {refused}")
+                return 1
+            
             # Run workflow - determine which class to use based on config structure
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)
@@ -1061,7 +1071,7 @@ class TemplatesHandler:
         else:
             # Fallback: Generate minimal catalog using Python
             print("Catalog repo not found locally. Generating minimal catalog...")
-            return self._generate_minimal_catalog(out_dir, source_dir)
+            return self._generate_minimal_catalog(out_dir, source_dir, minify)
 
     @staticmethod
     def _read_metadata(entry: Path) -> Optional[Dict[str, Any]]:
@@ -1076,8 +1086,8 @@ class TemplatesHandler:
             return {"name": entry.name, "version": "1.0.0", "workflow": "agents.yaml", **(raw.get("metadata") or {})}
         return None
 
-    def _generate_minimal_catalog(self, out_dir: str = None, source_dir: str = None) -> int:
-        """Generate minimal catalog JSON using Python."""
+    def _generate_minimal_catalog(self, out_dir: str = None, source_dir: str = None, minify: bool = False) -> int:
+        """Generate minimal catalog JSON using Python. ``out_dir`` is a folder, or a file ending in ``.json``."""
         import json
         from datetime import datetime
         
@@ -1145,12 +1155,12 @@ class TemplatesHandler:
         }
         
         out_path = Path(out_dir) if out_dir else Path.cwd() / "templates.json"
-        if out_path.is_dir():
+        if out_path.is_dir() or out_path.suffix.lower() != ".json":
             out_path = out_path / "templates.json"
         
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "w") as f:
-            json.dump(output, f, indent=2)
+            json.dump(output, f, **({"separators": (",", ":")} if minify else {"indent": 2}))
         
         print(f"Generated: {out_path} ({len(templates)} templates)")
         return 0

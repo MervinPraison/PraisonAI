@@ -13,6 +13,7 @@ import type { AgentModelInput } from './features/model-input';
 import type { AgentUsageDetails } from './features/budget';
 import type { Agent, SimpleAgentConfig } from './simple';
 import type { Task, TaskConfig } from './types';
+import type { CoordinatorTurn } from './team-manager';
 import type { CoordinatorModel } from './team-model';
 import type { TeamTaskStatus } from './team-options';
 
@@ -144,7 +145,7 @@ function jsonSteps(reply: string): unknown[] | undefined {
  */
 export async function createTeamPlan(
   settings: TeamPlanningSettings, model: CoordinatorModel, asked: PlanRequest, verbose: boolean, signal?: AbortSignal,
-  onUsage?: (name: string, usage: AgentUsageDetails) => void,
+  onUsage?: (name: string, usage: AgentUsageDetails) => void, coordinate: CoordinatorTurn = (_agent, _prompt, ask) => ask(),
 ): Promise<Plan | null> {
   const { Agent } = await import('./simple');
   const planner = new Agent({
@@ -156,7 +157,8 @@ export async function createTeamPlan(
     markdown: false,
     stream: false,
   });
-  const reply = await planner.chat(planPrompt(asked), undefined, signal).finally(() => onUsage?.(planner.name, planner.usageDetails));
+  const prompt = planPrompt(asked);
+  const reply = await coordinate(planner, prompt, (options) => planner.chat(prompt, undefined, signal, options)).finally(() => onUsage?.(planner.name, planner.usageDetails));
   const plan = parsePlan(asked.request, reply);
   return plan.steps.length > 0 ? plan : null;
 }
@@ -183,7 +185,7 @@ export function planTasks(
   };
   const agents = plan.steps.map((step) => named(step.metadata.agent) ?? members[0]);
   const configs = plan.steps.map((step, index): TaskConfig => {
-    const task = originals.find(({ agent }) => agent?.name === agents[index]?.name)?.task;
+    const task = originals.find(({ agent, task: own }) => own && agent?.name === agents[index]?.name)?.task;
     return {
       name: `Plan Step ${index + 1}`,
       description: step.description,
@@ -197,6 +199,8 @@ export function planTasks(
         humanInput: task.humanInput,
         humanReviewPrompt: task.humanReviewPrompt,
         maxRetries: task.hasOwnRetryLimit ? task.maxRetries : undefined,
+        retryDelay: task.retryDelay,
+        maxRetryDelay: task.maxRetryDelay,
         outputJson: task.outputJson,
         outputPydantic: task.outputPydantic,
         config: task.config,

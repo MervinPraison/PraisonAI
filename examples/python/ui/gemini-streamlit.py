@@ -2,13 +2,13 @@
 import streamlit as st
 from praisonaiagents import Agent
 
-st.title("Gemini 2.0 Thinking AI Agent")
+st.title("Gemini AI Agent")
 
 # Initialize the agent
 @st.cache_resource
 def get_agent():
     llm_config = {
-        "model": "gemini/gemini-2.0-flash-thinking-exp-01-21",
+        "model": "gemini/gemini-3.8-flash",
         "response_format": {"type": "text"}
     }
     

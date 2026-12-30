@@ -169,7 +169,10 @@ export {
   type DataUIPart,
   type ModelMessage,
   type UIMessageStreamOptions,
+  type TaskDataPart,
+  type StepDataPart,
 } from './ui-message';
+export { ResumableStreams, type ResumableStreamsOptions, type ResumableStreamStartOptions } from './resumable-stream';
 
 // Re-export tool approval utilities
 export {

@@ -38,10 +38,12 @@ from praisonaiagents.bots import (
 
 from ._session import BotSessionManager
 from ._unknown_user import is_sender_allowed
-from ._email_utils import is_auto_reply, is_blocked_sender
+from ._email_utils import decode_header_value, is_auto_reply, is_blocked_sender
 from ._outbound_resilience import OutboundResilienceMixin
 
 logger = logging.getLogger(__name__)
+
+_MIN_UIDS_BEFORE_PRUNE = 128
 
 
 class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
@@ -122,7 +124,8 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         self._message_handlers: List[Callable] = []
         self._command_handlers: Dict[str, Callable] = {}
         self._started_at: Optional[float] = None
-        self._processed_uids: set = set()  # Track processed email UIDs
+        self._processed_uid_validity: Optional[bytes] = None
+        self._processed_uids: set[bytes] = set()
         
         # Use helper to build session manager
         from ._session import build_session_manager
@@ -245,26 +248,46 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 None,
                 lambda: imap.login(self._email_address, self._token)
             )
-            await loop.run_in_executor(None, lambda: imap.select("INBOX"))
-            
-            # Search for unread emails
-            _, message_numbers = await loop.run_in_executor(
+            status, message_count = await loop.run_in_executor(None, lambda: imap.select("INBOX"))
+            if status != "OK":
+                raise imaplib.IMAP4.error("Could not select INBOX")
+
+            _, uid_validity = imap.response("UIDVALIDITY")
+            generation = uid_validity[0]
+            if generation is not None and generation != self._processed_uid_validity:
+                self._processed_uids.clear()
+                self._processed_uid_validity = generation
+
+            # Only expunged UIDs are safe to forget. Keep deduplication for
+            # retained mail that a user may mark unread after it was handled.
+            inbox_size = int(message_count[0] or 0)
+            if len(self._processed_uids) > max(_MIN_UIDS_BEFORE_PRUNE, 2 * inbox_size):
+                status, active_uids = await loop.run_in_executor(
+                    None, lambda: imap.uid("SEARCH", None, "ALL")
+                )
+                if status == "OK" and active_uids and active_uids[0] is not None:
+                    self._processed_uids.intersection_update(active_uids[0].split())
+
+            # Search for unread emails. Use UIDs: sequence numbers shift down when
+            # an older email leaves the inbox, so a new email could get the number
+            # of one that was already processed and be skipped.
+            _, message_uids = await loop.run_in_executor(
                 None,
-                lambda: imap.search(None, "UNSEEN")
+                lambda: imap.uid("SEARCH", None, "UNSEEN")
             )
             
-            for num in message_numbers[0].split():
+            for num in message_uids[0].split():
                 if not self._is_running:
                     break
                 
                 uid = num.decode()
-                if uid in self._processed_uids:
+                if num in self._processed_uids:
                     continue
                 
                 try:
                     _, msg_data = await loop.run_in_executor(
                         None,
-                        lambda n=num: imap.fetch(n, "(RFC822)")
+                        lambda n=num: imap.uid("FETCH", n, "(RFC822)")
                     )
                     
                     if msg_data[0] is None:
@@ -276,22 +299,25 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     # Check for auto-reply headers
                     if self._is_auto_reply(email_message):
                         logger.debug(f"Skipping auto-reply email: {uid}")
-                        self._processed_uids.add(uid)
+                        self._processed_uids.add(num)
                         continue
                     
                     # Parse sender
                     from_header = email_message.get("From", "")
                     sender_name, sender_email = email.utils.parseaddr(from_header)
+                    # A non-ASCII name or subject arrives as RFC 2047 encoded
+                    # words (``=?utf-8?b?...?=``); hand the agent the text.
+                    sender_name = decode_header_value(sender_name)
                     
                     # Check for blocked senders
                     if self._is_blocked_sender(sender_email):
                         logger.debug(f"Skipping blocked sender: {sender_email}")
-                        self._processed_uids.add(uid)
+                        self._processed_uids.add(num)
                         continue
                     
                     # Extract body
                     body = self._extract_body(email_message)
-                    subject = email_message.get("Subject", "(No Subject)")
+                    subject = decode_header_value(email_message.get("Subject", "(No Subject)"))
                     message_id = email_message.get("Message-ID", uid)
                     references = email_message.get("References", "")
                     in_reply_to = email_message.get("In-Reply-To", "")
@@ -321,7 +347,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         },
                     )
                     
-                    self._processed_uids.add(uid)
+                    self._processed_uids.add(num)
                     
                     # Process message
                     await self._handle_message(bot_message)
@@ -363,7 +389,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
     async def _handle_message(self, message: BotMessage) -> None:
         """Handle an incoming email message."""
         # Fire message hooks (inbound gate: may drop or redact)
-        if self.fire_message_received(message).get("drop"):
+        if (await self.afire_message_received(message)).get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
 
@@ -378,8 +404,9 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         # Check command prefix in subject
         subject = message.metadata.get("subject", "")
         if subject.startswith(self.config.command_prefix):
-            command = subject[len(self.config.command_prefix):].split()[0].lower()
-            if command in self._command_handlers:
+            parts = subject[len(self.config.command_prefix):].split(maxsplit=1)
+            command = parts[0].lower() if parts else ""
+            if command and command in self._command_handlers:
                 try:
                     if denial := self.command_denial(sender, command):
                         await self.send_message(
@@ -416,6 +443,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     message.sender.user_id,
                     body,
                     chat_id=message.sender.user_id,
+                    chat_type="dm",
                     user_name=message.sender.display_name or "",
                     message_id=message.message_id,
                     account=getattr(self.config, "account", "default"),
@@ -457,7 +485,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         """
         # Fire sending hook
         content_str = content.get("body", "") if isinstance(content, dict) else str(content)
-        send_result = self.fire_message_sending(channel_id, content_str)
+        send_result = await self.afire_message_sending(channel_id, content_str)
         if send_result.get("cancel"):
             return BotMessage(
                 message_id="",
@@ -549,7 +577,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         )
         
         # Fire sent hook
-        self.fire_message_sent(channel_id, body, message_id)
+        await self.afire_message_sent(channel_id, body, message_id)
         
         return bot_message
     

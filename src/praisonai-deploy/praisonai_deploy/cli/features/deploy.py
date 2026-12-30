@@ -3,7 +3,9 @@ CLI handler for deploy commands.
 """
 import json
 import sys
+from contextlib import nullcontext, redirect_stdout
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
@@ -12,6 +14,7 @@ from praisonai_deploy.__main__ import _configure_stdio
 
 
 console = Console()
+_CLOUD_TARGET_OVERRIDES = ('region', 'service_name', 'project_id', 'resource_group', 'subscription_id')
 
 
 def _build_deploy_config_from_args(args):
@@ -29,9 +32,13 @@ def _build_deploy_config_from_args(args):
     deploy_type = DeployType(args.type)
     yaml_config = None
     try:
+        # A deploy section must also be readable by plan, status, and destroy.
         yaml_config = validate_agents_yaml(args.file)
-    except (FileNotFoundError, ValueError):
-        pass
+    except FileNotFoundError:
+        pass  # the CLI flags alone are enough
+    except ValueError as e:
+        # Never deploy with defaults in place of the settings that the user wrote.
+        raise ValueError(f"The deploy section of {args.file} is not valid: {e}") from e
 
     if deploy_type == DeployType.API:
         api = yaml_config.api.model_copy() if yaml_config and yaml_config.api else APIConfig()
@@ -67,7 +74,7 @@ def _build_deploy_config_from_args(args):
         service_name=getattr(args, 'service_name', None) or 'praisonai-service',
     )
     updates = {"provider": provider}
-    for attr in ('region', 'service_name', 'project_id', 'resource_group', 'subscription_id'):
+    for attr in _CLOUD_TARGET_OVERRIDES:
         value = getattr(args, attr, None)
         if value is not None:
             updates[attr] = value
@@ -87,6 +94,8 @@ class DeployHandler:
         """
         try:
             from praisonai_deploy import Deploy
+            from praisonai_deploy.models import DeployType
+
             if args.type:
                 config = _build_deploy_config_from_args(args)
                 deploy = Deploy(config, args.file)
@@ -95,10 +104,24 @@ class DeployHandler:
                 deploy = Deploy.from_yaml(args.file)
             
             # Execute deployment
-            console.print(f"\n[bold blue]🚀 Starting deployment...[/bold blue]\n")
+            if not args.json:
+                console.print(f"\n[bold blue]🚀 Starting deployment...[/bold blue]\n")
+            if not args.json and deploy.config.type == DeployType.CLOUD:
+                cloud = deploy.config.cloud
+                provider = getattr(cloud.provider, 'value', cloud.provider)
+                scope = ', '.join(f"{label}={value}" for label, value in (
+                    ('project', cloud.project_id), ('resource group', cloud.resource_group),
+                    ('subscription', cloud.subscription_id), ('cluster', cloud.cluster_name),
+                ) if value)
+                target = f"{provider}/{cloud.region}/{cloud.service_name}"
+                if scope:
+                    target = f"{target} ({scope})"
+                console.print(f"Configured target: {escape(target)}")
             
             background = getattr(args, 'background', False)
-            result = deploy.deploy(background=background)
+            progress = redirect_stdout(sys.stderr) if args.json else nullcontext()
+            with progress:
+                result = deploy.deploy(background=background)
             
             if args.json:
                 self._print_json({
@@ -127,7 +150,7 @@ class DeployHandler:
             if getattr(args, 'json', False):
                 self._print_json({"success": False, "error": str(e)})
             else:
-                console.print(f"[bold red]❌ Deployment failed: {e}[/bold red]")
+                console.print(f"[bold red]❌ Deployment failed: {escape(str(e))}[/bold red]")
             sys.exit(1)
     
     def handle_doctor(self, args):
@@ -296,7 +319,7 @@ class DeployHandler:
             if args.json:
                 self._print_json({"valid": False, "error": str(e)})
             else:
-                console.print(f"[bold red]❌ Validation failed: {e}[/bold red]")
+                console.print(f"[bold red]❌ Validation failed: {escape(str(e))}[/bold red]")
             sys.exit(1)
         except Exception as e:
             if args.json:
@@ -637,7 +660,7 @@ def handle_deploy_command(args):
         print("  praisonai deploy validate [--file FILE]")
         print("  praisonai deploy plan [--file FILE]")
         print("  praisonai deploy status [--file FILE]")
-        print("  praisonai deploy destroy [--file FILE] [--yes]")
+        print("  praisonai deploy destroy [--file FILE] [--yes] [--force]")
         print("  praisonai deploy docker [FILE] [--tag TAG]")
         print("  praisonai deploy compose up|down [--file FILE]")
         print("  praisonai deploy create --template NAME [--dir DIR]")
@@ -723,11 +746,14 @@ def handle_deploy_command(args):
     while i < len(sub_args):
         arg = sub_args[i]
         if arg in value_flags:
+            attr = value_flags[arg]
+            if subcommand in ('plan', 'status', 'destroy') and attr in ('type', 'provider', *_CLOUD_TARGET_OVERRIDES):
+                print(f"Error: {subcommand} uses the target from --file and does not accept {arg}")
+                return 1
             if i + 1 >= len(sub_args):
                 print(f"Error: option '{arg}' requires a value")
                 return 1
             value = sub_args[i + 1]
-            attr = value_flags[arg]
             if attr in ('port', 'workers'):
                 setattr(deploy_args, attr, int(value))
             else:

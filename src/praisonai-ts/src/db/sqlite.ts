@@ -193,16 +193,17 @@ export class SQLiteAdapter {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
+    if (limit != null && !(limit > 0)) return [];
     await this.initialize();
     
     if (this.db.prepare) {
       const query = limit
-        ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?'
-        : 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC';
+        ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?'
+        : 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC';
       const stmt = this.db.prepare(query);
       const rows = limit ? stmt.all(sessionId, limit) : stmt.all(sessionId);
       
-      return rows.map((row: any) => ({
+      const messages = rows.map((row: any) => ({
         id: row.id,
         sessionId: row.session_id,
         role: row.role,
@@ -211,6 +212,7 @@ export class SQLiteAdapter {
         createdAt: row.created_at,
         metadata: row.metadata
       }));
+      return limit ? messages.reverse() : messages;
     } else {
       const messages = Array.from(this.db.messages.values())
         .filter((m: any) => m.sessionId === sessionId)

@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from praisonai_bot.bots._config_compose import load_composed_yaml
+from praisonai_bot.bots._config_compose import load_composed_yaml, load_config_to_run
 from praisonai_bot.gateway.port_utils import local_endpoint
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ class ShellReadinessResult:
 def load_channels_mapping(config_path: str) -> dict:
     """Load the ``channels`` mapping from a gateway/bot YAML file."""
 
-    cfg = load_composed_yaml(config_path) or {}
+    cfg = load_config_to_run(config_path) or {}
     return cfg.get("channels") or {}
 
 
@@ -69,8 +69,10 @@ def resolve_env_token(value):
             return result.value or ""
         except Exception:  # pragma: no cover — defensive
             return ""
-    if isinstance(value, str) and value.startswith("${") and value.endswith("}"):
-        return os.environ.get(value[2:-1], "")
+    if isinstance(value, str) and "${" in value:
+        from praisonai_bot.gateway.server import WebSocketGateway
+
+        return WebSocketGateway._substitute_env_vars(value)
     return value
 
 
@@ -112,22 +114,32 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
     apply_probe_ca_bundle()
 
     from praisonai_bot.bots import Bot
+    from praisonai_bot.bots._channel_access import channel_platform, whatsapp_mode
     from praisonaiagents.bots import ProbeResult
 
+    def _resolve_all(value):
+        """``value`` with each nested reference filled in, as ``verify.hmac.secret``."""
+        value = resolve_env_token(value)
+        if isinstance(value, dict):
+            return {k: _resolve_all(v) for k, v in value.items()}
+        return [_resolve_all(v) for v in value] if isinstance(value, list) else value
+
     async def _probe_one(name: str, ch_cfg: dict):
-        platform = ch_cfg.get("platform", name)
+        platform = channel_platform(name, ch_cfg, resolve_env_token)
         token = resolve_env_token(ch_cfg.get("token", ""))
         extras = {
-            k: resolve_env_token(v)
+            k: _resolve_all(v)
             for k, v in ch_cfg.items()
             if k not in ("platform", "token")
         }
+        if platform == "whatsapp":
+            extras["mode"] = whatsapp_mode(extras)
         try:
             bot = Bot(platform, token=token, **extras)
             result = await asyncio.wait_for(bot.probe(), timeout=timeout)
             # As at run time, SLACK_APP_TOKEN applies when the channel sets no app_token.
             app_token = ch_cfg.get("app_token", os.environ.get("SLACK_APP_TOKEN", ""))
-            if str(platform).lower() == "slack" and not resolve_env_token(app_token):
+            if platform == "slack" and not resolve_env_token(app_token):
                 warnings = list((result.details or {}).get("warnings") or [])
                 warnings.append("SLACK_APP_TOKEN missing — Socket Mode will not start")
                 result.details = {**(result.details or {}), "warnings": warnings}
@@ -179,7 +191,7 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
     from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.approval.backends import CallbackBackend
     from praisonaiagents.bots.config import BotConfig
-    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.bots._channel_access import channel_access_kwargs, channel_platform
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
 
     cfg = load_composed_yaml(config_path) or {}
@@ -202,8 +214,7 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
 
     for channel_name in shell_channels:
         ch_cfg = dict(channels[channel_name] or {})
-        ch_cfg.setdefault("platform", channel_name)
-        platform = str(ch_cfg.get("platform") or channel_name).lower()
+        platform = ch_cfg["platform"] = channel_platform(channel_name, ch_cfg, resolve_env_token)
         bot_config = BotConfig(**channel_access_kwargs(ch_cfg))
 
         routing = ch_cfg.get("routing") or cfg.get("routing") or {}
@@ -271,18 +282,20 @@ async def run_turn_test(
     """
     from praisonaiagents import Agent
     from praisonaiagents.bots.config import BotConfig
-    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.bots._channel_access import channel_access_kwargs, channel_platform
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
     from praisonai_bot.bots._session import BotSessionManager
 
-    cfg = load_composed_yaml(config_path) or {}
+    try:
+        cfg = load_config_to_run(config_path) or {}
+    except ValueError as exc:
+        return False, str(exc)
 
     channels = cfg.get("channels") or {}
     if channel_name not in channels:
         return False, f"Channel '{channel_name}' not found in config"
 
     ch_cfg = dict(channels[channel_name] or {})
-    ch_cfg.setdefault("platform", channel_name)
 
     agents_cfg = cfg.get("agents") or {}
     routing = ch_cfg.get("routing") or cfg.get("routing") or {}
@@ -318,7 +331,7 @@ async def run_turn_test(
     agent = Agent(**agent_kwargs)
     bot_config = BotConfig()
     agent = apply_bot_smart_defaults(agent, bot_config)
-    platform = str(ch_cfg.get("platform") or channel_name).lower()
+    platform = channel_platform(channel_name, ch_cfg, resolve_env_token)
     if ch_cfg.get("allow_shell"):
         # The gateway's view of the channel, except that a default group policy does
         # not make this test turn wait for an approval.
@@ -612,14 +625,53 @@ def parse_since_window(since: str) -> float:
     return 600.0
 
 
-def _gateway_auth_headers(host: str, scheme: str = "http") -> Dict[str, str]:
+def gateway_token_from_env() -> str:
+    """``GATEWAY_AUTH_TOKEN`` from the environment, else from ``~/.praisonai/.env``.
+
+    ``praisonai onboard`` and the daemon save the token there, not in every shell.
+    """
+    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+    env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
+        "~/.praisonai/.env"
+    )
+    try:
+        with open(env_path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                s = raw.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                key, _, val = s.partition("=")
+                if key.strip() == "GATEWAY_AUTH_TOKEN":
+                    return val.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_gateway_auth_token(config_path: str) -> str:
+    """The token that the gateway of ``config_path`` expects: its own setting first."""
+    try:
+        gateway_cfg = (load_composed_yaml(config_path) or {}).get("gateway") or {}
+        token = resolve_env_token(gateway_cfg.get("auth_token"))
+    except Exception:
+        token = None
+    if isinstance(token, str) and token.strip() not in ("", "***"):
+        return token.strip()
+    return gateway_token_from_env()
+
+
+def _gateway_auth_headers(
+    host: str, scheme: str = "http", token: Optional[str] = None
+) -> Dict[str, str]:
     """Build auth headers for gateway endpoints that require a token.
 
     The bearer token is only attached when it cannot be exposed to a network
     observer: over loopback, or over HTTPS. Sending it over plaintext HTTP to a
     remote host would leak the credential, so it is deliberately withheld there.
     """
-    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    token = token or gateway_token_from_env()
     if not token:
         return {}
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
@@ -634,6 +686,7 @@ def _http_get_json(
     path: str,
     timeout: float = 5.0,
     auth: bool = False,
+    token: Optional[str] = None,
 ) -> RuntimeProbeResult:
     """Fetch a JSON endpoint from the gateway."""
     import json
@@ -642,7 +695,7 @@ def _http_get_json(
 
     scheme, tls = local_endpoint(host, port)
     url = f"{scheme}://{host}:{port}{path}"
-    headers = _gateway_auth_headers(host, scheme=scheme) if auth else {}
+    headers = _gateway_auth_headers(host, scheme=scheme, token=token) if auth else {}
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, **tls) as resp:
@@ -678,9 +731,11 @@ def check_runtime(
 ) -> RuntimeCheckResult:
     """Probe gateway runtime endpoints: ``/info``, ``/health``, ``/ready``, ``/live``."""
     host, port = resolve_gateway_endpoint(config_path)
-    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True)
-    health = _http_get_json(host, port, "/health", timeout=timeout)
-    ready = _http_get_json(host, port, "/ready", timeout=timeout)
+    # Without the token, /health and /ready keep the channels to themselves.
+    token = resolve_gateway_auth_token(config_path)
+    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True, token=token)
+    health = _http_get_json(host, port, "/health", timeout=timeout, auth=True, token=token)
+    ready = _http_get_json(host, port, "/ready", timeout=timeout, auth=True, token=token)
     live = _http_get_json(host, port, "/live", timeout=timeout)
     ok = info.ok and health.ok and ready.ok and live.ok
     return RuntimeCheckResult(

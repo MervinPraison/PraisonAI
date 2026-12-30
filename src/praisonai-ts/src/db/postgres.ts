@@ -161,14 +161,29 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
     
     // Handle WHERE clause
     const whereMatch = sql.match(/where\s+(\w+)\s*=\s*\$(\d+)/i);
+    let result = rows;
     if (whereMatch && params) {
       const field = whereMatch[1];
       const paramIndex = parseInt(whereMatch[2]) - 1;
       const value = params[paramIndex];
-      return rows.filter(row => row[field] === value);
+      result = rows.filter(row => row[field] === value);
     }
-    
-    return rows;
+
+    // ORDER BY and LIMIT, as a real database would. Equal or missing values
+    // keep insertion order (newest last), so DESC still gives the last rows.
+    const order = sql.match(/order\s+by\s+(\w+)(?:\s+(asc|desc))?/i);
+    if (order) {
+      const dir = order[2]?.toLowerCase() === 'desc' ? -1 : 1;
+      result = result.map((row, i) => ({ row, i })).sort((a, b) => {
+        const [l, r] = [a.row[order[1]], b.row[order[1]]];
+        const c = l === r || l === undefined || r === undefined ? 0 : l < r ? -1 : 1;
+        return (c || a.i - b.i) * dir;
+      }).map(({ row }) => row);
+    }
+    const limit = sql.match(/\blimit\s+(\d+)/i);
+    if (limit) result = result.slice(0, Number(limit[1]));
+
+    return result;
   }
 
   private handleInsert(sql: string, params?: any[]): any[] {
@@ -354,12 +369,17 @@ export class PostgresSessionStorage {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<any[]> {
+    if (limit != null && !(limit > 0)) return [];
     await this.init();
-    let sql = `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`;
-    if (limit) {
-      sql += ` LIMIT ${limit}`;
+    if (!limit) {
+      return this.db.query(
+        `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`, [sessionId]);
     }
-    return this.db.query(sql, [sessionId]);
+    // The last N, back in the order they were said, as the other adapters give.
+    const rows = await this.db.query(
+      `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT ${Math.trunc(limit)}`,
+      [sessionId]);
+    return rows.reverse();
   }
 }
 

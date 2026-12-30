@@ -161,12 +161,12 @@ serde = { version = "1", features = ["derive"] }  # Serialization
 serde_json = { version = "1", features = ["float_roundtrip"] }  # JSON, floats as in Python
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
-anyhow = "1"                                       # Error context
+anyhow = "1"                                       # Error context (command line only)
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
 reqwest = { version = "0.12", default-features = false, features = [
-    "json", "stream", "multipart", "charset", "http2", "macos-system-configuration",
+    "json", "stream", "multipart", "http2", "macos-system-configuration",
     "rustls-tls-native-roots", "rustls-tls-webpki-roots",
 ] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
 ```
@@ -188,6 +188,9 @@ impl Agent {
     pub async fn run(&self, task: &str) -> Result<String>;          // same as chat
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput>; // plus finish reason, usage, tool calls
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream; // the same, as it happens
+    // The same with images, which go with every model call of the run; the history keeps the text only.
+    pub async fn execute_with_images(&self, prompt: &str, images: impl IntoIterator<Item = ImageInput>) -> Result<RunOutput>;
+    pub fn execute_stream_with_images(&self, prompt: &str, images: impl IntoIterator<Item = ImageInput>) -> AgentEventStream;
     // The answer as a `T`, checked against a JSON schema.
     pub async fn execute_structured<T>(&self, prompt: &str, schema: &OutputSchema) -> Result<(T, RunOutput)>;
 
@@ -373,6 +376,7 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub reasoning_content: Option<String>,
+    pub images: Vec<ImageInput>,           // of a user message only
 }
 ```
 
@@ -509,9 +513,17 @@ praisonai-rust --model gpt-6-luna "Explain quantum computing"
 # Only JSON that matches a schema on stdout, or exit code 1
 praisonai-rust --output-schema city.json "The largest city of Japan"
 
+# With a picture
+praisonai-rust --image photo.jpg "What is this?"
+
+# Settings of the model
+praisonai-rust --reasoning-effort low --max-tokens 500 "Explain quantum computing"
+
 # Jobs server
 praisonai-rust jobs --help
 ```
+
+Without `--model`, the model comes from `[defaults]` in the PraisonAI config file (`~/.praisonai/config.toml`), else it is `gpt-6-luna`. Only the command line reads that file; the library does not.
 
 Answers go to stdout; prompts, logs, warnings and errors go to stderr. `println!` and `eprintln!` panic on a closed pipe, so use `output.rs`. Exit codes: 0 success, 1 failure, 2 wrong usage, 130 after Ctrl-C.
 
@@ -742,7 +754,7 @@ praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
 praisonai/examples/openai_responses_check.rs  # Before a release: the Responses API (needs OPENAI_API_KEY)
 ```
 
-CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy -- -D warnings` for `praisonai-cli` and `praisonai-derive`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `praisonai` still has Clippy warnings, so check there that you add none. CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
+CI runs `cargo test --workspace --locked` on Linux, macOS and Windows, and `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `--locked` fails when `Cargo.lock` does not fit the `Cargo.toml` files, so commit it after a change of the dependencies. Once a week the tests also run with the newest versions (`praisonai-rust-newest.yml`). CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
 
 ### 10.3 Example Test
 
@@ -804,7 +816,7 @@ cargo publish --workspace --exclude praisonai-derive
 
 ### 11.3 Version Bumping
 
-The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them, and in the README. `praisonai` asks for exactly its own version of `praisonai-derive` (`=`). `CHANGELOG.md` names what users have to change.
+The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them, and in the README. Then run `cargo update --workspace`, which writes the new version into `Cargo.lock`, and commit that file too. `praisonai` asks for exactly its own version of `praisonai-derive` (`=`). `CHANGELOG.md` names what users have to change.
 
 Code generated by `#[tool]` calls into `praisonai::tools::macro_support`. If that interface changes, bump the minor version (while below 1.0). The exact requirement keeps the pair together, also in patch releases, so always publish both crates.
 
@@ -827,6 +839,8 @@ Every feature implemented must have a corresponding CLI representation:
 | Run workflow | `team.start(task)` | `praisonai-rust run workflow.yaml` |
 | Single prompt | `agent.execute_stream(prompt)` | `praisonai-rust "prompt"` |
 | Structured output | `.output_schema(schema)` | `praisonai-rust --output-schema file.json "prompt"` |
+| Images | `agent.execute_with_images(prompt, images)` | `praisonai-rust --image photo.jpg "prompt"` |
+| Model settings | `LlmConfig` | `--model`, `--reasoning-effort`, `--max-tokens`, `--http2`, or the config file |
 | Jobs | `JobsClient` | `praisonai-rust jobs` |
 
 ---
@@ -983,7 +997,7 @@ What works is in the module table in section 3.1. Known gaps:
 |---------|-------|
 | Long-term memory | No backend. `build` refuses `with_long_term()` |
 | Structured output | JSON schemas of the keywords listed at `OutputSchema`; none are derived from Rust types |
-| Image input in messages | Not implemented; `VisionAgent` has its own calls |
+| Image input in messages | No `detail` setting, and a mixed order of texts and images is not kept: the text goes first. `VisionAgent` has its own calls, with `detail` |
 | Video, deep research, realtime voice, running code | `Error::Unsupported` |
 | Bots, gateway, sandbox | Traits only |
 | CLI tools | None; `tools` in a workflow file is an error |
@@ -1008,7 +1022,7 @@ What works is in the module table in section 3.1. Known gaps:
 | `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |
 | `RUST_LOG` | CLI log filter; logs go to stderr | `warn`, or debug for this project with `-v` |
 
-The model is set in code or with the CLI `--model` flag.
+The model is set in code. The CLI takes it from the agent in the workflow file, from `--model`, or from `[defaults]` in the PraisonAI config file, in this order. A `base_url` there comes before `OPENAI_BASE_URL` and is for every model, those of `--model` included. Only the CLI reads that file for models.
 
 ---
 

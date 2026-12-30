@@ -26,8 +26,11 @@ from importlib import util
 
 logger = logging.getLogger(__name__)
 
-def _check_exa_available() -> tuple[bool, Optional[str]]:
+def _check_exa_available(api_key: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Check if Exa is available and API key is set.
+    
+    Args:
+        api_key: A key given directly; when empty, EXA_API_KEY must be set.
     
     Returns:
         Tuple of (is_available, error_message)
@@ -37,7 +40,7 @@ def _check_exa_available() -> tuple[bool, Optional[str]]:
         return False, "exa_py package is not installed. Install it with: pip install exa_py"
     
     # Check if API key is set
-    if not os.environ.get("EXA_API_KEY"):
+    if not (api_key or os.environ.get("EXA_API_KEY")):
         return False, "EXA_API_KEY environment variable is not set. Please set it to use Exa tools."
     
     return True, None
@@ -86,8 +89,11 @@ class ExaTools:
     
     def _get_client(self):
         """Get or create Exa client."""
+        from .web_search import _check_provider_egress
+
+        _check_provider_egress("exa")
         if self._client is None:
-            is_available, error = _check_exa_available()
+            is_available, error = _check_exa_available(self.api_key)
             if not is_available:
                 raise ImportError(error)
             
@@ -555,9 +561,10 @@ async def exa_search_async(
         Dict with search results
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_search(query, num_results, type, category)
+        keep_egress_policy(lambda: exa_search(query, num_results, type, category))
     )
 
 async def exa_search_contents_async(
@@ -578,9 +585,10 @@ async def exa_search_contents_async(
         Dict with results containing content
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_search_contents(query, text, highlights, num_results)
+        keep_egress_policy(lambda: exa_search_contents(query, text, highlights, num_results))
     )
 
 async def exa_answer_async(
@@ -597,9 +605,10 @@ async def exa_answer_async(
         Dict with answer and citations
     """
     import asyncio
+    from .url_safety import keep_egress_policy
     return await asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: exa_answer(query, text)
+        keep_egress_policy(lambda: exa_answer(query, text))
     )
 
 # Alias for simple usage

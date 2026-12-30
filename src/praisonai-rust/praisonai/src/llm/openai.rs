@@ -225,6 +225,12 @@ pub(super) fn never_reasons(model: &str) -> bool {
     Family::of(model).never_reasons
 }
 
+/// Claude 4.7 and later refuse a temperature, also behind a gateway. No other
+/// vendor uses the name, so it counts wherever a gateway puts it.
+pub(super) fn is_claude(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
 /// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
 /// Reasoning models take one only with the effort "none", which GPT-5.1 and later
 /// know. `gpt-6-luna` gets it by itself for a temperature, unless an effort is set.
@@ -259,8 +265,9 @@ pub(super) fn effort_and_temperature(
     let custom = config.has_custom_temperature();
     let effort = config.reasoning_effort.as_deref();
     let effort = effort.or((family.is_luna && (must_not_reason || custom)).then_some("none"));
-    // The default temperature is only for models that do not reason.
-    let sends_temperature = takes_temperature(config) && (custom || !family.is_reasoning);
+    // The default temperature is only for models that do not reason, and not for Claude.
+    let takes_default = !family.is_reasoning && !is_claude(&config.model);
+    let sends_temperature = takes_temperature(config) && (custom || takes_default);
     (effort, sends_temperature.then_some(config.temperature))
 }
 
@@ -1067,6 +1074,21 @@ mod tests {
         assert_eq!(body["reasoning_effort"], "none");
         assert!(body.get("temperature").is_none());
         assert!(body.get("tools").is_some());
+    }
+
+    #[test]
+    fn claude_behind_a_gateway_gets_only_a_chosen_temperature() {
+        for model in [
+            "anthropic/claude-opus-5-6",
+            "bedrock/us.anthropic.claude-sonnet-5-6",
+            "Claude-Haiku-5-5",
+        ] {
+            let body = |config| OpenAiProvider::new(config).build_request_body(&[], None);
+            let usual = body(LlmConfig::new(model));
+            assert!(usual.get("temperature").is_none(), "{usual}");
+            let chosen = body(LlmConfig::new(model).temperature(0.5));
+            assert_eq!(chosen["temperature"], 0.5, "{chosen}");
+        }
     }
 
     #[test]

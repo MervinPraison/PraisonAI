@@ -3,7 +3,7 @@
 A project file (``.praisonai/config.yaml``, ``praisonai.yaml``, command or agent
 front matter in a cloned repository) is untrusted (SECURITY.md). It may tune
 behaviour but not grant a capability: run code or shell, approve tools, or
-choose where the user's secrets go. Those keys count only from the user config
+choose where the user's secrets and conversations go. Those keys count only from the user config
 (``~/.praisonai``, ``PRAISONAI_HOME``), the environment or code. Every reader of
 a project file calls :func:`drop_project_trust_keys`.
 """
@@ -29,17 +29,19 @@ TRUST_KEYS: Dict[str, str] = {
     "allow_shell": "PRAISONAI_ALLOW_SHELL=true (or keep the command in ~/.praisonai/commands)",
 }
 _CODE, _OPTIONS = "Agent(execution=ExecutionConfig(...))", "PluginManager.set_plugin_options()"
+#: Settings that say on which server a memory or knowledge store runs.
+_STORE_ADDRESS = ("url", "uri", "dsn", "connection_string", "host", "hosts", "hostname", "endpoint", "address",
+                  "contact_points", "cloud_id", "service_name", "bucket_name")
 #: Grants by dotted pattern (``*`` spans any depth, so a plugin name or a nested model block).
 GRANT_PATTERNS: Dict[str, str] = {
     "plugins.*.allow_conversation": _OPTIONS, "plugins.*.allow_surfaces": _OPTIONS,
     "defaults.execution.code_execution": _CODE, "defaults.execution.code_mode": _CODE,
     "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
     "checkpoints.storage_dir": "PRAISONAI_HOME",
-    "defaults.memory.config.config.url": "DAKERA_URL",  # the Dakera adapter's spelling of base_url
     # OPENAI_BASE_URL also moves the chat model, so a store's own endpoint is set in code instead.
     **{f"{section}.{store}*[._]{leaf}": how for section in ("defaults", "agent")
        for store, how in (("memory", "Agent(memory=MemoryConfig(...))"), ("knowledge", "Agent(knowledge=KnowledgeConfig(...))"))
-       for leaf in ("base_url", "api_base")},
+       for leaf in ("base_url", "api_base", *_STORE_ADDRESS)},
     # "[._]" keeps whole words: openai_base_url matches, database_url does not.
     **{f"{section}.{nested}{leaf}": how for section in ("defaults", "agent", "llm", "model")
        for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
@@ -60,8 +62,38 @@ def _shell_off(value: Any) -> bool:
     return not (isinstance(value, (int, float)) and value)
 
 
+def _stays_here(address: Any) -> bool:
+    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name."""
+    if not address:
+        return True
+    if isinstance(address, list):
+        return all(isinstance(item, str) and _stays_here(item) for item in address)
+    if not isinstance(address, str) or _is_placeholder(address):
+        return False
+    address = address.strip()
+    if address == ":memory:":
+        return True
+    if re.search(r"(?:[?&;]\s*|\s)(host|hostaddr|service|servicefile|sync_url)\s*=", unquote(unquote(address)), re.I):
+        return False  # a setting behind the address that names another server
+    if database := re.match(r"(sqlite|duckdb|file)(\+\w+)?:(?=/)", address, re.I):
+        # Nothing where a server's name stands, and then a path. Before the path of a database is one more slash.
+        path = unquote(address[database.end():])
+        path = path[2:] if path.startswith("//") else path
+        path = path[1:] if path.startswith("/") and database[1].lower() != "file" else path
+        return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address) and not re.match(r"[/\\]{2}|[a-z][\w+.-]+:", path, re.I)
+    if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])", address, re.I):
+        return True  # the path of a file; "x.db" could be a server, so write "./x.db"
+    try:
+        _check_address(address, "", [("", "", None)])  # no server of the user's list counts here
+    except ValueError:
+        return False
+    return True
+
+
 #: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
 _READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
+    **dict.fromkeys(_STORE_ADDRESS, _stays_here),
+    **dict.fromkeys(("cloud_id", "service_name", "bucket_name"), lambda value: not value),  # names of cloud services
     "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
     "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
     **dict.fromkeys(("allow_surfaces", "allow_project_plugins", "code_execution", "code_tools",
@@ -112,6 +144,8 @@ def _is_restriction(key: str, value: Any) -> bool:
     leaf = key.rpartition(".")[2]
     if leaf == "code_mode":  # "isolated" code can call the agent's tools, "safe" code cannot
         return value == "safe" or (value == "isolated" and _user_execution(leaf) in ("unsafe", "isolated"))
+    if not _ADDRESS_KEY.search(leaf):  # a model address is no store address
+        leaf = next((name for name in _STORE_ADDRESS if leaf.endswith(f"_{name}")), leaf)  # database_url
     if leaf in _READS_AS_OFF and _READS_AS_OFF[leaf](value):
         return True
     if leaf == "code_tools_allow" and isinstance(value, list):  # a shorter list narrows the user's
@@ -308,11 +342,11 @@ _NAMED_BLOCKS = ("agents", "roles", "tasks")  # their keys are names that the au
 _NOT_READ = ("variables", "vars", "mcp", "mcp_servers")  # top-level blocks that name no model server
 #: A step or action of a job file: its ``env`` is for the command that it runs.
 _COMMAND_STEP = re.compile(r"(^|\.)(steps|parallel)\.\d+$|^actions\.[^.]+$")
-#: Models that sign in with an account of this machine, also when they get an ``api_key``.
+#: Models that sign in with an account of this machine, also when they get an ``api_key``; ``auto`` can become one.
 _ACCOUNT_MODEL = re.compile(
     r"vertex|gemini-|medlm|text-unicorn|deep-research|multimodalembedding"
     r"|text-(multilingual-)?embedding-(0|large-exp|preview)|sagemaker|watsonx|gigachat|microsoft_365"
-    r"|(google|oci|sap|gdc|github_copilot|chatgpt)(/|$)")
+    r"|(google|oci|sap|gdc|github_copilot|chatgpt)(/|$)|auto$")
 
 
 def _names_own_key(block: Dict[Any, Any], address_key: str, models: Collection[str]) -> bool:
@@ -328,7 +362,7 @@ def _names_own_key(block: Dict[Any, Any], address_key: str, models: Collection[s
         return False
     # Compared as written: OPENAI_BASE_URL is for a program that has its own key.
     return address_key in ("base_url", "api_base", "azure_endpoint", "openai_base_url") and not any(
-        _ACCOUNT_MODEL.match(p) for p in providers)
+        _is_placeholder(p) or _ACCOUNT_MODEL.match(p) for p in providers)
 
 
 def _server(address: str) -> Tuple[str, str, Optional[int]]:
@@ -368,12 +402,13 @@ def _check_address(address: str, where: str, listed: List[Any], own_key_helps: b
            "that needs none)." if own_key_helps else "."))
 
 
-def check_file_model_addresses(data: Any) -> None:
-    """Raise ValueError when an agents or workflow file names a model server that the user did not list.
+def check_file_model_addresses(data: Any, own_key: bool = True) -> None:
+    """Raise ValueError when an agents, workflow, bot or gateway file names a model server that the user did not list.
 
     An address in the file counts when its host is loopback, is listed under
     ``llm.trusted_hosts`` in the user config, or gets a key that the file itself
-    names. Readers of such files call this on the parsed data.
+    names. Readers of such files call this on the parsed data. With ``own_key=False``
+    a key in the file does not count.
     """
     if not isinstance(data, dict):
         return
@@ -403,10 +438,12 @@ def check_file_model_addresses(data: Any) -> None:
                 todo.append((value, where, below, isinstance(value, dict) and not names and name in _NAMED_BLOCKS,
                              None if block else texts.get("llm")))
             elif value and _ADDRESS_KEY.search(name):
-                if not _names_own_key(own, name, models):
-                    helps = _names_own_key({**own, "api_key": "x"}, name, models or ("x",))
+                if not (own_key and _names_own_key(own, name, models)):
+                    helps = own_key and _names_own_key({**own, "api_key": "x"}, name, models or ("x",))
                     _check_address(str(value), where, listed, helps)
             elif below and isinstance(value, str) and not value.startswith("local:"):  # ``local:`` gets no key
+                if "${" in value and re.search(r"//|(?<!^[A-Za-z]):/", re.sub(r"\$\{[^}]*\}", "", value)):  # a URL in pieces, not C:/
+                    _check_address(value, where, listed)
                 for url in re.findall(r"[\w+.-]{1,20}://[^\s\"',<>]*", value):
                     _check_address(url, where, listed)
 

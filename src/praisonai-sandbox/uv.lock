@@ -1679,7 +1679,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-sandbox"
-version = "0.3.15"
+version = "0.3.16"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1730,7 +1730,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.4.2" },
     { name = "daytona-sdk", marker = "extra == 'daytona'", specifier = ">=0.1.0" },
     { name = "docker", marker = "extra == 'docker'", specifier = ">=7.0.0" },
-    { name = "e2b-code-interpreter", marker = "extra == 'e2b'", specifier = ">=1.0.0" },
+    { name = "e2b-code-interpreter", marker = "extra == 'e2b'", specifier = ">=2.0.0" },
     { name = "modal", marker = "extra == 'modal'", specifier = ">=0.64.0" },
     { name = "novita-sandbox", marker = "extra == 'novita'", specifier = ">=2.0.0" },
     { name = "praisonai-sandbox", extras = ["docker", "e2b", "sandlock", "ssh", "modal", "daytona", "novita", "tenki", "flyio"], marker = "extra == 'all'" },
@@ -1744,7 +1744,7 @@ provides-extras = ["docker", "e2b", "sandlock", "ssh", "tenki", "flyio", "modal"
 
 [[package]]
 name = "praisonaiagents"
-version = "1.12.0"
+version = "1.13.0"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },

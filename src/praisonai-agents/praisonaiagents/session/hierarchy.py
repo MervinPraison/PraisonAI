@@ -24,6 +24,7 @@ from .store import (
     DefaultSessionStore,
     FileLock,
     _LRUSessionCache,
+    _session_file_exists,
 )
 
 logger = get_logger(__name__)
@@ -170,6 +171,8 @@ class ExtendedSessionData(SessionData):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ExtendedSessionData":
         base = SessionData.from_dict(data)
+        own = {descriptor.name for descriptor in fields(cls)} | {"snapshot_storage"}
+        base._extra = {key: value for key, value in base._extra.items() if key not in own}
         snapshots = []
         for raw in data.get("snapshots", []):
             if "transcript_refs" in raw:
@@ -234,6 +237,8 @@ class ExtendedSessionData(SessionData):
     @classmethod
     def from_session_data(cls, session: SessionData) -> "ExtendedSessionData":
         """Convert a basic SessionData to ExtendedSessionData."""
+        if session._extra:  # may hold the fields of a hierarchical session
+            return cls.from_dict(session.to_dict())
         return cls(
             **{descriptor.name: getattr(session, descriptor.name) for descriptor in fields(SessionData)},
         )
@@ -299,7 +304,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
           ``IOError`` (an alias of ``OSError``) and returned an empty session,
           silently bypassing the base-class read-error safeguard.
         """
-        if not os.path.exists(filepath):
+        if not _session_file_exists(filepath):
             return ExtendedSessionData(session_id=session_id)
         try:
             with open(filepath, "rb") as f:
@@ -359,7 +364,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
         touch: bool = True,
     ) -> bool:
         """Locked read-modify-write preserving extended session fields."""
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            logger.error("Failed to %s %s: could not migrate existing session", error_label, session_id)
+            return False
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
@@ -500,7 +509,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
         self, session: ExtendedSessionData, *, apply_retention: bool = True
     ) -> bool:
         """Save extended session to disk."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Match the inherited retention policy, including non-destructive
@@ -657,7 +670,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
             forked_from_message_id=fork_msg_id,
             title=forked_title,
             agent_name=parent.agent_name,
-            metadata=copy.deepcopy(parent.metadata),
+            # The parent keeps what it spent; the fork counts its own turns.
+            metadata={
+                key: copy.deepcopy(value) for key, value in parent.metadata.items()
+                if key not in ("total_tokens", "token_count", "cost", "usage", "tool_stats")
+            },
         )
         
         # Persist the fork first so the parent never lists a child that was

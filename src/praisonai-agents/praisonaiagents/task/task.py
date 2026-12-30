@@ -150,6 +150,7 @@ class Task:
         # Failure handling policy configuration
         fail_on_callback_error: bool = False,
         fail_on_memory_error: bool = False,
+        max_retry_delay: float = 300,  # Longest wait in seconds between two retries in an AgentTeam
     ):
         # Add check if memory config is provided
         if memory is not None or (config and config.get('memory_config')):
@@ -270,6 +271,7 @@ class Task:
         # ============================================================
         self.skip_on_failure = skip_on_failure
         self.retry_delay = retry_delay
+        self.max_retry_delay = max_retry_delay
 
         # ============================================================
         # NEW PARAMS FROM WORKFLOWSTEP (Phase 4 Consolidation)
@@ -779,11 +781,21 @@ class Task:
                         # For standard model strings
                         llm_model = self.agent.llm
 
-                metrics = self.memory.calculate_quality_metrics(
-                    task_output.raw,
-                    self.expected_output,
-                    llm=llm_model
-                )
+                from ..memory.memory import Memory
+
+                calculate_quality = self.memory.calculate_quality_metrics
+                # The built-in evaluator makes a synchronous LLM request and
+                # does not access a memory adapter. Keep custom evaluators and
+                # adapter operations on the caller's thread.
+                if (
+                    type(self.memory) is Memory
+                    and getattr(calculate_quality, "__func__", None) is Memory.calculate_quality_metrics
+                ):
+                    metrics = await asyncio.to_thread(
+                        calculate_quality, task_output.raw, self.expected_output, llm=llm_model
+                    )
+                else:
+                    metrics = calculate_quality(task_output.raw, self.expected_output, llm=llm_model)
                 logger.info(f"Task {self.id}: Quality metrics calculated: {metrics}")
 
                 quality_score = metrics.get("accuracy", 0.0)
@@ -930,10 +942,12 @@ Context:
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure. This mirrors how Task.callback already detects
             # and awaits coroutine callbacks.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                result = self._run_async_guardrail(task_output)
-            else:
-                result = self._guardrail_fn(task_output)
+            from ..llm._model_middleware import count_helpers
+            with count_helpers(getattr(self.agent, "_count_helper_reply", None)):
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    result = self._run_async_guardrail(task_output)
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Check if result is already a GuardrailResult
             if isinstance(result, GuardrailResult):

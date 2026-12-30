@@ -2,12 +2,14 @@
 
 import ast
 import json
+import sys
 from argparse import Namespace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from rich import get_console
 from rich.console import Console
 
 SRC = Path(__file__).resolve().parents[4]
@@ -119,6 +121,7 @@ def test_metrics_json_is_plain_text(monkeypatch, capsys, failure):
     from praisonai.cli.main import PraisonAI
 
     agent = Mock()
+    agent.run.return_value = "done"
     agent.start.return_value = "done"
     monkeypatch.setattr(praisonaiagents, "Agent", Mock(return_value=agent))
     model = "provider/model[variant]"
@@ -145,3 +148,39 @@ def test_metrics_json_is_plain_text(monkeypatch, capsys, failure):
         "model": "unknown" if failure else model,
         "request_count": 0 if failure else 1,
     }
+
+
+@pytest.mark.parametrize("output_mode", ["json", "jsonl"])
+def test_legacy_cli_machine_output_preserves_literal_answer_and_save(
+    monkeypatch, capsys, tmp_path, output_mode,
+):
+    import praisonaiagents
+    from praisonai.cli.main import PraisonAI
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(get_console(), "width", 30)
+    monkeypatch.setattr(sys, "argv", [
+        "praisonai", "-p", "describe", "--output", output_mode, "--save", "--no-rules", "--no-tools",
+    ])
+    monkeypatch.setattr(PraisonAI, "read_stdin_if_available", lambda self: None)
+    monkeypatch.setattr("praisonaiagents.main.register_display_callback", Mock())
+    answer = "literal [green]tags[/green] " + "long result " * 8
+    agent = Mock()
+    agent.start.return_value = answer
+    monkeypatch.setattr(praisonaiagents, "Agent", Mock(return_value=agent))
+
+    assert PraisonAI().run() == answer
+
+    captured = capsys.readouterr()
+    if output_mode == "json":
+        assert json.loads(captured.out)["result"] == answer
+        assert "Output saved to:" in captured.err
+    else:
+        assert captured.out == answer + "\n"
+        events = [json.loads(line) for line in captured.err.splitlines() if line.startswith("{")]
+        assert [event["type"] for event in events] == ["init", "result"]
+        assert "Output saved to:" not in captured.err
+    saved, = (tmp_path / "output" / "prompts").glob("*.md")
+    assert f"# Output\n\n{answer}\n" in saved.read_text()

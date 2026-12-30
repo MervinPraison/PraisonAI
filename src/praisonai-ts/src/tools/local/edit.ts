@@ -1,7 +1,8 @@
 /** Changing text files for the coding tools: finding the text to replace, and patches over several files. */
 import * as fs from 'fs';
 import * as path from 'path';
-import { encode, type TextFile, type Workspace } from './workspace';
+import type { FolderOnPlace } from './on-place';
+import { decode, encode, type TextFile, type Workspace } from './workspace';
 
 type Span = [start: number, end: number];
 
@@ -117,39 +118,39 @@ function parseHunks(body: string[], where: string): Array<[string, string]> {
   });
 }
 
-/**
- * Work out every file of the patch first, then write them all. When one cannot
- * be written, those already written are put back.
- */
-export function applyPatch(workspace: Workspace, patch: string, force: boolean): string {
+/** What a patch needs to know of the files before it. It throws for a file that changed since the model read it. */
+interface PatchedFolder {
+  resolve(given: string): string;
+  read(target: string): TextFile;
+  exists(target: string): boolean;
+  /** Before a file is deleted: throws when it is none. */
+  mayDelete(target: string, given: string): void;
+}
+
+/** Every file as the patch leaves it, null for one that is gone, and what to tell the model. */
+function planPatch(operations: Operation[], folder: PatchedFolder): { files: Map<string, TextFile | null>; report: string } {
   const files = new Map<string, TextFile | null>(); // null: does not exist (any more)
   const report: string[] = [];
   const load = (given: string): [string, TextFile] => {
-    const target = workspace.resolve(given);
-    let file = files.get(target);
+    const target = folder.resolve(given);
+    const file = files.get(target);
     if (file === null) throw new Error(`File not found: ${given}`);
-    if (!file) {
-      file = workspace.read(target);
-      if (!force) workspace.assertUnchanged(target, file.text);
-    }
-    return [target, file];
+    return [target, file ?? folder.read(target)];
   };
   const vacant = (given: string): string => {
-    const target = workspace.resolve(given);
-    if (files.has(target) ? files.get(target) !== null : fs.existsSync(target)) throw new Error(`${given} already exists`);
+    const target = folder.resolve(given);
+    if (files.has(target) ? files.get(target) !== null : folder.exists(target)) throw new Error(`${given} already exists`);
     return target;
   };
 
-  for (const operation of parsePatch(patch)) {
+  for (const operation of operations) {
     if (operation.op === 'add') {
       files.set(vacant(operation.path), { text: operation.content, bom: false, crlf: false });
       report.push(`Added ${operation.path}`);
     } else if (operation.op === 'delete') {
-      const target = workspace.resolve(operation.path);
-      if (files.get(target) === null || (!files.has(target) && !fs.statSync(target, { throwIfNoEntry: false })?.isFile())) {
-        throw new Error(`File not found: ${operation.path}`);
-      }
-      if (!force && !files.has(target)) workspace.assertUnchangedOnDisk(target);
+      const target = folder.resolve(operation.path);
+      if (files.get(target) === null) throw new Error(`File not found: ${operation.path}`);
+      if (!files.has(target)) folder.mayDelete(target, operation.path);
       files.set(target, null);
       report.push(`Deleted ${operation.path}`);
     } else {
@@ -171,7 +172,27 @@ export function applyPatch(workspace: Workspace, patch: string, force: boolean):
       if (text !== file.text) report.push(shortDiff(file.text, text));
     }
   }
+  return { files, report: report.join('\n') };
+}
 
+/**
+ * Work out every file of the patch first, then write them all. When one cannot
+ * be written, those already written are put back.
+ */
+export function applyPatch(workspace: Workspace, patch: string, force: boolean): string {
+  const { files, report } = planPatch(parsePatch(patch), {
+    resolve: (given) => workspace.resolve(given),
+    read: (target) => {
+      const file = workspace.read(target);
+      if (!force) workspace.assertUnchanged(target, file.text);
+      return file;
+    },
+    exists: (target) => fs.existsSync(target),
+    mayDelete: (target, given) => {
+      if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) throw new Error(`File not found: ${given}`);
+      if (!force) workspace.assertUnchangedOnDisk(target);
+    },
+  });
   const undo: Array<() => void> = [];
   try {
     for (const [target, file] of files) {
@@ -196,5 +217,60 @@ export function applyPatch(workspace: Workspace, patch: string, force: boolean):
     if (file) workspace.remember(target, file.text);
     else workspace.forget(target);
   }
-  return report.join('\n');
+  return report;
+}
+
+/** The same in the place of `toolsRunOn`. */
+export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, force: boolean): Promise<string> {
+  const operations = parsePatch(patch);
+  const given = new Map<string, string>();
+  const before = new Map<string, Awaited<ReturnType<FolderOnPlace['look']>>>();
+  for (const name of operations.flatMap((operation) => ('to' in operation && operation.to ? [operation.path, operation.to] : [operation.path]))) {
+    if (given.has(name)) continue;
+    const there = await place.look(name);
+    given.set(name, there.path);
+    before.set(there.path, there);
+  }
+  const { files, report } = planPatch(operations, {
+    resolve: (name) => given.get(name)!,
+    read: (target) => {
+      const there = before.get(target)!;
+      if (!there.bytes) throw there.problem ?? new Error(there.exists ? `${there.name} is a folder, not a file` : `File not found: ${there.name}.`);
+      const file = decode(there.bytes);
+      if (!file) throw new Error(`${there.name} is not a UTF-8 text file`);
+      if (!force) place.assertUnchanged(there, file.text);
+      return file;
+    },
+    exists: (target) => before.get(target)!.exists,
+    mayDelete: (target, name) => {
+      const there = before.get(target)!;
+      if (there.is !== 'file') throw new Error(`File not found: ${name}`);
+      if (!force) place.assertUnchanged(there, there.bytes);
+    },
+  });
+  const undo: Array<() => Promise<unknown>> = [];
+  const deleted: Array<ReturnType<FolderOnPlace['aside']>> = [];
+  try {
+    for (const [target, file] of files) {
+      const { bytes, exists } = before.get(target)!;
+      // Without its bytes, a file could not be written back.
+      if (exists && !(file && bytes)) {
+        const aside = place.aside(target);
+        undo.push(aside.back);
+        await (file ? aside.copy() : aside.take());
+        deleted.push(aside);
+      }
+      if (file) {
+        if (bytes) undo.push(() => place.regardless().write(target, bytes));
+        else if (!exists) undo.push(() => place.regardless().remove(target, { force: true }));
+        await place.write(target, file);
+      }
+    }
+  } catch (error) {
+    for (const restore of undo.reverse()) await restore().catch(() => undefined); // the other files can still be put back
+    throw new Error(`No file was changed: ${(error as Error).message}`);
+  }
+  for (const { drop } of deleted) await drop();
+  for (const [target, file] of files) if (file) place.remember(before.get(target)!, file.text);
+  return report;
 }

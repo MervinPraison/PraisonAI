@@ -153,8 +153,9 @@ impl PluginsEnabled {
 
 /// Defaults configuration for Agent parameters
 ///
-/// Loaded and checked, but not applied: agents do not read it. Pass what you need
-/// to [`AgentBuilder`](crate::AgentBuilder).
+/// The command `praisonai-rust` follows `model`, `base_url` and `api_key`. The
+/// library only loads and checks this section: agents do not read it. Pass what
+/// you need to [`AgentBuilder`](crate::AgentBuilder).
 ///
 /// `Debug` output hides what looks secret, at any depth; serialized output
 /// contains it.

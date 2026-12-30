@@ -76,33 +76,40 @@ def _approve(
     action: str,
     tool_name: Optional[str] = None,
     arguments: Optional[Dict[str, Any]] = None,
-) -> bool:
+) -> Optional[Dict[str, Any]]:
+    """The arguments to act with, as the approver left or changed them; ``None`` if denied."""
+    arguments = dict(arguments) if arguments is not None else {"action": action}
     with _approval_lock:
         callback = _approval_callback
     if callback is not None:
         try:
-            return bool(callback(action))
+            return arguments if callback(action) else None
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Computer Use approval callback errored: %s", exc)
-            return False
+            return None
 
     try:
         from ..approval import get_approval_registry
+        from ..approval.utils import approved_arguments, match_name
 
         registry = get_approval_registry()
         if registry._configured_backend(None) is None:
-            return False
+            return None
         decision = registry.approve_sync(
             agent_name=None,
             tool_name=tool_name or "computer_control",
-            arguments=dict(arguments) if arguments is not None else {"action": action},
+            arguments=arguments,
             force=True,
             interactive=False,
         )
-        return decision.approved is True
+        if decision.approved is not True:
+            return None
+        names = {match_name(name): name for name in arguments}  # an edit may say ``Button`` or ``button=``
+        return {names.get(match_name(name), name): value
+                for name, value in approved_arguments(decision, arguments, tool_name).items()}
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Computer Use approval registry check errored: %s", exc)
-        return False
+        return None
 
 
 # ── lazy backend ─────────────────────────────────────────────────────────────
@@ -146,8 +153,15 @@ def computer_screenshot(path: str = "", return_image: bool = False) -> Union[str
         except ValueError as exc:
             return f"Action denied: {exc}"
         action = f"screenshot_save({path!r})"
-        if not _approve(action, tool_name="computer_screenshot", arguments={"path": path}):
+        args = _approve(action, tool_name="computer_screenshot", arguments={"path": path})
+        if args is None:
             return f"Action denied: {action}"
+        if args.get("path") != path:
+            path = args.get("path")  # without one, nothing is saved
+            try:
+                path = resolve_inside(None, path) if path else ""
+            except (TypeError, ValueError) as exc:
+                return f"Action denied: {exc}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
@@ -195,12 +209,14 @@ def computer_move(x: int, y: int) -> str:
         y: Target Y coordinate in pixels.
     """
     action = f"move({x}, {y})"
-    if not _approve(action, tool_name="computer_move", arguments={"x": x, "y": y}):
+    args = _approve(action, tool_name="computer_move", arguments={"x": x, "y": y})
+    if args is None:
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
     try:
+        x, y = args["x"], args["y"]
         backend.moveTo(x, y)
         return f"Moved to ({x}, {y})"
     except Exception as exc:
@@ -216,16 +232,18 @@ def computer_click(x: int, y: int, button: str = "left") -> str:
         button: Mouse button — ``"left"``, ``"right"`` or ``"middle"``.
     """
     action = f"click({x}, {y}, {button})"
-    if not _approve(
+    args = _approve(
         action,
         tool_name="computer_click",
         arguments={"x": x, "y": y, "button": button},
-    ):
+    )
+    if args is None:
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
     try:
+        x, y, button = args["x"], args["y"], args.get("button", "left")
         backend.click(x=x, y=y, button=button)
         return f"Clicked ({x}, {y}) with {button} button"
     except Exception as exc:
@@ -239,12 +257,14 @@ def computer_type(text: str) -> str:
         text: The text to type at the current focus.
     """
     action = f"type({text!r})"
-    if not _approve(action, tool_name="computer_type", arguments={"text": text}):
+    args = _approve(action, tool_name="computer_type", arguments={"text": text})
+    if args is None:
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
     try:
+        text = args["text"]
         backend.typewrite(text)
         # typewrite silently skips characters outside the ASCII printable set
         # (unicode, emoji, accented letters). Report only what was delivered.
@@ -264,12 +284,14 @@ def computer_key(key: str) -> str:
             (e.g. ``"ctrl+c"``).
     """
     action = f"key({key})"
-    if not _approve(action, tool_name="computer_key", arguments={"key": key}):
+    args = _approve(action, tool_name="computer_key", arguments={"key": key})
+    if args is None:
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
     try:
+        key = args["key"]
         keys = [k.strip() for k in key.split("+") if k.strip()]
         if not keys:
             return f"Key press failed: empty or invalid key string {key!r}"
@@ -290,16 +312,18 @@ def computer_scroll(direction: str = "down", amount: int = 3) -> str:
         amount: Number of scroll clicks (positive integer).
     """
     action = f"scroll({direction}, {amount})"
-    if not _approve(
+    args = _approve(
         action,
         tool_name="computer_scroll",
         arguments={"direction": direction, "amount": amount},
-    ):
+    )
+    if args is None:
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
         return _MISSING_BACKEND_MSG
     try:
+        direction, amount = args.get("direction", "down"), args.get("amount", 3)
         if direction not in ("up", "down"):
             return (
                 f"Scroll failed: invalid direction {direction!r} "

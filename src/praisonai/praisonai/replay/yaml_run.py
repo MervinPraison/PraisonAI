@@ -58,22 +58,15 @@ def yaml_wants_replay(yaml_path: Optional[Union[str, Path]] = None, yaml_text: O
 
 
 def yaml_kind(yaml_path: Union[str, Path]) -> str:
-    """``"flow"`` when ``praisonai file.yaml`` would run it as a workflow, else ``"team"``.
-
-    Same rule as ``AgentsGenerator._is_workflow_yaml``.
-    """
+    """``"flow"`` when ``praisonai file.yaml`` would run it as a workflow, else ``"team"``."""
     import yaml
     from praisonaiagents.utils.text_file import read_text
+    from ..config.validator import runs_as_workflow
 
     data = yaml.safe_load(read_text(Path(yaml_path).expanduser())) or {}
     if not isinstance(data, dict):
         return "team"
-    is_flow = (
-        data.get("process", "sequential") == "workflow"
-        or ("steps" in data and "workflow" in data)
-        or data.get("type") in {"job", "hybrid"}
-    )
-    return "flow" if is_flow else "team"
+    return "flow" if runs_as_workflow(data) else "team"
 
 
 def load_flow(yaml_path: Union[str, Path]) -> Any:

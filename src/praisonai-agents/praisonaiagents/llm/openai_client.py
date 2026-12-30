@@ -12,7 +12,7 @@ import mimetypes
 import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
-    _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
+    _RequestLimitCancelled, _StreamToolCalls, _answer_open_calls, _captured_tool_turns,
     chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
     usage_detail, usage_value,
 )
@@ -671,7 +671,12 @@ class ToolCall:
     function: Dict[str, Any]
 
 def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
-    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does."""
+    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does.
+
+    Empty or null arguments (a parameterless call) decode to ``{}``.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
     arguments = json.loads(raw)
     if not isinstance(arguments, dict):
         raise TypeError(f"tool arguments must be a JSON object, got {type(arguments).__name__}")
@@ -1569,6 +1574,10 @@ class OpenAIClient:
             _settle_tool_choice(params)
 
         # ── Scalar params ────────────────────────────────────────────────
+        store = kwargs.get("store")
+        if store is not None:
+            params["store"] = store
+
         if temperature is not None:
             from .model_capabilities import is_reasoning_model
             # Reasoning models reject sampling params (#6128).
@@ -2919,6 +2928,12 @@ class OpenAIClient:
                     raise error from usage_error
             raise error
 
+        async def _await_tool_result(awaitable):
+            try:
+                return await awaitable
+            except asyncio.CancelledError as cancelled:
+                _raise_with_pending_usage(cancelled)
+
         def _raise_if_cancelled() -> None:
             if _is_cancelled():
                 _set_stop_reason("cancelled")
@@ -2988,6 +3003,20 @@ class OpenAIClient:
         captured = _captured_tool_turns.get()
         _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
         messages.extend(_steering_notes)
+
+        def _turn_messages():
+            return [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+                or any(message is note for note in _steering_notes)
+            ]
+
+        def _with_tool_turns(error):
+            """Hand the tool rounds of this turn to the agent with the error that ends it."""
+            if captured is not None:
+                _answer_open_calls(error, messages)
+                error._praisonai_tool_turns = _turn_messages()
+            return error
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -3015,10 +3044,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # Charge the previous round before acquiring more tokens. Do this
+            # Charge the previous round before paying for the next one. Do this
             # outside the transport fallback so a budget stop ends the turn.
-            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
-                    and usage_callback is not None and _unreported_usage is not None):
+            if usage_callback is not None and _unreported_usage is not None:
                 preceding, _unreported_usage = _unreported_usage, None
                 usage_callback(preceding)
 
@@ -3137,9 +3165,6 @@ class OpenAIClient:
                     cost=None,
                     latency_ms=(time.time() - iteration_start_time) * 1000
                 )
-                # The agent records nothing on None; report the earlier billed call.
-                if usage_callback is not None and _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
                 return None
 
             # Record usage for THIS billed completion. Every tool-loop iteration
@@ -3147,10 +3172,7 @@ class OpenAIClient:
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
             self._track_token_usage(final_response, model, *usage_agent)
-            if usage_callback is not None:
-                if _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
-                _unreported_usage = final_response
+            _unreported_usage = final_response
 
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
@@ -3276,7 +3298,9 @@ class OpenAIClient:
                                 return exc
 
                     from ..agent.turn_lock import awaited
-                    _results = iter(await asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs)))
+                    _results = iter(await _await_tool_result(
+                        asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
+                    ))
                 else:
                     # Sequential: run each call in the loop below so it registers
                     # any deferred result before the next one starts.
@@ -3295,10 +3319,13 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    _raw_outcome = (
-                        next(_results) if _results is not None
-                        else await _arun_tool(function_name, arguments, _tool_call_id)
-                    )
+                    try:
+                        _raw_outcome = (
+                            next(_results) if _results is not None
+                            else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
+                        )
+                    except ToolExecutionError as exc:
+                        raise _with_tool_turns(exc)
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome
                         continue
@@ -3360,7 +3387,7 @@ class OpenAIClient:
                     if not _try_append_multimodal_tool_result(
                         messages, _tool_result_for_mm, _tc_id,
                         function_name=function_name,
-                        deferred_followups=_deferred_media_followups,
+                        deferred_followups=_deferred_media_followups, model=model,
                     ):
                         messages.append({
                             "role": "tool",
@@ -3372,7 +3399,7 @@ class OpenAIClient:
                     messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
 
                 if _batch_error is not None:
-                    raise _batch_error
+                    raise _with_tool_turns(_batch_error)
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
 
@@ -3418,11 +3445,7 @@ class OpenAIClient:
         # completion (including intermediate tool-call rounds) is accounted for.
         captured = _captured_tool_turns.get()
         if captured is not None and final_response is not None:
-            captured.append((final_response, [
-                message for message in messages[initial_len:]
-                if message.get("tool_calls") or message.get("role") == "tool"
-                or any(message is note for note in _steering_notes)
-            ]))
+            captured.append((final_response, _turn_messages()))
         return final_response
         
     def chat_completion_with_tools_stream(
@@ -3663,7 +3686,7 @@ class OpenAIClient:
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
-                            deferred_followups=_deferred_media_followups,
+                            deferred_followups=_deferred_media_followups, model=model,
                         ):
                             messages.append({
                                 "role": "tool",

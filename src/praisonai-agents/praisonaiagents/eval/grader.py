@@ -8,6 +8,7 @@ DRY: This module extracts the common prompt building and response parsing logic
 that was duplicated across multiple evaluators.
 """
 
+import math
 import os
 import re
 from praisonaiagents._logging import get_logger
@@ -61,6 +62,7 @@ class GradeResult:
         output: The output that was graded
         expected_output: Optional expected output
         timestamp: When grading occurred
+        error: Why the grading call failed, or None when the judge answered
     """
     score: float
     reasoning: str
@@ -69,6 +71,7 @@ class GradeResult:
     output: str = ""
     expected_output: Optional[str] = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    error: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -85,6 +88,7 @@ class GradeResult:
             output=data.get("output", ""),
             expected_output=data.get("expected_output"),
             timestamp=data.get("timestamp", datetime.now(timezone.utc).isoformat()),
+            error=data.get("error"),
         )
 
 class BaseLLMGrader:
@@ -272,14 +276,16 @@ EXPECTED OUTPUT (ideal response):
         output: str,
         expected_output: Optional[str],
     ) -> GradeResult:
-        """Build the result for a grading call that failed."""
+        """Build the result for a grading call that failed: no score, and the reason."""
+        message = str(error) or type(error).__name__
         return GradeResult(
-            score=5.0,
-            reasoning=f"Grading error: {str(error)}",
+            score=0.0,
+            reasoning=f"Grading error: {message}",
             suggestions=[],
             input_text=input_text,
             output=output,
             expected_output=expected_output,
+            error=message,
         )
     
     def _make_llm_call(self, messages: List[Dict[str, str]]) -> str:
@@ -377,17 +383,47 @@ EXPECTED OUTPUT (ideal response):
             logger.warning(f"Async grading failed: {e}")
             return self._grading_error(e, input_text, output, expected_output)
 
-def _parse_score_value(value: str) -> Optional[float]:
-    """Read a 1-10 score from a judge's field value.
+# Read the whole number, including conventional grouping and scientific notation.
+_SCORE_NUMBER = re.compile(
+    r"[\s\[(]*([+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)",
+    re.IGNORECASE,
+)
+_SCALE_RE = re.compile(r"[\s\[\]()]*(/|out\s+of\b|%)", re.IGNORECASE)
+_NUMERIC_CONTINUATION = re.compile(r"[.,]\d")
 
-    Accepts decorated forms such as ``9/10``, ``[9]`` and ``**9**``. Returns
-    ``None`` when there is no leading number or the value is a range (``8-9``).
-    """
+
+def _parse_score_value(value: str) -> Optional[float]:
+    """Read a 1-10 score, normalizing explicit scales and rejecting malformed ones."""
     text = re.sub(r"""[*_`'"“”‘’]""", " ", value)
-    number = re.match(r'[\s\[(]*([+-]?\d+(?:\.\d+)?)', text)
-    if not number or re.match(r'[\s\])]*[-–—][\s\[(]*\d', text[number.end():]):
+    number = _SCORE_NUMBER.match(text)
+    if not number:
         return None
-    return max(1.0, min(10.0, float(number.group(1))))
+    tail = text[number.end():]
+    if _NUMERIC_CONTINUATION.match(tail) or re.match(r"[\s\])]*[-–—][\s\[(]*\d", tail):
+        return None
+    score = float(number.group(1).replace(",", ""))
+    if not math.isfinite(score):
+        return None
+
+    marker = _SCALE_RE.match(tail)
+    if marker:
+        scale = 100.0
+        if marker.group(1) != "%":
+            raw_scale = tail[marker.end():]
+            denominator = _SCORE_NUMBER.match(raw_scale)
+            if not denominator or re.match(r"\w|[.,]\d|/", raw_scale[denominator.end():]):
+                return None
+            scale = float(denominator.group(1).replace(",", ""))
+            if not math.isfinite(scale) or scale <= 0:
+                return None
+        if scale != 10:
+            if score > scale:
+                return None
+            score = score / scale * 10
+    return max(1.0, min(10.0, score))
+
+
+parse_score_value = _parse_score_value  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _extract_score_reasoning(response_text: str) -> tuple:

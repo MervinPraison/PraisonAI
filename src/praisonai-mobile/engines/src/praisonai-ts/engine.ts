@@ -95,6 +95,7 @@ const UNFINISHED: Readonly<Record<string, string>> = {
   length_truncated: "the answer was cut off at the model's token limit",
   timeout: "the time limit was reached before the answer was complete",
   content_filtered: "the provider's content filter stopped the answer",
+  suspended: "a tool waits for an approval that this app cannot give",
 };
 
 /** Capabilities, stated against what the engine can REPORT. */
@@ -222,7 +223,7 @@ export function createPraisonTsEngine(options: PraisonEngineOptions): AgentEngin
           // The answer so far is withdrawn; `text` is what stays. The protocol
           // cannot take a delta back, but the turn that is saved is right.
           answer = event.text;
-        } else {
+        } else if (event.type === "error") {
           // A mid-stream error is terminal and must be the last event.
           terminated = true;
           yield { type: "error", msgId, kind: classifyError(event.error), message: event.error.message };

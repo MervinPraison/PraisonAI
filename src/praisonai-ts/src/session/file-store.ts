@@ -65,7 +65,7 @@ export class SessionFileStore implements SessionStore {
       throw error;
     }
     let session: DbSession | undefined;
-    const messages: DbMessage[] = [];
+    let messages: DbMessage[] = [];
     const broken: number[] = [];
     text.split('\n').forEach((line, index) => {
       if (!line.trim()) return;
@@ -82,6 +82,9 @@ export class SessionFileStore implements SessionStore {
       if (entry.session) session = entry.session;
       if (entry.message) messages.push(entry.message);
     });
+    // A run that was resumed writes the rows again that it had written: the last one counts.
+    const latest = new Map(messages.map((message) => [message.id, message]));
+    if (latest.size < messages.length) messages = messages.filter((message) => !message.id || latest.get(message.id) === message);
     // Turns that overlap write their lines among each other's. As in a database, the time says what belongs together.
     messages.sort((a, b) => a.createdAt - b.createdAt);
     if (broken.length > 0 && !reported.has(file)) {
@@ -136,7 +139,7 @@ export class SessionFileStore implements SessionStore {
     return read
       .flatMap((one) => (one ? [one.session] : []))
       .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(offset, offset + limit);
+      .slice(Math.max(0, offset), limit > 0 ? Math.max(0, offset) + limit : Math.max(0, offset));
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -150,7 +153,7 @@ export class SessionFileStore implements SessionStore {
 
   async getMessages(id: string, limit?: number): Promise<DbMessage[]> {
     const messages = (await this.read(await this.fileOf(id), id))?.messages ?? [];
-    return limit ? messages.slice(-limit) : messages;
+    return limit == null ? messages : limit > 0 ? messages.slice(-limit) : [];
   }
 
   async deleteMessages(id: string): Promise<void> {

@@ -11,6 +11,7 @@ from typing import Optional
 
 from praisonaiagents.gateway.protocols import (
     AuthMode,
+    FatalConfigError,
     is_loopback,
     resolve_auth_mode,
     is_weak_secret,
@@ -22,9 +23,34 @@ from praisonaiagents.gateway.config import GatewayConfig
 logger = logging.getLogger(__name__)
 
 
-class GatewayStartupError(Exception):
-    """Raised when gateway cannot start due to security configuration."""
-    pass
+class GatewayStartupError(FatalConfigError):
+    """Raised when gateway cannot start due to security configuration.
+
+    A restart does not help, so the process ends with the exit code that says so.
+    """
+
+
+MIN_OPERATOR_TOKEN_LENGTH = 16
+
+
+def check_operator_tokens(auth_scopes, auth_token: Optional[str]) -> None:
+    """Raise ``GatewayStartupError`` if a listed operator token is easy to guess.
+
+    For a gateway that other machines can reach. ``auth_token`` itself has its
+    own rule, and a token without scopes cannot sign in.
+    """
+    shared = (auth_token or "").strip()
+    for number, (token, grant) in enumerate((auth_scopes or {}).items(), 1):
+        scopes = grant.get("scopes") if isinstance(grant, dict) else grant
+        token = str(token).strip()
+        if scopes and token != shared and (
+            len(token) < MIN_OPERATOR_TOKEN_LENGTH or is_weak_secret(token)
+        ):
+            raise GatewayStartupError(
+                f"Operator token number {number} in gateway.auth.tokens or gateway.auth_scopes "
+                f"is a placeholder or shorter than {MIN_OPERATOR_TOKEN_LENGTH} characters, and "
+                f"other machines can reach this gateway. Replace it: openssl rand -hex 16"
+            )
 
 
 def assert_external_bind_safe(config: GatewayConfig) -> None:
@@ -75,6 +101,7 @@ def assert_external_bind_safe(config: GatewayConfig) -> None:
                 assert_gateway_secret_strong(auth_token, field="gateway.auth_token")
             except WeakGatewaySecretError as exc:
                 raise GatewayStartupError(str(exc)) from exc
+            check_operator_tokens(config.auth_scopes, auth_token)
         logger.info(
             f"Gateway binding to {config.bind_host} with trusted-proxy authentication"
         )
@@ -109,6 +136,7 @@ def assert_external_bind_safe(config: GatewayConfig) -> None:
         assert_gateway_secret_strong(auth_token, field="gateway.auth_token")
     except WeakGatewaySecretError as exc:
         raise GatewayStartupError(str(exc)) from exc
+    check_operator_tokens(config.auth_scopes, auth_token)
     
     logger.info(f"Gateway binding to external interface {config.bind_host} with authentication")
 
