@@ -93,6 +93,19 @@ def test_per_call_embedding_model_still_wins(embedded_with, tmp_path):
     assert embedded_with == ["custom-model"]
 
 
+def test_adapter_search_uses_configured_model_and_per_call_override(embedded_with, tmp_path):
+    # Memory.search_long_term goes through the legacy Chroma path, so call the
+    # adapter's own search method to cover it.
+    memory = _memory(tmp_path)
+    adapter = memory.memory_adapter
+    adapter.store_long_term("the user prefers dark mode")
+
+    assert "dark mode" in adapter.search_long_term("dark mode", limit=3)[0]["text"]
+    adapter.search_long_term("dark mode", limit=3, embedding_model="custom-model")
+
+    assert embedded_with == ["text-embedding-3-large", "text-embedding-3-large", "custom-model"]
+
+
 def test_non_openai_embedder_is_routed_with_its_provider(embedded_with, tmp_path):
     from praisonaiagents.memory.memory import Memory
     memory = Memory(config={
