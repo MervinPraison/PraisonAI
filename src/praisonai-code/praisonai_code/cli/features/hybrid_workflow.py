@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .job_workflow import JobWorkflowExecutor, _check_step_condition
+from .job_workflow import JobWorkflowExecutor, _check_auto_approve, _check_step_condition
 
 
 class HybridWorkflowExecutor:
@@ -362,6 +362,11 @@ def _validate_job_workflow_steps(
         if kind in ("agent", "judge", "approve"):
             if not isinstance(target, (str, dict)):
                 raise ValueError(f"{label} {kind} must be a string or mapping.")
+            if kind == "approve":
+                try:
+                    _check_auto_approve(target)
+                except ValueError as exc:
+                    raise ValueError(f"{label}: {exc}") from exc
             return
         if kind is not None:
             if not isinstance(target, str):

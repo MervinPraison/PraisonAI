@@ -56,6 +56,17 @@ def _parse_step_condition(condition: str) -> ast.Expression:
     return ast.parse(condition, mode="eval")
 
 
+def _check_auto_approve(target: Any) -> None:
+    """Raise ValueError unless ``auto_approve`` of an approve step is true, false or one variable."""
+    value = target.get("auto_approve") if isinstance(target, dict) else None
+    if value is None or isinstance(value, bool):
+        return
+    if not isinstance(value, str) or not re.fullmatch(
+            r"true|false||\{\{\s*flags\.\w+\s*\}\}|\$\{\{\s*env\.\w+\s*\}\}", value.strip(), re.I):
+        raise ValueError(
+            "auto_approve must be true, false, '{{ flags.NAME }}' or '${{ env.NAME }}'.")
+
+
 def _check_step_condition(step: Dict[str, Any]) -> None:
     condition = step.get("if")
     if condition is None or condition == "":
@@ -731,7 +742,8 @@ class JobWorkflowExecutor:
         
         description = approve_config.get("description", step.get("name", "Workflow step"))
         risk_level = approve_config.get("risk_level", "medium")
-        auto_approve = approve_config.get("auto_approve", False)
+        # A variable approves only when it is filled in with "true"; otherwise a person is asked.
+        auto_approve = str(self._resolve_vars(approve_config.get("auto_approve"), flags)).strip().lower() == "true"
         
         # Build context from previous step results if available
         context = {
