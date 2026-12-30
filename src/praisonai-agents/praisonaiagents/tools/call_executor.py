@@ -184,8 +184,8 @@ class DeferredToolResult:
         """The text of the follow-up message that brings the final ``value``."""
         text = f"{value}"
         if self.external:
-            from .trust import fence_text
-            text = fence_text(text)
+            from .trust import _fence
+            text = _fence(text)  # however short
         return f"[deferred:{function_name}] {text}"
 
 

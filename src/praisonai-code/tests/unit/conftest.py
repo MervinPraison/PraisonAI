@@ -144,3 +144,13 @@ def litellm_cut():
         return notice
 
     return cut
+
+
+@pytest.fixture(autouse=True)
+def _keep_user_rules_approval_per_test():
+    """Undo ``let_user_rules_approve(False)``, which a server sets for its whole process."""
+    from praisonaiagents.permissions import user_rules
+
+    before = user_rules.user_rules_approve()
+    yield
+    user_rules.let_user_rules_approve(before)

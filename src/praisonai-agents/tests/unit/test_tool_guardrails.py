@@ -32,13 +32,13 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.tools import tool
+from praisonaiagents.guardrails.tool_guardrails import INPUT, OUTPUT, build_tool_guardrails
 from praisonaiagents.guardrails import (
     GuardrailChain,
     GuardrailResult,
     ToolGuardrailChain,
     ToolInputGuardrail,
     ToolOutputGuardrail,
-    build_tool_guardrails,
 )
 
 # --------------------------------------------------------------------------
@@ -671,3 +671,73 @@ class TestUnguardedIsUnaffected:
         agent = _agent(read_config_unguarded, guardrails=NoSecrets())
         result = agent.execute_tool("read_config_unguarded", {"path": "/etc/app"})
         assert isinstance(result, dict) and result.get("guardrail_denied") is True
+
+
+class TestAsyncAndRetryVerdicts:
+    """An ``async def`` guardrail counts like a plain one, and GuardrailRetry brings its own words."""
+
+    @staticmethod
+    def _run(direction, guardrail, value):
+        chain = build_tool_guardrails([guardrail], direction)
+        method = chain.validate_tool_call if direction == INPUT else chain.validate_tool_result
+        return method("t", value)
+
+    @pytest.mark.parametrize("inside_loop", [False, True])
+    @pytest.mark.parametrize("direction", [INPUT, OUTPUT])
+    def test_async_function_is_awaited(self, direction, inside_loop):
+        async def allow(value):
+            await asyncio.sleep(0)
+            return True, {**value, "seen": 1}
+
+        async def refuse(value):
+            return False, "not this one"
+
+        async def in_loop(guardrail):
+            return self._run(direction, guardrail, {"a": 1})
+
+        run = (lambda g: asyncio.run(in_loop(g))) if inside_loop else (lambda g: self._run(direction, g, {"a": 1}))
+        assert run(allow) == (True, {"a": 1, "seen": 1})
+        assert run(refuse) == (False, "not this one")
+
+    def test_async_protocol_method_is_awaited(self):
+        class Guard:
+            async def validate_tool_call(self, tool_name, arguments, **kwargs):
+                return tool_name == "other", "wrong tool"
+
+        assert self._run(INPUT, Guard(), {}) == (False, "wrong tool")
+
+    @pytest.mark.parametrize("nest", [lambda g: g, lambda g: GuardrailChain([g])], ids=["in a list", "in a chain"])
+    def test_member_of_a_nested_chain_counts_the_same(self, nest):
+        from praisonaiagents import GuardrailRetry
+
+        class Guard:
+            async def validate_tool_call(self, tool_name, arguments, **kwargs):
+                if "b" in arguments:
+                    raise GuardrailRetry("leave b out")
+                return True, {**arguments, "seen": 1}
+
+        chain = nest(GuardrailChain([Guard()]))
+        assert self._run(INPUT, chain, {"a": 1}) == (True, {"a": 1, "seen": 1})
+        assert self._run(INPUT, chain, {"b": 1}) == (False, "leave b out")
+
+    @pytest.mark.parametrize("raised", [False, True])
+    def test_guardrail_retry_feedback_reaches_the_model(self, raised):
+        from praisonaiagents import GuardrailRetry
+
+        def check(value):
+            retry = GuardrailRetry("use a corp.com address")
+            if raised:
+                raise retry
+            return retry
+
+        assert self._run(INPUT, check, {}) == (False, "use a corp.com address")
+
+    def test_a_protocol_method_may_return_the_retry(self):
+        from praisonaiagents import GuardrailRetry
+
+        class Guard:
+            def validate_tool_call(self, tool_name, arguments, **kwargs):
+                return GuardrailRetry("use a corp.com address")
+
+        chain = ToolGuardrailChain([Guard()], fail_open=True)
+        assert chain.validate_tool_call("send", {}) == (False, "use a corp.com address")

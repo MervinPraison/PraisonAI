@@ -143,7 +143,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
         if hasattr(result, "late_message") and _is_tool_external(tool_name):
             import copy
             result = copy.copy(result)
-            result.note, result.external = fence_text(str(result.note)), True
+            result.note, result.external = _fence(str(result.note)), True  # however short
         return result
     
     # Check if tool is marked as external

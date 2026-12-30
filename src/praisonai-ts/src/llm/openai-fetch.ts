@@ -13,7 +13,7 @@ import { timerDelay } from '../utils/timers';
 import { setHidden } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime, isOpenAIHost } from './openaiClientOptions';
 import type { LLMError } from '../errors-base';
-import { checkHeaders, jsonOrText, noAnswer, readJson, statusIn, toModelError, withoutSecrets, type AskedModel } from './model-error';
+import { checkHeaders, jsonOrText, noAnswer, readJson, statusIn, toModelError, type AskedModel } from './model-error';
 import { addOtherText, readLines } from './sse';
 
 /**
@@ -116,7 +116,7 @@ export class OpenAIFetchClient implements ChatClient {
       const url = requestURL(this.baseURL, path, this.options.defaultQuery);
       const response = await this.send(url, { method: 'POST', headers, body, signal: link.signal }, link, options);
       if (!response.ok) throw await statusError(response);
-      const answer = params.stream ? new ChatStream(response, link, asked) : await readAnswer(response, this.baseURL);
+      const answer = params.stream ? new ChatStream(response, link, asked) : await readAnswer(response, this.baseURL, asked.headers);
       streaming = Boolean(params.stream);
       return answer;
     } catch (error) {
@@ -253,9 +253,9 @@ async function statusError(response: Response): Promise<APIError> {
   return APIError.generate(response.status, body, body?.error ? undefined : text, response.headers);
 }
 
-async function readAnswer(response: Response, baseURL: string): Promise<any> {
+async function readAnswer(response: Response, baseURL: string, headers?: Record<string, unknown>): Promise<any> {
   const isJson = /^[^;]*(?:application\/json|\+json)/i.test(response.headers.get('content-type') ?? '');
-  const answer = await (isJson ? readJson(response, baseURL) : response.text());
+  const answer = await (isJson ? readJson(response, baseURL, headers) : response.text());
   if (!answer || typeof answer !== 'object') return answer;
   // As in the `openai` package; `raw` hands the answer to callers.
   return Object.defineProperty(answer, '_request_id', { value: response.headers.get('x-request-id'), enumerable: false });
@@ -271,6 +271,6 @@ export function notAnAnswer(answer: any, asked: AskedModel, headers = new Header
   if (status) return toModelError(APIError.generate(status, { error }, undefined, headers), asked);
   const message = error ? undefined
     : answer?.choices || answer?.output ? 'The server sent its answer in one piece instead of as a stream. Set stream: false.'
-    : noAnswer(withoutSecrets(typeof answer === 'string' ? answer : JSON.stringify(answer) ?? '', asked.headers), asked.url);
+    : noAnswer(typeof answer === 'string' ? answer : JSON.stringify(answer), asked.url, asked.headers);
   return toModelError(new APIError(undefined, error, message, headers), asked);
 }
