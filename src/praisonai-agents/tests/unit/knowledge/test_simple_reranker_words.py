@@ -71,6 +71,7 @@ def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
         # A fraction is one number, and "can't" is not "can".
         ("1 tablet?", "Take 1/2 daily"),
         ("can't connect", "Can he?"),
+        ("C++/20", "C++/23 modules"),
     ],
 )
 def test_a_different_word_does_not_count(query, text):

@@ -350,7 +350,7 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
-        role_task_fields = _WORKFLOW_TASK_FIELDS if runs_as_workflow(config) else _KNOWN_TASK_FIELDS
+        task_fields = _WORKFLOW_TASK_FIELDS if runs_as_workflow(config) else _KNOWN_TASK_FIELDS
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -379,21 +379,21 @@ class ConfigValidator:
                                     task_config,
                                     f"{section}.{agent_name}.tasks.{task_name}",
                                     file_prefix,
-                                    role_task_fields,
+                                    task_fields,
                                 ))
 
         # Top-level tasks: list form
         if isinstance(config.get('tasks'), list):
             for index, task_config in enumerate(config['tasks']):
                 warnings.extend(self._unknown_task_fields(
-                    task_config, f"tasks[{index}]", file_prefix,
+                    task_config, f"tasks[{index}]", file_prefix, task_fields,
                 ))
 
         return warnings
 
     @staticmethod
     def _unknown_task_fields(
-        task_config: Any, where: str, file_prefix: str, known: frozenset = _KNOWN_TASK_FIELDS,
+        task_config: Any, where: str, file_prefix: str, known: frozenset,
     ) -> List[str]:
         """Warn about each task field the runtime will ignore."""
         if not isinstance(task_config, dict):

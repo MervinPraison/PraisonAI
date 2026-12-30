@@ -90,13 +90,15 @@ def test_workflow_task_fields_are_known_only_in_a_workflow():
         "action": "d", "guardrail": "short", "max_retries": 2,
         "on_error": "continue", "retry_delay": 1, "skip_on_failure": False,
     }
-    roles = {"researcher": _agent({"t1": {"description": "d", **fields}})}
+    task = {"description": "d", **fields}
+    under_a_role = {"roles": {"researcher": _agent({"t1": task})}}
+    as_a_list = {"roles": {"researcher": _agent({})}, "tasks": [{"agent": "researcher", **task}]}
+    for config in (under_a_role, as_a_list):
+        workflow = {"process": "workflow", "workflow": {"planning": False}, **config}
+        result = _validator().validate_config(workflow, strict=True)
+        assert result.valid, result.errors
 
-    workflow = {"process": "workflow", "workflow": {"planning": False}, "roles": roles}
-    result = _validator().validate_config(workflow, strict=True)
-    assert result.valid, result.errors
-
-    # A team does not run the guardrail, so the author must hear about it.
-    team = _validator().validate_config({"roles": roles}, strict=True)
-    assert not team.valid
-    assert any("'guardrail'" in error for error in team.errors)
+        # A team does not run the guardrail, so the author must hear about it.
+        team = _validator().validate_config(config, strict=True)
+        assert not team.valid
+        assert any("'guardrail'" in error for error in team.errors)
