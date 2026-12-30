@@ -218,6 +218,8 @@ LOCAL = frozenset({
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_fetch_gateway::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler._print_version_skew::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler.status::urlopen",
+    # `gateway portal open`: the operator picks the port, the host is always 127.0.0.1.
+    "praisonai-bot/praisonai_bot/gateway/portals.py::proxy_request::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::_http_get_json::urlopen",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::_scrape_metrics_counter::urlopen",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::check_gateway_running::urlopen",
