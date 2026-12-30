@@ -36,6 +36,8 @@ describe('without better-sqlite3', () => {
     const second = new SQLiteAdapter({ filename });
     expect((await second.getSession('s1'))?.metadata).toEqual({ user: 'ann' });
     expect((await second.getMessages('s1')).map((m) => m.content)).toEqual(['hello']);
+    expect(await second.getMessages('s1', 1)).toHaveLength(1);
+    for (const none of [0, -1, NaN]) expect(await second.getMessages('s1', none)).toEqual([]);
     await second.close();
     await second.close(); // as harmless as with better-sqlite3
     expect(warn).not.toHaveBeenCalled();

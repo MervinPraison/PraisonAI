@@ -355,6 +355,7 @@ export class PostgresSessionStorage {
 
   async getMessages(sessionId: string, limit?: number): Promise<any[]> {
     await this.init();
+    if (limit != null && !(limit >= 1)) return []; // also for NaN
     let sql = `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`;
     if (limit) {
       sql += ` LIMIT ${limit}`;

@@ -85,6 +85,8 @@ describe('Memory Database Adapter', () => {
       }
       const messages = await adapter.getMessages('session-1', 5);
       expect(messages.length).toBe(5);
+      expect(await adapter.getMessages('session-1', undefined)).toHaveLength(10);
+      for (const none of [0, -1, 0.5, NaN]) expect(await adapter.getMessages('session-1', none)).toEqual([]);
     });
 
     it('should delete messages', async () => {

@@ -5,6 +5,7 @@ import { startModelServer, type ModelServer } from '../../helpers/http-model-ser
 import { Agent } from '../../../src/index';
 import { MemoryDbAdapter } from '../../../src/db/memory-adapter';
 import { SqliteDbAdapter } from '../../../src/db/sqlite-adapter';
+import { SessionFileStore } from '../../../src/session/file-store';
 import { removeFolder } from '../../helpers/remove-folder';
 
 let server: ModelServer;
@@ -65,6 +66,19 @@ describe('a saved chat with tool calls', () => {
     await greeted.saveMessage({ id: 'g', sessionId: 's', role: 'assistant', content: 'Hello!', createdAt: 1 });
     await agent({ db: greeted }).chat('go');
     expect(lastRoles()).toEqual(['assistant', 'user']);
+  });
+
+  it.each([
+    ['SQLite', () => new SqliteDbAdapter(join(folder, 'chat.db'))],
+    ['memory', () => new MemoryDbAdapter()],
+    ['files', () => new SessionFileStore(folder)],
+  ])('is not read with historyLimit: 0, and still goes on (%s)', async (_, open) => {
+    const db = open();
+    await agent({ db }).chat('old');
+    await agent({ db, historyLimit: 0 }).chat('new');
+    expect(lastRoles()).toEqual(['user']);
+    expect((await db.getMessages('s')).map((m) => m.content)).toEqual(['old', 'ok', 'new', 'ok']);
+    for (const none of [0, -1, NaN]) expect(await db.getMessages('s', none)).toEqual([]);
   });
 
   it('comes back as text from a store that keeps text only', async () => {

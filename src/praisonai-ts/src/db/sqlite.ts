@@ -194,7 +194,8 @@ export class SQLiteAdapter {
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
     await this.initialize();
-    
+    if (limit != null && !(limit >= 1)) return []; // also for NaN
+
     if (this.db.prepare) {
       const query = limit
         ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?'

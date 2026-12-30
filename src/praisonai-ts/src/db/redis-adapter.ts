@@ -208,7 +208,8 @@ export class RedisDbAdapter implements DbAdapter {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
-    return this.list('message', sessionId, limit ? -limit : 0);
+    if (limit == null) return this.list('message', sessionId);
+    return limit >= 1 ? this.list('message', sessionId, -limit) : [];
   }
 
   /** Remove what was said: the messages, and the tool calls, which hold the same text. */

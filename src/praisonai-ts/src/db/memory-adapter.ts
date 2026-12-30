@@ -68,10 +68,8 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
     const messages = this.messages.get(sessionId) || [];
-    if (limit) {
-      return messages.slice(-limit);
-    }
-    return messages;
+    if (limit == null) return messages;
+    return limit >= 1 ? messages.slice(-limit) : [];
   }
 
   /** Remove what was said: the messages, and the tool calls, which hold the same text. */

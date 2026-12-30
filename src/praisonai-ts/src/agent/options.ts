@@ -138,7 +138,7 @@ export interface AgentOptions {
   autoRestore?: boolean;
   /** Save each turn. Default: `true`. */
   autoPersist?: boolean;
-  /** Saved messages to load at most. Default: 100. */
+  /** Saved messages to load at most; `0` loads none. Default: 100. */
   historyLimit?: number;
   /** Id of the run in the `db` and in traces. Given one, all turns count as one run. Default: a new id for the agent, or for each turn with a `db`. */
   runId?: string;

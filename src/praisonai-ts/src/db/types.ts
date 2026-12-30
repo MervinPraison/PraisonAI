@@ -85,6 +85,7 @@ export interface DbAdapter {
 
   // Message operations
   saveMessage(message: DbMessage): Promise<void>;
+  /** Oldest first. With a `limit` the last ones, and none for 0 or less; without one, all. */
   getMessages(sessionId: string, limit?: number): Promise<DbMessage[]>;
   deleteMessages(sessionId: string): Promise<void>;
 

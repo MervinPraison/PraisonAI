@@ -69,6 +69,9 @@ What changed in each release of the `praisonai` npm package.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
+- `historyLimit: 0` loads no saved messages, and `getMessages(id, 0)` of every store returns none.
+  Both gave the whole conversation. If you used 0 for that, leave out the limit of
+  `getMessages()`, and give `historyLimit` a large number such as `1_000_000`.
 
 ### Teams and workflows
 

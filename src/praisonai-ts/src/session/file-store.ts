@@ -150,7 +150,8 @@ export class SessionFileStore implements SessionStore {
 
   async getMessages(id: string, limit?: number): Promise<DbMessage[]> {
     const messages = (await this.read(await this.fileOf(id), id))?.messages ?? [];
-    return limit ? messages.slice(-limit) : messages;
+    if (limit == null) return messages;
+    return limit >= 1 ? messages.slice(-limit) : [];
   }
 
   async deleteMessages(id: string): Promise<void> {

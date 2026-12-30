@@ -96,6 +96,7 @@ describe.each(databases)('%s keeps what an agent saves', (_name, urlOf) => {
     await writer.saveMessage(message('first', 1));
     expect((await reader.getMessages(s)).map((m) => m.content)).toEqual(['first', 'd', 'c', 'b', 'a']);
     expect((await reader.getMessages(s, 2)).map((m) => m.content)).toEqual(['b', 'a']);
+    for (const none of [0, -1, NaN]) expect(await reader.getMessages(s, none)).toEqual([]);
   });
 
   it('a session once, however often it is made or changed', async () => {
@@ -209,6 +210,35 @@ it('Redis: the connection keeps the program running until it is closed', async (
     expect(held).toBe(false);
     await adapter.disconnect();
     expect(heldAt).toEqual({ SET: true, ZADD: true, PING: true, disconnect: true });
+  } finally {
+    jest.dontMock('redis');
+    jest.resetModules(); // the next test has a `redis` of its own
+  }
+});
+
+it('Redis: reads all, the last, or none of the messages', async () => {
+  const texts = new Map<string, string>();
+  const ids: string[] = [];
+  jest.doMock('redis', () => ({
+    createClient: () => ({
+      isOpen: true, on() {}, ref() {}, unref() {}, connect: async () => undefined, disconnect: async () => undefined,
+      sendCommand: async ([name, key, ...rest]: string[]) => {
+        if (name === 'SET') texts.set(key, rest[0]);
+        if (name === 'ZADD') ids.push(rest[1]);
+        if (name === 'ZRANGE') return ids.slice(Number(rest[0])); // always up to the last one
+        if (name === 'MGET') return [key, ...rest].map((k) => texts.get(k) ?? null);
+        return undefined;
+      },
+    }),
+  }));
+  try {
+    const adapter = db('redis://localhost:1');
+    for (const id of ['a', 'b', 'c']) await adapter.saveMessage({ id, sessionId: 's', role: 'user', content: id, createdAt: 1 });
+    const read = async (limit?: number) => (await adapter.getMessages('s', limit)).map((m) => m.content);
+    expect(await read()).toEqual(['a', 'b', 'c']);
+    expect(await read(2)).toEqual(['b', 'c']);
+    for (const none of [0, -1, NaN]) expect(await read(none)).toEqual([]);
+    await adapter.disconnect();
   } finally {
     jest.dontMock('redis');
     jest.resetModules(); // the next test has a `redis` of its own
