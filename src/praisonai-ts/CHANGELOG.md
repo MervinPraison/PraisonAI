@@ -26,6 +26,8 @@ What changed in each release of the `praisonai` npm package.
 - `PostgresSessionStorage` can be used by programs, or calls, that start together on an empty
   database. `NeonPostgresAdapter.execute()` gives the number of rows that a statement changed;
   it was 0.
+- `FileMemory`: a write that fails changes nothing, and can be repeated. An entry that is being added while
+  `clear()` runs no longer comes back after a restart, and a failed `fromJSON()` keeps the old entries.
 - `bot.stop()` no longer waits until Telegram, Slack or another platform allows the next
   message. After a "too many requests" that could take minutes. An answer that waits to be
   sent again is given up, also after a short fault such as a 503. The log names its chat and
