@@ -18,14 +18,14 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 719 |
-| ✅ Agent | 22 | 67 | 21315 |
+| ✅ Agent | 22 | 67 | 21316 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3566 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
-| ✅ Approval | 1 | 10 | 5288 |
+| ✅ Approval | 1 | 10 | 5441 |
 | ✅ Audio | 2 | 12 | 1057 |
 | ✅ Auto Generation | 5 | 12 | 4148 |
 | ✅ Autonomy | 3 | 7 | 3174 |
-| ✅ Bots | 7 | 42 | 17933 |
+| ✅ Bots | 7 | 42 | 17971 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 128 | 39782 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 621 |
 | ✅ Files | 2 | 7 | 2936 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 117 | 44644 |
+| ✅ Gateway | 7 | 117 | 44929 |
 | ✅ Guardrails | 5 | 5 | 2805 |
 | ✅ Handoffs | 11 | 6 | 2724 |
 | ✅ Hooks | 2 | 9 | 5535 |
@@ -75,12 +75,12 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3504 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1811 |
-| ✅ Tools | 13 | 138 | 45097 |
+| ✅ Tools | 13 | 138 | 45104 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
 | ✅ Vision | 2 | 1 | 335 |
-| ✅ Web | 3 | 10 | 2919 |
+| ✅ Web | 3 | 10 | 2923 |
 | ✅ Workflows | 5 | 22 | 10373 |
 
 ## Documentation Without Features
