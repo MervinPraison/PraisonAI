@@ -32,8 +32,8 @@ export async function withRest(
   const goesOn = ({ finishReason, text, toolCalls }: ModelReply) =>
     left > 0 && finishReason === 'length' && text.trim() && (request.wrapUp || !toolCalls?.length);
   if (!goesOn(cut)) return cut;
-  void Logger.warn(`Agent ${agent.name}: the output token limit cut the answer off; asking for the rest (at most ${left} more requests). `
-    + 'maxTokens limits each request. outputContinuation: false turns this off.');
+  void Logger.warn(`Agent ${agent.name}: output truncated. Up to ${left} continuation requests. `
+    + 'maxTokens limits each request. Set outputContinuation: false to stop.');
 
   const { transcript } = turn;
   const budget = agent['_budget'];
@@ -59,7 +59,7 @@ export async function withRest(
         if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { partialText: text });
         throw error;
       }
-      void Logger.warn(`Agent ${agent.name}: the rest of the answer could not be had, so it stays cut off:`, error);
+      void Logger.warn(`Agent ${agent.name}: could not continue the truncated answer:`, error);
       turn.restMissing = true;
       return { ...whole, text };
     }
