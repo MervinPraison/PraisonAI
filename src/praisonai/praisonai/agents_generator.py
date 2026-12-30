@@ -1080,9 +1080,14 @@ class AgentsGenerator:
                     return {**own, **value}
                 return value
 
+            # Values that the user did not type give way to the file.
+            defaults = cli_config.get('_defaults') or ()
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and role_config.get(field) is not None:
+                        continue
                     value = merged(role_config, field, value)
                     role_config[field] = value
                     self.logger.debug(f"CLI override for role {role_name}: {field} = {value}")
@@ -1090,6 +1095,8 @@ class AgentsGenerator:
             # Apply to 'agents' section (backward compatibility)
             for agent_name, agent_config in agents.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and agent_config.get(field) is not None:
+                        continue
                     value = merged(agent_config, field, value)
                     agent_config[field] = value
                     self.logger.debug(f"CLI override for agent {agent_name}: {field} = {value}")
@@ -1395,17 +1402,23 @@ class AgentsGenerator:
         avoids both the old "tightest wins for everyone" downgrade and forcing a
         lone declared budget onto agents that never asked for one (greptile P1).
         """
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        default = None
         if isinstance(cli_timeout, (int, float)) and not isinstance(cli_timeout, bool):
-            return float(cli_timeout)
+            if "tool_timeout" not in (cli_config.get("_defaults") or ()):
+                return float(cli_timeout)
+            default = float(cli_timeout)  # only for agents that declare nothing
 
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
         if not entities:
-            return None
+            return default
 
         values = set()
         for entity in entities.values():
             t = self._declared_agent_timeout(entity)
+            if t is None:
+                t = default
             if t is None:
                 # An agent without a declared budget must not inherit another
                 # agent's timeout via the shared-dict wrap. Defer entirely to the
