@@ -150,6 +150,13 @@ class E2BCompute(SyncComputeProvider):
 
         sandbox = info["sandbox"]
         try:
+            # E2B counts the lifetime from the start of the sandbox, not from its
+            # last use. Start it again, so that idle_timeout_s means idle time.
+            idle = getattr(info.get("config"), "idle_timeout_s", 300)
+            sandbox.set_timeout(int(max(idle, 60, (timeout or 0) + 60)))
+        except Exception as e:
+            logger.warning("[e2b_compute] could not extend the lifetime: %s", e)
+        try:
             result = sandbox.commands.run(command, timeout=timeout)
             return {
                 "stdout": result.stdout or "",
@@ -157,6 +164,15 @@ class E2BCompute(SyncComputeProvider):
                 "exit_code": result.exit_code,
             }
         except Exception as e:
+            # E2B raises for every command that ends with an error code, and the
+            # exception carries the result.
+            exit_code = getattr(e, "exit_code", None)
+            if isinstance(exit_code, int):
+                return {
+                    "stdout": getattr(e, "stdout", None) or "",
+                    "stderr": getattr(e, "stderr", None) or "",
+                    "exit_code": exit_code,
+                }
             return {"stdout": "", "stderr": str(e), "exit_code": -1}
 
 
@@ -179,8 +195,8 @@ class E2BCompute(SyncComputeProvider):
         if not info:
             return False
         try:
-            content = info["sandbox"].files.read(remote_path)
-            with open(local_path, "w") as f:
+            content = info["sandbox"].files.read(remote_path, format="bytes")
+            with open(local_path, "wb") as f:
                 f.write(content)
             return True
         except Exception as e:

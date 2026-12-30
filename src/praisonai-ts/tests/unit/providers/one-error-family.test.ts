@@ -359,3 +359,9 @@ it.each([
   expect(await agent.chat('hi')).toBe('ok');
   expect(`${inspect(agent, { depth: 10 })} ${JSON.stringify(agent)}`).not.toMatch(/hunter22|Zx9odd/);
 });
+
+it('says what a refusal means when the provider only calls it "Error"', async () => {
+  server.setScript(() => ({ status: 429, error: { type: 'rate_limit_error', message: 'Error' } }));
+  const failure = await ways.Claude.client().generateText({ messages }).catch((error) => error);
+  expect(failure.message).toBe('anthropic answered 429 and gave no reason. Wait and try again, send fewer requests at a time, or set fallbackModels.');
+});

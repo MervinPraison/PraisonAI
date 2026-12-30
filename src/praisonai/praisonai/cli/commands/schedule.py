@@ -461,39 +461,79 @@ def schedule_list(
     raise typer.Exit(0)
 
 
+def _history_key(store, ident: str) -> tuple[str, str]:
+    """Resolve (job id, display name), including jobs removed after a run."""
+    import sys
+
+    job = store.get(ident)
+    if job is None and ident.strip():
+        # A retired ID still identifies one job, even if a new job uses it as a name.
+        previous = store.get_history(job_id=ident, limit=1)
+        if previous:
+            return ident, getattr(previous[0], "job_name", "") or ident
+    if job is None:
+        job = store.get_by_name(ident)
+    if job is not None:
+        return job.id, job.name
+    if not ident:
+        # Older history records may lack a name, which defaults to an empty string.
+        raise ValueError("Provide a schedule name or ID.")
+
+    # Check the entire retained history before applying --limit: a later job
+    # may have reused the same name. A missing ID cannot identify a job
+    # (in particular get_history(job_id=None) returns every job's runs).
+    ids = {
+        r.job_id
+        for r in store.get_history(limit=sys.maxsize)
+        if getattr(r, "job_name", "") == ident and isinstance(r.job_id, str) and r.job_id.strip()
+    }
+    if not ids:
+        raise ValueError(f"Schedule '{ident}' not found.")
+    if len(ids) > 1:
+        raise ValueError(f"Multiple schedules named '{ident}'. Use a job ID: {', '.join(sorted(ids))}")
+    return ids.pop(), ident
+
+
 @app.command("runs")
 def schedule_runs(
     name: str = typer.Argument(..., help="Schedule name or id"),
     limit: int = typer.Option(20, "--limit", "-n", help="Max run records to show"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
 ):
-    """Show past run history for a store-backed schedule."""
+    """Show run history, including removed schedules by ID or unique name."""
     output = get_output_controller()
     try:
         from praisonaiagents.tools.schedule_tools import _get_store
         store = _get_store()
-        job = store.get(name) or store.get_by_name(name)
-        if job is None:
-            output.print_error(f"Schedule '{name}' not found.")
+        if not callable(getattr(store, "get_history", None)):
+            output.print_error("This schedule store does not support run history.")
             raise typer.Exit(1)
-        records = store.get_history(job_id=job.id, limit=limit)
+        job_id, label = _history_key(store, name)
+        records = store.get_history(job_id=job_id, limit=limit)
         if json_output:
             import json as _json
             print(_json.dumps([r.to_dict() for r in records]))
             raise typer.Exit(0)
         if not records:
-            output.print_info(f"No run history for '{job.name}'.")
+            output.print_info(f"No run history for '{label}'.")
             raise typer.Exit(0)
-        _print_header(output, f"Runs for '{job.name}' ({len(records)}):")
+        _print_header(output, f"Runs for '{label}' ({len(records)}):")
         for r in records:
             delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
-            output.print_info(
+            output.print(
                 f"  {_fmt_ts(r.timestamp)} [{r.status}] "
-                f"{r.duration:.1f}s {delivered}{detail}"
+                f"{r.duration:.1f}s {delivered}{detail}",
+                markup=False,
             )
     except typer.Exit:
         raise
+    except ValueError as e:
+        output.print_error(str(e))
+        raise typer.Exit(1)
+    except OSError as e:
+        output.print_error(f"Could not read schedule history: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)

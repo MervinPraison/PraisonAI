@@ -23,6 +23,8 @@ from praisonaiagents._logging import get_logger
 
 logger = get_logger(__name__)
 
+TASK_FAILED = "The agent could not finish this task."
+
 
 class A2AEventEncoder:
     """Encode A2A events for SSE streaming."""
@@ -253,7 +255,8 @@ async def stream_agent_response(
     
     except Exception as e:
         logger.error("A2A stream failed for task %s: %s", task_id, e, exc_info=True)
-        reason = praisonai_to_a2a_message(str(e), task_id=task_id)
+        # The cause stays in the log above: it can name files, hosts or keys.
+        reason = praisonai_to_a2a_message(TASK_FAILED, task_id=task_id)
         if task_store is not None:
             task_store.update_status(task_id, TaskState.FAILED, message=reason)
         yield encoder.encode_task_status(create_status_event(

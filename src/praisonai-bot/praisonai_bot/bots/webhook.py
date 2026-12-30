@@ -76,6 +76,8 @@ from praisonaiagents.bots import (
     resolve_field,
 )
 
+from ._turn_outcome import may_repeat
+
 logger = logging.getLogger(__name__)
 
 # Matches ``{{ payload.issue.title }}`` style placeholders in a prompt template.
@@ -454,10 +456,12 @@ class WebhookBot:
             self._on_inbound()
         try:
             await self._dispatch(route, event, raw_body)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             # Fail loud on dispatch: surface a 5xx so the sender retries the
             # delivery instead of a false 200 ack that silently drops the event.
             logger.error("Webhook agent dispatch failed", exc_info=True)
+            if not may_repeat(exc):
+                return 200, "Failed after a tool ran; not repeated"
             return 500, "Dispatch failed"
         return 200, "OK"
 

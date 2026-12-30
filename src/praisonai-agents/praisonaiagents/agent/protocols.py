@@ -553,17 +553,19 @@ class AgentSteeringProtocol(Protocol):
     allowing real-time message injection during execution.
     """
     
-    def steer(self, message: str, priority: int = 5) -> str:
+    def steer(self, message: str, priority: int = 5, *, source: Optional[str] = None) -> str:
         """
         Send a steering message to the agent during execution.
-        
+
         This can be called while the agent is running to provide
         real-time guidance or course corrections.
-        
+
         Args:
             message: The steering message
             priority: Message priority (higher = more urgent)
-            
+            source: Name of the outside system the message comes from, if it
+                is external data instead of user guidance
+
         Returns:
             Message ID for tracking
         """

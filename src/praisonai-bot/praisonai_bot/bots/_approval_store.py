@@ -86,6 +86,7 @@ def _serialize_decision(decision: ApprovalDecision) -> str:
             "approved": decision.approved,
             "reason": decision.reason,
             "modified_args": decision.modified_args,
+            "removed_args": getattr(decision, "removed_args", []),
             "approver": decision.approver,
             "metadata": decision.metadata,
         },

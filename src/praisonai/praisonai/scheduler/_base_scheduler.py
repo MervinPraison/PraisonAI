@@ -13,6 +13,8 @@ from enum import Enum
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Type
 
+from .shared import backoff_delay
+
 logger = logging.getLogger(__name__)
 _delivery_lock_guard = threading.Lock()
 
@@ -477,6 +479,22 @@ class _BaseAgentScheduler:
             return False
         tool_ran = bool(handlers) or any(turn["tools"] for turn in turns)
         return not tool_ran or (bool(marks) and all(marks))
+
+    def _retry_delay(self, attempt: int, max_retries: int, error: BaseException,
+                     turns: Sequence[Dict[str, Any]]) -> Optional[float]:
+        """Seconds to wait before running a failed task again, or ``None`` to give up.
+
+        ``attempt`` counts from 0. The caller waits, so that ``stop()`` can end the wait.
+        """
+        if attempt >= max_retries - 1:
+            return None
+        if not self._rerun_is_replay_safe(error, turns):
+            logger.error(
+                "Not retrying: the agent was stopped, or a tool or handler that is not "
+                "marked restart_safe=True may already have run"
+            )
+            return None
+        return backoff_delay(attempt)
 
     def _should_suppress_delivery(self, text: str) -> bool:
         """Return True when a run's whole output is an exact silence marker.

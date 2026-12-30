@@ -25,7 +25,8 @@ def _bare_gateway(config=None):
     return gw
 
 
-async def test_tick_loop_survives_exception(monkeypatch):
+async def test_tick_loop_survives_exception(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))  # the tick reads the board
     store = FileScheduleStore(store_dir=tempfile.mkdtemp())
     monkeypatch.setattr(sched_pkg, "get_default_store", lambda: store)
     calls = {"n": 0}

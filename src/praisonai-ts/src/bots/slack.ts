@@ -171,7 +171,7 @@ export class SlackChatBot extends ChatBot {
     const seen = this.onEvent(event).then((taken) => {
       if (!taken) this.onSlackEvent(event, context);
     });
-    this.track(seen);
+    void this.track(seen);
     context?.waitUntil?.(seen);
   }
 

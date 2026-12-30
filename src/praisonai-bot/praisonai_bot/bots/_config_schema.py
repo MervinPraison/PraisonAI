@@ -409,6 +409,15 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
+    @field_validator("channel_id", mode="before")
+    @classmethod
+    def coerce_channel_id(cls, value):
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) as an
+        # int; the schedule loader already stringifies it.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
 
 class ScheduleConfigSchema(BaseModel):
     """Schema for a declarative recurring agent→channel delivery (Issue #4913).
@@ -446,6 +455,17 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("every", mode="before")
+    @classmethod
+    def coerce_every(cls, value):
+        # ``every: 3600`` is read by YAML as an int; the schedule loader takes
+        # it as a raw number of seconds.
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 1:
+                raise ValueError("every must be at least 1 second")
+            return str(value)
+        return value
 
     @field_validator("tz")
     @classmethod
@@ -632,10 +652,14 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
+    approval_notify_url: Optional[str] = Field(
+        default=None,
+        description='URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.',
+    )
     approval_http_host: Optional[str] = None
     approval_http_port: Optional[int] = None
     
@@ -689,7 +713,7 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""
@@ -981,6 +1005,26 @@ class OperatorGrantSchema(BaseModel):
     agents: Optional[List[str]] = None
 
 
+class GatewayExecutorLimitsSchema(BaseModel):
+    """Limits of one turn in its own process (``gateway.executor.limits``)."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    wall_seconds: Optional[float] = Field(
+        None, gt=0, description="End the process of a turn after this time.",
+    )
+    memory_mb: Optional[int] = Field(
+        None, gt=0, description="Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+    )
+
+
+class GatewayExecutorSchema(BaseModel):
+    """Where the turns of WebSocket sessions run (``gateway.executor``)."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["in_process", "subprocess"]
+    limits: Optional[GatewayExecutorLimitsSchema] = None
+
+
 class GatewayServerSchema(BaseModel):
     """Typed schema for the ``gateway:`` server block (issue #3050).
 
@@ -1017,6 +1061,10 @@ class GatewayServerSchema(BaseModel):
     reconnect_timeout: Optional[int] = Field(None, ge=0)
     # Per-turn wall-clock ceiling (#3467). 0 = disabled (default).
     per_turn_timeout: Optional[float] = Field(None, ge=0)
+    # Process isolation of a turn (#8580). Unset = in_process.
+    executor: Optional[GatewayExecutorSchema] = Field(
+        None, description="With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts.",
+    )
     ssl_cert: Optional[str] = None
     ssl_key: Optional[str] = None
     max_buffered_bytes: Optional[int] = Field(None, ge=0)
@@ -1028,8 +1076,9 @@ class GatewayServerSchema(BaseModel):
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
     # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    # or ``{store: {backend: redis, url: ...}}``
     admission: Optional[Dict[str, Any]] = Field(
-        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
     )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
@@ -1069,6 +1118,9 @@ class GatewayServerSchema(BaseModel):
     watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
     lifecycle: Optional[Dict[str, Any]] = None
     logging: Optional[Dict[str, Any]] = None
+    # Publish trace events of each WebSocket and channel turn on the default
+    # EventBus (#8577). Read at start: a change needs a restart.
+    tracing: Optional[bool] = None
     hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
     max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
     revoke_on_secret_rotation: Optional[bool] = None
@@ -1077,6 +1129,8 @@ class GatewayServerSchema(BaseModel):
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
     # (event JSON on stdin) — the config-only counterpart to inbound ``hooks``.
     hooks_outbound: Optional[List["OutboundHookSchema"]] = None
+    # Installed program that gives the gateway a public address (#8519)
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
 
     @field_validator("overflow_policy")
     @classmethod
@@ -1283,7 +1337,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``max_steps`` and ``permission_mode``
+    # (``dont_ask`` or ``plan``) limit every member turn and only tighten.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1311,12 +1366,11 @@ class GatewayConfigSchema(BaseModel):
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
-            from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _room_config, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    config = RoomConfig.from_dict(str(name), data or {})
+                    config = _room_config(name, data)
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
@@ -1559,15 +1613,19 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers an explicit ``routing.default``; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
-        if self.routing and self.routing.default:
-            return self.routing.default
+        default = self.routing.default if self.routing else ""
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
+            return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"

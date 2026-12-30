@@ -3,7 +3,7 @@
  * Run with: npx tsx examples/simplified-api-test.ts
  */
 
-import { Agent, db, Router, PlanningAgent, TaskAgent, AgentTelemetry } from '../src';
+import { Agent, db, Router, PlanningAgent, TaskAgent, AgentTelemetry } from 'praisonai';
 
 async function testSimpleAgent() {
   console.log('\n=== Test 1: Simple Agent ===');

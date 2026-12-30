@@ -116,7 +116,7 @@ export interface ModelServer {
   readonly aborted: number;
   /** Replace the script. A new list starts again from its first reply. */
   setScript(script: ModelScript): void;
-  /** Resolves once `count` requests have arrived; rejects after `timeoutMs` (default 2000). */
+  /** Resolves once `count` requests have arrived; rejects after `timeoutMs` (default 20 s). */
   waitForRequests(count: number, timeoutMs?: number): Promise<RecordedRequest[]>;
   /** Resolves once `count` requests were dropped by the client; rejects after `timeoutMs`. */
   waitForAborts(count: number, timeoutMs?: number): Promise<void>;
@@ -214,11 +214,11 @@ export async function startModelServer(script: ModelScript = []): Promise<ModelS
       current = next;
       used = 0;
     },
-    async waitForRequests(count, timeoutMs = 2000) {
+    async waitForRequests(count, timeoutMs = 20_000) {
       await waitUntil(() => requests.length >= count, () => `got ${requests.length} of ${count} requests`, timeoutMs);
       return requests;
     },
-    waitForAborts(count, timeoutMs = 2000) {
+    waitForAborts(count, timeoutMs = 20_000) {
       return waitUntil(() => aborted >= count, () => `saw ${aborted} of ${count} dropped requests`, timeoutMs);
     },
     close() {

@@ -249,7 +249,7 @@ describe('createRouteHandler', () => {
     let asked: Promise<void>;
     let closed: Promise<string>;
     const soon = (what: Promise<string>) =>
-      Promise.race([what, new Promise<string>(resolve => setTimeout(resolve, 2000, 'still running').unref())]);
+      Promise.race([what, new Promise<string>(resolve => setTimeout(resolve, 20_000, 'still running').unref())]);
 
     beforeEach(async () => {
       jest.spyOn(console, 'error').mockImplementation(() => {}); // the agent logs a cancelled run

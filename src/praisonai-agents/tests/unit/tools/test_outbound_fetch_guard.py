@@ -214,6 +214,7 @@ VENDOR = frozenset({
 LOCAL = frozenset({
     "praisonai-agents/praisonaiagents/local/discover.py::default_transport::urlopen",
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_channel_control::urlopen",
+    "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_channel_control::requests.post",
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_fetch_gateway::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler._print_version_skew::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler.status::urlopen",

@@ -7,6 +7,7 @@ import { registerKnowledgeFactory } from '../../../src/knowledge/adapters';
 import { openWithAnyDriver } from '../../../src/db/sqlite-adapter';
 import { createMemoryVectorStore } from '../../../src/integrations/vector';
 import { startChroma, startPinecone, startQdrant, startWeaviate, type VectorServer } from '../../helpers/vector-servers';
+import { removeFolder } from '../../helpers/remove-folder';
 
 /** Texts that share words are near each other. */
 const embeddingProvider = {
@@ -22,7 +23,7 @@ const embeddingProvider = {
 
 let folder: string;
 beforeEach(() => { folder = fs.mkdtempSync(path.join(os.tmpdir(), 'saved-')); });
-afterEach(() => fs.rmSync(folder, { recursive: true, force: true }));
+afterEach(() => removeFolder(folder));
 
 type Place = { start?: () => Promise<VectorServer>; store: (url: string) => { provider: any; config?: object } };
 const places: Record<string, Place> = {

@@ -113,7 +113,8 @@ def _load_agents_from_config(config_path: str, console) -> list:
     from pathlib import Path
     
     try:
-        with open(config_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(config_path) as f:
             config_data = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]Error loading config: {e}[/red]")

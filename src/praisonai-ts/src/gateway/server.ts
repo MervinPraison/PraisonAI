@@ -254,8 +254,8 @@ export class WebSocketGateway {
     });
     this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
     await Promise.all([...this.channels].map(async ([name, bot]) => {
-      if (!bot.hasAgent && this.agents.size) bot.setAgent(this.agents.values().next().value as BotAgent);
       try {
+        if (!bot.hasAgent && this.agents.size) bot.setAgent(this.agents.values().next().value as BotAgent);
         await bot.start({ server: false });
       } catch (error) {
         void Logger.error(`Gateway: the ${name} bot did not start:`, error);

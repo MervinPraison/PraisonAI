@@ -271,6 +271,8 @@ def probe_endpoint(base_url: str, *, expect=None, timeout: float = DEFAULT_PROBE
     started = time.monotonic()
 
     candidates = [p for p in PROBES if expect is None or p.engine == LocalEngine(expect)]
+    # Try distinctive signatures before the engines that only advertise health and models.
+    candidates.sort(key=lambda p: p.engine in (LocalEngine.MLX_LM, LocalEngine.TRANSFORMERS_SERVE))
     cache = {}
 
     def fetch(method, path, body=None):

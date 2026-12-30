@@ -172,19 +172,21 @@ export class LearnManager implements LearnManagerProtocol {
    * manager.py:42-171
    *
    * @param config       Enables/disables capabilities; Python defaults applied when omitted.
-   * @param userId       Scopes the learnings; `"default"` when omitted (manager.py:78).
-   * @param storePath    Custom directory; falls back to `config.storePath` (manager.py:79).
+   * @param userId       Scopes the learnings; `agentName`, else `"default"`, when omitted (manager.py:78).
+   * @param storePath    Custom directory, with a folder in it for each owner unless `scope` shares; falls back to `config.storePath` (manager.py:79).
    * @param customStores Extra or overriding stores keyed by name; must implement `LearnProtocol`
    *                     (manager.py:56-58). Custom stores win over built-ins (manager.py:165-168).
+   * @param agentName    The agent that learns. With a `userId`, each user has a place for each agent.
    */
   constructor(
     config?: LearnManagerConfig | null,
     userId?: string | null,
     storePath?: string | null,
     customStores?: Record<string, LearnStore> | null,
+    agentName?: string | null,
   ) {
     this.config = resolveLearnConfig(config);
-    this.userId = userId || 'default';
+    this.userId = userId ?? agentName ?? 'default';
     this.storePath = storePath || this.config.storePath || null;
 
     // manager.py:81-86
@@ -198,32 +200,29 @@ export class LearnManager implements LearnManagerProtocol {
 
     // Retention policy, 0 = unbounded (manager.py:95-99)
     const retention = { maxEntries: this.config.maxEntries, retentionDays: this.config.retentionDays };
-    const common = { userId: this.userId, scope, backend: this._backend, ...retention };
+    const common = { userId, agentName, storeDir: this.storePath, scope, backend: this._backend, ...retention };
 
     // Built-in stores first; custom stores may override (manager.py:101-163)
     if (this.config.persona && !('persona' in this._customStores)) {
-      this._stores.set('persona', new PersonaStore({ storePath: this._getStorePath('persona'), ...common }));
+      this._stores.set('persona', new PersonaStore(common));
     }
     if (this.config.insights && !('insights' in this._customStores)) {
-      this._stores.set('insights', new InsightStore({ storePath: this._getStorePath('insights'), ...common }));
+      this._stores.set('insights', new InsightStore(common));
     }
     if (this.config.thread && !('threads' in this._customStores)) {
-      this._stores.set('threads', new ThreadStore({ storePath: this._getStorePath('threads'), ...common }));
+      this._stores.set('threads', new ThreadStore(common));
     }
     if (this.config.patterns && !('patterns' in this._customStores)) {
-      this._stores.set('patterns', new PatternStore({ storePath: this._getStorePath('patterns'), ...common }));
+      this._stores.set('patterns', new PatternStore(common));
     }
     if (this.config.decisions && !('decisions' in this._customStores)) {
-      this._stores.set('decisions', new DecisionStore({ storePath: this._getStorePath('decisions'), ...common }));
+      this._stores.set('decisions', new DecisionStore(common));
     }
     if (this.config.feedback && !('feedback' in this._customStores)) {
-      this._stores.set('feedback', new FeedbackStore({ storePath: this._getStorePath('feedback'), ...common }));
+      this._stores.set('feedback', new FeedbackStore(common));
     }
     if (this.config.improvements && !('improvements' in this._customStores)) {
-      this._stores.set(
-        'improvements',
-        new ImprovementStore({ storePath: this._getStorePath('improvements'), ...common }),
-      );
+      this._stores.set('improvements', new ImprovementStore(common));
     }
 
     // Custom stores last (manager.py:165-168)
@@ -272,12 +271,6 @@ export class LearnManager implements LearnManagerProtocol {
     }
 
     void Logger.warn(`Unknown learn backend '${backend}'. Falling back to FILE.`);
-    return null;
-  }
-
-  /** manager.py:218-222 */
-  private _getStorePath(storeName: string): string | null {
-    if (this.storePath) return `${this.storePath}/${storeName}.json`;
     return null;
   }
 

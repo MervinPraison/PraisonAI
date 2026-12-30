@@ -1236,6 +1236,8 @@ class PluginManager:
                         # before the next policy, and stop the chain on denial.
                         # AFTER_AGENT adapters mutate the shared response, so
                         # stacked redactors must also run in order.
+                        # Inbound message and prompt rewrites need no flag: the
+                        # runner orders them, and observers still see a denial.
                         sequential=event in (PluginHook.MESSAGE_SENDING, PluginHook.AFTER_AGENT),
                     )
                     hook_ids.append(hook_id)
@@ -1415,7 +1417,8 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
 
     Mutations are applied in place on the ``HookInput`` payload where the core
     runtime reads them back (e.g. ``before_llm_input.messages`` in chat_mixin),
-    matching the existing BEFORE_LLM contract.
+    matching the existing BEFORE_LLM contract. Prompt and message rewrites are
+    also returned as ``modified_input``, which is where their callers read them.
     """
     from ..hooks.types import HookEvent, HookResult
     from .plugin import GuardrailBlocked, PluginDecision
@@ -1473,8 +1476,10 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
             decision = _as_decision(new_prompt)
             if decision is not None:
                 return decision
-            if isinstance(new_prompt, str) and hasattr(data, "prompt"):
-                data.prompt = new_prompt
+            if (isinstance(new_prompt, str) and hasattr(data, "prompt")
+                    and new_prompt != data.prompt):
+                # The runner hands it on. A write here could come after a timeout.
+                return HookResult(modified_input={"prompt": new_prompt})
             return HookResult.allow()
         yield HookEvent.BEFORE_AGENT, before_agent_hook
 
@@ -1590,8 +1595,13 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
             decision = _as_decision(new)
             if decision is not None:
                 return decision
-            if isinstance(new, dict) and "content" in new and hasattr(data, "content"):
-                data.content = new["content"]
+            content = new.get("content") if isinstance(new, dict) else None
+            # Report only a real change: the bot takes any returned content as
+            # the text of the whole turn and drops the separate quote. Text only:
+            # a None would make it fall back to the message before any rewrite.
+            if (isinstance(content, str) and hasattr(data, "content")
+                    and content != data.content):
+                return HookResult(modified_input={"content": content})
             return HookResult.allow()
         yield HookEvent.MESSAGE_RECEIVED, before_message_hook
 
@@ -1604,11 +1614,10 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
             decision = _as_decision(new)
             if decision is not None:
                 return decision
-            if isinstance(new, dict) and "content" in new and hasattr(data, "content"):
-                data.content = new["content"]
-                # Bot delivery reads the canonical rewrite field on the result,
-                # not just the mutated event payload.
-                return HookResult(modified_input={"content": data.content})
+            if (isinstance(new, dict) and isinstance(new.get("content"), str)
+                    and hasattr(data, "content")):
+                # Bot delivery reads the canonical rewrite field on the result.
+                return HookResult(modified_input={"content": new["content"]})
             return HookResult.allow()
         yield HookEvent.MESSAGE_SENDING, after_message_hook
 

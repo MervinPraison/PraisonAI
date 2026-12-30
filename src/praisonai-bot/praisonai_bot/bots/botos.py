@@ -936,7 +936,9 @@ class BotOS:
         # Run the agent (restore any run-scoped model pin afterwards so it never
         # leaks into another, attended turn on the same shared agent instance).
         try:
-            result = await asyncio.to_thread(agent.chat, job.message)
+            from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
+
+            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {})
         finally:
             if _restore_pin is not None:
                 _restore_pin()

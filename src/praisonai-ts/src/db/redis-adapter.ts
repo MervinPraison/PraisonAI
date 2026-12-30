@@ -25,6 +25,11 @@ type Kind = 'session' | 'message' | 'run' | 'tool_call' | 'trace' | 'span';
 /** The owner of the list of all sessions. */
 const ALL = '*';
 
+const TIMEOUT_MS = 10_000;
+
+const SET_IF_UNCHANGED =
+  "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end redis.call('SET', KEYS[1], ARGV[2]) return 1";
+
 export class RedisDbAdapter implements DbAdapter {
   private readonly url!: string;
   private readonly prefix: string;
@@ -50,14 +55,15 @@ export class RedisDbAdapter implements DbAdapter {
   private async open(): Promise<void> {
     // @ts-ignore -- optional peer dependency
     const redis: any = await optionalImport<any>('redis', () => import('redis'), { neededBy: 'db("redis://...")' });
-    if (redis.RedisClient ?? redis.default?.RedisClient) {
+    // Version 6 has a RedisClient too, as version 3 had, but no version before 4 has clusters.
+    if ((redis.RedisClient ?? redis.default?.RedisClient) && !(redis.createCluster ?? redis.default?.createCluster)) {
       throw new Error('db("redis://...") needs version 4.6 or later of the \'redis\' package, and an older one is installed. Upgrade it with: npm install redis@latest');
     }
     const createClient = redis.createClient ?? redis.default.createClient;
     const client = createClient({
       url: this.url,
       socket: {
-        connectTimeout: 10_000,
+        connectTimeout: TIMEOUT_MS,
         // The default is to try for ever, and the agent would wait as long. The next operation connects again.
         reconnectStrategy: (tries: number) => (tries < 3 ? 100 * 2 ** tries : false),
       },
@@ -76,7 +82,15 @@ export class RedisDbAdapter implements DbAdapter {
     if (!client?.isOpen) return;
     // Nothing else may keep the program running until the server has answered.
     client.ref();
-    await client.quit();
+    // The answer to PING comes after all others. Not quit(): it never returns when the connection breaks.
+    // A server that hangs answers nothing, and keeps the connection.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      client.sendCommand(['PING']).catch(() => undefined),
+      new Promise((resolve) => { timer = setTimeout(resolve, TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
+    if (client.isOpen) await client.disconnect();
   }
 
   isConnected(): boolean {
@@ -122,9 +136,24 @@ export class RedisDbAdapter implements DbAdapter {
     return text === null ? null : JSON.parse(text);
   }
 
+  /** Change some fields of a record, and keep what another program writes to the others at the same time. */
   private async change(kind: Kind, id: string, updates: object): Promise<void> {
-    const record = await this.read<object>(kind, id);
-    if (record) await this.send('SET', this.key(kind, id), JSON.stringify({ ...record, ...updates }));
+    const key = this.key(kind, id);
+    let refused: string | undefined;
+    for (;;) {
+      const before: string | null = await this.send('GET', key);
+      if (before === null) return;
+      const after = JSON.stringify({ ...JSON.parse(before), ...updates });
+      // Read again and still not what is stored: it is not UTF-8, and its text never will be.
+      if (before === refused) return void await this.send('SET', key, after);
+      const written = await this.send('EVAL', SET_IF_UNCHANGED, 1, key, before, after).catch((error) => {
+        // For a user of the server who may not run scripts.
+        if (/^(NOPERM|ERR unknown command)/.test(error?.message)) return this.send('SET', key, after);
+        throw error;
+      });
+      if (written) return;
+      refused = before;
+    }
   }
 
   private async ids(kind: Kind, owner: string, from = 0, to = -1): Promise<string[]> {

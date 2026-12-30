@@ -10,7 +10,8 @@ reconciliation logic:
 
 - **Snapshot + fold**: apply a snapshot, then fold live events into ``entries``.
 - **Identity de-duplication**: a final assistant message that arrives both as a
-  streamed delta sequence *and* as a persisted transcript row renders once.
+  streamed delta sequence *and* as a persisted transcript row renders once,
+  including the native ``type="response", status="final"`` gateway frame.
 - **Optimistic reconciliation**: a locally-echoed outbound message is replaced
   (not duplicated) by its durable counterpart, keyed on ``request_id``.
 - **Gap handling**: a sequence gap flips ``has_transport_gap``; after a resync
@@ -115,6 +116,8 @@ class SessionProjection:
         self._by_request_id: Dict[str, int] = {}
         # run_id -> RunView, ordered for LRU eviction.
         self._runs: "OrderedDict[str, RunView]" = OrderedDict()
+        self._last_cursor: Optional[int] = None
+        self._live_since_replay = False
         self._expected_sequence: Optional[int] = None
         self._has_gap: bool = False
 
@@ -136,15 +139,17 @@ class SessionProjection:
 
         A snapshot resets gap tracking and rebuilds the transcript from the
         persisted rows it carries, so a resync converges rather than appending
-        duplicates. Accepts a mapping (``{"messages"/"entries": [...],
-        "cursor"/"sequence": N}``) or any object exposing ``messages``/
-        ``entries`` and an optional ``sequence``/``cursor`` attribute.
+        duplicates. Accepts a mapping or an object with ``messages`` or
+        ``entries``, an optional transport ``event_cursor`` (or legacy
+        ``cursor``), and an optional replay ``sequence``.
         """
         self._entries = []
         self._by_message_id = {}
         self._by_request_id = {}
         self._runs = OrderedDict()
         self._has_gap = False
+        self._last_cursor = _snapshot_watermark(snapshot, "event_cursor", "cursor")
+        self._live_since_replay = False
         self._expected_sequence = None
 
         rows = _snapshot_rows(snapshot)
@@ -153,7 +158,7 @@ class SessionProjection:
             if message is not None:
                 self._upsert_message(message)
 
-        seq = _snapshot_sequence(snapshot)
+        seq = _snapshot_watermark(snapshot, "sequence", "cursor", "seq")
         if seq is not None:
             self._expected_sequence = seq + 1
         return self.state
@@ -175,6 +180,8 @@ class SessionProjection:
             self._apply_stream_end(event)
         elif etype in _MESSAGE_TYPES:
             self._apply_message(event)
+        elif etype == _FINAL_RESPONSE_TYPE:
+            self._apply_final_response(event)
         # Other event types (health, presence, typing, ...) carry no transcript
         # state; they are intentionally ignored by the projection.
         return self.state
@@ -183,6 +190,26 @@ class SessionProjection:
 
     def _track_sequence(self, event: GatewayEvent) -> None:
         seq = event.sequence
+        data = event.data or {}
+        cursor = data.get("cursor")
+        # Live and replay sequence numbers are separate. Compare cursors
+        # across a live interval, then resume replay sequence tracking.
+        live = seq is None and type(cursor) is int and data.get("seq") == cursor
+        if type(cursor) is int and (live or seq is not None):
+            if self._last_cursor is not None and cursor <= self._last_cursor:
+                if live or self._live_since_replay:
+                    return  # stale frames cannot end a live interval
+            else:
+                if self._last_cursor is not None and (live or self._live_since_replay):
+                    if cursor > self._last_cursor + 1:
+                        self._has_gap = True
+                if self._live_since_replay and not live:
+                    self._expected_sequence = None
+                self._last_cursor = cursor
+                self._live_since_replay = live
+        elif seq is not None:
+            self._last_cursor = None
+            self._live_since_replay = False
         if seq is None:
             return
         if self._expected_sequence is not None and seq > self._expected_sequence:
@@ -201,6 +228,58 @@ class SessionProjection:
             return
         request_id = _request_id_of(event, message)
         self._upsert_message(message, request_id=request_id)
+
+    def _apply_final_response(self, event: GatewayEvent) -> None:
+        """Project a native ``type="response", status="final"`` frame (#8677).
+
+        The gateway stores the answer as a transcript row and delivers this
+        frame separately. Only terminal frames enter the transcript; interim
+        acknowledgements (``accepted``, ``duplicate``, ...) and error notices
+        with no stored transcript row stay out. Frames carrying the stored
+        row's ``message_id`` de-duplicate with replay and snapshots by identity;
+        older frames derive a stable id from ``request_id`` (or ``cursor``).
+        """
+        data = event.data or {}
+        if data.get("status") != "final" or data.get("content") is None:
+            return
+        explicit_id = data.get("message_id") or data.get("final_message_id")
+        outcome = data.get("outcome")
+        # Request-reservation failures and "Agent not available" emit final
+        # error frames without writing a transcript row; projecting them would
+        # make them disappear on the next snapshot/resync.
+        if not explicit_id and isinstance(outcome, dict) and outcome.get("status") == "error":
+            return
+        message_id = _final_response_message_id(event)
+        existing = self._by_message_id.get(message_id)
+        previous = self._entries[existing] if existing is not None else GatewayMessage(
+            content=data["content"],
+            sender_id="agent",
+            session_id="default",
+            message_id=message_id,
+            timestamp=event.timestamp,
+        )
+        metadata = dict(previous.metadata) if isinstance(previous.metadata, dict) else {}
+        raw_metadata = data.get("metadata")
+        if isinstance(raw_metadata, dict):
+            metadata.update(raw_metadata)
+        request_id = data.get("request_id")
+        if request_id is not None:
+            metadata.setdefault("request_id", request_id)
+        timestamp = data.get("timestamp")
+        message = replace(
+            previous,
+            content=data["content"],
+            sender_id=str(data.get("sender_id") or previous.sender_id),
+            session_id=str(data.get("session_id") or previous.session_id),
+            timestamp=timestamp if type(timestamp) in (int, float) else previous.timestamp,
+            metadata=metadata,
+            reply_to=data.get("reply_to", previous.reply_to),
+        )
+        # Never resolve a final response through ``_by_request_id``: the user's
+        # prompt or optimistic echo can hold the same ``request_id``, so echo
+        # reconciliation would replace the prompt with the answer (or vice
+        # versa). Final responses reconcile by message identity instead.
+        self._upsert_message(message)
 
     def _upsert_message(
         self, message: GatewayMessage, *, request_id: Optional[str] = None
@@ -301,6 +380,24 @@ _MESSAGE_TYPES = frozenset(
     }
 )
 
+# Native terminal gateway response frame (separate from the transcript row).
+_FINAL_RESPONSE_TYPE = "response"
+
+
+def _final_response_message_id(event: GatewayEvent) -> str:
+    """Use the stored message identity or a stable identity for legacy frames."""
+    data = event.data
+    explicit = data.get("message_id") or data.get("final_message_id")
+    if explicit:
+        return str(explicit)
+    request_id = data.get("request_id")
+    if request_id:
+        return f"final-response:request:{request_id}"
+    cursor = data.get("cursor")
+    if type(cursor) is int:
+        return f"final-response:cursor:{data.get('session_id', 'default')}:{cursor}"
+    return f"final-response:event:{event.event_id}"
+
 
 def _delta_text_of(event: GatewayEvent) -> str:
     data = event.data or {}
@@ -351,15 +448,9 @@ def _snapshot_rows(snapshot: Any) -> List[Any]:
     return []
 
 
-def _snapshot_sequence(snapshot: Any) -> Optional[int]:
-    if isinstance(snapshot, dict):
-        for key in ("sequence", "cursor", "seq"):
-            value = snapshot.get(key)
-            if isinstance(value, int):
-                return value
-        return None
-    for attr in ("sequence", "cursor", "seq"):
-        value = getattr(snapshot, attr, None)
-        if isinstance(value, int):
+def _snapshot_watermark(snapshot: Any, *keys: str) -> Optional[int]:
+    for key in keys:
+        value = snapshot.get(key) if isinstance(snapshot, dict) else getattr(snapshot, key, None)
+        if type(value) is int:
             return value
     return None

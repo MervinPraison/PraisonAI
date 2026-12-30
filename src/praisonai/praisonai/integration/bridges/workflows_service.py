@@ -45,8 +45,10 @@ def run_workflow(
     try:
         from praisonai._approval_spec import workflow_with_permissions
         from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
         from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
+        check_file_model_addresses(config)
         flow_steps = []
         for i, step in enumerate(steps):
             if isinstance(step, str):

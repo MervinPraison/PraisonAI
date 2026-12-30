@@ -46,7 +46,10 @@ class ACPConfig:
     
     # Profile
     profile: Optional[str] = None
-    
+
+    # Tool calls per prompt of the default agent (None: the agent's own default)
+    max_tool_calls: Optional[int] = None
+
     def __post_init__(self):
         """Validate and normalize configuration."""
         if isinstance(self.workspace, str):
@@ -115,7 +118,7 @@ class ACPConfig:
                 "workspace", "agent", "agents_config", "router_enabled",
                 "model", "resume_session", "resume_last", "read_only",
                 "allow_write", "allow_shell", "allow_network", "approval_mode",
-                "debug", "profile"
+                "debug", "profile", "max_tool_calls"
             ]:
                 value = getattr(config, field_name)
                 # Only override if value is not default/None
@@ -156,4 +159,5 @@ class ACPConfig:
             "approval_mode": self.approval_mode,
             "debug": self.debug,
             "profile": self.profile,
+            "max_tool_calls": self.max_tool_calls,
         }

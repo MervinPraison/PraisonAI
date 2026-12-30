@@ -190,10 +190,8 @@ class SandboxHandler:
 
             manager = SandboxManager(SandboxConfig.subprocess())
             for name, info in sorted(manager.get_available_types().items()):
-                if info.get("available"):
-                    print(f"  {name}: Available")
-                    continue
+                state = "Available" if info.get("available") else "Unavailable"
                 hint = "; ".join(info.get("requires") or [])
-                print(f"  {name}: Unavailable" + (f" ({hint})" if hint else ""))
+                print(f"  {name}: {state}" + (f" ({hint})" if hint else ""))
         except ImportError as exc:
             print(f"  Error: {exc}")

@@ -164,7 +164,10 @@ class SharedCompute:
         stdout = (result.get("stdout") or "").rstrip("\n")
         stderr = (result.get("stderr") or "").rstrip("\n")
         if result.get("exit_code"):
-            return f"Error (exit {result['exit_code']}): {stderr or stdout or 'command failed'}"
+            # Test runners and compilers report on stdout, so one line on stderr
+            # must not hide it.
+            output = "\n".join(text for text in (stdout, stderr) if text.strip())
+            return f"Error (exit {result['exit_code']}): {output or 'command failed'}"
         if stdout:
             return stdout
         if stderr:

@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { SQLiteAdapter } from '../../../src/db/sqlite';
 import { SQLiteLearnBackend } from '../../../src/memory/learn/stores';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const notInstalled = () => {
   throw Object.assign(new Error("Cannot find module 'better-sqlite3'"), { code: 'MODULE_NOT_FOUND' });
@@ -21,7 +22,7 @@ describe('without better-sqlite3', () => {
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-sqlite-')); });
   afterEach(() => {
     jest.restoreAllMocks();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeFolder(dir);
   });
 
   onNodeWithSqlite('SQLiteAdapter saves to the file', async () => {

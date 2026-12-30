@@ -1,0 +1,51 @@
+{
+  "$source": [
+    "https://core.telegram.org/bots/webhooks#testing-your-bot-with-updates",
+    "https://core.telegram.org/bots/api#message"
+  ],
+  "update_id": 10003,
+  "message": {
+    "message_id": 2003,
+    "from": {
+      "id": 1111111,
+      "is_bot": false,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "language_code": "en"
+    },
+    "chat": {
+      "id": -1002222222222,
+      "title": "Example group",
+      "type": "supergroup"
+    },
+    "date": 1766702003,
+    "reply_to_message": {
+      "message_id": 2002,
+      "from": {
+        "id": 7000000001,
+        "is_bot": true,
+        "first_name": "Helper",
+        "username": "helper_bot"
+      },
+      "chat": {
+        "id": -1002222222222,
+        "title": "Example group",
+        "type": "supergroup"
+      },
+      "date": 1766702002,
+      "text": "It is 9 in the morning. See example.com",
+      "entities": [
+        {
+          "offset": 28,
+          "length": 11,
+          "type": "url"
+        }
+      ],
+      "link_preview_options": {
+        "is_disabled": true
+      }
+    },
+    "text": "and in Delhi?"
+  }
+}

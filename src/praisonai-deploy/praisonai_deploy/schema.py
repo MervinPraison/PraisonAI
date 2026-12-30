@@ -34,7 +34,8 @@ def validate_agents_yaml(file_path: str) -> Optional[DeployConfig]:
     if not path.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
     
-    with open(path, 'r') as f:
+    from praisonaiagents.utils.text_file import open_text
+    with open_text(path) as f:
         data = yaml.safe_load(f)
     
     if not data or 'deploy' not in data:

@@ -45,6 +45,7 @@ _DEFAULT_SENSITIVE_KEYS = frozenset({
     "api_key", "apikey", "authorization", "auth", "password", "passwd",
     "secret", "token", "access_token", "refresh_token", "bearer",
     "x-api-key", "openai_api_key", "anthropic_api_key", "cookie",
+    "tokens", "passwords", "secrets", "api_keys", "access_tokens", "refresh_tokens",
 })
 _REDACTED = "***REDACTED***"
 
@@ -83,6 +84,9 @@ def _default_redactor(
                         cleaned_key = candidate
                 redacted[cleaned_key] = (
                     _REDACTED if isinstance(key, str) and key.lower() in sensitive
+                    # A number of tokens is a count, unless the caller's own list names it.
+                    and not (sensitive is _DEFAULT_SENSITIVE_KEYS and key.lower() == "tokens"
+                             and isinstance(value, (int, float)))
                     else _default_redactor(value, sensitive, active, redact_text)
                 )
             return redacted
@@ -124,7 +128,7 @@ class AuditLogHook:
                             Default False to keep log compact.
             max_output_chars: Maximum characters of tool output to log
                               (only used when include_output=True).
-            redactor: Callable applied to tool input and included output.
+            redactor: Callable applied to tool input, tool errors and included output.
                       Defaults to the built-in key-name redactor.
                       Pass None to disable redaction.
             sensitive_keys: Override the denylist of key names to redact.

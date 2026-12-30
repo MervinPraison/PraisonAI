@@ -26,8 +26,11 @@ from importlib import util
 
 logger = logging.getLogger(__name__)
 
-def _check_exa_available() -> tuple[bool, Optional[str]]:
+def _check_exa_available(api_key: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Check if Exa is available and API key is set.
+    
+    Args:
+        api_key: A key given directly; when empty, EXA_API_KEY must be set.
     
     Returns:
         Tuple of (is_available, error_message)
@@ -37,7 +40,7 @@ def _check_exa_available() -> tuple[bool, Optional[str]]:
         return False, "exa_py package is not installed. Install it with: pip install exa_py"
     
     # Check if API key is set
-    if not os.environ.get("EXA_API_KEY"):
+    if not (api_key or os.environ.get("EXA_API_KEY")):
         return False, "EXA_API_KEY environment variable is not set. Please set it to use Exa tools."
     
     return True, None
@@ -87,7 +90,7 @@ class ExaTools:
     def _get_client(self):
         """Get or create Exa client."""
         if self._client is None:
-            is_available, error = _check_exa_available()
+            is_available, error = _check_exa_available(self.api_key)
             if not is_available:
                 raise ImportError(error)
             

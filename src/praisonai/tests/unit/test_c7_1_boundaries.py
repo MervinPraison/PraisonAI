@@ -110,6 +110,7 @@ def test_run_file_crewai_requires_wrapper():
     if wrapper_available():
         pytest.skip("requires standalone env without praisonai wrapper")
 
+    import os
     import subprocess
     import tempfile
 
@@ -118,7 +119,8 @@ def test_run_file_crewai_requires_wrapper():
         yaml_path = f.name
 
     result = subprocess.run(
-        ["praisonai-code", "run", "--file", yaml_path, "hello"],
+        ["praisonai-code", "run", yaml_path, "--framework", "crewai"],
+        env={**os.environ, "OPENAI_API_KEY": "sk-test"},  # past the credential check
         capture_output=True,
         text=True,
         timeout=60,

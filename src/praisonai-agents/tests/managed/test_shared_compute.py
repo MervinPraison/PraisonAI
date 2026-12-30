@@ -177,6 +177,13 @@ def test_result_is_never_empty_string():
     assert "Error" in sc._format({"stdout": "", "stderr": "boom", "exit_code": 1})
 
 
+def test_a_failing_command_shows_both_streams():
+    """A test runner reports on stdout; one warning on stderr must not hide it."""
+    result = {"stdout": "2 failed\n", "stderr": "a warning\n", "exit_code": 1}
+    assert SharedCompute._format(result) == "Error (exit 1): 2 failed\na warning"
+    assert SharedCompute._format({"exit_code": 2}) == "Error (exit 2): command failed"
+
+
 # ── attach ───────────────────────────────────────────────────────────────────
 def test_attach_adds_tools_and_capability_prompt():
     fake = FakeCompute()

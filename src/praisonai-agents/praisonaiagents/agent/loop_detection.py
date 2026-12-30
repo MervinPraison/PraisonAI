@@ -10,7 +10,7 @@ Adapted to Python with PraisonAI's protocol-driven, zero-dep philosophy.
 Zero Performance Impact:
 - Disabled by default (enabled=False)
 - Uses stdlib only: hashlib, json
-- History is per-agent-instance (no global mutable state)
+- History is per turn or autonomous run, per agent outside a turn (no global mutable state)
 
 Usage:
     from praisonaiagents.agent.loop_detection import (

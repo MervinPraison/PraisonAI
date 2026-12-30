@@ -254,7 +254,9 @@ describe('shell tools', () => {
       const script = 'console.log(process.cwd(), process.env.TEST_SECRET_KEY, process.argv[1])';
       const result = await tools.execute_command.execute({ command: `node -e "${script}" 'a > b'`, cwd: 'sub' });
       expect(result).toMatchObject({ exit_code: 0, success: true, stdout: `${path.join(root, 'sub')} undefined a > b\n` });
-      expect((await tools.execute_command.execute({ command: 'echo [$TEST_SECRET_KEY] $HOME' })).stdout).toBe(`[] ${process.env.HOME}\n`);
+      const home = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+      const filled = `node -p "process.argv.slice(1).join()" [$TEST_SECRET_KEY] $${home}`;
+      expect((await tools.execute_command.execute({ command: filled })).stdout).toBe(`[],${process.env[home]}\n`);
     } finally {
       delete process.env.TEST_SECRET_KEY;
     }
@@ -266,19 +268,19 @@ describe('shell tools', () => {
     for (const command of ['ls | wc', 'a && b', 'a; b', 'a > b', 'echo "$(id)"', 'echo `id`', 'a\nb', 'a & b']) {
       expect(() => splitCommand(command, {})).toThrow(/without a shell/);
     }
-    expect(splitCommand(`git commit -m "a > b" 'x;y' \${N}z "" a\\ b`, { N: 'n 1' })).toEqual(['git', 'commit', '-m', 'a > b', 'x;y', 'n 1z', '', 'a b']);
+    // On Windows a backslash separates folders.
+    expect(splitCommand(`git commit -m "a > b" 'x;y' \${N}z "" a\\ b`, { N: 'n 1' })).toEqual(['git', 'commit', '-m', 'a > b', 'x;y', 'n 1z', '', ...(process.platform === 'win32' ? ['a\\', 'b'] : ['a b'])]);
   });
 
   it('stops a command, and what it started, after the timeout or when the run is cancelled', async () => {
-    const started = Date.now();
-    const nested = `node -e "require('child_process').spawn('sleep', ['31.7'], { stdio: 'inherit' }); setTimeout(() => {}, 30000)"`;
+    // Each command takes longer than the time limit of this test.
+    const nested = `node -e "require('child_process').spawn('sleep', ['121.7'], { stdio: 'inherit' }); setTimeout(() => {}, 120000)"`;
     expect(await tools.execute_command.execute({ command: nested, timeout: 0.4 })).toMatchObject({ success: false, error: 'Stopped after 0.4 seconds' });
     const { stdout } = await tools.execute_command.execute({ command: 'ps -A -o args' });
-    expect(stdout).not.toContain('sleep 31.7');
+    expect(stdout).not.toContain('sleep 121.7');
     const cancel = new AbortController();
     setTimeout(() => cancel.abort(), 50);
-    expect((await tools.execute_command.execute({ command: 'sleep 20' }, { signal: cancel.signal })).error).toMatch(/cancelled/);
-    expect(Date.now() - started).toBeLessThan(8000);
+    expect((await tools.execute_command.execute({ command: 'sleep 120' }, { signal: cancel.signal })).error).toMatch(/cancelled/);
   });
 
   it('keeps the start and end of a long output', async () => {

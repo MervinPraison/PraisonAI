@@ -632,8 +632,8 @@ function streamFailure(
   if (callerSignal?.aborted) return cancelledError(error);
   if (timeoutSignal.aborted) return timedOutError(error);
   if (error instanceof ModelAnswerError) return error;
-  // The second is what recent OpenAI-compatible packages say of a stream that just stops.
-  if ((partialText && isDroppedConnection(error)) || /ended without a finish reason/i.test(errorMessage(error))) {
+  // The second is what recent OpenAI-compatible packages and `ai` 6 say of a stream that just stops.
+  if ((partialText && isDroppedConnection(error)) || /ended without a finish (reason|chunk)/i.test(errorMessage(error))) {
     return incompleteAnswerError(partialText, error);
   }
   return classifyError(error, asked);

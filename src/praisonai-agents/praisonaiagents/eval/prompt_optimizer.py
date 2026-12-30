@@ -180,18 +180,22 @@ class PromptOptimizer:
         original agent state.
         """
         scores: List[float] = []
+        from ..agent.chat_mixin import _chat_or_raise
+
         with self._applied(instructions):
             for prompt, expected in self.evalset:
-                output = str(self.agent.chat(prompt))
+                output = str(_chat_or_raise(self.agent, prompt))
                 scores.append(self._score_one(output, expected))
         return sum(scores) / len(scores) if scores else 0.0
 
     def _lowest_scoring_examples(self, instructions: str, limit: int = 2) -> List[str]:
         """Return prompts where ``instructions`` scored worst (reflective signal)."""
         scored: List[Tuple[float, str]] = []
+        from ..agent.chat_mixin import _chat_or_raise
+
         with self._applied(instructions):
             for prompt, expected in self.evalset:
-                output = str(self.agent.chat(prompt))
+                output = str(_chat_or_raise(self.agent, prompt))
                 scored.append((self._score_one(output, expected), prompt))
         scored.sort(key=lambda x: x[0])
         return [p for _, p in scored[:limit]]
@@ -214,12 +218,13 @@ class PromptOptimizer:
             f"Current instructions:\n{base}{weak_block}"
         )
         from ..agent.agent import Agent
+        from ..agent.chat_mixin import _chat_or_raise
         proposer = Agent(
             name="prompt-optimizer",
             instructions="You rewrite system prompts into improved variants.",
             llm=self.model,
         )
-        response = str(proposer.chat(proposal_prompt) or "")
+        response = str(_chat_or_raise(proposer, proposal_prompt) or "")
         variants = self._split_variants(response)
         seen = set()
         unique: List[str] = []

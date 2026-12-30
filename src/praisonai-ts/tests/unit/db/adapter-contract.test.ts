@@ -7,7 +7,7 @@
  *   PRAISONAI_TEST_POSTGRES_URL, PRAISONAI_TEST_MYSQL_URL,
  *   PRAISONAI_TEST_TURSO_URL, PRAISONAI_TEST_REDIS_URL
  *
- * with the packages `pg`, `mysql2` and `redis` installed.
+ * MySQL also needs the package `mysql2`.
  */
 import { randomUUID } from 'crypto';
 import { createServer, type Server } from 'http';
@@ -19,6 +19,7 @@ import { db } from '../../../src/db';
 import { SqlDbAdapter, type SqlConnection } from '../../../src/db/sql-adapter';
 import { openWithAnyDriver, sqliteDialect } from '../../../src/db/sqlite-adapter';
 import type { DbAdapter, DbMessage } from '../../../src/db/types';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-contract-'));
 let turso: Server;
@@ -57,7 +58,7 @@ async function startTurso(): Promise<string> {
 
 afterAll(async () => {
   await new Promise((resolve) => (turso ? turso.close(resolve) : resolve(undefined)));
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeFolder(dir);
 });
 
 const databases: Array<[name: string, url: () => string | Promise<string>]> = [
@@ -154,6 +155,16 @@ describe.each(databases)('%s keeps what an agent saves', (_name, urlOf) => {
     expect(await writer.getMessages(s)).toHaveLength(1);
     expect(writer.isConnected()).toBe(true);
   });
+
+  // Redis connects again for the next command of an operation.
+  (_name === 'Redis server' ? it.skip : it)('and stays disconnected when an operation of several statements ran', async () => {
+    await writer.saveMessage(message('1', 1));
+    const deleted = writer.deleteMessages(s);
+    await writer.disconnect();
+    await deleted;
+    expect(writer.isConnected()).toBe(false);
+    expect(await reader.getMessages(s)).toEqual([]);
+  });
 });
 
 it('sends the Turso token as a header, to the server only', () => {
@@ -182,22 +193,22 @@ it('makes the tables once for programs that start together on an empty database'
 });
 
 it('Redis: the connection keeps the program running until it is closed', async () => {
-  // `redis` is not among the packages of the tests. An unref()ed connection keeps nothing alive, so an answer
+  // An unref()ed connection keeps nothing alive, so an answer
   // that is awaited over it never comes when nothing else runs.
   let held = true;
   const heldAt: Record<string, boolean> = {};
   jest.doMock('redis', () => ({
     createClient: () => ({
       isOpen: true, on() {}, ref() { held = true; }, unref() { held = false; }, connect: async () => undefined,
-      sendCommand: async () => { heldAt.command = held; }, quit: async () => { heldAt.quit = held; },
+      sendCommand: async ([name]: string[]) => { heldAt[name] = held; }, disconnect: async () => { heldAt.disconnect = held; },
     }),
-  }), { virtual: true });
+  }));
   try {
     const adapter = db('redis://localhost:1');
     await adapter.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'x', createdAt: 1 });
     expect(held).toBe(false);
     await adapter.disconnect();
-    expect(heldAt).toEqual({ command: true, quit: true });
+    expect(heldAt).toEqual({ SET: true, ZADD: true, PING: true, disconnect: true });
   } finally {
     jest.dontMock('redis');
     jest.resetModules(); // the next test has a `redis` of its own
@@ -223,8 +234,22 @@ describe('a database URL', () => {
     expect(() => db({ type: 'redis' })).toThrow(/connectionString or a host/);
   });
 
+  it('takes every redis package from version 4 on, also those that have a RedisClient', async () => {
+    const createClient = () => ({ on() {}, connect: async () => { throw new Error('asked the server'); } });
+    for (const redis of [{ createClient, createCluster() {} }, { createClient, createCluster() {}, RedisClient: class {} }]) { // 4 and 5; 6
+      jest.resetModules();
+      jest.doMock('redis', () => redis);
+      try {
+        await expect(db('redis://127.0.0.1:1').getMessages('s')).rejects.toThrow('asked the server');
+      } finally {
+        jest.dontMock('redis');
+        jest.resetModules(); // the next test has a `redis` of its own
+      }
+    }
+  });
+
   it('says that the installed redis package is too old', async () => {
-    jest.doMock('redis', () => ({ RedisClient: class {}, createClient: () => ({ on() {} }) }), { virtual: true }); // redis 3
+    jest.doMock('redis', () => ({ RedisClient: class {}, createClient: () => ({ on() {} }) })); // redis 3
     try {
       await expect(db('redis://127.0.0.1:1').getMessages('s')).rejects.toThrow(/version 4\.6 or later.*npm install redis@latest/);
     } finally {

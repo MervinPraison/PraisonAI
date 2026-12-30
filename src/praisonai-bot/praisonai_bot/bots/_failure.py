@@ -21,7 +21,10 @@ def failure_reply_text(outcome: Any) -> str:
     except ImportError:
         return _GENERIC_FAILURE_TEXT
 
-    return render_failure_reply(outcome).text
+    text = render_failure_reply(outcome).text
+    if getattr(outcome, "_turn_used_tools", False):
+        text += " Part of it may already be done, so check that first."
+    return text
 
 
 __all__ = ["failure_reply_text"]

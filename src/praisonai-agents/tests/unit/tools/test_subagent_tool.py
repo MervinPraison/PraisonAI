@@ -227,15 +227,16 @@ class TestSubagentTool:
         captured = {}
 
         class MockAgent:
-            def __init__(self, name, tools=None, llm=None):
+            def __init__(self, name, tools=None, llm=None, permission_mode=None):
                 captured["tools"] = tools
                 captured["llm"] = llm
+                captured["permission_mode"] = permission_mode
 
             def chat(self, prompt):
                 return "ok"
 
         tool = create_subagent_tool(
-            agent_factory=lambda **kwargs: MockAgent(**kwargs)
+            agent_factory=MockAgent
         )
         spawn = tool["function"]
         collect = tool["result_tool"]["function"]
@@ -254,6 +255,7 @@ class TestSubagentTool:
         assert final["result"]["llm"] == "gpt-4o-mini"
         assert captured["tools"] == ["read_file"]
         assert captured["llm"] == "gpt-4o-mini"
+        assert captured["permission_mode"] == "plan"
 
     def test_agent_resolver_runs_named_agent(self):
         """A named agent resolved via agent_resolver runs the sub-task."""

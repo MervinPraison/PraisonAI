@@ -334,7 +334,9 @@ def _save_output(self, prompt: str, result: str):
         f.write(f"# Prompt\n\n{prompt}\n\n")
         f.write(f"# Output\n\n{result}\n")
     
-    print(f"[green]✅ Output saved to: {filepath}[/green]")
+    mode = self._resolve_display_mode()
+    if mode != "jsonl":
+        print(f"[green]✅ Output saved to: {filepath}[/green]", file=sys.stderr if mode == "json" else None)
 
 def _run_direct_prompt_via_adapter(self, prompt):
     """Run a one-shot direct prompt through the FrameworkAdapterRegistry.
@@ -422,13 +424,19 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
-    # Process @mentions in the prompt
+    # Process @mentions in the prompt, not in the text of a file that `run --file`
+    # put in front of it: that text goes to the model as it is.
     mention_context = ""
+    attached = getattr(getattr(self, "args", None), "attached_text", None)
+    if not (isinstance(attached, str) and prompt.startswith(attached)):
+        attached = ""
+    own_text = prompt[len(attached):]
     try:
         from praisonaiagents.tools.mentions import MentionsParser
         parser = MentionsParser(workspace_path=os.getcwd())
-        if parser.has_mentions(prompt):
-            mention_context, prompt = parser.process(prompt)
+        if parser.has_mentions(own_text):
+            mention_context, own_text = parser.process(own_text)
+            prompt = f"{attached}\n\n{own_text}" if attached else own_text
             if mention_context:
                 print("[bold cyan]Processing @mentions...[/bold cyan]")
     except ImportError:
@@ -971,7 +979,7 @@ def handle_direct_prompt(self, prompt):
                 )
                 if agents:
                     # Use first agent with handoff chain
-                    result = agents[0].start(prompt)
+                    result = self._execute_agent_with_budget_handling(agents[0], "start", prompt)
                     
                     # Post-process with guardrail if enabled
                     if getattr(self.args, 'guardrail', None):
@@ -1170,15 +1178,14 @@ def handle_direct_prompt(self, prompt):
                 jsonl.on_complete(reason=reason or 'complete', iterations=iters,
                                  duration_ms=(time.time() - start_time) * 1000)
                 
-                # Print result to stdout
+                # Keep the literal answer on stdout and JSONL events on stderr.
                 if hasattr(result, 'output') and result.output:
-                    print(result.output)
+                    sys.stdout.write(f"{result.output}\n")
                 elif isinstance(result, str):
-                    print(result)
+                    sys.stdout.write(result + "\n")
             
             elif display_mode == 'json':
                 # --output json: JSON envelope output
-                import json as json_mod
                 start_time = time.time()
                 if hasattr(agent, 'start'):
                     result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
@@ -1195,7 +1202,7 @@ def handle_direct_prompt(self, prompt):
                     envelope['completion_reason'] = result.completion_reason
                 if hasattr(result, 'iterations'):
                     envelope['iterations'] = result.iterations
-                print(json_mod.dumps(envelope, indent=2))
+                sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart
@@ -1335,7 +1342,7 @@ def handle_direct_prompt(self, prompt):
 Now, {final_instruction.lower()}:"""
             
             final_agent = PraisonAgent(**final_agent_config)
-            result = final_agent.start(final_prompt)
+            result = self._execute_agent_with_budget_handling(final_agent, "start", final_prompt)
             print(f"\n[bold green]✅ Final agent processing complete[/bold green]\n")
         
         # Save output if --save is enabled

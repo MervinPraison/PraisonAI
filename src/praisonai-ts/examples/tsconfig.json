@@ -1,0 +1,6 @@
+{
+  // So that `npx ts-node examples/<file>.ts` and an editor know the name `praisonai`.
+  // The types come from `src`; what runs is the built package: `npm run build` first.
+  "extends": "../tsconfig.examples.json",
+  "include": ["**/*.ts"]
+}

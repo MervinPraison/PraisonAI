@@ -147,7 +147,7 @@ def _atomic_write_text(path, content_writer):
             existing_mode = os.stat(path).st_mode
         except OSError:
             existing_mode = None
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             content_writer(f)
             f.flush()
             os.fsync(f.fileno())  # durability before rename
@@ -1419,7 +1419,8 @@ class AutoGenerator(BaseAutoGenerator):
         import yaml
         try:
             # Load existing agents.yaml
-            with open(self.agent_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.agent_file) as f:
                 existing_data = _yaml_safe_load(f)
 
             if not existing_data:
@@ -2039,7 +2040,8 @@ Respond with:
         """
         import yaml
         try:
-            with open(self.workflow_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.workflow_file) as f:
                 existing_data = _yaml_safe_load(f)
 
             if not existing_data:

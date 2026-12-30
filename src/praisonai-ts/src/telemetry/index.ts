@@ -90,7 +90,7 @@ export class TelemetryCollector {
     this.exitFlush?.arm();
 
     if (this.events.length >= this.batchSize) {
-      this.flush();
+      void this.flush();
     }
   }
 
@@ -207,12 +207,12 @@ export class TelemetryCollector {
    */
   cleanup(): void {
     this.stopFlushTimer();
-    this.flush();
+    void this.flush();
   }
 
   private startFlushTimer(): void {
     if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
+    this.flushTimer = setInterval(() => void this.flush(), timerDelay(this.flushInterval));
     // Telemetry must not keep a finished program running
     this.flushTimer.unref?.();
     this.exitFlush = flushBeforeExit(() => this.flush());

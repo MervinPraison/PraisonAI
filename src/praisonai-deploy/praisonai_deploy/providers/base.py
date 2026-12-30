@@ -1,10 +1,31 @@
 """
 Base provider interface for cloud deployments.
 """
+import os
+import tempfile
 from abc import ABC, abstractmethod
-from typing import Dict, Any
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List
 from ..models import CloudConfig, DeployResult, DeployStatus, DestroyResult
 from ..doctor import DoctorReport
+
+
+@contextmanager
+def private_files(*contents: str) -> Iterator[List[str]]:
+    """Paths of files that only this user can read, removed afterwards.
+
+    A provider CLI gets env values this way: a command's arguments are listed
+    in the process table, the content of these files is not.
+    """
+    with tempfile.TemporaryDirectory(prefix="praisonai_deploy_") as folder:
+        paths = []
+        for index, content in enumerate(contents):
+            path = os.path.join(folder, f"{index}.yaml")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(content)
+            paths.append(path)
+        yield paths
 
 
 class BaseProvider(ABC):

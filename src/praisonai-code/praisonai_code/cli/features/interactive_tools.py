@@ -890,11 +890,13 @@ def _load_lsp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
-        
+        runtime, all_tools = _get_shared_runtime(config)
+
         for tool in all_tools:
             name = tool.__name__
             if name.startswith("lsp_"):
+                # read rules judge relative paths from here
+                tool.read_root = lambda: os.path.abspath(runtime.config.workspace)
                 tools[name] = tool
         
         logger.debug(f"Loaded {len(tools)} LSP tools")

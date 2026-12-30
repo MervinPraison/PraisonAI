@@ -23,6 +23,7 @@
 
 import { defaultSandboxConfig, resolveSandbox, type ExecuteCodeOptions, type SandboxConfig } from './sandbox-option';
 import { nodeBuiltin } from '../../utils/node-builtin';
+import { pythonProgram } from '../../utils/python-program';
 
 export * from './sandbox-option';
 
@@ -210,7 +211,7 @@ export function sandboxRunnerNames(): string[] {
  */
 const INTERPRETERS: Readonly<Record<string, { command: () => string; args: (file: string) => string[]; extension: string }>> =
   Object.freeze({
-    python: { command: () => 'python3', args: (f) => [f], extension: '.py' },
+    python: { command: pythonProgram, args: (f) => [f], extension: '.py' },
     bash: { command: () => 'bash', args: (f) => [f], extension: '.sh' },
     sh: { command: () => 'sh', args: (f) => [f], extension: '.sh' },
     javascript: { command: () => nodeExecPath(), args: (f) => [f], extension: '.js' },

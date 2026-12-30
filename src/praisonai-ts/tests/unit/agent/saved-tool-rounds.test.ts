@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { Agent } from '../../../src/index';
 import { MemoryDbAdapter } from '../../../src/db/memory-adapter';
 import { SqliteDbAdapter } from '../../../src/db/sqlite-adapter';
+import { removeFolder } from '../../helpers/remove-folder';
 
 let server: ModelServer;
 let folder: string;
@@ -17,7 +18,7 @@ beforeEach(async () => {
       : { text: 'ok' };
   });
 });
-afterEach(async () => { await server.close(); rmSync(folder, { recursive: true, force: true }); jest.restoreAllMocks(); });
+afterEach(async () => { await server.close(); removeFolder(folder); jest.restoreAllMocks(); });
 
 const agent = (config: Record<string, unknown>) => new Agent({
   instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, sessionId: 's', verbose: false, stream: false,

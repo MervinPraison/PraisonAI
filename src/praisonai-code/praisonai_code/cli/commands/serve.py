@@ -326,10 +326,16 @@ def serve_mcp(
 
 @app.command("acp")
 def serve_acp(
+    ctx: typer.Context,
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
     agent: str = typer.Option("default", "--agent", "-a", help="Agent name or config file"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
+    allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
+    deny: Optional[List[str]] = typer.Option(None, "--deny", help="Permission pattern to deny (e.g., 'bash:rm *'). Can be repeated."),
+    permissions: Optional[str] = typer.Option(None, "--permissions", help="Permission file path (YAML or JSON) with allow/deny rules"),
+    permission_default: Optional[str] = typer.Option(None, "--permission-default", help="Default action for unmatched patterns: allow, deny, ask (default: ask)"),
+    max_tool_calls: Optional[int] = typer.Option(None, "--max-tool-calls", min=1, help="Maximum tool calls per prompt (default: 10)"),
 ):
     """Start ACP server (Agent Client Protocol for IDEs).
     
@@ -339,9 +345,16 @@ def serve_acp(
         praisonai serve acp
         praisonai serve acp --workspace ./my-project
         praisonai serve acp --model gpt-6-luna
+        praisonai serve acp --deny "read:legacy/*" --max-tool-calls 3
     """
     output = get_output_controller()
-    
+
+    if allow or deny or permissions or permission_default:
+        from praisonai_code.cli.commands.run import _parse_permissions
+        from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+        # "json": warnings go to stderr, because stdout carries the protocol
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default, "json"), ctx)
+
     try:
         # The ACP handler stays in the praisonai wrapper (its dependency
         # `praisonai.acp.serve` lives there), so reach it through the wrapper
@@ -354,7 +367,9 @@ def serve_acp(
             args_list.extend(["--model", model])
         if debug:
             args_list.append("--debug")
-        
+        if max_tool_calls is not None:
+            args_list.extend(["--max-tool-calls", str(max_tool_calls)])
+
         import argparse
         parser = argparse.ArgumentParser()
         ACPHandler.add_arguments(parser)
@@ -423,7 +438,8 @@ def _load_gateway_agents(agents_file: str, output):
         output.print_error(f"Agent file not found: {agents_file}")
         raise typer.Exit(2)
     try:
-        with open(agents_file, "r") as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agents_file) as f:
             config = yaml.safe_load(f)
     except (OSError, yaml.YAMLError) as e:
         output.print_error(f"Could not read agent file {agents_file}: {e}")
@@ -632,6 +648,7 @@ def serve_a2a(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(8001, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start Agent-to-Agent protocol server.
     
@@ -642,6 +659,8 @@ def serve_a2a(
         praisonai serve a2a --port 8001
     """
     args = ["a2a", "--host", host, "--port", str(port), "--file", file]
+    if api_key:
+        args.append(f"--api-key={api_key}")
     _serve(args, "A2A serve")
 
 
@@ -692,6 +711,7 @@ def serve_unified(
     port: int = typer.Option(8765, "--port", "-p", help="Port to bind to"),
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Agents YAML file"),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key for authentication"),
 ):
     """Start unified server with all providers.
     
@@ -704,6 +724,8 @@ def serve_unified(
     args = ["unified", "--host", host, "--port", str(port), "--file", file]
     if reload:
         args.append("--reload")
+    if api_key:
+        args.append(f"--api-key={api_key}")
     _serve(args, "Unified serve")
 
 

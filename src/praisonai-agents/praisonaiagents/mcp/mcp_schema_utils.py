@@ -311,6 +311,10 @@ class RemoteMCPTool:
     to use for a wrapper that was not created on the session's loop.
     """
 
+    # The server this tool runs on, for the network egress policy of the calling agent.
+    # Not annotated: get_type_hints() of a tool would give the type to an argument of this name.
+    server_url = None  # type: Optional[str]
+
     def __init__(self, name: str, description: str, session: Any, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60):
         """Store the tool metadata, build its call signature, and remember the session's event loop."""
         self.name = name
@@ -326,9 +330,9 @@ class RemoteMCPTool:
         self._loop = get_running_loop_or_none()
 
     @classmethod
-    def from_listed(cls, tool: Any, session: Any, timeout: int, **extra: Any):
-        """Wrap one entry of the server's tool list."""
-        return cls(
+    def from_listed(cls, tool: Any, session: Any, timeout: int, *, server_url: Optional[str] = None, **extra: Any):
+        """Wrap one entry of the tool list of the server at *server_url*, with the hints the server gave for it."""
+        wrapped = cls(
             name=tool.name,
             description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
             session=session,
@@ -336,34 +340,78 @@ class RemoteMCPTool:
             timeout=timeout,
             **extra,
         )
+        wrapped.annotations = getattr(tool, 'annotations', None)
+        wrapped.server_url = server_url
+        return wrapped
 
     def __call__(self, **kwargs):
-        """Synchronous wrapper for the async call."""
+        """Synchronous wrapper for the async call.
+
+        Raises ``EgressBlockedError`` if the calling agent's network egress
+        policy refuses the server's host.
+        """
         import asyncio
+
+        if self.server_url:
+            # Checked here: the session's loop runs in another thread, without the policy
+            from urllib.parse import urlsplit
+            from ..tools.url_safety import EgressBlockedError, check_egress_host, egress_policy_active
+            if egress_policy_active():
+                try:
+                    host = urlsplit(self.server_url).hostname
+                except ValueError:  # its text repeats parts of the URL, so it is not passed on
+                    host = None
+                if not host:
+                    raise EgressBlockedError(
+                        f"Host of the MCP server of '{self.name}' is unknown, so the egress policy cannot check it.")
+                check_egress_host(host, purpose="mcp")
 
         self._logger.debug(f"Tool {self.name} called with args: {kwargs}")
 
         # Run on the session's loop; the caller's thread-local loop is not running
         loop = self._loop or self._fallback_loop()
-        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
+        # Waiting on our own loop would time out and leave the tool queued
+        # to run after the caller has already received a failure.
+        if loop is get_running_loop_or_none():
+            error = RuntimeError("Cannot block the MCP session loop; call this tool via asyncio.to_thread")
+            return remote_tool_error(self.name, error, self.timeout)
+        if not loop.is_running():
+            return remote_tool_error(self.name, RuntimeError("MCP session loop is not running"), self.timeout)
+
+        abandoned = threading.Event()
+        call = self._call_session(kwargs, abandoned)
+        try:
+            future = asyncio.run_coroutine_threadsafe(call, loop)
+        except RuntimeError as exc:
+            # The loop can close between the check and submission.
+            call.close()
+            return remote_tool_error(self.name, exc, self.timeout)
         try:
             return future.result(timeout=self.timeout)
         except Exception as e:
+            # The scheduled work may start before asyncio handles future.cancel().
+            abandoned.set()
             future.cancel()
             self._logger.error(f"Error calling tool {self.name}: {e!r}")
             return remote_tool_error(self.name, e, self.timeout)
 
     async def _async_call(self, **kwargs):
         """Call the tool with the provided arguments."""
-        self._logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
+        return await self._call_session(kwargs)
+
+    async def _call_session(self, arguments, abandoned=None):
+        self._logger.debug(f"Async calling tool {self.name} with args: {arguments}")
         try:
             from ..streaming.events import mcp_progress_callback
             progress_callback = mcp_progress_callback(self.name)
+            if abandoned is not None and abandoned.is_set():
+                from asyncio import CancelledError
+                raise CancelledError()
             if progress_callback is None:
-                result = await self.session.call_tool(self.name, kwargs)
+                result = await self.session.call_tool(self.name, arguments)
             else:
                 result = await self.session.call_tool(
-                    self.name, kwargs, progress_callback=progress_callback
+                    self.name, arguments, progress_callback=progress_callback
                 )
             return tool_result_output(self.name, result)
         except Exception as e:

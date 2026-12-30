@@ -1,0 +1,54 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/message.im",
+    "https://docs.slack.dev/apis/events-api/#callback-field",
+    "https://docs.slack.dev/reference/block-kit/blocks/rich-text-block"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "user": "U123ABC456",
+    "ts": "1766700002.000005",
+    "client_msg_id": "00000000-0000-4000-8000-000000000002",
+    "text": "Hello hello can you hear me?",
+    "team": "T123ABC456",
+    "blocks": [
+      {
+        "type": "rich_text",
+        "block_id": "b1",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "text",
+                "text": "Hello hello can you hear me?"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "channel": "D024BE91L",
+    "event_ts": "1766700002.000005",
+    "channel_type": "im"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC002",
+  "event_time": 1766700002,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC002"
+}

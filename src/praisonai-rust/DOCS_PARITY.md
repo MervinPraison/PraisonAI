@@ -17,10 +17,10 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 44 | 6 | 882 |
+| ✅ AGUI | 6 | 1 | 161 |
+| ✅ Agent | 44 | 6 | 903 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
-| ✅ Approval | 4 | 1 | 241 |
+| ✅ Approval | 4 | 1 | 247 |
 | ✅ Audio | 3 | 1 | 168 |
 | ✅ Auto Generation | 5 | 1 | 62 |
 | ✅ Autonomy | 4 | 1 | 165 |
@@ -30,7 +30,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Chunking | 3 | 1 | 103 |
 | ✅ Citations | 2 | 1 | 71 |
 | ✅ Code Execution | 5 | 1 | 132 |
-| ✅ Conditions | 1 | 1 | 160 |
+| ✅ Conditions | 1 | 1 | 165 |
 | ✅ Configuration | 2 | 1 | 209 |
 | ✅ Context Management | 21 | 1 | 138 |
 | ✅ Criteria | 4 | 1 | 70 |
@@ -49,9 +49,9 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Handoffs | 14 | 1 | 376 |
 | ✅ Hooks | 14 | 1 | 388 |
 | ✅ Image | 4 | 1 | 108 |
-| ✅ Jobs | 11 | 1 | 232 |
+| ✅ Jobs | 11 | 1 | 235 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 457 |
+| ✅ LLM | 16 | 1 | 453 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 222 |
 | ✅ Memory | 11 | 1 | 273 |

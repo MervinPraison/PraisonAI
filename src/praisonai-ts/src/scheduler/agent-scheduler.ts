@@ -1,4 +1,5 @@
 import { startWithoutHistory, supportsRunScope, withRunScope } from '../agent/run-scope';
+import { callAndForget } from '../utils/callback';
 import { timerDelay } from '../utils/timers';
 import { parseSchedule } from './parse';
 import { nextRunTime, type ScheduleJob } from './store';
@@ -190,12 +191,8 @@ export class AgentScheduler {
   }
 
   /** A callback that throws must not end the schedule. */
-  private tell(callback: () => void): void {
-    try {
-      callback();
-    } catch (error) {
-      console.error('[AgentScheduler] callback failed:', error);
-    }
+  private tell(callback: () => unknown): void {
+    callAndForget(callback, (error) => console.error('[AgentScheduler] callback failed:', error));
   }
 }
 

@@ -752,6 +752,7 @@ def test_a_cut_turn_is_a_failed_run_on_every_route(monkeypatch, mode, route, rea
             return litellm_cut(self, reason)
 
     _install_inprocess_agent_stubs(monkeypatch, _CutAgent)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)  # no daemon of the developer
     output = _make_output(monkeypatch, json_mode=(mode == "json"))
     with pytest.raises(typer.Exit) as exc:
         run_cmd._run_prompt("big task", output_mode=mode, no_save=True)

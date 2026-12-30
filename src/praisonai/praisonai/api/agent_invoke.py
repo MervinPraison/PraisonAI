@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 import os
 import warnings
 
+from praisonai.api._callers import Caller, CallerConfigError, load_callers, seconds_to_wait
+
 _LOCALHOST_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 
 
@@ -60,10 +62,14 @@ def _configured_bind_host() -> Optional[str]:
 async def verify_token(
     request: Request, 
     authorization: Optional[str] = Header(None)
-) -> None:
-    """Verify API token for authentication."""
+) -> Optional[Caller]:
+    """Verify API token for authentication.
+
+    Returns the named caller the token belongs to (``PRAISONAI_CALL_CALLERS``),
+    or None, which means full access: the shared token, or authentication disabled.
+    """
     if not FASTAPI_AVAILABLE:
-        return
+        return None
     if _call_auth_disabled():
         bind_host = _configured_bind_host()
         if bind_host is None or bind_host not in _LOCALHOST_HOSTS:
@@ -80,9 +86,13 @@ async def verify_token(
             DeprecationWarning,
             stacklevel=2,
         )
-        return
+        return None
     expected = _call_server_token()
-    if not expected:
+    try:
+        callers = load_callers(expected)
+    except CallerConfigError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    if not expected and not callers:
         raise HTTPException(
             status_code=503,
             detail="CALL_SERVER_TOKEN is not configured. Set CALL_SERVER_TOKEN to enable authentication.",
@@ -110,9 +120,31 @@ async def verify_token(
         token = request.query_params.get("token")
     
     # Constant-time comparison to avoid a token-recovery timing side channel.
-    import hmac
-    if not token or not hmac.compare_digest(token, expected):
+    # Every key is compared, so the time does not show which one matched.
+    from praisonaiagents.agent.launch_security import token_matches
+    caller = None
+    for key, candidate in callers.items():
+        if token_matches(token, key):
+            caller = candidate
+    if not token_matches(token, expected) and caller is None:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    return caller
+
+
+def _authorize(caller: Any, agent_id: Optional[str] = None) -> Optional[Caller]:
+    """Return the named caller of a request, or None for full access.
+
+    Anything but a ``Caller`` (the shared token, a dependency override, a direct
+    call) has full access. A named caller gets a 403 unless ``agent_id`` is in its
+    list; without an ``agent_id`` the route is closed to every named caller. The
+    answer is the same whether or not the agent exists.
+    """
+    if not isinstance(caller, Caller):
+        return None
+    if agent_id is None or not caller.may_use(agent_id):
+        raise HTTPException(status_code=403, detail="Not allowed for this caller")
+    return caller
+
 
 # Request/Response Models
 if FASTAPI_AVAILABLE:
@@ -553,7 +585,7 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
     async def invoke_agent(
         agent_id: str,
         request: AgentInvokeRequest,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
         idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     ) -> Union[AgentInvokeResponse, ErrorResponse]:
@@ -576,6 +608,8 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
                 completed within the retention window) — the agent is not
                 re-run. A failed run frees its key so the client can retry,
                 unless a limit or a cancel cut it: its tools may have run.
+                A named caller gets 403 for an agent outside its list and 429
+                with ``Retry-After`` above its rate.
 
         Example n8n HTTP Request Node configuration:
         ```json
@@ -589,11 +623,25 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         }
         ```
         """
+        caller = _authorize(caller, agent_id)
+        bound_session_id = request.session_id
+        if caller:
+            wait = seconds_to_wait(caller)
+            if wait is not None:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded; retry later",
+                    headers={"Retry-After": str(wait)},
+                )
+            if bound_session_id:
+                # Callers that pick the same session id must not share a history.
+                bound_session_id = caller.session_id(bound_session_id)
+
         # Resolve a per-session isolated agent view so concurrent callers never
         # share mutable chat_history. A provided session_id gives continuity via
         # the shared session store; its absence yields an ephemeral conversation.
         try:
-            agent = resolve_session_agent(agent_id, request.session_id, registry=registry)
+            agent = resolve_session_agent(agent_id, bound_session_id, registry=registry)
         except Exception as e:
             logger.error(f"Failed to isolate agent {agent_id}: {e}")
             raise HTTPException(
@@ -615,6 +663,9 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             parts = ["invoke", agent_id, idempotency_key]
             if registry is not _default_registry:
                 parts.insert(1, registry._idempotency_namespace)
+            if caller:
+                # An object, so a name can never read as one of the other parts.
+                parts.append({"caller": caller.name})
             idem_key = json.dumps(parts)
         succeeded = False
         failed = False
@@ -713,16 +764,18 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
 
     @router.get("/agents")
     async def list_agents(
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
-        List all registered agents.
-        
+        List all registered agents, or only its own for a named caller.
+
         Returns:
             Dictionary containing list of available agents
         """
         agents = list_registered_agents(registry=registry)
+        if isinstance(caller, Caller):
+            agents = [agent_id for agent_id in agents if caller.may_use(agent_id)]
         return {
             "agents": agents,
             "count": len(agents),
@@ -730,12 +783,16 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         }
 
     @router.post("/agents/{agent_id}/register")
-    async def register_agent_endpoint(agent_id: str, _: None = Depends(verify_token)) -> Dict[str, Any]:
+    async def register_agent_endpoint(
+        agent_id: str, caller: Optional[Caller] = Depends(verify_token)
+    ) -> Dict[str, Any]:
         """
         HTTP registration is not supported; agents are registered in-process.
 
-        Returns 501 so clients can detect that nothing was registered.
+        Returns 501 so clients can detect that nothing was registered (403 for a
+        named caller).
         """
+        _authorize(caller)
         raise HTTPException(
             status_code=501,
             detail=(
@@ -748,12 +805,13 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
     @router.delete("/agents/{agent_id}")
     async def unregister_agent_endpoint(
         agent_id: str,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
-        Unregister an agent from API access.
+        Unregister an agent from API access. Closed to named callers (403).
         """
+        _authorize(caller)
         success = unregister_agent(agent_id, registry=registry)
         if success:
             return {
@@ -769,12 +827,13 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
     @router.get("/agents/{agent_id}")
     async def get_agent_info(
         agent_id: str,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
         Get information about a registered agent.
         """
+        _authorize(caller, agent_id)
         agent = get_agent(agent_id, registry=registry)
         if not agent:
             raise HTTPException(

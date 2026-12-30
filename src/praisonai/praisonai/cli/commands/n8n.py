@@ -56,7 +56,8 @@ def export(
         import json
         
         # Load YAML workflow
-        with open(yaml_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             yaml_workflow = yaml_lib.safe_load(f)
         
         # Convert to n8n format

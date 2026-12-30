@@ -33,10 +33,13 @@ export async function startStdioHost(
   });
   stdout.write = ((...args: Parameters<typeof write>) => stderr.write(...args)) as typeof write;
 
-  async function onEnd() {
+  async function finish() {
     while (running.size > 0) await Promise.allSettled(running);
     await new Promise(resolve => setImmediate(resolve)); // the last answer is written first
     await protocol.close();
+  }
+  function onEnd() {
+    finish().catch((error) => console.error('The MCP server did not stop cleanly:', error));
   }
   stdin.once('end', onEnd);
   await protocol.connect(new StdioServerTransport(stdin, messages));

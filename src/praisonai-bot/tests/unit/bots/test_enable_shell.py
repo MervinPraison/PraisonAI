@@ -204,6 +204,7 @@ def test_enable_shell_discord_approval(mock_execute_command):
                     "allow_shell": True,
                     "auto_approve_shell": False,
                     "home_channel": "9876543210",
+                    "approval_users": "999",
                     "token": "dc-token",
                 },
                 channel_type="discord",
@@ -212,7 +213,7 @@ def test_enable_shell_discord_approval(mock_execute_command):
     dc_cls.assert_called_once_with(
         token="dc-token",
         channel_id="9876543210",
-        allowed_approvers=None,
+        allowed_approvers=["999"],
     )
 
 

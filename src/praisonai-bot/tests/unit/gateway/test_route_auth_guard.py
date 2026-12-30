@@ -12,6 +12,7 @@ can ship. For each guarded route it checks that:
 """
 
 import asyncio
+import contextvars
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -71,7 +72,15 @@ def _concrete(path):
     return path
 
 
-async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, loopback_env="false"):
+class _Agent:
+    def __init__(self, name):
+        self.name = name
+
+    async def achat(self, content, **kwargs):
+        return f"{self.name} ran"
+
+
+async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, loopback_env="false", agents=(), hook=None):
     # A gateway with no auth_token generates one and saves it to
     # ~/.praisonai/.env: keep HOME and PRAISONAI_HOME inside tmp_path.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -99,7 +108,9 @@ async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, lo
         api=ApiConfig(openai=True, mcp=True),
     )
     gateway = WebSocketGateway(config=config)
-    gateway.register_hook(path="ping", message="ping")
+    gateway.register_hook(path="ping", message="ping", **(hook or {}))
+    for agent_id in agents:
+        gateway.register_agent(_Agent(agent_id), agent_id=agent_id)
     await gateway.start()
     return server.app
 
@@ -212,3 +223,80 @@ def test_dns_rebound_host_does_not_get_loopback_mode(monkeypatch, tmp_path):
     assert asyncio.run(scenario()).status_code == 401
     assert _should_bypass_loopback_auth("127.0.0.1", "127.0.0.1", {"host": "foreign.example"}) is False
     assert _should_bypass_loopback_auth("127.0.0.1", "127.0.0.1", {"host": "localhost:8765"}) is True
+
+
+@pytest.mark.parametrize("asked, runs", [
+    ("support", "support"), (None, "support"), ("finance", None), ("not-registered", None),
+])
+def test_agent_limit_of_a_token_counts_on_the_http_api(monkeypatch, tmp_path, asked, runs):
+    """``agents:`` in a grant limits every route that names, lists or runs an agent."""
+    async def scenario():
+        app = await _build_app(
+            monkeypatch, tmp_path, agents=("finance", "support"),
+            scopes={TOKEN: {"scopes": ["read", "write"], "agents": ["support"]}},
+        )
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8765",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as c:
+            model = {"model": asked} if asked else {}
+            chat = {**model, "messages": [{"role": "user", "content": "hi"}]}
+            ran = [
+                await c.post("/v1/chat/completions", json=chat),
+                await c.post("/v1/chat/completions", json={**chat, "stream": True}),
+                await c.post("/v1/responses", json={**model, "input": "hi"}),
+            ]
+            call = {"name": asked, "arguments": {"message": "hi"}}
+            mcp = await c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})
+            tools = await c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            listed = [
+                (await c.get("/info")).json()["agents"],
+                [m["id"] for m in (await c.get("/v1/models")).json()["data"]],
+                [t["name"] for t in tools.json()["result"]["tools"]],
+            ]
+            return ran, mcp, listed
+
+    ran, mcp, listed = asyncio.run(scenario())
+    assert listed == [["support"]] * 3
+    if runs:
+        assert all(r.status_code == 200 and f"{runs} ran" in r.text for r in [*ran, mcp])
+    else:
+        assert [r.status_code for r in ran] == [403] * 3
+        assert mcp.json()["error"]["code"] == -32602
+        assert not any("finance ran" in r.text for r in [*ran, mcp])
+
+
+def test_stored_response_of_another_agent_is_not_found():
+    """A limit set after a background run hides the run of an agent outside it."""
+    from praisonai_bot.gateway.api_endpoints import GatewayApiEndpoints
+
+    endpoints = GatewayApiEndpoints(SimpleNamespace(list_agents=lambda: ["finance"]))
+    endpoints._responses["r1"] = {"agent_id": "finance", "owner": "anon:1"}
+    request = SimpleNamespace(path_params={"id": "r1"}, headers={})
+    assert endpoints._lookup_owned(request)[1] is not None
+
+    def limited():
+        endpoints._agent_limit_var.set(["support"])
+        return endpoints._lookup_owned(request)[1]
+
+    assert contextvars.copy_context().run(limited) is None
+
+
+@pytest.mark.parametrize("hook, token, status", [
+    ({"agent": "support"}, TOKEN, 200),
+    ({"agent": "finance"}, TOKEN, 403),
+    ({}, TOKEN, 403),  # runs the first registered agent, finance
+    ({"agent": "finance", "auth": "hook-secret-0123456789"}, "hook-secret-0123456789", 200),
+    ({"agent": "finance", "action": "wake"}, TOKEN, 200),
+])
+def test_agent_limit_of_the_gateway_token_counts_on_hooks(monkeypatch, tmp_path, hook, token, status):
+    """A hook without ``auth`` is called with the gateway token, so its agent limit applies."""
+    async def scenario():
+        app = await _build_app(
+            monkeypatch, tmp_path, agents=("finance", "support"), hook=hook,
+            scopes={TOKEN: {"scopes": ["read", "write"], "agents": ["support"]}},
+        )
+        return await _call(app, "/hooks/{path:path}", "POST", {"Authorization": f"Bearer {token}"})
+
+    assert asyncio.run(scenario()).status_code == status

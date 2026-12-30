@@ -9,6 +9,7 @@ TDD: Tests written first for:
 - TrainingHook class
 """
 
+import pytest
 from unittest.mock import Mock, patch
 
 
@@ -298,6 +299,129 @@ class TestTrainingHook:
         assert "[TRAINING GUIDANCE]" in result.modified_input.get("prompt", "")
         assert "Be concise" in result.modified_input.get("prompt", "")
         assert "Use examples" in result.modified_input.get("prompt", "")
+
+
+class TestSharedRegistry:
+    """Agents use one hook registry by default."""
+
+    @staticmethod
+    def _prompt(registry, agent_name):
+        from praisonaiagents.hooks import BeforeAgentInput, HookEvent, HookRunner
+
+        event = BeforeAgentInput(
+            session_id="s", cwd="/tmp", event_name="before_agent",
+            timestamp="0", agent_name=agent_name, prompt="Hello",
+        )
+        HookRunner(registry=registry).execute_sync(HookEvent.BEFORE_AGENT, event)
+        return event.prompt
+
+    @staticmethod
+    def _train(agent, suggestion):
+        from praisonai_train.train.agents.hook import apply_training
+        from praisonai_train.train.agents.models import TrainingProfile
+
+        assert apply_training(agent, profile=TrainingProfile(
+            agent_name=agent.name, suggestions=[suggestion], quality_score=8.0,
+            summary="", iteration_num=1, session_id="train-123",
+        ))
+
+    @staticmethod
+    def _agent(registry, name):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(name=name, _hook_runner=SimpleNamespace(registry=registry))
+
+    def test_training_applied_again_replaces_the_earlier_one(self):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        agent = self._agent(registry, "a")
+        self._train(agent, "old rule")
+        self._train(agent, "new rule")
+        prompt = self._prompt(registry, "a")
+        assert "new rule" in prompt and "old rule" not in prompt
+
+    @pytest.mark.parametrize("name", ["a", None])
+    def test_agents_of_one_name_do_not_add_up(self, name):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        for number in range(3):
+            self._train(self._agent(registry, name), f"rule {number}")
+        prompt = self._prompt(registry, name)
+        assert prompt.count("[TRAINING GUIDANCE]") == 1
+        assert "rule 2" in prompt
+
+    def test_removed_training_can_be_applied_again(self):
+        from praisonai_train.train.agents.hook import remove_training
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        agent = self._agent(registry, "a")
+        self._train(agent, "rule")
+        assert remove_training(agent) is True
+        assert self._prompt(registry, "a") == "Hello"
+        self._train(agent, "rule")
+        assert "rule" in self._prompt(registry, "a")
+
+    def test_removing_replaced_training_reports_that_nothing_was_removed(self):
+        from praisonai_train.train.agents.hook import remove_training
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        first, second = self._agent(registry, "a"), self._agent(registry, "a")
+        self._train(first, "old rule")
+        self._train(second, "new rule")
+        assert remove_training(first) is False
+        assert "new rule" in self._prompt(registry, "a")
+        assert remove_training(second) is True
+        assert self._prompt(registry, "a") == "Hello"
+
+    @pytest.mark.parametrize("options", [
+        {"name": "a", "instructions": "Be helpful"},
+        {"instructions": "Be helpful"},
+        {"role": "Helper"},
+    ])
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_a_real_agent_is_guided(self, options, tmp_path, monkeypatch):
+        import asyncio
+        from praisonaiagents import Agent
+        from praisonaiagents.cli_backend.protocols import CliBackendResult
+        from praisonaiagents.hooks import HookRegistry
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.chdir(tmp_path)
+        prompts = []
+
+        class Backend:
+            async def execute(self, prompt, **kwargs):
+                prompts.append(prompt)
+                return CliBackendResult(content="ok")
+
+            async def stream(self, prompt, **kwargs):
+                yield None
+
+        agent = Agent(hooks=HookRegistry(), cli_backend=Backend(), **options)
+        self._train(agent, "rule a")
+        agent.chat("Hello")
+        asyncio.run(agent.achat("Hello"))
+        assert len(prompts) == 2
+        assert all("rule a" in prompt for prompt in prompts)
+
+    def test_each_agent_gets_only_its_own_guidance(self):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        self._train(self._agent(registry, None), "rule of the unnamed")
+        self._train(self._agent(registry, "a"), "rule a")
+        self._train(self._agent(registry, "b"), "rule b")
+        assert "unnamed" not in self._prompt(registry, "a")
+        assert "rule a" in self._prompt(registry, "a")
+        assert "rule b" not in self._prompt(registry, "a")
+        assert "rule b" in self._prompt(registry, "b")
+        assert self._prompt(registry, "c") == "Hello"
 
 
 class TestCLIApplyCommand:

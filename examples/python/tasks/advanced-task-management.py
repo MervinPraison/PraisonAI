@@ -178,6 +178,7 @@ decision_task = Task(
 # Risk analysis task (conditional)
 risk_analysis = Task(
     name="risk_analysis",
+    then_task="final_report",
     description="Conduct detailed risk analysis for renewable energy investment recommendations",
     expected_output="Comprehensive risk assessment with mitigation strategies",
     agent=analyst,

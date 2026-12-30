@@ -734,8 +734,8 @@ class Task:
 
         logger.info(f"Memory object exists: {self.memory is not None}")
         # An answer that a guardrail emptied has nothing to store or to score.
-        if task_output.raw and self.memory and self._verify_memory_ready():
-            logger.info(f"Memory config: {self.memory.cfg}")
+        if task_output.raw and self.memory:
+            logger.info(f"Memory config: {getattr(self.memory, 'cfg', None)}")
             # Store task output in memory
             try:
                 logger.info(f"Task {self.id}: Storing task output in memory...")
@@ -746,7 +746,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else "Agent",
+                    (self.agent.name if self.agent else None) or task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")
@@ -779,11 +779,21 @@ class Task:
                         # For standard model strings
                         llm_model = self.agent.llm
 
-                metrics = self.memory.calculate_quality_metrics(
-                    task_output.raw,
-                    self.expected_output,
-                    llm=llm_model
-                )
+                from ..memory.memory import Memory
+
+                calculate_quality = self.memory.calculate_quality_metrics
+                # The built-in evaluator makes a synchronous LLM request and
+                # does not access a memory adapter. Keep custom evaluators and
+                # adapter operations on the caller's thread.
+                if (
+                    type(self.memory) is Memory
+                    and getattr(calculate_quality, "__func__", None) is Memory.calculate_quality_metrics
+                ):
+                    metrics = await asyncio.to_thread(
+                        calculate_quality, task_output.raw, self.expected_output, llm=llm_model
+                    )
+                else:
+                    metrics = calculate_quality(task_output.raw, self.expected_output, llm=llm_model)
                 logger.info(f"Task {self.id}: Quality metrics calculated: {metrics}")
 
                 quality_score = metrics.get("accuracy", 0.0)

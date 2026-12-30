@@ -19,10 +19,12 @@ Design (deliberately lightweight — stdlib only, no new dependencies):
   is part of a secret is not half-masked.
 * ``level="standard"`` redacts secrets and absolute paths in every string. This
   includes any ``key: value`` / ``key = value`` pair whose key *contains* a
-  secret word (``api_key``, ``secret``, ``token``, ``password``, ``access_key``),
+  secret word (``api_key``, ``secret``, ``token``, ``password``, ``private_key``) or
+  ends in ``auth``,
   so shapes like ``AWS_SECRET_ACCESS_KEY=…`` and ``STRIPE_SECRET_KEY=…`` are
   caught, not only keys that end in one. The key may be quoted, as in JSON text.
-  In a mapping, text and long numbers under such a key are masked and the key is kept.
+  In a mapping, text and long numbers under such a key are masked and the key is kept,
+  also in a list or mapping below it, and in ``{"name": "password", "value": "x"}``.
   Usage numbers such as ``total_tokens`` stay as they are.
   ``level="strict"`` additionally masks values that look like credentials in a
   broader set of shapes (bearer tokens, PEM private-key blocks) — trading a
@@ -46,7 +48,9 @@ REDACT_LEVELS: Tuple[str, ...] = ("standard", "strict")
 # A name that contains a secret word. It is taken whole from its first character,
 # so a long token that is not a name is read once.
 _SECRET_KEY = (
-    r"(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
+    r"(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key"
+    r"|passwd|passphrase|authorization|(?:private|signing|encryption|account|master|auth)[_-]?key"
+    r"|auth(?![A-Za-z0-9_.\-])))"
     r"[A-Za-z0-9_.\-]+"
 )
 
@@ -168,10 +172,23 @@ def _collect_registered_secrets() -> List[str]:
     return sorted(values, key=len, reverse=True)
 
 
+def _credential_rules() -> Tuple[Callable, Callable]:
+    """``credential_items`` and ``credential_pair`` of the core package, or stand-ins that find nothing."""
+    try:
+        from praisonaiagents.secrets import credential_items, credential_pair
+    except ImportError:  # an older core package
+        return lambda text, is_name: [], lambda mapping: (None, "")
+    return credential_items, credential_pair
+
+
+def _is_secret_name(name: Any) -> bool:
+    return isinstance(name, str) and _may_hold_name(name) and bool(_FIELD.search(name))
+
+
 def _may_hold_name(text: str) -> bool:
     """Whether ``_SECRET_KEY`` can match in ``text``; a quick look before the patterns."""
     lower = text.lower()
-    return not text.isascii() or any(word in lower for word in ("key", "secret", "token", "password"))
+    return not text.isascii() or any(word in lower for word in ("key", "secret", "token", "pass", "auth"))
 
 
 def _quoted_end(text: str, start: int, opener: str) -> Optional[Tuple[int, int]]:
@@ -350,6 +367,13 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
             spans += _pattern_spans(text, closed, [_PAIR, *others] if signs and _may_hold_name(shown) else others, shown)
         if named and '"' in text and ("\n" in text or "\r" in text):
             spans += _lines_spans(text)
+    if signs and _may_hold_name(text):  # the values below or beside a name keep their quotes
+        for start, end, name in _credential_rules()[0](text, _is_secret_name):
+            quote = re.match(r"\w*(\\{0,3}['\"])", text[start:end])
+            if quote:
+                start, end = start + quote.end(), end - len(quote[1]) * text.endswith(quote[1], start + quote.end(), end)
+            if end - start >= _MIN_VALUE and (quote or not _COUNT.search(name)):
+                spans.append((start, end, "secret"))
     merged: List[Tuple[int, int, str]] = []
     for start, end, category in sorted(spans):
         if merged and start < merged[-1][1]:
@@ -366,7 +390,7 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
 
 def _is_secret_field(name: Any, value: Any) -> bool:
     """Whether a mapping entry holds a value to mask, by the name rule used for text."""
-    if not isinstance(name, str) or not (_may_hold_name(name) and _FIELD.search(name)):
+    if not _is_secret_name(name):
         return False
     if isinstance(value, str):
         return len(value) >= _MIN_VALUE and not _PLACEHOLDER.fullmatch(f'"{value}"')
@@ -413,27 +437,30 @@ def _redact_value(
     paths: List[str],
     strict: bool,
     as_json: bool,
+    name: Any = None,
 ) -> Any:
+    """``name`` is the secret field that ``value`` belongs to, if any."""
     args = (mapper, secrets, paths, strict, as_json)
+    if _is_secret_field(name, value):
+        return mapper.get("secret", str(value))
     if isinstance(value, str):
         return _redact_string(value, *args)
     if isinstance(value, dict):
         out: Dict[Any, Any] = {}
         counts: Dict[Any, int] = {}
+        field, pair_name = _credential_rules()[1](value)
         for key, item in value.items():
-            name = base = _redact_string(key, *args)
-            while name != key and (name in value or name in out):  # keep every entry
+            shown = base = _redact_string(key, *args)
+            while shown != key and (shown in value or shown in out):  # keep every entry
                 counts[base] = counts.get(base, 1) + 1
-                name = f"{base} ({counts[base]})"
-            out[name] = (
-                mapper.get("secret", str(item)) if _is_secret_field(key, item)
-                else _redact_value(item, *args)
-            )
+                shown = f"{base} ({counts[base]})"
+            own = pair_name if key == field and _is_secret_name(pair_name) else key
+            out[shown] = _redact_value(item, *args, own if _is_secret_name(own) else name)
         return out
     if isinstance(value, list):
-        return [_redact_value(v, *args) for v in value]
+        return [_redact_value(v, *args, name) for v in value]
     if isinstance(value, tuple):
-        return tuple(_redact_value(v, *args) for v in value)
+        return tuple(_redact_value(v, *args, name) for v in value)
     if isinstance(value, (int, float)) and any(s in str(value) for s in secrets):
         return _redact_string(str(value), *args)
     return value

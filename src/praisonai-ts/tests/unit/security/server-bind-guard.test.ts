@@ -123,7 +123,7 @@ function listenSites(dir: string): string[] {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...listenSites(full));
     else if (entry.name.endsWith('.ts') && LISTEN_SITE.test(stripComments(fs.readFileSync(full, 'utf8')))) {
-      out.push(path.relative(SRC, full));
+      out.push(path.relative(SRC, full).split(path.sep).join('/'));
     }
   }
   return out;

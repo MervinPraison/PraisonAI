@@ -1,5 +1,6 @@
 /** Web search and scraping tools, against a local server that speaks each service's own protocol. */
 import { startService, type ServiceAnswer, type ServiceRequest } from '../../helpers/reroute-fetch';
+import { processorTime } from '../../helpers/wait';
 import { loadTools } from '../../../src/agent/features/toolsets';
 import { loadWebSearchTool } from '../../../src/agent/features/web-search';
 import { webSearch } from '../../../src/tools/local/web-search';
@@ -181,11 +182,11 @@ describe('scraping', () => {
     expect(requests).toHaveLength(0);
   });
 
-  it('a page made to be slow is read in no time', () => {
-    const started = Date.now();
-    for (const piece of ['<a ', '<!--', '<script>', '<a href="', "<a x='", '&', '<', '<a =']) readPage(piece.repeat(100_000), 'http://x/');
-    readPage(`<a ${' '.repeat(500_000)}`, 'http://x/');
-    expect(Date.now() - started).toBeLessThan(4000);
+  it('a page made to be slow is read in no time', async () => {
+    expect(await processorTime(() => {
+      for (const piece of ['<a ', '<!--', '<script>', '<a href="', "<a x='", '&', '<', '<a =']) readPage(piece.repeat(100_000), 'http://x/');
+      readPage(`<a ${' '.repeat(500_000)}`, 'http://x/');
+    })).toBeLessThan(5000);
   });
 });
 

@@ -11,7 +11,7 @@ praisonai-bot bot start --config bot.yaml
 
 Protocols live in `praisonaiagents`; this package holds platform adapters and the WebSocket gateway server.
 
-This package requires `praisonaiagents>=1.11.0`. With `allow_bots: true`,
+This package requires `praisonaiagents>=1.12.0`. With `allow_bots: true`,
 the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
@@ -50,6 +50,12 @@ Retry with the same event ID to check the receipt:
   retry after the indicated delay. If an existing SQLite database is
   unreadable, even a retry without a grouping key may need to wait: the
   gateway cannot tell whether that event was already accepted.
+
+A repeat of an event without a group returns **200** with `ok: true` and
+`deduplicated: true` in every state, so read `state` for the outcome of the
+first request: `executing`, `completed` or `uncertain`. The gateway remembers
+the latest 1,000 requests in memory. After a restart or a change of
+`hooks_idempotency`, a repeat has no `state`.
 
 Include only needed fields in templates. SQLite retains the rendered message
 and session key until execution starts. The default limits are 64 MiB of
@@ -96,6 +102,25 @@ counted per agent copy until restart), `max_execution_time` (seconds per turn) a
 [`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
 for four Telegram bots in one group and a 07:00 briefing.
 
+### Limit every member of a room
+
+`max_steps` and `permission_mode` on the room apply to every member turn:
+
+```yaml
+rooms:
+  team:
+    agents: [lead, researcher, writer]
+    max_steps: 8               # model and tool steps per member turn
+    permission_mode: dont_ask  # or plan
+```
+
+`dont_ask` refuses every tool that would need approval; `plan` allows only
+read-only tools, judged by their name and approval rules. Both keys can only
+make a member stricter, and only in this room. A member that cannot keep a
+limit is left out and logged: an agent with a `cli_backend`, or for
+`permission_mode` one with `all_tools=True` approval. A guardrail retry starts a
+new step count. Agents that a member hands work to keep their own limits.
+
 ### Route a room message to selected agents
 
 Set `routing: auto` on a gateway room to let the configured auxiliary model
@@ -127,8 +152,10 @@ usual `speaker: text` format.
 ### Run a schedule with conversation context and no notification
 
 In `gateway.yaml`, name the conversation on the job itself and omit
-`deliver` to keep the run silent. The agent must already be configured for
-that session or support selecting it at call time.
+`deliver` to keep the run silent. An agent configured for another session, or
+for none, runs the job on a copy bound to the named session. An agent that
+cannot be copied, for example one with its own `backend` or a `RouterAgent`,
+must already be configured for that session; otherwise the job fails.
 
 ```yaml
 schedules:

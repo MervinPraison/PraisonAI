@@ -1,0 +1,54 @@
+{
+  "$source": "https://docs.discord.com/developers/events/gateway#message-content-intent",
+  "op": 0,
+  "s": 3,
+  "t": "MESSAGE_CREATE",
+  "d": {
+    "id": "1200000000000000012",
+    "channel_id": "1100000000000000901",
+    "channel_type": 0,
+    "author": {
+      "id": "1100000000000000005",
+      "username": "ann.example",
+      "global_name": "Ann",
+      "discriminator": "0",
+      "avatar": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "public_flags": 0,
+      "avatar_decoration_data": null,
+      "collectibles": null,
+      "primary_guild": null
+    },
+    "content": "",
+    "timestamp": "2026-11-02T09:15:27.299000+00:00",
+    "edited_timestamp": null,
+    "tts": false,
+    "mention_everyone": false,
+    "mentions": [],
+    "mention_roles": [],
+    "attachments": [],
+    "embeds": [],
+    "components": [],
+    "pinned": false,
+    "type": 0,
+    "flags": 0,
+    "nonce": "1200000000000000500",
+    "guild_id": "1100000000000000900",
+    "member": {
+      "nick": "Annie",
+      "avatar": null,
+      "banner": null,
+      "roles": [
+        "1100000000000000910"
+      ],
+      "joined_at": "2025-03-13T19:19:14.040000+00:00",
+      "premium_since": null,
+      "deaf": false,
+      "mute": false,
+      "flags": 0,
+      "pending": false,
+      "communication_disabled_until": null,
+      "avatar_decoration_data": null,
+      "collectibles": null
+    }
+  }
+}

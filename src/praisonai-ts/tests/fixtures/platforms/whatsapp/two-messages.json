@@ -1,0 +1,59 @@
+{
+  "$source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/text",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100000000000900",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550100001",
+              "phone_number_id": "100000000000001"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Ann Example"
+                },
+                "wa_id": "15550100123",
+                "user_id": "US.10000000000000000123"
+              },
+              {
+                "profile": {
+                  "name": "Cy Example"
+                },
+                "wa_id": "15550100124",
+                "user_id": "US.10000000000000000124"
+              }
+            ],
+            "messages": [
+              {
+                "from": "15550100123",
+                "from_user_id": "US.10000000000000000123",
+                "id": "wamid.MADEUP0015==",
+                "timestamp": "1793610015",
+                "type": "text",
+                "text": {
+                  "body": "First question"
+                }
+              },
+              {
+                "from": "15550100124",
+                "from_user_id": "US.10000000000000000124",
+                "id": "wamid.MADEUP0016==",
+                "timestamp": "1793610016",
+                "type": "text",
+                "text": {
+                  "body": "Second question"
+                }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

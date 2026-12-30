@@ -245,9 +245,12 @@ def backoff_delay(
     cap: float = 300.0,
     jitter: float = 0.1,
 ) -> float:
-    """Exponential backoff with jitter, capped. Used by both sync & async schedulers."""
+    """Exponential backoff with jitter, capped. Used by both sync & async schedulers.
+
+    ``attempt`` counts from 0: about 30, 60, 120, 240, then 300 seconds by default.
+    """
     import random
-    delay = min(max(initial, base ** attempt), cap)
+    delay = min(initial * base ** attempt, cap)
     # Apply multiplicative jitter to avoid thundering herd
     return delay * random.uniform(1 - jitter, 1 + jitter)
 

@@ -34,6 +34,7 @@ import time
 from .._logging import get_logger
 from ..utils.turn_limit import left_behind
 from ._fast_views import FastView, parse_completion, parse_response, to_sdk
+from .error_classifier import _is_billing_response
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -372,6 +373,8 @@ class _SdkErrors:
             self.hx = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
 
     def should_retry(self, response):
+        if _is_billing_response(response):  # same rule as the SDK clients' response hooks
+            return False
         if self._private:
             return self._private[0](response)
         flag = response.headers.get("x-should-retry")

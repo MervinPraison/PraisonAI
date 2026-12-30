@@ -13,6 +13,7 @@ Verifies that:
 
 import asyncio
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -231,3 +232,35 @@ async def test_apply_rotation_no_auth_token_in_config_is_noop():
 
 def test_close_code_enum_value():
     assert GatewayCloseCode.CREDENTIALS_ROTATED.value == "credentials_rotated"
+
+
+@pytest.mark.parametrize("host, token, adopted", [
+    ("0.0.0.0", "changeme", False),
+    ("0.0.0.0", "${NEW_GATEWAY_TOKEN}", False),
+    ("0.0.0.0", "another-strong-token-0123456789", True),
+    ("127.0.0.1", "changeme", True),  # a warning at start-up, as before
+])
+def test_reload_applies_the_token_rule_of_the_bind(monkeypatch, tmp_path, host, token, adopted):
+    """A reload refuses the placeholder tokens that an external start refuses."""
+    old = "a-strong-token-0123456789"
+    monkeypatch.setenv("NEW_GATEWAY_TOKEN", "Change-Me")
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", old)
+    gateway = WebSocketGateway(host=host, config=GatewayConfig(host=host, bind_host=host, auth_token=old))
+    for name in ("start_channels", "stop_channels"):
+        monkeypatch.setattr(gateway, name, AsyncMock())
+    gateway._channel_bots["telegram"] = object()
+    path = tmp_path / "gateway.yaml"
+    text = (
+        "gateway: {auth_token: '%s'}\nagents: {a: {instructions: x}}\n"
+        "channels: {telegram: {token: t, routes: {default: a}}}\n"
+    )
+
+    async def scenario():
+        path.write_text(text % old)
+        await gateway.reload_config(str(path))
+        path.write_text(text % token)
+        await gateway.reload_config(str(path))
+
+    asyncio.run(scenario())
+    assert (gateway.config.auth_token == old) is not adopted
+    assert (gateway._reload_status.last_result == "failed") is not adopted

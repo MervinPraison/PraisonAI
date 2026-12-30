@@ -10,19 +10,62 @@ byte-for-byte unchanged. Set it via :meth:`GoalLoopMixin.run_goal` (or the
 ``goal=``/``goal_criteria=`` params on ``start``).
 """
 
-from typing import Any, Optional, Tuple, TYPE_CHECKING
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple, Union, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 
 
 if TYPE_CHECKING:
+    from ..agent.autonomy import AutonomyResult
     from .models import GoalCriteria, GoalState
 
 logger = get_logger(__name__)
 
+
+class _GoalResumeError(RuntimeError, PraisonAIError):
+    """An existing goal checkpoint could not be read safely."""
+
+
+def _goal_resume_failure(exc: _GoalResumeError) -> "AutonomyResult":
+    from ..agent.autonomy import AutonomyResult
+
+    logger.warning("Goal resume stopped: %s", exc.__cause__ or exc)
+    return AutonomyResult(
+        success=False,
+        output="Could not read saved goal state. Retry the resume.",
+        completion_reason="error",
+        error=str(exc.__cause__ or exc),
+    )
+
+
 # Fail-open safety valve: after this many consecutive unparseable judge
 # responses, auto-pause so a weak judge cannot silently burn the whole budget.
 _MAX_CONSECUTIVE_PARSE_FAILURES = 3
+
+
+def _parse_deadline(value: Any) -> datetime:
+    """Return ``value`` (aware datetime or ISO 8601 string) as a UTC datetime.
+
+    Raises:
+        ValueError: If it cannot be parsed or has no time zone.
+    """
+    parsed = value
+    try:
+        if isinstance(value, str):
+            # Python 3.10 cannot parse a final "Z".
+            parsed = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith("Z") else value
+            )
+        if isinstance(parsed, datetime) and parsed.utcoffset() is not None:
+            return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid goal deadline {value!r}: {exc}") from exc
+    raise ValueError(
+        f"Invalid goal deadline {value!r}: use a datetime with a time zone, or an "
+        "ISO 8601 string with an offset or 'Z', such as '2030-01-31T17:00:00Z'"
+    )
 
 
 class GoalLoopMixin:
@@ -61,34 +104,82 @@ class GoalLoopMixin:
         except Exception as exc:  # pragma: no cover - persistence is best-effort
             logger.debug("Persisting goal state failed: %s", exc)
 
-    def _load_goal_state(self) -> Optional["GoalState"]:
-        """Load a persisted GoalState from the session store, if any."""
-        # The store is created lazily on the first chat(); a fresh Agent in a
-        # new process would otherwise see no store and restart the goal.
+    def _ensure_goal_session_store(self) -> None:
+        """Create the session store now instead of on the first chat()."""
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
             try:
                 init_store()
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.debug("Initialising session store failed: %s", exc)
+
+    async def _aensure_goal_session_store(self) -> None:
+        """Finish lazy history restoration before propagating cancellation."""
+        import asyncio
+
+        pending = asyncio.create_task(asyncio.to_thread(self._ensure_goal_session_store))
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # Initialization can restore chat_history and mutate the session
+            # store reference. A cancelled caller must not race those writes.
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+            pending.result()
+            raise
+
+    def _goal_checkpoint_source(self) -> Tuple[Any, str]:
         store = getattr(self, "_session_store", None) or getattr(
             self, "session_store", None
         )
+        if (
+            store is None
+            and getattr(self, "_session_id", None) is not None
+            and getattr(self, "_db", None) is None
+        ):
+            raise _GoalResumeError("Saved goal checkpoint is unreadable")
+        return store, self._goal_state_key().split(":", 1)[1]
+
+    def _load_goal_state(self) -> Optional["GoalState"]:
+        """Load a persisted GoalState, initializing the lazy session first."""
+        self._ensure_goal_session_store()
+        return self._read_goal_state(*self._goal_checkpoint_source())
+
+    @staticmethod
+    def _read_goal_state(store: Any, session_id: str) -> Optional["GoalState"]:
+        """Read a checkpoint using only the captured store and session ID."""
         if store is None:
             return None
         try:
-            session = store.get_session(
-                self._goal_state_key().split(":", 1)[1]
-            )
-            data = getattr(session, "metadata", {}).get("goal_state")
-        except Exception:  # pragma: no cover - persistence is best-effort
-            return None
-        if not data:
-            return None
-        from .models import GoalState
+            from ..session.protocols import StrictSessionReadProtocol
 
-        self._goal_state = GoalState.from_dict(data)
-        return self._goal_state
+            try:
+                from sqlite3 import OperationalError
+            except ImportError:
+                retry_errors: tuple[type[Exception], ...] = (OSError,)
+            else:
+                retry_errors = (OSError, OperationalError)
+            read = (
+                store.get_session_strict if isinstance(store, StrictSessionReadProtocol)
+                else getattr(store, "get_session", None)
+            )
+            if not callable(read):
+                return None
+            try:
+                session = read(session_id)
+            except retry_errors:
+                session = read(session_id)
+            data = getattr(session, "metadata", {}).get("goal_state")
+            if not data:
+                return None
+            from .models import GoalState
+
+            return GoalState.from_dict(data)
+        except Exception as exc:
+            raise _GoalResumeError("Saved goal checkpoint is unreadable") from exc
 
     # -- judge gate ------------------------------------------------------------
 
@@ -233,12 +324,18 @@ class GoalLoopMixin:
         import asyncio
         task = asyncio.ensure_future(asyncio.to_thread(self._goal_gate, response))
         try:
-            return await task
+            # A cancelled task handle cannot be joined, even if its thread is still running.
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
             # Let the in-flight gate finish so its state mutations complete
             # before run_goal_async's finally clears _goal_state, then re-raise.
             try:
-                await asyncio.shield(task)
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue  # a second cancel must not skip the join
+                task.result()
             except Exception:
                 logger.debug(
                     "Goal gate failed while the run was being cancelled",
@@ -254,32 +351,82 @@ class GoalLoopMixin:
         criteria: Optional["GoalCriteria"],
         max_turns: int,
         resume: bool,
+        deadline: Optional[Union[str, datetime]] = None,
     ) -> "GoalState":
         """Resume a persisted paused/active state for the same goal, else start fresh.
 
         A saved ``active`` state means the previous process died mid-run, so
-        it is resumed like a ``paused`` one.
+        it is resumed like a ``paused`` one. A saved deadline is kept unless a
+        new one is given.
         """
+        deadline_utc = None if deadline is None else _parse_deadline(deadline).isoformat()
+        saved = self._load_goal_state() if resume else None
+        return self._activate_goal_state(goal, criteria, max_turns, deadline_utc, saved)
+
+    def _activate_goal_state(
+        self,
+        goal: str,
+        criteria: Optional["GoalCriteria"],
+        max_turns: int,
+        deadline_utc: Optional[str],
+        saved: Optional["GoalState"],
+    ) -> "GoalState":
         from .models import GoalState
 
-        if resume:
-            saved = self._load_goal_state()
-            if (
-                saved is not None
-                and saved.status in ("paused", "active")
-                and saved.goal == goal
-            ):
-                # Resume the paused run in place (keep turns_used/verdict).
-                saved.status = "active"
-                if criteria is not None:
-                    saved.criteria = criteria
-                saved.max_turns = max_turns
-                saved.consecutive_parse_failures = 0
-                self._goal_state = saved
-                return saved
-        state = GoalState(goal=goal, criteria=criteria, max_turns=max_turns)
+        if saved is not None and saved.status in ("paused", "active") and saved.goal == goal:
+            saved.status = "active"
+            if criteria is not None:
+                saved.criteria = criteria
+            if deadline_utc is not None:
+                saved.deadline = deadline_utc
+            saved.max_turns = max_turns
+            saved.consecutive_parse_failures = 0
+            self._goal_state = saved
+            return saved
+        state = GoalState(
+            goal=goal, criteria=criteria, max_turns=max_turns, deadline=deadline_utc
+        )
         self._goal_state = state
         return state
+
+    def _apply_goal_deadline(
+        self, kwargs: Dict[str, Any]
+    ) -> Optional["AutonomyResult"]:
+        """Limit ``kwargs["timeout_seconds"]`` to the time left for the goal.
+
+        Saves the state first, so a crash in the first turn keeps the deadline.
+        Returns the ``timeout`` result when no time is left, otherwise ``None``.
+        Does nothing for a goal without a deadline.
+        """
+        state = self._goal_state
+        if state is None or state.deadline is None:
+            return None
+        try:
+            deadline = _parse_deadline(state.deadline)
+        except ValueError as exc:
+            logger.warning("Ignoring the saved goal deadline: %s", exc)
+            state.deadline = None
+            return None
+        self._ensure_goal_session_store()  # not created yet with resume=False
+        self._persist_goal_state()
+        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+        if remaining <= 0:
+            from ..agent.autonomy import AutonomyResult
+
+            # The caller's ``finally`` saves this.
+            state.status = "paused"
+            state.last_reason = "deadline reached"
+            return AutonomyResult(
+                success=False,
+                output="Goal deadline reached",
+                completion_reason="timeout",
+                iterations=0,
+            )
+        # 0 and None both mean "no limit" in the autonomous loop.
+        kwargs["timeout_seconds"] = min(
+            remaining, kwargs.get("timeout_seconds") or remaining
+        )
+        return None
 
     def run_goal(
         self,
@@ -290,6 +437,7 @@ class GoalLoopMixin:
         max_turns: int = 20,
         judge_model: Optional[str] = None,
         resume: bool = True,
+        deadline: Optional[Union[str, datetime]] = None,
         **kwargs: Any,
     ):
         """Run a goal-gated autonomous loop.
@@ -307,14 +455,32 @@ class GoalLoopMixin:
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.
+            deadline: Moment at which the goal must stop, as a datetime with a
+                time zone or an ISO 8601 string with an offset or ``Z``. It is
+                saved with the goal in the agent's session, so a resumed run
+                keeps it; pass a new one to replace it. Once it has passed, the
+                result has ``completion_reason="timeout"`` and no model is
+                called. ``timeout_seconds`` alone still counts from each call;
+                with both, the earlier limit applies.
 
         Returns:
             :class:`~praisonaiagents.agent.autonomy.AutonomyResult`.
+
+        Raises:
+            ValueError: If ``deadline`` has no time zone or cannot be parsed.
         """
+        if deadline is not None:  # reject a bad value before changing the agent
+            deadline = _parse_deadline(deadline)
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        try:
+            self._resume_or_new_goal_state(goal, criteria, max_turns, resume, deadline)
+        except _GoalResumeError as exc:
+            return _goal_resume_failure(exc)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(kwargs)
+            if expired is not None:
+                return expired
             return self.run_autonomous(task, **kwargs)
         finally:
             # Persist a terminal/paused state before clearing so a later call
@@ -342,13 +508,37 @@ class GoalLoopMixin:
         max_turns: int = 20,
         judge_model: Optional[str] = None,
         resume: bool = True,
+        deadline: Optional[Union[str, datetime]] = None,
         **kwargs: Any,
     ):
-        """Async variant of :meth:`run_goal`."""
+        """Async variant of :meth:`run_goal`.
+
+        ``deadline`` works the same: it is saved with the goal and kept on
+        resume, while ``timeout_seconds`` alone still counts from each call.
+        """
+        import asyncio
+
+        deadline_utc = None if deadline is None else _parse_deadline(deadline).isoformat()
+        if not resume and deadline is not None:
+            await self._aensure_goal_session_store()
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        try:
+            saved = None
+            if resume:
+                await self._aensure_goal_session_store()
+                # This read no longer initializes the agent or restores its
+                # history, and its result is activated only on the loop thread.
+                saved = await asyncio.to_thread(
+                    self._read_goal_state, *self._goal_checkpoint_source()
+                )
+            self._activate_goal_state(goal, criteria, max_turns, deadline_utc, saved)
+        except _GoalResumeError as exc:
+            return _goal_resume_failure(exc)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(kwargs)
+            if expired is not None:
+                return expired
             return await self.run_autonomous_async(task, **kwargs)
         finally:
             self._persist_goal_state()

@@ -550,3 +550,33 @@ def test_many_keys_with_one_masked_name_are_all_kept():
 def test_a_name_in_other_letters_is_recognised():
     text = "pa\u017f\u017fword=hunter2222 and api_\u212aey: hunter3333"
     assert redact_transcript({"m": text}) == {"m": "[redacted:secret:1] and [redacted:secret:2]"}
+
+
+HELD = {
+    "list": {"auth": ["longervalue1", "longervalue2"]},
+    "plural": {"passwords": ["longervalue1"], "tokens": ("longervalue2",)},
+    "mapping": {"api_keys": {"main": "longervalue1", "more": ["longervalue2", 123456789]}},
+    "pair": {"name": "DB_PASSWORD", "value": "longervalue1"},
+    "value first": {"value": "longervalue1", "key": "api_key"},
+    "other names": {"private_key": "longervalue1", "auth": "longervalue2", "db_passphrase": "longervalue3"},
+}
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("level", REDACT_LEVELS)
+@pytest.mark.parametrize("form", [
+    lambda d: d, json.dumps, lambda d: json.dumps(d, indent=2), repr, lambda d: json.dumps({"out": json.dumps(d)}),
+], ids=["data", "json", "indented", "repr", "escaped"])
+@pytest.mark.parametrize("held", HELD)
+def test_values_below_or_beside_a_secret_name_are_masked(held, form, level, as_json):
+    shown = str(redact_transcript({"m": form(HELD[held])}, level=level, as_json=as_json))
+    assert "longervalue" not in shown and "123456789" not in shown
+    assert "[redacted:secret:1]" in shown
+
+
+@pytest.mark.parametrize("data", [
+    {"tokens": {"prompt": 123456789, "x": "short"}}, {"author": ["Jane Smith long"]},
+    {"name": "color", "value": "longervalue1"}, {"auth_mode": "required", "keys": ["longervalue1"]}])
+def test_counts_and_other_names_stay(data):
+    for form in (dict, json.dumps):
+        assert redact_transcript({"m": form(data)}, as_json=True) == {"m": form(data)}

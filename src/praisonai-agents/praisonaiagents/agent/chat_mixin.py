@@ -29,7 +29,10 @@ from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
     yield_bound as _yield_bound,
 )
-from .tool_execution import MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel
+from .tool_execution import (
+    MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
+    _offered_first, _permission_rules, _server_name_check,
+)
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
 
@@ -45,10 +48,12 @@ _RECOVERY_NOT_APPLIED = object()
 
 _turns_lock = threading.Lock()
 
-# Per-turn loop guard: ``[agent, LoopGuard | None]`` bound by ``_enter_turn``. Copied
-# into tool worker threads with the context, so each turn has its own counters and
-# overlapping turns on a shared agent never exhaust each other's limits.
+# Per-turn loop state: ``[agent, LoopGuard | None, loop detector window]`` bound by
+# ``_enter_turn``. Copied into tool worker threads with the context, so each turn has its
+# own counters and overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
+# ``(agent, window)`` while an autonomous run is in a turn: its iterations share one window.
+_run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=None)
 
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
@@ -137,6 +142,39 @@ async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
 # Public names for other PraisonAI packages (G-22); the private names stay.
 raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
     _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
+
+
+def _raise_if_failed(turns, agent, reply):
+    """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
+    reply = _raise_if_cut(turns, agent, reply)
+    from .autonomy import AutonomyResult
+
+    # An adapter may use completion_reason for its own application data.
+    reason = reply.completion_reason if isinstance(reply, AutonomyResult) else None
+    if reason in ("timeout", "interrupted"):
+        raise InterruptedError(reply.output)
+    if reason == "error":
+        raise _turn_error(turns, agent) or RuntimeError(reply.error)
+    if reply is None and (error := _turn_error(turns, agent)) is not None:
+        raise error
+    return reply
+
+
+def _chat_or_raise(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)`` for callers that report success: a failed or cut turn raises.
+
+    ``None`` without an error, such as a turn that a hook blocked, is returned. An
+    autonomous run reports such a turn as an error, so that raises.
+    """
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise`."""
+    with _record_turns() as turns:
+        method = getattr(agent, _method) if isinstance(_method, str) else _method
+        return _raise_if_failed(turns, agent, await method(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
@@ -411,7 +449,8 @@ def _enter_turn(agent, cancel):
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None]), limit
+    slot = [agent, None, _new_loop_window(agent)]
+    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
 def _exit_turn(agent, ctx_token):
@@ -445,6 +484,28 @@ def _current_turn_loop_guard(agent):
             from ..escalation.loop_guard import LoopGuard
             slot[1] = LoopGuard(agent._loop_guard.config)
         return slot[1]
+
+
+def _new_loop_window(agent):
+    """The loop detector window for a new turn: ``agent``'s autonomous run's, else an empty one."""
+    run = _run_loop_window.get()
+    return run[1] if run is not None and run[0] is agent else []
+
+
+def _current_turn_loop_window(agent):
+    """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
+    slot = _turn_loop_guard.get()
+    return slot[2] if slot is not None and slot[0] is agent else None
+
+
+@contextlib.contextmanager
+def _loop_window_scope(agent, window):
+    """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
+    token = _run_loop_window.set((agent, window))
+    try:
+        yield
+    finally:
+        _run_loop_window.reset(token)
 
 
 def _redacted(exc):
@@ -935,16 +996,14 @@ class ChatMixin:
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
         """Return explicit identity filters for a shared memory backend."""
         config = getattr(self, "_memory_config", None) or self._memory_recall_config()
-        scope: Dict[str, Any] = {}
-        from ..memory.scope import get_memory_user_id
+        from ..memory.scope import get_memory_user_id, get_store_scope
 
         user_id = get_memory_user_id(config)
+        scope = {"user_id": user_id} if user_id else get_store_scope(getattr(self, "_memory_instance", None))
         session_id = getattr(config, "session_id", None)
-        if user_id:
-            scope["user_id"] = user_id
         if session_id:
             scope["session_id"] = session_id
-            scope["metadata_filter"] = {"session_id": session_id}
+            scope["metadata_filter"] = {**scope.get("metadata_filter", {}), "session_id": session_id}
         return scope
 
     @staticmethod
@@ -1509,7 +1568,8 @@ class ChatMixin:
             
             # Prune permission-denied tool names so the advertised surface in the
             # system prompt matches the function schema (and execution-time rules).
-            tool_names = [n for n in tool_names if self._tool_name_allowed(n)]
+            allowed = self._allowed_tool_names(tool_names)
+            tool_names = [n for n in tool_names if n in allowed]
 
             if tool_names:
                 system_prompt += f"\n\nYou have access to the following tools: {', '.join(tool_names)}. Use these tools when appropriate to help complete your tasks. Always use tools when they can help provide accurate information or perform actions."
@@ -2036,7 +2096,7 @@ class ChatMixin:
         
         durable_context = self._get_durable_run_context()
         if durable_context is not None and restore_durable:
-            durable_context.restore_messages(messages)
+            durable_context.restore_messages(messages, self.execute_tool)
 
         return messages, original_prompt
 
@@ -2044,8 +2104,8 @@ class ChatMixin:
         """The tool of this Agent that ``name`` stands for, or None."""
         # Only declared tools: never globals() or __main__, which execution
         # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == name:
+        for tool in _offered_first(self.tools, name):
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
                 return tool
         return None
 
@@ -2146,6 +2206,10 @@ class ChatMixin:
                 if isinstance(openai_tools, list):
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
+                    if isinstance(getattr(tool, "__original_name__", None), str):
+                        # One tool of a server with a prefix: offered as it is in the server's own list
+                        openai_tools = {
+                            **openai_tools, "function": {**openai_tools["function"], "name": tool.__name__}}
                     formatted_tools.append(openai_tools)
             # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
             elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):
@@ -2357,6 +2421,7 @@ class ChatMixin:
                 return str(tool.get("function", {}).get("name") or "")
             return ""
 
+        allowed = self._allowed_tool_names(filter(None, map(_tool_id, formatted_tools)))
         pruned = []
         for tool in formatted_tools:
             name = _tool_id(tool)
@@ -2364,7 +2429,7 @@ class ChatMixin:
                 # Keep unrecognized schemas as-is; cannot evaluate permission.
                 pruned.append(tool)
                 continue
-            if not self._tool_name_allowed(name):
+            if name not in allowed:
                 logger.debug("Pruning permission-denied tool from payload: %s", name)
                 continue
             pruned.append(tool)
@@ -2393,6 +2458,49 @@ class ChatMixin:
                 permitted.append(tool)
         return permitted
 
+    def _allowed_tool_names(self, names):
+        """The set of ``names`` that :meth:`_tool_name_allowed` accepts.
+
+        The agent's tools are listed once: a server can bring hundreds of names.
+        """
+        if _loaded_mcp_class() is None:
+            return {name for name in names if self._tool_name_allowed(name)}
+        by_name, allowed = {}, set()
+        for _, tool in self._iter_active_named_tools():
+            by_name.setdefault(getattr(tool, "__name__", None), []).append(tool)
+        for name in names:
+            with _checking_tools(self, by_name.get(name, ())):
+                if self._tool_name_allowed(name):
+                    allowed.add(name)
+        return allowed
+
+    def _definitions_for_hook(self, tools):
+        """``tools`` as definitions when a BEFORE_TOOL_DEFINITIONS hook reads them, else None."""
+        from ..hooks import HookEvent
+        runner = getattr(self, "_hook_runner", None)
+        if not tools or runner is None or not runner.registry.has_hooks(HookEvent.BEFORE_TOOL_DEFINITIONS):
+            return None
+        formatter = getattr(self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion)
+        return formatter(tools if isinstance(tools, (list, tuple)) else [tools])
+
+    def _tools_for_llm_instance(self, tools):
+        """The tools of a turn through ``llm_instance``: permitted, then shaped by the hooks.
+
+        Tools that a hook left as they were are passed on as given, for the
+        reason that ``_permitted_llm_tools`` names.
+        """
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = self._apply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
+    async def _atools_for_llm_instance(self, tools):
+        """Async variant of ``_tools_for_llm_instance``."""
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = await self._aapply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
@@ -2407,7 +2515,7 @@ class ChatMixin:
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if perm_deny and name in perm_deny and self._denied_by_tier(name, None, every_call=True):
+        if perm_deny and self._denied_by_tier(name, None, every_call=True):
             return False
         if perm_allow is not None and name not in perm_allow:
             return False
@@ -2419,7 +2527,9 @@ class ChatMixin:
         manager = getattr(self, "_permission_manager", None)
         if manager is not None:
             try:
-                if manager.is_denied(name, getattr(self, "name", None)):
+                agent = getattr(self, "name", None)
+                if manager.is_denied(name, agent) or _server_name_check(
+                        self, name, lambda own: _permission_rules(self).is_denied(own, agent)):
                     return False
             except Exception as e:  # noqa: BLE001
                 logger.debug("permission manager is_denied failed for %s: %s", name, e)
@@ -2765,7 +2875,8 @@ class ChatMixin:
         session_id = getattr(self, "_history_session_id", None) or getattr(
             self, "_session_id", None
         )
-        if store is None or session_id is None:
+        is_ephemeral = getattr(self, "_is_ephemeral", None)
+        if store is None or session_id is None or (is_ephemeral and is_ephemeral()):
             return
         summary = getattr(result, "summary", "") or ""
         if not summary.strip():
@@ -3747,11 +3858,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        """Fold steering notes into the prompt; in a list, into the first text part: the history keeps that one."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+        if not isinstance(prompt, list):
+            return f"{prompt}\n\n{text}"
+        for i, part in enumerate(prompt):
+            if part.get("type") == "text":
+                return [*prompt[:i], {**part, "text": f"{part['text']}\n\n{text}"}, *prompt[i + 1:]]
+        return [*prompt, {"type": "text", "text": text}]
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
@@ -3873,7 +3989,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         def bind():
             token = _usage_sink.set((llm, record))
             try:
-                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
                 _usage_sink.reset(token)
@@ -4321,10 +4437,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except (ToolExecutionError, InterruptedError):
+            except (ToolExecutionError, InterruptedError, BudgetExceededError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
-                # a second time by the non-streaming fallback below.
+                # a second time by the non-streaming fallback below. A spent
+                # budget pays for no fallback either.
                 raise
             except Exception as e:
                 from ..errors import LLMError
@@ -4446,7 +4563,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             
             # Use structured error classification for all error types (replaces legacy heuristic checks)
-            from ..llm.error_classifier import classify_llm_error
+            from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
             
             model_name = self.llm if isinstance(self.llm, str) else "unknown"
             session_id = getattr(self, '_session_id', 'unknown')
@@ -4529,8 +4646,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # Apply backoff if suggested
-                    if classification.backoff_seconds and classification.backoff_seconds > 0:
+                    # A fallback to a different model can skip the rate-limit delay.
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or next_model == current_model)
+                    ):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
                             cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
@@ -4540,7 +4661,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # for this call. Serialise the mutate/restore window so a
                     # concurrent turn on a shared Agent can't observe the wrong
                     # model; only fallback turns contend on this lock.
-                    with self._get_model_fallback_lock().sync():
+                    with self._get_model_fallback_lock().sync(), _model_fallback_attempt(e):
                         original_llm = self.llm
                         original_dispatcher = getattr(self, '_unified_dispatcher', None)
                         try:
@@ -4674,11 +4795,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         Mirrors the sync error handling logic but with async-compatible primitives.
         """
         import asyncio
-        from ..llm.error_classifier import classify_llm_error
+        from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
         from ..errors import LLMError
         
         # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
-        failed_model = getattr(_dispatcher, "model", None) or self.llm
+        failed_dispatcher = _dispatcher if _dispatcher is not None else getattr(self, "_unified_dispatcher", None)
+        failed_model = getattr(failed_dispatcher, "model", None) or self.llm
         model_name = failed_model if isinstance(failed_model, str) else "unknown"
         session_id = getattr(self, '_session_id', 'unknown')
         
@@ -4758,30 +4880,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream_callback=stream_callback if emit_events else None,
                 )
 
-                # Apply backoff if suggested
-                if classification.backoff_seconds and classification.backoff_seconds > 0:
-                    if not await _abackoff(self, classification.backoff_seconds, cancel_token):
-                        _check_chat_cancelled(cancel_token)
-                        raise exc
-                
-                # Run this single retry against a throwaway dispatcher bound to
-                # the fallback model, passed per-call. This never mutates the
-                # shared self.llm / self._unified_dispatcher, so a concurrent
-                # async turn on this shared Agent keeps dispatching on the
-                # original model (correct cost / observability attribution) even
-                # while this turn is suspended on the await — no lock needed on
-                # the async path. Custom-LLM agents get None here and fall back
-                # to the shared dispatcher, matching prior behaviour.
-                _fallback_dispatcher = self._build_fallback_dispatcher(next_model)
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream,
-                    reasoning_steps, task_name, task_description, task_id, response_format,
-                    stream_callback, emit_events,
-                    _dispatcher=_fallback_dispatcher,
-                    cancel_token=cancel_token,
-                    _sync_rate_limit=_sync_rate_limit,
-                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
-                )
+                # The throwaway dispatcher keeps the shared Agent on its usual model.
+                # A custom-LLM fallback can return None and reuse the shared dispatcher.
+                with _model_fallback_attempt(exc):
+                    fallback_dispatcher = self._build_fallback_dispatcher(next_model)
+                    fallback_target = (
+                        fallback_dispatcher if fallback_dispatcher is not None
+                        else self._unified_dispatcher
+                    )
+                    fallback_model = getattr(fallback_target, "model", None) or self.llm
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or fallback_model == failed_model)
+                    ):
+                        if not await _abackoff(self, classification.backoff_seconds, cancel_token):
+                            _check_chat_cancelled(cancel_token)
+                            raise exc
+
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        stream_callback, emit_events,
+                        _dispatcher=fallback_dispatcher,
+                        cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
+                    )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
                 # Continue to error handling without retry
@@ -4879,7 +5004,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # turn replays, not the loop copy.
         turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
         if turn_agent is not self:
-            deferred_sink = self._append_deferred_tool_message
+            deferred_sink = self._deferred_result_sink()
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -4946,7 +5071,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except InterruptedError:
+            except (InterruptedError, BudgetExceededError):
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
@@ -5101,7 +5226,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         # Adopts any BEFORE_LLM hook mutations (e.g. PII redactor).
-        messages, _block_reason = await self._abefore_llm_gate(messages, temperature)
+        # Gate on the model this call is actually dispatched to (a fallback
+        # dispatcher differs from ``self.llm``).
+        messages, _block_reason = await self._abefore_llm_gate(messages, temperature, dispatched_model)
         if _block_reason is not None:
             self._mark_planned_turn_blocked()
             return f"[LLM request blocked by hook: {_block_reason}]"
@@ -5589,7 +5716,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -5842,7 +5969,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
-                tool_param = self._permitted_llm_tools(tool_param)
+                tool_param = self._tools_for_llm_instance(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -5880,6 +6007,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             raise
                         logger.debug(f"[proactive-context-sync] fallback to original history: {_ce}")
                         working_history = self.chat_history
+
+                    # Compact the request now and replace shared history only
+                    # after this turn succeeds.
+                    pending_compaction = None
+                    if working_history is self.chat_history:
+                        from ..hooks import HookEvent as _HE
+                        history_snapshot = list(working_history)
+                        fallback_history = list(history_snapshot)
+                        if self._apply_context_compaction(fallback_history, _HE):
+                            if getattr(self, "_compaction_view", None) is None:
+                                pending_compaction = (fallback_history, history_snapshot)
+                            working_history = fallback_history
                     
                     # Apply legacy context management on the (possibly compacted) history
                     # Zero overhead when context=False
@@ -5891,7 +6030,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     durable_context = self._get_durable_run_context()
                     if durable_context is not None:
                         processed_history = durable_context.restore_messages(
-                            list(processed_history)
+                            list(processed_history), self.execute_tool
                         )
                     
                     # Pass everything to LLM class
@@ -5980,7 +6119,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             )
                         # Execute callback and display after validation
                         self._execute_callback_and_display(prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
-                        return self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        reply = self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        if pending_compaction is not None and getattr(self, "_compaction_view", None) is None:
+                            compacted, snapshot = pending_compaction
+                            self._replace_chat_history(
+                                compacted, previous_history=snapshot, require_current_prefix=True
+                            )
+                        return reply
                     except Exception as e:
                         logger.error(f"Agent {self.name}: Guardrail validation failed for custom LLM: {e}")
                         # Rollback chat history on guardrail failure
@@ -6037,8 +6182,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # messages and corrupted the shared transcript.
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
+            _add_result = self._deferred_result_sink()
             _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and self._append_deferred_tool_message(m))
+                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -6348,7 +6494,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -6526,17 +6672,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _prepare_before_agent_prompt(self, prompt, tools=None):
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        allowed, prompt, _ = self._prepare_before_agent_prompt_with_reason(prompt, tools)
+        return allowed, prompt
+
+    def _prepare_before_agent_prompt_with_reason(self, prompt, tools=None):
+        """Prepare the sync prompt and retain the first denial reason for observers."""
         from ..hooks import HookEvent
 
         # Load skills before tools are snapshotted for this turn.
         if getattr(self, "_skills_pending", None) and self._skills_pending():
             self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            return True, prompt
+            return True, prompt, None
         results = self._hook_runner.execute_sync(
             HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
         )
-        return self._apply_before_agent_results(results, prompt)
+        allowed, prompt = self._apply_before_agent_results(results, prompt)
+        reason = None if allowed else self._hook_runner.get_blocking_reason(results)
+        return allowed, prompt, reason
 
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
@@ -6703,11 +6856,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Restore against the raw source to avoid re-adding an existing pair.
                         raw_history = list(self.chat_history)
                         raw_length = len(raw_history)
-                        restored = await durable_context.arestore_messages(raw_history)
+                        restored = await durable_context.arestore_messages(raw_history, self.execute_tool)
                         replayed_turns = restored[raw_length:]
                         effective_history = effective_history + replayed_turns
                     else:
-                        effective_history = await durable_context.arestore_messages(list(effective_history))
+                        effective_history = await durable_context.arestore_messages(
+                            list(effective_history), self.execute_tool
+                        )
 
                 try:
                     _custom_system_prompt = self._build_system_prompt(
@@ -6720,7 +6875,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': self._permitted_llm_tools(tools),
+                        'tools': await self._atools_for_llm_instance(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -6848,7 +7003,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
-                messages = await durable_context.arestore_messages(messages)
+                messages = await durable_context.arestore_messages(messages, self.execute_tool)
             
             # Track messages THIS turn appends so a failure rolls back only our
             # own messages, never a concurrent turn's (see memory_mixin). The
@@ -7579,7 +7734,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter
@@ -7624,9 +7779,43 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return self._using_custom_llm and _uses_builtin_llm_request_limits(
             self.llm_instance, asynchronous=False, entry="get_response_stream")
 
+    def _emit_stream_refusal_hooks(self, prompt, response, start_time, reason):
+        """Emit ON_ERROR and AFTER_AGENT observers for a refused streamed turn."""
+        self._last_stop_reason = "error"
+        runner = getattr(self, "_hook_runner", None)
+        if runner is None:
+            return
+        from ..hooks import HookEvent
+        has_error = runner.registry.has_hooks(HookEvent.ON_ERROR)
+        has_after = (
+            not getattr(self, "_in_skill_review", False)
+            and runner.registry.has_hooks(HookEvent.AFTER_AGENT)
+        )
+        refusal_error = self._last_error
+        guardrail_error = self._last_guardrail_error
+        for event, registered in ((HookEvent.ON_ERROR, has_error), (HookEvent.AFTER_AGENT, has_after)):
+            if not registered:
+                continue
+            try:
+                if event is HookEvent.ON_ERROR:
+                    from ..plugins.plugin import GuardrailBlocked
+                    data = self._on_error_input(GuardrailBlocked(reason))
+                else:
+                    data = self._build_after_agent_input(prompt, response, start_time, tools_used=[])
+                if data is not None:
+                    runner.execute_sync(event, data)
+            except Exception:
+                logger.debug("%s hook dispatch failed", event.name, exc_info=True)
+            finally:
+                # A nested turn must not replace the outer refusal's outcome.
+                self._last_stop_reason = "error"
+                self._last_error = refusal_error
+                self._last_guardrail_error = guardrail_error
+
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
+        _turn_started = time.time()
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -7645,7 +7834,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not _in_ok:
                 logger.warning(f"Agent {getattr(self, 'name', '')}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
-                yield self._guardrail_blocked_message(_in_err)
+                blocked_msg = self._guardrail_blocked_message(_in_err)
+                self._emit_stream_refusal_hooks(prompt, blocked_msg, _turn_started, str(_in_err) if _in_err else blocked_msg)
+                yield blocked_msg
                 return "failed"
             prompt = _in_prompt
 
@@ -7656,8 +7847,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         tools = kwargs.get("tools")
         if isinstance(tools, list) and not tools:
             tools = self.tools  # Match the streaming tool selection below.
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, tools)
         if not allowed:
+            self._emit_stream_refusal_hooks(
+                prompt, "", _turn_started, reason or "Execution blocked by BEFORE_AGENT hook",
+            )
             return "failed"
 
         durable_context = None
@@ -7738,6 +7932,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             finally:
                 self._exit_turn_tool_scope(scope_token)
 
+        durable_context = self._get_durable_run_context()
+
+        def _restore_stream_history(messages):
+            if durable_context is None:
+                return messages
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return durable_context.restore_messages(list(messages), self.execute_tool)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
         _round_open = False  # a round's calls have run without all their replies stored
         _own_prompt = None  # the user message this stream added to the history
         _prompt_stored = False  # that message is also in the session store
@@ -7808,12 +8013,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_param,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    stream_history = self.chat_history
-                    durable_context = self._get_durable_run_context()
-                    if durable_context is not None:
-                        stream_history = durable_context.restore_messages(
-                            list(stream_history)
-                        )
+                    stream_history = _restore_stream_history(self.chat_history)
                     stream_sampling_kwargs = {}
                     if _tool_choice:
                         stream_sampling_kwargs['tool_choice'] = _tool_choice
@@ -7842,12 +8042,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = self._permitted_llm_tools(tool_param)
-                    if stream_tools and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
-                        formatter = getattr(
-                            self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
-                        )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(stream_tools))
+                    stream_tools = self._tools_for_llm_instance(tool_param)
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
@@ -7993,7 +8188,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
+                                                               restore_durable=False,
                                                                memory_prefetch_context=memory_prefetch_context)
+                messages = _restore_stream_history(messages)
                 if model_prompt is not prompt:
                     original_prompt = prompt
                 
@@ -8033,10 +8230,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     append(message)
                     _own_messages.append(message)
 
+                _add_result = self._deferred_result_sink()
+
                 def _add_deferred(message):
                     with self._history_lock:  # a cut turn removes its messages before this or after it
                         if self._tool_call_is_stored(message["tool_call_id"]):
-                            _record_own(message, append=self._append_deferred_tool_message)
+                            _record_own(message, append=_add_result)
 
                 _deferred = _DeferredResults(_add_deferred)
 
@@ -8758,6 +8957,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error("OpenAI streaming error: %s", _redacted(e))
                     if not _tools_ran:
                         self._remove_from_chat_history(_own_messages)
+                    from ..llm.error_classifier import _is_billing_error
+                    # Without credit the same request fails again: end the turn, here and in the outer handler.
+                    _no_replay = _no_replay or _is_billing_error(e)
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
@@ -8901,6 +9103,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # The streamed turn already records agent_start/agent_end; keep chat()
         # from recording the same turn a second time.
+        durable_context = self._get_durable_run_context()
+        if durable_context is not None:
+            durable_context.prepare_stream_fallback()
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
@@ -9245,6 +9450,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         fast path.
         """
         hooks = getattr(self, '_hooks', None)
+        shared = self._registry_model_hooks()
+        if shared:  # last, so that they see what this agent's own hooks add
+            from ..hooks import MiddlewareManager
+            return MiddlewareManager([*(hooks or []), *shared])
         if not hooks:
             return None
         manager = getattr(self, '_middleware_manager', None)
@@ -9253,6 +9462,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             manager = MiddlewareManager(hooks)
             self._middleware_manager = manager
         return manager if manager.has_model_hooks else None
+
+    def _registry_model_hooks(self):
+        """The ``every_request`` twins of registered BEFORE_LLM hooks, e.g. ``enable_pii_redaction()``.
+
+        BEFORE_LLM runs once per chat() turn; these ``before_model`` functions run for each request.
+        """
+        registry = getattr(getattr(self, '_hook_runner', None), 'registry', None)
+        if registry is None:
+            return ()
+        from ..hooks import HookEvent
+        if not registry.has_hooks(HookEvent.BEFORE_LLM):
+            return ()
+        funcs = [getattr(hook, 'func', None) for hook in registry.get_hooks(HookEvent.BEFORE_LLM)]
+        return [func.every_request for func in funcs if hasattr(func, 'every_request')]
 
     def _model_middleware(self, **options):
         """This turn's model hooks for the request loops, or ``None`` without any."""
@@ -9320,6 +9543,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         client, token = self._openai_client.sync_client, self._turn_token()
 
         def send(**sent):
+            _acquire_slot(self._rate_limiter, token)
             return self._count_reflection(
                 _send_natively(client, client.beta.chat.completions.parse, token, sent), model)
         response = send(**params) if middleware is None else middleware.completion(send, **params)
@@ -9338,6 +9562,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         parse, token = self._openai_client.async_client.beta.chat.completions.parse, self._turn_token()
 
         async def send(**sent):
+            await _aacquire_slot(self._rate_limiter, token)
             return self._count_reflection(await _asend_natively(parse, token, sent), model)
         response = await (send(**params) if middleware is None else middleware.acompletion(send, **params))
         await self._aemit_after_llm_hook(params["messages"], response, start_time,

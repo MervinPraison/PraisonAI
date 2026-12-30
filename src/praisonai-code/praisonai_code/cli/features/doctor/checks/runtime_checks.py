@@ -237,7 +237,8 @@ class RuntimeCompatibilityChecker:
     def _parse_yaml_config(self, yaml_path: str) -> Dict[str, Any]:
         """Parse team YAML configuration."""
         try:
-            with open(yaml_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(yaml_path) as f:
                 return yaml.safe_load(f)
         except Exception as e:
             raise ValueError(f"Failed to parse YAML file: {e}")

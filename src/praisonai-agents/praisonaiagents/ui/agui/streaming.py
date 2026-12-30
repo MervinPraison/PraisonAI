@@ -8,6 +8,7 @@ import asyncio
 import contextvars
 import json
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Set
 
@@ -28,8 +29,11 @@ from praisonaiagents.ui.agui.types import (
     StepFinishedEvent,
     StateSnapshotEvent,
 )
+from praisonaiagents._logging import get_logger
 from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
+
+logger = get_logger(__name__)
 
 # Identifies which AG-UI run owns the current task/thread. The agent's
 # stream_emitter is shared by every request served by one Agent, and its
@@ -272,6 +276,14 @@ def create_run_error_event(
     return RunErrorEvent(message=message, code=code)
 
 
+def _run_failed_event(error: Any, run_id: str = "") -> RunErrorEvent:
+    """The error event of a failed run. The cause can name files, hosts or keys,
+    so it goes to the log and the client gets a fixed text."""
+    exc_info = error if isinstance(error, BaseException) else None
+    logger.error("AG-UI run %s failed: %s", run_id, error, exc_info=exc_info)
+    return create_run_error_event("The agent could not finish this run.")
+
+
 # Step Events
 
 def create_step_started_event(step_name: str) -> StepStartedEvent:
@@ -333,7 +345,7 @@ async def async_stream_response(
     except Exception as e:
         if message_started:
             yield TextMessageEndEvent(message_id=message_id)
-        yield create_run_error_event(str(e))
+        yield _run_failed_event(e, run_id)
 
 
 # --- AG-UI disposition of every StreamEventType -------------------------------
@@ -416,7 +428,7 @@ def stream_event_to_agui_events(
     if event.type == StreamEventType.TOOL_CALL_RESULT and event.tool_call:
         tool_call_id = buffer.resolve_tool_call_id(event.tool_call.get("id"))
         raw_result = event.tool_call.get("result")
-        content = event.content if event.content is not None else str(raw_result or "")
+        content = event.content if event.content is not None else ("" if raw_result is None else str(raw_result))
         buffer.end_tool_call(tool_call_id)
         buffer.tools_answered = True
         # Some servers use the same id again in the next turn: that is a new call.
@@ -475,7 +487,7 @@ def stream_event_to_agui_events(
         return buffer.close_tool_call(tool_call_id)
 
     if event.type == StreamEventType.ERROR:
-        return [create_run_error_event(event.error or event.content or "unknown error")]
+        return [_run_failed_event(event.error or event.content or "unknown error")]
 
     # Recoverable conditions. These are not RunErrorEvent: the run continues, but
     # a client that is never told cannot explain a stall or a changed model.
@@ -484,8 +496,9 @@ def stream_event_to_agui_events(
             CustomEvent(
                 name=_RECOVERABLE_EVENTS[event.type],
                 value={
-                    "message": event.error or event.content or "",
-                    "metadata": event.metadata or {},
+                    "message": event.content or "",
+                    # ``reason`` of a retry is the text of the provider's error.
+                    "metadata": {k: v for k, v in (event.metadata or {}).items() if k != "reason"},
                 },
             )
         ]
@@ -576,13 +589,15 @@ async def async_stream_agent_response(
         # to the chat task and never leaks into the caller's context.
         _RUN_OWNER.set(owner)
         try:
+            # chat()/achat() return None when the model call fails; these raise the cause.
+            from praisonaiagents.agent.chat_mixin import _achat_or_raise, _chat_or_raise
             if hasattr(agent, "achat"):
-                return await agent.achat(user_input, stream=True)
+                return await _achat_or_raise(agent, user_input, stream=True)
             if hasattr(agent, "chat"):
                 # run_in_executor does not copy ContextVars; carry the owner.
                 ctx = contextvars.copy_context()
                 return await loop.run_in_executor(
-                    None, lambda: ctx.run(agent.chat, user_input, stream=True)
+                    None, lambda: ctx.run(_chat_or_raise, agent, user_input, stream=True)
                 )
             raise ValueError("Agent must have 'chat' or 'achat' method")
         finally:
@@ -621,7 +636,7 @@ async def async_stream_agent_response(
 
     except Exception as e:
         if not errored:
-            yield create_run_error_event(str(e))
+            yield _run_failed_event(e, run_id)
     finally:
         if original_emitter is not None:
             original_emitter.remove_callback(on_stream_event)
@@ -663,6 +678,13 @@ async def async_stream_agents_response(
         else:
             raise ValueError("Agents must have 'start' or 'astart' method")
         
+        # A team returns this summary instead of an answer when a task failed.
+        if isinstance(result, dict):
+            task_status = result.get("task_status")
+            if isinstance(task_status, Mapping) and "failed" in task_status.values():
+                yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
+                return
+        
         # Emit text message events with result
         yield TextMessageStartEvent(message_id=message_id, role="assistant")
         
@@ -683,4 +705,4 @@ async def async_stream_agents_response(
         yield create_run_finished_event(thread_id, run_id)
         
     except Exception as e:
-        yield create_run_error_event(str(e))
+        yield _run_failed_event(e, run_id)

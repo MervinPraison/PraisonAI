@@ -470,7 +470,8 @@ Launch PraisonAI servers with unified discovery support.
         # autogen, ...) instead of being pinned to praisonai; None -> registry
         # default, matching praisonai.run/arun.
         import yaml
-        with open(config["file"]) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(config["file"]) as f:
             _yaml_config = yaml.safe_load(f) or {}
         yaml_framework = _yaml_config.get("framework")
 
@@ -868,7 +869,8 @@ Launch PraisonAI servers with unified discovery support.
     def _yaml_query_runner(agents_file: str) -> Any:
         """Return ``async run(query) -> str`` executing the agents YAML workflow."""
         import yaml
-        with open(agents_file) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agents_file) as f:
             yaml_framework = (yaml.safe_load(f) or {}).get("framework")
 
         async def run(query: str) -> str:

@@ -18,13 +18,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from praisonai_code.cli_backends._process import running
+from praisonai_code.cli_backends.atomcode import AtomCodeBackend
 from praisonai_code.cli_backends.claude import ClaudeCodeBackend
 from praisonai_code.cli_backends.codex import CodexBackend
 from praisonai_code.cli_backends.gemini import GeminiBackend
 from praisonai_code.cli_backends.grok import GrokBackend
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
-BACKENDS = [ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend]
+BACKENDS = [AtomCodeBackend, ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend]
 LIMIT = 1234
 
 

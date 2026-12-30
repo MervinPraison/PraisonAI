@@ -55,11 +55,14 @@ class TestFlyCarriesWhatFlyctlAccepts:
         assert "sk-secret" not in cmd
 
     def test_secrets_are_staged_out_of_the_argument_vector(self):
-        """`fly secrets set --stage` receives the env values, not `flyctl deploy`."""
+        """`fly secrets set --stage` receives the env values on stdin, not `flyctl deploy`."""
         recorded = []
+        stdin = {}
 
         def fake_run(cmd, **kwargs):
             recorded.append(cmd)
+            if "input" in kwargs:
+                stdin[cmd[-1]] = kwargs["input"]
             class _R:
                 returncode = 0
                 stdout = ""
@@ -79,7 +82,8 @@ class TestFlyCarriesWhatFlyctlAccepts:
         assert secret_cmds, "env_vars never reached `fly secrets set`"
         staged = " ".join(secret_cmds[0])
         assert "--stage" in staged
-        assert "OPENAI_API_KEY=sk-secret" in staged
+        assert stdin == {"OPENAI_API_KEY=-": "sk-secret", "LOG_LEVEL=-": "debug"}
+        assert "sk-secret" not in str(recorded)
         deploy_cmds = [c for c in recorded if c[:2] == ["flyctl", "deploy"]]
         assert deploy_cmds and "--env" not in " ".join(deploy_cmds[0])
 

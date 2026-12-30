@@ -4,7 +4,7 @@ Deploy configuration models using Pydantic.
 import re
 from enum import Enum
 from typing import Optional, Dict, List, Any, Union
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # Values written into a generated Dockerfile or passed as CLI arguments. One
@@ -151,6 +151,19 @@ class CloudConfig(BaseModel):
     
     # GCP-specific
     project_id: Optional[str] = Field(default=None, description="Project ID (GCP)")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _preserve_azure_size_inference(cls, data):
+        """Represent an omitted Azure size as null when its counterpart is set."""
+        if isinstance(data, dict):
+            provider = data.get("provider")
+            if isinstance(provider, str) and provider.strip().lower() == CloudProvider.AZURE:
+                if data.get("cpu") and "memory" not in data:
+                    return {**data, "memory": None}
+                if data.get("memory") and "cpu" not in data:
+                    return {**data, "cpu": None}
+        return data
 
     @field_validator('provider', mode='before')
     @classmethod

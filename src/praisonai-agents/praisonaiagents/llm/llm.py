@@ -34,7 +34,7 @@ from ..tools.call_executor import (
     DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
-from ..tools.schema import build_tool_definition
+from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
     _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
@@ -313,6 +313,16 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 # Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
 # first instances cannot reset the global callback lists in turn.
 _CONFIGURE_LOCK = threading.Lock()
+
+
+def _message_reasoning(message):
+    """Reasoning text of a completion message.
+
+    LiteLLM keeps ``reasoning_content`` on the message itself; older versions
+    put it in ``provider_specific_fields``.
+    """
+    return _field(message, "reasoning_content") or _field(
+        _field(message, "provider_specific_fields"), "reasoning_content")
 
 
 def _stage_tool_turns(turns, messages, start, skipped_ids):
@@ -1111,13 +1121,18 @@ Respond with ONLY a valid JSON tool call in this format:
         self._failover_manager = failover_manager
         self._current_profile = None  # Track current auth profile for failover
         if self._failover_manager:
-            self._current_profile = self._failover_manager.get_next_profile()
+            # What a profile without its own model, address or key uses.
+            self._shared_route = {"model": self._resolve_openai_compatible_model(), "api_key": self.api_key,
+                                  "base_url": self.base_url, "api_base": self.base_url}
+            self._current_profile = self._next_profile()
             if self._current_profile:
                 # Apply the initial profile's values to the instance attributes
                 # (backward compatible with the documented llm.api_key/model
                 # surface). Later failover rotations are per-call only and do
                 # not mutate these attributes (issue #3613 gap 2).
                 profile = self._current_profile
+                if profile.model and self._other_provider(self._shared_route["model"], profile.model):
+                    self.api_key = self.base_url = None
                 if profile.api_key:
                     self.api_key = profile.api_key
                 if profile.base_url:
@@ -1572,14 +1587,14 @@ Respond with ONLY a valid JSON tool call in this format:
         if error_kind in ("auth_permanent", "billing") and self._failover_manager and attempt <= max_retries:
             return FailoverDecision(action="rotate_profile", reason=error_kind, backoff_ms=0, is_retryable=True)
 
-        # The process is shutting down (e.g. Ctrl-C mid-call): every retry
-        # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error, is_unverified_stream_error
-        shutting_down = (is_shutdown_error(error) or is_unverified_stream_error(error)
-                         or attempt_state.get("stream_refused"))
+        # The process is shutting down (e.g. Ctrl-C mid-call) or the code is
+        # wrong (e.g. a TypeError): every retry fails the same way.
+        from .error_classifier import is_programming_error, is_shutdown_error, is_unverified_stream_error
+        retry_is_futile = (is_shutdown_error(error) or is_programming_error(error)
+                           or is_unverified_stream_error(error) or attempt_state.get("stream_refused"))
 
         # Non-retryable errors (includes billing errors)
-        if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
+        if retry_is_futile or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
             return FailoverDecision(
                 action="surface_error",
                 reason=error_kind,
@@ -1747,7 +1762,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if not rotate:
             return profile, kwargs
         try:
-            rotated = manager.get_next_profile()
+            rotated = self._next_profile()
         except Exception:  # pragma: no cover - defensive
             return profile, kwargs
         if rotated and rotated != profile:
@@ -1755,24 +1770,92 @@ Respond with ONLY a valid JSON tool call in this format:
             kwargs = self._apply_profile_to_kwargs(rotated, kwargs)
         return profile, kwargs
 
-    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict) -> dict:
+    @staticmethod
+    def _other_provider(model: Any, new_model: Any) -> bool:
+        """True when the two models name different providers; an unknown bare name counts as OpenAI-compatible."""
+        from .model_providers import resolve_provider, to_litellm_nvidia_nim
+        first, second = (resolve_provider(to_litellm_nvidia_nim(name) or str(name or "")) or "openai"
+                         for name in (model, new_model))
+        return first != second
+
+    def _serves_shared_model(self, profile: "AuthProfile") -> bool:
+        """False when ``profile`` is for another provider than the model it would be used with.
+
+        Only a profile with no model and no address (its own, shared or from the
+        environment) is judged: there the model alone decides where its key goes.
+        """
+        if profile.model or profile.base_url or self._shared_route["base_url"] or not profile.api_key:
+            return True
+        provider = str(profile.provider or "openai").lower()
+        import litellm
+        # "openai" is also what a profile gets that names no provider.
+        if provider == "openai" or provider not in litellm.provider_list:
+            return True
+        try:
+            serving = litellm.get_llm_provider(self._shared_route["model"])[1]
+        except Exception:
+            return True  # litellm does not know the model either
+        if serving == "openai" and (os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")):
+            return True
+        return serving == provider
+
+    def _next_profile(self) -> Optional["AuthProfile"]:
+        """The manager's next profile that can serve this model, or None."""
+        profile = self._failover_manager.get_next_profile()
+        if profile is None or self._serves_shared_model(profile):
+            return profile
+        logger.warning(
+            "Failover profile %r is not used for %s: it is for %s and names no model; set model= or base_url= on it",
+            profile.name, self._shared_route["model"], profile.provider)
+        try:
+            # Not marked as failed: another agent with this manager may be able to use it.
+            return self._failover_manager.get_next_profile(usable=self._serves_shared_model)
+        except TypeError:  # a manager of the caller's own that cannot choose
+            return None
+
+    def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
+        """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""
+        from .model_providers import to_litellm_nvidia_nim
+        own_model = profile.model and kwargs.get("model") in (
+            profile.model, f"openai/{profile.model}", to_litellm_nvidia_nim(profile.model))
+        own_key = profile.api_key
+        if own_model:
+            if not own_key and str(kwargs["model"]).startswith("nvidia_nim/"):
+                # The key that _apply_nvidia_nim_credentials gave the request.
+                own_key = os.getenv("NVIDIA_NIM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "not-used"
+            kwargs["model"] = self._shared_route["model"]
+        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", own_key)):
+            if (own and kwargs.get(key) == own) or (own_model and key not in kwargs):
+                # None, not a missing key: this request goes to the default address.
+                kwargs[key] = self._shared_route[key]
+
+    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict,
+                                 previous: Optional["AuthProfile"] = None) -> dict:
         """Return a new kwargs dict with profile overrides applied.
 
         Never mutates ``self``: the active profile is a per-call concern, so
         its credentials travel in the request kwargs only. Callers that pass
         an explicit per-call override (e.g. ``api_key=``) keep it; profile
-        values fill in the gaps.
+        values fill in the gaps. What ``previous`` (by default the initial
+        profile) set for itself does not pass on to ``profile``.
         """
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         kwargs = dict(kwargs)
+        previous = previous or self._current_profile
+        model_before = kwargs.get("model")
+        if previous and previous is not profile:
+            self._leave_profile(previous, kwargs)
         if profile.model:
             # Params were already built, so route nvidia/ ids to NIM here too.
-            from .model_providers import to_litellm_nvidia_nim
             new_model = to_litellm_nvidia_nim(profile.model) or profile.model
-            if self._crosses_nim_boundary(kwargs.get("model"), new_model):
-                # A key or endpoint carried over across the NIM boundary is the
+            if self._other_provider(kwargs.get("model"), new_model):
+                # A key or endpoint carried over to another provider is the
                 # wrong vendor's; the profile's own values are re-applied below.
+                # What the caller gave for the provider just left stays with it.
+                left = not self._other_provider(model_before, new_model)
                 for key in ("api_key", "base_url", "api_base"):
-                    kwargs.pop(key, None)
+                    if not left or kwargs.get(key) == self._shared_route[key]:
+                        kwargs.pop(key, None)
             kwargs["model"] = new_model
         if profile.api_key:
             kwargs["api_key"] = profile.api_key
@@ -1781,6 +1864,7 @@ Respond with ONLY a valid JSON tool call in this format:
             if "input" in kwargs:  # litellm.responses() routes on api_base
                 kwargs["api_base"] = profile.base_url
         self._apply_nvidia_nim_credentials(kwargs)
+        require_local_server_address(kwargs)
         return kwargs
 
     def _resolve_subscription_creds(self):
@@ -1958,12 +2042,12 @@ Respond with ONLY a valid JSON tool call in this format:
                 self._failover_manager.mark_failure(
                     active_profile, error_str, is_rate_limit=is_rate_limit
                 )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 logger.info(f"Failover: switched to profile '{next_profile.name}'")
             else:
                 # No alternate profile available - retrying would just hit the
@@ -1975,12 +2059,12 @@ Respond with ONLY a valid JSON tool call in this format:
             self._failover_manager.mark_failure(
                 active_profile, error_str, is_rate_limit=is_rate_limit
             )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 # Enable retry for profile switch even if originally non-retryable
                 can_retry = True
                 retry_delay = 0.0
@@ -3108,7 +3192,7 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Try to parse arguments
             try:
-                arguments = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                arguments = parse_tool_arguments(arguments_str) if isinstance(arguments_str, str) else (arguments_str or {})
             except json.JSONDecodeError as e:
                 return f"Invalid arguments JSON: {str(e)}"
             
@@ -3212,10 +3296,18 @@ Respond with ONLY a valid JSON tool call in this format:
             
         # Find the target function
         target_function = None
-        for tool in available_tools:
-            tool_name = getattr(tool, '__name__', str(tool))
-            if tool_name == function_name:
-                target_function = tool
+        # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
+        for tool in sorted(available_tools, key=lambda t: _offered_name(t) != function_name):
+            if isinstance(tool, dict):  # definitions that a hook rewrote
+                definition = tool.get("function") or {}
+                accepted = (definition.get("parameters") or {}).get("properties")
+                extras = (definition.get("parameters") or {}).get("additionalProperties", False)
+                if definition.get("name") == function_name and accepted and extras is False:
+                    return {name: value for name, value in arguments.items() if name in accepted}
+                continue
+            if function_name in (getattr(tool, 'name', None), getattr(tool, '__name__', None)):
+                target = getattr(tool, '_signature_target', None)
+                target_function = target() if target else tool
                 break
                 
         if not target_function:
@@ -3226,6 +3318,8 @@ Respond with ONLY a valid JSON tool call in this format:
             # Get function signature
             sig = inspect.signature(target_function)
             valid_params = set(sig.parameters.keys())
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+            bound = getattr(target_function, "_bound_arguments", ())  # kept, so that the tool refuses them
             
             # Filter arguments to only include valid parameters
             filtered_args = {}
@@ -3249,6 +3343,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             filtered_args[param_name] = param_value
                     else:
                         filtered_args[param_name] = param_value
+                elif takes_any or param_name in bound:
+                    filtered_args[param_name] = param_value
                 else:
                     invalid_params.append(param_name)
                     
@@ -3373,7 +3469,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 message = {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": f"[deferred:{function_name}] {value}",
+                    "content": deferred.late_message(function_name, value),
                 }
                 if history_append is not None:
                     history_append(message)
@@ -4446,7 +4542,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
-                                    display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                    display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
@@ -4500,11 +4596,11 @@ Respond with ONLY a valid JSON tool call in this format:
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                        response_text = resp["choices"][0]["message"]["content"]
+                        message = self._first_choice_message(resp)
+                        reasoning_content = _message_reasoning(message)
+                        response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
-                        self._record_finish_reason(resp)
                         
                         # Emit StreamEvent for reasoning content if callback provided
                         if _emit and reasoning_content:
@@ -4530,9 +4626,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         tokens_in = 0
                         tokens_out = 0
                         if isinstance(final_response, dict):
-                            usage = final_response.get("usage", {})
-                            tokens_in = usage.get("prompt_tokens", 0)
-                            tokens_out = usage.get("completion_tokens", 0)
+                            usage = final_response.get("usage") or {}
+                            tokens_in = usage.get("prompt_tokens", 0) or 0
+                            tokens_out = usage.get("completion_tokens", 0) or 0
                         else:
                             # ModelResponse object
                             usage = getattr(final_response, 'usage', None)
@@ -4560,13 +4656,14 @@ Respond with ONLY a valid JSON tool call in this format:
                         
                         # Execute callbacks and display based on verbose setting
                         generation_time_val = time.time() - current_time
-                        response_content = f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}" if reasoning_content else response_text
                         
                         # Optionally display reasoning if present
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                f"Answer:\n{response_text}",
+                                _display_prefix=f"Reasoning:\n{reasoning_content}",
+                                _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4600,7 +4697,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _get_display_functions()['execute_sync_callback'](
                                 'interaction',
                                 message=original_prompt,
-                                response=response_content,
+                                response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 agent_name=agent_name,
@@ -4614,11 +4711,10 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Otherwise do the existing streaming approach
                     else:
-                        # Determine if we should use streaming based on tool support
-                        use_streaming = stream
-                        if formatted_tools and not self._supports_streaming_tools():
-                            # Provider doesn't support streaming with tools, use non-streaming
-                            use_streaming = False
+                        # Some adapters say that their provider cannot stream a reply that may
+                        # call a tool. Then no display mode may stream: the call would be lost.
+                        can_stream = not formatted_tools or self._supports_streaming_tools()
+                        use_streaming = stream and can_stream
 
                         # Track whether fallback was successful to avoid duplicate API calls
                         fallback_completed = False
@@ -4755,9 +4851,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 )
                                             )
                                             _final_llm_response = final_response  # Store for token usage extraction
-                                            self._record_finish_reason(final_response)
                                             # Handle None content from Gemini
-                                            response_content = final_response["choices"][0]["message"].get("content")
+                                            response_content = _field(self._first_choice_message(final_response), "content")
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
@@ -4858,8 +4953,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only execute non-streaming if we haven't used streaming AND fallback hasn't completed
                         if not use_streaming and not fallback_completed:
                             # Non-streaming approach (when tools require it, streaming is disabled, or streaming fallback)
-                            if verbose:
-                                # When verbose=True, always use streaming for better UX
+                            if verbose and can_stream:
+                                # When verbose=True, use streaming for better UX
                                 with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                     response_text = ""
                                     tool_calls = []
@@ -4896,7 +4991,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     }]
                                 }
                             else:
-                                # For non-streaming + non-verbose path
+                                # Not verbose, or the provider cannot stream with tools
                                 # When editor output is enabled, use silent streaming
                                 # to capture intermediate text (OpenAI returns content:null
                                 # on tool-call turns in non-streaming mode, but streaming
@@ -4904,7 +4999,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _use_silent_stream = False
                                 try:
                                     from ..output.editor import is_editor_output_enabled
-                                    _use_silent_stream = is_editor_output_enabled()
+                                    _use_silent_stream = can_stream and is_editor_output_enabled()
                                 except Exception:
                                     logger.debug("Could not check editor output mode; streaming normally", exc_info=True)
 
@@ -4951,9 +5046,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                         )
                                     )
                                     _final_llm_response = final_response  # Store for token usage extraction
-                                    self._record_finish_reason(final_response)
                                 # Handle None content from Gemini
-                                response_content = final_response["choices"][0]["message"].get("content")
+                                response_content = _field(self._first_choice_message(final_response), "content")
                                 response_text = response_content if response_content is not None else ""
                                 
                             
@@ -4992,7 +5086,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 )
                                 callback_executed = True
                     
-                    tool_calls = final_response["choices"][0]["message"].get("tool_calls")
+                    tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
                     
                     
                     # Recover a tool call the provider emitted as response text
@@ -5208,7 +5302,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                if tool_result:
+                                if tool_result is not None:
                                     display_message += f"Function returned: {tool_result}"
                                     logger.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
                                 else:
@@ -5513,14 +5607,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                    reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
                     if verbose and reasoning_content:
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
-                            f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                            f"Reflection result:\n{reflection_text}",
+                            _display_prefix=reasoning_content,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -5535,6 +5631,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Self-reflection (non-streaming):",
                             reflection_text,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -6944,7 +7041,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
@@ -6986,15 +7083,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                         )
                     )
-                    self._record_finish_reason(resp)
                     _final_llm_response = resp
-                    reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                    response_text = resp["choices"][0]["message"]["content"]
+                    message = self._first_choice_message(resp)
+                    reasoning_content = _message_reasoning(message)
+                    response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
-                            f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            f"Answer:\n{response_text}",
+                            _display_prefix=f"Reasoning:\n{reasoning_content}",
+                            _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7100,12 +7199,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        self._record_finish_reason(tool_response)
                         _final_llm_response = tool_response
                         # Handle None content from Gemini
-                        response_content = tool_response.choices[0].message.get("content")
+                        _tool_msg = self._first_choice_message(tool_response)
+                        response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
-                        tool_calls = tool_response.choices[0].message.get("tool_calls", [])
+                        tool_calls = _field(_tool_msg, "tool_calls") or []
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
@@ -7298,7 +7397,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if verbose:
                             display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                            if tool_result:
+                            if tool_result is not None:
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
@@ -7467,14 +7566,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
                 if verbose and reasoning_content:
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
-                        f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                        f"Reflection result:\n{reflection_text}",
+                        _display_prefix=reasoning_content,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7489,6 +7590,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Self-reflection (non-streaming):",
                         reflection_text,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7768,7 +7870,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.warning(f"Failed to track token usage: {e}")
             return None
     
-    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> None:
+    def _first_choice_message(self, response: Any) -> Any:
+        """Read a completion, preserving recognized provider terminal outcomes."""
+        stop_reason = self._record_finish_reason(response)
+        choices = _field(response, "choices")
+        if not choices and stop_reason is None:
+            raise LLMResponseError("The model server returned no choices.")
+        message = _field(choices[0], "message") if choices else None
+        if message is None and stop_reason is None:
+            raise LLMResponseError("The model server returned a choice without a message.")
+        return message
+
+    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> Optional[str]:
         """Classify the provider ``finish_reason``/refusal and record it.
 
         Sets ``self._last_stop_reason`` to a distinct provider block/refusal/
@@ -7795,7 +7908,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
             if finish_reason is None and not refusal:
-                return
+                return None
             from ..agent.run_outcome import classify_finish_reason
             responses_incomplete = not choices and finish_reason is not None
             reason = classify_finish_reason(finish_reason, None if responses_incomplete else refusal)
@@ -7804,9 +7917,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 or (responses_incomplete and self._last_stop_reason == "refused")
             ):
                 self._last_stop_reason = reason
+            return reason
         except Exception:
             # Never let outcome classification break the response path.
-            return
+            return None
 
     def _record_stream_finish(self, chunk: Any) -> None:
         """Record a streamed chunk's ``finish_reason`` (e.g. ``length``) if present."""
@@ -8072,10 +8186,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if creds and getattr(creds, "base_url", None):
                 effective_base_url = creds.base_url
         if not effective_base_url:
-            return model
+            # LiteLLM's OpenAI client reads the address from the environment itself, also
+            # an Ollama one. Only a name that LiteLLM cannot place needs the prefix to get there.
+            from .openai_client import _env_base_url
+            if not _env_base_url() or self._litellm_knows(model):
+                return model
+            return f"openai/{model}" if self._detect_provider() in ("openai", "ollama") else model
         if self._detect_provider() != "openai":
             return model
         return f"openai/{model}"
+
+    @staticmethod
+    def _litellm_knows(model: str) -> bool:
+        import litellm
+        try:
+            litellm.get_llm_provider(model)
+        except litellm.BadRequestError:
+            return False
+        return True
 
     @staticmethod
     def _crosses_nim_boundary(old_model: Any, new_model: Any) -> bool:
@@ -8197,7 +8325,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
-        from .model_providers import to_litellm_nvidia_nim
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         nim_model = to_litellm_nvidia_nim(params.get("model"))
         if nim_model:
             params["model"] = nim_model
@@ -8208,6 +8336,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in override_params:
                     params.pop(key, None)
         self._apply_nvidia_nim_credentials(params)
+        require_local_server_address(params)
 
         # Resolve temperature from the instance when the caller did not specify
         # one. Public entry points now default temperature to None so a value
@@ -8468,7 +8597,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _responses_target_url(self, params: Dict[str, Any]) -> Optional[str]:
         """Base URL a Responses call with ``params`` is sent to; None is OpenAI's own."""
-        return (params.get("api_base") or params.get("base_url") or getattr(self, "base_url", None)
+        return (params.get("api_base") or params.get("base_url", getattr(self, "base_url", None))
                 or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"))
 
     @staticmethod
@@ -8792,6 +8921,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # final base_url (after per-call overrides); an explicit api_base wins.
         if params.get("base_url") and kwargs.get("api_base") is None:
             params["api_base"] = params["base_url"]
+        from .model_providers import require_local_server_address
+        require_local_server_address(params)
 
         # ── Reasoning effort ────────────────────────────────────────────
         # Translate the unified level (Issue #4452) like
@@ -8829,10 +8960,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         scope = (self.current_agent_id, get_context_emitter()._session_id)
         return self._responses_continuation.prepare(params, scope)
 
+    def _as_responses_input(self, message: Dict[str, Any]) -> List[Any]:
+        """``message`` as Responses input items. Nothing is sent, so the address does not matter."""
+        return self._build_responses_params([message], api_base="unused")["input"]
+
     def _remember_responses_continuation(self, request, response, text, calls) -> None:
         if request is not None:
             message = {"role": "assistant", "content": text, "tool_calls": calls}
-            output = self._build_responses_params([message])["input"]
+            output = self._as_responses_input(message)
             request.complete(response, output)
 
     @around_responses
@@ -8885,7 +9020,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:
@@ -8931,7 +9066,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 )
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:
@@ -8993,7 +9128,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content_list = item.get("content", [])
                 else:
                     content_list = getattr(item, "content", [])
-                for content_block in content_list:
+                for content_block in content_list or []:  # null from some servers
                     if isinstance(content_block, dict):
                         block_type = content_block.get("type", "")
                         block_text = content_block.get("text", "") or ""

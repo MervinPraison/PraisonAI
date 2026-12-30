@@ -435,21 +435,16 @@ class FileSnapshot:
         
         to_hash = to_hash or "HEAD"
         
-        # Get list of changed files
-        result = self._run_git("diff", "--name-status", from_hash, to_hash, check=False)
-        
+        # Get list of changed files: "status NUL path NUL", with unquoted paths.
+        # The final "--" keeps a file named like a revision from being ambiguous.
+        result = self._run_git(
+            "diff", "--name-status", "--no-renames", "-z", from_hash, to_hash, "--",
+            check=False, binary=True,
+        )
+        fields = [os.fsdecode(part) for part in result.stdout.split(b"\0")]
+
         diffs = []
-        for line in result.stdout.strip().split("\n"):
-            if not line:
-                continue
-            
-            parts = line.split("\t")
-            if len(parts) < 2:
-                continue
-            
-            status_code = parts[0]
-            file_path = parts[1]
-            
+        for status_code, file_path in zip(fields[::2], fields[1::2]):
             # Map status code
             if status_code.startswith("A"):
                 status = "added"
@@ -457,17 +452,20 @@ class FileSnapshot:
                 status = "deleted"
             else:
                 status = "modified"
-            
-            # Get detailed diff for this file
+
+            # Get detailed diff for this file only. A literal path also matches
+            # a directory of that name, so leave out anything below it.
             file_diff = self._run_git(
-                "diff", from_hash, to_hash, "--", file_path,
-                check=False
+                "diff", from_hash, to_hash, "--",
+                f":(literal){file_path}", f":(exclude,literal){file_path}/",
+                check=False, binary=True,
             )
-            
+            diff_content = file_diff.stdout.decode("utf-8", "replace")
+
             # Count additions/deletions
             additions = 0
             deletions = 0
-            for diff_line in file_diff.stdout.split("\n"):
+            for diff_line in diff_content.split("\n"):
                 if diff_line.startswith("+") and not diff_line.startswith("+++"):
                     additions += 1
                 elif diff_line.startswith("-") and not diff_line.startswith("---"):
@@ -477,7 +475,7 @@ class FileSnapshot:
                 path=file_path,
                 additions=additions,
                 deletions=deletions,
-                diff_content=file_diff.stdout,
+                diff_content=diff_content,
                 status=status,
             ))
         

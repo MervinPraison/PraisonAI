@@ -12,11 +12,13 @@ import errno as _errno
 import re
 import math
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
 
-from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
+from ..errors import BudgetExceededError, is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
 
 __all__ = [
     "ErrorCategory",
@@ -142,6 +144,18 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def is_programming_error(error: Exception) -> bool:
+    """True if a call failed on a mistake in the code (e.g. a wrong argument), which a retry repeats.
+
+    An error with an HTTP status, or marked ``is_retryable = True``, does not count.
+    ``ValueError``, ``KeyError`` and ``IndexError`` are left out on purpose: one
+    malformed provider answer can cause them, and a second try can succeed.
+    """
+    return (isinstance(error, (TypeError, NameError, AttributeError, ImportError))
+            and _extract_status_code(error) is None
+            and getattr(error, "is_retryable", None) is not True)
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc
@@ -236,6 +250,92 @@ def _is_unreachable(exc: BaseException, _depth: int = 0) -> bool:
     return False
 
 
+_MODEL_UNAVAILABLE_CODES = frozenset({
+    "model_not_found",
+    "deploymentnotfound",
+    "model_not_available",
+})
+
+_MODEL_UNAVAILABLE_PATTERNS = (
+    re.compile(r"\b(?:model_not_found|deploymentnotfound|model\s+not\s+found|no\s+such\s+model)\b", re.IGNORECASE),
+    re.compile(
+        r"(?:^|[.!?:]\s+|\bthe\s+)model\b"
+        r"(?:\s+(?:`[^`\r\n]+`|'[^'\r\n]+'|\"[^\"\r\n]+\"|"
+        r"(?!(?:parameter|argument|field|option|property|setting)\b)[\w./:@+-]+))?"
+        r"\s+(?:(?:is|was|has\s+been)\s+)?"
+        r"(?:does\s+not\s+exist|not\s+found|not\s+available|unavailable|decommissioned|deprecated|retired)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bdo\s+not\s+have\s+access\s+to\s+(?:the\s+)?model\b", re.IGNORECASE),
+)
+
+
+_MAX_CAUSE_DEPTH = 5
+_previous_model_error: ContextVar[Optional[BaseException]] = ContextVar(
+    "previous_model_error", default=None
+)
+
+
+@contextmanager
+def _model_fallback_attempt(previous_error: BaseException):
+    """Exclude the handled failure from a recursive fallback's cause chain."""
+    token = _previous_model_error.set(previous_error)
+    try:
+        yield
+    finally:
+        _previous_model_error.reset(token)
+
+
+def _exception_chain(exc: BaseException):
+    """Yield exception wrappers from the current model attempt."""
+    previous_error = _previous_model_error.get()
+    seen = set()
+    while exc is not None and id(exc) not in seen and len(seen) < _MAX_CAUSE_DEPTH:
+        seen.add(id(exc))
+        yield exc
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+        elif exc.__suppress_context__ or _extract_status_code(exc) or _model_unavailable_code(exc):
+            # A provider response or an explicitly suppressed context ends the implicit chain.
+            break
+        else:
+            exc = exc.__context__
+        if exc is previous_error:
+            break
+
+
+def _model_unavailable_code(exc: BaseException):
+    code = getattr(exc, "code", None)
+    if not code:
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            err_obj = body.get("error")
+            if isinstance(err_obj, dict):
+                code = err_obj.get("code")
+            if not code:
+                code = body.get("code")
+    return code
+
+
+def _is_model_unavailable(exc: Exception, *, allow_text: bool) -> bool:
+    """Prefer provider error codes and accept only specific availability wording.
+
+    Follows wrapped causes because the LiteLLM route wraps provider errors
+    (e.g. inside ``LLMResponseError``) before reaching the classifier.
+    """
+    for err in _exception_chain(exc):
+        code = _model_unavailable_code(err)
+        if code and str(code).strip().lower() in _MODEL_UNAVAILABLE_CODES:
+            return True
+    if not allow_text:
+        return False
+    return any(
+        pattern.search(str(err))
+        for err in _exception_chain(exc)
+        for pattern in _MODEL_UNAVAILABLE_PATTERNS
+    )
+
+
 def classify_llm_error(
     exc: Exception,
     *,
@@ -297,7 +397,7 @@ def classify_llm_error(
             is_retryable=True,
             should_compress_context=False,
             should_rotate_credential=False,
-            should_fallback_model=False,
+            should_fallback_model=True,
             backoff_seconds=backoff_time,
             user_message=f"Rate limit exceeded for {provider}. Retrying with exponential backoff.",
         )
@@ -314,6 +414,31 @@ def classify_llm_error(
             user_message=f"Context window exceeded for {model}. Compressing context and retrying.",
         )
     
+    # Some gateway auth responses refer to a specific model instead of the
+    # credentials. Only a structured model code can override auth routing.
+    model_unavailable = (
+        category in (ErrorCategory.INVALID_REQUEST, ErrorCategory.AUTH, ErrorCategory.PERMANENT)
+        and not isinstance(exc, BudgetExceededError)
+        and not is_hook_failure(exc)
+        and not _is_billing_error(exc)
+        and _extract_status_code(exc) != 401
+        and _is_model_unavailable(exc, allow_text=category != ErrorCategory.AUTH)
+    )
+    if model_unavailable or category == ErrorCategory.INVALID_REQUEST:
+        return LLMErrorClassification(
+            error_category="model_error",
+            is_retryable=False,
+            should_compress_context=False,
+            should_rotate_credential=False,
+            should_fallback_model=model_unavailable,
+            backoff_seconds=0.0,
+            user_message=(
+                f"Model {model} is unavailable. Falling back to alternate model."
+                if model_unavailable
+                else f"Model {model} returned an error. Check your request parameters."
+            ),
+        )
+
     # Authentication/authorization errors
     if category == ErrorCategory.AUTH:
         return LLMErrorClassification(
@@ -336,18 +461,6 @@ def classify_llm_error(
             should_fallback_model=True,
             backoff_seconds=_calculate_service_backoff(error_str, retry_depth + 1),
             user_message=f"Service {provider} temporarily unavailable. Falling back to alternate model.",
-        )
-    
-    # Invalid request errors (generally not retryable)
-    if category == ErrorCategory.INVALID_REQUEST:
-        return LLMErrorClassification(
-            error_category="model_error",
-            is_retryable=False,
-            should_compress_context=False,
-            should_rotate_credential=False,
-            should_fallback_model=False,
-            backoff_seconds=0.0,
-            user_message=f"Model {model} returned an error. Check your request parameters.",
         )
     
     # Permanent errors
@@ -519,12 +632,25 @@ _BILLING_CODES = frozenset({
 })
 
 
+def _has_billing_code(*values: object) -> bool:
+    return any(isinstance(value, str) and value.lower() in _BILLING_CODES for value in values)
+
+
 def _is_billing_error(error: BaseException) -> bool:
     """True when the provider's structured error code says the account cannot pay."""
-    return any(
-        isinstance(value, str) and value.lower() in _BILLING_CODES
-        for value in (getattr(error, "code", None), getattr(error, "type", None))
-    )
+    return _has_billing_code(getattr(error, "code", None), getattr(error, "type", None))
+
+
+def _is_billing_response(response) -> bool:
+    """:func:`_is_billing_error` for an HTTP response whose body has been read; False if it is not JSON."""
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RuntimeError):  # RuntimeError: not read yet, or nested too deep
+        return False
+    error = body.get("error", body) if isinstance(body, dict) else None  # as the SDK reads it
+    return isinstance(error, dict) and _has_billing_code(error.get("code"), error.get("type"))
 
 
 def _is_missing_scope_error(error: BaseException) -> bool:
@@ -866,7 +992,7 @@ def _retry_after_http_date_delay(value: str) -> Optional[float]:
         return None
     try:
         when = parsedate_to_datetime(value.strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if when is None:
         return None

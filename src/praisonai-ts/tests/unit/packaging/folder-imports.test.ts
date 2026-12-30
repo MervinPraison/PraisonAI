@@ -43,7 +43,7 @@ describe('folder imports', () => {
   let dist: string;
 
   beforeAll(() => {
-    app = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'praison-folders-')));
+    app = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'praison-folders-')));
     const pkg = path.join(app, 'node_modules', 'praisonai');
     dist = path.join(pkg, 'dist');
     for (const m of modules) {
@@ -70,6 +70,9 @@ describe('folder imports', () => {
     fs.writeFileSync(script, code);
     return JSON.parse(execFileSync(process.execPath, [script, JSON.stringify(subpaths)], { encoding: 'utf8' }));
   }
+
+  /** TypeScript writes a path with forward slashes, on Windows too. */
+  const native = (file?: string) => file && path.normalize(file);
 
   /** The file each subpath should give, under dist/ or dist/esm/. */
   function expected(base: string, ext: string): Record<string, string> {
@@ -120,8 +123,8 @@ describe('folder imports', () => {
     ['bundler', ts.ModuleResolutionKind.Bundler, ts.ModuleKind.ESNext, undefined, 'esm'],
   ] as const)('resolve in TypeScript with moduleResolution %s', (_name, moduleResolution, module, mode, folder) => {
     const find = (id: string) =>
-      ts.resolveModuleName(id, path.join(app, 'main.ts'), { moduleResolution, module }, ts.sys, undefined, undefined, mode)
-        .resolvedModule?.resolvedFileName;
+      native(ts.resolveModuleName(id, path.join(app, 'main.ts'), { moduleResolution, module }, ts.sys, undefined, undefined, mode)
+        .resolvedModule?.resolvedFileName);
     const got = Object.fromEntries(subpaths.map((s) => [s, find(`praisonai/${s}`)]));
     expect(got).toEqual(expected(path.join(dist, folder), '.d.ts'));
     expect(find('praisonai')).toBe(path.join(dist, folder, 'index.d.ts'));
@@ -130,7 +133,7 @@ describe('folder imports', () => {
   it('keep the paths into the package that node10 projects could already import', () => {
     const options = { moduleResolution: ts.ModuleResolutionKind.Node10, resolveJsonModule: true };
     const find = (id: string) =>
-      ts.resolveModuleName(id, path.join(app, 'main.ts'), options, ts.sys).resolvedModule?.resolvedFileName;
+      native(ts.resolveModuleName(id, path.join(app, 'main.ts'), options, ts.sys).resolvedModule?.resolvedFileName);
     expect(find('praisonai/package.json')).toBe(path.join(dist, '..', 'package.json'));
     expect(find('praisonai/dist/agent')).toBe(path.join(dist, 'agent', 'index.d.ts'));
     expect(find('praisonai/dist/agent/simple')).toBe(path.join(dist, 'agent', 'simple.d.ts'));

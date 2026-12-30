@@ -4,13 +4,14 @@
  * Demonstrates generating structured JSON output using schemas.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/structured-output.ts
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
+ *   npx tsx examples/ai-sdk/structured-output.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 // Define the schema for structured output
 const recipeSchema = {
@@ -91,7 +92,6 @@ async function main() {
       }
     ],
     schema: recipeSchema,
-    temperature: 0.7,
   });
 
   console.log('Generated Recipe:');

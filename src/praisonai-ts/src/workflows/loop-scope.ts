@@ -153,16 +153,27 @@ export function isTeamTask(candidate: unknown): candidate is TeamTask {
   return typeof task?.needsRun === 'function' && Boolean(task.agent || task.handler);
 }
 
+/** What a list of steps, a pattern or a flow is made of. */
+const partsOf = (step: any): unknown[] => (Array.isArray(step) ? step : [
+  step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
+]);
+
 /** Every agent a step runs on, including inside nested patterns (Python: `_step_agents`). */
 function stepAgents(step: any, found = new Set<object>(), seen = new Set<object>()): Set<object> {
   if (!step || typeof step !== 'object' || seen.has(step)) return found;
   seen.add(step);
   const agent = agentOfStep(step);
   if (agent) return found.add(agent);
-  const children = Array.isArray(step) ? step : [
-    step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
-  ];
-  for (const child of children) stepAgents(child, found, seen);
+  for (const child of partsOf(step)) stepAgents(child, found, seen);
+  return found;
+}
+
+/** Every `Task({ description, agent })` in `step`, including inside nested patterns, in the order they are written. */
+export function teamTasksIn(step: unknown, found = new Set<TeamTask>(), seen = new Set<unknown>()): Set<TeamTask> {
+  if (!step || typeof step !== 'object' || seen.has(step)) return found;
+  seen.add(step);
+  if (isTeamTask(step)) found.add(step);
+  else if (!agentOfStep(step)) for (const child of partsOf(step)) teamTasksIn(child, found, seen);
   return found;
 }
 

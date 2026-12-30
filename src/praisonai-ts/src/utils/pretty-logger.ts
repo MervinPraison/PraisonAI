@@ -2,6 +2,7 @@
 import type { Ora } from 'ora';
 import type { Options as BoxenOptions } from 'boxen';
 import type { TableConstructorOptions } from 'cli-table3';
+import { safeStringify } from './logger';
 import { optionalImport } from './optional-import';
 
 // We'll load these dynamically since they're ES modules
@@ -73,7 +74,7 @@ export class PrettyLogger {
 
         console.log(chalk.blue('ℹ'), chalk.blue(message));
         if (data) {
-            console.log(boxen(JSON.stringify(data, null, 2), {
+            console.log(boxen(safeStringify(data, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',
@@ -91,7 +92,7 @@ export class PrettyLogger {
 
         console.log(chalk.green('✓'), chalk.green(message));
         if (data) {
-            console.log(boxen(JSON.stringify(data, null, 2), {
+            console.log(boxen(safeStringify(data, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',
@@ -109,7 +110,7 @@ export class PrettyLogger {
 
         console.error(chalk.red('✗'), chalk.red(message));
         if (error) {
-            console.error(boxen(JSON.stringify(error, null, 2), {
+            console.error(boxen(safeStringify(error, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',
@@ -127,7 +128,7 @@ export class PrettyLogger {
 
         console.log(chalk.yellow('⚠'), chalk.yellow(message));
         if (data) {
-            console.log(boxen(JSON.stringify(data, null, 2), {
+            console.log(boxen(safeStringify(data, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',

@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-mcp"
-version = "0.3.14"
+version = "0.3.15"
 description = "MCP server hosting for PraisonAI — expose agents and tools to Cursor, Claude Desktop, and other MCP clients."
 readme = "README.md"
 license = {text = "MIT"}
@@ -9,7 +9,7 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    "praisonaiagents>=1.11.0",
+    "praisonaiagents>=1.12.0",
     "mcp>=1.20.0,<2",
     "rich>=13.7",
     "typer>=0.12.0",

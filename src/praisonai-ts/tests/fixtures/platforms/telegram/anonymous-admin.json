@@ -1,0 +1,33 @@
+{
+  "$source": "https://core.telegram.org/bots/api#message",
+  "update_id": 10012,
+  "message": {
+    "message_id": 2012,
+    "from": {
+      "id": 1087968824,
+      "is_bot": true,
+      "first_name": "Group",
+      "username": "GroupAnonymousBot"
+    },
+    "chat": {
+      "id": -1002222222222,
+      "title": "Example group",
+      "type": "supergroup"
+    },
+    "date": 1766702012,
+    "sender_chat": {
+      "id": -1002222222222,
+      "title": "Example group",
+      "type": "supergroup"
+    },
+    "author_signature": "Admin",
+    "text": "@helper_bot hello from an anonymous admin",
+    "entities": [
+      {
+        "offset": 0,
+        "length": 11,
+        "type": "mention"
+      }
+    ]
+  }
+}

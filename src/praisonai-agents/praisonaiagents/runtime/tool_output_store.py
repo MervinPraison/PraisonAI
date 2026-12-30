@@ -140,26 +140,34 @@ class ToolOutputStore:
         if not metadata or 'path' not in metadata:
             return truncated_preview
         
-        # Insert reference info into the truncation marker
+        # Insert reference info into the truncation marker without mutating
+        # literal ``...[... ]...`` text inside the preserved head or tail.
         path = metadata['path']
         size = metadata.get('size', 0)
-        
-        # Find the truncation marker and enhance it
-        marker_start = "...["
-        marker_end = "]..."
-        
-        if marker_start in truncated_preview and marker_end in truncated_preview:
-            # Replace the existing marker with enhanced version
-            import re
-            pattern = r'\.\.\.\[([^\]]+)\]\.\.\.'
-            # Use a callable replacement to avoid backslash-escape issues in
-            # Windows paths (e.g. C:\Users raises re.error for \U in Python 3.12+)
-            def _replace(m):
-                return f"...[{m.group(1)} | Full output stored at: {path}]..."
-            return re.sub(pattern, _replace, truncated_preview, count=1)
+
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            label = f"{size:,} chars, showing first/last portions"
+            marker = f"\n...[{label}]...\n"
+            # The same marker can also occur literally in either retained
+            # end. If ambiguous, leave both intact and append the reference.
+            idx = truncated_preview.find(marker)
+            if idx >= 0 and idx == truncated_preview.rfind(marker):
+                enhanced = f"\n...[{label} | Full output stored at: {path}]...\n"
+                return truncated_preview[:idx] + enhanced + truncated_preview[idx + len(marker):]
         else:
-            # Append reference if no marker found
-            return f"{truncated_preview}\n[Full output ({size:,} bytes) available at: {path}]"
+            # Legacy callers without a recorded size use the last structured marker.
+            import re
+            matches = list(re.finditer(
+                r'\n\.\.\.\[(\d[\d,]* chars, showing first/last portions)\]\.\.\.\n',
+                truncated_preview,
+            ))
+            if matches:
+                match = matches[-1]
+                enhanced = f"\n...[{match.group(1)} | Full output stored at: {path}]...\n"
+                return truncated_preview[:match.start()] + enhanced + truncated_preview[match.end():]
+
+        # Append reference if no truncation marker found.
+        return f"{truncated_preview}\n[Full output ({size:,} chars) available at: {path}]"
 
 
 # Global instance management

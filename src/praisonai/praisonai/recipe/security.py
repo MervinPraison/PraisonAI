@@ -72,7 +72,8 @@ def generate_sbom(
     manifest = {}
     if template_path.exists():
         import yaml
-        with open(template_path) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(template_path) as f:
             manifest = yaml.safe_load(f) or {}
     
     # Get recipe info

@@ -9,6 +9,7 @@ import { Agent } from '../../../src/agent/simple';
 import type { SimpleAgentConfig } from '../../../src/agent/simple';
 import { createMemoryVectorStore } from '../../../src/integrations/vector';
 import { Logger } from '../../../src/utils/logger';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const handbook = path.join(__dirname, '../../fixtures/knowledge/handbook.docx');
 
@@ -37,7 +38,7 @@ describe('knowledge sources of an Agent', () => {
     jest.restoreAllMocks();
     if (saved === undefined) delete process.env.ALLOW_LOCAL_CRAWL;
     else process.env.ALLOW_LOCAL_CRAWL = saved;
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeFolder(dir);
     await new Promise((resolve) => web.close(resolve));
     await model.close();
   });

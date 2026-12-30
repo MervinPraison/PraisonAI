@@ -30,7 +30,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from praisonaiagents._logging import get_logger
 from praisonaiagents.errors import ValidationError
@@ -292,25 +292,32 @@ def _extract_output(response: Any) -> str:
     return "" if response is None else str(response)
 
 
-def _extract_tool_calls(agent: Any, response: Any) -> List[str]:
+def _extract_tool_calls(
+    agent: Any, response: Any, prior_history: Optional[Sequence[Any]] = (),
+) -> List[str]:
     """Reuse ReliabilityEvaluator's extraction logic for the attempt trajectory."""
     try:
         from .reliability import ReliabilityEvaluator
         evaluator = ReliabilityEvaluator(agent=agent, input_text="")
-        return sorted(evaluator._extract_tool_calls(response))
+        return sorted(evaluator._extract_tool_calls(
+            response, prior_history=prior_history, include_history=prior_history is not None,
+        ))
     except Exception:
         return []
 
 
 def _run_agent_once(agent: Any, input_text: str) -> Any:
+    from ..agent.chat_mixin import _chat_or_raise  # a failed model call is an error, not an output
     if hasattr(agent, "chat"):
-        return agent.chat(input_text)
+        return _chat_or_raise(agent, input_text)
     if hasattr(agent, "start"):
-        return agent.start(input_text)
+        return _chat_or_raise(agent, input_text, _method="start")
     raise ValueError("Agent must have a 'chat' or 'start' method")
 
 
-def _score_attempt(case: EvalCase, output: str, agent: Any, response: Any) -> TrialScore:
+def _score_attempt(
+    case: EvalCase, output: str, agent: Any, response: Any, prior_history: Optional[Sequence[Any]] = (),
+) -> TrialScore:
     """Resolve the single scorer contract for a completed attempt.
 
     Resolution order: ``verify`` callable -> tool assertions (metadata
@@ -328,7 +335,7 @@ def _score_attempt(case: EvalCase, output: str, agent: Any, response: Any) -> Tr
     # 2. Tool assertions from metadata (deterministic).
     expected_tools = case.metadata.get("expected_tools") if case.metadata else None
     if expected_tools:
-        actual = set(_extract_tool_calls(agent, response))
+        actual = set(_extract_tool_calls(agent, response, prior_history))
         missing = [t for t in expected_tools if t not in actual]
         passed = not missing
         value = 1.0 - (len(missing) / len(expected_tools))
@@ -378,6 +385,14 @@ async def _run_single_attempt(
     loop = asyncio.get_running_loop()
     try:
         isolated = _isolated_agent_copy(agent)
+        # Keep the inherited messages as context, but only credit new tool calls.
+        # A shallow snapshot preserves identity even if chat trims the history.
+        try:
+            prior_history = list(getattr(isolated, "chat_history", None) or [])
+        except Exception:
+            logger.debug("Could not snapshot the attempt copy's chat history", exc_info=True)
+            # Without a baseline, any later history could still contain inherited calls.
+            prior_history = None
         response = await asyncio.wait_for(
             loop.run_in_executor(executor, _run_agent_once, isolated, case.input),
             timeout=case.timeout_seconds,
@@ -401,7 +416,9 @@ async def _run_single_attempt(
     output = _extract_output(response)
     try:
         # Judge scoring is a blocking LLM call; keep it off the event loop.
-        score = await asyncio.to_thread(_score_attempt, case, output, isolated, response)
+        score = await asyncio.to_thread(
+            _score_attempt, case, output, isolated, response, prior_history,
+        )
     except Exception as e:  # pragma: no cover - defensive last resort
         logger.warning("Scoring failed for case %r: %s", case.name, e)
         score = TrialScore(value=0.0, passed=False, reason=f"scoring error: {e}")
@@ -411,7 +428,7 @@ async def _run_single_attempt(
         record = {
             "input": case.input,
             "output": output,
-            "tool_calls": _extract_tool_calls(isolated, response),
+            "tool_calls": _extract_tool_calls(isolated, response, prior_history),
         }
 
     return TrialAttempt(

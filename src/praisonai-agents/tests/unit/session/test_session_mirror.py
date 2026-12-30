@@ -316,6 +316,7 @@ def test_every_store_mirrors_each_message_once(make, tmp_path, monkeypatch):
         assert store.add_message("s1", "assistant", "", tool_calls=calls)
         assert store.add_message("s1", "tool", "done", tool_call_id="c1")
         assert store._append_messages("s1", [{"role": "assistant", "content": "two"}], {"model": "m"})
+        modify = store._modify_session_locked
         monkeypatch.setattr(store, "_modify_session_locked", lambda *args, **kwargs: False)
         if not isinstance(store, SqliteSessionStore):  # its add_message() does not write through this
             assert not store.add_message("s1", "user", "lost")
@@ -327,4 +328,7 @@ def test_every_store_mirrors_each_message_once(make, tmp_path, monkeypatch):
     assert [r["content"] for r in records] == ["one", "", "done", "two"]
     assert records[0]["metadata"] == {"k": "v"} and records[1]["tool_calls"] == calls
     assert records[2]["tool_call_id"] == "c1"
-    assert [m["content"] for m in store.get_chat_history("s1")] == ["one", "", "done", "two"]
+    monkeypatch.setattr(store, "_modify_session_locked", modify)
+    # The refused message was salvaged, and comes back once writes work again.
+    salvaged = [] if isinstance(store, SqliteSessionStore) else ["lost"]
+    assert [m["content"] for m in store.get_chat_history("s1")] == ["one", "", "done", "two", *salvaged]

@@ -16,7 +16,8 @@ def load_agents_from_yaml():
         from praisonaiui.features.agents import get_agent_registry
         
         if os.path.exists("agents.yaml"):
-            with open("agents.yaml", "r") as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text("agents.yaml") as f:
                 config = yaml.safe_load(f)
                 
             if config and "agents" in config:

@@ -5,8 +5,8 @@
   //
   //   npm run check:examples
   //
-  // It is deliberately not part of `npm run build`: several examples predate
-  // current signatures and still fail. Fix those and it can become a gate.
+  // The workflow "praisonai-ts tests" runs it. It only compiles the examples: some
+  // need a key, a server or the network. `examples/tsconfig.json` extends this file.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,

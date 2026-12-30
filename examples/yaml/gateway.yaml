@@ -32,6 +32,7 @@ channels:
     # allow_shell: true
     # auto_approve_shell: false
     # approval_channel: "9876543210"  # Discord channel ID (or use home_channel)
+    # approval_users: "123456789"     # Discord user IDs that may approve
     routing:
       dm: "personal"
       channel: "support"

@@ -23,6 +23,13 @@ praisonai deploy docker agents.yaml --tag v1
 praisonai deploy aws agents.yaml --region us-east-1
 ```
 
+Cloud launch shortcuts apply their options to that invocation's configuration.
+The console shows the configured target. A provider CLI may use its own
+configuration or linked service to select the deployment destination. `plan`, `status` and `destroy` read the target from `--file`.
+To manage a launch that used an override, supply a complete YAML deployment
+section with the same target. When a deploy section is present, it must pass
+validation before the launch applies its options.
+
 Standalone console script:
 
 ```bash
@@ -52,6 +59,11 @@ Generated API servers and Docker images install **`praisonai`** (full wrapper) a
 | AWS ECS | Update-only path; greenfield deploy requires pre-existing VPC/service config |
 | Azure | Container Apps create/update |
 | GCP | Cloud Run create-or-update |
+
+Azure accepts explicit memory units such as `512Mi` and `2Gi`. Bare numbers
+below 256 retain the existing GiB interpretation. Bare numbers of 256 or more,
+including the SDK default, are interpreted in MiB. Use a suffix to give a small
+MiB size or a large GiB size unambiguously.
 
 Host CLIs required: `docker`, `aws`, `az`, `gcloud` (no boto3/Azure SDK in this package).
 

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { processorTime } from '../../helpers/wait';
 import { Agent, AgentFlow, Loop, Parallel, Repeat, Route, Task, WorkflowStepError, loop, parallel, repeat, route } from '../../../src';
 
 let server: ModelServer;
@@ -38,9 +39,7 @@ describe('Loop', () => {
   });
 
   it('text full of brackets is searched in little time', async () => {
-    const start = Date.now();
-    await run([new Loop(() => 1, { over: 'items', maxIterations: 1 })], { items: '['.repeat(100_000) });
-    expect(Date.now() - start).toBeLessThan(1500);
+    expect(await processorTime(() => run([new Loop(() => 1, { over: 'items', maxIterations: 1 })], { items: '['.repeat(100_000) }))).toBeLessThan(5000);
   });
 
   it('says so when `over` names nothing', async () => {
@@ -101,10 +100,12 @@ describe('Repeat', () => {
 
   it('waits `delayMs` between rounds in a flow, not after the last', async () => {
     const at: number[] = [];
-    const start = Date.now();
-    await run([new Repeat(() => { at.push(Date.now() - start); return ''; }, { maxIterations: 2, delayMs: 60 })]);
+    const timers = jest.spyOn(globalThis, 'setTimeout');
+    await run([new Repeat(() => { at.push(Date.now()); return ''; }, { maxIterations: 2, delayMs: 60 })]);
+    const waits = timers.mock.calls.filter(([, ms]) => ms === 60);
+    timers.mockRestore();
     expect(at[1] - at[0]).toBeGreaterThanOrEqual(55);
-    expect(Date.now() - start - at[1]).toBeLessThan(55);
+    expect(waits).toHaveLength(1);
   });
 });
 

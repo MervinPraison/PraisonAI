@@ -132,7 +132,8 @@ def merge_progress_line(
     if etype in (StreamEventType.TOOL_CALL_START, StreamEventType.DELTA_TOOL_CALL):
         kind, state = "tool", STATE_RUNNING
     elif etype in (StreamEventType.TOOL_CALL_END, StreamEventType.TOOL_CALL_RESULT):
-        kind, state = "tool", STATE_DONE
+        kind = "tool"
+        state = STATE_ERROR if getattr(event, "error", None) else STATE_DONE
     elif etype == StreamEventType.TOOL_PROGRESS:
         kind, state = "command-output", STATE_RUNNING
     elif etype == StreamEventType.ERROR:

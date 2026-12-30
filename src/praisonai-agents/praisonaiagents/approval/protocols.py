@@ -33,7 +33,10 @@ class ApprovalRequest:
                      ``apply_patch`` …) the agent populates ``context["diff"]``
                      with a pre-apply unified diff so any frontend (CLI,
                      gateway, Python callback) can show the reviewer the
-                     concrete change before approving.
+                     concrete change before approving. ``context["ask_rule"]``
+                     is true when an ``ask`` rule of another agent caused the
+                     request. Only the backend can honour that: it should ask a
+                     person, not apply a mode or an allow rule of its own.
         approval_id: Stable correlation id that survives a process restart
                      and can be matched to an inbound channel callback.
                      Auto-generated when not supplied.
@@ -71,7 +74,13 @@ class ApprovalDecision:
     Attributes:
         approved:      Whether execution is allowed.
         reason:        Human-readable reason for the decision.
-        modified_args: Optional replacement arguments (empty = use originals).
+        modified_args: Arguments to change, by name (empty = use originals).
+                       An argument that is left out keeps the model's value and
+                       is named in a warning; to drop it, use ``removed_args``.
+        removed_args:  Names of arguments to remove, also of ones a tool takes
+                       through ``**kwargs``. The tool then runs with its default.
+                       A name may not be in ``modified_args`` too. Such an
+                       approval is not kept for the session or for always.
         approver:      Who/what approved (user, system, webhook, …).
         metadata:      Backend-specific metadata (timestamps, IPs, …).
         scope:         How long the decision should be remembered:
@@ -111,6 +120,7 @@ class ApprovalDecision:
     scope_pattern: Optional[str] = None
     feedback: Optional[str] = None
     escalate: bool = False
+    removed_args: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Enforce the fail-closed escalation invariant.
@@ -121,13 +131,19 @@ class ApprovalDecision:
         request, upholding the deny-by-default compatibility guarantee even if a
         backend constructs ``ApprovalDecision(approved=True, escalate=True)``.
         """
-        from .utils import explicit_approval
+        from .utils import explicit_approval, match_name
 
         # Reviewer payloads sometimes arrive as strings. ``bool("false")`` is
         # True, so coerce before any gate inspects ``approved``.
         self.approved = explicit_approval(self.approved)
         if self.escalate:
             self.approved = False
+        names = self.removed_args or ()
+        self.removed_args = [names] if isinstance(names, str) else list(names)
+        changed = {match_name(name) for name in self.modified_args or ()}
+        both = [name for name in self.removed_args if match_name(name) in changed]
+        if both:
+            raise ValueError(f"Arguments both modified and removed: {both}")
 
 
 @dataclass

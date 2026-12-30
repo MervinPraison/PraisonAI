@@ -4,6 +4,8 @@
  *
  * Only the source text of a function is there at run time, so names and simple
  * default values are all that can be read. `tool()` with a schema says more.
+ * Hermes, the engine of React Native, keeps no source: there a function works only
+ * when it takes nothing, or one object and the model sends the right names.
  */
 import { UNCHECKED } from '../schema/check-arguments';
 
@@ -13,6 +15,8 @@ interface FunctionInput {
   fields: Field[];
   /** What each parameter gets: one field, or (destructured) all the arguments. */
   positions: Array<Field | 'all'>;
+  /** Set when the engine keeps no source: what to tell a caller that `fn` cannot be called for. */
+  unnamed?: string;
 }
 
 const inputs = new WeakMap<Function, FunctionInput>();
@@ -24,7 +28,7 @@ export function describeFunction(fn: Function, name = fn.name): { parameters: an
     input = readInput(fn, name);
     inputs.set(fn, input);
   }
-  const { fields, positions } = input;
+  const { fields, positions, unnamed } = input;
   const parameters = {
     type: 'object' as const,
     properties: Object.fromEntries(fields.map(field => [field.name, {
@@ -39,6 +43,12 @@ export function describeFunction(fn: Function, name = fn.name): { parameters: an
   return {
     parameters,
     call: (args) => {
+      if (unnamed) {
+        const nothing = args == null || (typeof args === 'object' && Object.keys(args).length === 0);
+        // Several values cannot be told apart, and a call without the one that is needed gives a wrong answer.
+        if (fn.length > 1 || (fn.length === 1 && nothing)) throw new Error(unnamed);
+        return nothing ? fn() : fn(args); // `fn()`, because `(city = 'Rome') => ...` has a length of 0 too
+      }
       if (positions.length === 0 || !args || typeof args !== 'object' || Array.isArray(args)) return fn(args);
       return fn(...positions.map(position => {
         if (position === 'all') return args;
@@ -55,7 +65,8 @@ export function describeFunction(fn: Function, name = fn.name): { parameters: an
  * one and nothing else, and `fn` does not take the values out of an object itself.
  */
 export function takesValues(fn: Function, args: Record<string, unknown>): boolean {
-  const { fields, positions } = inputs.get(fn) ?? readInput(fn, fn.name);
+  const { fields, positions, unnamed } = inputs.get(fn) ?? readInput(fn, fn.name);
+  if (unnamed) return true; // `call` knows what can be done
   if (positions.length === 0 || positions.includes('all')) return false;
   const names = fields.map(field => field.name);
   const given = Object.keys(args);
@@ -72,10 +83,12 @@ export function takesValues(fn: Function, args: Record<string, unknown>): boolea
 
 function readInput(fn: Function, name: string): FunctionInput {
   const source = Function.prototype.toString.call(fn);
+  // All that Hermes gives: `function getWeather(a0, a1) { [bytecode] }`.
+  const compiled = /\{ \[bytecode\] \}$/.test(source);
   const fields: Field[] = [];
   const positions: Array<Field | 'all'> = [];
-  let readable = true;
-  for (const text of parameterList(source)) {
+  let readable = !compiled || fn.length === 0;
+  for (const text of compiled ? [] : parameterList(source)) {
     const [target, preset] = split(text, '=').map(part => part.trim());
     if (target.startsWith('{')) {
       positions.push('all');
@@ -97,13 +110,11 @@ function readInput(fn: Function, name: string): FunctionInput {
 
   // `n(o, t)`: what a minifier leaves of getWeather(city, unit).
   const minified = fn.name.length > 0 && fn.name.length <= 2 && fields.every(field => field.name.length <= 2);
-  if (!readable || minified) {
-    console.warn(
-      `[praisonai] The model cannot tell what the function tool '${name}' takes: its parameter names ` +
-      `${readable ? 'look minified' : 'cannot be read'}. Use tool({ name, description, parameters, execute }) instead.`
-    );
-  }
-  return { fields, positions };
+  const problem = `The model cannot tell what the function tool '${name}' takes: its parameter names ` +
+    `${compiled ? 'cannot be read, because Hermes, the engine of React Native, keeps none' : readable ? 'look minified' : 'cannot be read'}. ` +
+    'Use tool({ name, description, parameters, execute }) instead.';
+  if (!readable || minified) console.warn(`[praisonai] ${problem}`);
+  return { fields, positions, unnamed: compiled ? problem : undefined };
 }
 
 function fieldOf(name: string, example: string | undefined, optional: boolean): Field {

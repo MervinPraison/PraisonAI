@@ -208,6 +208,12 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
     "handoff_chain", default=None
 )
 
+# ``(source, target)`` of each running handoff, one for each name in the chain (None if not given).
+# The approval backend of the source answers for a target that has none of its own.
+_handoff_sources_var: "contextvars.ContextVar[tuple[tuple, ...]]" = contextvars.ContextVar(
+    "handoff_sources", default=()
+)
+
 # Targets (by id) already running a sync handoff in this context.
 _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
     "handoff_targets", default={}
@@ -272,8 +278,8 @@ def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
             kept.append(msg)
     return kept
 
-def _push_handoff(agent_name: str) -> None:
-    """Push agent to handoff chain.
+def _push_handoff(agent_name: str, source: Optional['Agent'] = None, target: Optional['Agent'] = None) -> None:
+    """Push agent to handoff chain, and ``source``, the agent itself, with its ``target`` to the sources.
 
     Uses copy-on-write so a push made inside a child task does not leak back
     into the parent task's chain once the child completes.
@@ -281,17 +287,20 @@ def _push_handoff(agent_name: str) -> None:
     chain = list(_get_handoff_chain())
     chain.append(agent_name)
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set((*_handoff_sources_var.get(), (source, target)))
 
 def _pop_handoff() -> Optional[str]:
     """Pop agent from handoff chain."""
     chain = list(_get_handoff_chain())
     popped = chain.pop() if chain else None
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set(_handoff_sources_var.get()[:-1])
     return popped
 
 def _clear_handoff_chain() -> None:
     """Clear the handoff chain."""
     _handoff_chain_var.set([])
+    _handoff_sources_var.set(())
 
 
 # Serializes lazy creation of each target agent's ``_handoff_seed_lock`` so two
@@ -410,8 +419,17 @@ def _filter_handoff_tools(tools: List[Any], allowed: Callable[[tuple], bool]) ->
     return kept
 
 
-def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
+class _SharedTools(list):
+    """The tools that a handoff gives the target, with the agents whose rules come with them."""
+
+    shared_by: tuple = ()
+
+
+def _source_permits_tool(agent: 'Agent', tool_name: str, own_name: Optional[str] = None) -> bool:
     """Whether the source agent's own rules let it use ``tool_name`` (#7944).
+
+    A tool offered with the prefix of its MCP server also has the server's
+    ``own_name``. A preset counts for both names; the rules look it up themselves.
 
     Counts what was configured on the source: ``permissions`` rules, a named
     preset (``approval="read_only"``) and ``PermissionMode`` PLAN / DONT_ASK.
@@ -423,11 +441,9 @@ def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
     from .agent import Agent as AgentCls
     if not isinstance(agent, AgentCls):
         return True
-    if tool_name in agent._perm_deny and (
-        isinstance(agent._approval_config, str)
-        or tool_name not in agent._resolve_default_deny_set()
-    ):
-        return False
+    for name in {tool_name, own_name or tool_name} & agent._perm_deny:
+        if isinstance(agent._approval_config, str) or name not in agent._resolve_default_deny_set():
+            return False
     if agent._perm_allow is not None and tool_name not in agent._perm_allow:
         return False
     manager = agent._permission_manager
@@ -544,24 +560,38 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
                 raise _HandoffDeadlineExpired from err
             raise
 
-    task = asyncio.ensure_future(run)
-    try:
-        done, _ = await asyncio.wait((task,), timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
-        raise
-    if task in done:
-        return task.result()
+    # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
+    from ..hooks.middleware import _keep_changes
+    before, after = contextvars.copy_context(), []
 
-    task.cancel()
-    await asyncio.wait((task,))
-    if task.cancelled():
-        raise _HandoffDeadlineExpired
+    async def keep_context():
+        try:
+            return await run
+        finally:
+            after.append(contextvars.copy_context())
+
+    task = asyncio.ensure_future(keep_context())
     try:
-        return task.result()
-    except asyncio.TimeoutError as err:
-        raise _HandoffDeadlineExpired from err
+        try:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
+            raise
+        if task in done:
+            return task.result()
+
+        task.cancel()
+        await asyncio.wait((task,))
+        if task.cancelled():
+            raise _HandoffDeadlineExpired
+        try:
+            return task.result()
+        except asyncio.TimeoutError as err:
+            raise _HandoffDeadlineExpired from err
+    finally:
+        if after:
+            _keep_changes(after[0], before)
 
 
 def _remaining(deadline: Optional[float]) -> Optional[float]:
@@ -751,12 +781,17 @@ class Handoff:
                 names[0]
                 for tool in _handoff_tool_list(source_agent)
                 for names, _ in _handoff_tool_members(tool)
-                if all(_source_permits_tool(source_agent, name) for name in set(names[:2]))
+                if _source_permits_tool(source_agent, *names[:2])
             }
-            effective_tools = _filter_handoff_tools(
+            effective_tools = _SharedTools(_filter_handoff_tools(
                 target_tools,
                 lambda names: names[0] in source_tool_names and not blocked(names),
-            )
+            ))
+            # An ``ask`` or a rule on arguments is decided at each call of the target.
+            from .agent import Agent as AgentCls
+            if isinstance(source_agent, AgentCls):
+                from .tool_execution import _tools_shared_with
+                effective_tools.shared_by = (*_tools_shared_with(source_agent), source_agent)
             
             # In intersect mode, empty list means no tools allowed - this is the security boundary
             return effective_tools
@@ -1258,7 +1293,7 @@ class Handoff:
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=prompt)
             
@@ -1370,7 +1405,7 @@ class Handoff:
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=prompt)
                 
@@ -1488,7 +1523,7 @@ class Handoff:
                 self._check_safety(source_agent)
                 
                 # Track handoff chain
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 
@@ -2111,7 +2146,7 @@ class TypedHandoff(Handoff, Generic[T]):
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=None)
             
@@ -2231,7 +2266,7 @@ class TypedHandoff(Handoff, Generic[T]):
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 

@@ -23,7 +23,7 @@ Supports multiple schedule formats:
 #### 3. **AgentScheduler Features**
 - ✅ Thread-based execution (daemon threads)
 - ✅ Configurable intervals
-- ✅ Retry logic with exponential backoff (30s, 60s, 90s...)
+- ✅ Retry logic with exponential backoff (about 30s, 60s, 120s, 240s, then 300s)
 - ✅ Success/failure callbacks
 - ✅ Execution statistics tracking
 - ✅ Graceful shutdown with timeout
@@ -135,7 +135,7 @@ stats = scheduler.get_stats()
 
 ### Retry Logic
 - Automatic retry on failure
-- Exponential backoff (30s, 60s, 90s...)
+- Exponential backoff (about 30s, 60s, 120s, 240s, then 300s)
 - Configurable max retries
 - A run that failed or timed out after it had started a tool, or the `handler` of a
   team's task, is not run again, unless all of them are marked `restart_safe=True`

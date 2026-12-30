@@ -104,7 +104,8 @@ def register_cli_tools() -> None:
         try:
             import yaml
             yaml_path = _resolve_cwd_yaml_path(file_path)
-            with open(yaml_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(yaml_path) as f:
                 config = yaml.safe_load(f)
             
             required = ["framework", "topic"]
@@ -125,7 +126,8 @@ def register_cli_tools() -> None:
         """Show workflow configuration."""
         try:
             yaml_path = _resolve_cwd_yaml_path(file_path)
-            return yaml_path.read_text()
+            from praisonaiagents.utils.text_file import read_text
+            return read_text(yaml_path)
         except ValueError as e:
             return f"Error: {e}"
         except FileNotFoundError:

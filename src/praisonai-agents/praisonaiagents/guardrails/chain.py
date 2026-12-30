@@ -4,14 +4,53 @@ Guardrail chain implementation for composable validation.
 This module provides concrete implementation of guardrail chaining,
 separated from the protocol definitions for clean architecture.
 """
+import inspect
 from typing import List, Dict, Any, Optional, Tuple
+from .guardrail_result import GuardrailResult
 from .protocols import GuardrailProtocol, is_guardrail_object
 from .retry import GuardrailRetry
+
+
+class _AnswerText(str):
+    """The text a plain function gets, with ``.raw`` as on the TaskOutput an Agent hands it."""
+
+    raw = property(str)
+
+
+def _read_verdict(outcome: Any, content: Any) -> Tuple[bool, Any]:
+    """``(ok, content or error)`` from any form a guardrail may return, a coroutine included.
+
+    Text stays text: a verdict without a text of its own keeps ``content``.
+    """
+    if inspect.isawaitable(outcome):
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        outcome = run_coroutine_from_any_context(outcome)
+    if not isinstance(outcome, GuardrailResult):
+        outcome = GuardrailResult.from_tuple(outcome)
+    if not outcome.success:
+        return False, outcome.error
+    value = getattr(outcome.result, "raw", outcome.result)
+    if isinstance(value, str):
+        return True, str(value)
+    return True, content if value is None or isinstance(content, str) else value
+
+
+def run_output_function(fn: Any, content: Any) -> Tuple[bool, Any]:
+    """Check ``content`` with a plain ``fn(output)``, as ``Agent(guardrails=fn)`` does."""
+    return _read_verdict(fn(_AnswerText(content) if isinstance(content, str) else content), content)
+
+
+def is_plain_function(guardrail: Any) -> bool:
+    """Whether ``guardrail`` is a callable check without any of the protocol's methods."""
+    return callable(guardrail) and not isinstance(guardrail, type) and not is_guardrail_object(guardrail)
 
 
 class GuardrailChain:
     """
     Composable chain of guardrails that can validate in sequence.
+
+    A member may also be a plain function: it checks the output, and takes and
+    returns what a function given to ``Agent(guardrails=...)`` does.
     
     Supports short-circuit evaluation (stops at first failure) and
     fail-closed behavior by default.
@@ -102,10 +141,14 @@ class GuardrailChain:
     def _validate_through_chain(self, method_name: str, content: str, **kwargs) -> Tuple[bool, str]:
         """Internal helper to validate content through the guardrail chain."""
         for guardrail in self.guardrails:
-            if hasattr(guardrail, method_name):
+            as_function = method_name == "validate_output" and is_plain_function(guardrail)
+            if as_function or hasattr(guardrail, method_name):
                 try:
-                    method = getattr(guardrail, method_name)
-                    is_valid, processed_content = method(content, **kwargs)
+                    if as_function:
+                        is_valid, processed_content = run_output_function(guardrail, content)
+                    else:
+                        method = getattr(guardrail, method_name)
+                        is_valid, processed_content = _read_verdict(method(content, **kwargs), content)
                     if not is_valid:
                         return False, processed_content  # Failed validation
                     content = processed_content  # Update content with processing
@@ -125,7 +168,7 @@ def checks_output(guardrail: Any) -> bool:
     """Whether a guardrail checks the output. A chain does if it has members and each of them does."""
     if isinstance(guardrail, GuardrailChain):
         return bool(guardrail.guardrails) and all(checks_output(g) for g in guardrail.guardrails)
-    return callable(getattr(guardrail, "validate_output", None))
+    return is_plain_function(guardrail) or callable(getattr(guardrail, "validate_output", None))
 
 
 def chain_guardrail_objects(value: Any) -> Optional[GuardrailChain]:

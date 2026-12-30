@@ -8,6 +8,9 @@ so the agent has context next turn.
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 from praisonai_bot.bots._mirror import mirror_to_session
 from praisonai_bot.bots._session import BotSessionManager
 
@@ -50,6 +53,56 @@ class TestMirrorBasic:
         # Stored under unified key, not platform user id
         assert "alice-global" in mgr._histories
         assert "12345" not in mgr._histories
+
+
+class TestMirrorOnTheEventLoop:
+    """The gateway mirrors a scheduled answer on its own event loop."""
+
+    def test_the_loop_goes_on_and_the_next_turn_sees_the_entry(self):
+        mgr, seen = BotSessionManager(platform="telegram"), []
+
+        class Agent:
+            chat_history: list = []
+
+            def chat(self, prompt, **_):
+                seen.extend(m["content"] for m in self.chat_history)
+                return "ok"
+
+        async def deliver_then_reply():
+            started = time.monotonic()
+            assert mirror_to_session(mgr, "alice", "report 1", source_label="cron") is True
+            assert mirror_to_session(mgr, "alice", "report 2", source_label="cron") is True
+            assert time.monotonic() - started < 5
+            await asyncio.sleep(0)  # a reply comes in through the loop
+            await mgr.chat(Agent(), "alice", "tell me more")
+
+        asyncio.run(deliver_then_reply())
+        assert seen == ["report 1\n\nreport 2"]
+        assert not mgr._mirror_tasks
+
+    def test_a_running_turn_is_waited_for(self):
+        mgr = BotSessionManager(platform="telegram")
+
+        async def deliver_during_a_turn():
+            async with mgr._get_lock("alice"):
+                assert mirror_to_session(mgr, "alice", "report") is True
+                await asyncio.sleep(0.05)
+                assert not mgr._load_history("alice")
+                mgr._save_history("alice", [{"role": "user", "content": "hi"}])
+            await asyncio.gather(*mgr._mirror_tasks)
+
+        asyncio.run(deliver_during_a_turn())
+        assert [m["content"] for m in mgr._histories["alice"]] == ["hi", "report"]
+
+    def test_a_stop_waits_for_the_save(self):
+        mgr = BotSessionManager(platform="telegram")
+
+        async def deliver_then_stop():
+            assert mirror_to_session(mgr, "alice", "report") is True
+            await mgr.drain(5)
+
+        asyncio.run(deliver_then_stop())
+        assert [m["content"] for m in mgr._histories["alice"]] == ["report"]
 
 
 class TestMirrorIsNonFatal:

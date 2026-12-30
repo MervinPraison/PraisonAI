@@ -708,7 +708,7 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
     With the default patterns, JSON held as text is masked in the same way.
     Content that is itself bytes is returned as it is.
     """
-    from ..secrets import _redaction_values, redact_outbound
+    from ..secrets import _redaction_values, mask_credential_items, redact_outbound
 
     compiled, own = [], []  # ``own``: those that are not default patterns
     for pattern in DEFAULT_SECRET_PATTERNS if patterns is None else patterns:
@@ -731,7 +731,7 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
         masked = _mask_fields(text, _mask_tokens(text, mask_text, keys=False), mask_field)
         masked = _mask_matches(text, rules, masked)
         if not custom:  # these keep a value that is masked already
-            masked = _mask_matches(masked, compiled)
+            masked = mask_credential_items(_mask_matches(masked, compiled))
         return _mask_tokens(masked, mask_text, keys=True)
 
     def mask_text(value: str) -> str:

@@ -121,7 +121,7 @@ class JudgePlan:
         """Save plan to file."""
         path = Path(filepath)
         content = self.to_yaml() if path.suffix in [".yaml", ".yml"] else self.to_json()
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "JudgePlan":
@@ -141,7 +141,8 @@ class JudgePlan:
     def load(cls, filepath: str) -> "JudgePlan":
         """Load plan from file."""
         path = Path(filepath)
-        content = path.read_text()
+        from praisonaiagents.utils.text_file import read_text
+        content = read_text(path)
         
         if path.suffix in [".yaml", ".yml"]:
             try:

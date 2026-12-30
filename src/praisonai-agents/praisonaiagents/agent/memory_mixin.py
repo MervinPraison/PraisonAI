@@ -33,6 +33,8 @@ _live_turn_owners: "Dict[int, list]" = {}
 
 # Agents currently inside an ``ephemeral()`` block in this context. Persistence
 # is skipped for them so ephemeral turns never reach the DB / session store.
+# Each entry is ``(agent, block)``; ``block`` is a list that holds one item while
+# the block is open, so that work it started can tell later that it has ended.
 _ephemeral_agents: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
     "praisonai_ephemeral_agents", default=()
 )
@@ -121,6 +123,7 @@ def _complete_exchanges(history: list) -> list:
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .message_steering import without_events
 
 logger = get_logger(__name__)
 
@@ -498,7 +501,8 @@ class MemoryMixin:
         with self._history_lock:
             snapshot_ids = {id(m) for m in self.chat_history}
 
-        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + (self,))
+        block = [True]
+        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + ((self, block),))
         try:
             yield
         finally:
@@ -506,13 +510,27 @@ class MemoryMixin:
             live_ids = _live_turn_message_ids()
             keep_ids = snapshot_ids | live_ids
             with self._history_lock:
+                block.clear()  # a deferred result that comes later is dropped
                 self.chat_history[:] = [
                     m for m in self.chat_history if id(m) in keep_ids
                 ]
 
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
-        return any(a is self for a in _ephemeral_agents.get())
+        return any(agent is self for agent, _ in _ephemeral_agents.get())
+
+    def _deferred_result_sink(self):
+        """Where this turn's deferred tool results go: the history, but not once its ``ephemeral()`` block has ended."""
+        blocks = [block for agent, block in _ephemeral_agents.get() if agent is self]
+        if not blocks:
+            return self._append_deferred_tool_message
+
+        def append(message):
+            with self._history_lock:
+                if all(blocks):
+                    self._append_deferred_tool_message(message)
+
+        return append
 
     def _memory_writes_disabled(self) -> bool:
         """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""
@@ -1038,7 +1056,17 @@ class MemoryMixin:
             upsert = getattr(store, "upsert_partial_assistant_message", None)
             if upsert is not None:
                 try:
-                    upsert(session_id, content, finalize=True)
+                    saved = upsert(session_id, content, finalize=True)
+                    # The reply ends chat_history: move the auto_save index past it, or auto-save
+                    # stores it again. A refused write is left for auto-save.
+                    if content and saved is not False and self.auto_save and self.auto_save == session_id:
+                        with self._history_lock:
+                            # Late results of deferred tools are only in chat_history so far.
+                            late = [m for m in self.chat_history[getattr(self, "_auto_save_last_index", 0):]
+                                    if m["role"] == "tool" and str(m["content"]).startswith("[deferred:")]
+                            self._auto_save_last_index = len(self.chat_history) - len(late)
+                        if late:
+                            self._store_messages(late)
                     self._persist_session_stats()
                     return
                 except Exception as e:
@@ -1260,11 +1288,18 @@ class MemoryMixin:
             _do_store()
 
     def _recent_learning_messages(self):
-        """The user's message and the final answer, without the tool traffic between."""
+        """The user's message and the final answer, without the tool traffic and outside events between."""
         recent = []
         for message in reversed(self.chat_history):
             if message.get("role") == "tool" or message.get("tool_calls"):
                 continue
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, str):
+                own = without_events(self, content)
+                if own != content:
+                    if own in ("", "[steering]"):
+                        continue
+                    message = {**message, "content": own}
             recent.append(message)
             if len(recent) == 2:
                 break

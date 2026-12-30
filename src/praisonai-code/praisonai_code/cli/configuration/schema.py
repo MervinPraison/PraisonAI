@@ -246,7 +246,8 @@ class ConfigSchema:
         # Parse MCP servers
         mcp_servers = {}
         for name, server_data in mcp_data.get("servers", {}).items():
-            server_type = server_data.get("type", "local")
+            server_type = server_data.get("type") or (
+                "remote" if server_data.get("url") and not server_data.get("command") else "local")
             if server_type == "remote":
                 oauth_data = server_data.get("oauth")
                 oauth_config = None

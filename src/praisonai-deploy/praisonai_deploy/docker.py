@@ -215,10 +215,18 @@ def run_docker_container(
         for port in config.expose:
             cmd.extend(['-p', f"{port}:{port}"])
         
-        # Add environment variables
-        if env_vars:
-            for key, value in env_vars.items():
-                cmd.extend(['-e', f"{key}={value}"])
+        # Other users can read the arguments of a command, so the values go into
+        # a private file. That holds one line for each, so a longer value comes
+        # from the environment of the docker command (`-e KEY`).
+        client_env = dict(os.environ)
+        env_lines = ""
+        for key, value in (env_vars or {}).items():
+            value = str(value)
+            if not {'\n', '\r'} & set(value):
+                env_lines += f"{key}={value}\n"
+            else:
+                cmd.extend(['-e', key])
+                client_env[key] = value
         
         # Add container name
         container_name = docker_container_name(config)
@@ -230,16 +238,20 @@ def run_docker_container(
             )
         cmd.extend(['--name', container_name])
         
-        cmd.append(image_tag)
-        
         print(f"[docker] Starting container: {container_name}")
         
         # Run container
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True
-        )
+        from .providers.base import private_files
+
+        with private_files(env_lines) as (env_file,):
+            if env_lines:
+                cmd.extend(['--env-file', env_file])
+            result = subprocess.run(
+                [*cmd, image_tag],
+                capture_output=True,
+                text=True,
+                env=client_env
+            )
         
         if result.returncode == 0:
             container_id = result.stdout.strip()

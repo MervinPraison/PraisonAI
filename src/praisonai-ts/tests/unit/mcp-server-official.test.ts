@@ -1,5 +1,6 @@
 /** `MCPServer` and `serveAgents()` with clients made with the official MCP SDK, over real HTTP and stdio. */
 import { startModelServer } from '../helpers/http-model-server';
+import { alarm } from '../helpers/wait';
 import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import * as path from 'node:path';
@@ -72,9 +73,22 @@ describe('sessions and streaming', () => {
     expect((await two.client.listTools()).tools).toHaveLength(1);
   });
 
+  it('starts a session without the global `crypto`, as on Node 18', async () => {
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    cleanups.push(async () => {
+      if (own) Object.defineProperty(globalThis, 'crypto', own);
+      else delete (globalThis as { crypto?: unknown }).crypto;
+    });
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, writable: true, configurable: true });
+    const { client } = await connect((await serve()).url!);
+    expect((await client.listTools()).tools).toHaveLength(1);
+  });
+
   it('streams progress while a tool runs, and passes on a cancellation', async () => {
     let finish!: () => void;
     let cancelled!: (reason: unknown) => void;
+    let waiting!: () => void;
+    const begun = new Promise<void>(resolve => { waiting = resolve; });
     const stopped = new Promise(resolve => { cancelled = resolve; });
     const server = await serve({
       tools: [
@@ -84,6 +98,7 @@ describe('sessions and streaming', () => {
           return 'done';
         } },
         { name: 'wait', description: 'd', inputSchema: empty, handler: (_args, context) => new Promise((_resolve, reject) => {
+          waiting();
           context!.signal!.addEventListener('abort', () => { cancelled(context!.signal!.reason); reject(new Error('stopped')); });
         }) },
       ],
@@ -97,7 +112,7 @@ describe('sessions and streaming', () => {
 
     const controller = new AbortController();
     const call = client.callTool({ name: 'wait' }, undefined, { signal: controller.signal });
-    setTimeout(() => controller.abort('enough'), 50);
+    void begun.then(() => controller.abort('enough'));
     await expect(call).rejects.toThrow();
     expect(String(await stopped)).toContain('enough');
   });
@@ -116,13 +131,15 @@ describe('sessions and streaming', () => {
   });
 
   it('ends a session that nobody uses, but not one with an open stream', async () => {
+    const time = alarm(50);
+    cleanups.push(async () => time.restore());
     const server = await serve({ tools: [add], sessionTtl: 0.05 });
     const start = await send(server, 'POST', rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } }),
       { accept: 'application/json, text/event-stream' });
     const headers = { 'mcp-session-id': start.headers['mcp-session-id'] as string, accept: 'application/json, text/event-stream' };
     expect((await send(server, 'POST', rpc('ping'), headers)).status).toBe(200);
     const { client } = await connect(server.url!.replace(/mcp$/, 'sse'), {}, 'sse');
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await time.ring();
     expect((await send(server, 'POST', rpc('ping'), headers)).status).toBe(404);
     await expect(client.ping()).resolves.toEqual({});
   });
@@ -295,6 +312,8 @@ describe('access', () => {
     expect(allowed).toMatchObject({ status: 204, headers: { 'access-control-allow-origin': 'https://app.example.com', 'access-control-allow-headers': 'mcp-session-id' } });
     expect((await send(server, 'POST', rpc('ping'), { origin: 'https://app.example.com' })).status).toBe(200);
     expect((await send(server, 'POST', rpc('ping'), { origin: 'https://example.com' })).status).toBe(403);
+    expect((await send(server, 'POST', rpc('ping'), { host: 'app.example.com' })).status).toBe(200);
+    expect((await send(server, 'POST', rpc('ping'), { host: 'example.com' })).status).toBe(403);
   });
 
   it('applies the policies of `security`', async () => {

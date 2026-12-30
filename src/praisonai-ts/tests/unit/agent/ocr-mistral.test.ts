@@ -1,5 +1,6 @@
 /** OCRAgent against a local server that speaks Mistral's documented `POST /v1/ocr`. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { alarm } from '../../helpers/wait';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -95,6 +96,11 @@ it("passes on Mistral's refusal, and tries again after a busy answer", async () 
 
 it('stops waiting after `timeout` seconds', async () => {
   server.setScript([{ hang: true }]);
-  await expect(agent({ ocr: { timeout: 0.05 } }).extract('https://example.com/a.pdf')).rejects.toThrow('did not answer within 0.05 s');
+  const time = alarm(50);
+  const run = expect(agent({ ocr: { timeout: 0.05 } }).extract('https://example.com/a.pdf')).rejects.toThrow('did not answer within 0.05 s');
+  await server.waitForRequests(1);
+  await time.ring();
+  time.restore();
+  await run;
   expect(server.requests).toHaveLength(1);
 });

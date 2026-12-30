@@ -35,7 +35,7 @@ from ..errors import BudgetExceededError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
-from .error_classifier import is_hook_failure
+from .error_classifier import _is_billing_response, is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
@@ -142,7 +142,7 @@ def _handle_native_deferred_result(
             append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": f"[deferred:{function_name}] {value}",
+                "content": tool_result.late_message(function_name, value),
             })
 
         resolver.register_if_absent(tool_result.handle_id, _reinject)
@@ -671,7 +671,12 @@ class ToolCall:
     function: Dict[str, Any]
 
 def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
-    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does."""
+    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does.
+
+    Empty or null arguments (a parameterless call) decode to ``{}``.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
     arguments = json.loads(raw)
     if not isinstance(arguments, dict):
         raise TypeError(f"tool arguments must be a JSON object, got {type(arguments).__name__}")
@@ -985,6 +990,22 @@ def _env_timeout() -> Optional[float]:
         return None
 
 
+def _no_retry_without_credit(response):
+    """Response hook: the SDK sends every 429 again, also one that says the account has no credit."""
+    if response.status_code >= 400:  # a good answer may be a stream: do not read it here
+        response.read()
+        if _is_billing_response(response):
+            response.headers["x-should-retry"] = "false"
+
+
+async def _ano_retry_without_credit(response):
+    """Async twin of :func:`_no_retry_without_credit`."""
+    if response.status_code >= 400:
+        await response.aread()
+        if _is_billing_response(response):
+            response.headers["x-should-retry"] = "false"
+
+
 class OpenAIClient:
     """
     Unified OpenAI client wrapper for sync/async operations.
@@ -1103,7 +1124,12 @@ class OpenAIClient:
             if client is None or (client is built and built_with != settings):
                 def build():
                     OpenAI, _ = _get_openai_classes()
-                    return OpenAI(**settings)
+                    client = OpenAI(**settings)
+                    # Not through http_client=: the SDK's own client closes its connections when freed.
+                    hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
+                    if isinstance(hooks, dict):
+                        hooks.setdefault("response", []).append(_no_retry_without_credit)
+                    return client
                 client = _fast_or_sdk(settings, build, is_async=False)
                 self._sync_client, self._sync_built = client, (client, settings)
             elif client is not built:
@@ -1159,7 +1185,8 @@ class OpenAIClient:
                 def build():
                     _, AsyncOpenAI = _get_openai_classes()
                     from openai import DefaultAsyncHttpxClient
-                    return AsyncOpenAI(**settings, http_client=DefaultAsyncHttpxClient())
+                    return AsyncOpenAI(**settings, http_client=DefaultAsyncHttpxClient(
+                        event_hooks={"response": [_ano_retry_without_credit]}))
                 client = _fast_or_sdk(settings, build, is_async=True)
                 if running_loop is not None:
                     _keep_on_running_loop(self, running_loop, client, settings)
@@ -1547,6 +1574,10 @@ class OpenAIClient:
             _settle_tool_choice(params)
 
         # ── Scalar params ────────────────────────────────────────────────
+        store = kwargs.get("store")
+        if store is not None:
+            params["store"] = store
+
         if temperature is not None:
             from .model_capabilities import is_reasoning_model
             # Reasoning models reject sampling params (#6128).
@@ -1796,13 +1827,24 @@ class OpenAIClient:
         raw_usage = response.get('usage') if isinstance(response, dict) else getattr(response, 'usage', None)
         usage = None
         if raw_usage:
-            def usage_value(name):
-                return raw_usage.get(name, 0) if isinstance(raw_usage, dict) else getattr(raw_usage, name, 0)
+            def usage_value(name, source=raw_usage):
+                return source.get(name, 0) if isinstance(source, dict) else getattr(source, name, 0)
 
+            # Responses API reports cached and reasoning tokens under
+            # input_tokens_details / output_tokens_details; carry them over to
+            # the Chat Completions fields so token tracking does not drop them.
+            input_details = usage_value('input_tokens_details')
+            output_details = usage_value('output_tokens_details')
             usage = CompletionUsage(
                 prompt_tokens=usage_value('input_tokens'),
                 completion_tokens=usage_value('output_tokens'),
                 total_tokens=usage_value('total_tokens'),
+                prompt_tokens_details=PromptTokensDetails(
+                    cached_tokens=usage_value('cached_tokens', input_details) or 0,
+                ) if input_details else None,
+                completion_tokens_details=CompletionTokensDetails(
+                    reasoning_tokens=usage_value('reasoning_tokens', output_details),
+                ) if output_details else None,
             )
 
         message = ChatCompletionMessage(
@@ -2886,6 +2928,12 @@ class OpenAIClient:
                     raise error from usage_error
             raise error
 
+        async def _await_tool_result(awaitable):
+            try:
+                return await awaitable
+            except asyncio.CancelledError as cancelled:
+                _raise_with_pending_usage(cancelled)
+
         def _raise_if_cancelled() -> None:
             if _is_cancelled():
                 _set_stop_reason("cancelled")
@@ -2982,10 +3030,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # Charge the previous round before acquiring more tokens. Do this
+            # Charge the previous round before paying for the next one. Do this
             # outside the transport fallback so a budget stop ends the turn.
-            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
-                    and usage_callback is not None and _unreported_usage is not None):
+            if usage_callback is not None and _unreported_usage is not None:
                 preceding, _unreported_usage = _unreported_usage, None
                 usage_callback(preceding)
 
@@ -3104,9 +3151,6 @@ class OpenAIClient:
                     cost=None,
                     latency_ms=(time.time() - iteration_start_time) * 1000
                 )
-                # The agent records nothing on None; report the earlier billed call.
-                if usage_callback is not None and _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
                 return None
 
             # Record usage for THIS billed completion. Every tool-loop iteration
@@ -3114,10 +3158,7 @@ class OpenAIClient:
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
             self._track_token_usage(final_response, model, *usage_agent)
-            if usage_callback is not None:
-                if _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
-                _unreported_usage = final_response
+            _unreported_usage = final_response
 
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
@@ -3243,7 +3284,9 @@ class OpenAIClient:
                                 return exc
 
                     from ..agent.turn_lock import awaited
-                    _results = iter(await asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs)))
+                    _results = iter(await _await_tool_result(
+                        asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
+                    ))
                 else:
                     # Sequential: run each call in the loop below so it registers
                     # any deferred result before the next one starts.
@@ -3264,7 +3307,7 @@ class OpenAIClient:
                     display_tool_call_fn = _get_display_tool_call()
                     _raw_outcome = (
                         next(_results) if _results is not None
-                        else await _arun_tool(function_name, arguments, _tool_call_id)
+                        else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
                     )
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome

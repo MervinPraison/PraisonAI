@@ -739,3 +739,10 @@ def test_expired_id_reported_inside_stream(endpoint, mode, partial):
         assert "previous_response_id" not in requests[-1]
         assert requests[-1]["input"] == [*history, {"role": "user", "content": "Next"}]
     assert requests[1]["previous_response_id"] == "resp_1"
+
+
+def test_a_reply_of_a_local_server_is_kept_without_an_address_of_the_model(monkeypatch):
+    """The address can be given for one call only."""
+    monkeypatch.delenv("HOSTED_VLLM_API_BASE", raising=False)
+    llm = LLM(model="hosted_vllm/qwen", server_side_conversation=True)
+    assert llm._as_responses_input({"role": "assistant", "content": "hi", "tool_calls": []})

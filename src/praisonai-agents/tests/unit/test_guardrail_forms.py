@@ -1,0 +1,205 @@
+"""Every form of an output guardrail that an Agent accepts is applied, also next to a plugin or in a chain."""
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.guardrails import GuardrailChain, GuardrailResult, GuardrailRetry, build_tool_guardrails
+from praisonaiagents.plugins import get_plugin_manager
+from praisonaiagents.plugins.plugin import Plugin, PluginInfo, PluginType
+
+ANSWER = "the code is 1234"
+BLOCKED = "did not pass the safety guardrail"
+
+
+def as_tuple(output):
+    return (True, output) if "1234" not in output.raw else (False, "no codes")
+
+
+def as_bool(output) -> bool:
+    return "1234" not in output.raw
+
+
+def as_result(output) -> GuardrailResult:
+    ok = "1234" not in output.raw
+    return GuardrailResult(success=ok, result=None, error="" if ok else "no codes")
+
+
+def as_retry(output):
+    return True if "1234" not in output.raw else GuardrailRetry("no codes")
+
+
+async def as_async(output):
+    await asyncio.sleep(0)
+    return as_tuple(output)
+
+
+async def as_async_result(output):
+    return as_result(output)
+
+
+FORMS = [as_tuple, as_bool, as_result, as_retry, as_async, as_async_result]
+
+
+class Accepts:
+    def validate_output(self, content, **kwargs):
+        return True, content
+
+
+class Checks:
+    """A guardrail object around one of the forms."""
+
+    def __init__(self, outcome):
+        self._outcome = outcome
+
+    def validate_output(self, content, **kwargs):
+        return self._outcome(content)
+
+
+@pytest.fixture
+def guardrail_plugin():
+    class _Plugin(Plugin):
+        @property
+        def info(self):
+            return PluginInfo(name="forms_test", plugin_type=PluginType.GUARDRAIL)
+
+        def as_guardrail(self):
+            return Accepts()
+
+    manager = get_plugin_manager()
+    manager.register(_Plugin())
+    manager.enable("forms_test")
+    yield
+    manager.disable("forms_test")
+    manager.unregister("forms_test")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        base = {"id": "c1", "created": 0, "model": "gpt-4o-mini"}
+        message = {"role": "assistant", "content": ANSWER}
+        body = json.dumps({**base, "object": "chat.completion",
+                           "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                           "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def stub(monkeypatch, tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("OPENAI_API_BASE", base)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    yield base
+    server.shutdown()
+
+
+def _agent(guardrail, **options):
+    agent = Agent(name="g", instructions="x", llm=options.pop("llm", "gpt-4o-mini"), output="silent",
+                  guardrails=guardrail, **options)
+    agent.max_guardrail_retries = 0
+    return agent
+
+
+@pytest.mark.parametrize("form", FORMS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm"])
+def test_function_is_applied_next_to_a_plugin(stub, guardrail_plugin, route, mode, form):
+    options = {}
+    if route == "litellm":
+        pytest.importorskip("litellm")
+        options = {"llm": "openai/local-model", "base_url": stub, "api_key": "sk-local-fake"}
+    agent = _agent(form, **options)
+    reply = agent.chat("hi") if mode == "chat" else asyncio.run(agent.achat("hi"))
+    assert "1234" not in reply and BLOCKED in reply
+
+
+@pytest.mark.parametrize("form", FORMS, ids=lambda f: f.__name__)
+def test_function_is_applied_in_a_chain(form):
+    chain = GuardrailChain([form])
+    assert chain.validate_output(ANSWER)[0] is False
+    assert chain.validate_output("fine") == (True, "fine")
+    ok, _, error = _agent(chain)._validate_with_guardrail(ANSWER)
+    assert not ok and error in ("no codes", "Guardrail validation failed")
+
+
+@pytest.mark.parametrize("outcome", [
+    lambda text: "1234" not in text,
+    lambda text: GuardrailResult(success="1234" not in text, result=None, error="no codes"),
+], ids=["bool", "result"])
+def test_object_may_return_any_form(outcome):
+    chain = GuardrailChain([Checks(outcome)])
+    assert chain.validate_output(ANSWER)[0] is False
+    assert chain.validate_output("fine") == (True, "fine")
+
+
+def test_async_object_method_is_awaited():
+    class AsyncCheck:
+        async def validate_output(self, content, **kwargs):
+            return (True, content) if "1234" not in content else (False, "no codes")
+
+    chain = GuardrailChain([AsyncCheck()])
+    assert chain.validate_output(ANSWER) == (False, "no codes")
+    assert chain.validate_output("fine") == (True, "fine")
+
+
+@pytest.mark.parametrize("unchanged", [None, {"seen": 1}])
+def test_a_later_member_without_a_text_keeps_the_rewrite(unchanged):
+    redact = Checks(lambda text: (True, text.replace("1234", "****")))
+    chain = GuardrailChain([redact, Checks(lambda text: (True, unchanged))])
+    assert _agent(chain)._validate_with_guardrail(ANSWER) == (True, "the code is ****", None)
+
+
+@pytest.mark.parametrize("later", ["plugin", "chain"])
+def test_a_rewritten_output_object_is_kept(later, request):
+    def rewrite(output):
+        from praisonaiagents.main import TaskOutput
+        return True, TaskOutput(description="d", agent="a", raw=output.raw.replace("1234", "****"))
+
+    if later == "plugin":
+        request.getfixturevalue("guardrail_plugin")
+    agent = _agent(rewrite if later == "plugin" else GuardrailChain([rewrite, Accepts()]))
+    assert agent._validate_with_guardrail(ANSWER) == (True, "the code is ****", None)
+
+
+def test_unreadable_verdict_blocks_as_without_a_plugin(guardrail_plugin):
+    assert _agent(lambda output: None)._validate_with_guardrail(ANSWER)[0] is False
+
+
+def test_failing_function_follows_fail_open():
+    def broken(output):
+        raise RuntimeError("unavailable")
+
+    assert GuardrailChain([broken]).validate_output(ANSWER)[0] is False
+    assert GuardrailChain([broken], fail_open=True).validate_output(ANSWER) == (True, ANSWER)
+
+
+@pytest.mark.parametrize("direction, method", [("input", "validate_tool_call"), ("output", "validate_tool_result")])
+def test_function_in_a_chain_guards_a_tool(direction, method):
+    chain = build_tool_guardrails(GuardrailChain([lambda value: (False, "no codes")]), direction)
+    assert getattr(chain, method)("lookup", {"q": "1234"}) == (False, "no codes")
+
+
+def test_task_accepts_a_chain_of_functions():
+    from praisonaiagents import Task
+    from praisonaiagents.main import TaskOutput
+
+    task = Task(description="d", agent=Agent(name="t", instructions="x"), guardrails=[GuardrailChain([as_tuple])])
+    verdict = task._process_guardrail(TaskOutput(description="d", agent="t", raw=ANSWER))
+    assert (verdict.success, verdict.error) == (False, "no codes")

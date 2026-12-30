@@ -660,6 +660,16 @@ class MessageHookMixin:
             active_runs=self._active_run_count(),
         )
 
+    async def route_turn(self, message: Any) -> None:
+        """Resolve the gateway route for *message* and nothing else.
+
+        For turns that start before the ``on_message`` handlers run (such as
+        ``/retry``). A no-op for a bot that no gateway routes.
+        """
+        for handler in getattr(self, "_message_handlers", ()):
+            if getattr(handler, "resolves_route", False):
+                await handler(message)
+
     def fire_message_received(self, message: Any) -> Dict[str, Any]:
         """Fire MESSAGE_RECEIVED hook when an incoming message arrives.
 
@@ -688,6 +698,9 @@ class MessageHookMixin:
         # health monitor can detect a deaf-but-reachable channel even when the
         # outbound probe keeps passing.
         self._note_inbound()
+        from ._session import clear_routed_turn
+
+        clear_routed_turn()  # adapters may read many messages in one task
         content = getattr(message, 'content', '')
         if not isinstance(content, str):
             content = str(content)

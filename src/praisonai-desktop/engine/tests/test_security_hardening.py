@@ -275,6 +275,7 @@ class BearerTokenAuthTests(unittest.TestCase):
             ("GET", "/logs", None),
             ("GET", "/chats", None),
             ("DELETE", "/chats/nonexistent", None),
+            ("DELETE", "/memory", None),
             ("PUT", "/bots/channels/nonexistent", {"enabled": True}),
         ]
         for method, path, body in protected:

@@ -1,4 +1,5 @@
 import { startModelServer, type ModelServer } from '../helpers/http-model-server';
+import { alarm, until } from '../helpers/wait';
 import { Agent, AgentTeam, BackgroundConfig, BackgroundRunner, TaskStatus, getBackgroundRunner, handoff } from '../../src';
 import { BackgroundRunner as FromJobs } from '../../src/jobs';
 
@@ -108,10 +109,12 @@ it('reports progress', async () => {
 
 it('gives up waiting after a time, and the task goes on', async () => {
   const runner = new BackgroundRunner();
-  const task = runner.submit(async () => { await sleep(40); return 'late'; });
+  let finish!: (answer: string) => void;
+  const task = runner.submit(() => new Promise<string>((resolve) => { finish = resolve; }));
   await expect(task.wait(0.01)).rejects.toMatchObject({ name: 'TimeoutError' });
   expect((await runner.waitAll(0.001))[0].status).toBe('running');
-  expect(await task.wait(5)).toBe('late');
+  finish('late');
+  expect(await task.wait(20)).toBe('late');
   await expect(runner.waitForTask('nope')).rejects.toThrow('No background task nope');
 });
 
@@ -138,8 +141,13 @@ it.each([['an agent', false], ['a streaming agent', true]])('stops the request o
   await server.waitForRequests(1);
   cancelled.cancel();
   await server.waitForAborts(before + 1);
+  const time = alarm(50);
   const late = runner.submitAgent(makeAgent({ stream }), 'q', { timeout: 0.05 });
-  await expect(late.wait()).rejects.toThrow('Task timed out after 0.05s');
+  const failed = expect(late.wait()).rejects.toThrow('Task timed out after 0.05s');
+  await server.waitForRequests(2);
+  await time.ring();
+  await failed;
+  time.restore();
   await server.waitForAborts(before + 2);
   expect([cancelled.name, cancelled.status, late.status, late.error]).toEqual(['agent_Worker', 'cancelled', 'failed', 'Task timed out after 0.05s']);
 });
@@ -161,14 +169,16 @@ it('stops a team, and an agent whose own signal aborts', async () => {
 });
 
 it('forgets finished tasks when asked, and later by itself', async () => {
-  const runner = new BackgroundRunner({ cleanupDelay: 0.02 });
+  const runner = new BackgroundRunner({ cleanupDelay: 60 });
   const first = runner.submit(() => ({ rows: 3 }), { name: 'first' });
   await first.wait();
-  const running = runner.submit(() => sleep(50));
+  const running = runner.submit(() => new Promise(() => undefined));
   expect(runner.listTasks(TaskStatus.COMPLETED)).toEqual([expect.objectContaining({ id: first.id, name: 'first', status: 'completed', result: { rows: 3 } })]);
-  await sleep(25);
+  const later = Date.now() + 61_000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => later);
   runner.submit(() => 1);
   expect(runner.getTask(first.id)).toBeUndefined();
+  clock.mockRestore();
   await sleep(5);
   runner.clearCompleted();
   expect(runner.tasks).toEqual([running]);

@@ -93,7 +93,8 @@ def create_tui_app():
         agent_config = {}
         if agent:
             import yaml
-            with open(agent, "r") as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(agent) as f:
                 agent_config = yaml.safe_load(f)
         
         run_tui(
@@ -460,7 +461,8 @@ def create_run_command():
         agent_config = {}
         if agent:
             import yaml
-            with open(agent, "r") as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(agent) as f:
                 agent_config = yaml.safe_load(f)
         
         # Set model

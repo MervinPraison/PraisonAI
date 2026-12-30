@@ -208,6 +208,15 @@ class ACPServer:
                 tools = self._tools_by_workspace[str(workspace)] = self._filter_workspace_tools(
                     self._load_workspace_tools(workspace)
                 )
+            limits = {}
+            if self.config.max_tool_calls is not None:
+                from praisonaiagents import ExecutionConfig
+                from praisonaiagents.config.loader import apply_config_defaults
+                # A given ``execution`` replaces the user's configured one (such as
+                # its budget), so change only the limit in that.
+                execution = apply_config_defaults("execution", None, ExecutionConfig) or ExecutionConfig()
+                execution.max_tool_calls_per_turn = self.config.max_tool_calls
+                limits["execution"] = execution
             return Agent(
                 name="PraisonAI",
                 instructions=_build_agent_instructions(self.config),
@@ -215,6 +224,7 @@ class ACPServer:
                 tools=tools,
                 output="minimal",
                 approval=True if self.config.approval_mode == "auto" else False,
+                **limits,
             )
         except ImportError:
             logger.error("praisonaiagents not installed")
@@ -765,6 +775,7 @@ def serve(
     allow_shell: bool = False,
     approval_mode: str = "manual",
     allow_network: bool = False,
+    max_tool_calls: Optional[int] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -784,6 +795,7 @@ def serve(
         allow_shell: Allow shell commands
         approval_mode: Approval mode (manual, auto, scoped)
         allow_network: Allow network requests (search/crawl tools)
+        max_tool_calls: Tool calls the default agent may make per prompt (default 10)
     """
     config = ACPConfig(
         workspace=Path(workspace).resolve(),
@@ -797,6 +809,7 @@ def serve(
         allow_shell=allow_shell,
         allow_network=allow_network,
         approval_mode=approval_mode,
+        max_tool_calls=max_tool_calls,
     )
     
     # Route through the shared AsyncBridge so per-loop connection pools survive

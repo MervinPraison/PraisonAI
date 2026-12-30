@@ -231,6 +231,7 @@ OPERATION_SCOPES: Dict[str, ScopeRequirement] = {
     "sampling/createMessage": ScopeRequirement(["sampling:create"]),
     "tasks/create": ScopeRequirement(["tasks:write"]),
     "tasks/get": ScopeRequirement(["tasks:read"]),
+    "tasks/result": ScopeRequirement(["tasks:read"]),
     "tasks/list": ScopeRequirement(["tasks:read"]),
     "tasks/cancel": ScopeRequirement(["tasks:write"]),
     "logging/setLevel": ScopeRequirement(["admin"]),

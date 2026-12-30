@@ -36,6 +36,7 @@ from ._approval_base import (
     format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
@@ -90,11 +91,7 @@ class DiscordApproval(DurableApprovalMixin):
         self._channel_id = channel_id or os.environ.get("DISCORD_CHANNEL_ID", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("DISCORD_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "DISCORD_APPROVERS")
         # Optional: set PRAISONAI_DISCORD_SSL_VERIFY=false to skip SSL verify
         # (e.g. corporate proxy / CA issues)
         _v = os.environ.get("PRAISONAI_DISCORD_SSL_VERIFY", "true").lower()
@@ -336,7 +333,7 @@ class DiscordApproval(DurableApprovalMixin):
                                 approved=llm_result["approved"],
                                 reason=llm_result["reason"],
                                 approver=user_id,
-                                modified_args=llm_result.get("modified_args", {}),
+                                **reply_edits(llm_result),
                                 metadata={
                                     "platform": "discord",
                                     "message_id": msg.get("id"),
