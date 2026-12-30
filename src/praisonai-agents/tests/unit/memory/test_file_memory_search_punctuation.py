@@ -66,6 +66,39 @@ def test_word_as_written_ranks_first(memory):
 
 
 @pytest.mark.parametrize(
+    "query, fact",
+    [
+        ("What uses C++?", "Firmware written in C++."),
+        ("likes C++ most", "Firmware written in C++."),
+        ("Who knows C#?", "Dashboard (C#): done"),
+        ("Do we have any C?", "Kernel: C, mostly"),
+    ],
+)
+def test_names_that_differ_in_their_symbols_are_different_words(memory, query, fact):
+    for stored in ("Dashboard (C#): done", "Kernel: C, mostly", "Firmware written in C++."):
+        memory.add_long_term(stored)
+
+    assert _found(memory, query) == [fact]
+
+
+def test_name_without_its_symbols_is_found(memory):
+    memory.add_long_term("Editor: Notepad++.")
+
+    assert _found(memory, "Who uses notepad?") == ["Editor: Notepad++."]
+
+
+@pytest.mark.parametrize(
+    "fact, query",
+    [("I won't attend", "Who won?"), ("I can\u2019t attend", "The can, where is it?"), ("They don't smoke", "Who is Don?")],
+)
+def test_start_of_a_negation_does_not_match(memory, fact, query):
+    memory.add_long_term(fact)
+
+    assert _found(memory, query) == []
+    assert _found(memory, f"{fact.split()[1]}, really?") == [fact]
+
+
+@pytest.mark.parametrize(
     "fact, query",
     [("Bob's car", "Alice's birthday"), ("She'll call Bob", "They'll visit Eve"), ("We\u2019re closed", "You\u2019re late")],
 )
@@ -83,11 +116,22 @@ def test_delete_matches_words_as_written(memory):
     assert _found(memory, "Alice") == ["Alice: head of billing"]
 
 
+def test_delete_keeps_a_name_with_other_symbols(memory):
+    for fact in ("Bob writes C# daily", "Eve likes C++."):
+        memory.add_long_term(fact)
+
+    assert memory.delete_memories_matching("C++?") == 0
+    assert memory.delete_memories_matching("uses C++.") == 1
+    assert _found(memory, "C#") == ["Bob writes C# daily"]
+
+
 def test_text_without_punctuation_keeps_its_terms():
     assert _match_terms("where does john work") == {"where", "does", "john", "work"}
 
 
-def test_search_memory_tool_finds_the_fact_of_a_question(tmp_path):
+def test_search_memory_tool_finds_the_fact_of_a_question(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     agent = Agent(
         name="recall", instructions="Answer from memory.", output="silent",
         memory=FileMemory(user_id="tool", base_path=str(tmp_path)), tools=[search_memory],
