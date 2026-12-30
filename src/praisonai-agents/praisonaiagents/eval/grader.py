@@ -377,17 +377,34 @@ EXPECTED OUTPUT (ideal response):
             logger.warning(f"Async grading failed: {e}")
             return self._grading_error(e, input_text, output, expected_output)
 
+# The scale a judge writes after its number: "/100", "out of 5" or "%".
+_SCALE_RE = re.compile(
+    r"[\s\[\]()]*(?:(?:/|out\s+of\b)[\s\[(]*(\d+(?:\.\d+)?)|%)",
+    re.IGNORECASE,
+)
+
+
 def _parse_score_value(value: str) -> Optional[float]:
     """Read a 1-10 score from a judge's field value.
 
-    Accepts decorated forms such as ``9/10``, ``[9]`` and ``**9**``. Returns
-    ``None`` when there is no leading number or the value is a range (``8-9``).
+    Accepts decorated forms such as ``9/10``, ``[9]`` and ``**9**``. A score on
+    another scale (``45/100``, ``4 out of 5``, ``45%``) is converted to 1-10.
+    Returns ``None`` when there is no leading number, the value is a range
+    (``8-9``) or the number does not fit the other scale (``8/5``).
     """
     text = re.sub(r"""[*_`'"“”‘’]""", " ", value)
     number = re.match(r'[\s\[(]*([+-]?\d+(?:\.\d+)?)', text)
     if not number or re.match(r'[\s\])]*[-–—][\s\[(]*\d', text[number.end():]):
         return None
-    return max(1.0, min(10.0, float(number.group(1))))
+    score = float(number.group(1))
+    scale_match = _SCALE_RE.match(text, number.end())
+    if scale_match:
+        scale = float(scale_match.group(1) or 100)
+        if scale != 10:
+            if scale == 0 or score > scale:
+                return None
+            score = score * 10 / scale
+    return max(1.0, min(10.0, score))
 
 
 def _extract_score_reasoning(response_text: str) -> tuple:
