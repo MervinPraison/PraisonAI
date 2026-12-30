@@ -6,10 +6,11 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -26,6 +27,20 @@ PYPI_NAMES = {
 }
 
 PACKAGE_KEYS = ("agents", "code", "bot", "train", "browser", "mcp", "sandbox", "deploy", "wrapper")
+
+# The packages between the core and the wrapper, in publish order, and where each
+# one keeps its ``__version__``.
+VERSION_FILES = {
+    "code": "praisonai_code/__init__.py",
+    "bot": "praisonai_bot/_version.py",
+    "train": "praisonai_train/_version.py",
+    "browser": "praisonai_browser/_version.py",
+    "mcp": "praisonai_mcp/_version.py",
+    "sandbox": "praisonai_sandbox/_version.py",
+    "deploy": "praisonai_deploy/_version.py",
+}
+
+CORE_PYPROJECT = "src/praisonai-agents/pyproject.toml"
 
 # Path prefixes used to detect which packages changed in git (longest match wins).
 PACKAGE_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -115,6 +130,8 @@ def read_pyproject_version(path: Path) -> str:
 
 
 def write_pyproject_version(path: Path, current: str, new: str) -> None:
+    if current == new:  # bumped by an earlier run that stopped half-way
+        return
     content = path.read_text()
     updated = content.replace(f'version = "{current}"', f'version = "{new}"', 1)
     if updated == content:
@@ -224,74 +241,60 @@ def bump_agents_files(new_version: str) -> None:
     write_pyproject_version(path, current, new_version)
 
 
-def bump_code_files(new_version: str) -> None:
-    path = code_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    init_py = code_dir() / "praisonai_code/__init__.py"
-    init_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', init_py.read_text(), count=1)
-    )
+def bump_small_package_files(key: str, new_version: str, root: Optional[Path] = None) -> None:
+    """Write ``new_version`` into the pyproject and the ``__version__`` of a small package."""
+    package = (root or project_root()) / f"src/praisonai-{key}"
+    pyproject = package / "pyproject.toml"
+    write_pyproject_version(pyproject, read_pyproject_version(pyproject), new_version)
+    version_py = package / VERSION_FILES[key]
+    text, count = re.subn(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
+    if not count:
+        raise ValueError(f"No __version__ in {version_py}")
+    version_py.write_text(text)
 
 
-def bump_bot_files(new_version: str) -> None:
-    path = bot_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = bot_dir() / "praisonai_bot/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
+def small_package_release_files(key: str) -> list[str]:
+    """Every file that a release of a small package can change, relative to the repository."""
+    package = f"src/praisonai-{key}"
+    return [
+        f"{package}/pyproject.toml",
+        f"{package}/{VERSION_FILES[key]}",
+        f"{package}/README.md",
+        f"{package}/uv.lock",
+        CORE_PYPROJECT,
+    ]
 
 
-def bump_train_files(new_version: str) -> None:
-    path = train_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = train_dir() / "praisonai_train/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
+def raise_core_minimum(minimum: str, keys: Iterable[str], root: Optional[Path] = None) -> None:
+    """Let the small packages ``keys`` ask for at least core version ``minimum``; never lower it.
 
+    They use what this core release adds, so an upgrade of one of them must not
+    keep an older core. The wrapper gets the same minimum from bump_and_release.py.
+    """
+    def parts(version: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in re.findall(r"[0-9]+", version))
 
-def bump_browser_files(new_version: str) -> None:
-    path = browser_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = browser_dir() / "praisonai_browser/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
-
-
-def bump_mcp_files(new_version: str) -> None:
-    path = mcp_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = mcp_dir() / "praisonai_mcp/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
-
-
-def bump_sandbox_files(new_version: str) -> None:
-    path = sandbox_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = sandbox_dir() / "praisonai_sandbox/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
-
-
-def bump_deploy_files(new_version: str) -> None:
-    path = deploy_dir() / "pyproject.toml"
-    current = read_pyproject_version(path)
-    write_pyproject_version(path, current, new_version)
-    version_py = deploy_dir() / "praisonai_deploy/_version.py"
-    version_py.write_text(
-        re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new_version}"', version_py.read_text(), count=1)
-    )
+    root = root or project_root()
+    # After an earlier run published the core, its version can be missing in this
+    # checkout, and ``uv lock`` takes the core from here.
+    core = root / CORE_PYPROJECT
+    current = read_pyproject_version(core)
+    if parts(current) < parts(minimum):
+        write_pyproject_version(core, current, minimum)
+    for key in keys:
+        pyproject = root / f"src/praisonai-{key}/pyproject.toml"
+        content = pyproject.read_text()
+        found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
+        if not found:
+            raise ValueError(f"No praisonaiagents minimum in {pyproject}")
+        if parts(found[1]) >= parts(minimum):
+            continue
+        pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
+        # A README that states the minimum is also the package's page on PyPI.
+        readme = pyproject.with_name("README.md")
+        readme.write_text(
+            readme.read_text().replace(f"`praisonaiagents>={found[1]}`", f"`praisonaiagents>={minimum}`")
+        )
 
 
 def resolve_pypi_token() -> str | None:
@@ -344,6 +347,12 @@ def git_commit_files(message: str, rel_paths: list[str], root: Optional[Path] = 
         print(f"  ⏭️  Nothing to commit for: {message}")
         return False
     run(["git", "commit", "-m", message], cwd=root)
-    run(["git", "pull", "--rebase", "origin", "main"], cwd=root, check=False)
-    run(["git", "push", "origin", "main"], cwd=root, check=False)
-    return True
+    # Workflows commit generated files to main on their own, so it may move at any time.
+    for attempt in range(1, 6):
+        if run(["git", "pull", "--rebase", "--autostash", "origin", "main"], cwd=root, check=False).returncode:
+            run(["git", "rebase", "--abort"], cwd=root, check=False)
+        elif run(["git", "push", "origin", "main"], cwd=root, check=False).returncode == 0:
+            return True
+        if attempt < 5:
+            time.sleep(attempt * 2)
+    raise RuntimeError(f"Could not push {message!r} to main. The commit is in this checkout; push it by hand.")

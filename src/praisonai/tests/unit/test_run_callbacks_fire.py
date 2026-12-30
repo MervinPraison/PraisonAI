@@ -32,6 +32,8 @@ def test_agent_and_task_callbacks_run(use_async, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(_entrypoint, "_build_config_list",
                         lambda: [{"model": "gpt-4o-mini"}])
+    # A bare OpenAI name goes to Agent as it is; keep this run on the scripted model.
+    monkeypatch.setattr(praisonai_adapter, "_served_by_builtin_client", lambda *_a: False)
     monkeypatch.setattr(praisonai_adapter, "_build_agent_llm_spec",
                         lambda *_a, **_k: ScriptedModel(script=["hello"]))
 

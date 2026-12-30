@@ -1493,6 +1493,46 @@ def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatc
 
 # -- sync bridge: threaded http.client path against real local sockets ---------
 
+_socket_log = []  # what happened to the sockets during one ``threaded`` test, in order
+
+
+def _log_socket(what, sock=None):
+    """Note one event with its time, thread, socket and callers; ``_RawServer.close`` prints them."""
+    import threading
+    where = ""
+    if sock is not None:
+        ends = []
+        for name in ("getsockname", "getpeername"):
+            try:
+                ends.append(str(getattr(sock, name)()[1]))
+            except (OSError, IndexError):  # closed, not connected, or no TCP socket
+                ends.append("?")
+        frame, callers = sys._getframe(1), []
+        while frame is not None and len(callers) < 4:
+            name = os.path.basename(frame.f_code.co_filename)
+            if name not in ("socket.py", "ssl.py") and frame.f_code.co_name != "logged":
+                callers.append(f"{name}:{frame.f_lineno}")
+            frame = frame.f_back
+        where = f" fd={sock.fileno()} port {'->'.join(ends)} from {' < '.join(callers)}"
+    _socket_log.append(f"{time.monotonic():.4f} [{threading.current_thread().name}] {what}{where}")
+
+
+def _log_socket_ends(monkeypatch):
+    """Note every ``shutdown`` and ``close`` of a Python socket, whoever calls it."""
+    def noting(name):
+        real = getattr(socket.socket, name)
+
+        def logged(sock, *args):
+            if sock.fileno() != -1:
+                _log_socket(f"{name}{args}", sock)
+            return real(sock, *args)
+        return logged
+
+    _socket_log.clear()
+    for name in ("shutdown", "close"):
+        monkeypatch.setattr(socket.socket, name, noting(name))
+
+
 class _RawServer:
     """A loopback HTTP(S) server for the threaded path that counts what it sees.
 
@@ -1528,6 +1568,7 @@ class _RawServer:
                 client, _ = self.sock.accept()
             except OSError:
                 return
+            _log_socket("server: accepted", client)
             with self.cond:
                 self.connections += 1
                 self.cond.notify_all()
@@ -1550,6 +1591,7 @@ class _RawServer:
                         self._drain(client)
                     return
                 conn = self.ctx.wrap_socket(client, server_side=True)
+                _log_socket("server: TLS handshake done", conn)
             buf = b""
             while True:
                 while b"\r\n\r\n" not in buf:
@@ -1569,6 +1611,7 @@ class _RawServer:
                         return
                     buf += chunk
                 body, buf = buf[:length], buf[length:]
+                _log_socket(f"server: read {body!r}", conn)
                 with self.cond:
                     self.requests.append(body)
                     n = len(self.requests)
@@ -1582,9 +1625,11 @@ class _RawServer:
                 payload = json.dumps(completion(f"reply {n}")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
+                _log_socket(f"server: sent reply {n}", conn)
         except OSError as e:  # ssl.SSLError included
             why = repr(e)
         finally:
+            _log_socket(f"server: connection ended, {why}", conn)
             with self.cond:
                 self.closed += 1
                 self.ends.append(why)
@@ -1599,7 +1644,12 @@ class _RawServer:
 
     def close(self):
         self.sock.close()
-        print("_RawServer connections ended:", self.ends)  # pytest shows it when a test fails
+        import platform
+        import ssl
+        # pytest shows this when a test fails
+        print("_RawServer connections ended:", self.ends)
+        print("Socket events:", *_socket_log, sep="\n  ")
+        print("On", platform.release(), ssl.OPENSSL_VERSION)
 
 
 async def _until(predicate, timeout=5.0, what="condition"):
@@ -1635,11 +1685,13 @@ def threaded(monkeypatch, tmp_path):
     native = FastTransport()
     native.tls = (cert, key)
     native.opened = []
+    _log_socket_ends(monkeypatch)
     real_connection = FastTransport._connection
 
     def connection(parts, key, connect_timeout, sock=None):
         conn = real_connection(parts, key, connect_timeout, sock)
         native.opened.append(conn)
+        _log_socket("client: connected", conn.sock)
         return conn
 
     async def no_aiohttp(*args, **kwargs):
@@ -1817,6 +1869,24 @@ def test_sync_bridge_cancel_before_worker_starts_closes_the_socket(threaded, mon
 
 async def _wait_closed(server, n):
     await _until(lambda: server.count("closed") >= n, 2, "the server to see the connection closed")
+
+
+def test_a_shut_down_socket_is_named_in_the_socket_events(threaded, capsys):
+    """The events have to name who shut a socket down: that is what a failure in CI is read for."""
+    server = _RawServer(tls=threaded.tls)
+
+    def shuts_it(sock):
+        sock.shutdown(socket.SHUT_RDWR)
+
+    try:
+        with socket.create_connection(("127.0.0.1", server.port)) as sock:
+            port = sock.getsockname()[1]
+            shuts_it(sock)
+    finally:
+        server.close()
+    line = next(x for x in capsys.readouterr().out.splitlines() if "shutdown(" in x)
+    assert f"port {port}->{server.port}" in line and "[MainThread]" in line
+    assert f"test_fast_llm_path.py:{shuts_it.__code__.co_firstlineno + 1}" in line
 
 
 def test_sync_bridge_call_after_cancel_works_and_nothing_is_resent(threaded):
