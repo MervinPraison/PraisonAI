@@ -950,26 +950,9 @@ def _resolve_gateway_auth_token() -> str:
     P1). Prefer an already-exported env value; otherwise fall back to the
     persisted file. Returns ``""`` when no token is available.
     """
-    import os
+    from praisonai_bot.gateway.preflight import gateway_token_from_env
 
-    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
-    if token:
-        return token
-    env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
-        "~/.praisonai/.env"
-    )
-    try:
-        with open(env_path, encoding="utf-8", errors="replace") as handle:
-            for raw in handle:
-                s = raw.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                key, _, val = s.partition("=")
-                if key.strip() == "GATEWAY_AUTH_TOKEN":
-                    return val.strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ""
+    return gateway_token_from_env()
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")

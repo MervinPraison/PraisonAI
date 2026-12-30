@@ -612,22 +612,24 @@ def parse_since_window(since: str) -> float:
     return 600.0
 
 
-def _persisted_gateway_token() -> str:
-    """The token onboarding/the daemon persisted to ``~/.praisonai/.env``.
+def gateway_token_from_env() -> str:
+    """``GATEWAY_AUTH_TOKEN`` from the environment, else from ``~/.praisonai/.env``.
 
-    It is not exported into every shell, so a separately launched probe
-    that only reads the environment sends no credential at all.
+    ``praisonai onboard`` and the daemon save the token there, not in every shell.
     """
+    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    if token:
+        return token
     env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
         "~/.praisonai/.env"
     )
     try:
         with open(env_path, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
+                s = raw.strip()
+                if not s or s.startswith("#") or "=" not in s:
                     continue
-                key, _, val = line.partition("=")
+                key, _, val = s.partition("=")
                 if key.strip() == "GATEWAY_AUTH_TOKEN":
                     return val.strip().strip('"').strip("'")
     except OSError:
@@ -636,25 +638,15 @@ def _persisted_gateway_token() -> str:
 
 
 def resolve_gateway_auth_token(config_path: str) -> str:
-    """The credential the gateway at ``config_path`` expects, for probing.
-
-    Mirrors how the gateway itself resolves it: the YAML
-    ``gateway.auth_token`` (``${VAR}``/secret references resolved) wins,
-    then an exported ``GATEWAY_AUTH_TOKEN``, then the persisted
-    onboarding ``.env`` value.
-    """
+    """The token that the gateway of ``config_path`` expects: its own setting first."""
     try:
-        cfg = load_composed_yaml(config_path) or {}
+        gateway_cfg = (load_composed_yaml(config_path) or {}).get("gateway") or {}
+        token = resolve_env_token(gateway_cfg.get("auth_token"))
     except Exception:
-        cfg = {}
-    gateway_cfg = cfg.get("gateway") or {}
-    yaml_token = resolve_env_token(gateway_cfg.get("auth_token"))
-    if isinstance(yaml_token, str) and yaml_token.strip() not in ("", "***"):
-        return yaml_token.strip()
-    return (
-        os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
-        or _persisted_gateway_token()
-    )
+        token = None
+    if isinstance(token, str) and token.strip() not in ("", "***"):
+        return token.strip()
+    return gateway_token_from_env()
 
 
 def _gateway_auth_headers(
@@ -666,8 +658,7 @@ def _gateway_auth_headers(
     observer: over loopback, or over HTTPS. Sending it over plaintext HTTP to a
     remote host would leak the credential, so it is deliberately withheld there.
     """
-    token = (token or os.environ.get("GATEWAY_AUTH_TOKEN", "")
-             or _persisted_gateway_token()).strip()
+    token = token or gateway_token_from_env()
     if not token:
         return {}
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
@@ -727,10 +718,7 @@ def check_runtime(
 ) -> RuntimeCheckResult:
     """Probe gateway runtime endpoints: ``/info``, ``/health``, ``/ready``, ``/live``."""
     host, port = resolve_gateway_endpoint(config_path)
-    # Authenticate the detail endpoints: unauthenticated /health and
-    # /ready (with a tunnel) return only a status, and this operator
-    # probe is where the channel details are read. The header is only
-    # attached over loopback or HTTPS (``_gateway_auth_headers``).
+    # Without the token, /health and /ready keep the channels to themselves.
     token = resolve_gateway_auth_token(config_path)
     info = _http_get_json(host, port, "/info", timeout=timeout, auth=True, token=token)
     health = _http_get_json(host, port, "/health", timeout=timeout, auth=True, token=token)
