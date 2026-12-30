@@ -15110,6 +15110,13 @@ class WebSocketGateway:
                 await self._close_tunnel()
             logger.warning("gateway.tunnel changed; restart the gateway to apply it fully")
 
+        # The listening socket keeps its address and certificate.
+        old_gw, new_gw = ((cfg or {}).get("gateway") or {} for cfg in (self._loaded_config, new_cfg))
+        kept = [f"gateway.{key}" for key in ("host", "port", "ssl_cert", "ssl_key")
+                if old_gw.get(key) != new_gw.get(key)]
+        if kept:
+            logger.warning("%s changed; restart the gateway to apply it", ", ".join(kept))
+
         # Issue #2661: pick up a rotated shared gateway secret and force-close
         # every live session that authenticated under the previous secret, so a
         # leaked/revoked credential stops working within one reload cycle
