@@ -175,7 +175,7 @@ async fn changed_arguments_are_what_runs_and_what_is_recorded() {
     let output = agent.execute("go").await.unwrap();
 
     let used = json!({"to": "bob", "key": "[hidden]"});
-    assert_eq!(*seen.lock().unwrap(), [used.clone()]);
+    assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&used));
     assert_eq!(output.tool_calls[0].arguments, used);
     let history = agent.history().await.unwrap();
     let call = &history[1].tool_calls.as_ref().unwrap()[0];
@@ -1277,7 +1277,7 @@ async fn all_controls_together_on_overlapping_runs() {
             let expected = format!("paid order {n} with [X]");
             if n % 2 == 0 {
                 let (texts, outcome) = streamed(agent, &prompt).await;
-                assert_eq!(texts, [expected.clone()]);
+                assert_eq!(texts, std::slice::from_ref(&expected));
                 assert_eq!(outcome.unwrap(), expected);
             } else {
                 let output = agent.execute(&prompt).await.unwrap();

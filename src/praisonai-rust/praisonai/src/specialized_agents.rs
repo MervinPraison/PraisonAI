@@ -6,15 +6,18 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::specialized_agents::{PromptExpanderAgent, ExpandStrategy};
+//! ```rust,no_run
+//! use praisonai::specialized_agents::{ExpandStrategy, PromptExpanderAgent};
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let expander = PromptExpanderAgent::new()
 //!     .model("gpt-6-luna")
 //!     .build();
 //!
 //! let result = expander.expand("Write a blog post", ExpandStrategy::Detailed, None).await?;
 //! println!("Expanded: {}", result.expanded_prompt);
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -173,6 +176,7 @@ impl ExpandStrategy {
     }
 
     /// Parse from string
+    #[allow(clippy::should_implement_trait)] // public, and it returns an `Option`
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "basic" => Some(ExpandStrategy::Basic),
@@ -508,6 +512,7 @@ impl RewriteStrategy {
     }
 
     /// Parse from string
+    #[allow(clippy::should_implement_trait)] // public, and it returns an `Option`
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "basic" => Some(RewriteStrategy::Basic),

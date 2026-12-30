@@ -12,12 +12,13 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::display::{register_display_callback, display_interaction, DisplayType};
+//! ```rust
+//! use praisonai::display::{display_interaction, register_display_callback, DisplayType};
 //!
 //! // Register a custom callback
 //! register_display_callback(DisplayType::Interaction, |event| {
-//!     println!("Agent: {} said: {}", event.agent_name, event.content);
+//!     let agent = event.agent_name.as_deref().unwrap_or("agent");
+//!     println!("Agent: {agent} said: {}", event.content);
 //! });
 //!
 //! // Display an interaction
@@ -940,6 +941,8 @@ mod tests {
         assert_eq!(called.load(Ordering::SeqCst) + printed, events);
     }
 
+    // The lock is for the other tests, and this one runs on a thread of its own.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_remembered_approval_outlives_the_callback() {
         let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());

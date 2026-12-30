@@ -15,6 +15,10 @@ exclude = ["build.rs"] # only for the workspace, see there
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(in_workspace)"] }
 
+[lints.clippy]
+# `Agent::new()` and its siblings return a builder.
+new_ret_no_self = "allow"
+
 [dependencies]
 # Async runtime
 tokio = { workspace = true }

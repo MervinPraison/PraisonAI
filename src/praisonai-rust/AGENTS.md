@@ -750,7 +750,7 @@ praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
 praisonai/examples/openai_responses_check.rs  # Before a release: the Responses API (needs OPENAI_API_KEY)
 ```
 
-CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy -- -D warnings` for `praisonai-cli` and `praisonai-derive`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `praisonai` still has Clippy warnings, so check there that you add none. CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
+CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy --workspace --all-targets --no-deps -- -D warnings`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
 
 ### 10.3 Example Test
 

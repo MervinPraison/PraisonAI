@@ -5,9 +5,10 @@
 //!
 //! # Usage
 //!
-//! ```rust,ignore
-//! use praisonai::{Task, Agent};
+//! ```rust,no_run
+//! use praisonai::{Agent, Task};
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let mut task = Task::new("Research AI trends")
 //!     .expected_output("A summary of current AI trends")
 //!     .build();
@@ -17,6 +18,8 @@
 //!     .build()?;
 //!
 //! let result = task.execute(&agent).await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::agent::Agent;

@@ -8,11 +8,12 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::gateway::{GatewayEvent, EventType, GatewayMessage};
+//! ```rust
+//! use praisonai::gateway::{EventType, GatewayEvent, GatewayMessage};
+//! use serde_json::json;
 //!
 //! let event = GatewayEvent::new(EventType::Message)
-//!     .data(serde_json::json!({"text": "Hello"}))
+//!     .data(json!({"text": "Hello"}))
 //!     .source("agent-1");
 //!
 //! let message = GatewayMessage::new("Hello!", "user-1", "session-1");
@@ -30,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::values::{current_timestamp, to_map};
 
 /// Standard gateway event types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     // Connection events
@@ -49,6 +50,7 @@ pub enum EventType {
     AgentStatus,
     
     // Message events
+    #[default]
     Message,
     MessageAck,
     Typing,
@@ -57,12 +59,6 @@ pub enum EventType {
     Health,
     Error,
     Broadcast,
-}
-
-impl Default for EventType {
-    fn default() -> Self {
-        Self::Message
-    }
 }
 
 impl std::fmt::Display for EventType {

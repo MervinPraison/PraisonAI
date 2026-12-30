@@ -5,11 +5,10 @@
 
 use async_trait::async_trait;
 use praisonai::{
-    Agent, AgentBuilder, AgentTeam, Error, LlmProvider, Memory, MemoryConfig, Message,
-    MockLlmProvider, Process, Result, Role, Tool, ToolCall, ToolRegistry, ToolResult,
+    Error, LlmProvider, Memory, MemoryConfig, Message, MockLlmProvider, Result, Role, Tool,
+    ToolCall, ToolRegistry,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 // ============================================================================
 // Test Tools
@@ -296,6 +295,7 @@ fn test_memory_config() {
 #[test]
 fn smoke_test_imports() {
     // Verify all major types can be imported
+    #[allow(unused_imports)]
     use praisonai::{
         Agent, AgentBuilder, AgentConfig, AgentFlow, AgentTeam, Error, LlmConfig, LlmProvider,
         Memory, MemoryConfig, Message, MockLlmProvider, Process, Result, Role, Tool, ToolRegistry,
@@ -383,7 +383,7 @@ fn test_in_memory_session_store() {
 
 #[test]
 fn test_session_api() {
-    use praisonai::{InMemorySessionStore, Session, SessionStore};
+    use praisonai::{InMemorySessionStore, Session};
     use std::sync::Arc;
 
     let store = Arc::new(InMemorySessionStore::new());
@@ -411,7 +411,7 @@ fn test_hook_event_types() {
     use praisonai::{HookDecision, HookEvent};
 
     // Test all event types exist
-    let events = vec![
+    let events = [
         HookEvent::BeforeTool,
         HookEvent::AfterTool,
         HookEvent::BeforeAgent,
@@ -579,7 +579,7 @@ fn test_task_status_transitions() {
     assert!(!task.is_failed());
 
     // Complete the task
-    task.set_result(TaskOutput::new("Done", &task.id.clone()));
+    task.set_result(TaskOutput::new("Done", task.id.clone()));
     assert!(task.is_completed());
     assert_eq!(task.status, TaskStatus::Completed);
 
@@ -640,6 +640,7 @@ fn test_task_types() {
 
 #[test]
 fn smoke_test_new_modules() {
+    #[allow(unused_imports)]
     use praisonai::{
         FileSessionStore, HookDecision, HookEvent, HookInput, HookRegistry, HookResult, HookRunner,
         InMemorySessionStore, OnError, Session, SessionData, SessionInfo, SessionMessage,

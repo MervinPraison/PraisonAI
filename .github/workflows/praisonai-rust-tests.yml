@@ -52,7 +52,6 @@ jobs:
       - name: Tests
         run: cargo test --workspace --no-fail-fast
 
-  # Only the crates that are clean. `praisonai` still has warnings.
   clippy:
     name: cargo clippy
     runs-on: ubuntu-22.04
@@ -70,4 +69,4 @@ jobs:
           workspaces: src/praisonai-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        run: cargo clippy -p praisonai-cli -p praisonai-derive --all-targets --no-deps -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
