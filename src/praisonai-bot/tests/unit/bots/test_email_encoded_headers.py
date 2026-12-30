@@ -4,6 +4,7 @@ Mail clients send a non-ASCII subject or sender name as RFC 2047 encoded
 words (``=?utf-8?b?...?=``). The bot must hand the agent the decoded text.
 """
 
+import email
 from email.header import Header
 from email.mime.text import MIMEText
 from email.utils import formataddr
@@ -107,3 +108,17 @@ async def test_subject_dispatch_requires_a_command_token(subject, is_command):
     else:
         ordinary_handler.assert_awaited_once_with(message)
         command_handler.assert_not_awaited()
+
+
+def test_a_line_break_in_an_encoded_header_becomes_a_space():
+    from praisonai_bot.bots._email_utils import decode_header_value
+
+    assert decode_header_value("=?utf-8?b?SGkNCkhlbGxv?=") == "Hi Hello"
+    assert decode_header_value("a long\r\n subject") == "a long subject"
+
+
+def test_an_undeclared_header_is_still_text():
+    from praisonai_bot.bots._email_utils import decode_header_value
+
+    message = email.message_from_bytes("Subject: Réunion\r\n\r\nHi".encode())
+    assert isinstance(decode_header_value(message.get("Subject")), str)

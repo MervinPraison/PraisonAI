@@ -78,17 +78,17 @@ def is_blocked_sender(sender: str) -> bool:
 
 
 def decode_header_value(value: str) -> str:
-    """Decode RFC 2047 encoded words in a header value.
+    """The text of a header value on one line, with its RFC 2047 encoded words decoded.
 
-    A non-ASCII subject or sender name arrives as ``=?utf-8?b?...?=``.
-    A value that cannot be decoded is returned unchanged.
+    A non-ASCII subject or sender name arrives as ``=?utf-8?b?...?=``. A line
+    break in it would make the reply that repeats the subject fail.
+    A value that cannot be decoded keeps its encoded words.
     """
-    if not value:
-        return value
     try:
-        return str(make_header(decode_header(value)))
+        text = str(make_header(decode_header(value)))
     except (HeaderParseError, LookupError, ValueError):
-        return value
+        text = str(value)
+    return " ".join(text.split())
 
 
 def extract_email_address(full_address: str) -> str:
