@@ -1417,6 +1417,9 @@ class OpenAIClient:
         for prefix in _non_openai:
             if model_lower.startswith(prefix):
                 return False
+        # Search models answer only on Chat Completions.
+        if "-search-" in model_lower:
+            return False
 
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
