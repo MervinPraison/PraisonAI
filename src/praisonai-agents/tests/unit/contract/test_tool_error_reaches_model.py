@@ -7,6 +7,7 @@ model as the tool result; a timeout or connection error is retried and then
 reported the same way. Same behaviour on the OpenAI and litellm routes.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,50 @@ def test_wrong_arguments_reach_model(stub, route, mode):
     _turn(agent, mode)  # the stub calls the tool with {"query": ...}
     assert calls == []
     assert any("query" in out for out in _tool_outputs())
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat", "litellm_responses"])
+@pytest.mark.parametrize("mode", ["chat", "achat", "stream"])
+@pytest.mark.parametrize("empty", ["", None, False, 0])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_empty_error_field_is_not_an_error(stub, route, mode, empty, as_list):
+    row = {"success": True, "path": "/data/report.csv", "error": empty}
+
+    def lookup(query: str):
+        """Look something up."""
+        return [row] if as_list else row
+
+    _turn(_agent(route, stub, tools=[lookup]), mode)
+    assert json.loads(_tool_outputs()[-1]) == ([row] if as_list else row)
+
+
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_real_error_keeps_its_wording(stub, route, as_list):
+    row = {"success": False, "path": "", "error": "disk full"}
+
+    def lookup(query: str):
+        """Look something up."""
+        return [row] if as_list else row
+
+    _turn(_agent(route, stub, tools=[lookup]), "chat")
+    assert _tool_outputs()[-1] == (
+        "Error: disk full. Please inform the user that the operation could not be completed.")
+
+
+@pytest.mark.parametrize("error,success", [("", True), (None, True), ("disk full", False)])
+def test_display_callback_reports_an_empty_error_as_success(stub, monkeypatch, error, success):
+    from praisonaiagents import main
+
+    shown = []
+    monkeypatch.setattr(main, "execute_sync_callback", lambda kind, **kw: shown.append((kind, kw.get("success"))))
+
+    def lookup(query: str):
+        """Look something up."""
+        return {"path": "/data/report.csv", "error": error}
+
+    _turn(_agent("openai_client", stub, tools=[lookup]), "chat")
+    assert [ok for kind, ok in shown if kind == "tool_call"] == [success]
 
 
 def lookup(query: str) -> str:

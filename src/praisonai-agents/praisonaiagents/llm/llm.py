@@ -397,15 +397,9 @@ def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     """
     if getattr(tool_result, "error", None) is not None:
         return False
-    if isinstance(tool_result, dict):
-        return "error" not in tool_result
-    if (
-        isinstance(tool_result, list)
-        and tool_result
-        and isinstance(tool_result[0], dict)
-    ):
-        return "error" not in tool_result[0]
-    return True
+    from .adapters import tool_result_error
+
+    return tool_result_error(tool_result) is None
 
 
 async def _dispatch_async_tool(
@@ -2837,20 +2831,17 @@ Respond with ONLY a valid JSON tool call in this format:
         # For Ollama, always generate summary when we have tool results
         # This prevents infinite loops caused by empty/minimal responses
             
+        from .adapters import tool_result_error
+
         # Filter out error results and collect error messages
         valid_results = []
         error_messages = []
         for result in tool_results:
-            # Check for error responses
-            if isinstance(result, dict) and 'error' in result:
-                error_messages.append(result.get('error', 'Unknown error'))
-                continue
-            if isinstance(result, list) and len(result) > 0:
-                first_item = result[0]
-                if isinstance(first_item, dict) and 'error' in first_item:
-                    error_messages.append(first_item.get('error', 'Unknown error'))
-                    continue
-            valid_results.append(result)
+            error = tool_result_error(result)
+            if error is not None:
+                error_messages.append(error)
+            else:
+                valid_results.append(result)
         
         # If no valid results but we have errors, return a friendly error message
         if not valid_results and error_messages:
