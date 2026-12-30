@@ -287,9 +287,10 @@ def schedule_run(
     """Poll and fire store-backed jobs in the foreground (Ctrl-C to stop).
 
     Hosts the store poller standalone — without the messaging gateway or UI
-    host — so a job added via ``praisonai schedule add`` actually runs. Firing
-    is lease-safe (``claim_due_jobs``), so this never double-fires alongside a
-    running gateway.
+    host — so a job added via ``praisonai schedule add`` actually runs. A message
+    job runs with a plain assistant that has no tools. A job added with
+    ``--agent`` needs ``praisonai gateway start``. Firing is lease-safe
+    (``claim_due_jobs``), so this never double-fires alongside a running gateway.
 
     Examples:
         praisonai schedule add "brief" -s daily -m "morning brief" --deliver telegram

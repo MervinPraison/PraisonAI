@@ -7,8 +7,9 @@ import { setEmbeddingConfig } from '../../../src/embeddings';
 import { generateImage } from '../../../src/ai/generate-image';
 import { generateObject } from '../../../src/ai/generate-object';
 import { generateText, streamText } from '../../../src/ai/generate-text';
-import { createModel, getModel } from '../../../src/ai/models';
+import { createModel, getModel, parseModel } from '../../../src/ai/models';
 import { generateSpeech, transcribe } from '../../../src/ai/speech';
+import { parseModelString } from '../../../src/llm/model-string';
 
 describe('OPENAI_BASE_URL', () => {
   const saved = { ...process.env };
@@ -125,6 +126,16 @@ describe('OPENAI_BASE_URL', () => {
       for (const name of ['mistral-small', 'deepseek-r1', 'llama3.2']) expect(await ask(name)).toEqual([['/v1/*', 'Bearer env-key', name]]);
     }
     jest.dontMock('@ai-sdk/mistral');
+  });
+
+  it.each([undefined, 'http://localhost:8000/v1'])('getModel() and an Agent take the same provider for a plain name (address: %s)', (address) => {
+    if (address) process.env.OPENAI_BASE_URL = address;
+    else delete process.env.OPENAI_BASE_URL;
+    const names = ['gpt-4o-2024-08-06', 'o3-pro', 'claude3', 'claude-sonnet-5-5', 'gemini', 'gemini-3-flash', 'deepseek', 'deepseek-chat',
+      'llama3', 'llama3.2', 'llama-3.3-70b-versatile', 'mistral-small-latest', 'grok-4', 'qwen3', 'my-own-model'];
+    const seen = Object.fromEntries(names.map((name) => [name, parseModel(name).provider]));
+    expect(seen).toEqual(Object.fromEntries(names.map((name) => [name, parseModelString(name).providerId])));
+    expect(seen).toMatchObject({ claude3: 'anthropic', gemini: 'google', llama3: 'openai', 'deepseek-chat': address ? 'openai' : 'deepseek' });
   });
 
   it('getModel() knows the short names of NVIDIA', async () => {

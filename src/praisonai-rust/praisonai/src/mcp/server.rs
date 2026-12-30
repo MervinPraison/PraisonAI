@@ -138,7 +138,9 @@ impl MCPServer {
         Ok(())
     }
 
-    /// Stop the server
+    /// Stop the server. Meant for the end of a program: a server that is started
+    /// again can miss the client's next message, and the client has to
+    /// `initialize` again.
     pub async fn stop(&mut self) -> Result<()> {
         if let Some(mut task) = self.task.take() {
             task.0.abort();

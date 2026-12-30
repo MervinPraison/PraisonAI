@@ -33,7 +33,12 @@ def _get_available_crawl_providers() -> List[str]:
         try:
             from importlib import util
             if util.find_spec("tavily") is not None:
-                providers.append("tavily")
+                from .web_search import _provider_refusal
+                refusal = _provider_refusal("tavily")
+                if refusal:
+                    logger.warning(refusal)
+                else:
+                    providers.append("tavily")
         except ImportError:
             pass
     

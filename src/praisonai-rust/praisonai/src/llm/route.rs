@@ -37,12 +37,15 @@ pub(crate) fn provider_of(vendor: &str, config: LlmConfig) -> Option<Arc<dyn Llm
     Some(Api::of_vendor(vendor, &config, from_env)?.provider(config))
 }
 
-/// Whether the provider for `config` accepts a temperature that somebody set.
+/// Whether an agent may set its usual temperature, which the user did not choose,
+/// for the provider of `config`. Never for Claude, whoever serves it.
 pub(crate) fn takes_temperature(config: &LlmConfig) -> bool {
     match Api::of_model(config, from_env) {
         Api::Anthropic => false,
         Api::Gemini => true,
-        Api::Responses | Api::ChatCompletions => super::openai::takes_temperature(config),
+        Api::Responses | Api::ChatCompletions => {
+            !super::openai::is_claude(&config.model) && super::openai::takes_temperature(config)
+        }
     }
 }
 

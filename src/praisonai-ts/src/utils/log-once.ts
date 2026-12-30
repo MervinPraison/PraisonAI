@@ -15,6 +15,8 @@ export function expectAbort(reason: unknown): void {
  */
 export async function logErrorOnce(message: string, error: unknown, signal?: AbortSignal): Promise<void> {
   if (typeof error === 'object' && error !== null) {
+    // A run that waits for a person did not fail.
+    if ((error as { code?: unknown }).code === 'RUN_SUSPENDED') return;
     const { cause } = error as { cause?: unknown };
     if (logged.has(error) || (typeof cause === 'object' && cause !== null && logged.has(cause))) return;
     logged.add(error);

@@ -136,6 +136,11 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     // With braces: other words are text, and a value is never read as an operator.
     ['bug == {{kind}}', true], ['{{kind}} == kind', false], ['{{says}}', true], ['{{off_sale}}', false], ['{{missing}} != bug', false],
     ['{{says}} == yes and x == 1', true], ['{{day}} > a', false],
+    // `not contains`, `does not contain` and `not in` are one operator each.
+    ['kind not contains bug', false], ['kind not contains yes', true], ['{{kind}} not contains yes', true], ['{{kind}} NOT Contains BUG', false],
+    ['kind does not contain bug', false], ['{{kind}} does not contain yes', true], ['bug not in kind', false], ['yes not in kind', true],
+    ['yes not in {{kind}}', true], ['yes not in {{says}}', false], ["plan not in ['pro', 'team']", false], ["plan not in ['free']", true],
+    ['{{kind}} not contains "not in"', true], ['{{kind}} contains "not contains"', false], ['missing not contains x', true], ['{{missing}} not contains x', false],
   ])('%s is %s', (condition, expected) => {
     expect(evaluateWorkflowCondition(condition, values)).toBe(expected);
     expect(new TeamTask({ description: 'd', when: condition }).evaluateWhen(values)).toBe(expected);
@@ -147,6 +152,13 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
       expect((await flow.run('x')).output).toBe('A');
     }
     expect(evaluateWorkflowCondition('{{previous_output.length}} == 4', {}, 'text')).toBe(true);
+  });
+
+  it('finds the words of an operator in a value or in other words, not as an operator', () => {
+    expect(evaluateWorkflowCondition('{{a}} contains x', { a: 'x is not in y' })).toBe(true);
+    expect(evaluateWorkflowCondition('{{a}} not contains z', { a: 'x is not in y' })).toBe(true);
+    expect(evaluateWorkflowCondition('nothing contains x', { nothing: 'x' })).toBe(true);
+    expect(evaluateWorkflowCondition('nothing contains x', { nothing: 'y' })).toBe(false);
   });
 
   it('is quick with a long row of digits', async () => {
@@ -165,7 +177,7 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
   it.each([
     'not {{flag}}', '!{{flag}}', '{{off}} and {{flag}}', '{{off}} or {{flag}}', '{{flag}} && {{flag}}', '{{score}} is not {{off}}', '({{flag}})',
     '{{score}} > 80 and {{flag}}', '{{score}} > 80 and flag', '({{score}} > 80)', '({{score}} > 80) or {{off}}', 'not {{score}} < 80', '!({{kind}} == x)',
-    '{{kind}} != x and {{off}}', '{{kind}} != "x" && !{{flag}}', '{{off}} and {{kind}} != x', '{{kind}} == bug or {{off}}', '"a" not in {{kind}}',
+    '{{kind}} != x and {{off}}', '{{kind}} != "x" && !{{flag}}', '{{off}} and {{kind}} != x', '{{kind}} == bug or {{off}}', '{{kind}} is not contains a', '{{kind}} is not in a',
     'flag and off', '!off', '(flag)', 'score > 80 and flag', 'kind != x and off', 'off and kind != x', 'not kind != bug', '(kind != x)',
   ])('says that %s cannot be read, and takes it as false', (condition) => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);

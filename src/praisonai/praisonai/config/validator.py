@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 from pydantic import ValidationError
 
-from .schema import YAMLConfig, ValidationResult, AgentConfig
+from .schema import YAMLConfig, ValidationResult, AgentConfig, TaskConfig
 from ..tool_resolver import ToolResolver
 
 
@@ -23,6 +23,19 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 # runtime ignores, so it must still warn. ``name`` is accepted as an alias the
 # runtime tolerates but the schema doesn't declare.
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
+# Task fields, likewise schema-derived. The extras are task keys the runtime
+# reads beyond TaskConfig, so they must not warn: ``name`` names a task in the
+# top-level ``tasks:`` list form, and the CrewAI adapter reads the rest from
+# the task mapping (framework_adapters/crewai_adapter.py).
+_KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
+    "name",
+    "config",
+    "output_json",
+    "output_pydantic",
+    "callback",
+    "human_input",
+    "create_directory",
+}
 
 
 class ConfigValidator:
@@ -337,5 +350,33 @@ class ConfigValidator:
                                     f"{file_prefix}{section}.{agent_name}: Unknown field '{field}'. "
                                     f"This field will be ignored."
                                 )
+                        # Tasks nested under the agent: roles.<agent>.tasks.<task>
+                        tasks = agent_config.get('tasks')
+                        if isinstance(tasks, dict):
+                            for task_name, task_config in tasks.items():
+                                warnings.extend(self._unknown_task_fields(
+                                    task_config,
+                                    f"{section}.{agent_name}.tasks.{task_name}",
+                                    file_prefix,
+                                ))
+
+        # Top-level tasks: list form
+        if isinstance(config.get('tasks'), list):
+            for index, task_config in enumerate(config['tasks']):
+                warnings.extend(self._unknown_task_fields(
+                    task_config, f"tasks[{index}]", file_prefix,
+                ))
 
         return warnings
+
+    @staticmethod
+    def _unknown_task_fields(task_config: Any, where: str, file_prefix: str) -> List[str]:
+        """Warn about each task field the runtime will ignore."""
+        if not isinstance(task_config, dict):
+            return []
+        return [
+            f"{file_prefix}{where}: Unknown field '{field}'. "
+            f"This field will be ignored."
+            for field in task_config
+            if field not in _KNOWN_TASK_FIELDS
+        ]

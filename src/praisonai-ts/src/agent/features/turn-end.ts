@@ -60,13 +60,16 @@ function untilEnded<T>(turn: Promise<T>, signal: AbortSignal): Promise<T> {
  * Run one turn under the signal it was given and its time limit. The turn gets
  * a signal of its own, or none when nothing can end it.
  */
-export async function runTurnUntil<T>(
+export function runTurnUntil<T>(
   agent: string,
   source: AbortSignal | undefined,
   seconds: number | undefined,
   traced: (signal: AbortSignal | undefined, bounded: (turn: () => Promise<T>) => Promise<T>) => Promise<T>,
 ): Promise<T> {
-  if (!source && seconds === undefined) return traced(undefined, (turn) => turn());
+  return !source && seconds === undefined ? traced(undefined, (turn) => turn()) : runUntil(agent, source, seconds, traced);
+}
+
+const runUntil: typeof runTurnUntil = async (agent, source, seconds, traced) => {
   const link = linkAbortSignal(source);
   const { signal } = link;
   let beside: AbortLink | undefined;
@@ -97,4 +100,4 @@ export async function runTurnUntil<T>(
     link.unlink();
     beside?.unlink();
   }
-}
+};

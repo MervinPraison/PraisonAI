@@ -7,7 +7,7 @@ web searches and ground responses in current information.
 
 Prerequisites:
 - Set GEMINI_API_KEY environment variable
-- Use a Gemini model that supports internal tools (gemini-2.0-flash, etc.)
+- Use a Gemini model that supports internal tools (gemini-3.8-flash, etc.)
 
 Features:
 - Real-time web search capabilities
@@ -27,7 +27,7 @@ def main():
         Use the Google Search tool to find up-to-date information when answering questions.
         Always cite your sources and indicate when information comes from search results.""",
         
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         
         # Enable Google Search internal tool
         tools=[{"googleSearch": {}}])

@@ -21,7 +21,7 @@ def example_auto_routing():
         role="Adaptive Research Assistant",
         goal="Research topics using the most appropriate AI model",
         backstory="I analyze task complexity and route to the best model",
-        models=["gpt-6-luna", "claude-3-5-sonnet-20241022"],
+        models=["gpt-6-luna", "claude-sonnet-5-5"],
         routing_strategy="auto"  # Automatic model selection
     )
     
@@ -78,9 +78,9 @@ def example_cost_optimized_workflow():
         role="Data Analyzer",
         goal="Analyze data efficiently while minimizing costs",
         models={
-            "gemini/gemini-1.5-flash": {},
+            "gemini/gemini-3.8-flash": {},
             "gpt-6-luna": {},
-            "deepseek-chat": {}
+            "deepseek/deepseek-flash": {}
         },
         model_router=cost_router,
         routing_strategy="cost-optimized")
@@ -90,7 +90,7 @@ def example_cost_optimized_workflow():
         role="Content Writer", 
         goal="Create high-quality content",
         models={
-            "claude-3-5-sonnet-20241022": {},
+            "claude-sonnet-5-5": {},
             "gpt-6-luna": {}
         },
         routing_strategy="performance-optimized"  # Prefer better models
@@ -152,7 +152,7 @@ def example_auto_agents_multi_provider():
             goal=agent.goal,
             backstory=agent.backstory,
             tools=agent.tools,
-            models=["gpt-6-luna", "gemini/gemini-1.5-flash", "claude-3-haiku-20240307"],
+            models=["gpt-6-luna", "gemini/gemini-3.8-flash", "claude-haiku-4-5-20251001"],
             routing_strategy="auto")
         multi_model_agents.append(multi_agent)
     
@@ -193,7 +193,7 @@ def example_custom_routing():
             context_window=1000000
         ),
         ModelProfile(
-            name="deepseek-chat",
+            name="deepseek/deepseek-flash",
             provider="deepseek",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.001,

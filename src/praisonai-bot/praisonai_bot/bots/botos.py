@@ -1910,15 +1910,16 @@ class BotOS:
             Configured BotOS instance.
 
         Raises:
-            ValueError: If the file uses gateway-only sections.
+            ValueError: If the file uses gateway-only sections, or asks for
+                something that the user's own config does not list.
         """
         import os
         import re
 
-        from ._config_compose import load_composed_yaml
+        from ._config_compose import load_config_to_run
 
         try:
-            raw = load_composed_yaml(path)
+            raw = load_config_to_run(path)
         except ImportError as exc:
             if exc.name != "yaml":
                 raise

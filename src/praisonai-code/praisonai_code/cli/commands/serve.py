@@ -23,6 +23,7 @@ Server Types:
 - openai: OpenAI API compatibility layer
 """
 
+from pathlib import Path
 from typing import List, Optional
 import re
 
@@ -328,7 +329,7 @@ def serve_mcp(
 def serve_acp(
     ctx: typer.Context,
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    agent: str = typer.Option("default", "--agent", "-a", help="Agent name or config file"),
+    agent: str = typer.Option("default", "--agent", "-a", help="Not supported yet: only the built-in agent, 'default'"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
     allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
@@ -516,12 +517,14 @@ def serve_rag(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(9000, "--port", "-p", help="Port to bind to"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection name"),
+    config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path, also for the user, agent or run to search"),
 ):
     """Start RAG query server.
     
     Examples:
         praisonai serve rag
         praisonai serve rag --collection research --port 9000
+        praisonai serve rag --config rag.yaml
     """
     output = get_output_controller()
     
@@ -529,7 +532,7 @@ def serve_rag(
         from praisonai_code._wrapper_bridge import import_wrapper_module
 
         _mod = import_wrapper_module("praisonai.cli.commands.rag")
-        _mod._run_rag_server(host=host, port=port, collection=collection)
+        _mod._run_rag_server(host=host, port=port, collection=collection, config=config)
     except typer.Exit:
         raise
     except ImportError as e:

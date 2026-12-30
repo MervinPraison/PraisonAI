@@ -1,6 +1,7 @@
 import { cancelledOr } from '../llm/answer-outcome';
 import { isSchemaObject, jsonSchemaOf, looksLikeJsonSchema } from '../schema/to-json-schema';
 import { namedFunctionTool, normalizeTools, pluginTools, type AgentTools } from '../tools/agent-tools';
+import { wasFlat } from '../tools/tool-definition';
 import { OpenAIService } from '../llm/openai-service';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -8,7 +9,7 @@ import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { DbAdapter } from '../db/types';
 import type { LLMProvider, ModelSettings, ToolDefinition } from '../llm/providers/types';
 import type { BackendResolutionResult } from '../llm/backend-resolver';
-import { ApprovalManager } from '../ai/tool-approval';
+import { ApprovalManager, turnApproval } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
 import { settledEvents } from './features/turn-transcript';
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
@@ -26,10 +27,12 @@ import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
 import { nameModel } from '../llm/model-error';
 import { parseModelString } from '../llm/model-string';
+import { billedName } from '../cli/features/model-prices';
 import { attributionHeaders, fetchWithAttribution } from '../llm/attribution';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
-import { Handoff, promptWithHandoffInstructions } from './handoff';
+import { nameAgent } from '../errors-base';
+import { Handoff, isHandoff, promptWithHandoffInstructions } from './handoff';
 import type {
   AgentChatCallOptions, AgentChatOptions, AgentGuardrailEntry, AgentGuardrailInput, AgentMemoryStore, AgentOptions,
   AgentRetryConfig, AgentRunOptions, AgentStreamOptions, WithOutcome,
@@ -37,14 +40,16 @@ import type {
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
 import { pointAtModel, type Home } from './features/fallback-models';
-import { loadNodeOnly } from './features/node-only';
+import { isOnNode, loadNodeOnly } from './features/node-only';
+import type { DurableRun } from './loop/durable';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
 import { currentTurnSeed, registerScopedAgent, runMarkOf, runScopeOf, runStepOf, withRunMark, withRunStep, withTurnSeed } from './run-scope';
 import type { AgentAnswerEvent, AgentAnswerOptions, TypedOutput } from './loop/typed-output';
-import type { Infer, JsonSchema, Schema, Written } from '../tools/infer';
+import type { Infer, InputOf, JsonSchema, Schema, Written } from '../tools/infer';
 import type { TurnNotes } from './loop/record';
 import type { EndedRun } from './run-outcome';
+import { isSuspended, type ApprovalResolution } from './run-suspended';
 import type { AutonomyResult, RunAutonomousOptions, RunHost, RunInternals } from './autonomous-run';
 import type { GoalStore, RunGoalOptions } from '../goal/loop';
 import type { EvaluationLoopResult, RunUntilOptions } from '../eval/loop';
@@ -114,7 +119,7 @@ import {
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
-import { resolveBudget, type AgentBudget, type AgentCostSummary, type AgentUsageDetails } from './features/budget';
+import { ensureSharedBudget, noteUncounted, resolveBudget, type AgentBudget, type AgentCostSummary, type AgentUsageDetails } from './features/budget';
 // Type-only: the learn stores import fs/os/path at their top level, and a
 // value import would put them on this file's graph, which the webview gate
 // rejects. The manager is constructed on first use instead.
@@ -186,7 +191,9 @@ export type StopReason =
   /** The model's token limit cut the answer; the text is what there was. */
   | 'length_truncated'
   /** The provider withheld all or part of the answer. */
-  | 'content_filtered';
+  | 'content_filtered'
+  /** A person has to approve a tool first: see `onApproval`. */
+  | 'suspended';
 
 /**
  * A single conversation message, as stored on the Agent.
@@ -269,6 +276,7 @@ const TERMINAL_CHAT_ERROR_NAMES = new Set([
   'BudgetExceededError',
   'InterruptedError',
   'ModelRequestBlocked',
+  'RunSuspendedError',
   'ToolExecutionError',
 ]);
 
@@ -325,7 +333,15 @@ export type AgentEvent =
    * identical to one that succeeded with one.
    */
   | { type: 'tool_result'; callId: string; name: string; ok: boolean; output: string }
-  /** The answer; `output` is its value when the call gave a schema as `output`. */
+  /**
+   * What the model has written so far of an answer to a schema in `output`, as data, for a form or a
+   * list that fills while it writes. It is NOT checked: fields may be missing, cut short or wrong, and the
+   * run can still fail. Only `output` of `finish` is the answer. Each one replaces the one before it: a
+   * second attempt begins again with less. Do not change it, its finished parts come back in the next one.
+   * Only OpenAI and compatible servers, with streaming on; other models give `finish` alone.
+   */
+  | { type: 'partial'; partial: unknown }
+  /** The answer; `output` is its checked value when the call gave a schema as `output`. */
   | { type: 'finish'; text: string; output?: unknown }
   | { type: 'error'; error: Error };
 
@@ -342,6 +358,7 @@ const KEPT_ELSEWHERE = /^(?:output|model|fetch|stream|approval|maxBudget|onBudge
 let typedOutput: typeof import('./loop/typed-output') | undefined;
 let instructionFiles: typeof import('./project-instructions') | undefined;
 let attachedTools: typeof import('./features/attached-tools') | undefined;
+let durableRuns: typeof import('./loop/durable') | undefined;
 
 /** Tells functions of one name apart. */
 const functionIds = new WeakMap<Function, number>();
@@ -494,6 +511,7 @@ export class Agent {
   private maxIterations: number;
   private maxExecutionTime?: number;
   private maxToolCallsPerTurn: number;
+  private outputContinuation: boolean | number;
   /** Counts every model call's usage; capped by `maxBudget`/`onBudgetExceeded`. */
   private _budget!: AgentBudget;
   /**
@@ -501,6 +519,14 @@ export class Agent {
    * `Agent.last_stop_reason`). `null` until the agent has run at least once.
    */
   public lastStopReason: StopReason | null = null;
+  /** Id of the latest run in the journal, with `durable` (Python `last_durable_run_id`). */
+  public declare lastDurableRunId?: string;
+  /** Each step of a run is written down before it is acted on. */
+  readonly durable: boolean;
+  /** The file of `durable`. */
+  readonly journalPath?: string;
+  /** Whether a run waits for an approval, or ends and goes on later. */
+  readonly onApproval: 'wait' | 'suspend';
   /**
    * Text the agent last produced, for {@link Agent.getResult}. `null` until the
    * agent has completed a turn; set by {@link Agent.runTurn}, which every
@@ -754,6 +780,7 @@ export class Agent {
     this.maxIterations = config.maxIterations ?? 20;
     this.maxExecutionTime = resolveTimeLimit(config.maxExecutionTime);
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
+    this.outputContinuation = config.outputContinuation ?? true;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
     // JavaScript may pass a number, and 0 is one.
@@ -770,6 +797,9 @@ export class Agent {
     this.cacheTTL = config.cacheTTL ?? 3600;
     this.telemetryEnabled = config.telemetry;
     this.signal = config.signal;
+    this.durable = config.durable ?? false;
+    this.journalPath = config.journalPath;
+    this.onApproval = config.onApproval ?? 'wait';
 
     // Python-parity options with a non-null Python default.
     this.planning = config.planning ?? false;
@@ -818,9 +848,11 @@ export class Agent {
     // Register directly provided tool functions if any
     if (config.toolFunctions) {
       for (const [name, func] of Object.entries(config.toolFunctions)) {
-        const undescribed = this.hasToolDefinition(name) ? undefined : namedFunctionTool(name, func);
-        this.registerToolFunction(name, undescribed?.run ?? func);
-        if (undescribed) (this.tools ??= []).push(undescribed.definition);
+        const described = this.tools?.find((tool) => tool.type === 'function' && tool.function?.name === name);
+        // Next to a flat definition, a function that takes the values themselves got them too.
+        const named = !described || wasFlat(described) ? namedFunctionTool(name, func) : undefined;
+        this.registerToolFunction(name, named?.run ?? func);
+        if (named && !described) (this.tools ??= []).push(named.definition);
       }
     }
     for (const tool of pluginTools) {
@@ -922,6 +954,8 @@ export class Agent {
       // Each turn reads the finish reason of its own calls (`lastStopReason`).
       onFinish: () => {},
       onUsage: (usage) => budget.add(modelId, usage),
+      beforeRequest: ensureSharedBudget,
+      onUncounted: noteUncounted,
       warnUncounted: budget.capped,
     });
     // Usage arrives through onUsage; the proxy only refuses and settles.
@@ -935,7 +969,7 @@ export class Agent {
 
   /** Count a provider's calls, and cap them by `maxBudget` when set. */
   private meteredProvider(provider: LLMProvider, model: string): LLMProvider {
-    const metered = this._budget.meter(provider, parseModelString(model).modelId);
+    const metered = this._budget.meter(provider, billedName(model));
     return withModelSettings(metered, () => this.modelSettings());
   }
 
@@ -1019,6 +1053,13 @@ export class Agent {
         if (config[name] !== undefined && config[name] !== false) hasNoEffect('Agent', name, 'The `runtime` runs the whole turn.');
       }
     }
+    if (this._managedBackend) {
+      const { maxTokens, fallbackModels } = this._llmConfig ?? {};
+      const given = { reflection: config.reflection, maxBudget: config.maxBudget, maxTokens, fallbackModels: fallbackModels?.length || undefined };
+      for (const [name, value] of Object.entries(given)) {
+        if (value !== undefined && value !== false) hasNoEffect('Agent', name, 'The `backend` runs the whole turn.');
+      }
+    }
     this._reflectionConfig = resolveReflection(config.reflection);
     this._templates = resolveTemplates(config.templates);
     this._toolSearchConfig = resolveToolSearch(config.toolSearch);
@@ -1028,6 +1069,7 @@ export class Agent {
     // Autonomy decides which tool calls need a human, so it shapes the
     // approval gate (Python bridges `full_auto` to an auto-approve backend).
     this._autonomyConfig = resolveAutonomy(config.autonomy);
+    if (this.durable || this.onApproval !== 'wait') this.checkDurable();
     if (this._autonomyConfig?.enabled) {
       if (!this.approvalManager) {
         // `full_auto` never prompts, so it needs no handler; the other levels
@@ -1115,9 +1157,11 @@ export class Agent {
       // Both forms go through defaultHandoffToolName so a bare Agent and an
       // explicit Handoff for the same target cannot disagree about the name
       // the model sees.
-      const h = entry instanceof Handoff
-        ? entry
-        : new Handoff({ agent: entry as any });
+      const given = isHandoff(entry);
+      if (!given && typeof entry?.chat !== 'function') {
+        throw new TypeError(`handoffs[${handoffs.indexOf(entry)}] is no Agent and no handoff(). Give the agent itself, or handoff({ agent }).`);
+      }
+      const h = given ? entry : new Handoff({ agent: entry as any });
       this.handoffs.push(h);
       const def = h.getToolDefinition();
       const transfer = async (args: Record<string, unknown>) => this.executeHandoff(h, args);
@@ -1168,9 +1212,9 @@ export class Agent {
     // The texts go to the server this agent talks to, not to another one that the environment has a key for.
     this._knowledgeInput = resolveKnowledgeInput(knowledge, {
       embeddings: (own) => this.embeddingSettings(own),
-      ask: async (prompt, model) => {
+      ask: async (prompt, model, signal) => {
         await this.ensureAuthCredentials();
-        return this.completeOnce([{ role: 'user', content: prompt }], { model });
+        return this.completeOnce([{ role: 'user', content: prompt }], { model, signal });
       },
     });
   }
@@ -1193,7 +1237,7 @@ export class Agent {
         let judge: Promise<LLMGuardrail> | undefined;
         const name = `llm_guardrail_${i + 1}`;
         const ask = (prompt: string, options?: { signal?: AbortSignal }) => this.completeOnce([{ role: 'user', content: prompt }], options);
-        this.guardrails.push(new Guardrail({ name, onFail, check: async (content, context) => {
+        this.guardrails.push(new Guardrail({ name, description: entry, onFail, check: async (content, context) => {
           judge ??= import('../guardrails/llm-guardrail').then((m) => new m.LLMGuardrail({ name, criteria: entry, complete: ask }));
           return (await judge).run(content, context);
         } }));
@@ -1282,8 +1326,14 @@ export class Agent {
     await this._authPromise;
   }
 
+  /** Whether tools of `web` or `toolsets` wait to be attached, or were. */
+  private get hasConfiguredTools(): boolean {
+    return this._toolsLoading !== undefined || this._webInput !== undefined || this._toolsetToolNames.length > 0;
+  }
+
   /** Attach the `web` and `toolsets` tools once. A turn that starts meanwhile waits for them. */
-  private loadConfiguredTools(): Promise<void> {
+  private loadConfiguredTools(): Promise<void> | undefined {
+    if (!this.hasConfiguredTools) return undefined;
     return (this._toolsLoading ??= this.ensureToolsetTools().catch((error) => {
       this._toolsLoading = undefined;
       throw error;
@@ -1292,7 +1342,6 @@ export class Agent {
 
   private async ensureToolsetTools(): Promise<void> {
     const web = this._webInput;
-    if (web === undefined && this._toolsetToolNames.length === 0) return;
     attachedTools ??= await import('./features/attached-tools');
     // Each is tried once: what fails now would fail again on every turn.
     this._webInput = undefined;
@@ -1329,7 +1378,7 @@ export class Agent {
   private async draftPlan(prompt: string, signal?: AbortSignal, options?: AgentChatOptions): Promise<Plan> {
     this._budget.ensureAvailable();
     const { draftPlan } = await import('./features/draft-plan');
-    return (this.lastPlan = await draftPlan(this, prompt, signal, runMarkOf(options)?.silent ? 'never' : this.outputOf(options).print));
+    return (this.lastPlan = await draftPlan(this, prompt, signal, runMarkOf(options)?.silent ? 'never' : this.outputOf(options).print, options));
   }
 
   /** The ContextManager attached via `context`, if any. */
@@ -1547,6 +1596,7 @@ export class Agent {
   /** The way to this agent's own model, looked up for each request: a tool may add a hook or switch the model. */
   private portToOwnModel(): ModelPort {
     return {
+      schemaWithTools: () => !this._useAISDKBackend && this.llmService.isOpenAI,
       ask: async (request) => (this._useAISDKBackend
         ? providerPort(await this.getBackend(), { checksSchemas: this._backendSource === 'ai-sdk' })
         : servicePort(this.llmService, this.outputSchemaName)).ask(request),
@@ -1571,9 +1621,10 @@ export class Agent {
   }
 
   /**
-   * Initialize DB session - restore history on first chat (lazy)
+   * Initialize DB session - restore history on first chat (lazy). Most agents have none, and nothing to wait for.
    */
-  private initDbSession(): Promise<void> {
+  private initDbSession(): Promise<void> | undefined {
+    if (!this._dbRestore && (this.dbInitialized || !(this.dbAdapter ? this.autoRestore : this._sessionFiles))) return undefined;
     return (this._dbRestore ??= this.restoreDbSession().then(() => {
       if (this._savedUnrestored) this._dbRestore = undefined;
     }));
@@ -1729,6 +1780,24 @@ export class Agent {
     });
   }
   
+  /** Who is asked before a tool runs: the agent's own `approval`, or the chat bot whose turn it is. A bot looks whether an agent has this. */
+  private get toolGate(): ApprovalManager | undefined {
+    return this.approvalManager ?? turnApproval()?.gate;
+  }
+
+  /** Whether this agent can write down its runs, or an error that says why not. With `resume` or `'suspend'`, also go on with one. */
+  private checkDurable(resume = false): void {
+    const suspends = this.onApproval === 'suspend';
+    if (!suspends && this.onApproval !== 'wait') throw new TypeError(`onApproval is 'wait' or 'suspend', not ${JSON.stringify(this.onApproval)}.`);
+    if (suspends && !this.durable) throw new TypeError("onApproval: 'suspend' needs durable: true, to go on with the run later.");
+    if (suspends && this.journalPath === ':memory:') throw new TypeError("onApproval: 'suspend' does not work with journalPath ':memory:', which ends with the program.");
+    if ((resume || suspends) && (this.planning || (this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative'))) {
+      throw new TypeError(`${suspends ? "onApproval: 'suspend'" : 'resumeRunId'} does not work with planning or autonomy in mode 'iterative', the one of 'full_auto'.`);
+    }
+    if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
+    if (this._managedBackend || this._runtime) throw new TypeError('durable does not work with backend, runOn or runtime, which run the tools themselves.');
+  }
+
   /** What running this agent's tools needs of it (loop/tool-calls.ts). */
   private hostOfToolCalls(): ToolHost {
     return {
@@ -1737,7 +1806,8 @@ export class Agent {
       register: (name, run) => this.registerToolFunction(name, run),
       handOff: (handoff, args, turn, signal) => this.executeHandoff(handoff, args, turn, signal),
       maxCalls: this.maxToolCallsPerTurn,
-      approval: this.approvalManager,
+      approval: this.toolGate,
+      suspends: this.onApproval === 'suspend',
       autonomyLevel: this._autonomyConfig?.enabled ? this._autonomyConfig.level : undefined,
       config: this._toolConfig,
       place: this._toolPlace,
@@ -1828,7 +1898,7 @@ export class Agent {
       return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, own));
     };
     // The events of a cached run are gone, and a task or a handoff is not part of this conversation.
-    const answer = !this.cache || onEvent || runScopeOf(options)
+    const answer = !this.cache || onEvent || runScopeOf(options) || options?.resumeRunId !== undefined
       ? await run()
       : await this.fromCache(this.cacheKeyFor(task, previousResult, turnOptions), run, task, turnOptions, onToken);
     return typed ? typed.read(answer) : answer;
@@ -1863,6 +1933,21 @@ export class Agent {
     return this.start(prompt, withRunMark({ ...options, stream: options?.stream ?? false }, { silent }) as AgentStreamOptions);
   }
 
+  /**
+   * Answer a question of a run that ended with `'suspended'`, see `onApproval`. It is only written down, here or in
+   * another process: the tool runs when `start(task, { resumeRunId: runId })` goes on with the run. The first answer
+   * counts; another one, or one for a run that has ended, throws an error with the code `APPROVAL_NOT_OPEN`.
+   *
+   * @param id - the `id` of one of the `pendingApprovals`
+   * @example
+   * await agent.resolveApproval(runId, id, { approved: false, reason: 'Too expensive. Look for another one.' });
+   */
+  async resolveApproval(runId: string, id: string, answer: ApprovalResolution): Promise<void> {
+    if (!isOnNode()) throw new Error('resolveApproval() needs Node.js: it writes a file.');
+    const { resolveApproval } = await loadNodeOnly<typeof import('./loop/suspend')>('agent/loop/suspend');
+    return resolveApproval(this.journalPath, runId, id, answer);
+  }
+
   /** `run`, and what it did and how it ended in place of its answer or its error. */
   private async runForOutcome<T>(options: { returnOutcome?: boolean; errorsAsNull?: boolean }, run: (options: any) => Promise<T>): Promise<EndedRun<T>> {
     const { returnOutcome: _, errorsAsNull: _null, ...own } = options;
@@ -1879,6 +1964,7 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
+    if (options?.resumeRunId !== undefined || this.onApproval === 'suspend') this.checkDurable(true);
     const iterative = this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative';
     if (!(iterative || this.planning) || runScopeOf(options) || runStepOf(options) || this._managedBackend || this._runtime) {
       return this.runRecorded(prompt, previousResult, onToken, signal, onEvent, options);
@@ -1908,7 +1994,7 @@ export class Agent {
       if (own?.aborted) notes.stopReason = ranOutOfTime(own.reason) ? 'timeout' : 'cancelled';
       // The model call itself was fine, or never made: a guardrail, rule, hook or reflection ended the run.
       else notes.stopReason = !stopped || stopped === 'completed' ? 'error' : stopped;
-      throw error;
+      throw nameAgent(error, this.ids());
     } finally {
       this.lastStopReason = notes.stopReason!;
     }
@@ -1956,11 +2042,12 @@ export class Agent {
 
   /** This agent as a run of several turns sees it. */
   private runHost(options?: AgentChatOptions, onToken?: (token: string) => void, onEvent?: (event: AgentEvent) => void): RunHost {
+    const run = {};
     return {
       name: this.name,
       instructions: this.instructions,
       signal: this.signal,
-      turn: (prompt, step, signal) => this.runRecorded(prompt, undefined, onToken, signal, onEvent, withRunStep(options, step)),
+      turn: (prompt, step, signal) => this.runRecorded(prompt, undefined, onToken, signal, onEvent, withRunStep(options, Object.assign(step, { run }))),
       ask: (prompt, asked) => this.completeOnce([{ role: 'user', content: prompt }], asked),
       usage: () => this.costSummary,
       forget: () => this.clearHistory(false),
@@ -2004,7 +2091,8 @@ export class Agent {
    *
    * A run that ends in another way (limit of turns, time, money, a loop, an
    * error) resolves with `success: false` and a `completionReason`. A cancelled
-   * one rejects; `lastAutonomyResult` then says how far it got.
+   * one rejects; `lastAutonomyResult` then says how far it got. So does one that
+   * waits for a person, with `onApproval: 'suspend'`.
    *
    * @example
    * const agent = new Agent({ instructions: 'You fix bugs', tools, autonomy: 'full_auto' });
@@ -2071,7 +2159,7 @@ export class Agent {
    * A run marked with a `RunScope` (a team task, a handoff) is not part of this
    * agent's conversation and leaves no trace in it.
    */
-  private async runRecorded(
+  private runRecorded(
     prompt: string,
     previousResult: string | undefined,
     onToken: ((token: string) => void) | undefined,
@@ -2080,8 +2168,18 @@ export class Agent {
     options?: AgentChatOptions,
   ): Promise<string> {
     [prompt, options] = readPromptParts(prompt, options);
-    return runWithHooks(this, prompt, signal ?? this.signal, (asked) =>
-      this.runAndRecord(asked, previousResult, onToken, signal, onEvent, options));
+    const run = (own = options) => runWithHooks(this, prompt, signal ?? this.signal, (asked) =>
+      this.runAndRecord(asked, previousResult, onToken, signal, onEvent, own));
+    if (options?.resumeRunId !== undefined) this.checkDurable(true);
+    else if (!this.durable) return run();
+    return this.runInJournal(previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run, signal ?? this.signal);
+  }
+
+  private async runInJournal(
+    prompt: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>, signal: AbortSignal | undefined,
+  ): Promise<string> {
+    durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
+    return durableRuns.runDurably(this, prompt, options, run, signal);
   }
 
   private async runAndRecord(
@@ -2094,14 +2192,25 @@ export class Agent {
   ): Promise<string> {
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
-    await this.initDbSession();
+    const restoring = this.initDbSession();
+    if (restoring) await restoring;
     const askedAt = Date.now();
+    const { durable, log } = runMarkOf(options) ?? {};
 
     // runTurn() replays this.messages AND appends the prompt itself, so the
     // user message goes into history only AFTER the call — pushing it first
     // sent every prompt to the model twice.
     const toolRounds: any[] = scope?.toolRounds ?? runStepOf(options)?.toolRounds ?? [];
-    const saved = runStepOf(options)?.saved?.() ?? (this.dbAdapter && this.autoPersist ? await this.startRecordedRun(this.dbAdapter) : undefined);
+    const saved = runStepOf(options)?.saved?.() ?? (this.dbAdapter && this.autoPersist ? await this.startRecordedRun(this.dbAdapter, durable) : undefined);
+    const before = durable?.resumed && saved && !scope ? await durable.savedAnswer(this.dbAdapter!, this.sessionId) : undefined;
+    if (before !== undefined) {
+      // Cut off between its last row and its end: the turn is in the history, and only the run was open.
+      await saved!.keep([], 0, 0);
+      log?.turns.push({ prompt, answer: before, stopReason: 'completed', calls: [], cached: true });
+      this.lastStopReason = 'completed';
+      if (before) onToken?.(before);
+      return (this._lastResult = before);
+    }
     let response: string;
     try {
       response = await this.runTurn(prompt, previousResult, onToken, signal, saved ? saved.watch(onEvent) : onEvent, options, toolRounds);
@@ -2118,17 +2227,17 @@ export class Agent {
       // rows share a time: not every store keeps such rows in the order they came.
       const questionAt = Math.max(askedAt, this._lastSavedAt + 1);
       const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length + 1));
-      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored);
+      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored, durable && ((at) => durable.rowId(at === kept.length - 1 ? 'answer' : at)));
     }
     return response;
   }
 
   /** The next turn is saved under an id of its own, unless the agent was given a `runId`. */
-  private async startRecordedRun(db: DbAdapter) {
-    if (this._ownRunId && this._runRecorded) this.runId = randomUUID();
+  private async startRecordedRun(db: DbAdapter, durable?: DurableRun) {
+    if (this._ownRunId && (durable || this._runRecorded)) this.runId = durable?.runId ?? randomUUID();
     this._runRecorded = true;
     const run = {
-      agent: this, id: this.runId, given: !this._ownRunId, sessionId: this.sessionId, agentName: this.name, model: this.llm,
+      agent: this, id: this.runId, given: !this._ownRunId || durable?.resumed, sessionId: this.sessionId, agentName: this.name, model: this.llm,
       usage: () => this._budget.summary(),
     };
     return (await import('./loop/saved-turn')).openSavedTurn(db, run);
@@ -2179,12 +2288,14 @@ export class Agent {
       // What a tool or a hook that did not look at the signal still does after a cancelled turn is not told.
       onEvent = (event) => { if (!over) next(event); };
     }
-    return this.runAndNoteEnd(signal, notes, async (own, bounded) => {
+    const answering = this.runAndNoteEnd(signal, notes, async (own, bounded) => {
       const output = this.outputOf(options);
       const printer = !onToken && output.print ? answerPrinter() : undefined;
-      const run = (events = onEvent) => tracedTurn(this, prompt, events, own, (sink) =>
-        bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)),
-      ).finally(() => printer?.end());
+      const run = (events = onEvent) => {
+        const traced = tracedTurn(this, prompt, events, own, (sink) =>
+          bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)));
+        return printer ? traced.finally(() => printer.end()) : traced;
+      };
       const agent = { name: this.name, model: this.llm, budget: this._budget, meter: log?.meter };
       // Who takes the tokens prints the answer.
       const answer = await Logger.duringRun(onToken ? Logger.withoutAnswers(output.logs) : output.logs, () =>
@@ -2192,7 +2303,8 @@ export class Agent {
       // The one place that sets it, so that `getResult()` is right for every entry
       // point. A turn that throws leaves the previous answer in place.
       return (this._lastResult = notes.answer = answer);
-    }).finally(() => { over = true; });
+    });
+    return onEvent ? answering.finally(() => { over = true; }) : answering;
   }
 
   /** What this turn prints. */
@@ -2225,7 +2337,7 @@ export class Agent {
       // Said here, not on the agent, where another run may write at the same time.
       notes.stopReason = 'completed';
       const { turnOnBackend, turnOnRuntime } = await import('./loop/delegated-turn');
-      const turn = { prompt, previousResult, onToken, onEvent, signal, options };
+      const turn = { prompt, previousResult, onToken, onEvent, signal, options, notes };
       return this._managedBackend ? turnOnBackend(this, this._managedBackend, turn) : turnOnRuntime(this, this._runtime!, turn);
     }
     const turn = notes.turn = await this.prepareTurn(prompt, previousResult, options, signal);
@@ -2236,6 +2348,8 @@ export class Agent {
       printer.end();
     });
     if (signal?.aborted) throw cancelledOr(undefined, signal);
+    const durable = runMarkOf(options)?.durable;
+    if (durable) turn.durable = await durable.begin(signal);
     // Token sink: when a caller (e.g. stream()) supplies onToken, tokens go
     // there instead of the terminal; `output` and `verbose` say what else is printed.
     const sink = onToken ?? printer?.write;
@@ -2260,18 +2374,20 @@ export class Agent {
     // rather than the caller restarting the task. Bounded by
     // maxGuardrailRetries (3 with guardrails, as in Python; 0 without).
     for (let attempt = 0; ; attempt++) {
+      turn.restMissing = undefined;
       const response = await ask();
       let reflected = response;
       const step = runStepOf(options);
-      if (step) step.said = `${turn.transcript.answer}\n${response}`;
+      // An answer to a schema keeps nothing but the JSON. Any other says itself what it says.
+      if (step) step.said = turn.answerSchema && `${turn.transcript.answer}\n${response}`;
       try {
         const fitted = turn.answerSchema && !turn.answerFits ? await this.fitAnswer(turn, response) : response;
-        reflected = await this.applyReflection(turn, fitted, signal);
+        reflected = this._reflectionConfig ? await this.applyReflection(turn, fitted, signal) : fitted;
         // Reflection rewrites as free text. What no longer fits the schema is not an improvement.
         const said = reflected;
         if (turn.answerSchema && reflected !== fitted) reflected = await this.fitAnswer(turn, reflected).catch(() => fitted);
+        if (step?.said && turn.rewritten) step.said = said;
         if (reflected !== fitted) {
-          if (step) step.said = said;
           printer?.end();
           if (onEvent && turn.transcript.withdrawAnswer()) {
             onEvent({ type: 'retry', reason: turn.reflections[0]?.reflection ?? '', text: turn.transcript.shownText });
@@ -2322,7 +2438,7 @@ export class Agent {
   /** The call that condenses old turns. It is not begun when the budget has no room for it and the turn itself. */
   private askForSummary(content: string, turnMessages: any[], signal?: AbortSignal): Promise<string> {
     const messages = [{ role: 'user', content }];
-    this._budget.ensureAffordable(parseModelString(this.llm).modelId, [...messages, ...turnMessages], this.defaultMaxTokens);
+    this._budget.ensureAffordable(billedName(this.llm), [...messages, ...turnMessages], this.defaultMaxTokens);
     return this.completeOnce(messages, { signal });
   }
 
@@ -2339,9 +2455,9 @@ export class Agent {
   }
 
   /** The schema that the model is given for the answer of a call, and the one that the answer is checked against. */
-  private schemasOf(opts: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema'> {
+  private schemasOf(opts: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema' | 'watchObject'> {
     const typed = typedOutputOf(opts);
-    if (typed) return { outputSchema: typed.json, answerSchema: typed };
+    if (typed) return { outputSchema: typed.json, answerSchema: typed, watchObject: typed.watchObject };
     const outputSchema = opts.outputJson ?? (opts.outputPydantic ? toJsonSchema(opts.outputPydantic) : undefined) ?? this.outputSchema;
     // A zod schema that converted for `outputPydantic` still checks the answer itself.
     const answerSchema = !opts.outputJson && opts.outputPydantic && outputSchema && outputSchema !== this.outputSchema
@@ -2350,13 +2466,17 @@ export class Agent {
     return { outputSchema, answerSchema };
   }
 
-  /** Load what the agent was given and every turn needs. Most have none of it. */
-  private async loadWhatTurnsNeed(): Promise<ProjectInstructions | null | undefined> {
+  /** Load what the agent was given and every turn needs. */
+  private async loadWhatTurnsNeed(): Promise<void> {
     if (this.auth !== undefined) await this.ensureAuthCredentials();
     if (this._projectInstructions === undefined) await this.ensureProjectInstructions();
     if (this._skillsInput !== undefined) await this.ensureSkills();
     await this.loadConfiguredTools();
-    return this._projectInstructions;
+  }
+
+  /** Whether there is nothing to load, as with most agents after their first turn. */
+  private get hasWhatTurnsNeed(): boolean {
+    return this.auth === undefined && this._projectInstructions !== undefined && this._skillsInput === undefined && !this.hasConfiguredTools;
   }
 
   /** Everything that comes before the first model call: see `loop/prepare.ts`. */
@@ -2371,7 +2491,8 @@ export class Agent {
       doomLoop: this._doomLoop,
       sendsSeed: this._useAISDKBackend || this._fetchWrapped,
       begin: (task) => { this._taskContext = task; },
-      ready: () => this.loadWhatTurnsNeed(),
+      ready: () => (this.hasWhatTurnsNeed ? undefined : this.loadWhatTurnsNeed()),
+      projectInstructions: () => this._projectInstructions,
       draftPlan: this.planning ? (asked, own) => this.draftPlan(asked, own, options) : undefined,
       defaults: () => ({
         temperature: this.defaultTemperature, streaming: this.streamEnabled, tools: this.tools, functions: this.toolFunctions, history: this.messages,
@@ -2428,7 +2549,7 @@ export class Agent {
     signal: AbortSignal | undefined,
     onEvent: ((event: AgentEvent) => void) | undefined,
   ): Promise<string> {
-    await Logger.debug(`Agent ${this.name} starting with prompt: ${turn.prompt}`);
+    if (Logger.debugging) await Logger.debug(`Agent ${this.name} starting with prompt: ${turn.prompt}`);
     const { transcript, tools } = turn;
     const history = turn.scope?.history ?? this.messages;
     try {
@@ -2441,13 +2562,14 @@ export class Agent {
         ...replayedMessages(history, transcript.sentFrom),
         { role: 'user', content: turn.promptContent },
       ];
-      const roundsDone = transcript.begin(messages);
+      const roundsDone = transcript.begin(messages) || (turn.durable?.restore(messages, turn.replies) ?? 0);
       const fitContext = () => {
         this._window?.fit(transcript, this.contextManager, tools);
         return this._window?.summarize(transcript, this.contextManager, (content) => this.askForSummary(content, messages, signal), signal);
       };
-      await fitContext();
-      if (!roundsDone) this._budget.ensureAffordable(parseModelString(this.llm).modelId, messages, this.defaultMaxTokens);
+      const fitting = fitContext();
+      if (fitting) await fitting;
+      if (!roundsDone) this._budget.ensureAffordable(billedName(this.llm), messages, this.defaultMaxTokens);
 
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
@@ -2457,15 +2579,22 @@ export class Agent {
         tools,
         toolChoice: turn.toolChoice,
         schema: turn.outputSchema,
+        ownWords: turn.ownWords,
         temperature: turn.temperature,
         signal,
         onToken: turn.streaming ? onToken : undefined,
+        watchObject: turn.streaming ? turn.watchObject : undefined,
         roundsDone,
         maxRounds: this.maxIterations,
         repeats: turn.repeats,
         replies: turn.replies,
-        runTools: (calls) => this.processToolCalls(calls, signal, onEvent, turn),
+        unanswered: turn.durable?.takeUnanswered(),
+        runTools: (calls) => {
+          const run = () => this.processToolCalls(calls, signal, onEvent, turn);
+          return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
+        },
         afterRound: fitContext,
+        rest: async (...cut) => (await import('./loop/continuation')).withRest(this, turn, ...cut),
       });
       turn.answerFits = end.fits;
       turn.answerDecoded = end.decoded;
@@ -2485,7 +2614,10 @@ export class Agent {
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.
       // `runTurn` says how a stopped run ended: this may be what it left behind.
-      if (!signal?.aborted) this.lastStopReason = turn.stopReason ??= 'error';
+      if (!signal?.aborted) {
+        this.lastStopReason = turn.stopReason ??= isSuspended(error) ? 'suspended'
+          : (error as { code?: unknown } | undefined)?.code === 'REFUSED' ? 'content_filtered' : 'error';
+      }
       const { providerId: provider, modelId: model } = parseModelString(this.llm);
       if ((error as { modelName?: string } | undefined)?.modelName === 'unknown') nameModel(error, { provider, model });
       await logErrorOnce('Error in agent execution', error, signal);
@@ -2529,7 +2661,7 @@ export class Agent {
     const opts = given as AgentStreamOptions | undefined;
     let sawDelta = false;
     const structured = this.answersInSchema(opts);
-    const events = this.streamEvents(prompt, opts);
+    const events = this.streamEvents(prompt, givesSchema(opts) ? withRunMark(opts, { whole: true }) : opts);
     for await (const event of !structured && this.answersMayChange(opts) ? settledEvents(events) : events) {
       if (event.type === 'text') {
         if (structured) continue;
@@ -2576,8 +2708,19 @@ export class Agent {
    * ```
    */
   streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent>;
-  /** With a schema as `output`, the `finish` event also has the checked value, as `event.output`. */
-  streamEvents<TSchema extends Schema>(prompt: string, opts: AgentAnswerOptions<TSchema>): AsyncIterable<AgentAnswerEvent<Infer<TSchema>>>;
+  /**
+   * With a schema as `output`, the `finish` event also has the checked value, as `event.output`. Before
+   * it, `partial` events have what is written so far, as `event.partial`: nothing of that is checked.
+   *
+   * @example
+   * ```typescript
+   * for await (const event of agent.streamEvents('Plan a day in Paris', { output: Plan })) {
+   *   if (event.type === 'partial') show(event.partial.stops ?? []);  // still growing, not checked
+   *   if (event.type === 'finish') save(event.output);                // checked against the schema
+   * }
+   * ```
+   */
+  streamEvents<TSchema extends Schema>(prompt: string, opts: AgentAnswerOptions<TSchema>): AsyncIterable<AgentAnswerEvent<Infer<TSchema>, InputOf<TSchema>>>;
   streamEvents<TAnswer = unknown, TJson extends JsonSchema = JsonSchema>(prompt: string, opts: AgentAnswerOptions<TJson>): AsyncIterable<AgentAnswerEvent<Written<TAnswer>>>;
   streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent>;
   async *streamEvents(prompt: string, given?: AgentStreamOptions | AgentAnswerOptions<unknown>): AsyncIterable<AgentEvent> {
@@ -2613,8 +2756,18 @@ export class Agent {
       wake();
     };
 
+    // Of several that nobody has read yet, the last says it all: a slow reader gets fewer, not more to do.
+    const onPartial = (partial: unknown) => {
+      if (controller.signal.aborted) return;
+      if (queue[queue.length - 1]?.type === 'partial') queue.pop();
+      onEvent({ type: 'partial', partial });
+    };
+
     const run = this.savingFiles(async (): Promise<{ text: string; output?: unknown }> => {
-      if (givesSchema(opts)) opts = await readOutputSchema(opts!, this._templates);
+      if (givesSchema(opts)) {
+        opts = await readOutputSchema(opts!, this._templates);
+        if (!runMarkOf(opts)?.whole) (opts.output as unknown as TypedOutput).onPartial = onPartial;
+      }
       const text = await this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts);
       const typed = typedOutputOf(opts);
       return typed ? { text, output: await typed.read(text) } : { text };
@@ -2777,16 +2930,23 @@ export class Agent {
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
     // Lazy init: restore history on first chat (like Python SDK)
-    await this.initDbSession();
-    
+    const restoring = this.initDbSession();
+    if (restoring) await restoring;
+
     // Check cache first. previousResult is part of the key: it is substituted
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
-    const run = async (own = options) => {
-      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
-    };
-    if (!this.cache) return run();
+    const run = (own = options) => this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
+    if (!this.cache || options?.resumeRunId !== undefined) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run, prompt, options);
+  }
+
+  /** Whether a cached answer fits the schema that holds for this call, if there is one. */
+  private async fitsSchema(answer: string, options: AgentChatOptions = {}): Promise<boolean> {
+    const { answerSchema } = this.schemasOf(options);
+    if (!answerSchema) return true;
+    typedOutput ??= await import('./loop/typed-output');
+    return new typedOutput.TypedOutput(answerSchema, this._templates).accepts(answer);
   }
 
   /** The cached answer, or the one of `run`, which is then cached. */
@@ -2796,19 +2956,24 @@ export class Agent {
     if (key === undefined) return run();
     const typed = typedOutputOf(options);
     const { response: cached, stopReason = 'completed' } = this.getCachedResponse(key) ?? {};
-    if (cached && (!typed || await typed.accepts(cached))) {
+    // Two schemas with one JSON form share a key, and may still check different things.
+    if (cached && await (typed ? typed.accepts(cached) : this.fitsSchema(cached, options))) {
       // A served cache hit is still what the agent produced this turn, so
       // getResult() must reflect it -- runTurn (which records _lastResult) is
       // skipped on this path, so record it here.
       onToken?.(cached);
       this.lastStopReason = stopReason;
+      // Nothing was done, so there is no run in the journal either.
+      if (this.durable) this.lastDurableRunId = undefined;
       runMarkOf(options)?.log?.turns.push({ prompt, answer: cached, stopReason, calls: [], cached: true });
       return (this._lastResult = cached);
     }
     // Not `lastStopReason`: another run of this agent may end meanwhile.
     const { turns = [] } = runMarkOf(options) ?? {};
     const response = await run(withRunMark(options, { turns }));
-    this.cacheResponse(key, response, turns[turns.length - 1]?.stopReason);
+    const last = turns[turns.length - 1];
+    // The next try may get the rest.
+    if (!last?.turn?.restMissing) this.cacheResponse(key, response, last?.stopReason);
     return response;
   }
 
@@ -3156,8 +3321,11 @@ export class Agent {
   }
 
   /** A run between the two states of the files that {@link undo} compares. */
-  private async savingFiles<T>(run: () => Promise<T>): Promise<T> {
-    if (!this._autonomyConfig?.snapshot) return run();
+  private savingFiles<T>(run: () => Promise<T>): Promise<T> {
+    return this._autonomyConfig?.snapshot ? this.betweenSnapshots(run) : run();
+  }
+
+  private async betweenSnapshots<T>(run: () => Promise<T>): Promise<T> {
     const failed = (error: any) => void Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`);
     const files = await this.fileHistory().catch(failed);
     const saved = await files?.begin().catch(failed);

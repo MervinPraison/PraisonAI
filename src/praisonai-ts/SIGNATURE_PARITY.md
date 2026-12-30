@@ -23,12 +23,12 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 | Surface | Params | Exact | camelCase | Alias | Flattened | Missing | Mismatches | Waived | TS-only / TS total |
 |---|---|---|---|---|---|---|---|---|---|
-| `Agent.__init__` | 42 | 30 | 8 | 2 | 2 | 0 | 7 | 7 | 19 / 65 |
-| `AgentTeam.__init__` | 24 | 20 | 4 | 0 | 0 | 0 | 1 | 1 | 3 / 27 |
-| `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 8 | 8 | 2 / 65 |
-| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 22 / 23 |
-| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 4 / 21 |
-| `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 4 / 7 |
+| `Agent.__init__` | 42 | 30 | 8 | 2 | 2 | 0 | 7 | 7 | 20 / 69 |
+| `AgentTeam.__init__` | 24 | 20 | 4 | 0 | 0 | 0 | 1 | 1 | 5 / 29 |
+| `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 7 | 7 | 2 / 65 |
+| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 23 / 24 |
+| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 5 / 22 |
+| `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 5 / 8 |
 | `Handoff.__init__` | 7 | 2 | 2 | 3 | 0 | 0 | 2 | 2 | 14 / 22 |
 | `LLM.__init__` | 26 | 8 | 16 | 1 | 0 | 1 | 1 | 2 | 3 / 28 |
 | `Session.__init__` | 7 | 1 | 6 | 0 | 0 | 0 | 1 | 1 | 5 / 12 |
@@ -40,15 +40,15 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 29 | 30 | 103 / 336 |
+| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 28 | 29 | 109 / 345 |
 
 ## Surfaces
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:683`
-- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:682`)
-- Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 19 TS-only of 65
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:700`
+- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:708`)
+- Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 20 TS-only of 69
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -75,7 +75,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `context` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']]` | exact | `context` | undefined | `boolean \| 'sliding_window' \| 'truncate' \| 'summarize' \| (string & {}) \| ContextManagerConfig \| ContextManager` | ok |
 | `autonomy` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'AutonomyConfig']]` | exact | `autonomy` | undefined | `boolean \| 'suggest' \| 'auto_edit' \| 'full_auto' \| (string & {}) \| Record<string, unknown>` | ok |
 | `output` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'OutputConfig']]` | exact | `output` | undefined | `boolean \| OutputName \| (string & {}) \| OutputConfig` | ok |
-| `execution` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]` | flattened | `maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded` | maxIterations=20, maxToolCallsPerTurn=10, maxBudget=undefined, onBudgetExceeded="stop" |  | ok |
+| `execution` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]` | flattened | `maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded, outputContinuation, durable, journalPath` | maxIterations=20, maxToolCallsPerTurn=10, maxBudget=undefined, onBudgetExceeded="stop", outputContinuation=true, durable=false, journalPath=undefined |  | ok |
 | `templates` | keyword | null | `Optional[Union[Dict[str, Any], 'TemplateConfig']]` | exact | `templates` | undefined | `Record<string, unknown>` | ok |
 | `caching` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'CachingConfig']]` | flattened | `cache, cacheTTL` | cache=false, cacheTTL=3600 |  | default mismatch (waived) |
 | `hooks` | keyword | null | `Optional[Union[List[Any], Dict[str, Any], 'HooksConfig']]` | exact | `hooks` | undefined | `AgentHooksInput` | ok (type differs) |
@@ -95,14 +95,14 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `retry` | keyword | null | `Optional[Union[bool, Dict[str, Any], 'RetryBackoffConfig']]` | exact | `retry` | undefined | `boolean \| AgentRetryConfig` | ok |
 | `reasoning_effort` | keyword | null | `Optional[str]` | camelCase | `reasoningEffort` | undefined | `'off' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max' \| (string & {})` | ok |
 
-TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `stream`?, `markdown`?, `pretty`?, `fetch`?, `maxExecutionTime`?, `sessionId`?, `db`?, `autoRestore`?, `autoPersist`?, `historyLimit`?, `runId`?, `maxGuardrailRetries`?, `toolFunctions`?, `telemetry`?, `attribution`?
+TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `stream`?, `markdown`?, `pretty`?, `fetch`?, `maxExecutionTime`?, `sessionId`?, `db`?, `autoRestore`?, `autoPersist`?, `historyLimit`?, `runId`?, `onApproval`?, `maxGuardrailRetries`?, `toolFunctions`?, `telemetry`?, `attribution`?
 
 ### `AgentTeam.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:955`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:121` (ctor `src/praisonai-ts/src/agent/team.ts:477`)
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:125` (ctor `src/praisonai-ts/src/agent/team.ts:534`)
 - Python aliases: PraisonAIAgents, Agents
-- Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 3 TS-only of 27
+- Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 5 TS-only of 29
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -131,13 +131,13 @@ TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `st
 | `run_on` | positional | null | `Optional[Any]` | camelCase | `runOn` | undefined | `unknown` | ok |
 | `manager_model` | positional | null | `Optional[str]` | camelCase | `managerModel` | undefined | `AgentModelInput` | ok (type differs) |
 
-TS-only members: `configOrAgents`, `verbose`?, `pretty`?
+TS-only members: `configOrAgents`, `verbose`?, `pretty`?, `durable`?, `journalPath`?
 
 ### `Task.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/task/task.py:65`
-- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:434`)
-- Counts: 62 python params: 31 exact, 31 camelCase, 0 alias, 0 flattened, 0 missing; 8 mismatches; 8 waived; 2 TS-only of 65
+- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:437`)
+- Counts: 62 python params: 31 exact, 31 camelCase, 0 alias, 0 flattened, 0 missing; 7 mismatches; 7 waived; 2 TS-only of 65
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -158,7 +158,7 @@ TS-only members: `configOrAgents`, `verbose`?, `pretty`?
 | `status` | positional | "not started" | `str` | exact | `status` | "not started" | `string` | ok |
 | `result` | positional | null | `Optional[TaskOutput]` | exact | `result` | null | `TaskOutput \| string \| null` | ok (type differs) |
 | `create_directory` | positional | false | `Optional[bool]` | camelCase | `createDirectory` | false | `boolean` | ok |
-| `id` | positional | null | `Optional[int]` | exact | `id` | `randomUUID()` | `number \| string` | default mismatch (waived) |
+| `id` | positional | null | `Optional[int]` | exact | `id` | undefined | `number \| string` | ok (type differs) |
 | `images` | positional | null | `Optional[List[str]]` | exact | `images` | [] | `string[]` | ok |
 | `next_tasks` | positional | null | `Optional[List[str]]` | camelCase | `nextTasks` | [] | `string[]` | ok |
 | `task_type` | positional | "task" | `str` | camelCase | `taskType` | "task" | `string` | ok |
@@ -209,20 +209,20 @@ TS-only members: `expectedOutput`?, `dependencies`?
 ### `Agent.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1268`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1779`
-- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 22 TS-only of 23
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1849`
+- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `prompt` | positional | null | `Optional[str]` | exact | `prompt` | undefined | `string` | ok |
 
-TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `output`?, `stream`?, `attachments`?, `toolChoice`?, `seed`?, `outputJson`?, `outputPydantic`?, `skipRetrieval`?, `forceRetrieval`?, `reasoningSteps`?, `taskName`?, `taskDescription`?, `taskId`?, `config`?, `returnOutcome`?
+TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `output`?, `stream`?, `attachments`?, `toolChoice`?, `seed`?, `outputJson`?, `outputPydantic`?, `skipRetrieval`?, `forceRetrieval`?, `reasoningSteps`?, `taskName`?, `taskDescription`?, `taskId`?, `resumeRunId`?, `config`?, `returnOutcome`?
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5729`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2684`
-- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 21
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5750`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2837`
+- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -244,13 +244,13 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 | `seed` | positional | null | `Optional[int]` | exact | `seed` | undefined | `number` | ok |
 | `cancel_token` | positional | null | `Optional[Any]` | alias | `signal` | undefined | `AbortSignal` | ok |
 
-TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
+TS-only members: `previousResult`?, `options`?, `output`?, `resumeRunId`?, `returnOutcome`?
 
 ### `AgentTeam.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3150`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:1542`
-- Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:1660`
+- Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 8
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -258,12 +258,12 @@ TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
 | `return_dict` | positional | false |  | camelCase | `returnDict` | undefined | `false` | ok |
 | `output` | positional | null |  | exact | `output` | undefined | `unknown` | ok |
 
-TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
+TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?, `resumeRunId`?
 
 ### `Handoff.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:636`
-- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
+- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:770`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -336,7 +336,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 ### `tool()`
 
 - Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:274`
-- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:63` (ctor `src/praisonai-ts/src/tools/decorator.ts:257`)
+- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:64` (ctor `src/praisonai-ts/src/tools/decorator.ts:272`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -450,7 +450,7 @@ TS-only members: none
 ### `Knowledge.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97`
-- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:210`
+- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:212`
 - Counts: 2 python params: 2 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -488,7 +488,6 @@ TS-only members: none
 | `Task.__init__.description` | TS description falls back to action at construction; Python's `if action is not None and description is None: description = action` resolves the same in the body. TS stores '' where Python stores None for a handler-only task; both are falsy and no branch differs. | praisonai-ts |  |  |
 | `Task.__init__.expected_output` | Both sides fill "Complete the task successfully" eagerly in __init__ -- Python's `expected_output if expected_output is not None else ...` is NOT lazy. Only the declared default differs. | praisonai-ts |  |  |
 | `Task.__init__.guardrails` | Identical precedence: the plural wins over the singular on both sides (Python `guardrails if guardrails is not None else guardrail`). TS omits Python's DeprecationWarning for the singular spelling and additionally exposes a `guardrails` read-back property Python lacks. | praisonai-ts |  |  |
-| `Task.__init__.id` | Both sides mint a UUID at construction; Python's `str(uuid.uuid4()) if id is None else str(id)` is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by TS, so `Task(id=5).id` is "5" in Python and 5 in TypeScript. | praisonai-ts |  |  |
 | `Task.__init__.max_retries` | Python now uses None to distinguish an omitted team-inheriting budget from an explicit value, but still exposes the integer 3 on a newly constructed Task. Constructed the actual Python Task and the checked TypeScript agent/types.ts Task with omitted, zero and three: both expose 3, 0 and 3 respectively. This waives only the constructor default spelling; TypeScript still materializes 3 and does not gain Python's new team-budget inheritance. Porting team retry behavior is outside the Python-only part 3 repair in issue #6903. | praisonai-ts | https://github.com/MervinPraison/PraisonAI/issues/6903 |  |
 | `Task.__init__.routing` | TS routing falls back to condition, as Python does, and a plain-dict routing value lands identically on both sides. NOTE (verified, wider than this key): TS lists `routing` in ENGINE_LEVEL_OPTIONS, so any value raises a `notYetHonoured` notice and never reaches execution, whereas Python's workflow executor reads it. | praisonai-ts |  |  |
 | `tool().description` | Same fallback string, built at a different moment. TS now derives `Tool: <name>`, matching Python's `description or func.__doc__ or f"Tool: {self.name}"` (it previously said `Function <name>`, which shipped in the tool schema the model reads). TS has no docstring to fall back to between the two. | praisonai-ts |  |  |
