@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { Agent } from '../../../src/agent/simple';
 import { ApprovalManager } from '../../../src/ai/tool-approval';
+import { openWithAnyDriver } from '../../../src/db/sqlite-driver';
 import { getKanbanTools, SQLiteKanbanStore } from '../../../src/kanban';
 import type { RecordedRequest } from '../../../src/model-harness/scripted';
 import { expectToolCalled, mockModel, toolCall } from '../../../src/testing';
@@ -92,6 +93,36 @@ it('kanban_complete closes the attempt that is open, and reports an unknown task
   expect((await board.getComments(id)).map(({ text }) => text)).toEqual(['Completed: fine']);
   expect(await call('kanban_complete', { task_id: 'x' })).toEqual({ error: 'Task x not found; create it before completing it' });
   expect(await call('kanban_runs', { task_id: id })).toMatchObject({ task_id: id, count: 1, runs: [{ outcome: 'completed' }] });
+});
+
+it('keeps the parent and its child unchanged if completion cannot save the handoff', async () => {
+  const parent = await board.createTask({ title: 'parent', status: 'ready' });
+  const child = await board.createTask({ title: 'child' });
+  await board.linkTasks(parent.id, child.id);
+  await board.claimTask(parent.id, 'w1');
+  const run = await board.startRun(parent.id, 'w1');
+  const observer = new SQLiteKanbanStore({ path: board.path });
+  const { connection } = await openWithAnyDriver(board.path);
+  try {
+    connection.exec(`CREATE TRIGGER reject_handoff BEFORE UPDATE OF outcome ON task_runs
+      BEGIN SELECT RAISE(ABORT, 'test handoff write failure'); END;`);
+    expect(await call('kanban_complete', { task_id: parent.id, summary: 'handoff' }))
+      .toEqual({ error: expect.stringContaining('test handoff write failure') });
+    expect(await observer.getTask(parent.id)).toMatchObject({ status: 'running', claim_lock: 'w1', current_run_id: run });
+    expect(await observer.getTask(child.id)).toMatchObject({ status: 'todo' });
+    expect(await observer.getRuns(parent.id)).toMatchObject([{ id: run, outcome: null, ended_at: null }]);
+
+    connection.exec('DROP TRIGGER reject_handoff');
+    expect(await call('kanban_complete', { task_id: parent.id, summary: 'handoff' })).toMatchObject({
+      task: { status: 'done', current_run_id: null },
+      run: { id: run, outcome: 'completed', summary: 'handoff' },
+    });
+    expect(await observer.getTask(child.id)).toMatchObject({ status: 'ready' });
+    expect(await observer.getRuns(parent.id)).toMatchObject([{ id: run, outcome: 'completed', summary: 'handoff' }]);
+  } finally {
+    connection.close();
+    await observer.close();
+  }
 });
 
 it('the other tools do what they say', async () => {

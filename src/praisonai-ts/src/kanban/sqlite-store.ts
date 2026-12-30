@@ -241,6 +241,14 @@ function finishRun(db: SqliteConnection, id: number, outcome: KanbanRunOutcome, 
   return readRun(read());
 }
 
+function addTaskComment(db: SqliteConnection, id: string, text: string, author: string): KanbanComment {
+  taskOf(db, id);
+  const comment = { id: newId('comment'), task_id: id, author, text, created_at: timeText() };
+  change(db, 'INSERT INTO task_comments (id, task_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)', ...Object.values(comment));
+  log(db, id, 'commented', { author, text: text.length > 100 ? `${text.slice(0, 100)}...` : text });
+  return comment;
+}
+
 export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProtocol, KanbanCommentingProtocol,
   KanbanLinkingProtocol, KanbanPromotionProtocol, KanbanRunsProtocol {
   readonly path: string;
@@ -483,13 +491,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   // ------------------------------------------------------ links and comments
 
   addComment(id: string, text: string, author = 'agent'): Promise<KanbanComment> {
-    return this.write((db) => {
-      taskOf(db, id);
-      const comment = { id: newId('comment'), task_id: id, author, text, created_at: timeText() };
-      change(db, 'INSERT INTO task_comments (id, task_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)', ...Object.values(comment));
-      log(db, id, 'commented', { author, text: text.length > 100 ? `${text.slice(0, 100)}...` : text });
-      return comment;
-    });
+    return this.write((db) => addTaskComment(db, id, text, author));
   }
 
   getComments(id: string): Promise<KanbanComment[]> {
@@ -552,6 +554,26 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
 
   recordRun(id: string, outcome: KanbanRunOutcome, { profile, ...result }: KanbanRunResult & { profile?: string } = {}): Promise<KanbanRun> {
     return this.write((db) => finishRun(db, insertRun(db, id, profile), outcome, result)!);
+  }
+
+  /** Finish the task and its handoff before dependent workers can see the task as done. */
+  completeTask(
+    id: string,
+    { summary = '', metadata = {}, comment, author, workerId }:
+      Pick<KanbanRunResult, 'summary' | 'metadata'> & { comment?: string; author: string; workerId?: string },
+  ): Promise<{ task: KanbanTask; run: KanbanRun | undefined }> {
+    return this.write((db) => {
+      const before = findTask(db, id);
+      if (!before) throw new Error(`Task ${id} not found; create it before completing it`);
+      if (workerId && before.claim_lock && before.claim_lock !== workerId) {
+        throw new Error(`Task ${id} is no longer with worker ${workerId}`);
+      }
+      move(db, id, 'done');
+      const runId = before.current_run_id ?? insertRun(db, id);
+      const run = finishRun(db, runId, 'completed', { summary, metadata });
+      if (comment || summary) addTaskComment(db, id, `Completed: ${comment || summary}`, author);
+      return { task: taskOf(db, id), run };
+    });
   }
 
   getRuns(id: string): Promise<KanbanRun[]> {

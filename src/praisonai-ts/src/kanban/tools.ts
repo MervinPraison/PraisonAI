@@ -48,16 +48,15 @@ function moveOwn(store: KanbanToolStore, { id, claim_lock }: KanbanTask, status:
   return store.moveTask(id, status, workerId && claim_lock ? { workerId } : {});
 }
 
-/**
- * Finish a task and write down what was done. The task is `done` first: a program
- * that dies in between leaves a finished task without a report, never a report
- * about a task that is not finished.
- */
+/** Finish a task and write down what was done using the store's available operations. */
 export async function completeTask(
   store: KanbanToolStore,
   id: string,
   { summary = '', metadata = {}, comment, author }: { summary?: string; metadata?: object; comment?: string; author: string },
 ): Promise<{ task: KanbanTask; run: KanbanRun | undefined }> {
+  if (store instanceof SQLiteKanbanStore) {
+    return store.completeTask(id, { summary, metadata, comment, author, workerId: process.env.PRAISONAI_KANBAN_WORKER });
+  }
   const before = await store.getTask(id);
   if (!before) throw new Error(`Task ${id} not found; create it before completing it`);
   const task = await moveOwn(store, before, 'done');
