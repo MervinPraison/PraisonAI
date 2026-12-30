@@ -12,9 +12,10 @@ import logging
 import random
 import re
 import time
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Optional, Set
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Sequence, Set
 
 logger = logging.getLogger(__name__)
 _outbox_managed_send = ContextVar("outbox_managed_send", default=False)
@@ -562,6 +563,57 @@ class ConnectionMonitor:
 
 # A placeholder is obsolete as soon as the final message is delivered.
 _sending_preview = ContextVar("sending_preview", default=False)
+# Rows of ``stored_parts``: the next send takes the first one.
+_stored_rows: ContextVar[Optional[List[int]]] = ContextVar("stored_rows", default=None)
+
+
+@asynccontextmanager
+async def stored_parts(
+    store: Any, platform: str, parts: Sequence[str], **target: str,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    """Store all parts of a reply before the first one is sent.
+
+    Inside, each :func:`deliver_with_retry` with a store sends the next part.
+    ``await sent()`` settles a part that went out in another way, for example as
+    an edit. Parts that were not sent when the block ends stay in the store.
+
+    Args:
+        store: The adapter's ``OutboundDLQ``, or ``None`` to store nothing.
+        platform: Platform name of the rows.
+        parts: The texts, in the order in which they are sent.
+        target: ``channel_id``, ``thread_id`` and ``reply_to`` of the rows.
+    """
+    rows: List[int] = []
+    reason = "an earlier part was not sent"
+
+    async def settle(done: bool) -> None:
+        if not rows:
+            return
+        row_id = rows.pop(0)
+        try:
+            await (store.finish_outbound(row_id) if done else store.release_outbound(row_id, reason))
+        except Exception as exc:
+            logger.error(f"[{platform}] Failed to settle a stored part: {exc}")
+
+    token = _stored_rows.set(rows)
+    try:
+        if hasattr(type(store), "begin_outbound"):
+            try:
+                for number, part in enumerate(parts):
+                    rows.append(await store.begin_outbound(
+                        platform=platform, reply_text=part,
+                        **{**target, "reply_to": "" if number else target.get("reply_to", "")},
+                    ))
+            except Exception as exc:
+                logger.error(f"[{platform}] Failed to store a reply before its send: {exc}")
+        yield lambda: settle(True)
+    except asyncio.CancelledError:
+        reason = "stopped during the send"
+        raise
+    finally:
+        _stored_rows.reset(token)
+        while rows:
+            await settle(False)
 
 
 async def deliver_with_retry(
@@ -609,8 +661,11 @@ async def deliver_with_retry(
     attempt = 0
     row_id: Optional[int] = None  # the stored reply; -1: a resend, whose caller keeps the row
 
+    waiting = (_stored_rows.get() if parked_store is not None else None) or []
     # Asked of the type, because a mock has every attribute.
-    if hasattr(type(parked_store), "begin_outbound"):
+    if waiting:
+        row_id = waiting.pop(0)
+    elif hasattr(type(parked_store), "begin_outbound"):
         try:
             row_id = await parked_store.begin_outbound(platform=platform, **reply_data)
         except Exception as dlq_exc:
@@ -659,7 +714,8 @@ async def deliver_with_retry(
             try:
                 if row_id is not None and row_id != -1:
                     try:  # so that nobody else sends the reply during the wait
-                        await parked_store.extend_outbound(row_id, delay)
+                        for stored in (row_id, *waiting):
+                            await parked_store.extend_outbound(stored, delay)
                     except Exception as dlq_exc:
                         logger.warning(f"[{platform}] Could not extend the stored outbound message: {dlq_exc}")
                 await asyncio.sleep(delay)
