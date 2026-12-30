@@ -465,17 +465,19 @@ def _history_key(store, ident: str) -> tuple[str, str]:
     """Resolve (job id, display name), including jobs removed after a run."""
     import sys
 
-    if not ident.strip():
-        raise ValueError("Provide a schedule name or ID.")
     job = store.get(ident)
-    if job is None:
+    if job is None and ident.strip():
         # A retired ID still identifies one job, even if a new job uses it as a name.
         previous = store.get_history(job_id=ident, limit=1)
         if previous:
             return ident, getattr(previous[0], "job_name", "") or ident
+    if job is None:
         job = store.get_by_name(ident)
     if job is not None:
         return job.id, job.name
+    if not ident:
+        # Older history records may lack a name, which defaults to an empty string.
+        raise ValueError("Provide a schedule name or ID.")
 
     # Check the entire retained history before applying --limit: a later job
     # may have reused the same name. A missing ID cannot identify a job
@@ -519,9 +521,10 @@ def schedule_runs(
         for r in records:
             delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
-            output.print_info(
+            output.print(
                 f"  {_fmt_ts(r.timestamp)} [{r.status}] "
-                f"{r.duration:.1f}s {delivered}{detail}"
+                f"{r.duration:.1f}s {delivered}{detail}",
+                markup=False,
             )
     except typer.Exit:
         raise

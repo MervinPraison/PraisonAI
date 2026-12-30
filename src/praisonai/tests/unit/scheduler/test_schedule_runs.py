@@ -84,11 +84,32 @@ def test_retired_name_resolves_the_id_before_limiting_its_runs(open_store):
     assert [r["result"] for r in json.loads(result.output)] == ["latest"]
 
 
+@pytest.mark.parametrize("name", [" ", "\t"])
+def test_runs_matches_legacy_whitespace_names(open_store, name):
+    cli = CliRunner()
+    added = cli.invoke(app, ["add", name, "-s", "hourly", "-m", "report"])
+    assert added.exit_code == 0, added.output
+    store = open_store()
+    job = store.get_by_name(name)
+    assert job is not None
+    ScheduleRunner(store).mark_run(job, result="ready")
+
+    result = cli.invoke(app, ["runs", name, "--json"])
+    assert result.exit_code == 0, result.output
+    assert [row["job_id"] for row in json.loads(result.output)] == [job.id]
+
+    assert store.remove(job.id)
+    result = cli.invoke(app, ["runs", name, "--json"])
+    assert result.exit_code == 0, result.output
+    assert [row["job_id"] for row in json.loads(result.output)] == [job.id]
+
+
 def test_incomplete_history_cannot_select_unrelated_runs(open_store, tmp_path):
     (tmp_path / "run_history.yaml").write_text(
         "- {job_name: brief, job_id: null}\n"
         "- {job_name: other, job_id: other-id, result: unrelated}\n"
         "- {job_name: legacy}\n"
+        "- {job_id: nameless-id, result: unrelated}\n"
     )
     for ident in ("brief", "legacy", ""):
         result = CliRunner().invoke(app, ["runs", ident, "--json"])
