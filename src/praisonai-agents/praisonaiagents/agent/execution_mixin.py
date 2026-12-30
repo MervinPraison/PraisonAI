@@ -311,6 +311,7 @@ class ExecutionMixin:
     def _save_after_stream(self, stream):
         """Yield from *stream*, then save its turn and the output file, as ``start()`` does."""
         pieces = []
+        before = self.chat_history[-1] if self.chat_history else None
         with closing(stream):
             for piece in stream:
                 pieces.append(piece)
@@ -319,8 +320,10 @@ class ExecutionMixin:
         if pieces and self._output_file and self._last_stop_reason not in ("error", "cancelled", "timeout"):
             # The stored answer, as start() saves it: without the text before a tool call.
             last = self.chat_history[-1] if self.chat_history else {}
-            stored = last.get("content") if last.get("role") == "assistant" else None
-            self._save_output_to_file(str(stored or "".join(pieces)))
+            stored = last.get("content") if last is not before and last.get("role") == "assistant" else None
+            answer = "".join(pieces) if stored is None else str(stored)
+            if answer:
+                self._save_output_to_file(answer)
 
     def _save_answer(self, result, turns):
         """Write ``result`` to the output file, unless a limit or a cancel cut the last of ``turns``."""

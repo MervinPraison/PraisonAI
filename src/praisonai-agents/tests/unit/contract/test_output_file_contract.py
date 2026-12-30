@@ -80,21 +80,22 @@ def test_a_failed_stream_keeps_the_old_file(stub, out, route):
     assert out.read_text() == "old"
 
 
+@pytest.mark.parametrize("answer, saved", [("changed", "changed"), ("", "old")])
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("route", ROUTES)
-def test_an_answer_that_a_hook_changed_is_saved_as_changed(stub, out, route, way):
+def test_an_answer_that_a_hook_changed_is_saved_as_changed(stub, out, route, way, answer, saved):
     agent = _writer(route, stub)
     registry = agent._hook_runner.registry
 
     def change(data):
-        data.response = "changed"
+        data.response = answer
         return HookResult.allow()
     hook = registry.register_function(HookEvent.AFTER_AGENT, change)
     try:
         WAYS[way](agent)
     finally:
         registry.unregister(hook)
-    assert out.read_text() == "changed"
+    assert out.read_text() == saved
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -104,3 +105,12 @@ def test_the_session_is_saved_after_the_stream(stub, monkeypatch, route):
                         lambda: seen.append([m["content"] for m in agent.chat_history]))
     assert _start(agent, True) == "hello"
     assert seen == [["go", "hello"]]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_stream_outside_the_history_saves_its_own_answer(stub, out, route):
+    agent = _writer(route, stub)
+    agent.chat_history.extend([{"role": "user", "content": "a"}, {"role": "assistant", "content": "earlier"}])
+    with agent.ephemeral():
+        assert _start(agent, True) == "hello"
+    assert out.read_text() == "hello"
