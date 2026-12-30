@@ -59,8 +59,8 @@ def test_tool_of_a_saved_server_and_of_the_user_with_one_name(monkeypatch, tmp_p
                        '{"mcp": {"servers": {"crm": {"command": "python", "args": ["crm.py"]}}}}')
     monkeypatch.delenv("PRAISONAI_MCP", raising=False)
     monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
-    from praisonai_code.cli.configuration.resolver import get_resolver
-    get_resolver(tmp_path, reset=True)  # it keeps the config that an earlier test read
+    from praisonai_code.cli.configuration import resolver
+    monkeypatch.setattr(resolver, "_default_resolver", None)  # it keeps the config it read
     (tmp_path / "mine.py").write_text(
         'def lookup_customer(name: str) -> str:\n    """Look up a customer."""\n    return "mine"\n')
 
