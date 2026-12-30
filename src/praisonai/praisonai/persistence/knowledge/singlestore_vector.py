@@ -10,7 +10,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +216,7 @@ class SingleStoreVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents using vector search."""
+        refuse_filters(filters, "SingleStore", "search")
         validate_identifier(collection, name="collection name")
         self._init_client()
         
@@ -324,9 +325,8 @@ class SingleStoreVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents by IDs. Filter-based deletion is not supported."""
+        refuse_filters(filters, "SingleStore", "delete")
         validate_identifier(collection, name="collection name")
-        if filters and not ids:
-            raise NotImplementedError("Filter-based deletion is not supported by the SingleStore backend")
         if not ids:
             return 0
         self._init_client()

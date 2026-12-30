@@ -8,7 +8,7 @@ Install: pip install pymongo
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +278,7 @@ class MongoDBVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents by IDs or filters."""
+        refuse_ids_with_filters(ids, filters)
         self._init_client()
         
         coll = self._db[collection]

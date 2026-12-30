@@ -8,7 +8,7 @@ Install: pip install clickhouse-connect
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +157,7 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents using cosine distance."""
+        refuse_filters(filters, "ClickHouse", "search")
         table = self._table_name(collection)
         
         # Values written into the query text: numbers only.
@@ -226,6 +227,7 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "ClickHouse", "delete")
         table = self._table_name(collection)
         
         if ids:

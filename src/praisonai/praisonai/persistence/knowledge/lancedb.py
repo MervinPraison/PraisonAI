@@ -8,7 +8,7 @@ Install: pip install lancedb
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +204,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_ids_with_filters(ids, filters)
         table = self._get_table(collection)
         
         if ids:
