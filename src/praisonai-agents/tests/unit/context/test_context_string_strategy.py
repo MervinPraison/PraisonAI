@@ -280,3 +280,53 @@ def test_agent_summarizer_fits_mixed_script_tool_output_to_auxiliary_window(monk
     assert "inventory head:" in prompt
     assert "A1: 7" in prompt
     assert raw not in prompt
+
+
+
+@pytest.mark.parametrize(
+    ("base_url", "tool_output"),
+    [(None, True), (None, False), ("http://localhost:8080/v1", True)],
+    ids=["responses-tool", "responses-history", "compatible-endpoint"],
+)
+def test_agent_summarizer_disables_storage_on_native_requests(monkeypatch, base_url, tool_output):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents import Agent
+    from praisonaiagents.config import loader
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(loader, "get_small_model", lambda **kwargs: "gpt-4o-mini")
+    backend = MagicMock()
+    backend.responses.create.return_value = {
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "summary"}]}],
+    }
+    backend.chat.completions.create.return_value.choices[0].message.content = "summary"
+    client = OpenAIClient(api_key="test-key", base_url=base_url)
+    monkeypatch.setattr(client, "_sync_client", backend)
+    agent = Agent(name="test", model="gpt-4o", api_key="test-key", base_url=base_url)
+    evidence = "A1: 7" if tool_output else [{"role": "tool", "content": "A1: 7"}]
+
+    with patch(
+        "praisonaiagents.agent.agent._get_llm_functions",
+        return_value={"get_openai_client": lambda **kwargs: client},
+    ):
+        assert agent._create_llm_summarize_fn()(evidence, 100) == "summary"
+
+    if base_url is None:
+        backend.chat.completions.create.assert_not_called()
+        backend.responses.create.assert_called_once()
+        params = backend.responses.create.call_args.kwargs
+        assert params["store"] is False
+        assert params["max_output_tokens"] == 100
+        assert "A1: 7" in params["input"][0]["content"]
+    else:
+        backend.responses.create.assert_not_called()
+        backend.chat.completions.create.assert_called_once()
+        params = backend.chat.completions.create.call_args.kwargs
+        assert "store" not in params
+        assert params["max_tokens"] == 100
+        assert "A1: 7" in params["messages"][0]["content"]
+    assert params["model"] == "gpt-4o-mini"

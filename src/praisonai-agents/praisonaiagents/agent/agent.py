@@ -3374,11 +3374,15 @@ Summary:"""
                 client = _get_llm_functions()['get_openai_client'](
                     api_key=self.api_key, base_url=self.base_url
                 )
+                # Native OpenAI summaries need no retrievable response.
+                client_base_url = getattr(client, "base_url", self.base_url)
+                storage = {"store": False} if not client_base_url else {}
                 response = client.create_completion(
                     model=model_name,
                     messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
                     max_tokens=max_tokens,
                     temperature=0.3,
+                    **storage,
                 )
 
                 summary = response.choices[0].message.content
