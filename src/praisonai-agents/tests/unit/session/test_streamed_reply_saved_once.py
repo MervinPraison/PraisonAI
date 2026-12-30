@@ -173,3 +173,21 @@ def test_a_copy_that_starts_later_holds_the_whole_session(bodies, tmp_path):
     _agent(session).start("one")
     _agent(session, auto_save=f"{session}-copy").start("two")
     assert _stored(f"{session}-copy") == ["one", "re: one", "two", "re: two"]
+
+
+def test_a_repeated_exchange_does_not_hide_turns_the_copy_lacks(bodies, tmp_path):
+    session, copy = tmp_path.name, f"{tmp_path.name}-copy"
+    for prompt in ("one", "ping"):
+        _agent(session, auto_save=copy).start(prompt)
+    for prompt in ("status", "ping"):
+        _agent(session).start(prompt)
+    _agent(session, auto_save=copy).start("two")
+    assert _stored(copy) == _stored(session)
+
+
+def test_the_copy_does_not_replace_the_compaction_view_of_the_session(bodies, tmp_path):
+    session = tmp_path.name
+    for prompt in ("one", "two"):
+        agent = _agent(session, auto_save=f"{session}-copy")
+        agent.start(prompt)
+    assert agent._compaction_view[0] == session

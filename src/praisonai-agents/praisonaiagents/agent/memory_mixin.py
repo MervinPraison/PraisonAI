@@ -8,6 +8,7 @@ for maintainability.
 
 import os
 import inspect
+import itertools
 from praisonaiagents._logging import get_logger
 import threading
 import contextvars
@@ -744,11 +745,17 @@ class MemoryMixin:
                     auto_save, saved = getattr(self, "auto_save", None), 0
                     if auto_save == self._session_id:
                         saved = len(history)
-                    elif auto_save:  # a copy: it holds them up to its own last messages
+                    elif auto_save:  # a copy, which may lack turns made while it was off
                         turns = list(map(key, history))
-                        last = list(map(key, self._read_session_view(auto_save)))[-2:]
-                        saved = next((end for end in range(len(turns), 0, -1)
-                                      if last and turns[max(end - len(last), 0):end] == last), 0)
+                        copy = list(map(key, self._session_store.get_chat_history(auto_save) or []))
+
+                        def matching(end):
+                            """How many turns up to ``end`` are the last ones of the copy."""
+                            pairs = zip(reversed(turns[:end]), reversed(copy))
+                            return sum(1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], pairs))
+                        saved = max(range(len(turns), -1, -1), key=matching)
+                        if matching(saved) < max(1, min(2, len(copy), saved)):
+                            saved = 0
                     self.chat_history[:0] = [dict(msg) for msg in history]
                     self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
                     logger.info(f"Restored session {self._session_id} with {len(history)} messages from JSON store")
