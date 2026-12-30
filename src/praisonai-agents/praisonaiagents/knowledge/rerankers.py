@@ -111,9 +111,19 @@ def _words(text: str) -> Set[str]:
     """
     # "WHO's guidelines" is a possessive, not "who is": mark an acronym's
     # possessive with a modifier apostrophe so it is not read as a
-    # contraction of the common word it happens to spell. The possessive
-    # "s" may itself be uppercase in a heading ("NASA'S MISSION").
-    text = re.sub(r"\b([A-Z]{2,})['’][sS]\b", r"\1ʼs", text)
+    # contraction of the common word it happens to spell. Only an acronym
+    # that spells a common word needs the mark; any other possessive
+    # ("NASA's", "NASA'S", "nasa's") is the same word however it is
+    # capitalised, so it stays on the normal lowercase path.
+    from ..storage.sqlite import _SEARCH_STOP_WORDS
+
+    def _possessive(match: "re.Match[str]") -> str:
+        base = match.group(1)
+        if base.lower() in _SEARCH_STOP_WORDS:
+            return base + "ʼs"
+        return base + "'s"
+
+    text = re.sub(r"\b([A-Z]{2,})['’][sS]\b", _possessive, text)
     # A curly apostrophe is the same word as a straight one.
     text = text.replace("’", "'")
     return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}

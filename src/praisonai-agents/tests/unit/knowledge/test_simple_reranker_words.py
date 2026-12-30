@@ -36,6 +36,8 @@ def _score(query, text):
         # An acronym possessive matches however it is capitalised.
         ("NASA's mission", "NASA'S EXPLORATION MISSION"),
         ("WHO's guidelines", "WHO'S GUIDELINES"),
+        ("nasa's mission", "NASA'S EXPLORATION MISSION"),
+        ("NASA'S mission", "nasa's exploration mission"),
     ],
 )
 def test_the_word_asked_about_counts_whatever_punctuation_is_next_to_it(query, text):
