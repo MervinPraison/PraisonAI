@@ -379,8 +379,11 @@ describe('the same answers as on the host', () => {
   });
 
   it('says so when the list of files itself is too long', async () => {
-    const deep = `deep/${`${'d'.repeat(200)}/`.repeat(12)}`;
-    for (let i = 0; i < 3600; i++) put(there, `${deep}${i}.md`, '');
+    put(there, 'deep/a.md', '');
+    const provider = shell(() => there);
+    const long = `81a4 1 1 x ${at(`deep/${'d'.repeat(800)}.md`)}//`;
+    place = new ComputeToolPlace({ ...provider, execute: (id, command, config) =>
+      provider.execute(id, `find() { yes '${long}' | head -n 20000; }\n${command}`, config) });
     expect(await call('glob', { pattern: '*.txt', path: 'deep' })).toContain('not all were looked at');
   });
 
