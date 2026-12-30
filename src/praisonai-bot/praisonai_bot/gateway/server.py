@@ -1476,12 +1476,16 @@ def _typed_config_to_mapping(cfg: MultiChannelGatewayConfig) -> Dict[str, Any]:
     reads from the mapping; the gateway constructor owns the other settings.
     Do not use ``to_dict()`` here: it masks secrets.
     """
+    from praisonai_bot.bots._channel_access import channel_platform
+
     agents = dict(cfg.agents or {})
     channels: Dict[str, Any] = {}
     for name, ch in (cfg.channels or {}).items():
         entry = dict(ch.metadata or {})
-        entry.setdefault("platform", ch.channel_type or name)
-        routes = dict(ch.routes or {"default": "default"})
+        entry["platform"] = channel_platform(ch.channel_type or name, entry)
+        # A webhook channel takes a list of event filters.
+        routes = list(ch.routes) if isinstance(ch.routes, list) else dict(
+            ch.routes or {"default": "default"})
         if routes == {"default": "default"} and "default" not in agents:
             # The dataclass default names an agent that does not exist.
             routes = {"default": next(iter(agents), "default")}
@@ -11301,7 +11305,7 @@ class WebSocketGateway:
         # and missing-token failures raise ``ValueError`` here, which the CLI
         # maps to the fatal-config exit code (78) so supervisors don't
         # crash-loop.
-        from praisonai_bot.bots._channel_access import whatsapp_mode
+        from praisonai_bot.bots._channel_access import channel_platform, whatsapp_mode
         from praisonai_bot.bots._config_schema import (
             migrate_legacy_config,
             validate_gateway_config,
@@ -11349,7 +11353,7 @@ class WebSocketGateway:
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
-                platform = str(_resolve(cdef.get("platform", cname))).lower()
+                platform = channel_platform(cname, cdef, _resolve)
                 is_wa_web = platform == "whatsapp" and whatsapp_mode({
                     "mode": _resolve(cdef.get("mode")),
                     "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
@@ -11449,7 +11453,7 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
-                if any(merged[name].get(k) for k in ("routing", "routes", "bindings")):
+                if merged[name].get("bindings") or cls._named_routes(merged[name]):
                     continue  # bindings can limit tools: the rest needs a written default
                 # Who may answer a channel without routes, best first. The gateway
                 # chooses: only it knows the agents that Python code registered.
@@ -12081,16 +12085,22 @@ class WebSocketGateway:
                 )
         return bindings
 
-    def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
-        """The routes of a channel, or its default agent when it has none.
+    @staticmethod
+    def _named_routes(ch_cfg: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """The routes that a channel block writes, as a map of context to agent.
 
         A webhook channel has a list of event filters instead. It runs one
-        agent: the one that its routes name, or else its default agent.
+        agent: the one that its routes name, if any.
         """
         routes = ch_cfg.get("routing") or ch_cfg.get("routes")
         if isinstance(routes, list):
             named = [r["agent"] for r in routes if isinstance(r, dict) and r.get("agent")]
-            routes = {"default": named[0]} if named else None
+            return {"default": named[0]} if named else None
+        return routes
+
+    def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
+        """The routes of a channel, or its default agent when it names none."""
+        routes = self._named_routes(ch_cfg)
         if routes:
             return routes
         order = ch_cfg.get("_default_agents", ())
@@ -14921,6 +14931,11 @@ class WebSocketGateway:
                         mcp_servers_cfg=new_cfg.get("mcp_servers"),
                     )
                     self._register_rooms_from_config(new_cfg.get("rooms"))
+                    # Other channels look their agent up for each message. A
+                    # webhook channel keeps the one it was started with.
+                    for name, bot in self._channel_bots.items():
+                        if type(bot).__name__ == "WebhookBot":
+                            plan.add_channel_restart(name)
                 logger.info("Agents reloaded")
             
             # Issue #7957: stop revoked users' runs before any channel drains.

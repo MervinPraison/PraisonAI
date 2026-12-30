@@ -324,6 +324,25 @@ class WebhookBot:
         """
         self._shared_mounted = True
 
+    async def probe(self) -> Any:
+        """Report whether events can be accepted: every one is refused without a secret."""
+        from praisonaiagents.bots import ProbeResult
+
+        from .webhook_security import webhooks_require_verification
+
+        # A custom verifier has no ``_secret`` to look at.
+        ready = not webhooks_require_verification() or bool(
+            self._verifier is not None and getattr(self._verifier, "_secret", "custom")
+        )
+        return ProbeResult(
+            ok=ready,
+            platform="webhook",
+            error=None if ready else (
+                "no signing secret, so every event is refused; set "
+                "verify: {hmac: {header: ..., secret: ...}}"
+            ),
+        )
+
     # ── Lifecycle ───────────────────────────────────────────────────
 
     #: Default port a *standalone* (non-gateway) webhook bot binds when no

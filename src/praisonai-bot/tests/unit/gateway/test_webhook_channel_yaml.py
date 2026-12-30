@@ -135,3 +135,96 @@ def test_wrong_routes_are_an_error(channel, message):
 def test_revoke_on_secret_rotation_loads(value):
     config = _load(_webhook(), gateway={"revoke_on_secret_rotation": value})
     assert config["gateway"]["revoke_on_secret_rotation"] is value
+
+
+def test_type_webhook_with_a_variable_loads_without_a_token(monkeypatch):
+    monkeypatch.setenv("CHANNEL_TYPE", "webhook")
+    settings = _load(_webhook(type="${CHANNEL_TYPE}"))["channels"]["github"]
+    assert settings["platform"] == "webhook"
+
+
+def test_type_webhook_is_read_without_the_gateway_loader():
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    validated = validate_gateway_config(_config(_webhook()), apply_env_substitution=False)
+    assert validated.channels["github"].platform == "webhook"
+
+
+def test_routes_and_routing_name_the_same_agent():
+    with pytest.raises(ValueError, match="names more than one agent"):
+        _load(_webhook(routing={"default": "helper"}))
+    assert _load(_webhook(routing={"default": "triage"}))
+
+
+def test_filters_without_an_agent_run_the_first_agent():
+    gateway = WebSocketGateway()
+    gateway._agents = {"helper": _Agent(), "triage": _Agent()}
+    settings = _load(_webhook(routes=ROUTES[:1]))["channels"]["github"]
+    assert gateway._channel_routes(settings) == {"default": "helper"}
+
+
+def test_a_typed_config_keeps_the_list():
+    from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+    typed = MultiChannelGatewayConfig.from_dict(_config(_webhook()))
+    assert typed.channels["github"].get_agent_id() == "triage"
+    assert typed.channels["github"].to_dict()["routes"] == ROUTES
+    settings = WebSocketGateway.load_gateway_config(typed)["channels"]["github"]
+    assert (settings["platform"], settings["routes"]) == ("webhook", ROUTES)
+
+
+def _verify(secret):
+    return {"hmac": {"header": "X-Hub-Signature-256", "secret": secret}}
+
+
+@pytest.mark.parametrize("verify, insecure, ok", [
+    (_verify("s3cret"), "", True),
+    (_verify("${GITHUB_WEBHOOK_SECRET}"), "", True),
+    (_verify("${NOT_SET_ANYWHERE}"), "", False),
+    (None, "", False),
+    (None, "true", True),
+])
+async def test_the_preflight_knows_a_webhook_channel(monkeypatch, verify, insecure, ok):
+    from praisonai_bot.gateway.preflight import probe_channels
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "s3cret")
+    monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", insecure)
+    result = (await probe_channels({"github": _webhook(verify=verify)}))["github"]
+    assert (result.ok, result.platform) == (ok, "webhook")
+    assert ok or "secret" in result.error
+
+
+def test_an_edit_keeps_the_webhook_type(tmp_path):
+    import yaml
+
+    from praisonai_bot.gateway.admin import edit_gateway_channel
+
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(_config(_webhook())))
+    assert edit_gateway_channel(path, "github", {"path": "/hooks/new"})["platform"] == "webhook"
+    assert edit_gateway_channel(path, "ci", {"type": "webhook"})["platform"] == "webhook"
+
+
+async def test_reloaded_agents_reach_a_running_webhook_channel(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    import yaml
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")
+    path = tmp_path / "gateway.yaml"
+    config = _config(_webhook())
+    path.write_text(yaml.safe_dump(config))
+    gateway = WebSocketGateway(host="127.0.0.1", port=8899)
+    monkeypatch.setattr(gateway, "_run_bot_safe", AsyncMock())
+    instructions = []
+
+    async def serve():
+        config["agents"]["triage"]["instructions"] = "sort by age"
+        path.write_text(yaml.safe_dump(config))
+        await gateway.reload_config(str(path))
+        instructions.append(gateway._webhook_channels["github"]._agent.instructions)
+
+    monkeypatch.setattr(gateway, "start", serve)
+    await gateway.start_with_config(str(path))
+    assert instructions[0].startswith("sort by age")

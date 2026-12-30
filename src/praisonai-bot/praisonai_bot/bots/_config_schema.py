@@ -714,6 +714,16 @@ class ChannelConfigSchema(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def read_type_webhook(cls, data):
+        """``type: webhook`` is the documented spelling of ``platform: webhook``."""
+        from ._channel_access import channel_platform
+
+        if isinstance(data, dict) and channel_platform("", data) == "webhook":
+            data = {**data, "platform": "webhook"}
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def deny_when_user_list_names_nobody(cls, data):
         """A user list that is written but empty keeps unknown users out."""
         from ._channel_access import written_policy
@@ -1887,7 +1897,11 @@ class GatewayConfigSchema(BaseModel):
                     str(number): route.get("agent")
                     for number, route in enumerate(channel.routes, 1)
                 }
-                named = {target for target in routes.values() if target is not None}
+                named = {
+                    target
+                    for target in (*routes.values(), *(channel.routing or {}).values())
+                    if target is not None
+                }
                 if len(named) > 1:
                     raise ValueError(
                         f"channel '{ch_name}' names more than one agent in its "
@@ -2252,9 +2266,6 @@ def migrate_legacy_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     # Migrate old allowed_users string to list
     if "channels" in migrated:
         for channel_name, channel in migrated["channels"].items():
-            # ``type: webhook`` is the documented spelling for the webhook channel
-            if channel.get("type") == "webhook" and not channel.get("platform"):
-                channel["platform"] = "webhook"
             if isinstance(channel.get("allowed_users"), str):
                 ids = [u.strip() for u in channel["allowed_users"].split(",") if u.strip()]
                 # "" stays "" so the schema can tell it from an unset list.

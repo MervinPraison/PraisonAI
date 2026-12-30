@@ -42,6 +42,17 @@ _NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail")
 _NO_USER_POLICY = ("linear", "webhook", "local")
 
 
+def channel_platform(name: str, block: Mapping[str, Any], resolve=lambda value: value) -> str:
+    """The platform of a channel block: ``platform``, else ``type: webhook``, else its name.
+
+    ``resolve`` fills in ``${VAR}`` for a block that is still as written.
+    """
+    platform = resolve(block.get("platform"))
+    if not platform and str(resolve(block.get("type")) or "").strip().lower() == "webhook":
+        platform = "webhook"
+    return str(platform or name).strip().lower()
+
+
 def split_ids(value: Any) -> List[str]:
     """Return ids as unique strings from a list, a comma string or one number."""
     if value is None:
