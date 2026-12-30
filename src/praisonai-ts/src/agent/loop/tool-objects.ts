@@ -23,6 +23,10 @@ export const durableCalls: {
   /** Do the work of `call`. */
   during?<T>(call: DurableCall, work: () => Promise<T>): Promise<T>;
 } = {};
+/** The agent that the function of a tool hands its work to: one made with `asTool()`, or the target of a handoff. */
+export function agentBehind(run: Function | undefined): { durable?: boolean } | undefined {
+  return run && (handoffTools.get(run)?.targetAgent ?? agentsAsTools.get(toolObjects.get(run) ?? run));
+}
 
 /** Notes that `tool` passes its work to the same agent as `from`, if that has one. */
 export function sameAgent<T extends object>(from: object, tool: T): T {

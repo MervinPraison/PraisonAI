@@ -17,6 +17,7 @@
 import type { IncomingMessage, Server, ServerResponse } from 'http';
 import type { Socket } from 'net';
 import { isSdkAgent } from '../agent/fork';
+import { goesOnLater, isSuspended } from '../agent/run-suspended';
 import type { AgentEvent } from '../agent/simple';
 import type { ApprovalStoreProtocol } from '../approval/store';
 import type { Bot } from '../bots/bot';
@@ -39,6 +40,7 @@ import { GatewayEventType } from './index';
 import type { Members, Seat } from './members';
 import { GatewayMetrics } from './metrics';
 import type { GatewayReloads, ReloadStatus } from './reload';
+import type { SuspendedTurn } from './suspended-runs';
 
 export type { OperatorGrant, OperatorScope } from './access';
 
@@ -68,9 +70,11 @@ export interface WebSocketGatewayOptions {
   approvalTimeout?: number;
   /**
    * Keeps open approvals through a restart and records what operators decide, such as `new ApprovalStore()` of
-   * `praisonai/approval/sqlite-store`. Default: they are in memory only.
+   * `praisonai/approval/sqlite-store`. A turn of an agent with `onApproval: 'suspend'` goes on after an answer
+   * that comes after a restart. Default: they are in memory only.
    *
    * Tool names, arguments and context are written as they are, so give the file the protection its contents need.
+   * With `onApproval: 'suspend'` that is also what the client asked.
    * The first decision about a question stays in the record, also when a later refusal here still stopped the call.
    */
   approvalStore?: ApprovalStoreProtocol;
@@ -103,6 +107,8 @@ interface Turn {
   sender?: string;
   /** The token of the sender, or its name when all use one token. */
   person?: string;
+  /** It goes on after an approval. */
+  resumeRunId?: string;
 }
 
 interface Client {
@@ -333,6 +339,10 @@ export class WebSocketGateway {
     this.startedAt = Date.now();
     this.approvals.open((frame, may) => {
       for (const client of this.clients) if ((client.session || client.watching) && may(client.operator)) this.send(client, frame);
+    }, {
+      agents: () => [...this.agents.values()].filter(isSdkAgent),
+      agent: (id) => { const agent = this.agents.get(id); return isSdkAgent(agent) ? agent : undefined; },
+      goOn: (turn) => this.goOn(turn),
     });
     this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
   }
@@ -360,7 +370,7 @@ export class WebSocketGateway {
     clearInterval(this.beat);
     const recorded = this.approvals.close();
     for (const client of this.clients) client.socket.close(1001, 'gateway stopped');
-    for (const session of this.sessions.values()) this.abort(session, true);
+    for (const session of this.sessions.values()) this.abort(session, true, undefined, true);
     this.hooks.stop();
     await Promise.all([...this.channels.values()].map((bot) => bot.stop()));
     await (await this.reloads?.catch(() => undefined))?.stop();
@@ -762,8 +772,7 @@ export class WebSocketGateway {
     }
     const sender = senderIn(session, client);
     const person = personIn(session, client);
-    // Two people may count their messages in the same way.
-    const key = person ? `${person} ${requestId}` : requestId;
+    const key = requestKey(requestId, person);
     if ('request_id' in id) {
       // A client that is not sure whether its message arrived can send it again.
       const known = session.requests.get(key);
@@ -797,44 +806,83 @@ export class WebSocketGateway {
       session.turn = new AbortController();
       session.asked = next;
       const startedAt = Date.now();
-      const question = { type: T.MESSAGE, data: { content: next.content, session_id: session.id, ...(next.sender ? answers(next) : {}) }, source: 'user', target: session.agentId };
-      // In a shared session it is numbered as the answer is, so everybody gets it, also who asked and who comes back.
-      if (session.members) this.deliver(session, question);
-      else for (const viewer of session.viewers) this.send(viewer, question);
-      const outcome = await this.runTurn(session, next.content, session.turn.signal);
-      this.countTurn('websocket', startedAt, outcome.status);
-      this.deliver(session, {
-        type: 'response', status: 'final', content: outcome.content, session_id: session.id,
-        outcome: { status: outcome.status }, ...answers(next),
-      });
+      if (!next.resumeRunId) {
+        const question = { type: T.MESSAGE, data: { content: next.content, session_id: session.id, ...(next.sender ? answers(next) : {}) }, source: 'user', target: session.agentId };
+        // In a shared session it is numbered as the answer is, so everybody gets it, also who asked and who comes back.
+        if (session.members) this.deliver(session, question);
+        else for (const viewer of session.viewers) this.send(viewer, question);
+      }
+      const outcome = await this.runTurn(session, next, session.turn.signal);
+      if (outcome) {
+        this.countTurn('websocket', startedAt, outcome.status);
+        this.deliver(session, {
+          type: 'response', status: 'final', content: outcome.content, session_id: session.id,
+          outcome: { status: outcome.status }, ...answers(next),
+        });
+      }
       session.turn = undefined;
     }
   }
 
-  private async runTurn(session: Session, content: string, signal: AbortSignal): Promise<{ status: string; content: string }> {
+  /** Somebody has answered: the turn goes on in its session, which is made again when it is gone. */
+  private goOn({ sessionId, agentId, owner, task, requestId, sender, person, runId }: SuspendedTurn): void {
+    const known = this.sessions.get(sessionId);
+    const isIts = known?.agentId === agentId && known.owner === owner;
+    // Its client has seen frames with small numbers. It is told that some may be lost, and gets the answer.
+    const session: Session = isIts ? known : {
+      id: sessionId, agentId, owner, viewers: new Set(), events: [], cursor: Date.now(), queue: [],
+      requests: new Map(requestId === undefined ? [] : [[requestKey(requestId, person), task]]), leftAt: Date.now(),
+      ...(this.Members ? { members: new this.Members<Client>() } : {}),
+    };
+    if (!known) this.sessions.set(sessionId, session);
+    session.queue.push({ content: task, requestId, sender, person, resumeRunId: runId });
+    if (!session.turn) void this.runQueue(session);
+  }
+
+  /** Undefined: another gateway goes on with the turn, or did. */
+  private async runTurn(session: Session, turn: Turn, signal: AbortSignal): Promise<{ status: string; content: string } | undefined> {
     const agent = this.agents.get(session.agentId);
     if (!agent) return { status: 'error', content: 'Agent not available' };
+    const waits = { status: 'suspended', content: 'This waits for an approval. The answer comes when somebody has decided.' };
+    if (!turn.resumeRunId && await this.approvals.isWaiting({ sessionId: session.id, agentId: session.agentId, owner: session.owner, requestId: turn.requestId, person: turn.person })) return waits;
     try {
       // With several operators, a conversation belongs to the token that started it, also after its session is gone.
       const conversation = session.owner ? `${session.owner}:${session.id}` : session.id;
       const text = await this.approvals.during({ sessionId: session.id, agentId: session.agentId, signal }, () =>
-        this.conversations.run(agent as ChatAgent, conversation, (own) => this.ask(session, own, content, signal)));
+        this.conversations.run(agent as ChatAgent, conversation, (own) => this.ask(session, own, turn, signal)));
       if (!signal.aborted) return { status: 'ok', content: text };
     } catch (error) {
+      if (!signal.aborted && isSuspended(error) && isSdkAgent(agent)) {
+        await this.approvals.suspended(error, {
+          runId: error.runId, task: turn.content, sessionId: session.id, agentId: session.agentId, owner: session.owner,
+          requestId: turn.requestId, sender: turn.sender, person: turn.person,
+        });
+        return waits;
+      }
+      if (turn.resumeRunId && ['RUN_IN_USE', 'RUN_ENDED'].includes((error as { code?: string }).code!)) return undefined;
       if (!signal.aborted) {
+        if (turn.resumeRunId) this.endRun(agent, turn.resumeRunId, 'failed');
         // The reason can hold internal detail, so it goes to the log only.
         void Logger.error(`Gateway: agent '${session.agentId}' failed:`, redactError(error));
         this.stream(session, T.STREAM_ERROR, { error: 'The agent failed.' });
         return { status: 'error', content: 'The agent could not answer. Please try again.' };
       }
     }
+    if (turn.resumeRunId && signal.reason?.code !== 'RUN_GOES_ON_LATER') this.endRun(agent, turn.resumeRunId, 'cancelled');
     return { status: 'aborted', content: 'Stopped.' };
   }
 
-  private async ask(session: Session, agent: any, content: string, signal: AbortSignal): Promise<string> {
+  /** Its client was told that the turn is over, so no gateway goes on with it after a restart. */
+  private endRun(agent: BotAgent | undefined, runId: string, outcome: 'cancelled' | 'failed'): void {
+    if (!isSdkAgent(agent)) return;
+    import('./cut-off-runs').then(({ endRun }) => endRun(agent, runId, outcome))
+      .catch((error) => Logger.error(`Gateway: the end of the run '${runId}' could not be written:`, redactError(error)));
+  }
+
+  private async ask(session: Session, agent: any, { content, resumeRunId }: Turn, signal: AbortSignal): Promise<string> {
     if (!isSdkAgent(agent)) return replyText(await agent.chat(content));
     let answer = '';
-    for await (const event of agent.streamEvents(content, { signal }) as AsyncIterable<AgentEvent>) {
+    for await (const event of agent.streamEvents(content, { signal, ...(resumeRunId && { resumeRunId }) }) as AsyncIterable<AgentEvent>) {
       if (event.type === 'text') this.stream(session, T.TOKEN_STREAM, { content: event.delta });
       if (event.type === 'retry') this.stream(session, T.RETRY_STREAM, { metadata: { reason: event.reason, text: event.text } });
       if (event.type === 'tool_call') {
@@ -888,17 +936,18 @@ export class WebSocketGateway {
     for (const client of [session.client, ...session.members?.clients() ?? [], ...session.viewers]) if (client?.streaming) this.send(client, frame);
   }
 
-  /** With `all` also the messages that wait: those of `person`, or everybody's. */
-  private abort(session: Session, all: boolean, person?: string): { turn_aborted: boolean; pending_cancelled: number } {
+  /** With `all` also the messages that wait: those of `person`, or everybody's. `isStopping`: the gateway ends, not the turns. */
+  private abort(session: Session, all: boolean, person?: string, isStopping = false): { turn_aborted: boolean; pending_cancelled: number } {
     const stays = (turn: Turn) => !all || (person !== undefined && turn.person !== person);
     const cancelled = session.queue.filter((turn) => !stays(turn));
     session.queue = session.queue.filter(stays);
     // Nobody waits for ever, also not after a dropped connection.
-    for (const turn of cancelled) if (turn.requestId !== undefined) {
-      this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, ...answers(turn) });
+    for (const turn of cancelled) {
+      if (turn.resumeRunId && !isStopping) this.endRun(this.agents.get(session.agentId), turn.resumeRunId, 'cancelled');
+      if (turn.requestId !== undefined) this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, ...answers(turn) });
     }
     const running = session.turn !== undefined && !session.turn.signal.aborted;
-    session.turn?.abort();
+    session.turn?.abort(isStopping && session.asked?.resumeRunId ? goesOnLater() : undefined);
     return { turn_aborted: running, pending_cancelled: cancelled.length };
   }
 
@@ -918,6 +967,11 @@ function senderIn({ members }: Session, { seat }: Client): string | undefined {
 /** Whose messages are the same person's. Not by name: the next connection with the same token may have got it. */
 function personIn(session: Session, client: Client): string | undefined {
   return session.members && (client.operator.principal ?? senderIn(session, client));
+}
+
+/** Two people may count their messages in the same way. */
+function requestKey(requestId: string, person: string | undefined): string {
+  return person ? `${person} ${requestId}` : requestId;
 }
 
 /** Who asked, and which request of theirs it was. */

@@ -5,6 +5,7 @@
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 import { ranOutOfTime } from '../agent/features/turn-end';
+import { isSuspended } from '../agent/run-suspended';
 import { Loop, notAwaited, type LoopConfig } from './loop';
 import {
   agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteContents, noteRetry, noteStepAgent, noteWrite,
@@ -351,6 +352,8 @@ export class Task<TInput = any, TOutput = any> {
         };
       } catch (error: any) {
         lastError = error;
+        // Its question stays open, so the step is neither run again nor skipped.
+        if (isSuspended(error)) break;
 
         if (this.onError === 'skip' && (attempts > maxAttempts || ranOutOfTime(error)) && !context.signal?.aborted) {
           return {

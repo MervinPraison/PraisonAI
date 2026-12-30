@@ -83,6 +83,14 @@ What changed in each release of the `praisonai` npm package.
   nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
   done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- A run can end at an approval and go on after the answer, in another process and days later: `new Agent({ durable:
+  true, approval: true, onApproval: 'suspend' })`. `start(task, { returnOutcome: true })` gives `reason: 'suspended'`,
+  `runId` and `pendingApprovals`; without `returnOutcome` it throws a `RunSuspendedError` with the same. `await
+  agent.resolveApproval(runId, id, { approved, reason, modifiedArgs })` writes the answer down, once, and
+  `agent.start(task, { resumeRunId: runId })` goes on: the tool runs once with the arguments that were shown, or with
+  `modifiedArgs`, and after a no the model reads the reason. All calls of one answer of the model that need a yes are
+  asked about together. An agent that is a tool or a handoff of another one can wait too, when both have `'suspend'`; a
+  team or a flow ends with the error. The default is `'wait'`, as before.
 - A whole team goes on after a crash: `new AgentTeam({ name, agents, tasks, durable: true })`, then
   `team.start(input, { resumeRunId })`, also with `chat()` and `streamEvents()`. Tasks that had ended do not run
   again, and the one that was at work goes on inside its agent, where finished tools do not run again. It works with
@@ -185,6 +193,16 @@ What changed in each release of the `praisonai` npm package.
   ApprovalStore() })` with `ApprovalStore` from `praisonai/approval/sqlite-store`, or `gateway.approval_store:
   <path>` in `gateway.yaml`. Operators see a question again after a restart, marked `orphaned`, and their
   answer is recorded; the run that asked is gone, so it starts nothing. The file keeps every decision for seven
+  days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. The first answer
+  counts, but a refusal always refuses. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators
+  instead of the terminal.
+- The gateway goes on with a turn that ended at an approval, for agents with `durable` and `onApproval: 'suspend'`.
+  The client gets a final `response` with `outcome.status: 'suspended'`, and `GatewayClient.send()` throws an error
+  that says so. The operators see the question until one of them answers, with an `approvalStore` also after a
+  restart. Then the run goes on in its session, and the answer comes as a `response` with the same `request_id`
+  (`onFrame` of the client). Not for webhooks and chat bots. A gateway that is started again goes on by itself with a
+  turn that had its answers when the one before ended.
+- The gateway asks about arguments that JSON cannot hold, such as a `BigInt`; until now the call failed.
   days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. A tool runs
   only after a yes at the gateway that asked; a no counts wherever it is given. A relative path starts at the
   directory of `gateway.yaml`. With `approval_store` in the file, `praisonai-ts gateway start` asks the operators

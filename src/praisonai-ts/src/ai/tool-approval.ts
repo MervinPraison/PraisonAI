@@ -281,6 +281,8 @@ export class ApprovalManager extends SimpleEventEmitter {
     autoApprove?: boolean;
     /** Told about changed arguments or feedback, before this method answers. */
     onDetails?: (details: ToolApprovalDetails) => void;
+    /** @internal Told that no rule decides. Nobody is asked then, and this method answers `false`. */
+    onUndecided?: () => void;
   }): Promise<boolean> {
     const { signal, fallback, owner } = options;
     if (signal?.aborted) return false;
@@ -300,6 +302,10 @@ export class ApprovalManager extends SimpleEventEmitter {
     if (autoApproved) {
       this.emit('auto-approved', { toolName: options.toolName, input: options.input });
       return true;
+    }
+    if (options.onUndecided) {
+      options.onUndecided();
+      return false;
     }
 
     const request: ToolApprovalRequest = {

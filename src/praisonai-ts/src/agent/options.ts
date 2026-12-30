@@ -225,6 +225,23 @@ export interface AgentOptions {
    */
   approval?: boolean | ApprovalManager;
   /**
+   * What a run does while a person decides about a tool, because of `approval`, `autonomy` or the `approval` of the tool:
+   * `'wait'` asks and waits, and no answer is a no. `'suspend'` ends the run there, so that the program may stop, and it
+   * goes on when there is an answer, minutes or weeks later. It needs `durable`, and nobody is asked: `start()` throws a
+   * {@link RunSuspendedError}, or gives `reason: 'suspended'` with `returnOutcome`, with the open questions. The rules of
+   * an `ApprovalManager` still decide by themselves, but not its handlers or a backend. An agent that is a tool or a
+   * handoff of another one can wait too, when both have `'suspend'`. Default: `'wait'`.
+   *
+   * @example
+   * const agent = new Agent({ name: 'Shop', tools: [pay], approval: true, durable: true, onApproval: 'suspend' });
+   * const run = await agent.start(task, { returnOutcome: true });
+   * if (run.reason === 'suspended') await askTheManager(run.runId, run.pendingApprovals);
+   * // On Monday, in any process:
+   * await agent.resolveApproval(runId, approval.id, { approved: true });
+   * await agent.start(task, { resumeRunId: runId });
+   */
+  onApproval?: 'wait' | 'suspend';
+  /**
    * How much it may do alone: `'suggest'` (or `true`) asks before every tool call, `'auto_edit'` lets reads and file
    * edits through, `'full_auto'` never asks. Default: off, and tools run without asking.
    *
@@ -370,7 +387,7 @@ export interface RunOptions {
    * resumed with as many `attachments`. Give the other options of the call again, such as `tools` and `output`.
    * `maxBudget` counts from zero. A run that was cancelled or ran out of time has ended and cannot go on. Do not go on with
    * a run that a Python program is still working on: Python does not see that it is taken. Turns `durable` on for this call.
-   * Default: none.
+   * A run that ended at an approval, with `onApproval: 'suspend'`, goes on in the same way. Default: none.
    *
    * @example
    * const journal = new RunJournal();

@@ -77,6 +77,7 @@ interface Attempt {
 type Rows = readonly JournalEvent[];
 
 export class DurableTeam extends DurableRun {
+  readonly canWait = false;
   private opening?: Promise<unknown>;
   /** The steps of the run before it was cut off, by what they were for, in their order. */
   private readonly stepsBefore = new Map<string, Step[]>();

@@ -9,6 +9,7 @@
  * works, and a database that fails is reported once.
  */
 import type { AgentEvent } from '../agent/simple';
+import { isSuspended } from '../agent/run-suspended';
 import type { AgentCostSummary } from '../agent/features/budget';
 import { redact, redactText } from '../observability/redact';
 import { Logger } from '../utils/logger';
@@ -81,8 +82,10 @@ export class RunRecorder {
   async end(failure?: { error: unknown }): Promise<void> {
     running.get(this.run.agent)?.delete(this);
     const completedAt = Date.now();
+    // It goes on once a person has answered.
+    const waits = isSuspended(failure?.error);
     // A tool that was still at work when the run ended.
-    for (const call of this.calls.values()) this.save({ ...call, status: 'failed', completedAt, error: 'The run ended before the tool did.' });
+    if (!waits) for (const call of this.calls.values()) this.save({ ...call, status: 'failed', completedAt, error: 'The run ended before the tool did.' });
     const { tokensIn, tokensOut, cost, llmCalls } = this.run.usage();
     const promptTokens = tokensIn - this.before.tokensIn;
     const completionTokens = tokensOut - this.before.tokensOut;
@@ -91,9 +94,9 @@ export class RunRecorder {
       // Its earlier turns count as well.
       const { tokenUsage, metadata } = (await this.known()) ?? {};
       await this.db.updateRun(this.run.id, {
-        status: failure ? 'failed' : 'completed',
-        completedAt,
-        ...(failure ? { error: redactText(String((failure.error as Error)?.message ?? failure.error)) } : {}),
+        status: waits ? 'pending' : failure ? 'failed' : 'completed',
+        ...(!waits && { completedAt }),
+        ...(failure && !waits ? { error: redactText(String((failure.error as Error)?.message ?? failure.error)) } : {}),
         ...(known ? {
           tokenUsage: {
             promptTokens: promptTokens + (tokenUsage?.promptTokens ?? 0),

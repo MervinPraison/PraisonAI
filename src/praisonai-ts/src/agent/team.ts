@@ -362,6 +362,9 @@ function assertDurableMember(agent: Agent): void {
     throw new TypeError(`durable does not work with ${JSON.stringify(agent.name ?? 'a member')}: it is not an Agent, so what it does cannot be written down. Call it in the \`handler\` of a task.`);
   }
   agent['checkDurable']();
+  if (agent.onApproval === 'suspend') {
+    throw new TypeError(`onApproval: 'suspend' of the agent ${JSON.stringify(agent.name)} does not work inside a durable AgentTeam, whose run cannot wait for a person.`);
+  }
 }
 
 /** Whether a task that this one depends on has failed, and it did not opt into running without it. */
@@ -966,9 +969,9 @@ export class AgentTeam extends TeamState {
           entry.status = 'failed';
           task?.markFailed();
           // `onError: 'continue'` / `skipOnFailure`: the task fails and the run goes
-          // on, but not when it was cancelled or its budget is spent
+          // on, but not when it was cancelled, waits for a person, or its budget is spent
           // (Python `_handle_task_attempt_error`).
-          const final = code === 'CANCELLED' || code === 'JOURNAL_NOT_WRITTEN' || name === 'AbortError' || name === 'BudgetExceededError';
+          const final = code === 'CANCELLED' || code === 'JOURNAL_NOT_WRITTEN' || code === 'RUN_SUSPENDED' || name === 'AbortError' || name === 'BudgetExceededError';
           if (final || !task?.continuesOnDependencyFailure()) throw error;
           entry.result = '';
           entry.error = message ?? String(error);
