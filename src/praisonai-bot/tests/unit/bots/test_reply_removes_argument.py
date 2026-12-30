@@ -19,6 +19,8 @@ class _Telegram(TelegramApproval):
         if method == "sendMessage":
             self.sent = [*getattr(self, "sent", []), payload["text"]]
             return {"ok": True, "result": {"message_id": 4 + len(self.sent)}}
+        if method == "editMessageText":
+            self.edits = [*getattr(self, "edits", []), (payload["message_id"], len(self.sent), payload["text"])]
         if method == "getUpdates":
             replies = [{"text": text, "from": {"id": 7}, "chat": {"id": 9}, "reply_to_message": {"message_id": n}}
                        for n, text in ((5, "yes, but as I say"), (6, self.last))]
@@ -65,6 +67,9 @@ def test_a_telegram_reply_changes_and_removes_arguments(monkeypatch, answer, res
         assert len(backend.sent) == 2
         assert ("recursive" in backend.sent[1]) is ("recursive" not in str(answer.get("removed_args")))
         assert "/a" not in backend.sent[1] or ran[0][0] == "/a"
+        # The first question is closed before the second one comes, and is not marked as approved.
+        assert [(message, sent) for message, sent, _ in backend.edits] == [(5, 1), (6, 2)]
+        assert "Changed" in backend.edits[0][2] and "Approved" in backend.edits[1][2]
 
 
 def test_the_model_that_reads_a_reply_gets_no_argument_values(monkeypatch):

@@ -15,7 +15,7 @@ import os
 import re
 import time
 from dataclasses import replace
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from praisonaiagents.approval.utils import explicit_approval
 
@@ -269,6 +269,16 @@ async def classify_with_llm(
         return {"approved": False, "reason": f"Could not classify response: {text}", "modified_args": {}}
 
 
+def decision_status(decision: Any) -> Tuple[str, str]:
+    """The emoji and the words for a decision, for the message that asked."""
+    if decision.approved:
+        return "✅", "Approved"
+    metadata = decision.metadata or {}
+    if metadata.get("timeout"):  # unanswered: make it explicit that nothing ran, not a human denial
+        return "⌛", "Timed out — not run"
+    return ("✏️", "Changed") if metadata.get("changed") else ("❌", "Denied")
+
+
 class DurableApprovalMixin:
     """Optional durability for chat-channel approval backends.
 
@@ -324,13 +334,17 @@ class DurableApprovalMixin:
                 exc_info=True,
             )
 
-    async def _confirm_edits(self, request: Any, decision: Any) -> Any:
+    async def _confirm_edits(self, request: Any, decision: Any, close: Callable[[Any], Awaitable[None]]) -> Any:
         """Show a call that a free-text reply changed once more, and return the answer to that.
 
         A reply that is no plain "yes" is read by an LLM, so the person approves the result.
+        *close* writes a decision into the message that was answered, which also takes its buttons away.
         """
         if not decision.approved or not (decision.modified_args or getattr(decision, "removed_args", None)):
+            await close(decision)
             return decision
+        await close(replace(decision, approved=False, metadata={"changed": True},
+                            reason="Your reply changed the call. Please answer the new question."))
         from praisonaiagents.approval.utils import approved_arguments
 
         # Without an id, the store keeps the one entry of the original request.

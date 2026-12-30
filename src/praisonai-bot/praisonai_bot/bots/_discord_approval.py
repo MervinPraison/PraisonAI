@@ -32,6 +32,7 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    decision_status,
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
@@ -188,11 +189,11 @@ class DiscordApproval(DurableApprovalMixin):
                 decision = await self._poll_for_response(
                     channel_id, msg_id, request=request, session=session,
                 )
-                decision = await self._confirm_edits(request, enforce_deny_only(decision, deny_only))
 
                 # 3. Update original message with result
-                await self._update_message(
-                    channel_id, msg_id, request, decision, session=session,
+                decision = await self._confirm_edits(
+                    request, enforce_deny_only(decision, deny_only),
+                    lambda d: self._update_message(channel_id, msg_id, request, d, session=session),
                 )
 
                 await self._resolve_pending(request, decision)
@@ -364,19 +365,8 @@ class DiscordApproval(DurableApprovalMixin):
         session: Optional[Any] = None,
     ) -> None:
         """Update the original approval message with the decision."""
-        if decision.approved:
-            status_emoji = "✅"
-            status_text = "Approved"
-            color = 0x00FF00
-        elif (decision.metadata or {}).get("timeout"):
-            # Unanswered: make it explicit nothing ran, not a human denial.
-            status_emoji = "⌛"
-            status_text = "Timed out — not run"
-            color = 0x808080
-        else:
-            status_emoji = "❌"
-            status_text = "Denied"
-            color = 0xFF0000
+        status_emoji, status_text = decision_status(decision)
+        color = {"Approved": 0x00FF00, "Denied": 0xFF0000}.get(status_text, 0x808080)
 
         approver = decision.approver or "system"
 
