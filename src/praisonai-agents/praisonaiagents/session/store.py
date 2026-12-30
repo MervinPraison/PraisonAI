@@ -563,10 +563,46 @@ class SessionData:
         """
         return self._working_history_with_start(max_messages)[0]
 
+    @staticmethod
+    def _group_tool_results(messages):
+        """Put each first matching result beside its call in the model view."""
+        pending = {}
+        results = {}
+        linked = set()
+        moved = False
+        for index, row in enumerate(messages):
+            if row.role == "assistant" and row.tool_calls:
+                for call in row.tool_calls:
+                    if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]:
+                        pending[call["id"]] = index
+            elif row.role == "tool" and isinstance(row.tool_call_id, str) and row.tool_call_id in pending:
+                caller = pending.pop(row.tool_call_id)
+                siblings = results.setdefault(caller, [])
+                moved |= index != caller + len(siblings) + 1
+                siblings.append(row)
+                linked.add(index)
+        if not moved:
+            return messages
+
+        grouped = []
+        for index, row in enumerate(messages):
+            if index not in linked:
+                grouped.append(row)
+                grouped.extend(results.get(index, ()))
+        return grouped
+
+    def _recent_working_rows(self, messages, limit):
+        grouped = self._group_tool_results(messages)
+        recent, start = self._recent_conversation(grouped, limit)
+        if grouped is not messages and recent:
+            # Checkpoint validation still uses the first retained raw row.
+            start = next(i for i, row in enumerate(messages) if row is recent[0])
+        return recent, start
+
     def _working_history_with_start(self, max_messages):
         checkpoint = self.last_compaction
         if checkpoint is None:
-            recent, start = self._recent_conversation(self.messages, max_messages)
+            recent, start = self._recent_working_rows(self.messages, max_messages)
             return [m.to_llm_message() for m in recent], start
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
@@ -574,10 +610,12 @@ class SessionData:
         tail, start = self.messages[index:], index
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
-            tail, start = self._recent_conversation(tail, budget) if budget else ([], len(tail))
+            tail, start = self._recent_working_rows(tail, budget) if budget else ([], len(tail))
             start += index
             remaining = budget - sum(m.role != "tool" and not m.tool_calls for m in tail)
             systems = systems[-remaining:] if remaining else []
+        else:
+            tail = self._group_tool_results(tail)
         history = [m.to_llm_message() for m in systems]
         history.append(checkpoint.as_message())
         history.extend(m.to_llm_message() for m in tail)
@@ -1874,28 +1912,20 @@ class DefaultSessionStore:
 
     @staticmethod
     def _append_session_message(session: SessionData, message: SessionMessage) -> None:
-        """Keep a late tool result with the assistant call that requested it."""
-        if message.role == "tool" and message.tool_call_id:
-            for caller_index in range(len(session.messages) - 1, -1, -1):
-                candidate = session.messages[caller_index]
-                if candidate.role != "assistant" or not candidate.tool_calls:
-                    continue
-                call_ids = {
-                    call.get("id") for call in candidate.tool_calls if isinstance(call, dict)
-                }
-                if message.tool_call_id not in call_ids:
-                    continue
-                index = caller_index + 1
-                while index < len(session.messages):
-                    sibling = session.messages[index]
-                    if sibling.role != "tool" or sibling.tool_call_id not in call_ids:
-                        break
-                    index += 1
-                if session.last_compaction and caller_index < session.last_compaction.message_index:
-                    # The stored summary omitted this result and hides its call.
-                    session.last_compaction = None
-                session.messages.insert(index, message)
-                return
+        """Keep arrival order and invalidate a checkpoint hiding a newly completed call."""
+        checkpoint = session.last_compaction
+        if checkpoint and message.role == "tool" and (call_id := message.tool_call_id):
+            for index in range(len(session.messages) - 1, -1, -1):
+                row = session.messages[index]
+                if row.role == "tool" and row.tool_call_id == call_id:
+                    break  # a deferred update follows an already recorded result
+                if row.role == "assistant" and any(
+                    call.get("id") == call_id for call in row.tool_calls or ()
+                    if isinstance(call, dict)
+                ):
+                    if index < checkpoint.message_index:
+                        session.last_compaction = None
+                    break
         session.messages.append(message)
 
     def _append_rows(

@@ -927,7 +927,12 @@ async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path, back
         store.add_message("s", "tool", "Found", tool_call_id=calls[-1]["id"])
 
     reopened = store_class(session_dir=str(tmp_path))
-    history = reopened.get_chat_history("s")
+    raw = reopened.get_chat_history("s")
+    expected_raw = ["user", "assistant", "tool", "tool", "user", "assistant"]
+    if late:
+        expected_raw = ["user", "assistant", "tool", "user", "assistant", "tool"]
+    assert [m["role"] for m in raw] == expected_raw
+    history = reopened.get_working_history("s")
     assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user", "assistant"]
     assert [m["tool_call_id"] for m in history[2:4]] == ["first", "second"]
 
@@ -936,6 +941,15 @@ async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path, back
     assert await resumed.achat("Continue", stream=False) == "Resumed"
     request = client.requests[-1]
     assert [m["tool_call_id"] for m in request if m["role"] == "tool"] == ["first", "second"]
+    if late:
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        view_history, view = reopened._working_history_view("s")
+        assert view_history[:len(history)] == history
+        # A summary cannot claim a reordered prefix of the recorded transcript.
+        assert not reopened._write_compaction_checkpoint(
+            "s", CompactionCheckpoint("Summary"), view_history, view,
+        )
 
 
 @pytest.mark.parametrize("backend", ["json", "sqlite"])
