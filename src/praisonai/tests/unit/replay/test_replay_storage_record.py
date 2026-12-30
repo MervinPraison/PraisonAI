@@ -194,7 +194,7 @@ def test_recipe_save_replay_success_passes_emitter(traces_dir, monkeypatch):
 
 class _FakeWorkflow:
     name = "wf"
-    steps = []
+    steps = ["one"]
     planning = False
     reasoning = False
     framework = "praisonai"

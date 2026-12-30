@@ -399,6 +399,19 @@ class GatewayHandler:
         # substitution — daemons don't inherit shell env.
         _load_praisonai_env_file()
 
+        # Refused here, before anything is saved: a tunnel that cannot start must not
+        # replace the saved flags of a running gateway (#8519). After the env file,
+        # which may set the PATH that the program is on.
+        if tunnel is not None:
+            from praisonai_bot.gateway.auth import GatewayStartupError
+            from praisonai_bot.gateway.tunnel import _find_program
+
+            try:
+                _find_program(tunnel)
+            except GatewayStartupError as e:
+                print(f"Fatal config error: {e}")
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
+
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
         # PluginManager and the gateway's inbound-hook loader both honour it.

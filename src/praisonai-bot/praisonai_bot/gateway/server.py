@@ -588,6 +588,26 @@ def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any
         logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
 
 
+def _apply_session_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
+    """Hand a channel's ``session:`` block to ``build_session_manager``.
+
+    BotConfig has no field for it, so it travels in reserved metadata. An
+    omitted or null block keeps the defaults. An empty mapping is explicit.
+    """
+    session = ch_cfg.get("session")
+    if session is None:
+        return
+
+    from praisonai_bot.bots._session import _GATEWAY_CHANNEL_SESSION_METADATA_KEY
+
+    if ch_cfg.get("max_history") is not None:  # the older place of this key, which wins
+        session = {**session, "max_history": ch_cfg["max_history"]}
+    config_kwargs["metadata"] = {
+        **(config_kwargs.get("metadata") or {}),
+        _GATEWAY_CHANNEL_SESSION_METADATA_KEY: session,
+    }
+
+
 def _should_bypass_loopback_auth(
     bind_host: Optional[str],
     client_host: Optional[str],
@@ -1865,6 +1885,7 @@ class WebSocketGateway:
         self._tunnel = None
         self._tunnel_provider: Optional[str] = None
         self._tunnel_override: Optional[str] = None
+        self._tunnel_origin: Optional[str] = None  # what it added to allowed_origins
         # Issue #2798/#3911: application-level connection-liveness heartbeat +
         # half-open reaper. The background task emits ``PING`` at the configured
         # interval and closes any session whose ``last_activity`` exceeds the
@@ -2305,20 +2326,31 @@ class WebSocketGateway:
             and for the other reasons listed at ``_readiness_failures``.
 
             ``degraded`` lists channels that are down but do not block
-            readiness; they never change the status code.
+            readiness, and ``event-loop-busy`` while the loop lags; they never
+            change the status code. ``retry_after`` (seconds) comes with the
+            latter.
             """
             failing = await self._readiness_failures()
             degraded = self._channel_readiness()[1]
+            busy = not failing and self._loop_busy()
+            if busy:
+                degraded.append("event-loop-busy")
+            # As on /health, channel names are for an authenticated operator.
+            if await _check_auth(request) is not None:
+                failing, degraded = (
+                    list(dict.fromkeys(entry.partition(":")[0] for entry in entries))
+                    for entries in (failing, degraded)
+                )
             uptime = time.time() - self._started_at if self._started_at else 0
-            return JSONResponse(
-                {
-                    "ready": not failing,
-                    "failing": failing,
-                    "degraded": degraded,
-                    "uptime": uptime,
-                },
-                status_code=200 if not failing else 503,
-            )
+            payload = {
+                "ready": not failing,
+                "failing": failing,
+                "degraded": degraded,
+                "uptime": uptime,
+            }
+            if busy:
+                payload["retry_after"] = 2
+            return JSONResponse(payload, status_code=200 if not failing else 503)
         
         async def live(request):
             """GET /live — liveness probe.
@@ -2382,7 +2414,11 @@ class WebSocketGateway:
             out and the token was not compared. Only failures are counted. A
             direct loopback peer (no forwarding headers) is never gated.
             """
-            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
+            direct_local = (
+                is_loopback(peer_ip or "")
+                and not _has_forwarding_headers(headers)
+                and not self._tunnel_provider  # its program connects from loopback too
+            )
             if direct_local:
                 return token_matches(token, self.config.auth_token), 0.0
             key = _client_subject(peer_ip, headers)
@@ -2561,7 +2597,13 @@ class WebSocketGateway:
             configured, this returns the raw socket peer — today's behaviour.
             """
             peer = peer_ip or "unknown"
-            return _attribute(peer, headers, _trusted_proxy_list())
+            trusted = _trusted_proxy_list()
+            if self._tunnel_provider and is_loopback(peer):
+                # The tunnel program appends the real client. Count each client by
+                # itself, or one of them could use up the limits of all others. For
+                # attribution only: its identity headers stay untrusted (#8519).
+                trusted = [*trusted, peer]
+            return _attribute(peer, headers, trusted)
 
         def _trusted_proxy_list() -> list:
             """Return the live declared trusted-proxy set (IPs / CIDRs)."""
@@ -2593,11 +2635,16 @@ class WebSocketGateway:
         def _attribute(peer, headers, trusted) -> str:
             if resolve_ingress_attribution is None or not trusted:
                 return peer
+            # A proxy may append its client as a header of its own; ``get`` would
+            # return the first one, which the client can choose.
+            get_all = getattr(headers, "getlist", None)
+            forwarded = (
+                ", ".join(get_all("x-forwarded-for")) if get_all
+                else headers.get("x-forwarded-for")
+            )
             attr = resolve_ingress_attribution(
                 peer_ip=peer,
-                forwarded_for=parse_forwarded_for(
-                    headers.get("x-forwarded-for")
-                ),
+                forwarded_for=parse_forwarded_for(forwarded),
                 real_ip=headers.get("x-real-ip"),
                 trusted_proxies=trusted,
             )
@@ -2721,8 +2768,10 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
-                websocket.headers
+            _direct_local = (
+                is_loopback(peer_ip)
+                and not _has_forwarding_headers(websocket.headers)
+                and not self._tunnel_provider
             )
             # With a tunnel, a loopback bind serves remote clients as well.
             _local_bind = is_loopback(self._host) and not self._tunnel_provider
@@ -3644,6 +3693,8 @@ class WebSocketGateway:
             Route("/_wake", _guard(wake_handler, OperatorScope.ADMIN), methods=["POST"]),
             WebSocketRoute("/ws", websocket_endpoint),
         ]
+        from .portals import portal_routes
+        routes += portal_routes(self, _guard, _client_subject)
 
         # Issue #2715: additive, config-gated OpenAI-compatible / MCP protocol
         # surfaces on the SAME app and auth. Each request dispatches into the
@@ -3857,6 +3908,8 @@ class WebSocketGateway:
             # Uvicorn leaves the port open when ``serve()`` is cancelled.
             for listener in getattr(server, "servers", ()):
                 listener.close()
+            if self._portals is not None:  # SIGTERM ends here without ``stop()``
+                self._portals.close_all()
             await self._close_tunnel()
             self._disarm_watchdog()
             self._vitals.stop()
@@ -3900,7 +3953,7 @@ class WebSocketGateway:
         loaded = self._loaded_config
         if loaded and not self._tunnel_override and not (loaded.get("gateway") or {}).get("tunnel"):
             return  # a reload removed it during the start
-        tunnel = self._tunnel = GatewayTunnel(self._tunnel_provider, self._port)
+        tunnel = self._tunnel = GatewayTunnel(self._tunnel_provider, self._port, self._host)
         starting = asyncio.create_task(tunnel.start())
         try:
             # A stop request only sets ``should_exit``, and a reload that removes the
@@ -3925,12 +3978,21 @@ class WebSocketGateway:
             await tunnel.close()
             return
         # A browser page served from the public address sends it as its Origin.
-        self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
+        origins = self.config.allowed_origins or []
+        if address not in origins:
+            self.config.allowed_origins = [*origins, address]
+            self._tunnel_origin = address
         print(f"Public URL: {address}", flush=True)
 
     async def _close_tunnel(self) -> None:
         """End the tunnel program, if one runs (idempotent)."""
         tunnel, self._tunnel = self._tunnel, None
+        origin, self._tunnel_origin = self._tunnel_origin, None
+        if origin:
+            # The provider may give the address to somebody else next.
+            self.config.allowed_origins = [
+                o for o in self.config.allowed_origins or [] if o != origin
+            ]
         if tunnel is not None:
             try:
                 await tunnel.close()
@@ -5125,7 +5187,9 @@ class WebSocketGateway:
         
         for session_id in list(self._sessions.keys()):
             self.close_session(session_id)
-        
+        if self._portals is not None:
+            self._portals.close_all()
+
         if self._server:
             self._server.should_exit = True
 
@@ -5619,7 +5683,7 @@ class WebSocketGateway:
                         "server_min_version": MIN_PROTOCOL_VERSION,
                         "server_max_version": MAX_PROTOCOL_VERSION,
                         "presence": presence_snapshot,  # Presence snapshot
-                        "health": self.health(),  # Health status
+                        "health": self._health_for_client(client_id),
                     },
                     replay_events=replay_events,
                     since_cursor=since_cursor,
@@ -7702,6 +7766,26 @@ class WebSocketGateway:
             self._request_channel = _GatewayRequestChannel(self)
         return self._request_channel
 
+    # A class default, so a gateway built without ``__init__`` can close sessions.
+    _portals: Optional[Any] = None
+
+    @property
+    def portals(self) -> Any:
+        """Private links to local web services (``PortalRegistry``), made on first use."""
+        if self._portals is None:
+            from .portals import PortalRegistry
+
+            self._portals = PortalRegistry(self._bound_port)
+        return self._portals
+
+    def _bound_port(self) -> int:
+        """The port served now. With port 0 the system chose it at bind time."""
+        if not self._port:
+            for server in getattr(self._server, "servers", None) or ():
+                for sock in server.sockets:
+                    return sock.getsockname()[1]
+        return self._port
+
     def _session_client_id(self, session_id: str) -> Optional[str]:
         """Return the client_id currently bound to ``session_id`` (if any)."""
         session = self._sessions.get(session_id)
@@ -9049,7 +9133,9 @@ class WebSocketGateway:
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
-        
+        if self._portals is not None:
+            self._portals.close_session(session_id)
+
         logger.info(f"Session closed: {session_id}")
         return True
     
@@ -9356,6 +9442,15 @@ class WebSocketGateway:
         """
         allowed = self._client_agents.get(client_id)
         return allowed is None or agent_id in allowed
+
+    def _health_for_client(self, client_id: str) -> Dict[str, Any]:
+        """``health()`` without the CPU and loop readings for a client that
+        may not read ``/metrics``, where they need the READ scope (#8522)."""
+        data = self.health()
+        if not self._client_has_scope(client_id, OperatorScope.READ):
+            data.pop("event_loop", None)
+            data.pop("cpu", None)
+        return data
 
     def _client_has_scope(self, client_id: str, scope: OperatorScope) -> bool:
         """Whether a connected client holds ``scope`` (ADMIN implies all).
@@ -10079,6 +10174,20 @@ class WebSocketGateway:
         failing += self._channel_readiness()[0]
         return failing
 
+    def _loop_busy(self) -> bool:
+        """Whether the last three timers all fired at least 500 ms late (#8522).
+
+        One slow timer is a spike and must not make ``/ready`` flap.
+        """
+        delays = self._vitals.recent_delays()
+        return len(delays) == 3 and min(delays) >= 0.5
+
+    def _prune_degraded_channels(self, configured: Any) -> None:
+        """Forget the degraded channels that the configuration no longer has."""
+        for name in [n for n in self._degraded_channels if n not in configured]:
+            del self._degraded_channels[name]
+            self._clear_degraded_owner("channel", name)
+
     def _channel_readiness(self) -> Tuple[List[str], List[str]]:
         """Split channels that are down into ``(failing, degraded)``.
 
@@ -10715,6 +10824,9 @@ class WebSocketGateway:
                             # Remove from TTL tracking
                             self._session_ttls.pop(sid, None)
                             
+                            if self._portals is not None:  # also an evicted one
+                                self._portals.close_session(sid)
+
                             # Delete from persistent store
                             if self._session_store:
                                 self._session_store.delete_session(sid)
@@ -11158,6 +11270,7 @@ class WebSocketGateway:
         # and missing-token failures raise ``ValueError`` here, which the CLI
         # maps to the fatal-config exit code (78) so supervisors don't
         # crash-loop.
+        from praisonai_bot.bots._channel_access import whatsapp_mode
         from praisonai_bot.bots._config_schema import (
             migrate_legacy_config,
             validate_gateway_config,
@@ -11205,14 +11318,11 @@ class WebSocketGateway:
             for cname, cdef in channels_cfg.items():
                 if not isinstance(cdef, dict):
                     continue
-                platform = str(cdef.get("platform", cname)).lower()
-                is_wa_web = (
-                    platform == "whatsapp"
-                    and str(cdef.get("mode", cdef.get("whatsapp_mode", "cloud")))
-                    .lower()
-                    .strip()
-                    == "web"
-                )
+                platform = str(_resolve(cdef.get("platform", cname))).lower()
+                is_wa_web = platform == "whatsapp" and whatsapp_mode({
+                    "mode": _resolve(cdef.get("mode")),
+                    "whatsapp_mode": _resolve(cdef.get("whatsapp_mode")),
+                }) == "web"
                 if (
                     "token" not in cdef
                     and platform not in _tokenless
@@ -11297,7 +11407,7 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, "") or key == "unknown_user_policy":
+                        if existing.get(key) in (None, "") or key in ("unknown_user_policy", "mode"):
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
@@ -11957,6 +12067,7 @@ class WebSocketGateway:
         from praisonaiagents.bots import BotConfig
         from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
 
+        self._prune_degraded_channels(channels_cfg)
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
             token = ch_cfg.get("token", "")
@@ -12024,6 +12135,7 @@ class WebSocketGateway:
             # runaway A<->B reply loop using the per-pair sliding-window budget.
             _apply_bot_loop_config(config_kwargs, ch_cfg)
             _apply_turn_settings(config_kwargs, ch_cfg)
+            _apply_session_settings(config_kwargs, ch_cfg)
 
             # Only pass default_tools when the channel explicitly overrides it,
             # so BotConfig's own default_factory stays the single source of truth.
@@ -13110,11 +13222,8 @@ class WebSocketGateway:
                 bot._on_inbound = lambda: self._record_channel_inbound(channel_name)
             return
 
-        @bot.on_message
-        async def _routed_message_handler(message):
-            if not message.sender:
-                return
-            gateway._record_channel_inbound(channel_name)
+        def _facts_of(message):
+            """The routing context of a message, and the facts its route is chosen by."""
             # Determine routing context from channel type
             ch_type = message.channel.channel_type if message.channel else ""
             is_dm = ch_type in ("dm", "private")
@@ -13150,7 +13259,9 @@ class WebSocketGateway:
                     channel_meta.get("parent_channel_id")
                     or channel_meta.get("parent_id")
                 )
-            facts = gateway._build_route_facts(
+            if thread_id is not None and gateway._is_telegram_bot(bot):
+                parent_channel_id = channel_id  # a forum topic lives in its chat
+            return routing_ctx, gateway._build_route_facts(
                 routing_ctx,
                 peer=peer,
                 roles=roles,
@@ -13160,6 +13271,18 @@ class WebSocketGateway:
                 guild_id=guild_id,
                 parent_channel_id=parent_channel_id,
             )
+
+        # Commands run before the handler below, and need the profile too.
+        (getattr(bot, "_adapter", None) or bot)._profile_of = lambda message: gateway._resolve_profile_for_message(
+            channel_name, facts=_facts_of(message)[1]
+        )
+
+        @bot.on_message
+        async def _routed_message_handler(message):
+            if not message.sender:
+                return
+            gateway._record_channel_inbound(channel_name)
+            routing_ctx, facts = _facts_of(message)
             agent = gateway._resolve_agent_for_message(
                 channel_name, routing_ctx, facts=facts
             )
@@ -13253,7 +13376,15 @@ class WebSocketGateway:
         reset_generations: dict[str, int] = {}
         resets_done: dict[str, int] = {}
 
-        def _session_key(message: Any, chat_id: str) -> str:
+        def _topic_id(update: Update, message: Any) -> str:
+            """The forum topic, which has its own transcript with ``per_chat``.
+
+            A reply outside a forum also has a thread id, but is not a topic.
+            """
+            in_topic = getattr(update.message, "is_topic_message", False)
+            return (getattr(message, "thread_id", None) or "") if in_topic else ""
+
+        def _session_key(message: Any, chat_id: str, topic: str) -> str:
             """The key ``chat()``/``reset()`` will use for this turn."""
             user_id = message.sender.user_id if message.sender else "unknown"
             session = getattr(bot, "_session", None)
@@ -13265,6 +13396,7 @@ class WebSocketGateway:
                     user_id,
                     account=getattr(bot.config, "account", "default"),
                     chat_id=chat_id,
+                    thread_id=topic,
                 )
             except Exception:  # pragma: no cover — defensive
                 return f"{user_id}|{chat_id}"
@@ -13281,9 +13413,15 @@ class WebSocketGateway:
                 unanswered.pop(id(update), None)
 
         async def _accept_inbound(update: Update, command: str = ""):
+            from praisonai_bot.bots._group_policy import record_passive_group_message
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
 
-            message = await process_inbound_telegram_message(update, bot)
+            message = await process_inbound_telegram_message(
+                update, bot,
+                on_passive=lambda seen: record_passive_group_message(
+                    bot, seen, thread_id=_topic_id(update, seen)
+                ),
+            )
             if message:
                 self._record_channel_inbound(name)
                 user_id = message.sender.user_id if message.sender else "unknown"
@@ -13324,6 +13462,7 @@ class WebSocketGateway:
             # Forum-topic id doubles as the thread fact for per-thread routing
             # (Issue #4839); the parent is the chat the topic lives under.
             thread_id = getattr(message, "thread_id", None)
+            topic = _topic_id(update, message)
             facts = gateway._build_route_facts(
                 routing_ctx,
                 peer=user_id,
@@ -13380,6 +13519,13 @@ class WebSocketGateway:
                 "message_id": str(update.message.message_id),
                 "account": getattr(bot.config, "account", "default"),
             }
+            if getattr(getattr(bot, "_session", None), "_session_scope", "") == "per_chat":
+                # A shared transcript needs the topic and the name of the speaker.
+                _session_ids["thread_id"] = topic
+                _session_ids["user_name"] = (
+                    getattr(message.sender, "username", None)
+                    or getattr(message.sender, "display_name", None) or ""
+                )
 
             streamer = None
             try:
@@ -13401,7 +13547,7 @@ class WebSocketGateway:
                     or getattr(update.message, "sticker", None)
                 )
                 generation = reset_generations.get(
-                    _session_key(message, chat_id or ""), 0
+                    _session_key(message, chat_id or "", topic), 0
                 )
                 if chat_id and should_debounce_inbound(
                     # Eligibility is judged on the raw inbound text, exactly as
@@ -13439,7 +13585,7 @@ class WebSocketGateway:
                     )
                 async with turn_lock:
                     if resets_done.get(
-                        _session_key(message, chat_id or ""), 0
+                        _session_key(message, chat_id or "", topic), 0
                     ) > generation:
                         # ``/new`` ran while this message waited in the window:
                         # the session it was written for is gone, so drop the
@@ -13477,6 +13623,8 @@ class WebSocketGateway:
                         streamer = DraftStreamer(
                             bot, str(chat_id), stream_config,
                             rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
+                            reply_to=update.message.message_id,
+                            thread_id=send_message.keywords.get("thread_id", ""),
                         )
                         try:
                             await streamer.start()
@@ -13491,9 +13639,8 @@ class WebSocketGateway:
                     # this chat (and forum topic).
                     from praisonai_bot.bots._room import reply_target
 
-                    _topic = message.thread_id if getattr(update.message, "is_topic_message", False) else ""
                     _chat_type = getattr(getattr(update.message, "chat", None), "type", "") or ""
-                    with reply_target(agent, chat_id, _topic, _chat_type) as voiced:
+                    with reply_target(agent, chat_id, topic, _chat_type) as voiced:
                         # Show typing indicator with renewal during long operation
                         if bot.config.typing_indicator:
                             from praisonai_bot.bots._typing_indicator import with_typing_renewal
@@ -13614,7 +13761,8 @@ class WebSocketGateway:
             # Bump the generation of the session being cleared, so a message
             # buffered for that same session is dropped while a different
             # session's window keeps running.
-            session_key = _session_key(message, chat_id)
+            topic = _topic_id(update, message)
+            session_key = _session_key(message, chat_id, topic)
             generation = reset_generations.get(session_key, 0) + 1
             reset_generations[session_key] = generation
             async with turn_lock:
@@ -13623,6 +13771,7 @@ class WebSocketGateway:
                     user_id,
                     account=getattr(bot.config, "account", "default"),
                     chat_id=chat_id,
+                    thread_id=topic,
                 )
                 resets_done[session_key] = generation
             await update.message.reply_text("Session reset. Starting fresh conversation.")
@@ -14144,6 +14293,7 @@ class WebSocketGateway:
             self._shell_routed_agents.pop(key, None)
         
         # Start the channel again with new config
+        self._prune_degraded_channels(channels_cfg)
         if channel_name in channels_cfg:
             ch_cfg = channels_cfg[channel_name]
             await self._start_single_channel(channel_name, ch_cfg)
@@ -14218,6 +14368,7 @@ class WebSocketGateway:
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
         _apply_turn_settings(config_kwargs, ch_cfg)
+        _apply_session_settings(config_kwargs, ch_cfg)
 
         # Only pass default_tools when the channel explicitly overrides it
         _raw_yaml_tools = ch_cfg.get("default_tools")

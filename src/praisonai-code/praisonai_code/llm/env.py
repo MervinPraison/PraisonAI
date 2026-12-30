@@ -83,8 +83,8 @@ def _build_provider_defaults() -> tuple:
             ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
             ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
             ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-            ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-            ("COHERE_API_KEY", "cohere/command-r"),
+            ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+            ("COHERE_API_KEY", "cohere/command-a-03-2025"),
             ("OPENROUTER_API_KEY", f"openrouter/openai/{DEFAULT_FALLBACK_MODEL}"),
             ("OLLAMA_HOST", "ollama/llama3.2"),
         )

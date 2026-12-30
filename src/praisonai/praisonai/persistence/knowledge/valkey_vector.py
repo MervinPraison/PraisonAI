@@ -9,7 +9,7 @@ import re
 import struct
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
 from .._valkey_client import create_valkey_client
 
 try:
@@ -17,7 +17,7 @@ try:
     from glide_sync import (
         TextField, NumericField, VectorField, VectorFieldAttributesHnsw,
         VectorAlgorithm, DistanceMetricType, VectorType,
-        FtCreateOptions, DataType, FtSearchOptions, ReturnField,
+        FtCreateOptions, DataType, FtSearchLimit, FtSearchOptions, ReturnField,
     )
     from glide_sync import Batch
 except ImportError:
@@ -25,7 +25,7 @@ except ImportError:
     Batch = None
     TextField = NumericField = VectorField = VectorFieldAttributesHnsw = None
     VectorAlgorithm = DistanceMetricType = VectorType = None
-    FtCreateOptions = DataType = FtSearchOptions = ReturnField = None
+    FtCreateOptions = DataType = FtSearchLimit = FtSearchOptions = ReturnField = None
 
 
 _SEARCH_SPECIAL_RE = re.compile(r'([,.<>{}\[\]"\'\\:;!@#$%^&*()\-+=~?/| \t])')
@@ -250,6 +250,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
                     ReturnField("score"),
                 ],
                 params={"vec": packed},
+                limit=FtSearchLimit(0, limit),  # without this Valkey returns ten rows at most
             )
             raw = ft.search(client, index_name, query, options)
         except Exception as e:
@@ -340,8 +341,7 @@ class ValkeyVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Delete documents by IDs. Filter-based deletion is not supported."""
-        if filters and not ids:
-            raise NotImplementedError("Filter-based deletion is not supported by the Valkey backend")
+        refuse_filters(filters, "Valkey", "delete")
         if not ids:
             return 0
 

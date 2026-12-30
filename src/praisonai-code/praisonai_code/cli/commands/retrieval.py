@@ -80,6 +80,8 @@ def retrieval_profiler(profile: bool, profile_out: Optional[Path], profile_top: 
 
 
 _SCOPE_KEYS = ("user_id", "agent_id", "run_id")
+#: Whose knowledge it is when a command is used without a scope.
+_DEFAULT_USER_ID = "default_user"
 
 
 def resolve_scope(file_config: Optional[dict] = None, **flags: Optional[str]) -> dict:
@@ -87,7 +89,8 @@ def resolve_scope(file_config: Optional[dict] = None, **flags: Optional[str]) ->
 
     Returns only the keys that are set, so callers can pass the result
     straight to ``knowledge.add``/``search`` or ``query`` as ``**kwargs``.
-    No default scope is invented: an unscoped call stays unscoped.
+    The stores refuse a call without a scope, so with none set every command
+    uses the same default user: what ``index`` stores, ``query`` finds.
     """
     cfg = file_config if isinstance(file_config, dict) else {}
     scope = {}
@@ -95,7 +98,7 @@ def resolve_scope(file_config: Optional[dict] = None, **flags: Optional[str]) ->
         value = flags.get(key) or cfg.get(key)
         if value:
             scope[key] = str(value)
-    return scope
+    return scope or {"user_id": _DEFAULT_USER_ID}
 
 
 def _load_config(config: Optional[Path]) -> dict:
@@ -309,10 +312,9 @@ def query_command(
                 rerank_str = " with reranking" if rerank else ""
                 console.print(f"[dim]Querying collection '{collection}' using {strategy_str}{rerank_str}, top_k={top_k}...[/dim]")
             
-            if scope:
-                # Match the indexing scope without adding the new Agent's IDs.
-                scope.setdefault("user_id", None)
-                scope.setdefault("agent_id", None)
+            # Match the indexing scope without adding the new Agent's IDs.
+            scope.setdefault("user_id", None)
+            scope.setdefault("agent_id", None)
             result = agent.query(question, **scope)
             
             console.print(Panel(
