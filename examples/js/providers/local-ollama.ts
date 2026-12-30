@@ -19,10 +19,7 @@ async function main() {
   const ollamaAgent = new Agent({
     name: 'LocalLlama',
     instructions: 'You are a helpful local AI assistant running on Ollama.',
-    llm: 'ollama/llama3.2',
-    llmConfig: {
-      baseUrl: process.env.OLLAMA_BASE_URL || 'http://localhost:11434'
-    }
+    llm: 'ollama/llama3.2' // at OLLAMA_BASE_URL, or on this machine
   });
 
   console.log('Testing Ollama local model...\n');

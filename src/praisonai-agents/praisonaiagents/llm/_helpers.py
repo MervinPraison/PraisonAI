@@ -46,6 +46,26 @@ def _tool_turns_for_response(captured, response):
     return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
+def _answer_open_calls(error, messages, skipped=()):
+    """Give every call of the last tool round a result after ``error`` ended the turn.
+
+    Providers refuse a call without a result. Returns the position of the round in
+    ``messages``, or None when each of its calls has a result already.
+    """
+    start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("tool_calls")), None)
+    if start is None:
+        return None
+    answered = {m.get("tool_call_id") for m in messages[start + 1:] if m.get("role") == "tool"}
+    ids = [call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+           for call in messages[start]["tool_calls"]]
+    missing = [call_id for call_id in ids if call_id and call_id not in answered and call_id not in skipped]
+    if not missing:
+        return None
+    text = json.dumps({"error": f"The turn was stopped, so the result of this call is unknown. {error}"})
+    messages.extend({"role": "tool", "tool_call_id": call_id, "content": text} for call_id in missing)
+    return start
+
+
 def _rebind_tool_turns(original, replacement):
     """Associate a converted answer with the provider response's tool turns."""
     captured = _captured_tool_turns.get()

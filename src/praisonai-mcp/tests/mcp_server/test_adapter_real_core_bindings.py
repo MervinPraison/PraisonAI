@@ -21,6 +21,8 @@ Network/credential/runtime errors are *allowed* — they prove the call bound
 and executed.
 """
 
+from typing import Dict, List, Optional
+
 import pytest
 
 pytest.importorskip("praisonaiagents")
@@ -267,15 +269,51 @@ def test_extended_tools_answer_every_failure_as_text(isolated_registry, monkeypa
             tool.handler(**arguments, nope=1)
 
 
-def test_video_tool_default_model_matches_core(isolated_registry):
-    import inspect
+@pytest.mark.parametrize("arguments, model, seconds", [
+    ({}, None, "4"),
+    ({"model": "runwayml/gen4_turbo"}, "runwayml/gen4_turbo", None),
+    ({"model": "runwayml/gen4_turbo", "duration": 5}, "runwayml/gen4_turbo", "5"),
+    ({"duration": 8}, None, "8"),
+])
+def test_video_tool_follows_the_length_rule_of_video_generate(
+    isolated_registry, monkeypatch, arguments, model, seconds
+):
+    """Only a call that names neither a model nor a length asks for 4 seconds."""
+    pytest.importorskip("praisonai")
+    litellm = pytest.importorskip("litellm")
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+    from praisonaiagents import VideoAgent
 
+    sent = {}
+    monkeypatch.setattr(litellm, "video_generation", lambda **kwargs: sent.update(kwargs))
+    extended_capabilities.register_extended_capability_tools()
+    answer = _tool(isolated_registry, "praisonai.videos.generate")(prompt="a cat", **arguments)
+
+    assert not answer.startswith("Error"), answer
+    assert sent["model"] == (model or VideoAgent.DEFAULT_MODEL)
+    assert sent.get("seconds") == seconds
+
+
+def test_video_tool_schema_names_the_defaults(isolated_registry):
     from praisonai_mcp.mcp_server.adapters import extended_capabilities
     from praisonaiagents import VideoAgent
 
     extended_capabilities.register_extended_capability_tools()
-    tool = _tool(isolated_registry, "praisonai.videos.generate")
-    assert inspect.signature(tool).parameters["model"].default == VideoAgent.DEFAULT_MODEL
+    schema = isolated_registry._tool_registry.get("praisonai.videos.generate").input_schema
+    assert schema["required"] == ["prompt"]
+    assert schema["properties"]["duration"]["type"] == "integer"
+    assert schema["properties"]["model"]["type"] == "string"
+    assert VideoAgent.DEFAULT_MODEL in schema["properties"]["model"]["description"]
+    assert "4 without a model" in schema["properties"]["duration"]["description"]
+
+
+@pytest.mark.parametrize("hint, kind", [
+    (Optional[int], "integer"), (Optional[bool], "boolean"), (Optional[str], "string"),
+    (Optional[List[str]], "array"), (Optional[Dict[str, int]], "object"),
+    (Dict[str, int], "object"), (List[str], "array"), (int, "integer"),
+])
+def test_optional_arguments_keep_their_type_in_the_schema(isolated_registry, hint, kind):
+    assert isolated_registry._tool_registry._type_to_json_schema(hint)["type"] == kind
 
 
 def test_generators_signatures_accept_adapter_args():

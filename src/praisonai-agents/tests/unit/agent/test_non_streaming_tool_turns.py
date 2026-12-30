@@ -432,11 +432,11 @@ async def test_prompt_order_when_another_turn_finishes_during_the_write(tmp_path
     store = DefaultSessionStore(session_dir=str(tmp_path))
     append = store._append_messages
 
-    def pause_first_write(session_id, messages, metadata):
+    def pause_first_write(session_id, messages, *rest):
         if messages[0]["content"] == "First":
             entered.set()
             assert release.wait(timeout=10)
-        return append(session_id, messages, metadata)
+        return append(session_id, messages, *rest)
 
     monkeypatch.setattr(store, "_append_messages", pause_first_write)
     client = _ScriptedClient(_response("First answer"), _response("Second answer"))

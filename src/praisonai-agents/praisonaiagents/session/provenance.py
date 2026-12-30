@@ -42,6 +42,10 @@ class MessageOrigin(str, Enum):
 # double-wrap. Kept deliberately terse and unambiguous.
 INTER_AGENT_ENVELOPE_MARKER = "[inter-agent data"
 
+# In the prompt of a turn that a finished background job started (#8562): nothing
+# in such a prompt is the user's own words.
+JOB_TURN_NOTE = "The finished task started this turn, not a user message."
+
 
 def wrap_inter_agent(
     text: object,

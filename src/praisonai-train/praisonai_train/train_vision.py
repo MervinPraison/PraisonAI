@@ -166,7 +166,7 @@ class TrainVisionModel:
     def load_config(self, path):
         with open(path, "r", encoding="utf-8") as file:
             self.config = yaml.safe_load(file)
-        print("DEBUG: Loaded config:", self.config)
+        print("DEBUG: Loaded config with the keys:", ", ".join(map(str, self.config)) if isinstance(self.config, dict) else type(self.config).__name__)
         # Unsupported method / key combinations stop here, before any model load.
         vision_rl.check(self.config)
 
@@ -320,7 +320,8 @@ class TrainVisionModel:
     def load_datasets(self):
         all_converted = []
         for dataset_info in self.config["dataset"]:
-            print("\nDEBUG: Loading vision dataset:", dataset_info)
+            name = dataset_info.get("name") if isinstance(dataset_info, dict) else dataset_info
+            print("\nDEBUG: Loading vision dataset:", name)
             all_converted.extend(self._load_rows(dataset_info))
 
         print("\nDEBUG: Combined vision dataset has", len(all_converted), "examples.")

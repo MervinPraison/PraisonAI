@@ -139,3 +139,55 @@ def test_late_result_of_a_deferred_tool_is_stored(bodies, tmp_path):
     session = tmp_path.name
     list(_agent(session, tools=[lookup]).iter_stream("one"))
     assert _stored(session) == ["one", "", '"wait"', "re: one", "[deferred:lookup] found"]
+
+
+@pytest.mark.parametrize("llm", ["gpt-4o-mini", "openai/gpt-4o-mini"])
+def test_start_with_stream_saves_the_turn_when_it_ends(bodies, tmp_path, llm):
+    session, copy = tmp_path.name, f"{tmp_path.name}-copy"
+    agent = _agent(session, copy, llm=llm)
+    expected = []
+    for prompt in ("one", "two"):
+        list(agent.start(prompt, stream=True))
+        expected += [prompt, f"re: {prompt}"]
+        assert _stored(copy) == _stored(session) == expected
+    with agent.ephemeral():
+        list(agent.start("three", stream=True))
+    assert _stored(copy) == _stored(session) == expected
+
+
+@pytest.mark.parametrize("ask", [
+    lambda agent, prompt: agent.start(prompt),
+    lambda agent, prompt: list(agent.start(prompt, stream=True)),
+    lambda agent, prompt: list(agent.iter_stream(prompt)),
+], ids=["start", "start-stream", "iter_stream"])
+def test_a_restarted_agent_adds_only_its_own_turn_to_the_copy(bodies, tmp_path, ask):
+    session = tmp_path.name
+    for prompt in ("one", "two", "three"):
+        ask(_agent(session, auto_save=f"{session}-copy"), prompt)
+    turns = ["one", "re: one", "two", "re: two", "three", "re: three"]
+    assert _stored(session) == _stored(f"{session}-copy") == turns
+
+
+def test_a_copy_that_starts_later_holds_the_whole_session(bodies, tmp_path):
+    session = tmp_path.name
+    _agent(session).start("one")
+    _agent(session, auto_save=f"{session}-copy").start("two")
+    assert _stored(f"{session}-copy") == ["one", "re: one", "two", "re: two"]
+
+
+def test_a_repeated_exchange_does_not_hide_turns_the_copy_lacks(bodies, tmp_path):
+    session, copy = tmp_path.name, f"{tmp_path.name}-copy"
+    for prompt in ("one", "ping"):
+        _agent(session, auto_save=copy).start(prompt)
+    for prompt in ("status", "ping"):
+        _agent(session).start(prompt)
+    _agent(session, auto_save=copy).start("two")
+    assert _stored(copy) == _stored(session)
+
+
+def test_the_copy_does_not_replace_the_compaction_view_of_the_session(bodies, tmp_path):
+    session = tmp_path.name
+    for prompt in ("one", "two"):
+        agent = _agent(session, auto_save=f"{session}-copy")
+        agent.start(prompt)
+    assert agent._compaction_view[0] == session

@@ -126,11 +126,10 @@ def _plain_getpass(msg: str) -> str:
 
 # Platform info for the wizard. ``allowed_users_env`` is a per-platform
 # allowlist of user IDs used by the channel adapter to restrict inbound
-# traffic. We deliberately don't carry a ``home_channel_env`` any more:
-# no code path in the gateway reads ``home_channel`` today (the scheduler
-# uses an explicit DeliveryTarget.channel_id per job), and the prompt
-# confused non-developers. If a proactive-delivery feature ships later
-# it can reintroduce this on an opt-in basis.
+# traffic. The wizard does not ask for a home chat, because the question
+# confused non-developers. Scheduled results with ``deliver: telegram`` or
+# ``all`` use it: ``home_channel`` in the channel's config, or the
+# ``TELEGRAM_HOME_CHANNEL`` variable.
 PLATFORMS = {
     "telegram": {
         "name": "Telegram",
@@ -1146,8 +1145,7 @@ class OnboardWizard:
                 else:
                     print("  ⚠  No allowlist — nobody is admitted until you add a user or set unknown_user_policy: allow.")
 
-            # Home-channel prompt intentionally removed — see PLATFORMS
-            # docstring above. No code path consumes home_channel today.
+            # No question about a home chat: see the comment at PLATFORMS.
 
         env_file = _save_env_vars(env_to_save)
         yaml_content = _generate_bot_yaml(self.selected_platforms)

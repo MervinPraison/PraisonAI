@@ -36,4 +36,24 @@ describe('ExpressionCondition', () => {
   it('fails closed on an incomplete quoted literal', () => {
     expect(evaluateCondition('status != "blocked', { status: 'blocked' })).toBe(false);
   });
+
+  it.each<[string, boolean]>([
+    ['a contains yes', true], ['a contains no', false], ['a not contains yes', false], ['a does not contain no', true],
+    ['yes in a', true], ['no in a', false], ['yes not in a', false], ['no not in a', true], ['{{a}} contains yes', true], ['user.age >= 18', true],
+  ])('reads "%s" as a workflow does', (condition, expected) => {
+    expect(evaluateCondition(condition, { a: 'oh yes', user: { age: 20 } })).toBe(expected);
+  });
+
+  it('warns about a text that it cannot read, and not about a variable that is not there', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(evaluateCondition('missing', {})).toBe(false);
+      expect(evaluateCondition('yes', {})).toBe(false);
+      expect(warn).not.toHaveBeenCalled();
+      expect(evaluateCondition('(a is fine)', { a: 1 })).toBe(false);
+      expect(warn.mock.calls.flat().join()).toContain("Condition '(a is fine)' cannot be read");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

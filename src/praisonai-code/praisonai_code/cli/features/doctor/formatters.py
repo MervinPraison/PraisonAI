@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from .models import CheckResult, CheckStatus, DoctorReport, ReportSummary
 
 
-# Patterns for detecting secrets
+# Patterns whose matches can keep their first and last characters
 SECRET_PATTERNS = [
     re.compile(r'(sk-[a-zA-Z0-9]{20,})', re.IGNORECASE),  # OpenAI
     re.compile(r'(sk-ant-[a-zA-Z0-9-]{20,})', re.IGNORECASE),  # Anthropic
@@ -70,7 +70,12 @@ def redact_secrets(text: str, show_prefix_suffix: bool = False) -> str:
             return "***REDACTED***"
         result = pattern.sub(replace_match, result)
     
-    return result
+    # The kinds of keys that the list above does not name, as everywhere else
+    try:
+        from praisonaiagents.secrets import redact_outbound
+    except ImportError:  # doctor also reports a missing or broken praisonaiagents
+        return result
+    return redact_outbound(result, assignments=not show_prefix_suffix)
 
 
 def redact_dict(data: Dict[str, Any], show_prefix_suffix: bool = False) -> Dict[str, Any]:

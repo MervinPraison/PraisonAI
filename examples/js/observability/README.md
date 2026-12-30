@@ -5,9 +5,7 @@ Examples demonstrating how to use observability integrations with PraisonAI Type
 ## Setup
 
 ```bash
-# Install dependencies
-cd /path/to/praisonai-ts
-pnpm install
+npm install praisonai
 
 # Set API keys for observability tools
 export LANGFUSE_SECRET_KEY=sk-...

@@ -19,7 +19,7 @@ helper that maps present credentials to a default.
 import json
 import os
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Collection, Optional, Tuple
 
 from .paths import get_state_dir
 
@@ -83,7 +83,7 @@ def set_recent_model(model: Optional[str]) -> bool:
         return False
 
 
-def _provider_for_model(model: str) -> Optional[str]:
+def _provider_for_model(model: str, stored: Collection[str] = ()) -> Optional[str]:
     """Best-effort map a model id to the credential env var that explains it.
 
     Resolves against the canonical ``PROVIDER_ENV_CATALOGUE`` so every
@@ -105,7 +105,7 @@ def _provider_for_model(model: str) -> Optional[str]:
             vars_ = env_vars_for_provider(provider)
             if vars_:
                 return next(
-                    (var for var in vars_ if os.environ.get(var)), vars_[0]
+                    (var for var in vars_ if os.environ.get(var) or var in stored), vars_[0]
                 )
     except Exception:
         pass
@@ -134,8 +134,13 @@ def _provider_for_model(model: str) -> Optional[str]:
     return None
 
 
-def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
+def explain_default_model(
+    explicit: Optional[str] = None, *, use_recent: bool = True
+) -> Tuple[str, str]:
     """Return ``(model, source)`` for the model a run will actually dispatch.
+
+    ``praisonai run`` passes ``use_recent=False``: a script must not change its
+    model because someone chose another one in ``praisonai chat``.
 
     Side-effect free (no persistence, no notice) so it can back introspection
     such as ``praisonai config provenance``. ``source`` is one of
@@ -147,7 +152,7 @@ def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
     if explicit:
         return explicit, "explicit"
 
-    recent = get_recent_model()
+    recent = get_recent_model() if use_recent else None
     if recent:
         return recent, f"state:{_model_state_path()}"
 
@@ -163,11 +168,15 @@ def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
             default_model_for_available_provider,
             has_provider_credential,
         )
-        model = default_model_for_available_provider()
+        # A run exports the keys of `praisonai auth login` first; a preview only looks.
+        from praisonai_code.llm.credentials import stored_credential_vars
+
+        stored = stored_credential_vars()
+        model = default_model_for_available_provider(stored=stored)
         # Keyless local-first: when no cloud provider credential is present,
         # prefer a reachable local OpenAI-compatible endpoint (e.g. Ollama) so
         # the first run works before any auth. The hosted-key path is untouched.
-        if not has_provider_credential():
+        if not has_provider_credential(stored):
             try:
                 from praisonai_code.llm.local_detect import detect_local_model
                 local = detect_local_model()
@@ -176,10 +185,10 @@ def explain_default_model(explicit: Optional[str] = None) -> Tuple[str, str]:
             if local:
                 return local.model, "local"
     except Exception:
-        model = _fallback_model()
+        model, stored = _fallback_model(), frozenset()
 
-    provider = _provider_for_model(model)
-    if provider and os.environ.get(provider):
+    provider = _provider_for_model(model, stored)
+    if provider and (os.environ.get(provider) or provider in stored):
         return model, f"provider:{provider}"
     return model, "fallback"
 

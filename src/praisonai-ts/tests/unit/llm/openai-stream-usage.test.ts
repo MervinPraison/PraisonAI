@@ -7,12 +7,13 @@ jest.unmock('openai');
 const apiUsage = { prompt_tokens: 25, completion_tokens: 15, total_tokens: 40 };
 const usage = { promptTokens: 25, completionTokens: 15, totalTokens: 40 };
 
-async function collectStream(baseUrl: string, usageLocation: 'trailing' | 'repeated' | 'content' = 'trailing') {
-  const chunks = [
+async function collectStream(baseUrl: string, usageLocation: 'trailing' | 'repeated' | 'content' | 'alone' = 'trailing') {
+  const chunks: object[] = [
     { choices: [{ delta: { content: 'Hi' }, finish_reason: null }], usage: usageLocation === 'content' ? apiUsage : null },
     { choices: [{ delta: {}, finish_reason: 'stop' }], usage: usageLocation === 'repeated' ? apiUsage : null },
   ];
-  if (usageLocation !== 'content') chunks.push({ choices: [], usage: apiUsage });
+  if (usageLocation === 'alone') chunks.unshift({ id: 'before the answer' });
+  if (usageLocation !== 'content') chunks.push(usageLocation === 'alone' ? { usage: apiUsage } : { choices: [], usage: apiUsage });
   const body = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n';
   const fetch = jest.fn<typeof globalThis.fetch>().mockImplementation(async (_url, options) => {
     const request = JSON.parse(String(options?.body));
@@ -45,6 +46,11 @@ describe('OpenAIProvider.streamText usage', () => {
 
   it('uses a compatible endpoint’s latest content usage if there is no terminal usage', async () => {
     const { output } = await collectStream('https://provider.example/v1', 'content');
+    expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop' }, { usage }]);
+  });
+
+  it('reads an answer whose other chunks have no choices at all', async () => {
+    const { output } = await collectStream('https://api.openai.com/v1', 'alone');
     expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop' }, { usage }]);
   });
 });

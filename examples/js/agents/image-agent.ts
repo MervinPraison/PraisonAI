@@ -3,12 +3,11 @@
  * Demonstrates image analysis capabilities
  */
 
-import { ImageAgent, createImageAgent } from 'praisonai';
+import { createImageAgent } from 'praisonai';
 
 async function main() {
   const agent = createImageAgent({
     name: 'VisionAgent',
-    llm: 'openai/gpt-4o-mini',
     verbose: true
   });
 

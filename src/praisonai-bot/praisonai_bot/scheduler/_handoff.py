@@ -121,13 +121,20 @@ def run_key(job: Any) -> Optional[str]:
     return f"{job.id}:{claimed_at!r}" if claimed_at else None
 
 
-def _outbox_key(job: Any) -> str:
+def run_key_for(name: Optional[str], delivery: Any) -> Optional[str]:
+    """``deliver: all`` sends one run to several chats, so each chat needs a key of its own."""
+    if not name or str(getattr(delivery, "deliver", "") or "").strip().lower() != "all":
+        return name
+    return f"{name}:{delivery.channel}:{delivery.channel_id}"
+
+
+def _outbox_key(job: Any, delivery: Any = None) -> str:
     """The gateway's own key for this run, so whoever repeats the run finds its row."""
-    name = run_key(job)
+    name = run_key_for(run_key(job), delivery)
     return f"sched:{name}" if name else f"handoff:{uuid.uuid4().hex}"
 
 
-async def handed_over_before(job: Any) -> bool:
+async def handed_over_before(job: Any, delivery: Any = None) -> bool:
     """Whether a crashed attempt of this one-shot, here or in the gateway, is in its outbox.
 
     Returns ``True`` once it was sent from there and raises while it was not, so
@@ -135,7 +142,7 @@ async def handed_over_before(job: Any) -> bool:
     """
     if getattr(job, "_retiring", 0) != 2 or not outbox_path().exists():
         return False
-    status = await asyncio.to_thread(lambda: _open_outbox().status_for(_outbox_key(job)))
+    status = await asyncio.to_thread(lambda: _open_outbox().status_for(_outbox_key(job, delivery)))
     if status not in (None, "sent"):
         raise RuntimeError(f"an earlier attempt already left this result in the gateway's outbox (status: {status})")
     return status == "sent"
@@ -149,7 +156,7 @@ async def hand_over(
     Returns ``True`` once the gateway confirms the send. Raises when the gateway
     has the result but has not sent it yet; the caller must not send it again.
     """
-    key = _outbox_key(job)
+    key = _outbox_key(job, delivery)
     try:
         route, target = await asyncio.to_thread(_route, delivery)
         if route is None:
@@ -184,7 +191,7 @@ async def keep_for_later(
     :func:`send_kept`; a gateway sends it like every other row. If ``error`` says
     when to try again, the row waits until then.
     """
-    key = _outbox_key(job)
+    key = _outbox_key(job, delivery)
     try:
         from ..bots._resilience import server_retry_after
         from ..bots.delivery import _format_route_key

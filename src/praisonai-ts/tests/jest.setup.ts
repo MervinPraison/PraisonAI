@@ -28,3 +28,19 @@ beforeAll(() => {
 afterAll(() => {
   // Cleanup any global test environment
 });
+
+// All test files of a worker share one process, and an AsyncLocalStorage that one of them leaves on would show in
+// the next (`async-store-idle.test.ts`). Some stay on on purpose, such as that of the approvals in a chat.
+const { AsyncLocalStorage } = jest.requireActual<typeof import('async_hooks')>('async_hooks');
+const used = new Set<{ disable(): void }>();
+const { run } = AsyncLocalStorage.prototype;
+beforeAll(() => {
+  AsyncLocalStorage.prototype.run = function (this: InstanceType<typeof AsyncLocalStorage>, ...args: any[]) {
+    used.add(this);
+    return (run as any).apply(this, args);
+  } as typeof run;
+});
+afterAll(() => {
+  AsyncLocalStorage.prototype.run = run;
+  used.forEach((store) => store.disable());
+});

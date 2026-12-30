@@ -5,6 +5,7 @@
  */
 
 import { askWhenNeeded } from '../agent/features/approval-gate';
+import { isSuspended } from '../agent/run-suspended';
 import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
@@ -86,7 +87,9 @@ export interface ToolConfig<TParams = any, TResult = any> {
    * that may be re-run after a crash; `false` marks an effectful tool that
    * must never be silently re-executed on resume; `undefined` falls back to
    * the read-only name heuristic ({@link isReadOnlyToolName}). Enforced by
-   * `execute()` when the context carries `resumed: true`.
+   * `execute()` when the context carries `resumed: true`. An Agent that goes on
+   * with a run (`resumeRunId`) runs an undeclared tool again only when its name
+   * also begins with `get`, `read`, `list` or `search`, and never an agent or a handoff.
    */
   restartSafe?: boolean;
   /**
@@ -112,10 +115,22 @@ export interface ToolConfig<TParams = any, TResult = any> {
 export interface ToolContext {
   agentName?: string;
   sessionId?: string;
+  /** Id of the run in the journal, when the Agent is `durable`, or works for a tool or a handoff of one that is. */
   runId?: string;
   signal?: AbortSignal;
   /** The model's id for this call, when an Agent runs the tool. */
   toolCallId?: string;
+  /**
+   * Set with `runId`. The same for every attempt at this call: hand it to a service that can tell repeated requests.
+   *
+   * An Agent that works for a tool or a handoff of a `durable` one is not in the journal. When that tool runs again (in
+   * another attempt, or after a crash when it says `restartSafe`), such an Agent begins anew, and its model decides anew.
+   * A call has its old key then when it is the same call: same tool, same arguments, same prompt, and as often before in
+   * that run. One that differs in any of them has a new key and is a new request to the service. The other way round, a
+   * tool that gives one Agent the same prompt twice on purpose has the same keys both times: say in the prompt what is
+   * different. An Agent is known by its `name`, and one without a name by its instructions.
+   */
+  idempotencyKey?: string;
   /**
    * Set by a durable-resume caller when this call was in flight at the time
    * of a crash and is being replayed. Tools that are not restart-safe refuse
@@ -385,7 +400,7 @@ export class FunctionTool<TParams = any, TResult = any> {
       } catch (error) {
         attempt += 1;
         const kind = classifyToolError(error);
-        if (attempt >= maxAttempts || !retryOn.includes(kind) || context?.signal?.aborted) {
+        if (attempt >= maxAttempts || !retryOn.includes(kind) || context?.signal?.aborted || isSuspended(error)) {
           throw error;
         }
         const delay = retryDelayMs(policy, attempt - 1);

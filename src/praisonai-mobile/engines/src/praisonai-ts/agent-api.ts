@@ -9,14 +9,14 @@
  *     without a provider, a network, or an API key.
  *  2. It documents the coupling. This file IS the list of what would have to
  *     be re-implemented to swap frameworks. Right now that list is one class,
- *     three methods and a six-variant union -- which is the strongest
+ *     three methods and a seven-variant union -- which is the strongest
  *     evidence available that the seam is real.
  *  3. It fails fast on drift. The adapter assigns the real `Agent` to this
  *     type at composition, so a signature change upstream is a typecheck error
  *     here rather than a runtime surprise on a device.
  *
- * The `AgentEvent` union has six variants upstream -- `text`, `tool_call`,
- * `tool_result`, `retry`, `finish`, `error`. Protocol v2 has eleven. The remaining gap
+ * The `AgentEvent` union has seven variants upstream -- `text`, `tool_call`,
+ * `tool_result`, `retry`, `partial`, `finish`, `error`. Protocol v2 has eleven. The remaining gap
  * is not an oversight in this file; it is why `capabilities` below declares
  * `reasoning`, `approvals` and `attachments` false, and it is recorded in
  * gaps.md.
@@ -49,12 +49,15 @@ export type PraisonAgentEvent =
   /** A guardrail or reflection withdrew the answer shown so far and a new one
    *  follows. `text` is what stays of it. Agents without either never send it. */
   | { readonly type: "retry"; readonly reason: string; readonly text: string }
+  /** Data that an answer to a schema holds so far. The app asks for no schema, so it never comes. */
+  | { readonly type: "partial"; readonly partial: unknown }
   | { readonly type: "finish"; readonly text: string }
   | { readonly type: "error"; readonly error: Error };
 
-/** Upstream: `praisonai`'s `StopReason`. All but "cancelled" and "error" can come with an answer. "timeout" needs `maxExecutionTime`. */
+/** Upstream: `praisonai`'s `StopReason`. All but "cancelled" and "error" can come with an answer. "timeout" needs `maxExecutionTime`, and
+ *  "suspended" needs `onApproval: "suspend"`: the app sets neither. */
 export type PraisonStopReason =
-  | "completed" | "max_steps" | "cancelled" | "timeout" | "error" | "length_truncated" | "content_filtered";
+  | "completed" | "max_steps" | "cancelled" | "timeout" | "error" | "length_truncated" | "content_filtered" | "suspended";
 
 export interface PraisonStreamOptions {
   readonly previousResult?: string;

@@ -303,3 +303,91 @@ class TestThreadSafety:
         # Under concurrent load the cap may or may not be reached exactly,
         # but we should have at least 1 and at most MAX_PENDING_CAP
         assert 1 <= len(pending) <= MAX_PENDING_CAP
+
+
+class TestSavedStateIsKept:
+    """No change of one store loses what another store, or a newer version, saved."""
+
+    def _store(self, tmp_path):
+        return SuggestionStore(path=str(tmp_path / "s.json"))
+
+    def _saved(self, tmp_path):
+        return json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+
+    def test_two_stores_on_one_file(self, tmp_path):
+        one, two = self._store(tmp_path), self._store(tmp_path)
+        assert one.add(Suggestion(id="a", blueprint_name="a"))
+        assert two.add(Suggestion(id="b", blueprint_name="b"))
+        assert two.dismiss("a")
+        assert one.accept("b")
+        saved = self._saved(tmp_path)
+        assert {sid: (e["dismissed"], e["accepted"]) for sid, e in saved.items()} == {
+            "a": (True, False), "b": (False, True)}
+
+    def test_a_prune_keeps_what_another_store_added(self, tmp_path):
+        one, two = self._store(tmp_path), self._store(tmp_path)
+        one.add(Suggestion(id="old", blueprint_name="a", expires_at=1.0))
+        two.add(Suggestion(id="new", blueprint_name="b"))
+        assert one.prune_expired() == 1
+        assert list(self._saved(tmp_path)) == ["new"]
+
+    @pytest.mark.parametrize("damage", [lambda text: text[:-3], lambda text: "", lambda text: "[]", lambda text: "null"],
+                             ids=["cut", "empty", "list", "null"])
+    def test_a_damaged_file_is_moved_aside(self, tmp_path, damage):
+        self._store(tmp_path).add(Suggestion(id="a", blueprint_name="a"))
+        path = tmp_path / "s.json"
+        damaged = damage(path.read_text(encoding="utf-8"))
+        path.write_text(damaged, encoding="utf-8")
+
+        store = self._store(tmp_path)
+        assert store.list_pending() == []
+        assert store.add(Suggestion(id="b", blueprint_name="b"))
+        assert list(self._saved(tmp_path)) == ["b"]
+        aside, = tmp_path.glob("s.json.*.corrupt")
+        assert aside.read_text(encoding="utf-8") == damaged
+
+    def test_unknown_fields_and_entries_survive_a_change(self, tmp_path):
+        self._store(tmp_path).add(Suggestion(id="a", blueprint_name="a"))
+        saved = self._saved(tmp_path)
+        saved["a"]["from_a_newer_version"] = 1
+        saved["strange"] = "oops"
+        (tmp_path / "s.json").write_text(json.dumps(saved), encoding="utf-8")
+
+        store = self._store(tmp_path)
+        assert [s.id for s in store.list_pending()] == ["a"]
+        assert store.dismiss("a")
+        after = self._saved(tmp_path)
+        assert after["a"]["dismissed"] is True
+        assert after["a"]["from_a_newer_version"] == 1
+        assert after["strange"] == "oops"
+
+    def test_threads_with_their_own_store_lose_nothing(self, tmp_path):
+        threads = [threading.Thread(target=lambda i=i: self._store(tmp_path).add(
+            Suggestion(id=f"s{i}", blueprint_name=f"b{i}"))) for i in range(10)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(self._saved(tmp_path)) == 10
+
+    def test_invalid_document_is_quarantined_under_file_lock(self, tmp_path, monkeypatch):
+        from praisonaiagents.session.store import FileLock
+        from praisonaiagents.utils import atomic_io
+
+        path = tmp_path / "s.json"
+        path.write_text("[]", encoding="utf-8")
+        original = atomic_io.quarantine_corrupt_file
+        observed = []
+
+        def quarantine(filepath):
+            contender = FileLock(filepath, timeout=0)
+            acquired = contender.acquire()
+            if acquired:
+                contender.release()
+            observed.append(acquired)
+            return original(filepath)
+
+        monkeypatch.setattr(atomic_io, "quarantine_corrupt_file", quarantine)
+        assert self._store(tmp_path).add(Suggestion(id="new", blueprint_name="new"))
+        assert observed == [False]
+        assert list(self._saved(tmp_path)) == ["new"]

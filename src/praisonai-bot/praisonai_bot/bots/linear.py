@@ -35,6 +35,7 @@ from praisonaiagents.bots import (
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -308,7 +309,16 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             if not session_id or not issue_data:
                 logger.warning("Missing session or issue data")
                 return
-                
+
+            # Unset when an automation or another agent opened the session.
+            creator = data.get("creator") or {}
+            user_id = str(data.get("creatorId") or creator.get("id") or "")
+            if not self._is_admitted(user_id, issue_data):
+                logger.warning(
+                    "Linear: no answer to user %s: the access settings of this channel do not admit them.",
+                    user_id or "(unknown)")
+                return
+
             # Create bot message from issue
             issue_id = issue_data.get("id", "")
             issue_title = issue_data.get("title", "")
@@ -323,13 +333,20 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 content=message_text,
                 message_type=MessageType.TEXT,
                 channel=BotChannel(channel_id=issue_id, name=f"Issue {issue_data.get('identifier', '')}"),
-                sender=BotUser(user_id="linear-system", display_name="Linear"),
+                sender=BotUser(user_id=user_id or "linear-system", display_name=creator.get("name") or "Linear"),
                 timestamp=time.time(),
                 metadata={"issue": issue_data, "session_id": session_id}
             )
             
             # Process with agent
             await self._handle_agent_message(bot_message)
+
+    def _is_admitted(self, user_id: str, issue: Dict[str, Any]) -> bool:
+        """Whether the access settings admit the user. ``allowed_channels`` lists issues or teams."""
+        team, name = issue.get("team") or {}, str(issue.get("identifier") or "")
+        places = [issue.get("id"), name, issue.get("teamId"), team.get("id"),
+                  team.get("key") or name.rpartition("-")[0]]  # "ENG-7" is an issue of the team "ENG"
+        return any(is_open_channel_sender_allowed(self, user_id, place) for place in list(filter(None, places)) or [""])
 
     async def _handle_comment(self, body: Dict[str, Any]) -> None:
         """Handle Comment events."""

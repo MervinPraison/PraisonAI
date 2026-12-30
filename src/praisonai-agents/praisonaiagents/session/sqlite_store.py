@@ -852,12 +852,12 @@ class SqliteSessionStore(DefaultSessionStore):
         against JSON outside the database lock, and only verified IDs count
         toward the limit. Falls back to the parent scan if the index is unavailable.
         """
+        if limit == 0:
+            return []
         conn = self._connect()
         if conn is None:
             return super().list_sessions_by_gateway_agent(agent_id, limit)
         self._ensure_backfilled()
-        if limit == 0:
-            return []
         verified = []
         after = None
         try:
@@ -908,8 +908,9 @@ class SqliteSessionStore(DefaultSessionStore):
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or (limit is not None and limit <= 0):
             return []
+        window = max(window, 0)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]

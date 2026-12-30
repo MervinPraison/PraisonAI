@@ -38,8 +38,10 @@ _ID_FORMS = {
 }
 # Channels that refuse unknown users under ``unknown_user_policy: pair`` and cannot
 # send them a pairing code, and channels that use neither that setting nor a user list.
-_NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail")
-_NO_USER_POLICY = ("linear", "webhook", "local")
+_NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail", "linear")
+_NO_USER_POLICY = ("webhook", "local")
+# Channels that answer everyone until an access setting limits them.
+_OPEN_PLATFORMS = (*_PHONE_PLATFORMS, "linear")
 
 
 def split_ids(value: Any) -> List[str]:
@@ -371,7 +373,7 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
     if everyone is None:
         block = not hasattr(type(config), "unknown_user_policy")  # there, an unset policy is None
         users = user_ids({k: getattr(config, k, None) for k in ("allowed_users", "allowlist")})
-        everyone = (relayed or platform in _PHONE_PLATFORMS) and not (
+        everyone = (relayed or platform in _OPEN_PLATFORMS) and not (
             users or policy in ("allow", "pair") or denies_unknown(config) or (block and policy == "deny"))
         if everyone and block and platform == "whatsapp":
             web = str(getattr(config, "whatsapp_mode", None)).strip().lower() == "web"
@@ -387,9 +389,9 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
         whom += ", except users on the blocklist"
     note = (
         f"no setting limits who may write, so the bot answers {whom}. To limit it, "
-        "set allowed_users, or set unknown_user_policy to deny or pair."
+        f"set allowed_users, or set unknown_user_policy to deny{'' if platform == 'linear' else ' or pair'}."
     )
-    if web or chats:
+    if web or chats or platform == "linear":
         return note
     return note + (" In a later release this channel answers only listed users by default. To keep "
                    "answering everyone, set unknown_user_policy: allow for it in bot.yaml, "

@@ -40,6 +40,32 @@ it('the built-in runtime asks the model as the agent would', async () => {
   expect(server.requests[1].body.temperature).toBe(0.9);
 });
 
+it('tells how a turn ended as a turn without a runtime does', async () => {
+  const schema = { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] };
+  const endOf = async (runtime: true | undefined, reply: object, options: object) => {
+    server.setScript(() => reply as any);
+    const agent = new Agent({ instructions: 'x', verbose: false, runtime, apiKey: 'test', baseURL: server.url, llm: 'gpt-4o-mini', outputContinuation: false });
+    const { text, status, stopReason } = await agent.run('go', { returnOutcome: true, ...options } as any) as any;
+    const own = agent.lastStopReason;
+    const error: any = await agent.run('go', options as any).then(() => undefined, (e: unknown) => e);
+    return {
+      text, status, stopReason, own,
+      error: error && { name: error.name, message: error.message, code: error.code, status: error.status, category: error.errorCategory, agent: error.agentId === agent.name },
+    };
+  };
+  const cases: Array<[object, object, object]> = [
+    [{ text: 'half', finish: 'length' }, {}, { stopReason: 'length_truncated', own: 'length_truncated' }],
+    [{ status: 401 }, {}, { stopReason: 'error', error: { status: 401, category: 'auth', agent: true } }],
+    [{ text: '{"n":"x"}' }, { output: schema }, { stopReason: 'error', error: { code: 'INVALID_OUTPUT', agent: true } }],
+    [{ text: '{"n":', finish: 'length' }, { output: schema }, { stopReason: 'length_truncated', error: { agent: true } }],
+  ];
+  for (const [reply, options, expected] of cases) {
+    const here = await endOf(undefined, reply, options);
+    expect(here).toMatchObject(expected);
+    expect(await endOf(true, reply, options)).toEqual(here);
+  }
+});
+
 it('configOverrides change the settings of the agent', async () => {
   await new Agent({
     instructions: 'x', verbose: false, apiKey: 'test', baseURL: server.url, llm: 'gpt-4o-mini',
@@ -165,4 +191,15 @@ it('a runtime of your own reads the key and the address by name, and the tools o
   expect({ ...given }.agentConfig).toMatchObject({ apiKey: 'sk-secret-key', baseURL: server.url });
   expect(JSON.stringify(given) + inspect(given, { depth: 9 })).not.toContain('sk-secret-key');
   expect(given.tools.map((tool: any) => tool.function.name)).toContain('read_file');
+});
+
+it('a runtime that gives only the text of its error is named in it, and one that gives a value keeps that', async () => {
+  const runtime = (init: object) => ({
+    runtimeId: 'x', runtimeName: 'x', runtimeVersion: '1', capabilities: () => ({}), supports: () => true,
+    runTurn: async () => new RuntimeResult({ content: '', ...init }),
+    streamTurn: async function* () {}, executeAgent: async () => ({}), streamAgent: async function* () {}, validateConfig: async () => [], healthCheck: async () => ({}),
+  });
+  const ask = (init: object) => new Agent({ instructions: 'x', verbose: false, runtime: runtime(init) as never }).chat('go');
+  await expect(ask({ error: 'no room' })).rejects.toThrow("Runtime 'x' failed: no room");
+  await expect(ask({ error: 'no room', cause: 507 })).rejects.toMatchObject({ message: "Runtime 'x' failed: no room", cause: 507 });
 });

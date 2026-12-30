@@ -18,8 +18,19 @@ const TOOL_TURN: ScriptedReply[] = [
 ];
 const outcome = { returnOutcome: true } as const;
 
-// Node 18 has AsyncLocalStorage, but not this way to reach it. The tests of runs "without it" take it away.
-(process as any).getBuiltinModule ??= (name: string) => jest.requireActual(`node:${name}`);
+/** `test` as on Node 18, which gives AsyncLocalStorage only to an import (`missing`: as in a browser, which has none). */
+async function withoutBuiltins(test: (Fresh: typeof Agent) => Promise<void>, missing = true): Promise<void> {
+  const own = Object.getOwnPropertyDescriptor(process, 'getBuiltinModule');
+  Object.defineProperty(process, 'getBuiltinModule', { value: undefined, configurable: true, writable: true });
+  if (missing) jest.doMock('../../../src/utils/node-builtin', () => ({ nodeBuiltin: async () => { throw new Error('no such module'); } }));
+  try {
+    await jest.isolateModulesAsync(async () => test((await import('../../../src/agent/simple')).Agent));
+  } finally {
+    if (own) Object.defineProperty(process, 'getBuiltinModule', own);
+    else delete (process as any).getBuiltinModule;
+    jest.dontMock('../../../src/utils/node-builtin');
+  }
+}
 
 let server: ModelServer;
 let stdout: jest.SpyInstance;
@@ -232,60 +243,50 @@ describe('returnOutcome', () => {
     expect(agent.lastStopReason).toBe('error');
   });
 
-  it.each([['with AsyncLocalStorage', true], ['without it', false]])('keeps runs of one agent that overlap apart, %s', async (_name, stores) => {
-    const { getBuiltinModule } = process as any;
-    if (!stores) (process as any).getBuiltinModule = undefined;
-    try {
-      await jest.isolateModulesAsync(async () => {
-        const { Agent: Fresh } = await import('../../../src/agent/simple');
-        let release!: () => void;
-        const held = new Promise<void>((resolve) => { release = resolve; });
-        server.setScript(async ({ body, toolMessages }) => {
-          const n = Number(question(body).slice(1));
-          if (toolMessages.length === 0) return { tools: [{ name: 'weather', args: { city: `c${n}` }, id: 'call_0' }], usage: { prompt: n, completion: n } };
-          if (n === 1) await held; // the first ends last
-          else setTimeout(release, 30);
-          return { text: `a${n}`, usage: { prompt: 10 * n, completion: n } };
-        });
-        const agent = new Fresh({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false, stream: false, tools: [weather] });
-        const runs = await Promise.all([1, 2, 3].map((n) => agent.run(`q${n}`, outcome)));
-        for (const [i, run] of runs.entries()) {
-          const n = i + 1;
-          expect(run.output).toBe(`a${n}`);
-          expect(run.steps).toMatchObject([{ toolCalls: [{ args: { city: `c${n}` }, output: `Sunny in c${n}` }] }, { text: `a${n}` }]);
-          expect(run.messages).toHaveLength(4);
-          // Not known is better than wrong.
-          expect(run.usage.tokensIn).toBe(stores ? 11 * n : NaN);
-          expect(run.usage.tokensOut).toBe(stores ? 2 * n : NaN);
-        }
-        expect(agent.costSummary).toMatchObject({ tokensIn: 66, llmCalls: 6 });
-        server.setScript([{ text: 'alone', usage }]);
-        expect((await agent.run('q4', outcome)).usage).toMatchObject(ONE_CALL);
+  it.each([
+    ['with AsyncLocalStorage', true, (test: (Fresh: typeof Agent) => Promise<void>) => test(Agent)],
+    ['with AsyncLocalStorage of an import (Node 18)', true, (test: (Fresh: typeof Agent) => Promise<void>) => withoutBuiltins(test, false)],
+    ['without it', false, withoutBuiltins],
+  ])('keeps runs of one agent that overlap apart, %s', async (_name, stores, within) => {
+    await within(async (Fresh) => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      server.setScript(async ({ body, toolMessages }) => {
+        const n = Number(question(body).slice(1));
+        if (toolMessages.length === 0) return { tools: [{ name: 'weather', args: { city: `c${n}` }, id: 'call_0' }], usage: { prompt: n, completion: n } };
+        if (n === 1) await held; // the first ends last
+        else setTimeout(release, 30);
+        return { text: `a${n}`, usage: { prompt: 10 * n, completion: n } };
       });
-    } finally {
-      (process as any).getBuiltinModule = getBuiltinModule;
-    }
+      const agent = new Fresh({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false, stream: false, tools: [weather] });
+      const runs = await Promise.all([1, 2, 3].map((n) => agent.run(`q${n}`, outcome)));
+      for (const [i, run] of runs.entries()) {
+        const n = i + 1;
+        expect(run.output).toBe(`a${n}`);
+        expect(run.steps).toMatchObject([{ toolCalls: [{ args: { city: `c${n}` }, output: `Sunny in c${n}` }] }, { text: `a${n}` }]);
+        expect(run.messages).toHaveLength(4);
+        // Not known is better than wrong.
+        expect(run.usage.tokensIn).toBe(stores ? 11 * n : NaN);
+        expect(run.usage.tokensOut).toBe(stores ? 2 * n : NaN);
+      }
+      expect(agent.costSummary).toMatchObject({ tokensIn: 66, llmCalls: 6 });
+      server.setScript([{ text: 'alone', usage }]);
+      expect((await agent.run('q4', outcome)).usage).toMatchObject(ONE_CALL);
+    });
   });
 
   it('knows the usage of a run that also reports it, without AsyncLocalStorage', async () => {
-    const { getBuiltinModule } = process as any;
-    (process as any).getBuiltinModule = undefined;
-    try {
-      await jest.isolateModulesAsync(async () => {
-        const { Agent: Fresh } = await import('../../../src/agent/simple');
-        server.setScript(() => ({ text: 'Hi.', usage, delayMs: 10 }));
-        const agent = new Fresh({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, stream: false, output: 'json' });
-        const reported = () => (console.log as jest.Mock).mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event === 'agent_end').map((end) => end.tokens_in);
-        expect((await agent.chat('one', outcome)).usage).toMatchObject(ONE_CALL);
-        expect(reported()).toEqual([100]);
-        // Two runs are still not told apart.
-        const runs = await Promise.all(['two', 'three'].map((text) => agent.chat(text, outcome)));
-        expect(runs.map((run) => run.usage.tokensIn)).toEqual([NaN, NaN]);
-        expect(reported()).toEqual([100, null, null]);
-      });
-    } finally {
-      (process as any).getBuiltinModule = getBuiltinModule;
-    }
+    await withoutBuiltins(async (Fresh) => {
+      server.setScript(() => ({ text: 'Hi.', usage, delayMs: 10 }));
+      const agent = new Fresh({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, stream: false, output: 'json' });
+      const reported = () => (console.log as jest.Mock).mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event === 'agent_end').map((end) => end.tokens_in);
+      expect((await agent.chat('one', outcome)).usage).toMatchObject(ONE_CALL);
+      expect(reported()).toEqual([100]);
+      // Two runs are still not told apart.
+      const runs = await Promise.all(['two', 'three'].map((text) => agent.chat(text, outcome)));
+      expect(runs.map((run) => run.usage.tokensIn)).toEqual([NaN, NaN]);
+      expect(reported()).toEqual([100, null, null]);
+    });
   });
 
   it('counts what a handoff cost, whose steps are its own', async () => {
@@ -300,6 +301,14 @@ describe('returnOutcome', () => {
     expect(triage.lastStopReason).toBe('completed');
     expect(spec.lastStopReason).toBe('completed');
   });
+
+  it('counts a handoff on Node 18 too', () => withoutBuiltins(async (Fresh) => {
+    const make = (name: string, config = {}) =>
+      new Fresh({ name, instructions: name, llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false, stream: false, ...config });
+    server.setScript(({ body, toolMessages }) => (body.messages[0].content.startsWith('Spec') || toolMessages.length
+      ? { text: 'done', usage } : { tools: [{ name: 'transfer_to_spec', args: {} }], usage }));
+    expect((await make('Triage', { handoffs: [make('Spec')] }).run('go', outcome)).usage).toMatchObject({ tokensIn: 300, llmCalls: 3 });
+  }, false));
 
   it('a recorded run inside a recorded run counts for both', async () => {
     const inner = agentWith({ name: 'Inner', instructions: 'INNER' });
@@ -324,7 +333,7 @@ describe('returnOutcome', () => {
   });
 
   it.each(['run', 'chat'])('a cached answer that was cut still says so (%s)', async (how) => {
-    const agent: any = agentWith({ cache: true }, ({ body }) => (question(body) === 'hi' ? { text: 'Once upon', finish: 'length', usage } : { text: 'Fine.', usage }));
+    const agent: any = agentWith({ cache: true, outputContinuation: false }, ({ body }) => (question(body) === 'hi' ? { text: 'Once upon', finish: 'length', usage } : { text: 'Fine.', usage }));
     // Another run of the agent ends well at the same time.
     await Promise.all([agent[how]('hi'), agent[how]('other')]);
     expect(await agent[how]('hi', outcome)).toMatchObject({ succeeded: false, reason: 'length_truncated', text: 'Once upon', usage: { llmCalls: 0 } });

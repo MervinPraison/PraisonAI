@@ -1434,6 +1434,29 @@ class TestVideoGenerateKwargs:
         assert "duration" not in fake.kwargs
         assert fake.kwargs["aspect_ratio"] == "9:16"
 
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_shape_and_frames_reach_veo(self, use_async):
+        """LiteLLM drops these names for Vertex AI unless they are in ``extra_body``."""
+        import asyncio
+        from praisonai.capabilities.videos import avideo_generate, video_generate
+
+        frame = {"gcsUri": "gs://bucket/last.png", "mimeType": "image/png"}
+        options = {"aspect_ratio": "9:16", "generate_audio": False, "last_frame": frame}
+        name, mock = ("avideo_generation", AsyncMock()) if use_async else ("video_generation", Mock())
+        with patch(f"litellm.{name}", mock):
+            if use_async:
+                asyncio.run(avideo_generate("a boat", **options))
+            else:
+                video_generate("a boat", **options)
+
+        sent = mock.call_args.kwargs
+        assert sent["extra_body"] == {
+            "parameters": {"aspectRatio": "9:16", "generateAudio": False},
+            "instances": {"lastFrame": frame},
+        }
+        assert sent["seconds"] == "4"
+        assert not {"aspect_ratio", "generate_audio", "last_frame"} & set(sent)
+
 
 @pytest.mark.parametrize("use_async", [False, True])
 def test_speech_default_model_uses_chat_audio(monkeypatch, use_async):

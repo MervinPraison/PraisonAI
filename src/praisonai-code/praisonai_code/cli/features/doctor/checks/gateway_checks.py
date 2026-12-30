@@ -161,7 +161,10 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
             # Channels that answer people whom the default policy does not cover.
             note = access_note(channel, platform) if access_note else ""
             if note:
-                warnings.append(f"{channel_name}: {note}")
+                # A bot on a phone number that anyone can write to is as open as "allow".
+                web = str(getattr(channel, "whatsapp_mode", None)).strip().lower() == "web"
+                is_open = platform in ("signal", "whatsapp") and not web and "everyone who can message it" in note
+                (security_issues if is_open else warnings).append(f"{channel_name}: {note}")
             # Check for open allowlists. Only unknown_user_policy=allow opens
             # the bot to everyone; the default deny drops unknown DMs (Issue #5092).
             if not channel.allowed_users and not channel.allowlist and not channel.blocklist:

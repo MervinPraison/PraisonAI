@@ -7,6 +7,8 @@
 import { WebSocketServer, type WebSocket } from 'ws';
 import { GatewayClient } from '../../../src/gateway/client';
 
+import { Logger } from '../../../src/utils/logger';
+
 interface TestServer {
   url: string;
   close: () => Promise<void>;
@@ -137,6 +139,39 @@ describe('GatewayClient snapshot cursor adoption (#8681)', () => {
     expect(hellos).toEqual([undefined, 1, 5, 6]);
     expect(receivedMessages).toEqual(['fresh']);
     expect(seenFrames.some((f) => f.type === 'snapshot')).toBe(true);
+  });
+
+  it('isolates a snapshot callback that throws and still delivers the next reply', async () => {
+    const callbackError = new Error('snapshot callback failed');
+    const logged = jest.spyOn(Logger, 'error').mockResolvedValue(undefined);
+    const srv = await startServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(String(raw));
+        if (frame.type === 'hello') {
+          sendJson(ws, { type: 'hello_ok', session_id: 's', resumed: false, cursor: 0 });
+        } else if (frame.type === 'message') {
+          sendJson(ws, { type: 'snapshot', state: { session_id: 's', event_cursor: 1 } });
+          sendJson(ws, {
+            type: 'response', request_id: frame.request_id, cursor: 2,
+            status: 'final', outcome: { status: 'ok' }, content: 'ok',
+          });
+        }
+      });
+    });
+    servers.push(srv);
+    const onFrame = jest.fn((event) => {
+      if (event.type === 'snapshot') throw callbackError;
+    });
+    const client = new GatewayClient({ url: srv.url, agentId: 'a', onFrame });
+    clients.push(client);
+    try {
+      await client.connect();
+      await expect(client.send('question')).resolves.toBe('ok');
+      expect(onFrame.mock.calls.map(([event]) => event.type)).toEqual(['snapshot', 'response']);
+      expect(logged).toHaveBeenCalledWith('Gateway client: onFrame failed:', callbackError);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it('does not advance cursor on hello_ok alone when no snapshot arrives', async () => {

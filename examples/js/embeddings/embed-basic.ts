@@ -6,8 +6,7 @@
  * Run: npx ts-node examples/js/embeddings/embed-basic.ts
  */
 
-import { Agent } from '../../../src/praisonai-ts/dist/agent/simple';
-import { embed, embedMany, cosineSimilarity } from '../../../src/praisonai-ts/dist/llm/embeddings';
+import { Agent, embed, embedMany, cosineSimilarity } from 'praisonai';
 
 async function main() {
   console.log('=== Basic Embedding Example ===\n');
@@ -16,7 +15,6 @@ async function main() {
   console.log('1. Agent.embed() - Single text');
   const agent = new Agent({
     instructions: 'You are a helpful assistant',
-    llm: 'openai/gpt-4o-mini',
     verbose: false
   });
 
