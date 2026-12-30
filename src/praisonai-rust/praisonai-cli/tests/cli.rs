@@ -74,9 +74,13 @@ fn last_message(request: &Value) -> String {
 async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut stream);
     let mut length = 0;
+    let mut key = Value::Null;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).await?;
+        if let Some(value) = line.strip_prefix("authorization: Bearer ") {
+            key = json!(value.trim());
+        }
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             length = value.trim().parse().unwrap();
         }
@@ -86,7 +90,8 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).await?;
-    let request: Value = serde_json::from_slice(&body).unwrap();
+    let mut request: Value = serde_json::from_slice(&body).unwrap();
+    request["key"] = key;
     let message = last_message(&request);
     let reply = if message.contains("NUMBER") {
         r#"{"n": 5}"#.to_string()
@@ -439,6 +444,15 @@ async fn the_config_file_names_the_model_and_the_server() {
         [("gpt-6-luna".to_string(), "hello".to_string())]
     );
 
+    // An empty key means none, not the one of the environment.
+    let without = content.replace("\"k\"", "\"\"");
+    let keyless = folder("keyless", "config.toml", &without);
+    assert!(run(&keyless, &empty, &["hello"]).await.status.success());
+    let keys: Vec<_> = (other.requests.lock().unwrap().drain(..))
+        .map(|request| request["key"].clone())
+        .collect();
+    assert_eq!(keys, [json!("k"), Value::Null]);
+
     // A project can choose the model, but not where the key goes.
     let project = folder(
         "project",
@@ -452,7 +466,7 @@ async fn the_config_file_names_the_model_and_the_server() {
         "{}",
         err(&output)
     );
-    assert_eq!(other.requests().len(), 1);
+    assert!(other.requests().is_empty());
 
     // A file that cannot be read is an error that names it. `jobs` does not read it.
     let broken = folder("broken", "config.toml", "[defaults\n");
@@ -463,7 +477,7 @@ async fn the_config_file_names_the_model_and_the_server() {
     let output = run(&broken, &empty, &jobs).await;
     assert!(!err(&output).contains("config.toml"), "{}", err(&output));
 
-    for folder in [empty, home, server, project, broken] {
+    for folder in [empty, home, server, keyless, project, broken] {
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

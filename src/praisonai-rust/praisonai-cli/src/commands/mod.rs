@@ -60,9 +60,10 @@ impl ModelArgs {
         let model = self.model.or(from_file);
         let mut config = LlmConfig::new(model.unwrap_or_else(|| DEFAULT_MODEL.to_string()));
         // The key belongs to that server. Alone it could go to another vendor's.
+        // An empty one stays: it means that no key is sent.
         if let Some(base_url) = defaults.base_url.filter(is_set) {
             config.base_url = Some(base_url);
-            config.api_key = defaults.api_key.filter(is_set);
+            config.api_key = defaults.api_key;
         }
         config.reasoning_effort = self.reasoning_effort;
         config.max_tokens = self.max_tokens.map(NonZeroU32::get);
