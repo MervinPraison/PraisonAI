@@ -67,6 +67,11 @@ What changed in each release of the `praisonai` npm package.
     Windows line endings.
 - The offsets of a paragraph chunk select exactly its content.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
+- With `toolsRunOn`, the file tools (`read_file`, `write_file` and so on), `edit_file`, `apply_patch`, `grep`, `glob` and
+  `execute_code` work in that place, where `execute_command` runs. Before, they worked on this machine and a warning said
+  so: a command did not find the file that the agent had just written. If your agent has to change files here, leave
+  `toolsRunOn` out. Your own functions without a command still run here, with the warning.
+- Tools that are called together share the sandbox that the first of them starts. Each could start one of its own.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
 - `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a

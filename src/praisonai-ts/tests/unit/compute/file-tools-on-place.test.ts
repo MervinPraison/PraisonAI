@@ -288,6 +288,12 @@ describe('execute_code', () => {
     expect(fs.readdirSync(there)).toEqual([]);
   });
 
+  it('names an interpreter that is missing', async () => {
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, execute: (id, command, config) => provider.execute(id, `PATH=/none\n${command}`, config) });
+    await expect(call('execute_code', { code: '1' })).rejects.toThrow('python3 is not installed in the image');
+  });
+
   it('stops after its time', async () => {
     const answer = await call('execute_code', { code: 'while True: pass', timeout: 1 });
     expect(answer).toMatchObject({ success: false, ran_on: 'box' });
