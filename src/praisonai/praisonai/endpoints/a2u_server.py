@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Set
@@ -63,7 +64,7 @@ class A2UEvent:
     
     def to_sse(self) -> str:
         """Convert to SSE format."""
-        return f"event: {self.event_type}\ndata: {json.dumps(self.data)}\nid: {self.event_id}\n\n"
+        return f"event: {self.event_type}\ndata: {json.dumps(self.data, default=str)}\nid: {self.event_id}\n\n"
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -228,6 +229,35 @@ class A2UEventBus:
         Returns:
             Number of subscribers that received the event
         """
+        count, deferred = self._deliver(event, stream_name)
+
+        # Resolve deferred cross-loop puts (outside the lock) so the count is
+        # accurate. Wrapping each concurrent.futures.Future keeps publish()
+        # non-blocking on its own loop while the puts complete on their owners'.
+        for done in deferred:
+            try:
+                if await asyncio.wrap_future(done):
+                    count += 1
+            except Exception:
+                logger.debug("A2U deferred delivery failed", exc_info=True)
+
+        logger.debug(f"Published event {event.event_type} to {count} subscribers")
+        return count
+
+    def post(self, event: A2UEvent, stream_name: str = "events") -> None:
+        """Publish an event from any thread without waiting for its delivery.
+
+        An agent may hold the server's event loop while its hooks run. Waiting
+        for that loop from a hook would never end.
+        """
+        self._deliver(event, stream_name)
+
+    def _deliver(self, event: A2UEvent, stream_name: str) -> tuple:
+        """Hand the event to every subscriber.
+
+        Returns how many have it, and a future for each delivery that still
+        waits for another event loop.
+        """
         # Snapshot the target subscriptions + their bound queues under the lock,
         # then deliver outside it so put_nowait cannot race against
         # subscribe/unsubscribe. Buffering into the pre-bind deque happens under
@@ -304,18 +334,7 @@ class A2UEventBus:
                         # Owning loop is closed/stopped — consumer is gone.
                         logger.debug("A2U owning loop unavailable for %s", sub_id)
 
-        # Resolve deferred cross-loop puts (outside the lock) so the count is
-        # accurate. Wrapping each concurrent.futures.Future keeps publish()
-        # non-blocking on its own loop while the puts complete on their owners'.
-        for done in deferred:
-            try:
-                if await asyncio.wrap_future(done):
-                    count += 1
-            except Exception:
-                logger.debug("A2U deferred delivery failed", exc_info=True)
-
-        logger.debug(f"Published event {event.event_type} to {count} subscribers")
-        return count
+        return count, deferred
     
     def publish_sync(self, event: A2UEvent, stream_name: str = "events") -> int:
         """
@@ -638,6 +657,48 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             Route("/a2u/events/sub/{subscription_id}", a2u_events_subscription, methods=["GET"]),
             Route("/a2u/health", a2u_health, methods=["GET"]),
         ])
+
+
+_agent_hooks_added = False
+
+# The run that the agents of this context work for; it is in every event of the run.
+current_run_id: ContextVar[Optional[str]] = ContextVar("a2u_run_id", default=None)
+
+
+def publish_agent_events() -> None:
+    """Send the starts and tool calls of every agent in this process to the stream.
+
+    The answer of an agent is left out: hooks of the application may still
+    withhold it. The code that runs the agent publishes the final answer.
+    Agents of another framework, such as CrewAI, do not run these hooks.
+    """
+    global _agent_hooks_added
+    from praisonaiagents.hooks import HookEvent, HookResult, get_default_registry
+
+    def publish(event_type: str, hook_input: Any, **data: Any) -> HookResult:
+        try:
+            if run_id := current_run_id.get():
+                data["run_id"] = run_id
+            get_event_bus().post(A2UEvent(event_type, {
+                "agent_id": hook_input.agent_name, "agent_name": hook_input.agent_name, **data}))
+        except Exception:  # a hook that raises would stop the agent
+            logger.warning("Could not publish %s", event_type, exc_info=True)
+        return HookResult.allow()
+
+    def agent_started(hook_input: Any) -> HookResult:
+        return publish("agent.started", hook_input)
+
+    def tool_called(hook_input: Any) -> HookResult:
+        return publish("agent.tool_call", hook_input,
+                       tool_name=hook_input.tool_name, arguments=dict(hook_input.tool_input or {}))
+
+    with _event_bus_lock:
+        if _agent_hooks_added:
+            return
+        registry = get_default_registry()
+        registry.register_function(HookEvent.BEFORE_AGENT, agent_started, priority=1000)
+        registry.register_function(HookEvent.AFTER_TOOL, tool_called, priority=1000)
+        _agent_hooks_added = True
 
 
 # Helper functions for publishing events
