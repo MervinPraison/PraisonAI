@@ -205,3 +205,23 @@ def test_typed_config_unknown_platform_fails_closed(isolated):
     with pytest.raises(ValueError, match="telegrm"):
         WebSocketGateway.load_gateway_config(typed)
     assert typed == original
+
+
+def test_the_pause_of_gateway_yaml_reaches_the_gate(isolated, monkeypatch, tmp_path):
+    from praisonai_bot.gateway import kanban_dispatcher
+
+    monkeypatch.setattr(kanban_dispatcher, "_emergency_stop", None)
+    control = {"backend": "file", "path": str(tmp_path / "gateway.pause")}
+    cfg = {
+        "agents": {"a": {"instructions": "x"}},
+        "channels": {"local": {}},
+        "gateway": {"control": control},
+    }
+    gw = WebSocketGateway(port=9999)
+    _start(monkeypatch, gw, cfg)
+    assert gw._admission_gate._estop is gw._estop is kanban_dispatcher._emergency_stop
+
+    with pytest.raises(ValueError, match="gateway.control"):
+        _start(monkeypatch, WebSocketGateway(port=9999), {
+            **cfg, "gateway": {"control": {"backend": "file"}},
+        })

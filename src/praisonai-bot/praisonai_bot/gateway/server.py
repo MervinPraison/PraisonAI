@@ -1774,6 +1774,7 @@ class WebSocketGateway:
                 ``gateway.tracing`` or ``--tracing`` asks for trace events.
         """
         self.config = config or GatewayConfig(host=host, port=port)
+        self._configure_emergency_stop()
 
         # Issue #7127: fire the core gateway trace seam on the live turn path.
         from praisonaiagents.gateway.protocols import resolve_trace_hook
@@ -9870,6 +9871,9 @@ class WebSocketGateway:
             # Other processes may add to ``scheduled_outbox``: the tick drains it.
             "accepts_scheduled_results": self._scheduler_ticks() and not self._draining,
         }
+        estop = getattr(self, "_estop", None)
+        if estop is not None:
+            result["emergency_stop"] = estop.state().to_dict()
 
         # Issue #3518: expose a single, unified degraded-owner surface so an
         # operator (or the agent) can see *every* degraded owner — not just
@@ -10811,7 +10815,9 @@ class WebSocketGateway:
                 while True:
                     try:
                         executor._run_policy = self._build_run_policy()
-                        await executor.tick_all()
+                        estop = getattr(self, "_estop", None)
+                        if estop is None or not estop.is_engaged():  # else the jobs stay due
+                            await executor.tick_all()
                         failures = 0
                     except asyncio.CancelledError:
                         raise
@@ -12415,6 +12421,23 @@ class WebSocketGateway:
             enable(stt.enabled)
         except Exception as e:  # pragma: no cover — defensive
             logger.debug("Failed to configure STT for bot: %s", e, exc_info=True)
+
+    def _configure_emergency_stop(self) -> None:
+        """Build the operator's pause from ``config.control``.
+
+        The admission gate asks it before each WebSocket, HTTP, MCP, hook and
+        channel turn; the schedule loop and the kanban dispatcher ask it too.
+        """
+        control = getattr(self.config, "control", None)
+        if not getattr(control, "enabled", False):
+            self._estop = None
+            return
+        from ..bots._admission import build_admission_gate
+        from .kanban_dispatcher import set_emergency_stop
+
+        self._estop = control.to_estop()
+        self._admission_gate = build_admission_gate(estop=self._estop)
+        set_emergency_stop(self._estop)
 
     def _stamp_admission_gate(self, bot: Any) -> None:
         """Share the gateway-wide admission gate with a channel bot (Issue #2454).
@@ -15715,6 +15738,14 @@ class WebSocketGateway:
             _admission_store = build_admission_store(gw_cfg.get("admission"))
         except ValueError as e:
             raise ValueError(f"Invalid gateway admission config: {e}") from e
+        if gw_cfg.get("control") is not None:
+            from praisonaiagents.gateway import EmergencyStopConfig
+
+            try:
+                self.config.control = EmergencyStopConfig.from_dict(gw_cfg["control"])
+            except ValueError as e:
+                raise ValueError(f"Invalid gateway.control config: {e}") from e
+            self._configure_emergency_stop()
         self._admission_gate = build_admission_gate(
             max_concurrent_runs=_max_runs,
             queue_depth=_queue_depth,
@@ -15723,6 +15754,7 @@ class WebSocketGateway:
             # Issue #6215: per-user inbound request budget (0 = unlimited).
             per_user_per_minute=gw_cfg.get("per_user_per_minute", 0),
             admission_store=_admission_store,
+            estop=getattr(self, "_estop", None),
         )
         if self._admission_gate is not None:
             logger.info(

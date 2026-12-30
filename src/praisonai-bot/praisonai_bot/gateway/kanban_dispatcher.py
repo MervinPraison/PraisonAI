@@ -220,6 +220,10 @@ class KanbanDispatcher:
         self._promote_ready(store)
         
         # Check how many slots we have available
+        if _new_work_is_paused():
+            logger.info("Kanban tasks are waiting: the operator has paused new work")
+            return 0
+
         available_slots = self.max_concurrent - len(self.running_tasks)
         if available_slots <= 0:
             logger.debug(f"No available slots (running: {len(self.running_tasks)})")
@@ -1217,6 +1221,30 @@ def _wait_quiet(process: subprocess.Popen, timeout: float) -> None:
 
 
 # Global dispatcher management functions
+
+_emergency_stop: Optional[Any] = None
+
+
+def set_emergency_stop(estop: Optional[Any]) -> None:
+    """Use the gateway's pause (``gateway.control``) for the kanban tasks too."""
+    global _emergency_stop
+    _emergency_stop = estop
+
+
+def _new_work_is_paused() -> bool:
+    """Whether the operator holds new tasks.
+
+    A dispatcher in another process than the gateway reads the same pause file
+    from ``PRAISONAI_KANBAN_PAUSE_FILE``.
+    """
+    if _emergency_stop is not None and _emergency_stop.is_engaged():
+        return True
+    path = os.environ.get('PRAISONAI_KANBAN_PAUSE_FILE', '').strip()
+    if not path:
+        return False
+    from praisonaiagents.gateway.protocols import FileEmergencyStop
+
+    return FileEmergencyStop(path).is_engaged()
 
 async def start_kanban_dispatcher(max_concurrent: int = 3, poll_interval: float = 5.0):
     """
