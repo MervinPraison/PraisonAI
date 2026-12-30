@@ -86,8 +86,9 @@ def _agent(model, tools, **execution):
 def _results(messages):
     """The tool results of a message list, after a check that every call has exactly one."""
     calls = [call["id"] for m in messages for call in m.get("tool_calls") or ()]
-    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
-    assert sorted(calls) == sorted(results) and len(set(calls)) == len(calls)
+    answers = [m for m in messages if m["role"] == "tool"]
+    assert sorted(calls) == sorted(m["tool_call_id"] for m in answers) and len(set(calls)) == len(calls)
+    results = {m["tool_call_id"]: m["content"] for m in answers}
     return [results[call] for call in calls]
 
 
@@ -163,13 +164,21 @@ def test_an_agent_in_a_tool_keeps_its_own_rounds(server, model):
     names = [call["function"]["name"] for m in agent.chat_history for call in m.get("tool_calls") or ()]
     assert set(names) == {"ask_inner"}
     _results(agent.chat_history)
-    _results(inner.chat_history)
+    results = _results(inner.chat_history)  # of one or more questions, each stopped at its last call
+    assert "FOUND" in results[0] and "The turn was stopped" in results[-1]
+    assert all("FOUND" in result or "The turn was stopped" in result for result in results)
 
 
-def test_an_error_before_the_first_request_keeps_its_own_text(monkeypatch):
+@EACH_WAY
+def test_an_error_before_the_first_request_keeps_its_own_text(server, monkeypatch, way):
+    pytest.importorskip("litellm")
     from praisonaiagents.llm import LLM
 
-    llm = LLM(model="openai/my-model")
-    monkeypatch.setattr(llm, "_build_messages", lambda *args, **options: 1 / 0)
-    with pytest.raises(ZeroDivisionError):
-        llm.get_response("hi", verbose=False)
+    def broken(self, tools):
+        raise ToolExecutionError("bad schema", tool_name="look_up")
+
+    agent = _agent("openai/my-model", [look_up])
+    monkeypatch.setattr(LLM, "_format_tools_for_litellm", broken)
+    with pytest.raises(ToolExecutionError, match="bad schema"):
+        WAYS[way](agent, "one")
+    assert server.requests == []

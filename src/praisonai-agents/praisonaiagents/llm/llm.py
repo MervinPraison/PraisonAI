@@ -4293,6 +4293,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 agent_tools=agent_tools,
                 kwargs=str(kwargs)
             )
+        messages = []  # for an error before they are built
         try:
             import litellm
             # This below **kwargs** is passed to .completion() directly. so reasoning_steps has to be popped. OR find alternate best way of handling this.
@@ -5929,6 +5930,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._last_stop_reason = "max_steps"
             return answer
 
+        messages = []  # for an error before they are built
         try:
             import litellm
             
@@ -6870,6 +6872,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             return results
 
+        tool_turns = [] if _captured_tool_turns.get() is not None else None
+        messages = []  # for an error before they are built
         try:
             import litellm
             logger.debug(f"Getting async response from {self.model}")
@@ -6950,7 +6954,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Track the final raw LLM response so return_token_usage can extract
             # usage, mirroring the sync get_response path.
             _final_llm_response = None
-            tool_turns = [] if _captured_tool_turns.get() is not None else None
 
             def _prepare_return_value(text: str) -> Union[str, tuple]:
                 _bind_tool_turns(text, tool_turns)
