@@ -38,8 +38,11 @@ warnings.warn(
 )
 
 
-def _check_youdotcom_available() -> tuple[bool, Optional[str]]:
+def _check_youdotcom_available(api_key: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Check if You.com SDK is available and API key is set.
+    
+    Args:
+        api_key: A key given directly; when empty, YDC_API_KEY must be set.
     
     Returns:
         Tuple of (is_available, error_message)
@@ -49,8 +52,7 @@ def _check_youdotcom_available() -> tuple[bool, Optional[str]]:
         return False, "youdotcom package is not installed. Please install it using: pip install youdotcom"
     
     # Check if API key is set
-    api_key = os.environ.get("YDC_API_KEY")
-    if not api_key:
+    if not (api_key or os.environ.get("YDC_API_KEY")):
         return False, "YDC_API_KEY environment variable is not set. Please set it to use You.com tools."
     
     return True, None
@@ -91,7 +93,7 @@ class YouTools:
     def _get_client(self):
         """Get or create You.com client."""
         if self._client is None:
-            is_available, error = _check_youdotcom_available()
+            is_available, error = _check_youdotcom_available(self._get_api_key())
             if not is_available:
                 return None, error
             

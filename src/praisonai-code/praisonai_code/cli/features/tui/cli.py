@@ -26,6 +26,21 @@ except ImportError:
 console = Console() if TYPER_AVAILABLE else None
 
 
+def launch_tui(**options) -> None:
+    """Run the TUI app of the praisonai package, or say what is missing."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+
+    try:
+        tui = import_wrapper_module("praisonai.cli.features.tui.app")
+    except ImportError as exc:
+        console.print(f"{exc}\nReason: {exc.__cause__}", style="red", markup=False)
+        raise typer.Exit(1) from exc
+    if not tui.TEXTUAL_AVAILABLE:
+        console.print("Textual is required for TUI. Install with: pip install textual", style="red")
+        raise typer.Exit(1)
+    tui.run_tui(**options)
+
+
 def create_tui_app():
     """Create the TUI CLI app."""
     if not TYPER_AVAILABLE:
@@ -80,15 +95,6 @@ def create_tui_app():
         if ctx.invoked_subcommand is not None:
             return
             
-        try:
-            from .app import run_tui
-        except ImportError:
-            console.print(
-                "[red]Textual is required for TUI. Install with:[/red]\n"
-                "  pip install praisonai[tui]"
-            )
-            raise typer.Exit(1)
-        
         # Load agent config if provided
         agent_config = {}
         if agent:
@@ -97,7 +103,7 @@ def create_tui_app():
             with open_text(agent) as f:
                 agent_config = yaml.safe_load(f)
         
-        run_tui(
+        launch_tui(
             workspace=workspace,
             session_id=session,
             model=model,
@@ -409,16 +415,7 @@ def create_session_app():
         session_id: str = typer.Argument(..., help="Session ID to resume"),
     ):
         """Resume a session in TUI."""
-        try:
-            from .app import run_tui
-        except ImportError:
-            console.print(
-                "[red]Textual is required for TUI. Install with:[/red]\n"
-                "  pip install praisonai[tui]"
-            )
-            raise typer.Exit(1)
-        
-        run_tui(session_id=session_id)
+        launch_tui(session_id=session_id)
     
     return app
 
@@ -565,15 +562,7 @@ def main():
     ):
         """Launch TUI if no subcommand given."""
         if ctx.invoked_subcommand is None:
-            try:
-                from .app import run_tui
-                run_tui(workspace=workspace, session_id=session, model=model)
-            except ImportError:
-                console.print(
-                    "[red]Textual is required for TUI. Install with:[/red]\n"
-                    "  pip install praisonai[tui]"
-                )
-                raise typer.Exit(1)
+            launch_tui(workspace=workspace, session_id=session, model=model)
     
     app()
 

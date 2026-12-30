@@ -93,7 +93,7 @@ def deploy_plan(
     file: str = typer.Option("agents.yaml", "--file", "-f", help="Path to agents.yaml"),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
-    """Show deployment plan without executing."""
+    """Show the deployment plan for the target selected by the YAML file."""
     args = ["plan", "--file", file]
     if as_json:
         args.append("--json")
@@ -106,7 +106,7 @@ def deploy_status(
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed metadata"),
 ):
-    """Show current deployment status."""
+    """Show the status of the target selected by the YAML file."""
     args = ["status", "--file", file]
     if as_json:
         args.append("--json")
@@ -122,7 +122,7 @@ def deploy_destroy(
     force: bool = typer.Option(False, "--force", help="Force deletion"),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
-    """Destroy/delete deployment."""
+    """Destroy the deployment selected by the YAML file."""
     args = ["destroy", "--file", file]
     if yes:
         args.append("--yes")

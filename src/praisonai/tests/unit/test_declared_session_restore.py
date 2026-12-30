@@ -99,10 +99,54 @@ def test_only_the_tasks_before_the_stop_are_restored(store, process, statuses, k
     assert _saved(store) == before
 
 
-def test_an_explicit_resume_restores_every_task(store):
-    _save(store, ["completed", "failed"])
-    seen = _arun(_team(2), resume_session="job", auto_save="job")
-    assert seen == [("completed", "old t0"), ("failed", "old t1")]
+def test_an_explicit_resume_restores_every_finished_task(store):
+    _save(store, ["completed", "failed", "completed"])
+    seen = _arun(_team(3), resume_session="job", auto_save="job")
+    assert seen == [("completed", "old t0"), ("not started", None), ("completed", "old t2")]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+def test_a_run_that_is_cut_off_keeps_its_finished_tasks(store, monkeypatch, declared, parallel):
+    from praisonaiagents import Agent
+
+    ran, cut = [], ["t2"]
+
+    def chat(self, prompt, *args, **kwargs):
+        name = next(n for n in ("t0", "t1", "t2") if f"[{n}]" in prompt)
+        ran.append(name)
+        if name in cut:
+            raise InterruptedError("cut off")  # leaves the run before the save at its end
+        self.chat_history.append({"role": "assistant", "content": f"{name} done"})
+        return f"{name} done"
+
+    async def achat(self, prompt, *args, **kwargs):
+        return chat(self, prompt)
+
+    monkeypatch.setattr(Agent, "chat", chat)
+    monkeypatch.setattr(Agent, "achat", achat)
+    build = PraisonAIAdapter._build_team  # shared memory would ask for embeddings
+    monkeypatch.setattr(PraisonAIAdapter, "_build_team", lambda self, *args, **kwargs: build(self, *args))
+    config = {"roles": {f"r{i}": {
+        "role": f"r{i}", "goal": "g", "backstory": "b",
+        "tasks": {f"t{i}": {"description": f"[t{i}]", "expected_output": "text",
+                            "async_execution": parallel and i < 2}},
+    } for i in range(3)}}
+
+    def run(**cli_config):
+        return PraisonAIAdapter().run(
+            config, [{"model": "gpt-4o-mini"}], "topic", cli_config={"auto_save": "job", **cli_config})
+
+    with pytest.raises(InterruptedError):
+        run()
+    saved = _saved(store)
+    assert [task["status"] for task in saved["tasks"].values()][:2] == ["completed"] * 2
+    assert saved["state"][HISTORY]["r1"] == [{"role": "assistant", "content": "t1 done"}]
+
+    ran.clear()
+    cut.clear()
+    assert "t2 done" in run(resume_session="job", declared_session=declared)
+    assert ran == ["t2"]
 
 
 def test_an_edited_task_list_after_a_finished_run_is_not_a_mismatch(store, caplog):
@@ -167,3 +211,25 @@ def test_other_adapters_say_that_finished_tasks_may_be_skipped(caplog):
         assert not caplog.records
         generator._validate_adapter_cli_capabilities(Adapter.__new__(Adapter))
     assert "may be skipped" in caplog.text
+
+
+@pytest.mark.parametrize("async_hook", [False, True])
+def test_task_checkpoints_keep_the_existing_completion_hook(store, async_hook):
+    team = _team(1)
+    task = next(iter(team.tasks.values()))
+    task.status = "completed"
+    task.result = "done"
+    calls = []
+
+    def record(task, task_output):
+        saved = next(iter(_saved(store)["tasks"].values()))
+        calls.append((task.name, task_output, saved["status"]))
+
+    async def record_async(task, task_output):
+        record(task, task_output)
+
+    team.on_task_complete = record_async if async_hook else record
+    PraisonAIAdapter._save_after_each_task(team, "job")
+    asyncio.run(team._arun_task_complete_hook(task, "done"))
+
+    assert calls == [("t0", "done", "completed")]

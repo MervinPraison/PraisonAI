@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -32,6 +32,7 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -297,7 +298,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -386,8 +387,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "cohere/command-r"),
+        ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "cohere/command-a-03-2025"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
     )
 
@@ -525,7 +526,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):
@@ -2941,13 +2943,21 @@ Your Role: {self.role}
             if owned is not None:
                 owned.extend(messages)
     
-    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
+    def _replace_chat_history(
+        self, new_history: List[Dict[str, Any]], *, previous_history=None, require_current_prefix=False
+    ):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
             if previous_history is not None:
+                # A pending compaction must not undo a concurrent rollback or rewrite.
+                if require_current_prefix and (
+                    len(history) < len(previous_history)
+                    or any(current is not original for current, original in zip(history, previous_history))
+                ):
+                    return
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
                 appended = [message for message in history if id(message) not in known]
@@ -3321,27 +3331,11 @@ Your Role: {self.role}
             Callable that takes (messages, max_tokens) and returns summary string,
             or None if LLM is not available.
         """
-        def llm_summarize(messages: List[Dict[str, Any]], max_tokens: int = 500) -> str:
-            """Summarize messages using the agent's LLM."""
+        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
+            """Summarize conversation messages or a single raw tool result."""
+            tool_output = isinstance(messages, str)
             try:
-                # Build summarization prompt
-                conversation_text = "\n".join([
-                    f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                    for m in messages if m.get('content')
-                ])
-                
-                prompt = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{conversation_text}
-
-Summary:"""
-                
-                # Use agent's LLM to generate summary. Route this internal,
-                # non-user-facing call through the configured auxiliary
-                # ``small_model`` when set; otherwise fall back to the primary
-                # model (unchanged behaviour).
-                client = _get_llm_functions()['get_openai_client'](self.llm, self.base_url, self.api_key)
+                # Resolve the auxiliary model before budgeting its request.
                 primary_model = self.llm if isinstance(self.llm, str) else None
                 try:
                     from ..config.loader import get_small_model
@@ -3350,17 +3344,58 @@ Summary:"""
                     ) or DEFAULT_MODEL
                 except Exception:
                     model_name = primary_model or DEFAULT_MODEL
-                
-                response = client.chat.completions.create(
+
+                prompt_template = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
+
+Conversation:
+{{}}
+
+Summary:"""
+                if tool_output:
+                    from ..context.budgeter import resolved_model_limit
+                    from ..context.manager import _fit_user_message
+                    from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
+
+                    # Leave room for the request framing and the generated summary.
+                    # Unknown model names use a conservative window.
+                    model_limit = resolved_model_limit(model_name) or 8192
+                    frame = {"role": "user", "content": prompt_template.format("tool: ")}
+                    input_budget = model_limit - max_tokens - estimate_messages_tokens([frame])
+                    evidence = {"role": "user", "content": messages}
+                    if estimate_message_tokens(evidence) > input_budget:
+                        evidence = _fit_user_message(evidence, input_budget)
+                        if evidence is None:
+                            return ""
+                    conversation_text = f"tool: {evidence['content']}"
+                else:
+                    conversation_text = "\n".join([
+                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
+                        for m in messages if m.get('content')
+                    ])
+
+                client = _get_llm_functions()['get_openai_client'](
+                    api_key=self.api_key, base_url=self.base_url
+                )
+                # Native OpenAI summaries need no retrievable response.
+                client_base_url = getattr(client, "base_url", self.base_url)
+                storage = {"store": False} if not client_base_url else {}
+                response = client.create_completion(
                     model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
                     max_tokens=max_tokens,
                     temperature=0.3,
+                    **storage,
                 )
-                
-                return response.choices[0].message.content or "[Summary unavailable]"
+
+                summary = response.choices[0].message.content
+                if tool_output:
+                    # An empty summary tells the optimizer to keep the original tool result.
+                    return summary if isinstance(summary, str) and summary.strip() else ""
+                return summary or "[Summary unavailable]"
             except Exception as e:
                 logger.debug(f"LLM summarization failed: {e}")
+                if tool_output:
+                    return ""
                 return f"[Previous conversation summary - {len(messages)} messages]"
         
         return llm_summarize
@@ -6055,21 +6090,22 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # The context gets the same input check as the message, by itself.
+        allowed, text, error = self._validate_input_with_guardrail(context.context)
+        if not allowed:
+            logger.warning("Agent %s: context blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._guardrail_blocked_message(error)
+        # For the request of this turn only: the history keeps the message itself.
+        token = _turn_context.set((self, text))
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context.reset(token)
 
-Context:
-{context.context}
-
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if citations_mode == "append" and context.has_citations:
+        answered = isinstance(response, str) and response != self._guardrail_blocked_message()
+        if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
@@ -7048,7 +7084,7 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7134,7 +7170,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=self._apply_prompt_templates(prompt),
+                prompt=self._apply_prompt_templates(self._with_context_block(prompt, context)),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

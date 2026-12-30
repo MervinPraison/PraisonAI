@@ -3,6 +3,7 @@ Unit tests for the unified Judge class.
 
 TDD: These tests are written FIRST before implementation.
 """
+import pytest
 from unittest.mock import patch, MagicMock
 from dataclasses import is_dataclass
 
@@ -103,6 +104,29 @@ class TestJudgeClass:
             assert result.passed is True
             assert result.score == 8.5
 
+    @pytest.mark.parametrize("value, score", [
+        ("45/100", 4.5), ("[45]/[100]", 4.5), ("**45** / 100", 4.5),
+        ("45 out of 100", 4.5), ("45%", 4.5), ("0/100", 1.0), ("100/100", 10.0),
+        ("4/5", 8.0), ("4 out of 5", 8.0), ("4.5/5", 9.0),
+        ("4 out of 50", 1.0), ("4 out of 5,000", 1.0), ("4 out of 5,00", 1.0),
+        ("4,000/5,000", 8.0), ("4/5e2", 1.0), ("4e307/5e307", 8.0),
+        # The number does not fit the scale: no usable score.
+        ("8/5", 1.0), ("8/0", 1.0),
+        # The 1-10 scale, and numbers in a remark, change nothing.
+        ("8/10", 8.0), ("8 out of 10", 8.0), ("10/10", 10.0), ("15/10", 10.0),
+        ("-1", 1.0), ("7 (scale 1-10)", 7.0), ("8 (4/5 criteria met)", 8.0),
+        ("8 (90% sure)", 8.0),
+    ])
+    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
+    def test_score_is_read_on_the_scale_it_names(self, mock_litellm, value, score):
+        from praisonaiagents.eval import Judge
+
+        message = mock_litellm.return_value.completion.return_value.choices[0].message
+        message.content = f"SCORE: {value}\nREASONING: ok"
+        result = Judge().run(output="4", expected="4")
+        assert result.score == pytest.approx(score)
+        assert result.passed is (score >= 7.0)
+
     def test_judge_with_model(self):
         """Judge should accept model parameter."""
         from praisonaiagents.eval import Judge
@@ -142,6 +166,31 @@ class TestJudgeClass:
         
         assert result.score == 8.0
         assert result.passed is True
+
+    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
+    def test_expected_and_criteria_both_reach_the_model(self, mock_litellm):
+        """Criteria given next to an expected output must be judged too."""
+        from praisonaiagents.eval import Judge
+
+        completion = mock_litellm.return_value.completion
+        completion.return_value.choices[0].message.content = "SCORE: 2\nREASONING: Too long"
+
+        for judge, criteria in (
+            (Judge(), "Exactly one word"),
+            (Judge(criteria="Exactly one word"), None),
+        ):
+            judge.run(output="It is Paris.", expected="Paris", criteria=criteria)
+            prompt = completion.call_args.kwargs["messages"][0]["content"]
+            assert "EXPECTED OUTPUT:\nParis\n" in prompt
+            assert "Exactly one word" in prompt
+
+    def test_expected_alone_adds_no_criteria_section(self):
+        """The plain accuracy prompt keeps its wording."""
+        from praisonaiagents.eval import Judge
+
+        prompt = Judge()._build_judge_prompt("4", expected="4")
+        assert "EXPECTED OUTPUT:\n4\n\nACTUAL OUTPUT:\n4\n" in prompt
+        assert "CRITERIA" not in prompt
 
 
 class TestJudgeRegistry:

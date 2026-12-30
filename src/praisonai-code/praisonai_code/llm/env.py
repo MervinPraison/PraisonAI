@@ -83,8 +83,8 @@ def _build_provider_defaults() -> tuple:
             ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
             ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
             ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-            ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-            ("COHERE_API_KEY", "cohere/command-r"),
+            ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+            ("COHERE_API_KEY", "cohere/command-a-03-2025"),
             ("OPENROUTER_API_KEY", f"openrouter/openai/{DEFAULT_FALLBACK_MODEL}"),
             ("OLLAMA_HOST", "ollama/llama3.2"),
         )
@@ -249,14 +249,15 @@ def resolve_llm_endpoint(
     default_base: str = _DEFAULT_BASE,
     fallback_lookup: Optional[Callable[[str], Optional[dict]]] = None,
     resolved_config: Optional["ResolvedConfig"] = None,
-    validate_model: bool = False
+    validate_model: bool = False,
+    model_override: Optional[str] = None,
 ) -> LLMEndpoint:
-    """Resolve LLM endpoint configuration from environment variables and config."""
-    env_model = _first_set(*_MODEL_VARS)
+    """Resolve an endpoint for an explicitly supplied model or the configured model."""
+    explicit_model = model_override or _first_set(*_MODEL_VARS)
 
     explicit_or_config_model = False
-    if env_model:
-        model = env_model
+    if explicit_model:
+        model = explicit_model
         explicit_or_config_model = True
     elif resolved_config and resolved_config.agent.model:
         model = resolved_config.agent.model
@@ -297,7 +298,7 @@ def resolve_llm_endpoint(
                 cred = fallback_lookup(provider)
                 if cred and cred.get("api_key"):
                     api_key = cred["api_key"]
-                    fallback_model = cred.get("model")
+                    fallback_model = None if model_override else cred.get("model")
                     fallback_base = cred.get("base_url")
                     if validate_model and fallback_model and catalogue:
                         try:

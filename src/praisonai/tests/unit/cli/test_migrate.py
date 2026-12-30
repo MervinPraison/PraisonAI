@@ -311,10 +311,15 @@ class TestCLIIntegration:
     
     def test_migrate_help_is_generic(self):
         """CLI help should use generic terminology."""
+        import os
         import subprocess
         import sys
+
+        env = os.environ.copy()
+        env.pop("PYTEST_CURRENT_TEST", None)
         result = subprocess.run(
             [sys.executable, "-m", "praisonai", "migrate", "--help"],
+            env=env,
             capture_output=True,
             text=True,
             timeout=30
@@ -325,8 +330,9 @@ class TestCLIIntegration:
         if "praisonaiagents" in help_text.lower() and "not installed" in help_text.lower():
             import pytest
             pytest.skip("praisonaiagents not installed - cannot test migrate CLI")
-        # Should have help content
-        assert "migrate" in help_text.lower() or "usage" in help_text.lower() or result.returncode == 0
+        assert result.returncode == 0, help_text
+        assert "usage: praisonai migrate" in help_text.lower()
+        assert "--no-ai" in help_text
     
     def test_migrate_dry_run_flag(self):
         """--dry-run flag should work."""

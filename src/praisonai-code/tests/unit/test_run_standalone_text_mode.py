@@ -99,6 +99,8 @@ def _install_fake_praisonai(monkeypatch):
 
         def handle_direct_prompt(self, prompt):
             captured["prompt"] = prompt
+            # Real ``handle_direct_prompt`` owns stdout; ``run.py`` must not echo again.
+            print("wrapper answer")
             return "wrapper answer"
 
     fake_main = types.ModuleType("praisonai_code.cli.main")
@@ -205,7 +207,7 @@ def test_memory_flag_is_honoured_in_process(standalone, monkeypatch):
 
 
 def test_wrapper_installed_text_run_still_delegates(monkeypatch, capsys):
-    """With the wrapper installed, a text run delegates exactly as before."""
+    """With the wrapper installed, a text run delegates; stdout is only from the wrapper."""
     monkeypatch.setattr(
         "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
     )
@@ -219,7 +221,7 @@ def test_wrapper_installed_text_run_still_delegates(monkeypatch, capsys):
 
     assert captured["prompt"] == "hi"
     assert "prompt" not in agent_started  # the in-process Agent was not used
-    assert "wrapper answer" in capsys.readouterr().out
+    assert capsys.readouterr().out.count("wrapper answer") == 1
 
 
 def test_structured_actions_run_unchanged(standalone, monkeypatch):

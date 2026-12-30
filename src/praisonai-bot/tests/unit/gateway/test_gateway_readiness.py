@@ -187,6 +187,99 @@ def test_ready_route_status_and_body(monkeypatch):
     assert draining.json()["failing"] == ["draining"]
 
 
+def _serve(monkeypatch, gw, scenario):
+    """Run ``scenario(client)`` against the app that ``gw`` serves."""
+    pytest.importorskip("starlette")
+    pytest.importorskip("uvicorn")
+    httpx = pytest.importorskip("httpx")
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.port_utils.check_port_available", lambda *a: (True, None)
+    )
+    lock = SimpleNamespace(acquire_lock=Mock(return_value=True), release_lock=Mock())
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.GatewayPIDLock", lambda **kw: lock)
+    server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
+
+    def capture(config):
+        server.app = config.app
+        return server
+
+    monkeypatch.setattr("uvicorn.Server", capture)
+
+    async def run():
+        await gw.start()
+        # A peer elsewhere on the network, so no loopback exemption applies.
+        transport = httpx.ASGITransport(app=server.app, client=("203.0.113.7", 1))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            await scenario(client)
+
+    asyncio.run(run())
+
+
+def test_ready_reports_a_lasting_loop_delay_only(monkeypatch):
+    """Three late timers in a row are "busy"; one is a spike (#8522)."""
+    gw = _make_gateway()
+
+    async def scenario(client):
+        for delays, busy in [
+            ((), False),
+            ((0.9, 0.9), False),
+            ((0.9, 0.01, 0.9), False),
+            ((0.5, 0.6, 0.7), True),
+        ]:
+            gw._vitals.recent_delays = lambda delays=delays: delays
+            answer = await client.get("/ready")
+            assert answer.status_code == 200
+            assert answer.json()["degraded"] == (["event-loop-busy"] if busy else [])
+            assert answer.json().get("retry_after") == (2 if busy else None)
+        gw._draining = True
+        answer = await client.get("/ready")
+        assert answer.status_code == 503
+        assert answer.json()["degraded"] == []
+        assert "retry_after" not in answer.json()
+
+    _serve(monkeypatch, gw, scenario)
+
+
+def test_ready_names_channels_to_an_operator_only(monkeypatch):
+    """Without the token a probe gets the verdict, as on /health."""
+    gw = _make_gateway()
+    gw.config.auth_token = token = "a-long-enough-token-for-this-test-1234"
+
+    async def scenario(client):
+        gw._channel_supervisor._channels.update(discord=FAILED, slack=FAILED)
+        gw._degraded_channels["telegram"] = "credential unavailable"
+        probe = await client.get("/ready")
+        operator = await client.get("/ready", headers={"Authorization": f"Bearer {token}"})
+        assert probe.status_code == operator.status_code == 503
+        assert (probe.json()["failing"], probe.json()["degraded"]) == (["channel"], ["channel"])
+        assert sorted(operator.json()["failing"]) == ["channel:discord", "channel:slack"]
+        assert operator.json()["degraded"] == ["channel:telegram"]
+
+    _serve(monkeypatch, gw, scenario)
+
+
+def test_a_removed_channel_is_no_longer_degraded():
+    """A reload without a channel that had no credential forgets it (#8521)."""
+    gw = _make_gateway()
+    gw._degraded_channels.update(discord="credential unavailable", slack="credential unavailable")
+    asyncio.run(gw._restart_channel("discord", {}))
+    assert gw._degraded_channels == {}
+    gw._degraded_channels.update(discord="credential unavailable")
+    asyncio.run(gw.start_channels({}))
+    assert gw._degraded_channels == {}
+
+
+def test_health_for_client_hides_vitals_without_read_scope():
+    """The joined frame follows the READ scope that /metrics needs."""
+    gw = _make_gateway()
+    gw._client_scopes = {"scoped": {"write"}, "reader": {"read"}}
+    gw._vitals = SimpleNamespace(loop_delay=lambda: 0.6, cpu_ratio=lambda: 0.9)
+    assert not {"event_loop", "cpu"} & gw._health_for_client("scoped").keys()
+    assert {"event_loop", "cpu"} <= gw._health_for_client("reader").keys()
+    # No scope policy tracked: as before.
+    assert {"event_loop", "cpu"} <= gw._health_for_client("unknown").keys()
+
+
 def test_readiness_failed_channel():
     """With no other channel serving, a FAILED channel blocks readiness."""
     gw = _make_gateway()
@@ -322,24 +415,6 @@ def test_loop_busy_without_watchdog_uses_runtime_vitals():
     assert gw._loop_busy() is False  # healthy sample in between
     gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.61, 0.62))
     assert gw._loop_busy() is True
-
-
-def test_health_for_client_hides_vitals_without_read_scope():
-    """Agent-scoped clients without READ get no process-wide vitals."""
-    gw = _make_gateway()
-    gw.health = lambda: {
-        "status": "healthy",
-        "event_loop": {"delay_ms": 600.0},
-        "cpu": {"ratio": 0.9},
-    }
-    gw._client_scopes = {"scoped": {"write"}, "reader": {"read"}}
-    scoped = gw._health_for_client("scoped")
-    assert scoped == {"status": "healthy"}
-    reader = gw._health_for_client("reader")
-    assert reader["cpu"] == {"ratio": 0.9}
-    assert reader["event_loop"] == {"delay_ms": 600.0}
-    # No scope policy tracked: prior behaviour preserved.
-    assert gw._health_for_client("unknown")["cpu"] == {"ratio": 0.9}
 
 
 def _ready_client(gw):

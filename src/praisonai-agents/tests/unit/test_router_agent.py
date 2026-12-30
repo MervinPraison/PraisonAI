@@ -845,10 +845,7 @@ def test_router_accounts_for_native_reflection_by_model(monkeypatch, asynchronou
             return agent.chat("Check the fixture", stream=False)
 
     monkeypatch.setattr(agent, "_Agent__openai_client", client)
-    if enforce_budget and asynchronous:
-        assert turn() is None
-        assert isinstance(agent._last_error, BudgetExceededError)
-    elif enforce_budget:
+    if enforce_budget:
         with pytest.raises(BudgetExceededError):
             turn()
     else:

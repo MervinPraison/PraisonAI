@@ -51,14 +51,8 @@ class RuntimeVitals:
         return samples[-1][2] if len(samples) > 1 else None
 
     def recent_delays(self) -> Tuple[float, ...]:
-        """Delays of the last up-to-three timers, oldest first (seconds).
-
-        The first sample is the window anchor and carries no measured
-        delay, so it never counts. Used by the sustained-lag readiness
-        check, which must not flap on a single spike.
-        """
-        samples = tuple(self._samples)
-        return tuple(sample[2] for sample in samples[1:][-3:])
+        """Delays of the last three timers at most, oldest first, in seconds."""
+        return tuple(s[2] for s in tuple(self._samples)[1:][-3:])
 
     def loop_delay(self) -> Optional[float]:
         """Longest measured delay in the window, in seconds.
