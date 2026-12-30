@@ -128,6 +128,8 @@ def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
 
 @pytest.mark.parametrize("key, value, stays", [
     ("host", "localhost", True), ("host", "/run/postgresql", True), ("host", "data.db", False),
+    ("hosts", ["http://localhost:9200", "127.0.0.1"], True), ("hosts", ["localhost", "store.example"], False),
+    ("hosts", ["localhost", {"host": "store.example"}], False), ("hosts", ["localhost", "${STORE}"], False),
     ("hostname", "data.db", False), ("cloud_id", "localhost", False), ("bucket_name", "./data", False),
     ("service_name", "data.db", False), ("service_name", "", True),
 ])

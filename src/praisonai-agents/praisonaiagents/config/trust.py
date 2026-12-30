@@ -69,6 +69,8 @@ def _stays_here(address: Any, file: bool = True) -> bool:
     """
     if not address:
         return True
+    if isinstance(address, list):
+        return all(isinstance(item, str) and _stays_here(item, file) for item in address)
     if not isinstance(address, str) or _is_placeholder(address):
         return False
     address = address.strip()
