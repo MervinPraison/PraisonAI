@@ -751,7 +751,7 @@ praisonai/src/config.rs           # Inline tests
 praisonai/tests/*.rs                   # Integration tests, one binary per topic
 praisonai-cli/tests/*.rs               # Run the built binary against local servers
 praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
-praisonai/examples/openai_responses_check.rs  # Before a release: the Responses API (needs OPENAI_API_KEY)
+praisonai/examples/openai_responses_check.rs  # Before a release: what OpenAI takes and sends (needs OPENAI_API_KEY)
 ```
 
 CI runs `cargo test --workspace --locked` on Linux, macOS and Windows, and `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `--locked` fails when `Cargo.lock` does not fit the `Cargo.toml` files, so commit it after a change of the dependencies. Once a week the tests also run with the newest versions (`praisonai-rust-newest.yml`). CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.

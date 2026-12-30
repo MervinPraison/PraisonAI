@@ -1,15 +1,17 @@
-//! Does OpenAI's Responses API still take what we send, and send what we read?
+//! Does OpenAI still take what we send, and send what we read? Mostly its Responses
+//! API, and for images Chat Completions too.
 //! The tests only know a mock of it, so run this once before a release:
 //!
 //! `OPENAI_API_KEY=... cargo run -p praisonai --example openai_responses_check [model]`
 //!
-//! It makes 9 small requests, to the cheapest model unless you name another, and
+//! It makes 12 small requests, to the cheapest model unless you name another, and
 //! prints PASS or FAIL for each check. The exit code is 1 if one of them failed.
 
 use futures::StreamExt;
 use praisonai::llm::*;
-use praisonai::ToolDefinition;
+use praisonai::{Agent, ToolDefinition};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 type Checked<T = String> = Result<T, Box<dyn std::error::Error>>;
 
@@ -70,6 +72,32 @@ async fn a_tool_turn(config: &LlmConfig, tools: &[ToolDefinition]) -> Checked {
     let seen = expect(reply.content.contains("21"), &reply)?;
     let commentary = note.contains("commentary");
     Ok(format!("commentary this time: {commentary}, then {seen}"))
+}
+
+/// A PNG whose left half is red and whose right half is blue.
+const PICTURE: &str =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAABlBMVEX/\
+    AAAAAP9sof2OAAAAKklEQVR42u3MQREAAAwCINe/9CL49yAASXFFBAKBQCAQCAQCgUAgEKwHD5QACAGx6jEAAAAAAElF\
+    TkSuQmCC";
+
+/// Show the picture to the model through this provider, and to an agent if asked.
+async fn an_image(llm: Arc<dyn LlmProvider>, agent: bool) -> Checked {
+    let question = "Which colour is the left half, and which the right half?";
+    let picture = ImageInput::url(PICTURE)?;
+    let answer = if agent {
+        let agent = Agent::new().instructions("Be brief.").llm_provider(llm);
+        let agent = agent.build()?;
+        agent
+            .execute_with_images(question, [picture])
+            .await?
+            .content
+    } else {
+        let messages = [Message::user(question).with_images([picture])];
+        llm.respond(LlmRequest::new(&messages, None)).await?.content
+    };
+    let text = answer.to_lowercase();
+    let is_right = matches!((text.find("red"), text.find("blue")), (Some(r), Some(b)) if r < b);
+    is_right.then_some(answer.clone()).ok_or(answer.into())
 }
 
 /// Make all checks, and return how many failed.
@@ -135,6 +163,11 @@ pub async fn run(config: LlmConfig) -> usize {
     let config = with(|c| c.reasoning_effort("high"));
     let turn = a_tool_turn(&config, &tools).await;
     show("streamed commentary, reasoning sent back", turn);
+    let responses = Arc::new(OpenAiResponsesProvider::new(with(|c| c)));
+    let chat = Arc::new(OpenAiProvider::new(with(|c| c)));
+    show("an image", an_image(responses.clone(), false).await);
+    show("an image to an agent", an_image(responses, true).await);
+    show("an image to Chat Completions", an_image(chat, false).await);
     failed
 }
 
@@ -147,7 +180,7 @@ async fn main() {
     };
     let model = std::env::args().nth(1).unwrap_or("gpt-6-luna".into());
     let is_other = std::env::var_os("OPENAI_BASE_URL").is_some();
-    println!("Checking {model} with 9 requests (OPENAI_BASE_URL is set: {is_other})");
+    println!("Checking {model} with 12 requests (OPENAI_BASE_URL is set: {is_other})");
     // Without retries, so that it stays at that. The limit is for the costs.
     let config = LlmConfig::new(model).api_key(key.trim()).max_tokens(3000);
     let failed = run(config.max_retries(0)).await;

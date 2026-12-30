@@ -6,7 +6,7 @@ Agents, tools and multi-agent workflows for Rust, on Tokio.
 
 ```toml
 [dependencies]
-praisonai = "0.5"
+praisonai = "0.6"
 tokio = { version = "1", features = ["full"] }
 ```
 

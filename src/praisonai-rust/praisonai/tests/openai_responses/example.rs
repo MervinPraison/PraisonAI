@@ -11,6 +11,14 @@ mod check;
 
 /// As OpenAI should answer.
 fn right(request: &Request) -> Reply {
+    let image = "data:image/png;base64,";
+    if request.body.to_string().contains(image) {
+        let colours = "Red, then blue.";
+        return match request.head.starts_with("post /v1/chat/completions ") {
+            true => Reply::text(colours),
+            false => says(colours).render(request.streams()),
+        };
+    }
     if request.head.starts_with("post /v1/chat/completions ") {
         return Reply::text("Drip").finish("length");
     }
@@ -38,13 +46,13 @@ fn right(request: &Request) -> Reply {
 async fn the_check_before_a_release_passes_and_can_fail() {
     let server = Mock::answering(right);
     assert_eq!(check::run(llm(&server.base_url)).await, 0);
-    assert_eq!(server.request_count(), 9);
+    assert_eq!(server.request_count(), 12);
     let efforts = [0, 1].map(|index| server.body(index)["reasoning"]["effort"].clone());
     assert_eq!(efforts, [Value::Null, json!("none")]);
 
     // Each check notices a wrong answer, and a server that refuses.
     let server = Mock::answering(|request| says("Bonjour").render(request.streams()));
-    assert_eq!(check::run(llm(&server.base_url)).await, 8);
+    assert_eq!(check::run(llm(&server.base_url)).await, 11);
     let server = Mock::answering(|_| Reply::error("400 Bad Request", "Bad key sk-local-fake"));
-    assert_eq!(check::run(llm(&server.base_url)).await, 8);
+    assert_eq!(check::run(llm(&server.base_url)).await, 11);
 }
