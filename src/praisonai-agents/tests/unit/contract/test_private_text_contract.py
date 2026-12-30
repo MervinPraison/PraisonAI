@@ -177,3 +177,13 @@ def test_a_text_that_cannot_be_checked_is_left_out_of_the_request(redaction, mod
     assert MAIL not in sent and "could not be checked for private data" in sent
     assert "RuntimeError" in caplog.text
     assert MAIL not in "".join(r.getMessage() for r in caplog.records if r.name == "praisonaiagents.trace.redact")
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_nothing_is_sent_when_the_messages_cannot_be_read(redaction, mode, route, monkeypatch):
+    def broken(messages):
+        raise RuntimeError("unusual message")
+
+    monkeypatch.setattr("praisonaiagents.trace.redact._scrub_messages", broken)
+    _turn(_agent(route, redaction), mode, f"say {PRIVATE}")
+    assert not REQUESTS

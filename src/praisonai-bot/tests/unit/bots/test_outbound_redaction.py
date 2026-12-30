@@ -317,6 +317,7 @@ class _BrokenRedactor:
 @pytest.mark.parametrize("own_filter", [True, False], ids=["injected", "core"])
 def test_a_failing_filter_holds_the_text_back_on_every_path(monkeypatch, caplog, own_filter):
     from praisonaiagents import secrets
+    from praisonai_bot.bots._redact import HELD_BACK
     from praisonai_bot.bots._relay_adapter import RelayAdapter
 
     def broken(*_args):
@@ -324,6 +325,7 @@ def test_a_failing_filter_holds_the_text_back_on_every_path(monkeypatch, caplog,
 
     if not own_filter:
         monkeypatch.setattr(secrets, "_get_credential_shape_re", broken)
+        monkeypatch.setattr(secrets, "_failure_logged", False)
 
     def give(target):
         if own_filter:
@@ -350,5 +352,19 @@ def test_a_failing_filter_holds_the_text_back_on_every_path(monkeypatch, caplog,
     with caplog.at_level("DEBUG"):
         sent = asyncio.run(run())
     assert len(sent) == 4
-    assert all("could not be checked for secrets" in text for text in sent)
+    assert set(sent) == {HELD_BACK if own_filter else secrets._HELD_BACK}
     assert "private words" not in " ".join(sent) + caplog.text
+
+
+def test_a_filter_that_returns_no_text_holds_the_text_back(caplog):
+    from praisonai_bot.bots._redact import HELD_BACK
+
+    class Async:
+        async def redact(self, text):
+            return text
+
+    for own in (Async(), type("Empty", (), {"redact": lambda self, text: None})()):
+        bot = _FakeBot()
+        bot._outbound_redactor = own
+        assert bot.fire_message_sending("chan", "private words")["content"] == HELD_BACK
+    assert "must return text, not coroutine" in caplog.text and "not NoneType" in caplog.text
