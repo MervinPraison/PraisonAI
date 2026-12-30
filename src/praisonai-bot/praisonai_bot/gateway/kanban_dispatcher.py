@@ -830,6 +830,13 @@ class KanbanDispatcher:
                 'PRAISONAI_KANBAN_BOARD': task.board,
                 'PRAISONAI_KANBAN_WORKER': self.worker_id,
             })
+            # The operator's `allow` rules answer on their command line, not for a card
+            # that someone wrote to a bot for (see `apply_user_permissions`).
+            env.pop('PRAISONAI_KANBAN_SERVED', None)
+            made_for_others = getattr(store, 'made_for_others', None)
+            if os.environ.get('PRAISONAI_KANBAN_ALLOW_RULES', '').strip().lower() not in ('1', 'true', 'yes', 'on') and (
+                    made_for_others is None or made_for_others(task.id)):
+                env['PRAISONAI_KANBAN_SERVED'] = '1'
 
             # Opt-in per-task worktree isolation. Default keeps today's shared
             # cwd so nothing regresses.

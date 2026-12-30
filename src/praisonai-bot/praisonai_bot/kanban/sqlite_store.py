@@ -136,6 +136,9 @@ class SQLiteKanbanStore:
                 )
             """)
 
+            # Tasks that a bot, a gateway or another server made for whoever calls it.
+            conn.execute("CREATE TABLE IF NOT EXISTS task_served (task_id TEXT PRIMARY KEY)")
+
             # Run migrations for pre-existing databases
             self._migrate_schema(conn)
             
@@ -322,6 +325,23 @@ class SQLiteKanbanStore:
         return explicit or 'default'
 
     @staticmethod
+    def _serves_others() -> bool:
+        """Whether the agents of this process work for others, such as those who write to a bot."""
+        try:
+            from praisonaiagents.permissions.user_rules import user_rules_approve
+        except ImportError:  # praisonaiagents not installed / too old
+            return False
+        return not user_rules_approve()
+
+    def made_for_others(self, task_id: str) -> bool:
+        """Whether the task was created from a chat, or by a process that serves others."""
+        with self._get_connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM task_served WHERE task_id = ? UNION SELECT 1 FROM task_origins WHERE task_id = ?",
+                (task_id, task_id),
+            ).fetchone() is not None
+
+    @staticmethod
     def _session_origin() -> Optional[str]:
         """The chat this call is made from, as JSON; ``None`` outside a chat."""
         try:
@@ -416,6 +436,7 @@ class SQLiteKanbanStore:
             return Task.from_dict(dict(row)) if row else None
 
         origin = self._session_origin()  # imports, so not under the write lock
+        served = self._serves_others()
         with self._get_connection() as conn:
             # Idempotent create: return existing task if key already used
             # (scoped per board + tenant to avoid cross-tenant collisions).
@@ -454,6 +475,8 @@ class SQLiteKanbanStore:
                     "INSERT OR REPLACE INTO task_origins (task_id, origin) VALUES (?, ?)",
                     (task_id, origin),
                 )
+            if served:
+                conn.execute("INSERT OR IGNORE INTO task_served (task_id) VALUES (?)", (task_id,))
             self._log_event(conn, task_id, 'created', task.to_dict())
 
         # Committed: a KANBAN_TASK_CREATED subscriber now sees a real task.

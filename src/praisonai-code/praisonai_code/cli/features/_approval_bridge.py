@@ -269,6 +269,8 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
     first agent is built. With the command's ``ctx``, the rules last until the
     command ends; until then a call without one changes nothing.
     """
+    if os.environ.get("PRAISONAI_KANBAN_SERVED"):  # a card that was made for someone else
+        mark_served_to_others()
     if ctx is None and _active:
         return
     load = _user_rules(flag_rules)

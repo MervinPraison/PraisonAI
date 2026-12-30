@@ -516,6 +516,17 @@ def test_a_config_allow_answers_the_approval_of_a_write(built, files, monkeypatc
     assert built[0]._resolve_approval_decision(*call).approved is True
 
 
+@pytest.mark.parametrize("argv", [["run", "go"], ["run", "agents.yaml"]], ids=" ".join)
+def test_a_worker_for_someone_elses_card_keeps_only_deny_and_ask_rules(built, files, monkeypatch, argv):
+    monkeypatch.setenv("PRAISONAI_KANBAN_SERVED", "1")
+    (files / "home/.praisonai/config.yaml").write_text(RULE + '  "write:*": allow\n')
+    result = _invoke(monkeypatch, argv)
+    assert _all_deny(built), result.output
+    call = ("write_file", {"filepath": "out.txt", "content": "x"})
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert built[0]._resolve_approval_decision(*call).approved is False
+
+
 @pytest.mark.parametrize("argv", [["run", "go"], ["workflow", "run", "w.yaml"], ["chat", "go"]], ids=" ".join)
 def test_without_rules_no_manager_is_attached(built, tmp_path, monkeypatch, argv):
     (tmp_path / "work/w.yaml").write_text(WORKFLOW)
