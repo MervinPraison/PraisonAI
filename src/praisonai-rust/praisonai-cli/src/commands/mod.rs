@@ -5,14 +5,71 @@ pub mod jobs;
 pub mod prompt;
 pub mod run;
 
+use std::num::NonZeroU32;
+
 use anyhow::Result;
 use futures::StreamExt;
-use praisonai::{Agent, AgentEvent, RunOutput};
+use praisonai::llm::DEFAULT_MODEL;
+use praisonai::parity::config_loader::load_config;
+use praisonai::{Agent, AgentEvent, ImageInput, LlmConfig, RunOutput};
 
 use crate::output;
 
 /// Exit code of a program ended by Ctrl-C (128 + SIGINT).
 pub const INTERRUPTED: u8 = 130;
+
+/// The options about the model, for every command that asks one.
+#[derive(clap::Args)]
+pub struct ModelArgs {
+    #[arg(short, long, global = true, help = format!(
+        "Model to use. In a workflow, for agents that name none. Not for `jobs`, where the \
+         request names it. Default: `model` under [defaults] in the PraisonAI config file, \
+         else {DEFAULT_MODEL}"
+    ))]
+    pub model: Option<String>,
+
+    /// How much a reasoning model thinks: none, low, medium, high, or another
+    /// level that the model knows
+    #[arg(long, global = true, value_name = "LEVEL")]
+    reasoning_effort: Option<String>,
+
+    /// The most tokens of one reply. Reasoning counts too
+    #[arg(long, global = true, value_name = "N")]
+    max_tokens: Option<NonZeroU32>,
+
+    /// Let the server choose HTTP/2
+    #[arg(long, global = true)]
+    http2: bool,
+}
+
+impl ModelArgs {
+    /// Whether an option besides `--model` is set.
+    pub fn has_settings(&self) -> bool {
+        self.reasoning_effort.is_some() || self.max_tokens.is_some() || self.http2
+    }
+
+    /// The model and its settings: the options first, then `[defaults]` of the
+    /// config files that the Python SDK reads too, then the built-in defaults.
+    pub async fn llm_config(self, verbose: bool) -> Result<LlmConfig> {
+        let defaults = load_config()?.defaults;
+        let is_set = |value: &String| !value.trim().is_empty();
+        let from_file = defaults.model.filter(is_set);
+        if let (None, Some(model), true) = (&self.model, &from_file, verbose) {
+            output::note_line(&format!("Model {model:?} comes from the config file")).await;
+        }
+        let model = self.model.or(from_file);
+        let mut config = LlmConfig::new(model.unwrap_or_else(|| DEFAULT_MODEL.to_string()));
+        // The key belongs to that server. Alone it could go to another vendor's.
+        if let Some(base_url) = defaults.base_url.filter(is_set) {
+            config.base_url = Some(base_url);
+            config.api_key = defaults.api_key.filter(is_set);
+        }
+        config.reasoning_effort = self.reasoning_effort;
+        config.max_tokens = self.max_tokens.map(NonZeroU32::get);
+        config.http2 = self.http2;
+        Ok(config)
+    }
+}
 
 /// Where the text of a run goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,11 +80,22 @@ pub enum Show {
     Nothing,
 }
 
+/// Run one prompt without images.
+pub async fn ask(agent: &Agent, prompt: &str, show: Show, verbose: bool) -> Result<RunOutput> {
+    ask_about(agent, prompt, Vec::new(), show, verbose).await
+}
+
 /// Run one prompt. Every command that talks to a model goes through here.
 ///
 /// Warns on stderr when the answer is incomplete.
-pub async fn ask(agent: &Agent, prompt: &str, show: Show, verbose: bool) -> Result<RunOutput> {
-    let mut events = agent.execute_stream(prompt);
+pub async fn ask_about(
+    agent: &Agent,
+    prompt: &str,
+    images: Vec<ImageInput>,
+    show: Show,
+    verbose: bool,
+) -> Result<RunOutput> {
+    let mut events = agent.execute_stream_with_images(prompt, images);
     let mut line_open = false;
     let outcome = loop {
         match events.next().await {

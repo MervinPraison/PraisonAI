@@ -390,6 +390,7 @@ praisonai-rust "What is 2+2?"        # one prompt
 praisonai-rust chat                  # a conversation
 praisonai-rust run workflow.yaml     # a workflow
 praisonai-rust --output-schema city.json "The largest city of Japan"  # only JSON that matches
+praisonai-rust --image photo.jpg "What is this?"     # with a picture
 ```
 
 `-m/--model` and `-v/--verbose` work before and after a subcommand; the model does
@@ -397,6 +398,17 @@ not count for `jobs`, where the request names it. Answers go to
 stdout as they arrive; everything else goes to stderr. The exit code is 0 on
 success, 1 on failure, 2 for wrong usage and 130 after Ctrl-C. `chat` also reads
 from a pipe, one prompt per line, and then exits with 1 if any line got no answer.
+
+`--reasoning-effort high`, `--max-tokens 500` and `--http2` set what `LlmConfig`
+sets in code. Without `--model`, the model comes from the PraisonAI config file,
+which the Python SDK reads too:
+
+```toml
+# ~/.praisonai/config.toml
+[defaults]
+model = "anthropic/claude-sonnet-5-6"
+# base_url = "https://gateway.example.com/v1"   # with its api_key
+```
 
 A workflow file:
 

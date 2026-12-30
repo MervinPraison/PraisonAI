@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 
 use super::text::unusable;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
-use crate::llm;
+use crate::llm::{self, ImageInput};
 
 const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
 
@@ -203,6 +203,24 @@ pub(super) async fn load_source(source: &str) -> Result<Source> {
     })
 }
 
+impl ImageInput {
+    /// Read an image file, or take a web address or `data:` URI as it is. A file
+    /// must be a PNG, JPEG, GIF or WebP, whatever its name says, and have at most
+    /// 50 MB. Providers allow less; 5 MB is safe everywhere.
+    pub async fn load(source: &str) -> Result<Self> {
+        Self::url(load_source(source).await?.url)
+    }
+
+    /// The image itself: a PNG, JPEG, GIF or WebP.
+    pub fn bytes(bytes: &[u8]) -> Result<Self> {
+        let mime = mime_type(bytes)
+            .filter(|mime| mime.starts_with("image/"))
+            .ok_or_else(|| Error::config("the data is not a PNG, JPEG, GIF or WebP"))?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Self::url(format!("data:{mime};base64,{data}"))
+    }
+}
+
 fn mime_type(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
@@ -288,6 +306,24 @@ mod tests {
             .llm_failure()
             .unwrap_or_else(|| panic!("{error}"))
             .kind
+    }
+
+    #[tokio::test]
+    async fn an_image_for_a_message_is_checked_by_its_content() {
+        let dir = temp_dir();
+        let path = dir.join("photo.txt");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, PNG).unwrap();
+        let image = ImageInput::load(path).await.unwrap();
+        assert_eq!(image, ImageInput::bytes(PNG).unwrap());
+        for other in [&b"%PDF-1.7"[..], b"root:x:0:0", b""] {
+            std::fs::write(path, other).unwrap();
+            assert!(ImageInput::load(path).await.is_err());
+            assert!(ImageInput::bytes(other).is_err());
+        }
+        let web = ImageInput::load("https://example.com/a?b=c").await.unwrap();
+        assert_eq!(web, ImageInput::url("https://example.com/a?b=c").unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
