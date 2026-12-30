@@ -2156,21 +2156,16 @@ Your Role: {self.role}
                         agent_name=self.name,
                         workspace_root=working_folder(),
                     )
-                    if isinstance(self._approval_permissions, dict):
-                        _mgr.load_rules_from_config(self._approval_permissions)
-                    elif isinstance(self._approval_permissions, (list, tuple)):
+                    if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
-                            if isinstance(_rule, PermissionRule):
-                                _mgr.add_rule(_rule, persist=False)  # for this agent only
+                            if not isinstance(_rule, PermissionRule):
+                                raise ValueError(f"a list of rules must hold PermissionRule objects, got {_rule!r}")
+                            _mgr.add_rule(_rule, persist=False)  # for this agent only
+                    elif self._approval_permissions:
+                        _mgr.load_rules_from_config(self._approval_permissions)
                 self._permission_manager = _mgr
-            except Exception as _e:
-                if _operator_rules or get_user_permissions():
-                    raise ValueError(
-                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
-                    ) from _e
-                logging.getLogger(__name__).warning(
-                    "Could not initialize PermissionManager from permissions config: %s", _e
-                )
+            except Exception as _e:  # never run without rules that someone wrote
+                raise ValueError(f"The permission rules could not be applied to agent {self.name!r}: {_e}") from _e
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}

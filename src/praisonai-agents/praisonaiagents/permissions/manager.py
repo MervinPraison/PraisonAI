@@ -22,6 +22,7 @@ from operator import methodcaller
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .config_rules import read_permission_rules
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
@@ -347,14 +348,7 @@ _NOT_LITERAL_RE = re.compile(r"[*?\[\]~$%]|\./|//")  # a wildcard, or text with 
 def _action_of(rule: Any) -> Optional[str]:
     """The action of a rule in a ``permissions`` block, ``None`` for one that is not in force."""
     if isinstance(rule, dict):
-        fields, rule = rule, rule.get("action", "ask") if rule.get("enabled", True) else None
-        if isinstance(rule, str) and rule.strip().lower() == "allow":
-            priority = fields.get("priority")
-            try:  # as ``load_rules_from_config``, which leaves out what it cannot read
-                PermissionRule.from_config("*", rule, agent_name=fields.get("agent_name"),
-                                           priority=0 if priority is None else priority)
-            except ValueError:
-                return None
+        rule = rule.get("action", "ask") if rule.get("enabled", True) else None
     action = rule.strip().lower() if isinstance(rule, str) else ""
     return action if action in _STRICTNESS else None
 
@@ -445,18 +439,11 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
 
     The first rule in force for a pattern counts. A ``deny`` also holds
     next to an earlier ``allow``, of its own block too, that is not narrower.
+    Raises ``ValueError`` for a block that :func:`read_permission_rules` cannot read.
     """
     rules: Dict[str, Any] = {}
     for block in blocks:
-        if block is None:
-            continue
-        if not isinstance(block, dict):
-            raise ValueError("'permissions' must map patterns to allow, deny or ask, "
-                             f"got {type(block).__name__}")
-        for pattern in block:
-            if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
-                raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
-        for pattern, rule in block.items():
+        for pattern, rule in read_permission_rules(block).items():
             if pattern in rules:
                 if _action_of(rules[pattern]) or not _action_of(rule):
                     continue
@@ -2601,11 +2588,16 @@ class PermissionManager:
         Load permission rules from configuration (YAML/CLI/Python).
         
         Args:
-            permissions_config: Dictionary mapping patterns to actions or detailed configs
+            permissions_config: Dictionary mapping patterns to actions or detailed configs, or another
+                               form that :func:`read_permission_rules` accepts
                                e.g., {"read:*": "allow", "bash:rm *": {"action": "deny", "description": "..."}}
             priority_base: Base priority for these rules (default: 50, between default and user rules)
             persist: Whether to persist these rules to disk (default: False for ephemeral CI/YAML rules)
+
+        Raises:
+            ValueError: for rules that cannot be read; then none of them is loaded.
         """
+        permissions_config = read_permission_rules(permissions_config)
         if not permissions_config:
             return
         
@@ -2613,49 +2605,27 @@ class PermissionManager:
             incoming_rules, twins = [], []
             
             for pattern, config in permissions_config.items():
-                try:
-                    if isinstance(config, str):
-                        # Simple format: pattern -> action
-                        rule = PermissionRule.from_config(pattern, config, priority=priority_base)
-                    elif isinstance(config, dict):
-                        # Detailed format: pattern -> {action, description, ...}
-                        action = config.get("action", "ask")
-                        fields = dict(
-                            description=config.get("description"),
-                            is_regex=config.get("is_regex", False),
-                            priority=config.get("priority", priority_base),
-                            agent_name=config.get("agent_name"),
-                            enabled=config.get("enabled", True),
-                        )
-                        if fields["priority"] is None:
-                            fields["priority"] = priority_base
-                        # An ask or deny also holds when one of these cannot be read.
-                        for name, usual in (("priority", priority_base), ("agent_name", None)) \
-                                if _action_of(action) in ("ask", "deny") else ():
-                            try:
-                                PermissionRule.from_config("*", action, **{name: fields[name]})
-                            except ValueError as e:
-                                fields[name] = usual
-                                _warn_once("Permission rule for pattern '%s': %s. The rule holds without it.",
-                                           pattern, e)
-                        rule = PermissionRule.from_config(pattern, action, **fields)
-                    else:
-                        _warn_once(
-                            "Invalid permission config for pattern '%s': %r. "
-                            "Use 'allow|deny|ask' or {action, description, is_regex, priority, agent_name, enabled}.",
-                            pattern,
-                            config,
-                        )
-                        continue
-                except (TypeError, ValueError) as e:
-                    _warn_once(
-                        "Skipping invalid permission rule for pattern '%s': %s. "
-                        "Valid actions are: allow, deny, ask.",
-                        pattern,
-                        e,
-                    )
-                    continue
-                    
+                config = config if isinstance(config, dict) else {"action": config}
+                action = config.get("action", "ask")
+                fields = dict(
+                    {k: v for k, v in config.items() if k == "description"},
+                    is_regex=config.get("is_regex", False),
+                    priority=config.get("priority", priority_base),
+                    agent_name=config.get("agent_name"),
+                    enabled=config.get("enabled", True),
+                )
+                if fields["priority"] is None:
+                    fields["priority"] = priority_base
+                # An ask or deny also holds when one of these cannot be read.
+                for name, usual in (("priority", priority_base), ("agent_name", None)) \
+                        if _action_of(action) in ("ask", "deny") else ():
+                    try:
+                        PermissionRule.from_config("*", action, **{name: fields[name]})
+                    except ValueError as e:
+                        fields[name] = usual
+                        _warn_once("Permission rule for pattern '%s': %s. The rule holds without it.",
+                                   pattern, e)
+                rule = PermissionRule.from_config(pattern, action, **fields)
                 incoming_rules.append(rule)
                 same = None if persist else _argument_pattern(rule)
                 if same and same not in permissions_config:
