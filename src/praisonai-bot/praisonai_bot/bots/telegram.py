@@ -1520,6 +1520,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     self._agent, user_id, last_user_msg,
                     user_name=user_name,
                     message_id=str(update.message.message_id),
+                    replay=True,
                     **route,
                 )
                 await update.message.reply_text(response)

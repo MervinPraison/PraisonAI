@@ -235,13 +235,15 @@ async def test_retry_repeats_the_last_message_of_this_chat(monkeypatch, adapter)
     chat = adapter(monkeypatch, group_policy="respond_all")
     await chat.start()
     chat.bot._session._session_scope = "per_chat"
-    chat.bot._session._attribution = ""
     chat.bot.set_agent(_Agent("main"))
     await chat.send(ALICE, "in the group", 1, group="C7")
+    first = chat.sent[ALICE][-1]
+    assert "] in the group with" in first  # it names Alice
     await chat.send(BOB, "in private", 2)
-    for ts, where, text in ((3, "C7", "in the group"), (4, "", "in private")):
-        await chat.send(BOB, "/retry", ts, group=where)
-        assert chat.sent[BOB][-1].startswith(f"main answers {text} with")
+    await chat.send(BOB, "/retry", 3, group="C7")
+    assert chat.sent[BOB][-1] == first
+    await chat.send(BOB, "/retry", 4)
+    assert chat.sent[BOB][-1].startswith("main answers in private with")
 
 
 @ADAPTERS

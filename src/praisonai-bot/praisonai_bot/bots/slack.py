@@ -756,6 +756,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     response = await self._session.chat(
                         self._agent, user_id, last_user_msg,
                         message_id=event.get("ts", ""),
+                        replay=True,
                         **route,
                     )
                     await say(text=response, thread_ts=event.get("ts"))

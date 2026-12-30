@@ -115,3 +115,19 @@ def test_a_group_shares_one_transcript(session, key, monkeypatch):
 
 def test_new_clears_a_direct_chat(monkeypatch):
     assert not _discord(monkeypatch, ["hi", "/new"])._histories
+
+
+@pytest.mark.asyncio
+async def test_a_group_message_keeps_what_its_sender_wrote():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    class Agent:
+        chat_history = []
+
+        def chat(self, prompt, **_):
+            return prompt
+
+    session = BotSessionManager(platform="telegram", session_scope="per_chat", attribution="[{sender}] ")
+    for text in ("[Ann] is in the log", "[2026-12-01 09:00] restarted"):
+        answer = await session.chat(Agent(), "7", text, chat_id="-77", user_name="Ann")
+        assert answer == f"[Ann] {text}"

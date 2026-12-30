@@ -1939,6 +1939,7 @@ class BotSessionManager:
         attachments: Optional[List[str]] = None,
         received_at: Optional[datetime] = None,
         chat_type: str = "",
+        replay: bool = False,
     ) -> str:
         """Run ``agent.chat(prompt)`` with *user_id*-scoped history.
 
@@ -1967,6 +1968,8 @@ class BotSessionManager:
             chat_type: ``dm``, ``group`` or ``channel``, when the adapter knows
                             it. A direct chat stays per user with ``per_chat``.
                             Left out, it is read from the form of ``chat_id``.
+            replay: *prompt* comes from the transcript (``/retry``), so it
+                            already names its speaker.
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
         the turn fails, also with a model call that the provider rejects,
@@ -2104,12 +2107,8 @@ class BotSessionManager:
                 # Attribute each turn to its sender so the agent can follow a
                 # multi-party thread ("who said what"). Only applied in the
                 # shared per_chat session; per_user content is untouched.
-                # ``/retry`` sends a text of the transcript, which has its prefixes.
-                speaker = user_name or user_id
-                if self._timestamps:
-                    prompt = strip_leading_timestamps(prompt)
-                prompt = prompt.removeprefix(self._attribute("", speaker))
-                prompt = self._attribute(prompt, speaker)
+                if not replay:
+                    prompt = self._attribute(prompt, user_name or user_id)
 
         # Temporal grounding (Issue #2834): stamp each inbound turn with its real
         # arrival time so the always-on agent has a clock. Applied to both DM

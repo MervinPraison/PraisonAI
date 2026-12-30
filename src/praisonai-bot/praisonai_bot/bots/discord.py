@@ -442,6 +442,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             self._agent, user_id, last_user_msg,
                             user_name=str(getattr(message.author, "name", "")),
                             message_id=str(message.id),
+                            replay=True,
                             **route,
                         )
                         await message.reply(response)
