@@ -7,7 +7,7 @@ import os
 from praisonaiagents import Agent
 
 # Current Gemini models are served from "global", "us" and "eu", not from every region
-os.environ.setdefault("VERTEXAI_LOCATION", "global")
+os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("VERTEX_LOCATION", "global"))
 
 # Initialize Agent with Google Vertex AI
 agent = Agent(
