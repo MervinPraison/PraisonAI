@@ -98,10 +98,14 @@ def test_a_tool_that_the_model_names_anyway_does_not_run(monkeypatch, call, give
         if len(seen) > 1:
             return [_chunk("done"), _chunk(None, "stop")] if stream else _reply()
         function = SimpleNamespace(name="note", arguments='{"key": "k"}')
-        answer = _chunk(None, "tool_calls") if stream else _reply()
-        message = answer.choices[0].delta if stream else answer.choices[0].message
-        message.content, message.tool_calls = None, [SimpleNamespace(index=0, id="c1", type="function", function=function)]
-        return [answer] if stream else answer
+        call = SimpleNamespace(index=0, id="c1", type="function", function=function)
+        if stream:
+            answer = _chunk(None, "tool_calls")
+            answer.choices[0].delta.tool_calls = [call]
+            return [answer]
+        call = {"id": "c1", "type": "function", "function": vars(function)}
+        return litellm.ModelResponse(choices=[{"index": 0, "finish_reason": "tool_calls",
+                                               "message": {"role": "assistant", "content": None, "tool_calls": [call]}}])
 
     async def acompletion(**params):
         answer = deltas(params.get("stream"))
