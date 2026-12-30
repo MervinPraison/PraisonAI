@@ -156,6 +156,8 @@ export interface LearnStorageBackend {
 export class SQLiteLearnBackend implements LearnStorageBackend {
   readonly dbPath: string;
   readonly tableName: string;
+  /** `better-sqlite3` is there and does not work. Versions before 1.15 then wrote to a JSON file, which the stores still read. */
+  readonly afterFile: boolean = false;
   private _db: any;
 
   /**
@@ -179,7 +181,10 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     try {
       // Optional dependency; resolved synchronously so the store API stays sync like Python.
       // It loads its native part when a file is opened, so that can still fail here.
-      this._db = open(nodeRequire()('better-sqlite3'));
+      const Database = nodeRequire()('better-sqlite3');
+      this.afterFile = true;
+      this._db = open(Database);
+      this.afterFile = false;
     } catch (err) {
       // The driver works, and the file is at fault.
       if (String((err as { code?: unknown })?.code).startsWith('SQLITE_')) throw err;
@@ -386,7 +391,8 @@ const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`.
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`,
+ * and else what is in `files`.
  */
 class JSONStore {
   readonly storagePath: string;
@@ -398,6 +404,7 @@ class JSONStore {
     backend: LearnStorageBackend | null,
     private readonly _key: string,
     private readonly _old?: { file?: string; key: string },
+    private readonly _files?: JSONStore,
   ) {
     this.storagePath = storagePath;
     this._backend = backend;
@@ -405,14 +412,17 @@ class JSONStore {
 
   /** Whether nothing is saved in its own place yet, and it has another one to read. */
   readsOld(): boolean {
-    return Boolean(this._old) && !(this._backend ? this._backend.exists(this._key) : fs.existsSync(this.storagePath));
+    if (!this._old) return false;
+    if (!this._backend) return !fs.existsSync(this.storagePath);
+    return !this._backend.exists(this._key) && (!this._files || this._backend.exists(this._old.key) || this._files.readsOld());
   }
 
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      return this._backend.load(this.readsOld() ? this._old!.key : this._key) ?? {};
+      const key = this.readsOld() ? this._old!.key : this._key;
+      return this._backend.load(key) ?? (this._files && !this._backend.exists(key) ? this._files.load() : null) ?? {};
     }
     const file = this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
     let text: string;
@@ -553,7 +563,8 @@ export abstract class BaseStore implements LearnProtocol {
 
     // stores.py:89-103: fall back to FILE if the backend cannot be used.
     try {
-      this._store = new JSONStore(this.storePath, this._backend, key, old);
+      const afterFile = (this._backend as { afterFile?: boolean } | null)?.afterFile;
+      this._store = new JSONStore(this.storePath, this._backend, key, old, afterFile ? new JSONStore(this.storePath, null, key, old) : undefined);
       // Probe the backend once so a broken connection surfaces here, like
       // BaseJSONStore.__init__ (storage/base.py:156) does with `backend.load`.
       if (this._backend) this._backend.load(key);

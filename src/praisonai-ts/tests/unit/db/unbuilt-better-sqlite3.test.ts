@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { SQLiteLearnBackend } from '../../../src/memory/learn/stores';
+import { PersonaStore, SQLiteLearnBackend } from '../../../src/memory/learn';
 import { removeFolder } from '../../helpers/remove-folder';
 
 let failure: Error;
@@ -31,6 +31,32 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     const again = new SQLiteLearnBackend(file);
     expect(again.load('persona')).toEqual({ likes: 'tea' });
     again.close();
+  });
+
+  onNodeWithSqlite([
+    ['the default folder, for an agent', {}, { agentName: 'Learner' }],
+    ['the default folder, for a user of an agent', {}, { agentName: 'Learner', userId: 'ann' }],
+    ['a folder of its own', { storeDir: true }, { agentName: 'Learner' }],
+    ['the place of all agents in a folder', { storeDir: true, common: true }, { agentName: 'Learner' }],
+  ])('has what an earlier version saved to a file in %s, and goes on in SQLite', (_place, where: { storeDir?: boolean; common?: boolean }, owner) => {
+    failure = unbuilt;
+    const home = process.env.PRAISONAI_HOME;
+    process.env.PRAISONAI_HOME = dir;
+    try {
+      const storeDir = where.storeDir ? path.join(dir, 'notes') : undefined;
+      new PersonaStore({ ...(where.common ? {} : owner), storeDir }).add('Prefers metric units');
+      const open = (who: object = owner) => new PersonaStore({ ...who, storeDir, backend: new SQLiteLearnBackend(path.join(dir, 'learn.db')) });
+      const known = (store: PersonaStore) => store.listAll().map(({ content }) => content);
+      expect(known(open())).toEqual(['Prefers metric units']);
+      if (!where.common) expect(known(open({ agentName: 'Other' }))).toEqual([]);
+      open().add('Lives in Oslo');
+      expect(known(open()).sort()).toEqual(['Lives in Oslo', 'Prefers metric units']);
+      // From here on only SQLite counts, also when nothing is left in it.
+      open().clear();
+      expect(known(open())).toEqual([]);
+    } finally {
+      if (home === undefined) delete process.env.PRAISONAI_HOME; else process.env.PRAISONAI_HOME = home;
+    }
   });
 
   it('reports what is wrong with the file, and does not try another driver', () => {
