@@ -248,7 +248,7 @@ export async function runAutonomousLoop(
     while (iterations < maxIterations) {
       throwIfCancelled(link.signal);
       iterations++;
-      const step: RunStep = { planned: iterations > 1, toolRounds: [] };
+      const step: RunStep = { planned: iterations > 1, ownWords: Boolean(tag), toolRounds: [] };
       const response = await untilAborted(host.turn(prompt, step, link.signal), link.signal);
       const toolCalls = step.toolRounds.filter((message) => message.role === 'tool').length;
 

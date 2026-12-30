@@ -193,7 +193,7 @@ src/
 │   └── output/, runtime/, config/
 │
 ├── (Python-parity modules) approval/, bots/, gateway/, runtime/, skills/,
-│   escalation/, goal/, planning/, plugins/, process/, rag/, db/, compute/,
+│   escalation/, goal/, planning/, kanban/, plugins/, process/, rag/, db/, compute/,
 │   managed/, model-harness/, os/, frameworks/, trace/, task/, utils/, …
 │
 └── index.ts            # Main exports
@@ -699,7 +699,7 @@ praisonai-ts help
 | **Quality** | `eval accuracy`, `eval performance`, `eval reliability`, `guardrail check`, `benchmark` |
 | **Models** | `providers`, `llm providers`, `llm test`, `llm validate`, `embed`, `image` |
 
-The source of truth is `src/cli/spec/cli-spec.ts` (`COMMANDS`). There is no `serve` command in the TypeScript CLI. `gateway start` and `gateway doctor` read Python's `gateway.yaml` through `src/gateway/config.ts`.
+The source of truth is `src/cli/spec/cli-spec.ts` (`COMMANDS`). There is no `serve` command in the TypeScript CLI. `gateway start` and `gateway doctor` read Python's `gateway.yaml` through `src/gateway/config.ts`. A running gateway holds Python's lock file (`src/gateway/pid-lock.ts`), which `gateway stop` and `gateway status` read.
 
 ---
 

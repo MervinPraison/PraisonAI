@@ -15,6 +15,8 @@
  * guard {@link isAgentRuntime}.
  */
 
+import { setHidden } from '../utils/hidden';
+
 /** Execution mode for the runtime (Python `turn_context.py::RuntimeMode`). */
 export type RuntimeMode = 'sync' | 'async' | 'stream' | 'async_stream';
 
@@ -69,6 +71,8 @@ export interface RuntimeResultInit {
   metadata?: Record<string, unknown>;
   /** Default `null`. */
   error?: string | null;
+  /** What was thrown, when `error` is its message. */
+  cause?: unknown;
 }
 
 /** Result from runtime execution (Python `protocols.py::RuntimeResult`). */
@@ -76,11 +80,14 @@ export class RuntimeResult {
   content: string;
   metadata: Record<string, unknown>;
   error: string | null;
+  /** What was thrown, when `error` is its message. Not enumerable: it is no part of the result as JSON. */
+  declare readonly cause?: unknown;
 
   constructor(config: RuntimeResultInit) {
     this.content = config.content;
     this.metadata = config.metadata ?? {};
     this.error = config.error ?? null;
+    if (config.cause !== undefined) setHidden(this, { cause: config.cause });
   }
 }
 

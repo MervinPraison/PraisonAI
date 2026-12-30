@@ -471,6 +471,17 @@
       },
       "default": "./dist/integrations/voice/index.js"
     },
+    "./kanban": {
+      "import": {
+        "types": "./dist/esm/kanban/index.d.ts",
+        "default": "./dist/esm/kanban/index.js"
+      },
+      "require": {
+        "types": "./dist/kanban/index.d.ts",
+        "default": "./dist/kanban/index.js"
+      },
+      "default": "./dist/kanban/index.js"
+    },
     "./knowledge": {
       "import": {
         "types": "./dist/esm/knowledge/index.d.ts",

@@ -62,7 +62,7 @@ export type {
   TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
 export type { Schema, Infer, JsonSchema } from './tools/infer';
-export type { AgentAnswerEvent, AgentAnswerOptions } from './agent/loop/typed-output';
+export type { AgentAnswerEvent, AgentAnswerOptions, PartialAnswer } from './agent/loop/typed-output';
 export type { AgentRunOptions, WithOutcome } from './agent/options';
 export type { EndedRun } from './agent/run-outcome';
 export type { RunStep, RunToolCall } from './agent/loop/types';
@@ -78,12 +78,15 @@ export {
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
 } from './workflows';
+export { InMemoryStepCache } from './workflows/step-cache';
+export { FileStepCache } from './workflows/file-step-cache';
 // Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
 export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
   StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig,
+  StepCacheProtocol, StepCacheEntry,
   AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
 } from './workflows';
 
@@ -807,6 +810,11 @@ export {
   type DataUIPart,
   type ModelMessage as AIModelMessage,
   type UIMessageStreamOptions,
+  type TaskDataPart,
+  type StepDataPart,
+  ResumableStreams,
+  type ResumableStreamsOptions,
+  type ResumableStreamStartOptions,
   // Tool Approval (AI SDK v6 parity)
   ApprovalManager,
   getApprovalManager,
@@ -1179,11 +1187,13 @@ export {
   unregisterRuntime, listRuntimes, listRuntimes as list_runtimes,
   resolveRuntime, resolveRuntime as resolve_runtime, addRuntimeAlias, isRuntimeAvailable,
   RuntimeConfig, RuntimeResult, RuntimeDelta,
+  RunJournal,
 } from './runtime';
 export type {
   RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol,
   RuntimeDeltaType, RuntimeCapabilityMatrix, RunTurnOptions, AgentRuntimeProtocol, RuntimeRegistryEntryInit,
   RuntimeFactory, RuntimeRegistryProtocol,
+  JournalEvent, JournalKind, RunMeta,
 } from './runtime';
 export { AdapterRegistry, BackendNotAvailableError as AdapterBackendNotAvailableError, AdapterCreationError, isBackendUnavailableError } from './utils/adapter-registry';
 export type { AdapterKwargs, AdapterClass, AdapterFactory } from './utils/adapter-registry';

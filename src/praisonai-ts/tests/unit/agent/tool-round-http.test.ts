@@ -246,7 +246,7 @@ describe('running out of steps', () => {
 
   it.each(PATHS.flatMap(([path, llm]) => [[path, llm, true], [path, llm, false]] as const))(
     'says when that last answer was cut off (%s, %s, stream: %s)', async (_, llm, stream) => {
-      const agent = agentWith({ llm, stream, tools: [look], maxIterations: 1 }, (request, index) => {
+      const agent = agentWith({ llm, stream, tools: [look], maxIterations: 1, outputContinuation: false }, (request, index) => {
         const reply = (eager as any)(request, index);
         return reply.tools ? reply : { ...reply, finish: 'length' };
       });

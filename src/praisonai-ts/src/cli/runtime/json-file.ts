@@ -36,30 +36,39 @@ export function writeJson(file: string, value: unknown): void {
 
 /** A lock left behind by a command that was killed is ignored after this time. */
 const STALE_LOCK_MS = 10_000;
+const isStale = (lock: string): boolean => Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > STALE_LOCK_MS;
 
-/** Hold `file`, or give false when another program does. The folder has to exist. */
-function hold(file: string): boolean {
-  const held = `${file}.lock`;
+/** Hold `file`, and get the function that lets it go; nothing when another program has it. The folder has to exist. */
+function hold(file: string): (() => void) | undefined {
+  const lock = `${file}.lock`;
+  const since = Date.now();
   try {
-    fs.closeSync(fs.openSync(held, 'wx'));
-    return true;
+    fs.closeSync(fs.openSync(lock, 'wx'));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const age = Date.now() - (fs.statSync(held, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-    if (age > STALE_LOCK_MS) fs.rmSync(held, { force: true });
-    return false;
+    // Others may have seen the old lock too, and one of them may hold a new one by now:
+    // so one at a time removes it, after another look.
+    const letGo = isStale(lock) ? hold(lock) : undefined;
+    try {
+      if (letGo && isStale(lock)) fs.rmSync(lock, { force: true });
+    } finally {
+      letGo?.();
+    }
+    return undefined;
   }
+  // After that time another program may have taken over. If none has, the next one removes the lock.
+  return () => { if (Date.now() - since <= STALE_LOCK_MS) fs.rmSync(lock, { force: true }); };
 }
-const letGo = (file: string) => fs.rmSync(`${file}.lock`, { force: true });
 const aMoment = () => new Promise((resolve) => setTimeout(resolve, 10 + Math.random() * 20));
 
 /** Run `work` while no other program that uses this function, for the same file, does. */
 export async function withLock<R>(file: string, work: () => Promise<R>): Promise<R> {
-  while (!hold(file)) await aMoment();
+  let letGo;
+  while (!(letGo = hold(file))) await aMoment();
   try {
     return await work();
   } finally {
-    letGo(file);
+    letGo();
   }
 }
 
@@ -69,14 +78,15 @@ export async function withLock<R>(file: string, work: () => Promise<R>): Promise
  */
 export async function updateJson<T, R = void>(file: string, fallback: T, change: (value: T) => R): Promise<R> {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  while (!hold(file)) await aMoment();
+  let letGo;
+  while (!(letGo = hold(file))) await aMoment();
   try {
     const value = readJson(file, fallback);
     const result = change(value);
     writeJson(file, value);
     return result;
   } finally {
-    letGo(file);
+    letGo();
   }
 }
 

@@ -6,6 +6,7 @@ import {
   approvedArguments,
   createCLIApprovalPrompt,
   getApprovalManager,
+  turnApproval,
   type ToolApprovalDetails,
 } from '../../ai/tool-approval';
 
@@ -19,7 +20,7 @@ export function createDefaultApprovalManager(): ApprovalManager {
   const prompt = createCLIApprovalPrompt();
   manager.onApprovalRequest((request, context) => {
     const shared = getApprovalManager();
-    if (!shared.hasBackend) return prompt(request, context);
+    if (!shared.hasBackend && !turnApproval()?.ask) return prompt(request, context);
     const { toolInvocationId, toolName, input, reason, agentName, riskLevel } = request;
     return shared.requestApproval({ toolInvocationId, toolName, input, reason, agentName, riskLevel, ...context });
   });

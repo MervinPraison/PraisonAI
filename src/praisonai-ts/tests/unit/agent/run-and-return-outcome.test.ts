@@ -324,7 +324,7 @@ describe('returnOutcome', () => {
   });
 
   it.each(['run', 'chat'])('a cached answer that was cut still says so (%s)', async (how) => {
-    const agent: any = agentWith({ cache: true }, ({ body }) => (question(body) === 'hi' ? { text: 'Once upon', finish: 'length', usage } : { text: 'Fine.', usage }));
+    const agent: any = agentWith({ cache: true, outputContinuation: false }, ({ body }) => (question(body) === 'hi' ? { text: 'Once upon', finish: 'length', usage } : { text: 'Fine.', usage }));
     // Another run of the agent ends well at the same time.
     await Promise.all([agent[how]('hi'), agent[how]('other')]);
     expect(await agent[how]('hi', outcome)).toMatchObject({ succeeded: false, reason: 'length_truncated', text: 'Once upon', usage: { llmCalls: 0 } });

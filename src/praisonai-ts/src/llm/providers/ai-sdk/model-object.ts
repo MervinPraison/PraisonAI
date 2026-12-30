@@ -133,9 +133,10 @@ export class AISDKModelProvider extends BaseProvider {
     const result = await this.call('doGenerate', call, options.signal);
     const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
     const text = asTool ? result.toolCalls?.[0]?.args ?? '' : textOf(parts);
+    const usage = toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     return {
-      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema),
-      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema, usage),
+      usage,
       raw: result,
     };
   }

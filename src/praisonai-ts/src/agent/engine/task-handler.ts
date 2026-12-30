@@ -92,6 +92,8 @@ export async function runTaskHandler(
             stop: false,
         };
     } catch (err) {
+        // A limit of the whole run was reached inside: that is not a failure of this one task.
+        if ((err as Error | null)?.name === 'BudgetExceededError') throw err;
         return {
             success: false,
             output: null,

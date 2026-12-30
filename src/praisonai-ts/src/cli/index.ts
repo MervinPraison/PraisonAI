@@ -81,7 +81,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       } else if (flag?.type === 'boolean' && literalFrom === undefined && /^(true|false)$/.test(nextArg ?? '') && !isOnlyArgument(result, argv.length - i - 1)) {
         result.options[flagName] = nextArg === 'true';
         i++;
-      } else if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
+      } else if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-') || (flag?.optionalValue && !nextArg.endsWith(flag.optionalValue))) {
         result.options[flagName] = true;
       } else {
         // `0` stays text: commands take a number 0 for a flag that was not given.

@@ -3,11 +3,11 @@
  * Parse YAML workflow definitions into executable workflows
  */
 
-import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
+import { AgentFlow, Task, TaskConfig, type AgentFlowConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
-import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
+import { chatInScope, noteContents, noteNamesake, noteStepAgent, type StepContents } from './loop-scope';
 import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
@@ -166,6 +166,7 @@ function createStepConfig(
   const { name, type, agent, tool, onError, maxRetries, timeout, condition } = stepDef;
 
   let execute: any;
+  let holds: StepContents | undefined;
 
   switch (type) {
     case 'agent':
@@ -178,6 +179,7 @@ function createStepConfig(
         errors.push(`Step ${name}: agent '${agent}' not found`);
         return null;
       }
+      holds = typeof agentInstance.chat === 'function' ? { agent: agentInstance } : { run: agentInstance };
       execute = async (input: any, context: WorkflowContext) => {
         if (typeof agentInstance.chat === 'function') {
           return chatInScope(agentInstance, typeof input === 'string' ? input : JSON.stringify(input), context);
@@ -196,6 +198,7 @@ function createStepConfig(
         errors.push(`Step ${name}: tool '${tool}' not found`);
         return null;
       }
+      holds = { run: toolInstance.execute ?? toolInstance.run ?? toolInstance };
       execute = async (input: any) => {
         if (typeof toolInstance.execute === 'function') {
           return toolInstance.execute(input);
@@ -230,7 +233,7 @@ function createStepConfig(
 
   return {
     name,
-    execute,
+    execute: noteContents(execute, { ...holds, type, template }),
     onError,
     maxRetries,
     timeout,
@@ -365,7 +368,7 @@ export function validateWorkflowDefinition(definition: YAMLWorkflowDefinition): 
 // ============================================================================
 
 import { Agent } from '../agent/simple';
-import { unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
+import { onOff, unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
@@ -746,10 +749,6 @@ function warnUnsupported(place: string, kind: keyof typeof UNSUPPORTED | 'agent'
   if (found.length > 0) warn(`${place}: ${found.map((key) => `'${key}'`).join(', ')} has no effect in a YAML workflow of the JavaScript SDK`);
 }
 
-/** `yes`, `no`, `on` and `off` where a setting is on or off, as Python reads them. Anything else stays as it is. */
-const onOff = (value: any): any =>
-  (typeof value !== 'string' ? value : /^(yes|on)$/i.test(value) ? true : /^(no|off)$/i.test(value) ? false : value);
-
 const warn = (message: string): void => { void Logger.warnAlways(message); };
 
 /** `callbacks:` names that a flow calls (Python: `_WORKFLOW_HOOK_NAMES`). */
@@ -817,6 +816,8 @@ function answerSchema(asked: any): Record<string, any> | undefined {
 export class YAMLWorkflowParser {
   /** Tool functions referenced by name from `agents.<id>.tools`. */
   toolRegistry: Record<string, ToolFn>;
+  /** The `cache` of the flows this parser makes: see {@link AgentFlowConfig.cache}. */
+  cache?: AgentFlowConfig['cache'];
   private _agents: Record<string, AgentLikeStep> = {};
   private _callbacks: Record<string, ToolFn | null> = {};
   private _registeredAgents: Record<string, AgentLikeStep> = {};
@@ -1029,7 +1030,7 @@ export class YAMLWorkflowParser {
     const input = data.input ?? data.topic ?? undefined;
 
     return new AgentFlow({
-      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true,
+      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true, cache: this.cache,
       defaultInput: typeof input === 'string' ? substituteWorkflowVariables(input, variables) : input,
     });
   }
@@ -1193,11 +1194,11 @@ export class YAMLWorkflowParser {
 
     const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         const prompt = action ? actionPrompt(action + expected, input, context) : inputPrompt(input, context) + fillTask(expected, input, context);
         const toolChoice = this._toolChoices.get(agent);
         return chatInScope(agent, prompt, context, toolChoice || schema ? { toolChoice, outputJson: schema } : undefined);
-      },
+      }, { action, expected, schema, toolChoice: this._toolChoices.get(agent) }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file || outputJson ? {
         outputVariable: stepData.output_variable ?? undefined,
@@ -1424,14 +1425,14 @@ export class YAMLWorkflowParser {
 
     return new Task({
       name,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         if (tool) {
           return tool(action ? fillTask(action, input, context) : input, context);
         }
         throw new Error(
           `Step '${name}' has no agent, tool or pattern to execute` + (toolName ? `: call registerTool('${toolName}', fn) on the parser` : '')
         );
-      },
+      }, { tool, action }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file ? {
         outputVariable: stepData.output_variable ?? undefined,

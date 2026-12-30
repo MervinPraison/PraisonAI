@@ -18,8 +18,8 @@
  * runs — so naming both is a contradiction, and is rejected as one.
  */
 
-import { resolveRuntime, type AgentRuntimeProtocol } from '../../runtime';
-import { isAgentRuntime, isAlmostRuntime, missingFromRuntime, type RuntimeConfig } from '../../runtime/protocols';
+import { isAgentRuntime, isAlmostRuntime, missingFromRuntime, type AgentRuntimeProtocol, type RuntimeConfig } from '../../runtime/protocols';
+import { resolveRuntime } from '../../runtime/registry';
 
 /** Python `AgentRuntimeConfig`, plus the capability fields `RuntimeConfig` carries. */
 export interface AgentRuntimeConfig {
@@ -152,6 +152,9 @@ export async function runTurnOnRuntime(
     ...options,
   });
   if (result.error) {
+    const { cause } = result;
+    // The run that this turn belongs to has to stop, too.
+    if ((cause as Error | undefined)?.name === 'BudgetExceededError') throw cause;
     throw new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
   }
   return result.content ?? '';

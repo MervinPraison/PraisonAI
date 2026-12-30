@@ -92,6 +92,23 @@ const trip = await agent.start('Two days in Rome', { output: Trip });
 console.log(trip.sights.length, trip.days + 1);
 ```
 
+To fill a form or a list while the model still writes, read the `partial` events (OpenAI and compatible servers).
+Nothing in them is checked: a field may be missing, cut short or wrong. The answer is `event.output` of `finish`.
+
+```typescript
+import { Agent } from 'praisonai';
+import { z } from 'zod';
+
+const Trip = z.object({ city: z.string(), days: z.number(), sights: z.array(z.string()) });
+const agent = new Agent({ instructions: 'You plan city trips.' });
+
+for await (const event of agent.streamEvents('Two days in Rome', { output: Trip })) {
+  if (event.type === 'partial') console.log(event.partial.city ?? '...', event.partial.sights ?? []);
+  if (event.type === 'finish') console.log(event.output.sights.length);
+  if (event.type === 'error') console.error(event.error.message);
+}
+```
+
 `await agent.run('Two days in Rome', { returnOutcome: true })` tells you how a run went: its answer, steps, tokens and cost, also when it failed.
 
 ### 4. Task-Based Agent Example
@@ -236,6 +253,26 @@ await agent.chat('What is the weather in Paris?');
 expectToolCalled(model, 'getWeather', { city: 'Paris' });
 ```
 
+For a team that your program made, `mockAgents(team, { researcher: 'Three facts.', writer: 'An article.' })` gives
+each agent a script by its name.
+
+`crash()` ends a program as if it were killed, and `untilCrash()` keeps the test runner alive, so you can test that a
+`durable` agent does nothing twice:
+
+```typescript
+import { Agent, tool } from 'praisonai';
+import { mockModel, toolCall, crash, untilCrash, type ScriptEntry } from 'praisonai/testing';
+
+let paid = 0;
+const pay = tool({ name: 'pay', description: 'Pay a bill', execute: () => { paid++; return 'paid'; } });
+const start = (script: ScriptEntry[], options = {}) => new Agent({
+  instructions: 'You pay bills.', llm: mockModel(script), tools: [pay], durable: true, journalPath: './test-journal.db',
+}).start('Pay the bill', options);
+
+const [resumeRunId] = await untilCrash(() => start([toolCall('pay'), crash]));
+await start(['It is paid.'], { resumeRunId });   // paid is still 1
+```
+
 ## Async Jobs API
 
 Use `JobsClient` from TypeScript or JavaScript to call a running PraisonAI Jobs server. The default URL is `http://127.0.0.1:8005`. Set `baseUrl` to the server's public URL, including any reverse proxy path prefix before `/api/v1/runs`. If the server uses `PRAISONAI_JOBS_API_KEY`, pass the same key as `apiKey`.
@@ -277,6 +314,34 @@ Reuse the same idempotency key when retrying the same submission. The server giv
 `list({ status, sessionId, page, pageSize })` accepts optional filters and pagination. Call `getResult(job_id)` after the job reaches `succeeded`, `failed`, or `cancelled`. Use `cancel(job_id)` to request cancellation of unfinished work. The server returns HTTP 409 when a result is requested before the job finishes or cancellation is requested after it finishes.
 
 For unsuccessful HTTP responses, `JobsApiError` exposes `status`, the server's `detail`, and the raw `retryAfter` header when present. Fetch and JSON decoding errors propagate to the caller. See the [TypeScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.ts) and [JavaScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.mjs) examples.
+
+## Shared Task Board
+
+Agents in several processes, in JavaScript and Python, can work on one board of tasks. It is a SQLite file, `~/.praisonai/kanban.db`, and the same one as in Python. Node 22.13 and later need nothing else; on older versions install `better-sqlite3`.
+
+```js
+import { Agent } from 'praisonai';
+import { getKanbanTools } from 'praisonai/kanban';
+
+const planner = new Agent({ instructions: 'Split the goal into tasks on the board.', tools: getKanbanTools() });
+await planner.start('Release version 2');
+```
+
+`kanban_create` and `kanban_link` ask in the terminal first, because a task that is ready may start another agent. A program without a terminal allows them with `getApprovalManager().addAutoApprove(/^kanban_/)`. `praisonai-ts kanban list` shows the board.
+
+A worker in code takes a task with `claimTask()`. Only one worker gets it, and when that process dies, `reclaimStaleClaims()` gives the task back.
+
+```js
+import { SQLiteKanbanStore } from 'praisonai/kanban';
+
+const board = new SQLiteKanbanStore();
+await board.reclaimStaleClaims();
+for (const { id, title } of await board.listTasks({ claimable: true })) {
+  if (!(await board.claimTask(id, 'worker-1'))) continue; // another worker was faster
+  await doTheWork(title); // for more than half an hour, call board.heartbeat(id, 'worker-1') in between
+  await board.moveTask(id, 'done', { workerId: 'worker-1' });
+}
+```
 
 ## Development
 

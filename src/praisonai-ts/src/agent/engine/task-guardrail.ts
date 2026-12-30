@@ -59,6 +59,8 @@ export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: G
         try {
             return readVerdict(await guardrail(output));
         } catch (err) {
+            // The judge has no money left: that says nothing about the answer, and ends the run.
+            if ((err as Error | null)?.name === 'BudgetExceededError') throw err;
             // GuardrailRetry is a rejection with a message for the model, not a fault.
             const feedback = (err as { feedback?: unknown } | null)?.feedback;
             if (typeof feedback === 'string') return [false, feedback || REJECTED];

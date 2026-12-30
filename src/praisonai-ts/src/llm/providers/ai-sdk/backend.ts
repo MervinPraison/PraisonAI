@@ -50,6 +50,7 @@ import {
   isDroppedConnection,
   ModelAnswerError,
   withPartialText,
+  withUsage,
 } from '../../answer-outcome';
 import { attributionHeaders } from '../../attribution';
 
@@ -464,15 +465,15 @@ export class AISDKBackend implements LLMProvider {
       };
     } catch (error) {
       // NoObjectGeneratedError says why the model stopped, and holds its text.
-      const stopped = error as { name?: string; message?: string; finishReason?: string; text?: string } | null;
-      throw this.failure(
+      const stopped = error as { name?: string; message?: string; finishReason?: string; text?: string; usage?: unknown } | null;
+      throw withUsage(this.failure(
         options.signal?.aborted ? cancelledError(error)
           : controller.signal.aborted ? timedOutError(error)
           : stopped?.finishReason === 'length' ? cutObjectError(stopped.text ?? '')
           : stopped?.finishReason === 'content-filter' ? refusedError(stopped.text)
           : stopped?.name === 'AI_NoObjectGeneratedError' && stopped.text ? invalidOutputError(stopped.message ?? '', stopped.text)
           : classifyError(error, this.asked)
-      );
+      ), toPraisonUsage(stopped?.usage));
     } finally {
       clearTimeout(timeoutId);
       merged.cleanup();
