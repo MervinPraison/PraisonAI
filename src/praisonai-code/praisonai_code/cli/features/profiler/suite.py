@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .core import ProfilerConfig, ProfilerResult, QueryProfiler
+from .core import ProfilerConfig, ProfilerResult, QueryProfiler, _preview
 
 
 @dataclass
@@ -65,7 +65,7 @@ class ScenarioResult:
         return {
             "name": self.name,
             "config": {
-                "prompt": self.config.prompt[:50] + "..." if len(self.config.prompt) > 50 else self.config.prompt,
+                "prompt": _preview(self.config.prompt, 50),
                 "model": self.config.model or "default",
                 "stream": self.config.stream,
                 "iterations": self.config.iterations,

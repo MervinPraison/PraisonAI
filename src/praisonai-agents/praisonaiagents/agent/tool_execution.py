@@ -1074,12 +1074,18 @@ def _fence_external_text(function_name: str, text: str) -> str:
         return text
 
 
+def _workspace_root(agent):
+    return getattr(getattr(agent, "_workspace", None), "root", None)
+
+
 def _file_root(agent, function_name) -> dict:
     """The workspace that relative paths of a tool that changes files start from, if the agent has one."""
     from ..approval.utils import _FILE_TOOL_PREFIXES
-    root = getattr(getattr(agent, "_workspace", None), "root", None)
-    return {"root": str(root)} if root and (
-        function_name == "apply_patch" or function_name in _FILE_TOOL_PREFIXES) else {}
+    if function_name != "apply_patch" and function_name not in _FILE_TOOL_PREFIXES:
+        return {}
+    root = _workspace_root(agent) or _reported_by_tool(agent, function_name, "read_root")
+    root = root() if callable(root) else root
+    return {"root": str(root)} if root else {}
 
 
 # Phrases that name a temporary failure. Whole phrases: "corporate spending limit",
@@ -3498,7 +3504,7 @@ class ToolExecutionMixin:
                          or getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
                         tool_name, getattr(self, "name", None),
                         build_permission_target(tool_name, tool_args),
-                        *patch_targets(tool_name, tool_args)) is True if manager_forces_approval
+                        *patch_targets(tool_name, tool_args, _workspace_root(self))) is True if manager_forces_approval
                         else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
@@ -3851,13 +3857,13 @@ class ToolExecutionMixin:
     def _read_kind(self, function_name) -> dict:
         """Which rules and defaults ``resolve_read_action`` applies to this tool."""
         from ..approval import get_approval_registry
-        from ..approval.utils import READ_CONTENT_TOOLS
+        from ..approval.utils import reaches_contents
         scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
         backend = getattr(self, "_approval_backend", None)
         if backend is None or getattr(backend, "attached_by_default", False) is True:
             scope = self._handoff_source_backend()[1] or scope
         return {"read_file": function_name.endswith("read_file"),
-                "contents": function_name in READ_CONTENT_TOOLS,
+                "contents": reaches_contents(function_name),
                 "ask_secrets": not any(get_approval_registry().allows_all_uses(function_name, one)
                                        for one in self._grant_scopes(scope))}
 
@@ -3985,7 +3991,7 @@ class ToolExecutionMixin:
                     # A copy or move also has its own rules (``copy:<path>``).
                     context["call_target"] = "read:" if is_read and function_name not in (
                         "copy_file", "move_file") else build_permission_target(function_name, arguments)
-                    if also := patch_targets(function_name, arguments):
+                    if also := patch_targets(function_name, arguments, _workspace_root(self)):
                         context["also"] = also
                     context.update(_file_root(self, function_name))
                 action = self._permission_manager_tool_action(
@@ -4256,6 +4262,7 @@ class ToolExecutionMixin:
             try:
                 from ..approval.utils import (
                     bare_argument_name, build_call_target, build_permission_target, fold_argument_names, named_targets,
+                    patch_targets,
                 )
                 # Names are usually settled by ``_clean_tool_arguments`` already. The
                 # arguments of an MCP tool or an unknown one arrive as they were sent.
@@ -4273,6 +4280,9 @@ class ToolExecutionMixin:
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
                 named = named_targets(function_name, arguments)
+                if function_name in ("copy_file", "move_file"):
+                    named += [t for t in patch_targets(function_name, arguments, _workspace_root(self))
+                              if t not in named]
                 targets += [t for t in named if t not in targets]
                 if named and function_name != "execute_command":
                     root = _reported_by_tool(self, function_name, "read_root")
@@ -4320,7 +4330,7 @@ class ToolExecutionMixin:
             "permission_denied": True,
         }
         from ..approval.utils import patch_targets, read_tool_paths
-        targets += [t for t in patch_targets(function_name, arguments) if t not in targets]
+        targets += [t for t in patch_targets(function_name, arguments, _workspace_root(self)) if t not in targets]
         run.update(_file_root(self, function_name))
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None

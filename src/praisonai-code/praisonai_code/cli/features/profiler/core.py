@@ -20,22 +20,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-# Patterns for secrets to redact
-SECRET_PATTERNS = [
-    r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-    r'sk-ant-[a-zA-Z0-9-]{20,}',  # Anthropic keys
-    r'AIza[a-zA-Z0-9_-]{35}',  # Google API keys
-    r'tvly-[a-zA-Z0-9-]{20,}',  # Tavily keys
-    r'[a-zA-Z0-9_-]{32,}',  # Generic long tokens (be careful)
-]
-
-
 def redact_secrets(text: str) -> str:
-    """Redact potential secrets from text."""
-    result = text
-    for pattern in SECRET_PATTERNS[:4]:  # Skip generic pattern for safety
-        result = re.sub(pattern, '[REDACTED]', result)
-    return result
+    """Redact potential secrets from text, with the masking that logs and stored artifacts use."""
+    from praisonaiagents.secrets import redact_outbound
+
+    text = re.sub(r'\btvly-[a-zA-Z0-9-]{20,}', '[REDACTED]', text)  # Tavily keys
+    return redact_outbound(text, assignments=True)
+
+
+def _preview(text: str, length: int) -> str:
+    """The start of *text*, masked first: a key that is cut off would not be recognised."""
+    text = redact_secrets(text)
+    return text[:length] + "..." if len(text) > length else text
 
 
 @dataclass
@@ -119,8 +115,8 @@ class ProfilerResult:
         return {
             "timestamp": self.timestamp,
             "metadata": self.metadata,
-            "prompt": self.prompt[:200] + "..." if len(self.prompt) > 200 else self.prompt,
-            "response_preview": self.response[:200] + "..." if len(self.response) > 200 else self.response,
+            "prompt": _preview(self.prompt, 200),
+            "response_preview": _preview(self.response, 200),
             "timing": {
                 "cli_parse_ms": self.timing.cli_parse_ms,
                 "imports_ms": self.timing.imports_ms,
@@ -549,8 +545,7 @@ def format_profile_report(result: ProfilerResult, config: Optional[ProfilerConfi
     # Response preview
     lines.append("## Response Preview")
     lines.append("-" * 70)
-    preview = result.response[:500] + "..." if len(result.response) > 500 else result.response
-    lines.append(preview)
+    lines.append(_preview(result.response, 500))
     lines.append("")
     
     lines.append("=" * 70)

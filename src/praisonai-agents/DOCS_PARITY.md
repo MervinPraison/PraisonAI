@@ -19,7 +19,7 @@ This report compares **Python SDK feature categories** against **Python document
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 719 |
 | ✅ Agent | 22 | 67 | 21177 |
-| ✅ Agent-to-Agent (A2A) | 1 | 7 | 3569 |
+| ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
 | ✅ Approval | 1 | 10 | 5441 |
 | ✅ Audio | 2 | 12 | 1057 |

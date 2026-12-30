@@ -1171,20 +1171,24 @@ class PermissionManager:
             if shell and result.action == PermissionAction.ALLOW:
                 result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent,
                                         workspace=workspace) or result
-            also = patch_targets(tool_name, arguments)
+            also = patch_targets(tool_name, arguments, self.workspace_root)
             if target not in also and target.startswith("tool:") and tool_name != "apply_patch" and also \
                     and result.action == PermissionAction.ALLOW and result.approved is None \
                     and not (result.rule and result.rule.pattern == target):
                 # A rule on the name allows a call with several commands or paths: each must be allowed.
                 result = max([self.check_call(tool_name, t, agent, arguments, workspace) for t in also],
                              key=lambda r: (_strictness(r.action), bool(r.rule)))
-            others = [r for r in [view.check(t, agent) for t in also] if r.rule and r.action != PermissionAction.ALLOW]
+            others = []
+            for one in also:
+                with view._set_aside({*aside, *self._weighed_by_name(tool_name, one)}):
+                    others.append(view.check(one, agent))
+            others = [r for r in others if r.rule and r.action != PermissionAction.ALLOW]
             result = max([result, *others], key=lambda r: (_strictness(r.action), bool(r.rule)))
         if named == PermissionAction.ASK and result.action == PermissionAction.DENY and aside != by_name:
             # An allow that only the question about the name holds back still comes before a later denial.
             with view.preview(), view._set_aside(by_name):
                 if all(view.check(t, agent).action == PermissionAction.ALLOW
-                       for t in (target, *patch_targets(tool_name, arguments))):
+                       for t in (target, *also)):
                     result = PermissionResult(action=named, target=target, reason=f"A rule asks about {tool_name}")
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
@@ -1852,6 +1856,17 @@ class PermissionManager:
                 scoped = scoped or rule.action != PermissionAction.DENY and rule.pattern.startswith(kinds or "\0")
         return ids
 
+    def _weighed_by_name(self, tool_name: str, target: str) -> set:
+        """Ids of the rules that say nothing about the file a copy or move writes.
+
+        ``"*": deny`` after ``"copy:*": allow`` is about the call, not about its destination,
+        which only a rule about ``write:`` limits.
+        """
+        if tool_name not in ("copy_file", "move_file") or not target.startswith("write:"):
+            return set()
+        return {r.id for r in self._user_rules + self._rules if r.action != PermissionAction.ALLOW
+                and (r.matches(tool_name) or r.matches(f"tool:{tool_name}"))}
+
     @contextmanager
     def _set_aside(self, ids):
         """Leave the rules with these *ids* out of the checks of this thread."""
@@ -1902,7 +1917,8 @@ class PermissionManager:
                 name_only = by_args and not target.startswith(kinds)
                 if name_only not in defaults:
                     defaults[name_only] = self._defaults(targets[0], agent, name_only)
-                with self._set_aside(() if target.startswith("external_dir:") else defaults[name_only]):
+                with self._set_aside(() if target.startswith("external_dir:") else
+                                     {*defaults[name_only], *self._weighed_by_name(targets[0], target)}):
                     return self.is_denied(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Permission check failed for '%s': %s", target, e)
@@ -2035,8 +2051,12 @@ class PermissionManager:
             # Approvals are left alone: ``is_call_denied`` uses them up.
             self._call.root = root
             try:
-                with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
-                    results = [self.check(target, agent_name) for target in judged]
+                with self.preview():
+                    results = []
+                    for target in judged:
+                        with self._set_aside(self._defaults(tool_name, agent, False)
+                                             | self._weighed_by_name(tool_name, target)):
+                            results.append(self.check(target, agent_name))
             finally:
                 del self._call.root
             # A rule that matches the name too was weighed above, unless it was set aside there.

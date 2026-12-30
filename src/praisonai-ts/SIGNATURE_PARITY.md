@@ -208,7 +208,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1268`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1273`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1849`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
@@ -248,7 +248,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `resumeRunId`?, `retu
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3150`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3164`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1660`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 8
 
