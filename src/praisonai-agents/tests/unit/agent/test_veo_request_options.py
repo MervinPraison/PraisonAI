@@ -128,20 +128,27 @@ def test_a_missing_picture_is_an_error():
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_several_videos_need_a_storage_folder(sent, use_async):
+@pytest.mark.parametrize("two", [
+    {"sample_count": 2}, {"extra_body": {"parameters": {"sampleCount": 2}}},
+])
+def test_several_videos_need_a_storage_folder(sent, use_async, two):
     with pytest.raises(ValueError, match="needs storage_uri"):
-        generate(use_async, sample_count=2)
+        generate(use_async, **two)
     assert sent == []  # nothing is billed
-    generate(use_async, sample_count=2, storage_uri="gs://bucket/out/")
+    generate(use_async, storage_uri="gs://bucket/out/", **two)
     assert sent[0]["parameters"] == {
         "sampleCount": 2, "storageUri": "gs://bucket/out/", "durationSeconds": 8,
     }
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_a_video_in_a_storage_folder_is_not_saved_to_a_file(sent, tmp_path, use_async):
+@pytest.mark.parametrize("folder", [
+    {"storage_uri": "gs://bucket/out/"},
+    {"extra_body": {"parameters": {"storageUri": "gs://bucket/out/"}}},
+])
+def test_a_video_in_a_storage_folder_is_not_saved_to_a_file(sent, tmp_path, use_async, folder):
     agent = VideoAgent(llm=VEO, verbose=False)
-    options = {"output": str(tmp_path / "video.mp4"), "storage_uri": "gs://bucket/out/"}
+    options = {"output": str(tmp_path / "video.mp4"), **folder}
     with pytest.raises(ValueError, match="not both"):
         asyncio.run(agent.astart("sunrise", **options)) if use_async else agent.start("sunrise", **options)
     assert sent == []

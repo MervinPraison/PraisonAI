@@ -113,6 +113,21 @@ _VEO_PARAMETERS = {
 }
 
 
+def _veo_parameters(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Veo's "parameters" block, from named options and from ``extra_body``."""
+    found = {
+        google_name: options[key]
+        for name, google_name in _VEO_PARAMETERS.items()
+        for key in (name, google_name)
+        if options.get(key) is not None
+    }
+    for source in (options, options.get("extra_body")):
+        block = source.get("parameters") if isinstance(source, dict) else None
+        if isinstance(block, dict):
+            found.update(block)
+    return found
+
+
 def _stored_elsewhere_error(error: Exception) -> Optional[ValueError]:
     """The error to raise when Veo wrote a video to Cloud Storage, else None.
 
@@ -159,15 +174,12 @@ def veo_request_options(options: Dict[str, Any]) -> Dict[str, Any]:
     options = dict(options)
     extra = dict(options.get("extra_body") or {})
 
-    parameters: Dict[str, Any] = {}
+    parameters = _veo_parameters(options)
     for name, google_name in _VEO_PARAMETERS.items():
-        for key in {name, google_name}:
-            value = options.pop(key, None)
-            if value is not None:
-                parameters[google_name] = value
+        options.pop(name, None)
+        options.pop(google_name, None)
     if parameters:
-        parameters.update(options.pop("parameters", None) or {})
-        parameters.update(extra.get("parameters") or {})
+        options.pop("parameters", None)
         if int(parameters.get("sampleCount") or 1) > 1 and not parameters.get("storageUri"):
             raise ValueError(
                 "sample_count above 1 needs storage_uri: every video is billed, "
@@ -822,7 +834,7 @@ class VideoAgent:
     @staticmethod
     def _check_output(output: Optional[str], options: Dict[str, Any]) -> None:
         """Say before a video is billed that it cannot be saved to ``output``."""
-        if output and (options.get("storage_uri") or options.get("storageUri")):
+        if output and _veo_parameters(options).get("storageUri"):
             raise ValueError(
                 "Use output or storage_uri, not both: with storage_uri Veo writes "
                 "the video to that folder and does not send it."
