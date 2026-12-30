@@ -821,7 +821,12 @@ class MCP:
                     raise ValueError("max_response_bytes is only supported for Streamable HTTP MCP servers")
                 # Legacy SSE URL - use SSE transport for backward compatibility
                 from .mcp_sse import SSEMCPClient
-                self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout)
+                headers = kwargs.pop('headers', None)
+                ignored = sorted(kwargs) + (['oauth'] if oauth else [])
+                if ignored:
+                    get_logger("mcp-wrapper").warning(
+                        "MCP over SSE does not support these options, they are ignored: %s", ", ".join(ignored))
+                self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout, headers=headers)
                 self._tools = self._own_remote_tools(self.sse_client.tools)
                 self.is_sse = True
                 self.is_http_stream = False

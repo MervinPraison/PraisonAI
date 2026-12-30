@@ -466,9 +466,10 @@ class TaskManager:
         session_id: Optional[str] = None,
         state: Optional[TaskState] = None,
         limit: int = 100,
+        status: Optional[TaskStatus] = None,
     ) -> List[Task]:
-        """List tasks."""
-        return self._store.list_tasks(session_id, state, limit)
+        """List tasks, newest first. ``state`` is the older name of ``status``."""
+        return self._store.list_tasks(session_id, status=status or state, limit=limit)
     
     def delete_task(self, task_id: str) -> bool:
         """Delete a task."""
