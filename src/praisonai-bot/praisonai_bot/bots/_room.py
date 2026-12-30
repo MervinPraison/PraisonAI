@@ -36,7 +36,7 @@ import contextvars
 import inspect
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
@@ -219,6 +219,16 @@ class GatewayRoom:
         # Route tool policy narrowing (see ``tools``); ``None`` = unrestricted.
         # Else each allowed tool by its id; an MCP server may keep some of its tools.
         self._allowed_tools: Optional[Dict[int, Any]] = None
+
+    def clone_for_channel(self) -> GatewayRoom:
+        """Create a private room and member roster for a channel adapter."""
+        return GatewayRoom(
+            replace(self.config, roster=list(self.config.roster)),
+            self.agents,
+            routing=self.routing,
+            voices=self.voices,
+            voice_sender=self.voice_sender,
+        )
 
     # ── route tool policy (BotSessionManager._apply_tool_policy) ────────
     @property

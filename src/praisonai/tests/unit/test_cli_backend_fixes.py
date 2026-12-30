@@ -1,8 +1,8 @@
 """Regression tests for CLI backend robustness fixes.
 
 Covers:
-- timeout is returned as a ``CliBackendResult`` error, not raised (all four)
-- ``CalledProcessError`` stderr text reaches the error message (codex/gemini/grok)
+- timeout is returned as a ``CliBackendResult`` error, not raised (all backends)
+- ``CalledProcessError`` stderr text reaches the error message (atomcode/codex/gemini/grok)
 - codex resume subcommand order: ``codex exec resume <id> ...``
 - codex system prompt is TOML-escaped
 - ``is_resume`` is set on the second delegated turn for one session
@@ -18,6 +18,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from praisonaiagents.cli_backend.protocols import CliSessionBinding
+from praisonai_code.cli_backends.atomcode import AtomCodeBackend
 from praisonai_code.cli_backends.claude import ClaudeCodeBackend
 from praisonai_code.cli_backends.codex import CodexBackend
 from praisonai_code.cli_backends.gemini import GeminiBackend
@@ -29,7 +30,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
+@pytest.mark.parametrize("backend_cls", [AtomCodeBackend, ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
 def test_timeout_returns_error_result(backend_cls, monkeypatch):
     backend = backend_cls()
 
@@ -43,7 +44,7 @@ def test_timeout_returns_error_result(backend_cls, monkeypatch):
     assert result.content == ""
 
 
-@pytest.mark.parametrize("backend_cls", [CodexBackend, GeminiBackend, GrokBackend])
+@pytest.mark.parametrize("backend_cls", [AtomCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
 def test_stderr_reaches_error_message(backend_cls, monkeypatch):
     backend = backend_cls()
 

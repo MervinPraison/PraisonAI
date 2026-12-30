@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5673",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5688",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -2975,7 +2975,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3115",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3150",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3929,7 +3929,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:613",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:636",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -4854,7 +4854,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:948",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:958",
         "resolved_class": "LLM"
       },
       "ts_only": [

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from praisonaiagents.utils.cost_utils import calculate_llm_cost
+from praisonaiagents.utils.cost_utils import _estimate_cost, calculate_llm_cost
 
 
 def test_no_cache_data_keeps_flat_pricing():
@@ -40,6 +40,50 @@ def test_anthropic_cache_read_and_write_from_dict_response():
     # 400k * 1 + 500k * 0.1 + 100k * 1.25 = 575k tokens @ 3.00/1M
     cost = calculate_llm_cost(1_000_000, 0, "claude-3-5-sonnet-20241022", response=response)
     assert cost == pytest.approx(1.725)
+
+
+@pytest.mark.parametrize("as_dict", [True, False])
+def test_cached_tokens_read_from_responses_api_usage(as_dict):
+    # litellm's Responses route hands over the API's own field names.
+    usage = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 10_000,
+        "input_tokens_details": {"cached_tokens": 900_000},
+    }
+    if not as_dict:
+        details = SimpleNamespace(cached_tokens=900_000)
+        usage = SimpleNamespace(input_tokens=1_000_000, output_tokens=10_000, input_tokens_details=details)
+    response = {"usage": usage} if as_dict else SimpleNamespace(usage=usage)
+    # 100k @ 2.50 + 900k @ 1.25 + 10k @ 10.00
+    assert calculate_llm_cost(1_000_000, 10_000, "gpt-4o", response=response) == pytest.approx(1.475)
+
+
+@pytest.mark.parametrize("details", ["prompt_tokens_details", "input_tokens_details"])
+def test_openai_cache_writes_priced_at_cache_write_rate(details):
+    usage = {details: {"cached_tokens": 600_000, "cache_write_tokens": 200_000}}
+    # gpt-5.6 at 4.00/1M: 200k * 1 + 600k * 0.1 + 200k * 1.25 = 510k tokens
+    cost = calculate_llm_cost(1_000_000, 0, "gpt-5.6", response={"usage": usage})
+    assert cost == pytest.approx(2.04)
+
+
+@pytest.mark.parametrize("prefix", ["prompt", "input"])
+def test_fast_path_usage_is_read_without_loading_the_sdk(monkeypatch, prefix):
+    from praisonaiagents.llm import _fast_views
+
+    usage = {f"{prefix}_tokens": 1_000_000, f"{prefix}_tokens_details": {"cached_tokens": 900_000}}
+    if prefix == "prompt":
+        response = _fast_views.FastView({"usage": usage})
+    else:
+        response = _fast_views.ResponseView({"usage": usage}, "Response")
+    counts = response.usage  # the cost helpers get this view, without a cache-write count
+
+    def no_sdk(*args, **kwargs):
+        raise AssertionError("built an openai SDK object to price a response")
+
+    monkeypatch.setattr(_fast_views, "build_sdk_object", no_sdk)
+    # 100k @ 2.50 + 900k @ 1.25
+    cost = _estimate_cost(1_000_000, 0, "gpt-4o", SimpleNamespace(usage=counts), False, None, None)
+    assert cost == pytest.approx(1.375)
 
 
 def test_cached_tokens_clamped_to_prompt_tokens():

@@ -135,7 +135,7 @@ INPUT: {input_text}
 
 EXPECTED OUTPUT:
 {expected}
-
+{criteria_section}
 ACTUAL OUTPUT:
 {output}
 
@@ -237,7 +237,8 @@ Score the output from 1-10 based on how well it meets the criteria.
         Args:
             output: The output to evaluate
             expected: Optional expected output (triggers accuracy mode)
-            criteria: Optional criteria (triggers criteria mode)
+            criteria: Optional criteria (triggers criteria mode; with
+                ``expected``, added to the accuracy prompt)
             input_text: Optional input context
             
         Returns:
@@ -266,9 +267,16 @@ Score the output from 1-10 based on how well it meets the criteria.
         
         if expected is not None:
             # Accuracy mode
+            criteria_section = ""
+            if effective_criteria:
+                criteria_section = f"""
+CRITERIA (the output must also meet these; lower the score if it does not):
+{effective_criteria}
+"""
             return self.ACCURACY_PROMPT.format(
                 input_text=input_text or "Not provided",
                 expected=expected,
+                criteria_section=criteria_section,
                 output=output,
             )
         elif effective_criteria:
@@ -470,10 +478,12 @@ Score the output from 1-10 based on how well it meets the criteria.
     
     async def _get_agent_output_async(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent asynchronously."""
+        from ..agent.chat_mixin import _achat_or_raise
+
         if hasattr(agent, 'achat'):
-            return str(await agent.achat(input_text))
+            return str(await _achat_or_raise(agent, input_text))
         elif hasattr(agent, 'astart'):
-            result = await agent.astart(input_text)
+            result = await _achat_or_raise(agent, input_text, _method="astart")
             if hasattr(result, 'raw'):
                 return str(result.raw)
             return str(result)

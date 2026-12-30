@@ -217,6 +217,21 @@ class SessionStoreProtocol(Protocol):
 
 
 @runtime_checkable
+class StrictSessionReadProtocol(Protocol):
+    """Optional fresh checkpoint read without a stale or empty error fallback.
+
+    A genuinely missing session may return None or an empty session. A successful
+    read exposes saved metadata; transient storage read errors must propagate so
+    callers can distinguish them from an absent checkpoint. Existing corruption
+    recovery policies and stores implementing only SessionStoreProtocol remain
+    supported.
+    """
+
+    def get_session_strict(self, session_id: str) -> Any:
+        ...
+
+
+@runtime_checkable
 class IncrementalSessionStoreProtocol(Protocol):
     """Optional protocol for incremental streamed-turn persistence (Issue #5407).
 

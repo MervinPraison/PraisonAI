@@ -315,6 +315,16 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 _CONFIGURE_LOCK = threading.Lock()
 
 
+def _message_reasoning(message):
+    """Reasoning text of a completion message.
+
+    LiteLLM keeps ``reasoning_content`` on the message itself; older versions
+    put it in ``provider_specific_fields``.
+    """
+    return _field(message, "reasoning_content") or _field(
+        _field(message, "provider_specific_fields"), "reasoning_content")
+
+
 class _ReasonedCalls(list):
     """Tool calls of a streamed reply, with the reasoning text that the model wrote before them."""
     reasoning = ""
@@ -326,7 +336,7 @@ def _reasoning_key(message, calls=None):
     ``LLM._completion_with_stream_usage`` sends it back to the models that need it.
     """
     calls = _field(message, "tool_calls") if calls is None else calls
-    text = getattr(calls, "reasoning", None) or _field(message, "reasoning_content")
+    text = getattr(calls, "reasoning", None) or _message_reasoning(message)
     return {"_reasoning_content": text} if text and isinstance(text, str) else {}
 
 
@@ -3204,7 +3214,7 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Try to parse arguments
             try:
-                arguments = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                arguments = parse_tool_arguments(arguments_str) if isinstance(arguments_str, str) else (arguments_str or {})
             except json.JSONDecodeError as e:
                 return f"Invalid arguments JSON: {str(e)}"
             
@@ -3244,7 +3254,7 @@ Respond with ONLY a valid JSON tool call in this format:
             if not isinstance(tool_calls, _ReasonedCalls):
                 tool_calls = _ReasonedCalls(tool_calls)
             tool_calls.reasoning += reasoning
-        
+
         # Capture tool calls from streaming chunks if provider supports it
         if formatted_tools and self._supports_streaming_tools() and hasattr(delta, 'tool_calls') and delta.tool_calls:
             self._process_tool_calls_from_stream(delta, tool_calls)
@@ -4560,7 +4570,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
-                                    display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                    display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
@@ -4614,11 +4624,11 @@ Respond with ONLY a valid JSON tool call in this format:
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                        response_text = resp["choices"][0]["message"]["content"]
+                        message = self._first_choice_message(resp)
+                        reasoning_content = _message_reasoning(message)
+                        response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
-                        self._record_finish_reason(resp)
                         
                         # Emit StreamEvent for reasoning content if callback provided
                         if _emit and reasoning_content:
@@ -4644,9 +4654,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         tokens_in = 0
                         tokens_out = 0
                         if isinstance(final_response, dict):
-                            usage = final_response.get("usage", {})
-                            tokens_in = usage.get("prompt_tokens", 0)
-                            tokens_out = usage.get("completion_tokens", 0)
+                            usage = final_response.get("usage") or {}
+                            tokens_in = usage.get("prompt_tokens", 0) or 0
+                            tokens_out = usage.get("completion_tokens", 0) or 0
                         else:
                             # ModelResponse object
                             usage = getattr(final_response, 'usage', None)
@@ -4674,13 +4684,14 @@ Respond with ONLY a valid JSON tool call in this format:
                         
                         # Execute callbacks and display based on verbose setting
                         generation_time_val = time.time() - current_time
-                        response_content = f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}" if reasoning_content else response_text
                         
                         # Optionally display reasoning if present
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                f"Answer:\n{response_text}",
+                                _display_prefix=f"Reasoning:\n{reasoning_content}",
+                                _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4714,7 +4725,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _get_display_functions()['execute_sync_callback'](
                                 'interaction',
                                 message=original_prompt,
-                                response=response_content,
+                                response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 agent_name=agent_name,
@@ -4868,9 +4879,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 )
                                             )
                                             _final_llm_response = final_response  # Store for token usage extraction
-                                            self._record_finish_reason(final_response)
                                             # Handle None content from Gemini
-                                            response_content = final_response["choices"][0]["message"].get("content")
+                                            response_content = _field(self._first_choice_message(final_response), "content")
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
@@ -5064,9 +5074,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                         )
                                     )
                                     _final_llm_response = final_response  # Store for token usage extraction
-                                    self._record_finish_reason(final_response)
                                 # Handle None content from Gemini
-                                response_content = final_response["choices"][0]["message"].get("content")
+                                response_content = _field(self._first_choice_message(final_response), "content")
                                 response_text = response_content if response_content is not None else ""
                                 
                             
@@ -5105,7 +5114,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 )
                                 callback_executed = True
                     
-                    tool_calls = final_response["choices"][0]["message"].get("tool_calls")
+                    tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
                     
                     
                     # Recover a tool call the provider emitted as response text
@@ -5322,7 +5331,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                if tool_result:
+                                if tool_result is not None:
                                     display_message += f"Function returned: {tool_result}"
                                     logger.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
                                 else:
@@ -5627,14 +5636,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                    reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
                     if verbose and reasoning_content:
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
-                            f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                            f"Reflection result:\n{reflection_text}",
+                            _display_prefix=reasoning_content,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -5649,6 +5660,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Self-reflection (non-streaming):",
                             reflection_text,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7062,7 +7074,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
@@ -7104,15 +7116,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                         )
                     )
-                    self._record_finish_reason(resp)
                     _final_llm_response = resp
-                    reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                    response_text = resp["choices"][0]["message"]["content"]
+                    message = self._first_choice_message(resp)
+                    reasoning_content = _message_reasoning(message)
+                    response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
-                            f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            f"Answer:\n{response_text}",
+                            _display_prefix=f"Reasoning:\n{reasoning_content}",
+                            _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7216,13 +7230,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        self._record_finish_reason(tool_response)
                         _final_llm_response = tool_response
                         # Handle None content from Gemini
-                        response_content = tool_response.choices[0].message.get("content")
+                        _tool_msg = self._first_choice_message(tool_response)
+                        response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
-                        tool_calls = tool_response.choices[0].message.get("tool_calls", [])
-                        reasoning = _reasoning_key(tool_response.choices[0].message)
+                        tool_calls = _field(_tool_msg, "tool_calls") or []
+                        reasoning = _reasoning_key(_tool_msg, tool_calls)
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
@@ -7416,7 +7430,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if verbose:
                             display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                            if tool_result:
+                            if tool_result is not None:
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
@@ -7585,14 +7599,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
                 if verbose and reasoning_content:
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
-                        f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                        f"Reflection result:\n{reflection_text}",
+                        _display_prefix=reasoning_content,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7607,6 +7623,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Self-reflection (non-streaming):",
                         reflection_text,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7886,7 +7903,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.warning(f"Failed to track token usage: {e}")
             return None
     
-    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> None:
+    def _first_choice_message(self, response: Any) -> Any:
+        """Read a completion, preserving recognized provider terminal outcomes."""
+        stop_reason = self._record_finish_reason(response)
+        choices = _field(response, "choices")
+        if not choices and stop_reason is None:
+            raise LLMResponseError("The model server returned no choices.")
+        message = _field(choices[0], "message") if choices else None
+        if message is None and stop_reason is None:
+            raise LLMResponseError("The model server returned a choice without a message.")
+        return message
+
+    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> Optional[str]:
         """Classify the provider ``finish_reason``/refusal and record it.
 
         Sets ``self._last_stop_reason`` to a distinct provider block/refusal/
@@ -7913,7 +7941,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
             if finish_reason is None and not refusal:
-                return
+                return None
             from ..agent.run_outcome import classify_finish_reason
             responses_incomplete = not choices and finish_reason is not None
             reason = classify_finish_reason(finish_reason, None if responses_incomplete else refusal)
@@ -7922,9 +7950,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 or (responses_incomplete and self._last_stop_reason == "refused")
             ):
                 self._last_stop_reason = reason
+            return reason
         except Exception:
             # Never let outcome classification break the response path.
-            return
+            return None
 
     def _record_stream_finish(self, chunk: Any) -> None:
         """Record a streamed chunk's ``finish_reason`` (e.g. ``length``) if present."""
