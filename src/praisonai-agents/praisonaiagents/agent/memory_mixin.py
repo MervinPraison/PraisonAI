@@ -1002,11 +1002,14 @@ class MemoryMixin:
         if role == "tool":
             return self._add_message_with_tool_fields(role, content, tool_call_id=message.get("tool_call_id"))
         elif role == "user":
-            return store.add_user_message(self._session_id, content)
+            # SessionStoreProtocol asks only for add_message.
+            add = getattr(store, "add_user_message", None)
+            return add(self._session_id, content) if add else store.add_message(self._session_id, role, content)
         elif role == "assistant" and message.get("tool_calls"):
             return self._add_message_with_tool_fields(role, content, tool_calls=message["tool_calls"])
         elif role == "assistant":
-            return store.add_assistant_message(self._session_id, content)
+            add = getattr(store, "add_assistant_message", None)
+            return add(self._session_id, content) if add else store.add_message(self._session_id, role, content)
         elif role == "system":
             return self._add_message_with_tool_fields(role, content)
 

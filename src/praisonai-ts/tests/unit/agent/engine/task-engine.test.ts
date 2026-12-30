@@ -57,6 +57,14 @@ describe('engine/task-retry: retryDelay, skipOnFailure, rerun', () => {
         expect(retryDelaySeconds(t, 30)).toBe(MAX_RETRY_DELAY_SECONDS);
     });
 
+    it('maxRetryDelay changes the ceiling, also for the tasks of a loop', () => {
+        const t = new Task({ description: 'd', retryDelay: 10, maxRetryDelay: 25, loopOver: 'rows' });
+        expect([0, 1, 2, 30].map((attempt) => retryDelaySeconds(t, attempt))).toEqual([10, 20, 25, 25]);
+        const [first] = loopTaskConfigs(t, { rows: ['a'] });
+        expect(new Task(first).maxRetryDelay).toBe(25);
+        expect(new Task({ description: 'd' }).maxRetryDelay).toBe(MAX_RETRY_DELAY_SECONDS);
+    });
+
     it('sleepSeconds schedules the computed wait and skips a zero one', async () => {
         const scheduled: number[] = [];
         const timer = (fn: () => void, ms: number): unknown => { scheduled.push(ms); fn(); return 0; };

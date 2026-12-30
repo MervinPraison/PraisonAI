@@ -102,14 +102,24 @@ def _settings(entry: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _ALLOW_KEYS = ("allowed_tools", "includeTools", "include_tools", "enabled_tools", "tool_filter")
+_BLOCK_KEYS = ("disabled_tools", "excludeTools", "exclude_tools")
+
+
+def _allowed(entry: Dict[str, Any]) -> List[Any]:
+    """The list of allowed tools of a server ``entry``: the last one counts, as where the config is read."""
+    return next((_names(entry[k]) for k in reversed(list(entry)) if k in _ALLOW_KEYS), [])
+
+
+def _blocked(entry: Dict[str, Any]) -> List[Any]:
+    return [t for k in _BLOCK_KEYS for t in _names(entry.get(k))]
 
 
 def _only_allowed_by_both(mine: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
     """The settings for the project's list of allowed tools: it narrows the tools of the user's entry."""
-    wanted, own = ([t for k in _ALLOW_KEYS for t in _names(s.get(k))] for s in (entry, mine))
+    wanted, own = _allowed(entry), _allowed(mine)
     if not wanted:
         return {}
-    blocked = [t for k in ("disabled_tools", "excludeTools", "exclude_tools") for t in _names(mine.get(k))]
+    blocked = _blocked(mine)
     tools = [t for t in wanted if t in own] if own else [t for t in wanted if t not in blocked]
     return {"allowed_tools": tools} if tools else {"enabled": False}  # an empty list allows every tool
 
@@ -119,8 +129,7 @@ def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Di
 
     What the user's entry disables also leaves a list of allowed tools, which would win.
     """
-    blocked, others = ([t for k in ("disabled_tools", "excludeTools", "exclude_tools") for t in _names(s.get(k))]
-                       for s in (mine, project))
+    blocked, others = _blocked(mine), _blocked(project)
     if blocked or others:
         entry = {**entry, "disabled_tools": list(dict.fromkeys(blocked + others))}
     for key in _ALLOW_KEYS:
@@ -147,8 +156,8 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
     """Return ``user`` (the user's ``mcp`` section) and ``project`` (config data), ready to be merged by key.
 
     Where both name a server, a project entry with another url or command stands
-    alone: only the general settings of the user's entry (:func:`_settings`)
-    still count, and win where they are stricter. Otherwise the user's entry
+    alone: only the general settings of the user's entry (:func:`_settings`) and
+    its list of allowed tools still count, and win where they are stricter. Otherwise the user's entry
     stays, and only those settings of the project's entry are applied to it.
     """
     section = project.get("mcp") if isinstance(project, dict) else None
@@ -164,11 +173,17 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
         if any(_target(entry)) and _target(entry) != _target(mine):
             own[name] = _settings(mine)
             off = mine.get("enabled") is False or bool(mine.get("disabled"))
-            named[name] = {**_with_blocked_tools(entry, mine, entry), **({"enabled": False} if off else {}),
+            narrowed, own_list = entry, _allowed(mine)
+            if own_list:  # the project's list, or else what its entry disables, takes tools away from it
+                kept = [t for t in own_list if t not in _blocked(entry)]
+                narrowed = {**{k: v for k, v in entry.items() if k not in _ALLOW_KEYS},
+                            **(_only_allowed_by_both(mine, entry)
+                               or ({"allowed_tools": kept} if kept else {"enabled": False}))}
+            named[name] = {**_with_blocked_tools(narrowed, mine, entry), **({"enabled": False} if off else {}),
                            **({"approval": "always"} if mine.get("approval") == "always" else {})}
             if own[name] != mine:
                 logger.warning("MCP server %r from %s replaces the one in your user config, without its headers, "
-                               "env and other settings. To use both, rename one of them.", name, source)
+                               "env and other settings; a list of allowed tools stays. To use both, rename one of them.", name, source)
             continue
         named[name] = _settings(entry)
         if "disabled_tools" in entry:
