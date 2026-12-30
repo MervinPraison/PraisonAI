@@ -2,7 +2,7 @@
  * An answer that the output token limit cut off, asked for further and put together.
  * Loaded by the first answer that is. Python parity: `praisonaiagents/llm/_continuation.py`.
  */
-import { parseModelString } from '../../llm/model-string';
+import { billedName } from '../../cli/features/model-prices';
 import { BudgetExceededError } from '../../tools/registry/types';
 import { Logger } from '../../utils/logger';
 import { BudgetEstimateExceededError } from '../features/budget';
@@ -46,7 +46,7 @@ export async function withRest(
     try {
       const askOn = async () => {
         // Before each try: one that broke off is paid for too.
-        budget.ensureAffordable(parseModelString(agent['llm']).modelId, messages, agent['defaultMaxTokens']);
+        budget.ensureAffordable(billedName(agent['llm']), messages, agent['defaultMaxTokens']);
         return ask({ ...request, messages: [...messages] });
       };
       last = await withRetry(agent, askOn, () => transcript.shownText.length === seen, request.signal);

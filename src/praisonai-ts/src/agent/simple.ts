@@ -26,6 +26,7 @@ import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
 import { nameModel } from '../llm/model-error';
 import { parseModelString } from '../llm/model-string';
+import { billedName } from '../cli/features/model-prices';
 import { attributionHeaders, fetchWithAttribution } from '../llm/attribution';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
@@ -964,7 +965,7 @@ export class Agent {
 
   /** Count a provider's calls, and cap them by `maxBudget` when set. */
   private meteredProvider(provider: LLMProvider, model: string): LLMProvider {
-    const metered = this._budget.meter(provider, parseModelString(model).modelId);
+    const metered = this._budget.meter(provider, billedName(model));
     return withModelSettings(metered, () => this.modelSettings());
   }
 
@@ -1046,6 +1047,13 @@ export class Agent {
     if (this._runtime) {
       for (const name of ['maxBudget', 'maxIterations', 'planning', 'reflection', 'learn', 'context', 'toolSearch', 'retry'] as const) {
         if (config[name] !== undefined && config[name] !== false) hasNoEffect('Agent', name, 'The `runtime` runs the whole turn.');
+      }
+    }
+    if (this._managedBackend) {
+      const { maxTokens, fallbackModels } = this._llmConfig ?? {};
+      const given = { reflection: config.reflection, maxBudget: config.maxBudget, maxTokens, fallbackModels: fallbackModels?.length || undefined };
+      for (const [name, value] of Object.entries(given)) {
+        if (value !== undefined && value !== false) hasNoEffect('Agent', name, 'The `backend` runs the whole turn.');
       }
     }
     this._reflectionConfig = resolveReflection(config.reflection);
@@ -2407,7 +2415,7 @@ export class Agent {
   /** The call that condenses old turns. It is not begun when the budget has no room for it and the turn itself. */
   private askForSummary(content: string, turnMessages: any[], signal?: AbortSignal): Promise<string> {
     const messages = [{ role: 'user', content }];
-    this._budget.ensureAffordable(parseModelString(this.llm).modelId, [...messages, ...turnMessages], this.defaultMaxTokens);
+    this._budget.ensureAffordable(billedName(this.llm), [...messages, ...turnMessages], this.defaultMaxTokens);
     return this.completeOnce(messages, { signal });
   }
 
@@ -2532,7 +2540,7 @@ export class Agent {
         return this._window?.summarize(transcript, this.contextManager, (content) => this.askForSummary(content, messages, signal), signal);
       };
       await fitContext();
-      if (!roundsDone) this._budget.ensureAffordable(parseModelString(this.llm).modelId, messages, this.defaultMaxTokens);
+      if (!roundsDone) this._budget.ensureAffordable(billedName(this.llm), messages, this.defaultMaxTokens);
 
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
@@ -2905,6 +2913,14 @@ export class Agent {
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run, prompt, options);
   }
 
+  /** Whether a cached answer fits the schema that holds for this call, if there is one. */
+  private async fitsSchema(answer: string, options: AgentChatOptions = {}): Promise<boolean> {
+    const { answerSchema } = this.schemasOf(options);
+    if (!answerSchema) return true;
+    typedOutput ??= await import('./loop/typed-output');
+    return new typedOutput.TypedOutput(answerSchema, this._templates).accepts(answer);
+  }
+
   /** The cached answer, or the one of `run`, which is then cached. */
   private async fromCache(
     key: string | undefined, run: (options?: AgentChatOptions) => Promise<string>, prompt: string, options?: AgentChatOptions, onToken?: (token: string) => void,
@@ -2912,7 +2928,8 @@ export class Agent {
     if (key === undefined) return run();
     const typed = typedOutputOf(options);
     const { response: cached, stopReason = 'completed' } = this.getCachedResponse(key) ?? {};
-    if (cached && (!typed || await typed.accepts(cached))) {
+    // Two schemas with one JSON form share a key, and may still check different things.
+    if (cached && await (typed ? typed.accepts(cached) : this.fitsSchema(cached, options))) {
       // A served cache hit is still what the agent produced this turn, so
       // getResult() must reflect it -- runTurn (which records _lastResult) is
       // skipped on this path, so record it here.

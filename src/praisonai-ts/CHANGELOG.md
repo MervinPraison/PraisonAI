@@ -263,6 +263,17 @@ What changed in each release of the `praisonai` npm package.
 - `gateway.stop()` while `start()` opens the port closes it again. It did nothing. Ctrl+C ends
   `praisonai-ts gateway start` also while a platform does not answer.
 - A bot that is stopped while it starts stays offline, and when it is started again it connects once.
+- `maxBudget` and `costSummary` know the prices of gpt-5, o3, o4-mini, gemini-2.5 and others. `gpt-5` was counted at
+  about an eighth of its price. A model without a known price now warns once when there is a `maxBudget`, and models
+  of `ollama/` and `lm-studio/` cost nothing.
+- Tool calls run when a server gives all of them the same id, or sends their arguments as an object.
+- A guardrail of a task may replace the answer with an object, a list or a number. It was dropped.
+- With `cache: true`, a call never gets a cached answer that its schema refuses, such as one that misses a `.refine()`.
+- The answer of a managed `backend` passes the `guardrails` and the `outputSchema` of the agent. Nobody checked it.
+  `reflection`, `maxBudget`, `maxTokens` and `fallbackModels` say that they have no effect there.
+- Conditions read `not contains`, `does not contain` and `not in`. They took the wrong way without a warning.
+  `evaluateCondition()` from the main import reads `contains` and `in` too.
+- A second gateway on macOS no longer starts on a port that another one uses.
 
 ### Behaviour changes in 1.15.0
 

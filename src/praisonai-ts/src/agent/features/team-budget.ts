@@ -5,7 +5,7 @@
  * Which run a call belongs to is read from the async context, so runs that overlap in one
  * process, or use the same agents, each count only their own.
  */
-import { MODEL_PRICING, pricingOf } from '../../cli/features/model-prices';
+import { hasPrice, pricingOf } from '../../cli/features/model-prices';
 import { BudgetExceededError } from '../../tools/registry/types';
 import { Logger } from '../../utils/logger';
 import { nodeBuiltin } from '../../utils/node-builtin';
@@ -54,8 +54,8 @@ function afterCall(model: string, tokensIn: number, tokensOut: number, cost: num
   const counting = limits();
   if (counting.length === 0) return;
   if (tokensIn + tokensOut === 0) return sayOnce(`${model} did not report its tokens, so what it costs is not counted toward the maxBudget of a team.`);
-  const price = pricingOf(model);
-  if (price === MODEL_PRICING.default) {
+  if (!hasPrice(model)) {
+    const price = pricingOf(model);
     sayOnce(`The price of ${model} is not known. Toward the maxBudget of a team it counts at $${price.inputCostPer1k} for 1,000 input tokens and $${price.outputCostPer1k} for 1,000 output tokens.`);
   }
   for (const { usage } of counting) {

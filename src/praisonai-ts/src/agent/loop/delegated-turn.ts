@@ -3,9 +3,10 @@
  * model calls and runs the tools. Loaded by the first turn of an agent that has one of them.
  */
 import { cancelledOr } from '../../llm/answer-outcome';
+import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { setHidden } from '../../utils/hidden';
 import { randomUUID } from '../../utils/uuid';
-import { completeHooks, startHooks } from '../features/agent-hooks';
+import { startHooks } from '../features/agent-hooks';
 import { ensureSharedBudget, noteUncounted } from '../features/budget';
 import { resolveTaskContext, typedOutputOf, withTaskContext } from '../features/chat-options';
 import { delegateToBackend, type BackendDelegationOptions, type ManagedBackendLike } from '../features/placement';
@@ -30,17 +31,18 @@ export interface DelegatedTurn {
 /**
  * Hand the turn to the managed backend (Python `execution_mixin.py::_delegate_to_backend`). Every
  * per-call option the caller passed -- `config` included -- is forwarded verbatim, because the
- * backend, not this process, decides what to do with them.
+ * backend, not this process, decides what to do with them. Beyond Python, its answer passes the
+ * same checks as one made here. An answer that fails is not asked for again.
  */
 export async function turnOnBackend(agent: Agent, backend: ManagedBackendLike, turn: DelegatedTurn): Promise<string> {
   const { prompt, previousResult, onToken, signal, options: opts = {} } = turn;
   ensureSharedBudget();
-  const asked = await startHooks(agent, prompt);
-  agent['_taskContext'] = resolveTaskContext(opts);
+  const task = agent['_taskContext'] = resolveTaskContext(opts);
+  const asked = await startHooks(agent, prompt, withTaskContext({}, task));
   const delegation: BackendDelegationOptions = {
     temperature: opts.temperature ?? agent['defaultTemperature'],
     tools: opts.tools,
-    outputJson: typedOutputOf(opts)?.json ?? opts.outputJson,
+    outputJson: typedOutputOf(opts)?.json ?? opts.outputJson ?? (opts.outputPydantic ? undefined : jsonSchemaOf(agent['outputSchema'])),
     outputPydantic: opts.outputPydantic,
     reasoningSteps: opts.reasoningSteps,
     stream: opts.reasoningSteps === true ? false : (opts.stream ?? agent['streamEnabled']),
@@ -54,18 +56,18 @@ export async function turnOnBackend(agent: Agent, backend: ManagedBackendLike, t
     toolChoice: opts.toolChoice,
     ...(signal && { signal }),
   };
-  let response: string;
   try {
     ensureSharedBudget(); // a hook may have asked an agent
-    response = await delegateToBackend(backend, withPrevious(asked, previousResult), delegation, onToken);
+    const response = await delegateToBackend(backend, withPrevious(asked, previousResult), delegation, onToken);
+    noteUncounted(`the backend of ${agent.name}`);
     if (signal?.aborted) throw cancelledOr(undefined, signal, response);
+    const { answerSchema } = agent['schemasOf'](opts);
+    const answer = answerSchema ? await agent['fitAnswer']({ answerSchema, stopReason: null }, response) : response;
+    // Who listens to the stream has seen the text before it is checked, as in the built-in loop.
+    return await agent['finishTurn'](prompt, answer, { task, toolsUsed: [] }, signal, typedOutputOf(opts));
   } catch (error) {
-    throw cancelledOr(error, signal);
+    throw cancelledOr(agent['notAskedAgain'](error), signal);
   }
-  noteUncounted(`the backend of ${agent.name}`);
-  const answer = await completeHooks(agent, prompt, response);
-  await typedOutputOf(opts)?.read(answer);
-  return answer;
 }
 
 /** Hand the turn to the runtime (Python `_chat_via_runtime`). Its answer passes the same checks as one made here. */

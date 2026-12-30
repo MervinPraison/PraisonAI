@@ -125,6 +125,37 @@ describe('a team', () => {
     expect(() => task.valueIn(result)).toThrow(/Task "draft" has no answer: .*title/);
   });
 
+  it.each<[string, unknown, string]>([
+    ['an object', { x: 1 }, '{"x":1}'], ['a list', [1, 2], '[1,2]'], ['a number', 7, '7'], ['false', false, 'false'], ['a text', 'text', 'text'],
+    ['nothing', undefined, 'the answer'], ['null', null, 'the answer'],
+  ])('takes %s from a guardrail as the answer', async (_, replacement, raw) => {
+    await serve([{ text: 'the answer' }]);
+    const task = new Task({ description: 'x', agent: member('BEN'), guardrail: () => [true, replacement] });
+    expect(await new AgentTeam({ tasks: [task], ...quiet }).start()).toEqual([raw]);
+  });
+
+  it('keeps the answer when a guardrail gives the output back, or something that is no value', async () => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined);
+    await serve(() => ({ text: 'the answer' }));
+    const same = new Task({ description: 'x', agent: member('BEN'), guardrail: (output) => [true, output] });
+    const none = new Task({ name: 'odd', description: 'x', agent: member('ANN'), guardrail: () => [true, () => 'text'] });
+    expect(await new AgentTeam({ tasks: [same, none], ...quiet }).start()).toEqual(['the answer', 'the answer']);
+    expect(warn.mock.calls.map(([text]) => text)).toEqual(["Task 'odd': the guardrail returned a function, which cannot be an answer."]);
+  });
+
+  it('checks an object from a guardrail against what the task asked for, and refuses one that is no JSON', async () => {
+    await serve(() => ({ text: DRAFT }));
+    const run = async (guardrail: () => [boolean, unknown], over: object = {}) => {
+      const task = new Task({ name: 'draft', description: 'x', agent: member('BEN'), maxRetries: 1, guardrail, ...over });
+      return (await new AgentTeam({ tasks: [task], ...quiet }).start(undefined, { returnResult: true })).tasks[0];
+    };
+    expect(await run(() => [true, { title: 'Better' }], { output: Draft })).toMatchObject({ status: 'completed', value: { title: 'Better', words: 100 } });
+    expect(await run(() => [true, { title: 5 }], { output: Draft })).toMatchObject({ status: 'failed', error: expect.stringContaining('The guardrail changed the answer') });
+    const circle: Record<string, unknown> = {};
+    circle.self = circle;
+    expect(await run(() => [true, circle])).toMatchObject({ status: 'failed', error: expect.stringContaining('cannot be written as JSON') });
+  });
+
   it('checks what a guardrail made of the answer', async () => {
     await serve([{ text: DRAFT }, { text: '{"title":"Coffee"}' }]);
     const task = new Task({

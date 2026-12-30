@@ -395,3 +395,39 @@ it('the terminal asks one question at a time, also for two agents', async () => 
   input.write('n\n');
   expect(await answers[1]).toBe(false);
 });
+
+describe('a server that sends the arguments as an object', () => {
+  const requests: any[] = [];
+  /** Asks for `calls` once, as an answer or as a stream, with each `arguments` as it is given. */
+  const serverWith = (calls: Array<{ name: string; arguments: unknown }>): typeof fetch => (async (_: unknown, init: any) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    const done = body.messages.some((m: any) => m.role === 'tool');
+    const tool_calls = calls.map((fn, index) => ({ index, id: 'same', type: 'function', function: fn }));
+    const message = done ? { role: 'assistant', content: 'done' } : { role: 'assistant', content: null, tool_calls };
+    const finish_reason = done ? 'stop' : 'tool_calls';
+    return body.stream
+      ? new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: message, finish_reason }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+      : new Response(JSON.stringify({ choices: [{ index: 0, message, finish_reason }] }), { headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  beforeEach(() => { requests.length = 0; });
+
+  it.each([true, false])('runs the tools, and sends text back (stream: %s)', async (stream) => {
+    const got: unknown[] = [];
+    const agent = agentWith({ stream, tools: [named('look', (args) => { got.push(args); return 'seen'; })],
+      fetch: serverWith([{ name: 'look', arguments: { a: 1 } }, { name: 'look', arguments: { a: 3 } }]) });
+    expect(await agent.chat('go')).toBe('done');
+    expect(got).toEqual([{ a: 1 }, { a: 3 }]);
+    const sent = requests[1].messages.find((m: any) => m.tool_calls).tool_calls;
+    expect(sent.map((call: any) => call.function.arguments)).toEqual(['{"a":1}', '{"a":3}']);
+    expect(new Set(sent.map((call: any) => call.id)).size).toBe(2);
+  });
+
+  it('writes to one file in the order of the calls', async () => {
+    const { seen, run } = recorder();
+    const write = (n: number) => ({ name: 'write_file', arguments: { path: 'a.txt', content: String(n) } });
+    const agent = agentWith({ tools: [named('write_file', ({ content }) => run(content))], fetch: serverWith([write(1), write(2)]) });
+    expect(await agent.chat('go')).toBe('done');
+    expect(seen.log).toEqual(['+1', '-1', '+2', '-2']);
+  });
+});

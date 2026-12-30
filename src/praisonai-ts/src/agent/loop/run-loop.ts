@@ -4,6 +4,7 @@
  * functions), and what it leaves behind is what it returns, and `messages`.
  */
 import { cancelledOr } from '../../llm/answer-outcome';
+import { argumentText } from '../../llm/tool-call-collector';
 import { jsonIn } from '../../schema/json-in-text';
 import { randomUUID } from '../../utils/uuid';
 import { answerAtLimit, roundToolChoice, wrapUpMessage, type RepeatGuard } from '../features/step-limit';
@@ -104,11 +105,16 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
   }
 }
 
-/** Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their results apart. */
+/**
+ * Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their
+ * results apart. Others send the arguments as an object, where the next request has to hold text.
+ */
 export function withOwnIds(calls: LoopToolCall[], seen = new Set<string>()): LoopToolCall[] {
   return calls.map((call) => {
     // At most 40 characters: OpenAI refuses a longer id. A call that has its own stays the same object, which providers remember it by.
-    const own = call.id && !seen.has(call.id) ? call : { ...call, id: `call_${randomUUID().replace(/-/g, '')}` };
+    let own = call.id && !seen.has(call.id) ? call : { ...call, id: `call_${randomUUID().replace(/-/g, '')}` };
+    const { arguments: given } = own.function;
+    if (typeof given !== 'string') own = { ...own, function: { ...own.function, arguments: argumentText(given) } };
     seen.add(own.id);
     return own;
   });

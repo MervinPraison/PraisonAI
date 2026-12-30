@@ -9,6 +9,7 @@
  */
 
 import type { Agent } from '../simple';
+import { Logger } from '../../utils/logger';
 import type { Task, TaskOutput } from '../types';
 import { checkedTaskOutput, wholeJson } from './task-output';
 
@@ -113,16 +114,27 @@ export async function checkTaskOutput(task: Task, output: TaskOutput, judge: Gua
 }
 
 /**
- * Run the task's guardrail and apply a replacement it returned. A replacement
- * for a task that asked for structured output has to parse too.
+ * Run the task's guardrail and apply a replacement it returned: a text, a changed
+ * output, or any other value as JSON. A replacement for a task that asked for
+ * structured output has to parse too.
  */
 async function applyGuardrail(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
     const original = output.raw;
     const [ok, payload] = await task.runGuardrail(output, judge);
     if (!ok) return { output, rejection: String(payload) };
 
-    if (typeof payload === 'string') output.raw = payload;
     const accepted = typeof (payload as TaskOutput | undefined)?.raw === 'string' ? payload as TaskOutput : output;
+    if (typeof payload === 'string') output.raw = payload;
+    else if (accepted === output && payload !== output && payload !== undefined && payload !== null && payload !== true) {
+        let text: string | undefined;
+        try {
+            text = JSON.stringify(payload);
+        } catch {
+            return { output, rejection: 'The guardrail returned a value that cannot be written as JSON' };
+        }
+        if (text !== undefined) output.raw = text;
+        else void Logger.warnAlways(`Task '${task.name ?? task.description}': the guardrail returned a ${typeof payload}, which cannot be an answer.`);
+    }
     if (accepted === output && output.raw === original) return { output };
     if (task.outputJson === undefined && task.outputPydantic === undefined) return { output: accepted };
     const before = task.nonFatalErrors.length;

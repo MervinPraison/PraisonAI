@@ -258,3 +258,32 @@ test('a guardrail that cannot be judged because the budget is spent ends the run
   const warned = agent({ guardrails: [guardrail({ name: 'mild', check: spent, onFail: 'warn' })] });
   await expect(warned.start('hi')).resolves.toBe('ok');
 });
+
+describe('the price of a model', () => {
+  const warned = (spy: jest.SpyInstance) => spy.mock.calls.map(([text]) => String(text)).filter((text) => text.includes('no price is known'));
+  let warn: jest.SpyInstance;
+  beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+  afterEach(() => warn.mockRestore());
+
+  it.each(['gpt-5', 'gpt-5-2025-08-07', 'openai/gpt-5'])('counts %s at its own price', async (llm) => {
+    const a = agent({ llm, maxBudget: 1 });
+    await a.chat('one');
+    expect(a.costSummary.cost).toBeCloseTo(0.01125, 10);
+    expect(warned(warn)).toEqual([]);
+  });
+
+  it('warns once that a price is a guess, and only when there is a budget', async () => {
+    const a = agent({ name: 'x', llm: 'my-model', maxBudget: 1 });
+    for (let i = 0; i < 10; i++) await a.chat(`question ${i}`);
+    expect(warned(warn)).toEqual([expect.stringContaining("Agent 'x': no price is known for 'my-model', so maxBudget counts it at $1 / $2 per million tokens.")]);
+    await agent({ llm: 'my-model' }).chat('one');
+    expect(warned(warn)).toHaveLength(1);
+  });
+
+  it('counts nothing for a model on the own computer', async () => {
+    const a = agent({ llm: 'ollama/llama3.2', maxBudget: 0.0001 });
+    for (let i = 0; i < 3; i++) await a.chat(`question ${i}`);
+    expect(a.costSummary).toMatchObject({ cost: 0, llmCalls: 3, tokensIn: 3000 });
+    expect(warned(warn)).toEqual([]);
+  });
+});

@@ -11,7 +11,7 @@
  *   `start`/`chat` call, as in Python (`_total_cost` is never reset).
  * - Cost: provider-reported token usage priced as by `CostTracker`
  *   (`MODEL_PRICING`). A model with no pricing entry is priced at the
- *   `default` entry, so it still counts against the cap. A call whose
+ *   `default` entry, so it still counts against the cap, with one warning. A call whose
  *   provider reports no usage costs nothing.
  * - With `'stop'` a turn whose estimated cost would reach the cap is refused before
  *   its first request: the messages, and an answer of `maxTokens` (1024 when unset).
@@ -23,7 +23,7 @@
  *   critique, a summary or the verdict of a guardrail given as text.
  */
 import { BudgetExceededError } from '../../tools/registry/types';
-import { costOf, pricingOf } from '../../cli/features/model-prices';
+import { costOf, hasPrice, pricingOf } from '../../cli/features/model-prices';
 import { estimateTokensHeuristic } from '../../context/token-estimate';
 import { withPartialText } from '../../llm/answer-outcome';
 import { checkBeforeRetry } from '../../llm/retry';
@@ -145,6 +145,7 @@ export class AgentBudget {
   // Made by the first call and kept small: a program may hold thousands of agents.
   private models?: AgentUsageDetails['models'];
   private recent?: ModelCall[];
+  private guessed?: Set<string>;
 
   constructor(
     private readonly agentName: string,
@@ -213,6 +214,12 @@ export class AgentBudget {
     this.llmCalls++;
     const cost = priceOf(model, billedInput(model, input, usage), output);
     this.totalCost += cost;
+    if (this.capped && !this.guessed?.has(model) && !hasPrice(model)) {
+      (this.guessed ??= new Set()).add(model);
+      const { inputCostPer1k, outputCostPer1k } = pricingOf(model);
+      void Logger.warnAlways(`Agent '${this.agentName}': no price is known for '${model}', so maxBudget counts it at `
+        + `$${inputCostPer1k * 1000} / $${outputCostPer1k * 1000} per million tokens.`);
+    }
     usageListener?.(this, input, output, cost);
     watcher?.afterCall(model, input, output, cost);
     const total = ((this.models ??= {})[model] ??= { inputTokens: 0, outputTokens: 0, calls: 0 });
