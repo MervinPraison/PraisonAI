@@ -114,6 +114,7 @@ class AutoAgents(AgentManager):
         # Store all configuration parameters first
         self.instructions = instructions
         self.tools = tools or []
+        self._tools_given = tools is not None
         self.verbose = verbose  # Store verbose parameter
         self.max_agents = max_agents  # Store max_agents parameter
         self.allow_code_execution = allow_code_execution
@@ -569,7 +570,7 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 role=agent_config.role,
                 goal=agent_config.goal,
                 backstory=agent_config.backstory,
-                tools=agent_tools,  # Use assigned tools
+                tools=agent_tools if self._tools_given else None,
                 memory=self.memory,
                 model=self.llm,  # model= is canonical; llm= warns as deprecated
                 base_url=self.base_url,

@@ -149,9 +149,7 @@ async def test_empty_allowlist_allows_everyone():
 
 def test_explicit_empty_tools_prevents_smart_defaults():
     """Test that explicit tools: [] in YAML prevents smart defaults injection."""
-    # Create agent with tools: [] explicitly set
-    agent = Agent(name="test", instructions="Test")
-    agent._explicit_empty_tools = True  # This would be set by gateway for tools: []
+    agent = Agent(name="test", instructions="Test", tools=[])
     
     # Apply smart defaults - should NOT inject default tools due to explicit empty flag
     config = BotConfig(auto_approve_tools=True)
@@ -173,6 +171,23 @@ def test_omitted_tools_gets_smart_defaults():
     
     # Agent should now have default tools injected
     assert len(result.tools or []) > 0
+
+
+def test_empty_default_tools_adds_no_tool():
+    """default_tools: [] means the bot adds nothing."""
+    agent = Agent(name="test", instructions="Test")
+    result = apply_bot_smart_defaults(agent, BotConfig(default_tools=[]))
+    assert not result.tools
+
+
+@pytest.mark.parametrize("given, expected", [
+    ({"tools": []}, False), ({"tools": ["no_such_tool"]}, False), ({}, True),
+])
+def test_gateway_agent_gets_bot_tools_only_without_a_tools_key(given, expected):
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"instructions": "x", **given}})
+    agent = apply_bot_smart_defaults(gateway.get_agent("a"), BotConfig())
+    assert bool(agent.tools) is expected
 
 
 def test_string_auto_approve_tools_parsing():

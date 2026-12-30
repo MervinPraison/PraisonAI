@@ -515,10 +515,7 @@ class RouterAgent(Agent):
         base_stream = super()._start_stream_turn
 
         def routed_stream():
-            tools = kwargs.get("tools")
-            if isinstance(tools, list) and not tools:
-                tools = None  # Keep Agent streaming's default-tool fallback.
-            selected_model = self._route(prompt, tools)
+            selected_model = self._route(prompt, kwargs.get("tools"))
             with self._turn_model(selected_model):
                 return (yield from base_stream(prompt, **kwargs))
 

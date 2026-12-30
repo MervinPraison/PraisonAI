@@ -123,8 +123,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         logger.warning(f"Failed to setup workspace: {e}")
     
     # Add default tools if agent has none (unless explicitly set to empty)
-    # NOTE: Agent class always initializes tools=[], so we check for empty list
-    # Don't inject defaults if user explicitly specified tools: [] in YAML
+    # The agent notes when its tools were given as an empty list, which means no tools.
     current_tools = getattr(agent, 'tools', None) or []
     explicit_empty = getattr(agent, '_explicit_empty_tools', False)
     if not current_tools and not explicit_empty:
@@ -283,8 +282,8 @@ def _get_default_safe_tools(config: Optional[Any] = None, workspace=None) -> Lis
     
     # Allow config override, but filter out destructive tools for safety
     if config and hasattr(config, 'default_tools'):
-        config_tools = getattr(config, 'default_tools', None) or []
-        if config_tools:
+        config_tools = getattr(config, 'default_tools', None)
+        if config_tools is not None:  # An empty list means no default tools
             # Filter out known destructive tools unless explicitly allowed
             safe_config_tools = []
             # File tools are safe only when a workspace is actually configured.

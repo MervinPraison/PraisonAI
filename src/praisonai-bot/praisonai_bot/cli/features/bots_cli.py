@@ -1296,7 +1296,7 @@ class BotHandler:
         return Agent(
             name=config.get("name") or "assistant",
             instructions="You are a helpful assistant." if instructions is None else instructions,
-            tools=all_tools or None,
+            tools=all_tools if all_tools or config.get("tools") is not None else None,
             **agent_kwargs,
         )
 

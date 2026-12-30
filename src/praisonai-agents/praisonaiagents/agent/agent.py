@@ -1855,6 +1855,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self.tools = resolve_agent_tools(
             tools, toolsets, self.llm, getattr(self, 'display_name', 'unknown'),
             self._resolve_tool_names, self._resolve_tools_list)
+        # tools=[] means no tools: defaults are for a list that was not given.
+        self._explicit_empty_tools = isinstance(tools, (list, tuple)) and not self.tools
 
         # Inject default tools for autonomy mode (after self.tools is initialized)
         # ONLY inject if caller didn't provide tools - avoid duplicates with CLI/wrapper tools
@@ -1863,7 +1865,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             if config.default_tools is not None:
                 # User provided custom default tools via AutonomyConfig
                 self.tools.extend(config.default_tools)
-            elif not self.tools:
+            elif not self.tools and not self._explicit_empty_tools:
                 # Only inject AUTONOMY_PROFILE if no tools were provided by caller
                 # This prevents duplicates when CLI/wrapper already provides tools
                 try:
@@ -2688,7 +2690,7 @@ Your Role: {self.role}
                     for t in self.tools
                     if not getattr(t, "_praison_sandbox_tool", False)
                 ]
-                if self.tools else None
+                if self.tools else ([] if self._explicit_empty_tools else None)
             ),
             
             # Skip handoffs entirely - they shouldn't be shared across channels
