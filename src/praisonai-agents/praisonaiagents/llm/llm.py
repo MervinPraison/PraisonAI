@@ -4542,7 +4542,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
-                                    display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                    display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
@@ -5302,7 +5302,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                if tool_result:
+                                if tool_result is not None:
                                     display_message += f"Function returned: {tool_result}"
                                     logger.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
                                 else:
@@ -7041,7 +7041,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
@@ -7397,7 +7397,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if verbose:
                             display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                            if tool_result:
+                            if tool_result is not None:
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
