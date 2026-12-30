@@ -40,7 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     Any,
@@ -519,7 +519,7 @@ class ScheduledAgentExecutor:
             return not bound
         try:
             probe = self._session_activity
-            delivery = getattr(job, "delivery", None)
+            delivery = self._concrete(getattr(job, "delivery", None), job)
             if not bound and self._delivery_activity and getattr(delivery, "session_id", None):
                 probe = self._delivery_activity(delivery)
             return is_session_idle(job, probe)
@@ -811,7 +811,7 @@ class ScheduledAgentExecutor:
         # Deliver to channel bot if delivery target exists
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = getattr(job, "delivery", None)
+        delivery = self._concrete(getattr(job, "delivery", None), job)
         if silent:
             logger.info(
                 "Job '%s' has nothing to say; delivery suppressed", job.id,
@@ -826,8 +826,7 @@ class ScheduledAgentExecutor:
                     )
                 else:
                     delivery_error = (
-                        f"delivery to {delivery.channel}:{delivery.channel_id} "
-                        "did not complete"
+                        f"delivery to {delivery.preview()} did not complete"
                     )
                     logger.warning(
                         "Delivery did not complete for job '%s' to %s:%s",
@@ -1041,7 +1040,7 @@ class ScheduledAgentExecutor:
 
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = getattr(job, "delivery", None)
+        delivery = self._concrete(getattr(job, "delivery", None), job)
         if succeeded and text and not silent and delivery and self._can_deliver(delivery):
             try:
                 delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
@@ -1052,8 +1051,7 @@ class ScheduledAgentExecutor:
                     )
                 else:
                     delivery_error = (
-                        f"delivery to {delivery.channel}:{delivery.channel_id} "
-                        "did not complete"
+                        f"delivery to {delivery.preview()} did not complete"
                     )
                     logger.warning(
                         "Delivery did not complete for backend job '%s'", job.id,
@@ -1146,7 +1144,7 @@ class ScheduledAgentExecutor:
         # Deliver verbatim through the existing DeliveryTarget path, unchanged.
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = getattr(job, "delivery", None)
+        delivery = self._concrete(getattr(job, "delivery", None), job)
         if text and delivery and self._can_deliver(delivery):
             try:
                 delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
@@ -1157,8 +1155,7 @@ class ScheduledAgentExecutor:
                     )
                 else:
                     delivery_error = (
-                        f"delivery to {delivery.channel}:{delivery.channel_id} "
-                        "did not complete"
+                        f"delivery to {delivery.preview()} did not complete"
                     )
                     logger.warning(
                         "Delivery did not complete for command job '%s'", job.id,
@@ -1660,8 +1657,7 @@ class ScheduledAgentExecutor:
                 logger.info("Delivered hold notice for job '%s'", job.id)
             else:
                 result.delivery_error = (
-                    f"hold-notice delivery to {delivery.channel}:"
-                    f"{delivery.channel_id} did not complete"
+                    f"hold-notice delivery to {delivery.preview()} did not complete"
                 )
                 logger.warning(
                     "Hold-notice delivery did not complete for job '%s'; "
@@ -1772,7 +1768,33 @@ class ScheduledAgentExecutor:
             logger.warning("Failed to write run audit for job '%s': %s", job.id, e)
 
     @staticmethod
-    def _ops_target(job: "ScheduleJob") -> Optional["DeliveryTarget"]:
+    def _concrete(
+        delivery: Optional["DeliveryTarget"], job: "ScheduleJob",
+    ) -> Optional["DeliveryTarget"]:
+        """A copy of ``delivery`` with the chat that its ``deliver`` token names.
+
+        ``origin`` becomes the job's origin and ``telegram:123`` its parts. ``all``,
+        a platform alone and an alias depend on who sends, so they stay as they are.
+        """
+        token = str(getattr(delivery, "deliver", "") or "").strip()
+        if not token or getattr(delivery, "channel", ""):
+            return delivery
+        if token.lower() == "origin":
+            named = getattr(job, "origin", None)
+        else:
+            from praisonaiagents.scheduler.models import DeliveryTarget
+
+            named = DeliveryTarget.parse(token)
+        if named is None or not named.channel:
+            return delivery
+        return replace(
+            delivery, channel=named.channel, channel_id=named.channel_id,
+            thread_id=delivery.thread_id or named.thread_id,
+            account=delivery.account or named.account,
+        )
+
+    @classmethod
+    def _ops_target(cls, job: "ScheduleJob") -> Optional["DeliveryTarget"]:
         """Target for operational notices (failure / recovery / hold).
 
         An explicit ``failure_delivery`` wins; a ``"none"`` target suppresses
@@ -1781,13 +1803,13 @@ class ScheduledAgentExecutor:
         """
         target = getattr(job, "failure_delivery", None)
         if target is None:
-            return getattr(job, "delivery", None)
+            return cls._concrete(getattr(job, "delivery", None), job)
         token = (target.deliver or target.channel or "").strip().lower()
         if token == "none":
             return None
         if token == "origin":
-            return getattr(job, "origin", None) or getattr(job, "delivery", None)
-        return target
+            return getattr(job, "origin", None) or cls._concrete(getattr(job, "delivery", None), job)
+        return cls._concrete(target, job)
 
     def _can_deliver(self, delivery: "DeliveryTarget") -> bool:
         """Whether a configured ``delivery`` target should be dispatched.
@@ -1840,7 +1862,7 @@ class ScheduledAgentExecutor:
         if job is not None:
             from ._handoff import hand_over, handed_over_before, run_key
 
-            if await handed_over_before(job):
+            if await handed_over_before(job, delivery):
                 return True
         if self._deliver is not None:
             kwargs = {}
@@ -1860,9 +1882,20 @@ class ScheduledAgentExecutor:
             if inspect.isawaitable(result):
                 result = await result
             return result is not False
-        from ._standalone_sender import can_send_directly, resolve_standalone_sender
+        from ._standalone_sender import can_send_directly, home_targets, resolve_standalone_sender
 
         channel = getattr(delivery, "channel", "")
+        if not channel and str(getattr(delivery, "deliver", "")).strip().lower() == "all":
+            sent, errors = False, []
+            for home in home_targets(delivery):
+                try:
+                    sent = await self._dispatch_delivery(home, text, authored_by, job=job) or sent
+                except Exception as e:
+                    errors.append(f"{home.channel}: {e}")
+                    logger.warning("Delivery to %s failed: %s", home.channel, e)
+            if not sent:
+                raise RuntimeError("; ".join(errors) or "deliver='all' found no home channel")
+            return True
         account = getattr(delivery, "account", None)
         if (job is not None and not can_send_directly(channel, account=account)
                 and await hand_over(delivery, text, job, authored_by)):
@@ -2131,8 +2164,7 @@ class ScheduledAgentExecutor:
                 logger.info("Delivered failure summary for job '%s'", job.id)
             else:
                 result.delivery_error = (
-                    f"failure-summary delivery to {delivery.channel}:"
-                    f"{delivery.channel_id} did not complete"
+                    f"failure-summary delivery to {delivery.preview()} did not complete"
                 )
                 logger.warning(
                     "Failure-summary delivery did not complete for job '%s'; "
