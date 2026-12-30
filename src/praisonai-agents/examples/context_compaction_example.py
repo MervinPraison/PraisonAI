@@ -113,7 +113,7 @@ def example_yaml_config():
 # agent_config.yaml
 name: "helpful_agent"
 instructions: "You are a helpful assistant."
-llm: "gpt-4o-mini"
+llm: "gpt-6-luna"
 execution:
   context_compaction:
     trigger_at: 0.85
@@ -145,7 +145,7 @@ execution:
     agent = Agent(
         name="helpful_agent",
         instructions="You are a helpful assistant.",
-        llm="gpt-4o-mini",
+        llm="gpt-6-luna",
         execution=ExecutionConfig(context_compaction=policy)
     )
     

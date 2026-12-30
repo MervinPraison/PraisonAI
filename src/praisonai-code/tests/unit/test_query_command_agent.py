@@ -162,12 +162,12 @@ def test_query_command_reads_scope_from_config_and_flag_wins(monkeypatch, tmp_pa
     assert captured["query_kwargs"] == {"user_id": "cli-user", "agent_id": "yaml-agent"}
 
 
-def test_query_command_without_scope_passes_none(monkeypatch):
-    # No scope is invented: an unscoped call stays unscoped.
+def test_query_command_without_scope_uses_the_default_user(monkeypatch):
+    # The stores refuse a call without a scope, and `index` uses the same user.
     captured = _install_stub_praisonaiagents(monkeypatch)
     result = runner.invoke(_load_app(), ["query", "Q?", "-c", "fixture"])
     assert result.exit_code == 0, result.output
-    assert captured["query_kwargs"] == {}
+    assert captured["query_kwargs"] == {"user_id": "default_user", "agent_id": None}
 
 
 def test_index_and_search_pass_scope(monkeypatch, tmp_path):
@@ -188,7 +188,7 @@ def test_index_and_search_pass_scope(monkeypatch, tmp_path):
 def test_resolve_scope_ignores_non_dict_config():
     from praisonai_code.cli.commands.retrieval import resolve_scope
 
-    assert resolve_scope(None, user_id=None) == {}
+    assert resolve_scope(None, user_id=None) == {"user_id": "default_user"}
     assert resolve_scope(["x"], agent_id="a") == {"agent_id": "a"}
 
 

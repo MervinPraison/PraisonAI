@@ -51,7 +51,7 @@ class AutoRagConfig:
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
     
-    max_context_tokens: int = 4000
+    max_context_tokens: Optional[int] = 4000  # None: no limit
     
     auto_keywords: Set[str] = field(default_factory=lambda: {
         "what", "how", "why", "when", "where", "who", "which",
@@ -143,7 +143,7 @@ class AutoRagAgent:
         top_k: Optional[int] = None,
         hybrid: Optional[bool] = None,
         rerank: Optional[bool] = None,
-        citations: bool = True,
+        citations: Optional[bool] = None,
     ):
         """
         Initialize AutoRagAgent.
@@ -162,21 +162,17 @@ class AutoRagAgent:
         self._rag = rag
         self._agents_own_rag = rag is None
         
-        # Build config from kwargs or use provided
-        if config is not None:
-            self.config = config
-        else:
-            config_kwargs = {}
-            if retrieval_policy is not None:
-                config_kwargs["retrieval_policy"] = RetrievalPolicy(retrieval_policy)
-            if top_k is not None:
-                config_kwargs["top_k"] = top_k
-            if hybrid is not None:
-                config_kwargs["hybrid"] = hybrid
-            if rerank is not None:
-                config_kwargs["rerank"] = rerank
-            config_kwargs["include_citations"] = citations
-            self.config = AutoRagConfig(**config_kwargs)
+        # An explicit shorthand wins over the same setting of ``config``
+        shorthands = {
+            "retrieval_policy": None if retrieval_policy is None else RetrievalPolicy(retrieval_policy),
+            "top_k": top_k,
+            "hybrid": hybrid,
+            "rerank": rerank,
+            "include_citations": citations,
+        }
+        self.config = replace(
+            config or AutoRagConfig(), **{k: v for k, v in shorthands.items() if v is not None}
+        )
         
         # Lazy RAG initialization flag
         self._rag_initialized = False
@@ -424,7 +420,7 @@ class AutoRagAgent:
                 response = self.agent.chat_with_context(
                     message=message,
                     context=context_pack,
-                    citations_mode=self.config.citations_mode,
+                    citations_mode=self.config.citations_mode if self.config.include_citations else "none",
                     **kwargs,
                 )
             else:

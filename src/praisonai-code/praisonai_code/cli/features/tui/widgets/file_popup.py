@@ -46,7 +46,7 @@ class FileInfo:
 if TEXTUAL_AVAILABLE:
     # Import FileSearchService from at_mentions
     try:
-        from ..at_mentions import FileSearchService, detect_at_mention
+        from ...at_mentions import FileSearchService, detect_at_mention
         FILE_SEARCH_AVAILABLE = True
     except ImportError:
         FILE_SEARCH_AVAILABLE = False

@@ -122,22 +122,25 @@ FALLBACK_MODELS = [
         supports_vision=True,
     ),
     
-    # Groq
+    # Groq. The ids keep the "groq/" prefix, as LiteLLM's do: Groq's own names
+    # hold a slash, and without the prefix "openai/" would be read as the provider.
     ModelInfo(
-        id="llama-3.3-70b-versatile",
+        id="groq/openai/gpt-oss-120b",
         provider="groq",
-        description="Latest Llama model, very fast",
-        max_context=128000,
-        max_output=32768,
+        description="Open-weight reasoning model, very fast",
+        max_context=131072,
+        max_output=65536,
         supports_tools=True,
+        supports_reasoning=True,
     ),
     ModelInfo(
-        id="mixtral-8x7b-32768",
+        id="groq/openai/gpt-oss-20b",
         provider="groq",
-        description="Fast MoE model",
-        max_context=32768,
-        max_output=32768,
+        description="Smaller open-weight reasoning model, fast and cheap",
+        max_context=131072,
+        max_output=65536,
         supports_tools=True,
+        supports_reasoning=True,
     ),
     
     # Ollama (local)
@@ -202,16 +205,16 @@ PROVIDER_ENV_CATALOGUE: Dict[str, tuple] = {
     "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-sonnet-5-5",          "anthropic/"),
     "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-3.8-flash",              "gemini/"),
     "google":     (("GOOGLE_API_KEY",),               "google/gemini-3.8-flash",              "google/"),
-    "groq":       (("GROQ_API_KEY",),                 "groq/llama-3.3-70b-versatile",         "groq/"),
-    "cohere":     (("COHERE_API_KEY",),               "cohere/command-r",                     "cohere/"),
+    "groq":       (("GROQ_API_KEY",),                 "groq/openai/gpt-oss-120b",             "groq/"),
+    "cohere":     (("COHERE_API_KEY",),               "cohere/command-a-03-2025",             "cohere/"),
     "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-6-luna",         "openrouter/"),
     "ollama":     (("OLLAMA_HOST",),                  "ollama/llama3.2",                      "ollama/"),
     "mistral":    (("MISTRAL_API_KEY",),              "mistral/mistral-large-latest",         "mistral/"),
-    "deepseek":   (("DEEPSEEK_API_KEY",),             "deepseek/deepseek-chat",               "deepseek/"),
-    "xai":        (("XAI_API_KEY",),                  "xai/grok-2-latest",                    "xai/"),
-    "together":   (("TOGETHER_API_KEY", "TOGETHERAI_API_KEY"), "together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", "together_ai/"),
+    "deepseek":   (("DEEPSEEK_API_KEY",),             "deepseek/deepseek-flash",              "deepseek/"),
+    "xai":        (("XAI_API_KEY",),                  "xai/grok-4.7",                         "xai/"),
+    "together":   (("TOGETHER_API_KEY", "TOGETHERAI_API_KEY"), "together_ai/deepseek-ai/DeepSeek-V4.1-Flash", "together_ai/"),
     "perplexity": (("PERPLEXITYAI_API_KEY",),         "perplexity/sonar",                     "perplexity/"),
-    "fireworks":  (("FIREWORKS_API_KEY", "FIREWORKS_AI_API_KEY"), "fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct", "fireworks_ai/"),
+    "fireworks":  (("FIREWORKS_API_KEY", "FIREWORKS_AI_API_KEY"), "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash", "fireworks_ai/"),
 }
 
 
@@ -738,7 +741,7 @@ class ModelCatalogue:
             if model.id.lower() == model_id_lower:
                 return model.to_dict()
         
-        # Try provider-qualified IDs (e.g. "groq/llama-3.3-70b-versatile")
+        # Try provider-qualified IDs (e.g. "openai/gpt-6-luna")
         # against bare IDs stored in the fallback catalogue.
         if "/" in model_id_lower:
             requested_provider, requested_bare = model_id_lower.split("/", 1)

@@ -85,7 +85,8 @@ except Exception:  # pragma: no cover
 
 # The flags of the framework's own error dicts. Any other key is external text.
 _ERROR_FLAGS = frozenset({
-    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "loop_blocked", "mcp_error",
+    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "interrupted", "loop_blocked",
+    "mcp_error",
     "permission_denied", "policy_denied", "timeout", "tool_pool_exhausted",
     "_praison_raised", "_praison_retryable",
 })

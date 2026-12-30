@@ -44,7 +44,7 @@ def fake_knowledge(monkeypatch):
             def __init__(self, config=None, verbose=False):
                 seen["config"] = config
 
-            def add(self, source):
+            def add(self, source, **scope):
                 return {"results": list(results)}
         return _K
 
