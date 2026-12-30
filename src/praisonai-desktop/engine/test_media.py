@@ -223,6 +223,23 @@ class MediaSupervisorTests(unittest.TestCase):
         self.assertIn("replicate/minimax/video-01", ids)
         self.assertGreater(len(ids), 1)
 
+    def test_retired_video_ids_return_guidance_before_generation(self):
+        examples = (
+            ("openai/sora-2", "Choose an available video model"),
+            ("openai/sora-2-pro", "Choose an available video model"),
+            ("gemini/veo-3.1-generate-preview", "vertex_ai/veo-3.1-generate-001"),
+            ("gemini/veo-3.1-fast-generate-preview", "vertex_ai/veo-3.1-fast-generate-001"),
+            ("gemini/veo-3.1-lite-generate-preview", "Veo 3.1 on Vertex AI"),
+        )
+        with patch.object(self.sup, "_generate_video_sdk") as generate:
+            for model, guidance in examples:
+                with self.subTest(model=model):
+                    with self.assertRaisesRegex(ValueError, "has been retired") as error:
+                        self.sup.generate_video("a cat", model=f" {model} ", settings={})
+                    self.assertIn(model, str(error.exception))
+                    self.assertIn(guidance, str(error.exception))
+        generate.assert_not_called()
+
     def test_generate_video_rejects_unknown_model(self):
         with self.assertRaises(ValueError):
             self.sup.generate_video("a cat", settings={}, model="replicate/bogus/model")

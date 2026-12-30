@@ -82,6 +82,22 @@ VIDEO_MODELS = [
 ]
 
 
+_RETIRED_VIDEO_MODELS = {
+    "openai/sora-2": "Choose an available video model.",
+    "openai/sora-2-pro": "Choose an available video model.",
+    "gemini/veo-3.1-generate-preview": "Configure Vertex AI and select vertex_ai/veo-3.1-generate-001.",
+    "gemini/veo-3.1-fast-generate-preview": "Configure Vertex AI and select vertex_ai/veo-3.1-fast-generate-001.",
+    "gemini/veo-3.1-lite-generate-preview": "Choose an available video model, such as Veo 3.1 on Vertex AI.",
+}
+
+
+def check_video_model_retirement(model: str) -> None:
+    """Explain how to replace a retired ID without submitting a different model."""
+    guidance = _RETIRED_VIDEO_MODELS.get(model)
+    if guidance is not None:
+        raise ValueError(f"Video model {model!r} has been retired. {guidance}")
+
+
 class MediaSupervisor:
     """Generate images and optional video from settings/env keys."""
 
@@ -421,6 +437,7 @@ class MediaSupervisor:
         if not prompt:
             raise ValueError("prompt is required")
         model = (model or "replicate/minimax/video-01").strip()
+        check_video_model_retirement(model)
         known = {m["id"] for m in VIDEO_MODELS}
         if model not in known:
             raise ValueError(

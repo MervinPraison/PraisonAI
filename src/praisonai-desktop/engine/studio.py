@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from media import vertex_sign_in
+from media import check_video_model_retirement, vertex_sign_in
 
 DEFAULT_MODELS = [
     {
@@ -410,6 +410,8 @@ class StudioManager:
             raise ValueError("model and prompt are required")
         n_variants = max(1, min(int(n_variants), 4))
         self._load_project(project_id)  # validate exists
+        if kind == "video":
+            check_video_model_retirement(model.strip())
         # Read here: a job can wait for a slot while the settings change.
         sign_in = vertex_sign_in() if model.strip().startswith("vertex_ai/") else {}
 

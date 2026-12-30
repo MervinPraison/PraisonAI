@@ -40,6 +40,40 @@ class BuildImageKwargsTests(unittest.TestCase):
         self.assertEqual(kw["quality"], "hd")
 
 
+class VideoModelCompatibilityTests(unittest.TestCase):
+    def test_studio_rejects_retired_model_ids_before_queuing(self):
+        models = (
+            "openai/sora-2",
+            "openai/sora-2-pro",
+            "gemini/veo-3.1-generate-preview",
+            "gemini/veo-3.1-fast-generate-preview",
+            "gemini/veo-3.1-lite-generate-preview",
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("studio.threading.Thread") as thread:
+            manager = studio.StudioManager(Path(tmp))
+            project_id = manager.create_project("Clips")["id"]
+            for model in models:
+                with self.subTest(model=model), self.assertRaisesRegex(ValueError, "has been retired"):
+                    manager.start_generate(project_id, kind="video", model=f" {model} ", prompt="a cat")
+            thread.assert_not_called()
+
+    def test_studio_preserves_supported_video_models(self):
+        models = ("azure/sora-2", "vertex_ai/veo-3.1-generate-001", "runwayml/gen4_turbo")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("studio.threading.Thread") as thread,
+            mock.patch("studio.vertex_sign_in", return_value={}) as sign_in,
+        ):
+            manager = studio.StudioManager(Path(tmp))
+            project_id = manager.create_project("Clips")["id"]
+            for model in models:
+                with self.subTest(model=model):
+                    job, = manager.start_generate(project_id, kind="video", model=model, prompt="a cat")
+                    self.assertEqual(job.model, model)
+            self.assertEqual(thread.call_count, len(models))
+            sign_in.assert_called_once_with()
+
+
 class VertexSetupTests(unittest.TestCase):
     def test_vertex_job_keeps_the_sign_in_it_was_asked_for_with(self):
         """Read from ~/.praisonai/.env at the request, also when it waits for a slot."""
