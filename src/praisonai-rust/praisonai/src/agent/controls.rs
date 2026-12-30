@@ -286,14 +286,15 @@ impl Controls {
             let changed: Vec<Message> = serde_json::from_value(changed).map_err(|error| {
                 Error::agent(format!("a hook made the messages unusable: {error}"))
             })?;
-            // Hooks may add messages, or change the text of this one.
+            // Hooks may add messages at the end, leave out old ones, or change the
+            // text of this one.
             let question = &messages[messages.len() - turn];
             let found = changed
                 .iter()
                 .rposition(|m| m.role == question.role && m.content == question.content);
             turn = match found {
                 Some(index) => changed.len() - index,
-                None => (turn + changed.len()).saturating_sub(messages.len()),
+                None => turn + changed.len().saturating_sub(messages.len()),
             };
             messages = Cow::Owned(changed);
         }

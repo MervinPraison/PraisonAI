@@ -686,12 +686,17 @@ async fn a_late_answer_about_the_revision_counts() {
         });
         session::Session::agree(server, Duration::from_secs(600))
     };
-    let (refused, ignored, never) = tokio::join!(
-        connect(true, true),
-        connect(false, true),
-        connect(true, false)
-    );
+    let all = async {
+        tokio::join!(
+            connect(true, true),
+            connect(false, true),
+            connect(true, false)
+        )
+    };
     // Long before the request would time out.
+    let (refused, ignored, never) = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .unwrap();
     let error = never.err().unwrap().to_string();
     assert!(error.contains("refused"), "{error}");
     for session in [refused.unwrap(), ignored.unwrap()] {
