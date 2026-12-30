@@ -93,6 +93,8 @@ def test_no_agent_runs_without_a_rule_that_cannot_be_read(source):
     ({"rules": {"bash:*": "Deny", "read:*": {"action": "allow"}}}, {"bash:*": "deny", "read:*": {"action": "allow"}}),
     ({"rules": [{"pattern": "bash:*", "action": "allow", "enabled": False}]}, {}),
     ({"bash:*": "deny", "rules": [{"pattern": "bash:*", "action": "ask"}]}, {"bash:*": "deny"}),
+    ({"read:*": "allow", "rules": {"read:*.env": "deny"}}, {"read:*.env": "deny", "read:*": "allow"}),
+    ({"rules": {"bash:*": "deny"}, "bash:*": "allow"}, {"bash:*": "deny"}),
     ({"allow": "deny"}, {"allow": "deny"}),  # a rule for a tool of that name
 ])
 def test_each_form_is_read(rules, expected):

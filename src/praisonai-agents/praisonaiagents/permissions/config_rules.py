@@ -29,7 +29,7 @@ def read_permission_rules(value: Any) -> Dict[str, Any]:
     - ``{"allow": ["read:*"], "deny": ["bash:rm *"], "ask": "bash:*"}``, in which the order does not
       count: a narrower pattern goes before a broader one, else the stricter action first
     - ``{"default": "ask", "rules": [{"pattern": "bash:git *", "action": "allow"}]}``, where ``rules``
-      may also map patterns to actions
+      may also map patterns to actions. It goes before the plain patterns next to it
 
     Raises:
         PermissionRulesError: for anything else, an unknown action above all
@@ -45,7 +45,7 @@ def read_permission_rules(value: Any) -> Dict[str, Any]:
     rules: Dict[str, Any] = {}
     lists: Dict[str, List[str]] = {}
     default = None
-    for pattern, rule in value.items():
+    for pattern, rule in sorted(value.items(), key=lambda item: item[0] != "rules"):
         if pattern == "default":
             default = None if rule is None else _checked(pattern, rule)
         elif pattern == "rules" and (rule is None or isinstance(rule, list) or _is_block(rule)):
@@ -56,7 +56,9 @@ def read_permission_rules(value: Any) -> Dict[str, Any]:
         elif pattern in ACTIONS and not ("action" in rule if isinstance(rule, dict) else _action(rule) in ACTIONS):
             lists[pattern] = _patterns(pattern, rule)
         else:
-            rules[pattern] = _checked(pattern, rule)
+            listed = _checked(pattern, rule)
+            if pattern not in rules or _stricter(listed, rules[pattern]):
+                rules[pattern] = listed
     for action in reversed(ACTIONS):
         for pattern in lists.get(action, ()):
             rules = _placed(rules, pattern, action)
