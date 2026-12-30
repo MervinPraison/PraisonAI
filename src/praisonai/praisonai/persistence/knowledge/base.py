@@ -49,6 +49,16 @@ def validate_dimension(dimension: int, *, name: str = "dimension", max_dim: int 
     return dimension
 
 
+def refuse_filters(filters: Optional[Dict[str, Any]], store: str, action: str) -> None:
+    """Raise when ``filters`` is given to a store that cannot apply it to ``action``."""
+    if filters:
+        raise NotImplementedError(
+            f"The {store} store cannot apply filters to a {action}. Leave filters out, keep "
+            f"separate data in separate collections, or use a store that filters, "
+            f"such as Chroma, Qdrant or LanceDB."
+        )
+
+
 @dataclass
 class KnowledgeDocument:
     """A document with vector embedding for semantic search."""

@@ -9,7 +9,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +188,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
+        refuse_filters(filters, "Redis", "search")
         import numpy as np
         
         index_name = self._index_name(collection)
@@ -268,6 +269,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "Redis", "delete")
         if ids:
             pipe = self._client.pipeline()
             for doc_id in ids:
