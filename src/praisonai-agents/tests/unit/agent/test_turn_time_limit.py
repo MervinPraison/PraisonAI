@@ -279,6 +279,27 @@ def test_nested_agent_gets_the_outer_limit(server):
     assert turn_limit.run_deadline.get() is None
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_timeout_notice_is_not_an_answer_in_a_saved_session(server, tmp_path, mode):
+    from praisonaiagents import MemoryConfig
+    from praisonaiagents.session import DefaultSessionStore
+
+    agent = make(server, "litellm", memory=MemoryConfig(session_id="cut", history=True))
+    agent._session_store = DefaultSessionStore(str(tmp_path / "turns"))
+    agent.max_execution_time = LIMIT
+    server.mode = "silent"
+    out, _ = run(agent, mode)
+    assert out == "Task interrupted: timeout"
+    assert agent.chat_history == []
+    assert agent._session_store.get_chat_history("cut") == []
+
+    server.release.set()
+    server.mode = "ok"
+    agent.max_execution_time = None
+    assert agent.chat("again") == "late"
+    assert "User: go" not in server.bodies[-1]
+
+
 def test_cancelled_task_leaves_no_unanswered_message(server):
     agent = make(server, "native")
     server.mode = "silent"

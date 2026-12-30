@@ -7,7 +7,7 @@
  * sending, chunking and retries come from {@link BasePlatformAdapter}.
  */
 import { AgentSessions, type ChatAgent } from '../os/agent-sessions';
-import { isSdkAgent } from '../agent/fork';
+import { isSdkAgent, isSdkTeam } from '../agent/fork';
 import type { Agent } from '../agent/simple';
 import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
@@ -663,8 +663,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
         turn.signal.throwIfAborted();
         // Checked for each answer, because an agent can get tools at any time.
         requireToolApproval(this.config, Boolean(approvals), own);
-        // A team's second argument is a settings object, so only an Agent gets the signal.
-        const chat = async () => (isSdkAgent(own) ? own.chat(message.text, undefined, turn.signal) : (own as BotAgent).chat(message.text));
+        // Another kind of agent may take something else as its second argument.
+        const chat = async () => (isSdkAgent(own) || isSdkTeam(own) ? own.chat(message.text, { signal: turn.signal }) : (own as BotAgent).chat(message.text));
         return approvals ? approvals.during(message, this.config.autoApproveTools !== true, chat, turn.signal) : chat();
       });
     } catch (error) {

@@ -11,7 +11,7 @@
         "missing": 0,
         "params": 42,
         "ts_only": 19,
-        "ts_total": 68,
+        "ts_total": 65,
         "waived": 7
       },
       "params": [
@@ -691,39 +691,9 @@
               "required": false,
               "type_class": "object",
               "type_text": "BudgetExceededAction"
-            },
-            {
-              "canonical": "outputContinuation",
-              "default": true,
-              "default_kind": "literal",
-              "kind": "property",
-              "name": "outputContinuation",
-              "required": false,
-              "type_class": "union",
-              "type_text": "boolean | number"
-            },
-            {
-              "canonical": "durable",
-              "default": false,
-              "default_kind": "literal",
-              "kind": "property",
-              "name": "durable",
-              "required": false,
-              "type_class": "boolean",
-              "type_text": "boolean"
-            },
-            {
-              "canonical": "journalPath",
-              "default": null,
-              "default_kind": null,
-              "kind": "property",
-              "name": "journalPath",
-              "required": false,
-              "type_class": "string",
-              "type_text": "string"
             }
           ],
-          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded, outputContinuation, durable, journalPath",
+          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded",
           "type_class": "union",
           "type_text": "Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]",
           "waived": null,
@@ -1218,7 +1188,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:681",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:683",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1415,7 +1385,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:699",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:682",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1431,8 +1401,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 5,
-        "ts_total": 22,
+        "ts_only": 4,
+        "ts_total": 21,
         "waived": 0
       },
       "params": [
@@ -1882,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5688",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5747",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1917,16 +1887,6 @@
           "type_text": "boolean | OutputName | (string & {})"
         },
         {
-          "canonical": "resumeRunId",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "resumeRunId",
-          "required": false,
-          "type_class": "string",
-          "type_text": "string"
-        },
-        {
           "canonical": "returnOutcome",
           "default": null,
           "default_kind": null,
@@ -1939,7 +1899,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2768",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2684",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1958,8 +1918,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 23,
-        "ts_total": 24,
+        "ts_only": 22,
+        "ts_total": 23,
         "waived": 0
       },
       "params": [
@@ -1991,7 +1951,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1227",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1268",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2196,16 +2156,6 @@
           "type_text": "string"
         },
         {
-          "canonical": "resumeRunId",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "resumeRunId",
-          "required": false,
-          "type_class": "string",
-          "type_text": "string"
-        },
-        {
           "canonical": "config",
           "default": null,
           "default_kind": null,
@@ -2228,7 +2178,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1817",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1779",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2924,8 +2874,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:482",
-        "location": "src/praisonai-ts/src/agent/team.ts:123",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:477",
+        "location": "src/praisonai-ts/src/agent/team.ts:121",
         "options_parameters": [
           "configOrAgents"
         ]
@@ -3072,7 +3022,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1548",
+        "location": "src/praisonai-ts/src/agent/team.ts:1542",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -4904,7 +4854,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:958",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:980",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -7681,7 +7631,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:262",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:257",
         "location": "src/praisonai-ts/src/tools/decorator.ts:63",
         "options_parameters": [
           "config"
@@ -7698,8 +7648,8 @@
     "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 105,
-    "ts_total": 341,
+    "ts_only": 103,
+    "ts_total": 336,
     "waived": 30
   },
   "waivers": [

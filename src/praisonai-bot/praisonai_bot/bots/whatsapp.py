@@ -587,6 +587,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         response = await self._session_mgr.chat(
                             self._agent, sender_jid, self._with_quote(bot_message, content),
                             chat_id=chat_jid,
+                            chat_type=channel.channel_type,
                             user_name=sender_name or "",
                             message_id=msg_id,
                             account=getattr(self.config, "account", "default"),
@@ -1008,6 +1009,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 response = await self._session_mgr.chat(
                     self._agent, sender_id, prompt,
                     chat_id=sender_id,
+                    chat_type="dm",
                     user_name=sender.display_name or "",
                     message_id=msg_id,
                     account=getattr(self.config, "account", "default"),
@@ -1494,10 +1496,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if self._mode == "web":
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
+            from contextlib import nullcontext
+
             import aiohttp
             url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
-            async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            session = self._http_session
+            timeout = aiohttp.ClientTimeout(total=10)
+            # Preflight creates an adapter without starting its webhook server.
+            # Health checks on a running adapter must keep its session open.
+            client = nullcontext(session) if session is not None else aiohttp.ClientSession()
+            async with client as http:
+                async with http.get(url, headers=headers, timeout=timeout) as resp:
                     elapsed = (time.time() - started) * 1000
                     if resp.status == 200:
                         data = await resp.json()
@@ -1506,9 +1516,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             bot_username=data.get("display_phone_number", self._phone_number_id),
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
-                    else:
-                        text = await resp.text()
-                        return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
+                    text = await resp.text()
+                    if resp.status == 403 and re.search(r'"code"\s*:\s*(10|2\d\d)\b', text):
+                        # Meta's codes for a missing permission. Sending needs only
+                        # whatsapp_business_messaging; reading the number needs more.
+                        return ProbeResult(
+                            ok=True, platform="whatsapp", elapsed_ms=elapsed,
+                            details={"phone_number_id": self._phone_number_id, "warnings": [
+                                "The token may not read the phone number (whatsapp_business_management), "
+                                "so the check could not confirm it"]},
+                        )
+                    return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
 
