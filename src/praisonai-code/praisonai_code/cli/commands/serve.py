@@ -266,6 +266,13 @@ def serve_mcp(
     # never be treated as "not stdio, therefore SSE".
     _validate_mcp_transport(transport, output)
 
+    def say(text: str) -> None:
+        # Over stdio, stdout carries JSON-RPC only.
+        if transport == "stdio":
+            typer.echo(text, err=True)
+        else:
+            output.print(text)
+
     if name:
         # Run configured server
         try:
@@ -287,9 +294,9 @@ def serve_mcp(
             if server.env:
                 env.update(server.env)
             
-            output.print_info(f"Starting MCP server: {name}")
-            output.print(f"  Command: {server.command} {' '.join(server.args)}")
-            output.print(f"  Transport: {transport}")
+            say(f"Starting MCP server: {name}")
+            say(f"  Command: {server.command} {' '.join(server.args)}")
+            say(f"  Transport: {transport}")
             
             if transport == "stdio":
                 proc = subprocess.Popen(cmd, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env)
@@ -311,8 +318,8 @@ def serve_mcp(
         # Start default MCP server
         try:
             from praisonaiagents.mcp import ToolsMCPServer
-            output.print_info(f"Starting MCP server on {host}:{port}")
-            output.print(f"  Transport: {transport}")
+            say(f"Starting MCP server on {host}:{port}")
+            say(f"  Transport: {transport}")
             
             mcp_server = ToolsMCPServer(name="praisonai-mcp")
             if transport == "stdio":
