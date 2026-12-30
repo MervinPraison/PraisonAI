@@ -12784,7 +12784,7 @@ class WebSocketGateway:
 
         if ch_cfg and ch_cfg.get("allow_shell"):
             self._channel_shell_cfg[channel_name] = (config, dict(ch_cfg))
-        elif _workspace_is_set(config) or (ch_cfg and ch_cfg.get("default_tools")):
+        elif _workspace_is_set(config) or (ch_cfg and ch_cfg.get("default_tools") is not None):
             # A routed agent learns and approves by itself only when the channel says so.
             config = copy.copy(config)
             if ch_cfg.get("auto_approve_tools") is None:

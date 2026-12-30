@@ -342,8 +342,8 @@ def _get_default_safe_tools(config: Optional[Any] = None, workspace=None) -> Lis
     
     # Allow config override, but filter out destructive tools for safety
     if config and hasattr(config, 'default_tools'):
-        config_tools = getattr(config, 'default_tools', None) or []
-        if config_tools:
+        config_tools = getattr(config, 'default_tools', None)
+        if config_tools is not None:  # An empty list means no default tools
             # Filter out known destructive tools unless explicitly allowed
             safe_config_tools = []
             # File tools are safe only when a workspace is actually configured.

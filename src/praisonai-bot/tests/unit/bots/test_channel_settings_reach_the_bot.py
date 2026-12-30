@@ -326,3 +326,25 @@ def test_bot_start_gives_the_default_tools_of_the_channel(exec_enabled):
     tools = BotHandler()._build_tools(BotCapabilities(
         channel={"default_tools": ["search_web"]}, exec_enabled=exec_enabled))
     assert [t.__name__ for t in tools] == ["search_web", "execute_command"][:1 + exec_enabled]
+
+
+def test_an_empty_list_of_default_tools_means_none():
+    from praisonai_bot.bots._defaults import _get_default_safe_tools
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    channel = {"default_tools": []}
+    assert BotHandler()._build_tools(BotCapabilities(channel=channel)) == []
+    config = with_settings(BotConfig(), channel)
+    assert _get_default_safe_tools(config) == []
+    gateway = WebSocketGateway()
+    gateway._register_channel_shell_cfg("telegram", config, channel)
+    assert not gateway._apply_channel_shell("telegram", Agent(name="a", instructions="hi")).tools
+
+
+def test_built_in_tools_need_no_praisonai_code(monkeypatch):
+    from praisonai_bot import _code_bridge
+    from praisonai_bot.cli.features.bots_cli import BotHandler
+
+    monkeypatch.setattr(_code_bridge, "code_available", lambda: False)
+    assert BotHandler()._resolve_tool_by_name("search_web").__name__ == "search_web"

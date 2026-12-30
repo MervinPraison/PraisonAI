@@ -1348,11 +1348,12 @@ class BotHandler:
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
         # Default tools: the channel's own list, else execute_command, search_web and schedule tools
-        if names := channel_settings(capabilities.channel).get("default_tools"):
+        names = channel_settings(capabilities.channel).get("default_tools")
+        if names is not None:
             if capabilities.exec_enabled and "execute_command" not in names:
                 names = [*names, "execute_command"]
             tools.extend(self._resolve_tools(names))
-            logger.info("Default tools of the channel: %s", ", ".join(names))
+            logger.info("Default tools of the channel: %s", ", ".join(names) or "none")
         else:
             tools.extend(self._standard_tools())
         
@@ -1447,8 +1448,13 @@ class BotHandler:
     
     def _resolve_tool_by_name(self, name: str):
         """Resolve a tool by name using the canonical ToolResolver."""
-        from praisonai_bot._code_bridge import import_code_module
+        from praisonai_bot._code_bridge import code_available, import_code_module
 
+        if not code_available():
+            from praisonaiagents import tools as built_in
+
+            if name in built_in.TOOL_MAPPINGS:  # needs no other package
+                return getattr(built_in, name)
         ToolResolver = import_code_module("praisonai_code.tool_resolver").ToolResolver
         resolver = ToolResolver()
         tool = resolver.resolve(name, instantiate=True)
