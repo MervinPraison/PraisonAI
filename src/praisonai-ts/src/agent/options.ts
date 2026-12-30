@@ -147,8 +147,10 @@ export interface AgentOptions {
   historyLimit?: number;
   /**
    * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
-   * The file holds the prompt, the tool arguments and the tool results as they are, also keys and passwords, until
-   * `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run. Give the agent
+   * The file holds the prompt, the tool arguments, the tool results and the answer as they are, also keys and passwords,
+   * until `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run, set before
+   * the model is asked, and `(await journal.runMeta(id)).answer` its answer, also when the program was killed before it
+   * could use it. An agent that works for a tool or a handoff of this one writes no run of its own. Give the agent
    * a `name`, by which a new process knows its runs. With `planning` or iterative `autonomy` each step is a run of its own,
    * and `resumeRunId` does not work. Needs Node.js 22.13, or the package `better-sqlite3`. Default: `false`.
    */
@@ -361,18 +363,26 @@ export interface RunOptions {
    * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The prompt has to
    * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
    * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
-   * word such as `update`; else the model is told that it may have done its work. The conversation before the run comes from
-   * the `sessionId`; give images again; `maxBudget` counts from zero. A run that was cancelled or ran out of time has ended
-   * and cannot go on. Do not go on with a run that a Python program is still working on: Python does not see that it is taken.
-   * Turns `durable` on for this call. Default: none.
+   * word such as `update`; else the model is told that it may have done its work.
+   *
+   * The journal has this run only. The turns before it come from the `sessionId`, also with a `db`: without it the model
+   * answers a second turn as if it were the first. Pictures are not in the journal either: a run that had some is only
+   * resumed with as many `attachments`. Give the other options of the call again, such as `tools` and `output`.
+   * `maxBudget` counts from zero. A run that was cancelled or ran out of time has ended and cannot go on. Do not go on with
+   * a run that a Python program is still working on: Python does not see that it is taken. Turns `durable` on for this call.
+   * Default: none.
    *
    * @example
    * const journal = new RunJournal();
    * for (const id of await journal.interruptedRuns()) {
-   *   const { agent: name, task } = (await journal.runMeta(id))!;
-   *   if (name !== agent.name) continue;
-   *   // One that fails again stays in the list. `journal.deleteRun(id)` gives it up.
-   *   await agent.start(task, { resumeRunId: id }).catch(console.error);
+   *   const run = await journal.runMeta(id);
+   *   // An error that stays would cost money at every start.
+   *   if (run?.agent !== agent.name || run.attempts >= 3) continue;
+   *   try {
+   *     await agent.start(run.task, { resumeRunId: id });
+   *   } catch (error) {
+   *     console.error(id, error); // the next one has its turn
+   *   }
    * }
    */
   resumeRunId?: string;
