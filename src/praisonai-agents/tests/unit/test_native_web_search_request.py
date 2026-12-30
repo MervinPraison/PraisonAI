@@ -10,9 +10,16 @@ pytest.importorskip("litellm")
 
 from praisonaiagents import Agent, WebConfig
 from praisonaiagents.llm.llm import LLM
+from praisonaiagents.llm.model_capabilities import supports_web_search
 from praisonaiagents.llm.openai_client import OpenAIClient
 
 SEARCH = WebConfig(search=True, fetch=False)
+
+
+@pytest.fixture(autouse=True)
+def no_cached_answers():
+    """Tests that replace LiteLLM can leave their answer about a model in the cache."""
+    supports_web_search.cache_clear()
 
 
 @pytest.fixture
