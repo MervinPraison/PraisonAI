@@ -232,8 +232,12 @@ the data folder above:
 | `OPENAI_API_KEY` | Sora 2 |
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo 3.1 |
 | `YIR_API_KEY` | Seedance 2.0 Mini through Yir. Set it in the engine environment or `~/.praisonai/.env`. |
+| `LOOPLING_API_KEY` | Seedance 2.6 Flash, Kling 4.0 and HappyWan through [loopling](https://loopling.ai/developers). Set it the same way. |
 
 Models without a configured key appear disabled in the dropdown.
+
+loopling clips are 5 seconds, 720p, 16:9, with sound. Requests carry
+`"metadata": {"client": "praisonai"}`, which names the app and nothing about you.
 
 ## If it will not start
 

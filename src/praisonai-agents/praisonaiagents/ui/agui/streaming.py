@@ -428,7 +428,7 @@ def stream_event_to_agui_events(
     if event.type == StreamEventType.TOOL_CALL_RESULT and event.tool_call:
         tool_call_id = buffer.resolve_tool_call_id(event.tool_call.get("id"))
         raw_result = event.tool_call.get("result")
-        content = event.content if event.content is not None else str(raw_result or "")
+        content = event.content if event.content is not None else ("" if raw_result is None else str(raw_result))
         buffer.end_tool_call(tool_call_id)
         buffer.tools_answered = True
         # Some servers use the same id again in the next turn: that is a new call.

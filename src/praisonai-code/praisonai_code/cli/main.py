@@ -112,11 +112,11 @@ def _fw_workflow_module():
     return import_wrapper_module("praisonai.framework_adapters.workflow_framework")
 
 
-def _provider_preflight_message():
+def _provider_preflight_message(*, model: str | None = None):
     try:
         from praisonai_code.llm.credentials import inject_credentials_into_env, is_configured
         inject_credentials_into_env()
-        runtime_model = os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME")
+        runtime_model = model or os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME")
         if is_configured(model=runtime_model):
             return None
     except Exception:

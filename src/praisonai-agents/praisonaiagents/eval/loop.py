@@ -155,24 +155,26 @@ class EvaluationLoop:
 
     def _get_agent_output(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Get output from agent, optionally including feedback from previous iteration."""
-        if iteration == 1 or not feedback:
-            return str(self.agent.chat(prompt))
-        
-        improved_prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
-        return str(self.agent.chat(improved_prompt))
-    
+        from ..agent.chat_mixin import _chat_or_raise
+
+        if iteration > 1 and feedback:
+            prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        return str(_chat_or_raise(self.agent, prompt))
+
     async def _get_agent_output_async(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Async version of _get_agent_output; never blocks the event loop."""
         if iteration > 1 and feedback:
             prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        from ..agent.chat_mixin import _achat_or_raise, _chat_or_raise
+
         # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
         method = getattr(self.agent, "achat", None)
         declared = inspect.getattr_static(self.agent, "achat", None)
         if not callable(method) or (declared is None and not inspect.iscoroutinefunction(method)):
             method = getattr(self.agent, "chat_async", None)
         if callable(method):
-            return str(await method(prompt))
-        return str(await asyncio.to_thread(self.agent.chat, prompt))
+            return str(await _achat_or_raise(self.agent, prompt, _method=method))
+        return str(await asyncio.to_thread(_chat_or_raise, self.agent, prompt))
     
     def _record(
         self, i: int, output: str, judge_result: Any, iterations: List["IterationResult"]

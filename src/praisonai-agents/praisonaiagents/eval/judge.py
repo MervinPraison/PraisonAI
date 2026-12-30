@@ -470,10 +470,12 @@ Score the output from 1-10 based on how well it meets the criteria.
     
     async def _get_agent_output_async(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent asynchronously."""
+        from ..agent.chat_mixin import _achat_or_raise
+
         if hasattr(agent, 'achat'):
-            return str(await agent.achat(input_text))
+            return str(await _achat_or_raise(agent, input_text))
         elif hasattr(agent, 'astart'):
-            result = await agent.astart(input_text)
+            result = await _achat_or_raise(agent, input_text, _method="astart")
             if hasattr(result, 'raw'):
                 return str(result.raw)
             return str(result)

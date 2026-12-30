@@ -51,9 +51,12 @@ def _schedule_expr(spec: Dict[str, Any]) -> str:
     if spec.get("at"):
         return f"at:{spec['at']}"
     every = str(spec.get("every", "")).strip()
-    # Bare intervals like "24h" become the "*/24h" interval grammar; a raw
-    # integer (seconds) is passed through unchanged.
-    if every and not every.startswith("*/") and not every.isdigit():
+    # A raw integer is a number of seconds. Map it to the "*/Ns" grammar so the
+    # parser rejects 0 instead of reading a bare "0" as midnight.
+    if every.isdigit():
+        return f"*/{every}s"
+    # Bare intervals like "24h" become the "*/24h" interval grammar.
+    if every and not every.startswith("*/"):
         return f"*/{every}"
     return every
 

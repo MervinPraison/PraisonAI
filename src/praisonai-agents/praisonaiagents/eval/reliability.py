@@ -6,7 +6,7 @@ Evaluates agent reliability by verifying expected tool calls are made.
 
 import asyncio
 from praisonaiagents._logging import get_logger
-from typing import Dict, List, Optional, Set, Any, TYPE_CHECKING
+from typing import Dict, List, Optional, Sequence, Set, Any, TYPE_CHECKING
 
 from .base import BaseEvaluator
 from .results import ReliabilityResult, ToolCallResult
@@ -71,7 +71,9 @@ class ReliabilityEvaluator(BaseEvaluator):
         except TypeError:
             return []
 
-    def _extract_tool_calls(self, response: Any, prior_history: Optional[list] = None) -> Set[str]:
+    def _extract_tool_calls(
+        self, response: Any, prior_history: Optional[Sequence[Any]] = None, *, include_history: bool = True,
+    ) -> Set[str]:
         """
         Extract tool names from agent response.
         
@@ -80,6 +82,8 @@ class ReliabilityEvaluator(BaseEvaluator):
             prior_history: chat_history snapshot taken before the run; only
                 messages not present in it (by identity) are inspected, so
                 trimmed/rewritten histories are handled correctly
+            include_history: Whether to inspect the agent's history in addition
+                to tool calls explicitly attached to the response
             
         Returns:
             Set of tool names that were called
@@ -93,7 +97,7 @@ class ReliabilityEvaluator(BaseEvaluator):
                 elif hasattr(tc, 'function') and hasattr(tc.function, 'name'):
                     tool_calls.add(tc.function.name)
         
-        if hasattr(self.agent, 'chat_history'):
+        if include_history and hasattr(self.agent, 'chat_history'):
             # Identity, not index: survives history trimming/rewrites. The
             # snapshot list keeps prior objects alive, so ids stay unique.
             seen = {id(m) for m in (prior_history or [])}

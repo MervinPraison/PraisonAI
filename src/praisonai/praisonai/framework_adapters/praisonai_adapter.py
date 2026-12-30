@@ -9,9 +9,11 @@ and direct integration with PraisonAI's features.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import os
+import threading
 from typing import Any, Dict, List, Optional
 
 from .base import BaseFrameworkAdapter
@@ -985,6 +987,41 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             team.set_state(cls._SESSION_CHAT_HISTORY_KEY, history_map)
 
     @classmethod
+    def _save_session(cls, team, session_id, **options) -> None:
+        """Save the team and its agents' chat history, so the run can be resumed."""
+        try:
+            cls._capture_team_chat_history(team)
+            team.save_session_state(session_id, **options)
+            logger.info(f"Saved session state: {session_id}")
+        except Exception as e:  # never fail a run on save
+            logger.warning(f"Failed to save session state '{session_id}': {e}")
+
+    @classmethod
+    def _save_after_each_task(cls, team, session_id) -> None:
+        """Save each finished task at once, so a run that is killed keeps it."""
+        lock = threading.Lock()  # parallel tasks: an older save must not come last
+        on_task_complete = team.on_task_complete
+
+        def save_checkpoint():
+            with lock:
+                # The copy in shared memory costs an embedding call; the save after the run makes it.
+                cls._save_session(team, session_id, include_memory=False)
+
+        if asyncio.iscoroutinefunction(on_task_complete):
+            async def save_and_notify(task, task_output):
+                await asyncio.to_thread(save_checkpoint)
+                await on_task_complete(task, task_output)
+
+            team.on_task_complete = save_and_notify
+        else:
+            def save_and_notify(task, task_output):
+                save_checkpoint()
+                if on_task_complete is not None:
+                    on_task_complete(task, task_output)
+
+            team.on_task_complete = save_and_notify
+
+    @classmethod
     def _rehydrate_team_chat_history(cls, team) -> None:
         """Inject previously captured chat history back into team agents.
 
@@ -1018,8 +1055,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
 
         Each run of the file reuses the session. After a finished run all tasks
         are due again; after a stopped run, the first unfinished one and those
-        behind it. The saved run is only changed in memory: the save at the end
-        of this run replaces it, so a run that never gets there loses nothing.
+        behind it. The saved run is only changed in memory: the save after the
+        first finished task replaces it, so a run that never gets there loses nothing.
         """
         from praisonaiagents.session.store import get_default_session_store
 
@@ -1122,7 +1159,6 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         # test) must not take the sync path — blocking the loop for the full
         # agent run is the "async-safe" pathology this project forbids — so we
         # fail loudly and point them at the awaitable ``arun``.
-        import asyncio
 
         coro = self.arun(
             config, llm_config, topic,
@@ -1224,6 +1260,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 else:
                     logger.info(f"No prior state for session: {resume_session}")
 
+            if auto_save:
+                self._save_after_each_task(team, auto_save)
+
             # ``praisonai replay rerun``: restore recorded tasks before NODE and
             # reset the rest (no-op unless a re-run is in progress).
             from praisonai.replay._hook import apply_rerun_seed
@@ -1272,15 +1311,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # Persist team state after kickoff so the run can be resumed later
             # (respects --no-save, which leaves auto_save unset).
             if auto_save:
-                try:
-                    # Snapshot per-agent chat history into team state so the
-                    # existing save machinery persists the conversation, not
-                    # just the bookkeeping _state dict.
-                    self._capture_team_chat_history(team)
-                    team.save_session_state(auto_save)
-                    logger.info(f"Saved session state: {auto_save}")
-                except Exception as e:  # never fail a completed run on save
-                    logger.warning(f"Failed to save session state '{auto_save}': {e}")
+                self._save_session(team, auto_save)
 
             if metrics is not None:
                 report = metrics.report(model_name)

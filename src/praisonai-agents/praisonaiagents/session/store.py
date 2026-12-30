@@ -6,6 +6,7 @@ Zero dependencies beyond stdlib.
 """
 
 import copy
+import errno
 import hashlib
 import itertools
 import json
@@ -28,12 +29,22 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from contextlib import nullcontext
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..paths import get_sessions_dir
 
 logger = get_logger(__name__)
 
+
+
+def _session_file_exists(filepath: str) -> bool:
+    """Treat only FileNotFoundError as absence, not arbitrary stat failures."""
+    try:
+        os.stat(filepath)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _legacy_session_filename(session_id: str) -> str:
@@ -783,6 +794,18 @@ class _SessionMirrorWriter:
             )
 
 
+@dataclass
+class _StrictSessionRead:
+    store: "DefaultSessionStore"
+    session_id: str
+    completed: bool = False
+
+
+_STRICT_SESSION_READ: ContextVar[Optional[_StrictSessionRead]] = ContextVar(
+    "strict_session_read", default=None
+)
+
+
 class DefaultSessionStore:
     """
     JSON-based session persistence with file locking.
@@ -1016,23 +1039,36 @@ class DefaultSessionStore:
             0, session.last_compaction.message_index - dropped
         )
 
-    def _get_session_path(self, session_id: str) -> str:
+    def _get_session_path(self, session_id: str, *, strict: bool = False) -> str:
         """Get the file path for a session (injective mapping, Issue #6024)."""
         path = self._session_file_path(session_id)
         legacy = os.path.join(self.session_dir, f"{_legacy_session_filename(session_id)}.json")
         # Migrate a pre-#6024 file only when it is provably this id's own.
         # Recheck under the destination lock so a racing worker that already
         # migrated and wrote here is never clobbered by a stale move.
-        if legacy != path and not os.path.exists(path) and os.path.exists(legacy):
-            try:
-                with FileLock(path, self.lock_timeout):
-                    if not os.path.exists(path):
-                        with open(legacy, "r", encoding="utf-8") as f:
-                            owner = json.load(f).get("session_id")
-                        if owner == session_id:
-                            os.replace(legacy, path)
-            except (OSError, ValueError, AttributeError):
-                pass
+        exists = _session_file_exists if strict else os.path.exists
+        if legacy == path or exists(path):
+            return path
+        try:
+            if not exists(legacy):
+                return path
+        except OSError as exc:
+            # An unrepresentable legacy filename cannot hold a checkpoint.
+            if exc.errno == errno.ENAMETOOLONG:
+                return path
+            raise
+        try:
+            with FileLock(path, self.lock_timeout):
+                if not exists(path):
+                    with open(legacy, "r", encoding="utf-8") as f:
+                        owner = json.load(f).get("session_id")
+                    if owner == session_id:
+                        os.replace(legacy, path)
+        except OSError:
+            if strict:
+                raise
+        except (ValueError, AttributeError):
+            pass
         return path
 
     def _session_file_path(self, session_id: str) -> str:
@@ -1126,7 +1162,7 @@ class DefaultSessionStore:
           session. ``json.JSONDecodeError`` is a subclass of ``ValueError``,
           not ``OSError``, so genuine corruption is handled separately.
         """
-        if not os.path.exists(filepath):
+        if not _session_file_exists(filepath):
             return SessionData(session_id=session_id)
         try:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -1164,13 +1200,28 @@ class DefaultSessionStore:
             )
             raise
 
+    def _strict_read_for(self, session_id: str) -> Optional[_StrictSessionRead]:
+        read = _STRICT_SESSION_READ.get()
+        if read is not None and read.store is self and read.session_id == session_id:
+            return read
+        return None
+
     def _read_session_fresh(self, session_id: str) -> SessionData:
         """Reload session from disk and refresh the in-process cache."""
-        filepath = self._get_session_path(session_id)
+        strict_read = self._strict_read_for(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            if strict_read is not None:
+                raise
+            with self._lock:
+                return self._cache.get(session_id) or SessionData(session_id=session_id)
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
+                if strict_read is not None:
+                    raise
                 # Read-only path: fall back to any cached copy on a transient
                 # failure rather than raising or caching an empty session.
                 with self._lock:
@@ -1181,6 +1232,8 @@ class DefaultSessionStore:
             self._reingest_spill(session_id, session)
         with self._lock:
             self._cache[session_id] = session
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _quarantine_corrupt(self, filepath: str) -> Optional[str]:
@@ -1692,7 +1745,11 @@ class DefaultSessionStore:
         ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
         not make the session look like the last one used.
         """
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            logger.error(f"Failed to {error_label} {session_id}: could not migrate existing session")
+            return False
 
         with FileLock(filepath, self.lock_timeout):
             try:
@@ -1727,7 +1784,11 @@ class DefaultSessionStore:
 
     def _save_session(self, session: SessionData) -> bool:
         """Save session to disk with atomic write."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Apply retention policy to the active window (Issue #2709)
@@ -1764,8 +1825,6 @@ class DefaultSessionStore:
         Returns:
             True if saved successfully.
         """
-        filepath = self._get_session_path(session_id)
-        
         message = SessionMessage(
             role=role,
             content=content,
@@ -1775,6 +1834,13 @@ class DefaultSessionStore:
             tool_call_id=tool_call_id,
         )
         
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session_id}: {exc}")
+            self._on_write_failure(session_id, [message], str(exc))
+            return False
+
         # Use file lock for atomic read-modify-write
         with FileLock(filepath, self.lock_timeout):
             # Always reload from disk inside lock to avoid race conditions.
@@ -2100,6 +2166,23 @@ class DefaultSessionStore:
     def get_session(self, session_id: str) -> SessionData:
         """Get full session data."""
         return self._read_session_fresh(session_id)
+
+    def get_session_strict(self, session_id: str) -> SessionData:
+        """Read a fresh session or raise on I/O failure, without stale fallback."""
+        # Existing subclasses may override the one-argument reader. Carry the
+        # strict mode to the underlying read without changing that call contract.
+        request = _StrictSessionRead(self, session_id)
+        token = _STRICT_SESSION_READ.set(request)
+        try:
+            session = self._read_session_fresh(session_id)
+        finally:
+            _STRICT_SESSION_READ.reset(token)
+        if not request.completed:
+            raise RuntimeError(
+                "A custom session reader must implement get_session_strict() "
+                "and propagate I/O failures"
+            )
+        return session
 
     def get_session_model(self, session_id: str) -> Optional[str]:
         """Return the model a session was created / last run with (Issue #3685).
@@ -2429,9 +2512,14 @@ class DefaultSessionStore:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session completely."""
-        filepath = self._get_session_path(session_id)
-        
-        if not os.path.exists(filepath):
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+            exists = _session_file_exists(filepath)
+        except OSError as exc:
+            logger.error(f"Failed to delete session {session_id}: {exc}")
+            return False
+
+        if not exists:
             self._discard_spill(self._collect_spill(session_id))
             with self._lock:
                 self._cache.pop(session_id, None)
@@ -2449,7 +2537,7 @@ class DefaultSessionStore:
 
         try:
             with lock:
-                if os.path.exists(filepath):
+                if _session_file_exists(filepath):
                     os.remove(filepath)
                 self._discard_spill(self._collect_spill(session_id))
                 with self._lock:
@@ -3074,12 +3162,16 @@ class DefaultSessionStore:
         export is not truncated/compacted by the destination's own retention
         settings before it lands on disk.
         """
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save imported session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         with FileLock(filepath, self.lock_timeout):
             # The initial import check can race with a peer creating this file.
             # Check again inside the same lock that protects the replacement.
-            if not overwrite and os.path.exists(filepath):
+            if not overwrite and _session_file_exists(filepath):
                 raise FileExistsError(filepath)
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to save imported session {session.session_id}")
