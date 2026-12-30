@@ -213,7 +213,13 @@ impl ImageInput {
     /// When the file cannot be read, is empty, too large or of another type, and
     /// when an address is one that [`url`](Self::url) refuses.
     pub async fn load(source: &str) -> Result<Self> {
-        Self::url(load_source(source).await?.url)
+        let url = load_source(source).await?.url;
+        if url.starts_with("data:application/pdf") {
+            let data = source.trim_start().starts_with("data:");
+            let name = if data { "the data: URI" } else { source };
+            return Err(Error::config(format!("{name} is a PDF, not an image")));
+        }
+        Self::url(url)
     }
 
     /// The image itself: a PNG, JPEG, GIF or WebP.
@@ -337,6 +343,9 @@ mod tests {
             assert!(ImageInput::load(path).await.is_err());
             assert!(ImageInput::bytes(other).is_err());
         }
+        std::fs::write(path, "%PDF-1.7").unwrap();
+        let error = ImageInput::load(path).await.unwrap_err().to_string();
+        assert!(error.contains("photo.txt is a PDF"), "{error}");
         let web = ImageInput::load("https://example.com/a?b=c").await.unwrap();
         assert_eq!(web, ImageInput::url("https://example.com/a?b=c").unwrap());
         std::fs::remove_dir_all(dir).unwrap();

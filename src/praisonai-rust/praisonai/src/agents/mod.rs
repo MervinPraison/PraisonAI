@@ -10,14 +10,17 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::agents::{AudioAgent, AudioConfig};
+//! ```rust,no_run
+//! use praisonai::agents::AudioAgent;
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let agent = AudioAgent::new()
 //!     .voice("alloy")
 //!     .build()?;
 //!
 //! agent.speech_async("Hello world!", "output.mp3").await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The methods that call a model are async and end in `_async`. Their sync
@@ -1621,6 +1624,7 @@ pub struct DeepResearchAgent {
     pub instructions: Option<String>,
     /// Configuration
     pub config: DeepResearchConfig,
+    #[allow(dead_code)] // nothing to show yet; `builder_of!` sets it
     verbose: bool,
 }
 
@@ -1771,6 +1775,7 @@ pub struct RealtimeAgent {
     pub model: String,
     /// Configuration
     pub config: RealtimeConfig,
+    #[allow(dead_code)] // nothing to show yet; `builder_of!` sets it
     verbose: bool,
 }
 

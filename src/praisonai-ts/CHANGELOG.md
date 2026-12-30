@@ -54,6 +54,8 @@ What changed in each release of the `praisonai` npm package.
 - `switchModel()` on an agent with a `baseURL` of its own keeps the server when the new name has no provider in it,
   also before the first turn, and with names such as `mistralai/Mistral-Small`. A name that begins with a provider,
   such as `anthropic/claude-opus-5`, goes to that provider as before.
+- `createMCPSecurity({ apiKeys })` with a list that has no key in it, such as `[process.env.MCP_KEY ?? '']` without the
+  variable, refuses every request and says so in a warning. For a server without keys, leave `apiKeys` out.
 - `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
   through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
   pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.

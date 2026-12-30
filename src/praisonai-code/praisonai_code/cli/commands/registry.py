@@ -10,6 +10,8 @@ import sys
 
 import typer
 
+from ._forward import forward_commands
+
 app = typer.Typer(help="Registry management")
 
 
@@ -33,10 +35,11 @@ def _run(argv):
     raise typer.Exit(handle_registry_command(argv))
 
 
-@app.command("list")
-def registry_list():
-    """List registry entries."""
-    _run(["list"])
+COMMANDS = (
+    ("list", "", "List registry entries.", {"--dir": "PATH", "--tags": "A,B", "--json": ""}),
+    ("status", "", "Check a registry server.", {"--registry": "URL", "--json": ""}),
+)
+forward_commands(app, _run, COMMANDS)
 
 
 @app.command("serve")

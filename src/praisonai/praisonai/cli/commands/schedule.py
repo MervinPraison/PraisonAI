@@ -348,6 +348,21 @@ def schedule_run(
     output.print_info("Scheduler stopped.")
 
 
+@app.command("stop-all")
+def schedule_stop_all():
+    """Stop every scheduler that runs in the background."""
+    raise typer.Exit(_run_schedule(["stop-all"]))
+
+
+@app.command("save")
+def schedule_save(
+    name: str = typer.Argument(..., help="Name of the scheduler"),
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="File to write (default: NAME.yaml)"),
+):
+    """Write the settings of a scheduler to a YAML file."""
+    raise typer.Exit(_run_schedule(["save", name, *([output] if output else [])]))
+
+
 @app.command("stop")
 def schedule_stop(
     job_id: Optional[str] = typer.Argument(None, help="Job ID to stop (or 'all')"),

@@ -2054,6 +2054,9 @@ class PraisonAI:
             cli_config['tool_timeout'] = tool_timeout
             if getattr(self.args, '_tool_timeout_explicit', False):
                 cli_config['_tool_timeout_explicit'] = True
+            elif hasattr(self.args, '_tool_timeout_explicit'):
+                # The parser's default, not a wish of the user: the file wins.
+                cli_config.setdefault('_defaults', []).append('tool_timeout')
         
         # Extract --tool-retry-* flags: only those the user passed, in the YAML
         # spelling, so that a default never replaces an agent's own policy.

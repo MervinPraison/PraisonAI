@@ -9,14 +9,14 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::bots::{BotMessage, BotUser, BotChannel, MessageType};
+//! ```rust
+//! use praisonai::bots::{BotMessage, BotUser};
 //!
 //! let user = BotUser::new("user-123")
 //!     .username("john_doe")
 //!     .display_name("John Doe");
 //!
-//! let message = BotMessage::text("Hello!", user.clone(), "channel-1");
+//! let message = BotMessage::text("Hello!", user, "channel-1");
 //! ```
 
 use async_trait::async_trait;
@@ -30,9 +30,10 @@ use crate::error::Result;
 use crate::values::{current_timestamp, to_map};
 
 /// Types of bot messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageType {
+    #[default]
     Text,
     Image,
     Audio,
@@ -46,12 +47,6 @@ pub enum MessageType {
     Reply,
     Edit,
     Delete,
-}
-
-impl Default for MessageType {
-    fn default() -> Self {
-        Self::Text
-    }
 }
 
 impl std::fmt::Display for MessageType {

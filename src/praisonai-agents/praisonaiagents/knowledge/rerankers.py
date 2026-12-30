@@ -7,8 +7,9 @@ NO heavy imports - only stdlib and typing.
 Implementations are provided by praisonai-tools or wrapper layer.
 """
 
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Set, runtime_checkable
 from praisonaiagents._logging import get_logger
 from ._factory_registry import SingletonFactoryRegistry
 
@@ -92,6 +93,51 @@ def get_reranker_registry() -> RerankerRegistry:
     """Get the global reranker registry instance."""
     return RerankerRegistry()
 
+
+# What stands between two words: spaces, brackets, quotes and sentence marks, but
+# not the marks inside "$1,200.50", "10:30", "node.js", "co-pay" or "HTTP/2",
+# nor those of "C++" and "C#". A slash between a word and a digit joins a version
+# or a fraction; other slashes ("and/or", "/2fa", "#/2fa") separate words.
+_WORD_BREAK_RE = re.compile(
+    r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
+    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|(?<![\w+#])#*/|/(?!\d)"""
+)
+
+
+def _words(text: str) -> Set[str]:
+    """The lowercase words of ``text`` without the punctuation around them."""
+    return {word for word in _WORD_BREAK_RE.split(text.lower().replace("’", "'")) if word}
+
+
+def _versioned_names(words: Set[str]) -> Set[str]:
+    """The name before each version in a passage: "Python/3.11" is about Python.
+
+    Only a passage gets the name, so a search for "HTTP/2" does not match "HTTP/3".
+    A fraction such as "1/2" has no name.
+    """
+    names = {word.split("/", 1)[0] for word in words if "/" in word}
+    return {name for name in names if any(char.isalpha() for char in name)}
+
+
+def _document_words(text: str) -> Set[str]:
+    """The words of a passage, with the names before its versions."""
+    words = _words(text)
+    return words | _versioned_names(words)
+
+
+def _without_common_words(words: Set[str]) -> Set[str]:
+    """``words`` without "what", "is" or "the", and without "what's".
+
+    "can't" stays: it turns the meaning of the question around.
+    """
+    from ..storage.sqlite import _SEARCH_STOP_WORDS
+
+    return {
+        word for word in words
+        if word.endswith("n't") or word.partition("'")[0] not in _SEARCH_STOP_WORDS
+    }
+
+
 class SimpleReranker:
     """
     Simple keyword-based reranker for testing and fallback.
@@ -112,17 +158,24 @@ class SimpleReranker:
         **kwargs
     ) -> List[RerankResult]:
         """Rerank using simple term overlap."""
-        query_terms = set(query.lower().split())
-        
+        # "What is the ...?" is in most passages; compare the other words, unless
+        # the query has no others.
+        query_terms = _words(query)
+        asked_about = _without_common_words(query_terms)
+        query_terms = asked_about or query_terms
+
         results = []
         for i, doc in enumerate(documents):
-            doc_terms = set(doc.lower().split())
-            
+            doc_terms = _words(doc)
+            if asked_about:
+                doc_terms = _without_common_words(doc_terms)
+
             # Calculate Jaccard similarity
             if not query_terms or not doc_terms:
                 score = 0.0
             else:
-                intersection = len(query_terms & doc_terms)
+                # A versioned name can match, but does not make the passage longer.
+                intersection = len(query_terms & (doc_terms | _versioned_names(doc_terms)))
                 union = len(query_terms | doc_terms)
                 score = intersection / union if union > 0 else 0.0
             

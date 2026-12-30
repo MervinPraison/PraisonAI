@@ -244,7 +244,7 @@ class TestTelegramStartFailsFastOnConflict:
     def _start_source(self):
         import inspect
         from praisonai_bot.bots.telegram import TelegramBot
-        return inspect.getsource(TelegramBot.start)
+        return inspect.getsource(TelegramBot._serve)
 
     def test_no_standalone_preflight_probe(self):
         """The harmful getUpdates pre-flight probe must be gone: the probe is a

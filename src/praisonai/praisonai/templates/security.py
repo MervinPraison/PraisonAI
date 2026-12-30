@@ -287,7 +287,8 @@ class TemplateSecurity:
                     continue
                 
                 # Check extension
-                if file_path.suffix.lower() not in self.config.allowed_extensions:
+                # By the end of the name: ".env.example" has the suffix ".example"
+                if not file_path.name.lower().endswith(tuple(self.config.allowed_extensions)):
                     if file_path.suffix:  # Has extension but not allowed
                         errors.append(f"Blocked file type: {file_path.name}")
                 

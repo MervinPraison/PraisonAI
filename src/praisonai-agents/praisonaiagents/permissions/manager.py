@@ -22,6 +22,7 @@ from operator import methodcaller
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .config_rules import read_permission_rules
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
@@ -200,10 +201,16 @@ def _call_argument(arguments: Dict[str, Any], name: str) -> Any:
     return fold_argument_names(arguments).get(name)
 
 
-def _run_context(arguments: Dict[str, Any]) -> "tuple[str, Dict[str, str]]":
-    """The real directory a shell call with these *arguments* runs in, and its own variables."""
+def _run_context(arguments: Dict[str, Any], workspace: Optional[str] = None) -> "tuple[str, Dict[str, str]]":
+    """The real directory a shell call with these *arguments* runs in, and its own variables.
+
+    A tool with a *workspace* of its own starts there, not in the current directory.
+    """
     cwd, env = _call_argument(arguments, "cwd"), _call_argument(arguments, "env")
     env = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(env, dict) else {}
+    if workspace:
+        from ..tools.path_safety import start_folder
+        cwd = start_folder(workspace, str(cwd or ""), env)
     if cwd:
         from ..tools import shell_tools
         cwd = shell_tools._resolve_cwd(str(cwd), shell_tools._build_subprocess_env(env))
@@ -341,14 +348,7 @@ _NOT_LITERAL_RE = re.compile(r"[*?\[\]~$%]|\./|//")  # a wildcard, or text with 
 def _action_of(rule: Any) -> Optional[str]:
     """The action of a rule in a ``permissions`` block, ``None`` for one that is not in force."""
     if isinstance(rule, dict):
-        fields, rule = rule, rule.get("action", "ask") if rule.get("enabled", True) else None
-        if isinstance(rule, str) and rule.strip().lower() == "allow":
-            priority = fields.get("priority")
-            try:  # as ``load_rules_from_config``, which leaves out what it cannot read
-                PermissionRule.from_config("*", rule, agent_name=fields.get("agent_name"),
-                                           priority=0 if priority is None else priority)
-            except ValueError:
-                return None
+        rule = rule.get("action", "ask") if rule.get("enabled", True) else None
     action = rule.strip().lower() if isinstance(rule, str) else ""
     return action if action in _STRICTNESS else None
 
@@ -439,18 +439,11 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
 
     The first rule in force for a pattern counts. A ``deny`` also holds
     next to an earlier ``allow``, of its own block too, that is not narrower.
+    Raises ``ValueError`` for a block that :func:`read_permission_rules` cannot read.
     """
     rules: Dict[str, Any] = {}
     for block in blocks:
-        if block is None:
-            continue
-        if not isinstance(block, dict):
-            raise ValueError("'permissions' must map patterns to allow, deny or ask, "
-                             f"got {type(block).__name__}")
-        for pattern in block:
-            if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
-                raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
-        for pattern, rule in block.items():
+        for pattern, rule in read_permission_rules(block).items():
             if pattern in rules:
                 if _action_of(rules[pattern]) or not _action_of(rule):
                     continue
@@ -493,16 +486,19 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     all_theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)]
     theirs = [r for r in all_theirs if r.action != PermissionAction.ALLOW or user_rules_approve()]
     # What the user exempts from such a rule (``bash:ls*`` allow, then ``bash:*`` deny) goes along with it.
-    declared, rules = rules, {}
+    declared, rules, exempt = rules, {}, {}
     for pattern, action in declared.items():
         same = next((i for i, r in enumerate(all_theirs) if r in theirs and r.pattern == pattern and not r.is_regex), 0)
         for r in all_theirs[:same]:
             if _strictness(r.action) < _strictness(all_theirs[same].action) and not r.is_regex \
                     and fnmatch.fnmatch(r.pattern, pattern):
                 # An allow that does not count here leaves the call to the file's own action.
-                rules.setdefault(r.pattern, r.action.value if r in theirs else _action_of(action) or "ask")
+                exempt.setdefault(r.pattern, _action_of(action) or "ask")
+                rules.setdefault(r.pattern, r.action.value if r in theirs else exempt[r.pattern])
         rules.setdefault(pattern, action)
     replaced = {r.pattern: r.action for r in reversed(theirs) if r.pattern in rules}
+    asked = {p: a for p, a in {**exempt, **{p: _action_of(a) for p, a in declared.items()}}.items()
+             if a and replaced.get(p) == PermissionAction.ALLOW}  # what counts where others call the agent
     with manager._lock:
         # An answer the user saved for the pattern decides by itself.
         saved = {r.pattern for r in manager._rules if r.id not in manager._declared_ids}.intersection(replaced)
@@ -512,12 +508,18 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
                           if r.pattern not in saved or r.id not in manager._declared_ids]
     # Above rules from the command line, so a catch-all there cannot hide these.
     known = set(manager._declared_ids)
+    served = {r.id: PermissionAction(asked[r.pattern]) for r in manager._rules
+              if r.id in known and r.pattern not in saved and r.pattern in asked}
     manager.load_rules_from_config(
         {p: a if p not in replaced or not _action_of(a)
          else {**a, "action": replaced[p].value} if isinstance(a, dict) else replaced[p].value
          for p, a in rules.items() if p not in saved}, priority_base=60)
     added = manager._declared_ids - known
     manager._host_ids |= added
+    served.update({r.id: PermissionAction(asked[r.pattern]) for r in manager._rules
+                   if r.id in added and r.pattern in asked})
+    served.update({f"arguments:{i}": action for i, action in served.items()})  # its twin for the command itself
+    manager._served_actions = {**manager._served_actions, **served}
     # A backend with rules of its own answers for this agent, so it needs these too:
     # above the user's rules there (75), of which the stricter counts, and below
     # answers the user saved (100).
@@ -531,6 +533,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
                 [r for r in backend._rules if r.id not in backend._declared_ids
                  or (r.pattern, r.agent_name, r.is_regex) not in keys] + mine,
                 key=lambda r: r.priority, reverse=True)
+            backend._served_actions = {**backend._served_actions, **served}
             backend._declared_ids |= {r.id for r in mine}
             backend._host_ids |= {r.id for r in mine}  # they stay in the file, also after ``save_rules``
     agent._file_permissions = declared  # for ``clone_for_channel``
@@ -595,6 +598,7 @@ class PermissionManager:
             os.path.realpath(workspace_root) if workspace_root else None
         )
         
+        self._served_actions: Dict[str, PermissionAction] = {}  # see ``_rules``
         self._rules: List[PermissionRule] = []
         self._declared_ids: set = set()  # rules from config, not saved by the user
         self._loaded_order: Dict[str, int] = {}  # places in the file the rules came from
@@ -628,6 +632,24 @@ class PermissionManager:
         self._load_rules()
         self._load_approvals()
     
+    @property
+    def _rules(self) -> List[PermissionRule]:
+        """The rules of this manager.
+
+        Where the user allows what a file denies or asks about, the user's answer is in
+        the rule. Once others call the agents of this process, the file's action is back.
+        """
+        if self._served_actions and not user_rules_approve():
+            with self._lock:
+                self._own_rules = [
+                    replace(r, action=self._served_actions.get(r.id, r.action)) for r in self._own_rules]
+                self._served_actions = {}
+        return self._own_rules
+
+    @_rules.setter
+    def _rules(self, rules: List[PermissionRule]) -> None:
+        self._own_rules = rules
+
     def _get_rules_path(self) -> str:
         """Get path to rules file."""
         return os.path.join(self.storage_dir, "rules.json")
@@ -1087,7 +1109,7 @@ class PermissionManager:
 
     def check_call(
         self, tool_name: str, target: str, agent_name: Optional[str] = None,
-        arguments: Optional[Dict[str, Any]] = None,
+        arguments: Optional[Dict[str, Any]] = None, workspace: Optional[str] = None,
     ) -> PermissionResult:
         """:meth:`check` the *target* of a call (``bash:<command>``) next to the rules on the tool's name.
 
@@ -1095,7 +1117,8 @@ class PermissionManager:
         allow each part of a command, but no secret file and no path outside the
         workspace. With the *arguments* of a call, an allow of a command is also held
         against :meth:`uncovered`, and a rule that denies or asks about a file that
-        a patch names (``patch_targets``) counts.
+        a patch names (``patch_targets``) counts. A tool that runs commands in a
+        *workspace* of its own starts there and is held against that folder.
         """
         from ..approval.utils import patch_targets, target_prefixes
 
@@ -1104,7 +1127,9 @@ class PermissionManager:
         shell = arguments is not None and target.startswith(self._SHELL_PREFIXES)
         if shell:
             view = copy.copy(self)
-            view._call = SimpleNamespace(run=_run_context(arguments))  # where relative paths start
+            view._call = SimpleNamespace(run=_run_context(arguments, workspace))  # where relative paths start
+            if workspace and self.workspace_root is not None:
+                view.workspace_root = os.path.realpath(workspace)
         named = self._name_action(tool_name, agent, aside, consume=False)
         if named == PermissionAction.ALLOW:
             view = copy.copy(view)
@@ -1135,13 +1160,14 @@ class PermissionManager:
         with view._set_aside(aside):
             result = view.check(target, agent)
             if shell and result.action == PermissionAction.ALLOW:
-                result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent) or result
+                result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent,
+                                        workspace=workspace) or result
             also = patch_targets(tool_name, arguments, self.workspace_root)
             if target not in also and target.startswith("tool:") and tool_name != "apply_patch" and also \
                     and result.action == PermissionAction.ALLOW and result.approved is None \
                     and not (result.rule and result.rule.pattern == target):
                 # A rule on the name allows a call with several commands or paths: each must be allowed.
-                result = max([self.check_call(tool_name, t, agent, arguments) for t in also],
+                result = max([self.check_call(tool_name, t, agent, arguments, workspace) for t in also],
                              key=lambda r: (_strictness(r.action), bool(r.rule)))
             others = []
             for one in also:
@@ -1162,7 +1188,7 @@ class PermissionManager:
 
     def uncovered(
         self, tool_name: str, command: str, arguments: Dict[str, Any],
-        agent_name: Optional[str] = None, paths: bool = False,
+        agent_name: Optional[str] = None, paths: bool = False, workspace: Optional[str] = None,
     ) -> Optional[PermissionResult]:
         """The question that an allow for *command* leaves open, else ``None``.
 
@@ -1170,7 +1196,8 @@ class PermissionManager:
         the whole call (``*``, ``tool:<name>:*``), nor variables set in the command
         (``A=1 x``, ``env A=1 x``), unless a rule matches that part as written. A
         ``cwd`` outside the workspace needs an allow for ``external_dir:``, and so do
-        the *paths* in the command, which :meth:`check` has judged otherwise.
+        the *paths* in the command, which :meth:`check` has judged otherwise. A tool
+        with a *workspace* of its own starts there.
         """
         from ..approval.utils import build_call_target
         from .command_parser import variable_settings
@@ -1181,7 +1208,7 @@ class PermissionManager:
             rule = self._first_rule(agent, methodcaller("matches", target))
             return rule is not None and rule.action == PermissionAction.ALLOW
 
-        cwd, env = _run_context(arguments)
+        cwd, env = _run_context(arguments, workspace)
         reason = None
         if _call_argument(arguments, "env") and not allowed(build_call_target(tool_name, arguments)):
             reason = "The rule does not cover the 'env' of this call"
@@ -2561,11 +2588,16 @@ class PermissionManager:
         Load permission rules from configuration (YAML/CLI/Python).
         
         Args:
-            permissions_config: Dictionary mapping patterns to actions or detailed configs
+            permissions_config: Dictionary mapping patterns to actions or detailed configs, or another
+                               form that :func:`read_permission_rules` accepts
                                e.g., {"read:*": "allow", "bash:rm *": {"action": "deny", "description": "..."}}
             priority_base: Base priority for these rules (default: 50, between default and user rules)
             persist: Whether to persist these rules to disk (default: False for ephemeral CI/YAML rules)
+
+        Raises:
+            ValueError: for rules that cannot be read; then none of them is loaded.
         """
+        permissions_config = read_permission_rules(permissions_config)
         if not permissions_config:
             return
         
@@ -2573,49 +2605,27 @@ class PermissionManager:
             incoming_rules, twins = [], []
             
             for pattern, config in permissions_config.items():
-                try:
-                    if isinstance(config, str):
-                        # Simple format: pattern -> action
-                        rule = PermissionRule.from_config(pattern, config, priority=priority_base)
-                    elif isinstance(config, dict):
-                        # Detailed format: pattern -> {action, description, ...}
-                        action = config.get("action", "ask")
-                        fields = dict(
-                            description=config.get("description"),
-                            is_regex=config.get("is_regex", False),
-                            priority=config.get("priority", priority_base),
-                            agent_name=config.get("agent_name"),
-                            enabled=config.get("enabled", True),
-                        )
-                        if fields["priority"] is None:
-                            fields["priority"] = priority_base
-                        # An ask or deny also holds when one of these cannot be read.
-                        for name, usual in (("priority", priority_base), ("agent_name", None)) \
-                                if _action_of(action) in ("ask", "deny") else ():
-                            try:
-                                PermissionRule.from_config("*", action, **{name: fields[name]})
-                            except ValueError as e:
-                                fields[name] = usual
-                                _warn_once("Permission rule for pattern '%s': %s. The rule holds without it.",
-                                           pattern, e)
-                        rule = PermissionRule.from_config(pattern, action, **fields)
-                    else:
-                        _warn_once(
-                            "Invalid permission config for pattern '%s': %r. "
-                            "Use 'allow|deny|ask' or {action, description, is_regex, priority, agent_name, enabled}.",
-                            pattern,
-                            config,
-                        )
-                        continue
-                except (TypeError, ValueError) as e:
-                    _warn_once(
-                        "Skipping invalid permission rule for pattern '%s': %s. "
-                        "Valid actions are: allow, deny, ask.",
-                        pattern,
-                        e,
-                    )
-                    continue
-                    
+                config = config if isinstance(config, dict) else {"action": config}
+                action = config.get("action", "ask")
+                fields = dict(
+                    {k: v for k, v in config.items() if k == "description"},
+                    is_regex=config.get("is_regex", False),
+                    priority=config.get("priority", priority_base),
+                    agent_name=config.get("agent_name"),
+                    enabled=config.get("enabled", True),
+                )
+                if fields["priority"] is None:
+                    fields["priority"] = priority_base
+                # An ask or deny also holds when one of these cannot be read.
+                for name, usual in (("priority", priority_base), ("agent_name", None)) \
+                        if _action_of(action) in ("ask", "deny") else ():
+                    try:
+                        PermissionRule.from_config("*", action, **{name: fields[name]})
+                    except ValueError as e:
+                        fields[name] = usual
+                        _warn_once("Permission rule for pattern '%s': %s. The rule holds without it.",
+                                   pattern, e)
+                rule = PermissionRule.from_config(pattern, action, **fields)
                 incoming_rules.append(rule)
                 same = None if persist else _argument_pattern(rule)
                 if same and same not in permissions_config:

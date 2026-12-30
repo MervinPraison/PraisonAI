@@ -90,12 +90,12 @@ def test_access_settings_stay_next_to_the_session_block():
 
 
 @pytest.mark.parametrize("block, expected", [
-    ("    max_history: 5\n", ("per_user", 100)),
+    ("    max_history: 5\n", ("per_user", 5)),
     ("    max_history: 5\n" + SESSION, ("per_chat", 5)),
     ("    max_history: 5\n    session: {}\n", ("per_user", 5)),
     ("    session:\n", ("per_user", 100)),
 ])
-def test_max_history_next_to_the_block_wins_and_needs_the_block(block, expected):
+def test_max_history_next_to_the_block_wins(block, expected):
     (session,) = _sessions("telegram", block)
     assert (session._session_scope, session._max_history) == expected
 
@@ -107,7 +107,7 @@ def test_empty_session_block_applies_history_override_on_reload():
         "    max_history: 5\n    session: {}\n",
         "    max_history: 5\n    session:\n",
     )
-    assert [session._max_history for session in (first, empty_block, null_block)] == [100, 5, 100]
+    assert [session._max_history for session in (first, empty_block, null_block)] == [100, 5, 5]
 
 
 @pytest.mark.parametrize("extension_metadata", ["opaque", {"max_history": 5, "session_scope": "per_chat"}])

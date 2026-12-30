@@ -2156,21 +2156,16 @@ Your Role: {self.role}
                         agent_name=self.name,
                         workspace_root=working_folder(),
                     )
-                    if isinstance(self._approval_permissions, dict):
-                        _mgr.load_rules_from_config(self._approval_permissions)
-                    elif isinstance(self._approval_permissions, (list, tuple)):
+                    if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
-                            if isinstance(_rule, PermissionRule):
-                                _mgr.add_rule(_rule, persist=False)  # for this agent only
+                            if not isinstance(_rule, PermissionRule):
+                                raise ValueError(f"a list of rules must hold PermissionRule objects, got {_rule!r}")
+                            _mgr.add_rule(_rule, persist=False)  # for this agent only
+                    elif self._approval_permissions:
+                        _mgr.load_rules_from_config(self._approval_permissions)
                 self._permission_manager = _mgr
-            except Exception as _e:
-                if _operator_rules or get_user_permissions():
-                    raise ValueError(
-                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
-                    ) from _e
-                logging.getLogger(__name__).warning(
-                    "Could not initialize PermissionManager from permissions config: %s", _e
-                )
+            except Exception as _e:  # never run without rules that someone wrote
+                raise ValueError(f"The permission rules could not be applied to agent {self.name!r}: {_e}") from _e
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}
@@ -2836,6 +2831,9 @@ Your Role: {self.role}
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
         clone._team_named_user = self._team_named_user
+        # learn=False and tools=[] keep a bot's defaults off; unset and off look the same above.
+        clone._learn_enabled = self._learn_enabled
+        clone._explicit_empty_tools = getattr(self, "_explicit_empty_tools", False)
         # Settings made on the agent after it was built are not in its configuration.
         if self._policy is not None:
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
@@ -3337,84 +3335,43 @@ Your Role: {self.role}
             monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
-    def _create_llm_summarize_fn(self) -> Optional[Callable]:
+    def _create_llm_summarize_fn(self) -> Callable:
         """
-        Create an LLM summarization function using the agent's LLM.
-        
-        Returns a function that can be used by the context optimizer to
-        intelligently summarize conversation history.
-        
+        Create the summarization function of the context manager.
+
         Returns:
-            Callable that takes (messages, max_tokens) and returns summary string,
-            or None if LLM is not available.
+            ``summarize(content, max_tokens)`` for a list of old messages or the text of
+            one long tool output. It raises when the model gives no summary: the optimizers
+            then shorten the messages without a model. ``summarize.ask(prompt)`` sends a
+            prompt as it is, for the conversation analyzer.
         """
-        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
-            """Summarize conversation messages or a single raw tool result."""
-            tool_output = isinstance(messages, str)
+        def ask(prompt: str, max_tokens: Optional[int] = None) -> str:
             try:
-                # Resolve the auxiliary model before budgeting its request.
-                primary_model = self.llm if isinstance(self.llm, str) else None
-                try:
-                    from ..config.loader import get_small_model
-                    model_name = get_small_model(
-                        primary_model=primary_model, fallback=DEFAULT_MODEL
-                    ) or DEFAULT_MODEL
-                except Exception:
-                    model_name = primary_model or DEFAULT_MODEL
-
-                prompt_template = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{{}}
-
-Summary:"""
-                if tool_output:
-                    from ..context.budgeter import resolved_model_limit
-                    from ..context.manager import _fit_user_message
-                    from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
-
-                    # Leave room for the request framing and the generated summary.
-                    # Unknown model names use a conservative window.
-                    model_limit = resolved_model_limit(model_name) or 8192
-                    frame = {"role": "user", "content": prompt_template.format("tool: ")}
-                    input_budget = model_limit - max_tokens - estimate_messages_tokens([frame])
-                    evidence = {"role": "user", "content": messages}
-                    if estimate_message_tokens(evidence) > input_budget:
-                        evidence = _fit_user_message(evidence, input_budget)
-                        if evidence is None:
-                            return ""
-                    conversation_text = f"tool: {evidence['content']}"
-                else:
-                    conversation_text = "\n".join([
-                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                        for m in messages if m.get('content')
-                    ])
-
-                client = _get_llm_functions()['get_openai_client'](
-                    api_key=self.api_key, base_url=self.base_url
-                )
-                # Native OpenAI summaries need no retrievable response.
-                client_base_url = getattr(client, "base_url", self.base_url)
-                storage = {"store": False} if not client_base_url else {}
-                response = client.create_completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
-                    max_tokens=max_tokens,
-                    temperature=0.3,
-                    **storage,
-                )
-
-                summary = response.choices[0].message.content
-                if tool_output:
-                    # An empty summary tells the optimizer to keep the original tool result.
-                    return summary if isinstance(summary, str) and summary.strip() else ""
-                return summary or "[Summary unavailable]"
+                return self._ask_helper_model(prompt, max_tokens=max_tokens)
             except Exception as e:
-                logger.debug(f"LLM summarization failed: {e}")
-                if tool_output:
-                    return ""
-                return f"[Previous conversation summary - {len(messages)} messages]"
-        
+                logger.warning("The model gave no summary, so the context is only shortened: %s", e)
+                raise
+
+        def llm_summarize(content: Any, max_tokens: int = 500) -> str:
+            """Summarize messages or one text with this agent's model, or its ``small_model``."""
+            is_tool_output = isinstance(content, str)
+            kind = "tool output" if is_tool_output else "conversation"
+            template = (
+                f"Summarize the following {kind} in a concise way that preserves key information, "
+                f"decisions, and context. Keep the summary under {max_tokens} tokens.\n\n"
+                f"{kind.capitalize()}:\n{{}}\n\nSummary:"
+            )
+            if is_tool_output:
+                content = self._fit_helper_input(content, template.format(""), max_tokens)
+                if content is None:
+                    return ""  # no room for any of it: the optimizer keeps the original
+            else:
+                content = "\n".join(
+                    f"{m.get('role', 'unknown')}: {str(m['content'])[:500]}" for m in content if m.get("content")
+                )
+            return ask(template.format(content), max_tokens)
+
+        llm_summarize.ask = ask
         return llm_summarize
 
     @property
@@ -6357,6 +6314,8 @@ Summary:"""
         it stays auditable without reaching the caller. The rejection is also
         exposed programmatically via :attr:`last_guardrail_error`.
         """
+        if isinstance(error, (BudgetExceededError, InterruptedError)):
+            raise error  # the turn was stopped; no guardrail refused anything
         self._mark_db_run_error()
         self._mark_planned_turn_blocked()
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
@@ -6638,7 +6597,7 @@ Summary:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            time.sleep(total_delay)
+            self._wait_in_turn(total_delay)
 
             # Regenerate response for retry
             try:
@@ -6662,6 +6621,8 @@ Summary:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -6686,6 +6647,7 @@ Summary:"""
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .retry_utils import interruptible_sleep
         from .tool_execution import _active_turn_cancel
 
         turn = _active_turn_cancel.get()
@@ -6735,7 +6697,7 @@ Summary:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            await asyncio.sleep(total_delay)
+            await interruptible_sleep(total_delay, check_interval=0.05, interrupt_fn=self._turn_is_over)
 
             # Regenerate response for retry (async version)
             try:
@@ -6760,6 +6722,8 @@ Summary:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one

@@ -150,11 +150,19 @@ def test_provenance_and_raw_configs_name_the_file(repo):
     assert [raw["agent"]["model"] for raw in resolver.discover_raw_configs()] == ["project", "personal"]
 
 
-@pytest.mark.parametrize("broken", ["agent: x\n", "permissions: [\n"])
-def test_a_broken_personal_file_leaves_the_rules_of_the_others(repo, broken):
+def test_a_broken_personal_file_leaves_the_rules_of_the_others(repo):
     from praisonai_code.cli.features._approval_bridge import _user_rules
 
     _user({"permissions": {"read:*.txt": "deny"}})
     _project(repo, {"permissions": {"bash:*": "deny"}})
-    _personal(repo, broken)
+    _personal(repo, "agent: x\n")
     assert _user_rules()() == {"read:*.txt": "deny", "bash:*": "deny"}
+
+
+def test_a_personal_file_with_rules_that_cannot_be_read_stops_the_run(repo):
+    from praisonai_code.cli.features._approval_bridge import _user_rules
+    from praisonaiagents.permissions.config_rules import PermissionRulesError
+
+    _personal(repo, "permissions: [\n")
+    with pytest.raises(PermissionRulesError, match="cannot be read"):
+        _user_rules()()

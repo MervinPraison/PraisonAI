@@ -126,3 +126,43 @@ def test_older_core_without_helper_does_not_crash(tmp_path, monkeypatch):
     assert _backend(tmp_path)._render_preview(req) is None
     args = {"filepath": "a", "old_string": "o", "new_string": "n"}
     assert render_change_preview("edit_file", args) is None
+
+
+def test_a_long_command_can_be_read_in_full(tmp_path, monkeypatch, capsys):
+    command = "echo " + "a" * 4990 + "THE-END"
+    req = ApprovalRequest(tool_name="execute_command", arguments={"command": command}, risk_level="high")
+    backend = InteractiveCLIApprovalBackend(project_dir=str(tmp_path))
+    answers = iter(["d", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    backend._prompt_user(req)
+    shown = capsys.readouterr().out
+    assert "more characters)" in shown and "[v] View the whole call" in shown
+    answers = iter(["v", "a"])
+    assert backend._prompt_user(req)[0] is True
+    assert command in capsys.readouterr().out
+
+
+def test_control_codes_of_a_change_are_shown_as_escapes(tmp_path, monkeypatch, capsys):
+    args = {"filepath": str(tmp_path / "a.txt"), "content": "one\x1b[2K\rtwo\r\nthree\n"}
+    req = ApprovalRequest(tool_name="write_file", arguments=args, risk_level="high")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
+    shown = capsys.readouterr().out
+    assert "+one\\x1b[2K" in shown and "one\x1b" not in shown and "+three" in shown
+
+
+def test_an_argument_name_cannot_pass_for_a_line_of_the_prompt(capsys):
+    request = ApprovalRequest(tool_name="t", arguments={"a\x1b[2K\nRisk: low": "x"}, risk_level="high")
+    shown = InteractiveCLIApprovalBackend()._format_tool_call(request)
+    InteractiveCLIApprovalBackend._print_whole_call(request)
+    for text in (shown, capsys.readouterr().out.rstrip("\n")):
+        assert "\x1b" not in text and "\n" not in text
+
+
+def test_a_command_cannot_pass_for_an_option_of_the_prompt(tmp_path, monkeypatch, capsys):
+    command = "ls\n  [d] Allow nothing"
+    req = ApprovalRequest(tool_name="run\n  [x] y", arguments={"command": command}, risk_level="high")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
+    options = [line[:5] for line in capsys.readouterr().out.splitlines() if line.startswith("  [")]
+    assert options == ["  [a]", "  [A]", "  [T]", "  [d]", "  [D]"]

@@ -26,7 +26,7 @@
 //!
 //! # The manager alone
 //!
-//! ```rust,ignore
+//! ```rust
 //! use praisonai::{FailoverManager, AuthProfile, FailoverConfig};
 //!
 //! let mut manager = FailoverManager::new(FailoverConfig::default());
@@ -55,10 +55,11 @@ pub use provider::FailoverProvider;
 ///
 /// The name in JSON is that of `Display`. The names that 0.5.1 and earlier wrote,
 /// such as `RateLimited`, can still be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderStatus {
     /// Provider is available for use
+    #[default]
     #[serde(alias = "Available")]
     Available,
     /// Provider is rate limited
@@ -70,12 +71,6 @@ pub enum ProviderStatus {
     /// Provider is disabled
     #[serde(alias = "Disabled")]
     Disabled,
-}
-
-impl Default for ProviderStatus {
-    fn default() -> Self {
-        Self::Available
-    }
 }
 
 impl std::fmt::Display for ProviderStatus {

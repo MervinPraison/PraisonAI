@@ -42,10 +42,11 @@ use std::sync::OnceLock;
 // =============================================================================
 
 /// Action to take when a policy is triggered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAction {
     /// Allow the action
+    #[default]
     Allow,
     /// Block the action
     Block,
@@ -57,12 +58,6 @@ pub enum PolicyAction {
     Redact,
     /// Log and allow
     Log,
-}
-
-impl Default for PolicyAction {
-    fn default() -> Self {
-        PolicyAction::Allow
-    }
 }
 
 // =============================================================================

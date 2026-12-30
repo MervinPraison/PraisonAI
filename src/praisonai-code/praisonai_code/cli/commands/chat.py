@@ -15,6 +15,15 @@ from praisonai_code.cli.utils.env_utils import scopes_no_plugins
 app = typer.Typer(help="Terminal-native interactive chat mode")
 
 
+def _one_of(*choices: str):
+    """Callback for an option that takes one of a few words."""
+    def check(value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in choices:
+            raise typer.BadParameter(f"{value!r} is not one of: {', '.join(choices)}")
+        return value
+    return check
+
+
 def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, str, None]:
     """
     Parse memory CLI flag to value for Agent.
@@ -112,6 +121,44 @@ def chat_main(
         help="Enable context management. Use --context for default",
         is_flag=False,
         flag_value="true",
+    ),
+    context_auto_compact: Optional[bool] = typer.Option(
+        None, "--context-auto-compact/--no-context-auto-compact", rich_help_panel="Context",
+        help="Compact the conversation when it nears the limit of the model (default: on)",
+    ),
+    context_strategy: Optional[str] = typer.Option(
+        None, "--context-strategy", rich_help_panel="Context", help="How to compact: smart (default), truncate, sliding_window, summarize, prune_tools",
+        callback=_one_of("smart", "truncate", "sliding_window", "summarize", "prune_tools"),
+    ),
+    context_threshold: Optional[float] = typer.Option(
+        None, "--context-threshold", min=0.0, max=1.0, rich_help_panel="Context",
+        help="Share of the usable budget at which to compact (default: 0.8)",
+    ),
+    context_output_reserve: Optional[int] = typer.Option(
+        None, "--context-output-reserve", min=0, rich_help_panel="Context",
+        help="Tokens to keep free for the answer (default: 8000)",
+    ),
+    context_monitor: Optional[bool] = typer.Option(
+        None, "--context-monitor", rich_help_panel="Context", help="Write a snapshot of the context to a file",
+    ),
+    context_monitor_path: Optional[str] = typer.Option(
+        None, "--context-monitor-path", rich_help_panel="Context", help="Snapshot file (default: ./context.txt)",
+    ),
+    context_monitor_format: Optional[str] = typer.Option(
+        None, "--context-monitor-format", rich_help_panel="Context", help="Snapshot format: human (default) or json",
+        callback=_one_of("human", "json"),
+    ),
+    context_monitor_frequency: Optional[str] = typer.Option(
+        None, "--context-monitor-frequency", rich_help_panel="Context",
+        help="When to write: turn (default), overflow (near the limit) or manual (only /context dump)",
+        callback=_one_of("turn", "overflow", "manual"),
+    ),
+    context_redact: Optional[bool] = typer.Option(
+        None, "--context-redact/--no-context-redact", rich_help_panel="Context",
+        help="Hide keys and passwords in snapshots (default: on)",
+    ),
+    context_show_config: bool = typer.Option(
+        False, "--context-show-config", rich_help_panel="Context", help="Print the context settings and exit",
     ),
     output: Optional[str] = typer.Option(
         None, "--output", "-o",
@@ -225,6 +272,26 @@ def chat_main(
     except Exception:
         from praisonai_code.llm.env import DEFAULT_FALLBACK_MODEL
         resolved_model = model or DEFAULT_FALLBACK_MODEL
+
+    from praisonai_code.cli.features.context_manager import context_overrides
+    # Called as a plain function (ctx=None), the options hold Typer's defaults, not values.
+    context_options = {} if ctx is None else context_overrides(
+        auto_compact=context_auto_compact,
+        strategy=context_strategy,
+        compact_threshold=context_threshold,
+        output_reserve=context_output_reserve,
+        monitor_enabled=context_monitor,
+        monitor_path=context_monitor_path,
+        monitor_format=context_monitor_format,
+        monitor_frequency=context_monitor_frequency,
+        redact_sensitive=context_redact,
+    )
+    if context_show_config is True:
+        from rich.console import Console
+        from praisonai_code.cli.features.context_manager import ContextManagerHandler, handle_context_command
+        handler = ContextManagerHandler(model=resolved_model, cli_overrides=context_options)
+        handle_context_command(Console(), "config", {}, handler)
+        return
 
     _headless = bool(json_output) or not _sys.stdin.isatty()
 
@@ -342,6 +409,7 @@ def chat_main(
         reflection=reflection,
         planning=planning,
         context=context,
+        context_options=context_options,
         execution=execution,
         caching=caching,
         # --tools/--toolset restrict the interactive session's callable set via

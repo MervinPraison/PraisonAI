@@ -356,7 +356,11 @@ describe('access', () => {
     expect(await allowed(own('ip-filter'))).toBe(false);
     expect(await allowed(own('ip-filter'), { 'x-api-key': 'k' })).toBe(true);
     expect(await allowed({ policies: [{ name: 'admin', type: 'authenticate', auth: { method: 'api-key' }, match: { path: '/admin' } }] })).toBe(true);
-    expect(await allowed({ apiKeys: [] })).toBe(true);
+    // A list without a key in it is not the same as no list.
+    const warned = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await allowed({ apiKeys: [] })).toBe(false);
+    warned.mockRestore();
+    expect(await allowed({ apiKeys: undefined })).toBe(true);
     const added = new MCPSecurity();
     added.addApiKey('k');
     expect(await added.check({})).toMatchObject({ allowed: false, code: 401 });

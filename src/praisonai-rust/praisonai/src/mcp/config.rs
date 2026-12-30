@@ -174,7 +174,7 @@ impl TransportConfig {
 /// A stdio server runs with this user's rights. `allow_fs` and `allow_network`
 /// **cannot restrict it**; run it in a container for that. A configuration that
 /// lists specific paths or hosts for one is refused rather than ignored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SecurityConfig {
     /// Allow file system access (advisory, see above)
     pub allow_fs: bool,
@@ -186,18 +186,6 @@ pub struct SecurityConfig {
     pub allowed_hosts: Vec<String>,
     /// Allowed paths for file system access
     pub allowed_paths: Vec<String>,
-}
-
-impl Default for SecurityConfig {
-    fn default() -> Self {
-        Self {
-            allow_fs: false,
-            allow_network: false,
-            allow_env: false,
-            allowed_hosts: Vec::new(),
-            allowed_paths: Vec::new(),
-        }
-    }
 }
 
 impl SecurityConfig {

@@ -15,11 +15,12 @@ use std::collections::HashMap;
 // =============================================================================
 
 /// A2A Task State enum. Written as in A2A 0.3; the names of 1.0 are read too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum A2ATaskState {
     /// Task is pending
     #[serde(rename = "submitted", alias = "pending", alias = "TASK_STATE_SUBMITTED")]
+    #[default]
     Pending,
     /// Task is running
     #[serde(rename = "working", alias = "running", alias = "TASK_STATE_WORKING")]
@@ -45,12 +46,6 @@ pub enum A2ATaskState {
     /// Any other state
     #[serde(other)]
     Unknown,
-}
-
-impl Default for A2ATaskState {
-    fn default() -> Self {
-        Self::Pending
-    }
 }
 
 /// A2A Agent Skill definition
@@ -279,8 +274,6 @@ pub struct A2A {
     pub prefix: String,
     /// OpenAPI tags
     pub tags: Vec<String>,
-    /// Agent card cache
-    agent_card: Option<A2AAgentCard>,
 }
 
 impl A2A {
@@ -288,13 +281,12 @@ impl A2A {
     pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
         let name = name.into();
         Self {
-            description: format!("{} via A2A", &name),
+            description: format!("{} via A2A", name),
             name,
             url: url.into(),
             version: "1.0.0".to_string(),
             prefix: String::new(),
             tags: vec!["A2A".to_string()],
-            agent_card: None,
         }
     }
 
@@ -536,7 +528,7 @@ impl AGUI {
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
         Self {
-            description: format!("{} via AG-UI", &name),
+            description: format!("{} via AG-UI", name),
             name,
             prefix: String::new(),
             tags: vec!["AGUI".to_string()],

@@ -21,6 +21,41 @@ from ..protocols import ScopeRequiredError
 
 logger = get_logger(__name__)
 
+# What a user can set for mem0 itself inside vector_store.config
+_MEM0_SECTIONS = (
+    "vector_store", "llm", "embedder", "graph_store", "reranker", "history_db_path", "version",
+    "custom_instructions", "custom_fact_extraction_prompt", "custom_update_memory_prompt",
+)
+
+
+def mem0_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The knowledge configuration as mem0 understands it.
+
+    ``vector_store.provider == "mem0"`` only chooses this adapter; mem0 keeps its
+    entries in the store named inside ``vector_store.config``, or else in Chroma.
+    A configuration that was written for mem0 comes back unchanged.
+    """
+    config = {key: value for key, value in config.items() if key not in ("chunker", "custom_prompt")}
+    store = config.get("vector_store")
+    if isinstance(store, dict) and store.get("provider") == "mem0":
+        settings = {key: value for key, value in (store.get("config") or {}).items() if value is not None}
+        sections = {key: settings.pop(key) for key in _MEM0_SECTIONS if key in settings}
+        if settings.get("path"):
+            # The Chroma backend of knowledge may use this folder, with other records.
+            settings["path"] = os.path.join(settings["path"], "mem0")
+        config["vector_store"] = {"provider": "chroma", "config": settings}
+        config.update(sections)
+    reranker = config.get("reranker")
+    if isinstance(reranker, dict):
+        # "enabled" and "default_rerank" are PraisonAI's own switches
+        reranker = {key: reranker[key] for key in ("provider", "config") if key in reranker}
+        if reranker:
+            config["reranker"] = reranker
+        else:
+            del config["reranker"]
+    return config
+
+
 class Mem0Adapter:
     """
     Adapter implementing KnowledgeStoreProtocol for mem0 backend.
@@ -78,11 +113,11 @@ class Mem0Adapter:
         except ImportError:
             raise ImportError(
                 "mem0ai is not installed. "
-                "Run: pip install 'praisonaiagents[memory]'"
+                "Run: pip install 'praisonaiagents[knowledge]'"
             )
         
         if self._config:
-            return Memory.from_config(self._config)
+            return Memory.from_config(mem0_config(self._config))
         return Memory()
     
     def _check_scope(
@@ -269,6 +304,8 @@ class Mem0Adapter:
             # Convert content to messages format for mem0
             if isinstance(content, str):
                 messages = [{"role": "user", "content": content}]
+                # A document is stored word for word; mem0 would rewrite it into facts about a user.
+                kwargs.setdefault("infer", False)
             elif isinstance(content, list):
                 messages = content
             else:
@@ -283,15 +320,10 @@ class Mem0Adapter:
                 **kwargs,
             )
             
-            # Extract ID from result
-            result_id = ""
-            if isinstance(result, dict):
-                result_id = result.get("id", "")
-            elif isinstance(result, list) and result:
-                result_id = result[0].get("id", "") if isinstance(result[0], dict) else ""
+            from ...memory.adapters.factories import mem0_added_id
             
             return AddResult(
-                id=str(result_id),
+                id=mem0_added_id(result),
                 success=True,
                 message="Content added successfully",
                 metadata={"raw_result": result} if result else {},
@@ -382,13 +414,21 @@ class Mem0Adapter:
         Args:
             item_id: ID of the item to update
             content: New content
-            **kwargs: Additional options
+            **kwargs: ``metadata`` is passed on where the installed mem0 accepts it
             
         Returns:
             AddResult with operation status
         """
         try:
-            result = self.memory.update(item_id, str(content))
+            from ...memory.adapters.factories import mem0_parameters
+            
+            options = {}
+            if kwargs.get("metadata") is not None:
+                if "metadata" in mem0_parameters(self.memory.update):
+                    options["metadata"] = kwargs["metadata"]
+                else:
+                    logger.warning("This version of mem0ai cannot change metadata; only the text was updated")
+            result = self.memory.update(item_id, str(content), **options)
             return AddResult(
                 id=item_id,
                 success=True,

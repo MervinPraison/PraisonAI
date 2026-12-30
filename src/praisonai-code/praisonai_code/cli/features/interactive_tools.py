@@ -872,10 +872,15 @@ def _load_acp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
+        runtime, all_tools = _get_shared_runtime(config)
         
         for tool in all_tools:
             name = tool.__name__
+            if name == "acp_execute_command":
+                from praisonaiagents.tools.path_safety import start_folder
+
+                # The folder a call starts in, for the agent's permission check.
+                tool.command_folder = functools.partial(start_folder, os.path.realpath(runtime.config.workspace))
             if name.startswith("acp_"):
                 tools[name] = tool
         

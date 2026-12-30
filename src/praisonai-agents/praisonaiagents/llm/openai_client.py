@@ -3387,7 +3387,7 @@ class OpenAIClient:
                     if not _try_append_multimodal_tool_result(
                         messages, _tool_result_for_mm, _tc_id,
                         function_name=function_name,
-                        deferred_followups=_deferred_media_followups,
+                        deferred_followups=_deferred_media_followups, model=model,
                     ):
                         messages.append({
                             "role": "tool",
@@ -3686,7 +3686,7 @@ class OpenAIClient:
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
-                            deferred_followups=_deferred_media_followups,
+                            deferred_followups=_deferred_media_followups, model=model,
                         ):
                             messages.append({
                                 "role": "tool",

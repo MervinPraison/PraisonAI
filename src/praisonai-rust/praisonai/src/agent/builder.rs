@@ -53,12 +53,17 @@ impl Default for AgentConfig {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use praisonai::Agent;
+///
+/// # fn main() -> praisonai::Result<()> {
 /// let agent = Agent::new()
 ///     .name("assistant")
 ///     .instructions("You are helpful")
 ///     .model("gpt-4o-mini")
 ///     .build()?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct AgentBuilder {
     name: Option<String>,
