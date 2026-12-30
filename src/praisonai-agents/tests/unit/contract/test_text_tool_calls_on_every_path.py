@@ -59,3 +59,21 @@ def test_other_text_stays_an_answer(stub, monkeypatch, ran, weather, mode, optio
     assert ran == []
     assert answer.strip() == text
     assert len(REQUESTS) == 1
+
+
+@pytest.mark.parametrize("streams_tools", [True, False])
+@pytest.mark.parametrize("mode, options", PATHS)
+def test_a_second_call_after_a_tool_result_runs_too(stub, monkeypatch, ran, weather, mode, options, streams_tools):
+    from praisonaiagents.llm.llm import LLM
+
+    def reply(request):
+        cities = ["Paris", "Rome"][sum("sunny" in str(m.get("content")) for m in request["messages"]):]
+        call = '<tool_call>{"name": "weather", "arguments": {"city": "%s"}}</tool_call>'
+        return {"role": "assistant", "content": call % cities[0] if cities else "hello"}, "stop"
+
+    monkeypatch.setattr(contract, "_chat_reply", reply)
+    monkeypatch.setattr(LLM, "_supports_streaming_tools", lambda self: streams_tools)
+    answer = _turn(_agent("litellm_chat", stub, llm="openai/local-model", tools=[weather]), mode, **options)
+    assert ran == ["Paris", "Rome"]
+    assert answer.endswith("hello") and "Rome" not in answer
+    assert len(REQUESTS) == 3

@@ -1376,7 +1376,7 @@ Respond with ONLY a valid JSON tool call in this format:
         is never executed) and names an advertised tool. A plain JSON answer is
         never taken for a call.
         """
-        if not response_text or not formatted_tools:
+        if not isinstance(response_text, str) or not response_text or not formatted_tools:
             return None
         from .adapters import _recover_tool_call_tags
 
@@ -6272,6 +6272,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 follow_message = follow_up_response.choices[0].message
                                 follow_content = getattr(follow_message, "content", None)
                                 follow_tool_calls = getattr(follow_message, "tool_calls", None)
+                                follow_prose = follow_content
+                                if execute_tool_fn and not follow_tool_calls:
+                                    follow_tool_calls = self._recover_text_tool_calls(follow_content, formatted_tools)
+                                    if follow_tool_calls:
+                                        follow_prose = None  # the text is the call, not an answer
 
                                 # Terminal turn: no further tool calls. Yield the
                                 # final answer and stop.
@@ -6284,8 +6289,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
-                                    if follow_content:
-                                        yield follow_content
+                                    if follow_prose:
+                                        yield follow_prose
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
                                 follow_tool_calls, _ = split_at_tool_limit(
@@ -6294,8 +6299,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                                 # Any prose emitted alongside the calls is part
                                 # of the answer.
-                                if follow_content:
-                                    yield follow_content
+                                if follow_prose:
+                                    yield follow_prose
 
                                 # Record the assistant turn, then execute the new
                                 # tool calls with the same executor path as the
@@ -6531,6 +6536,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         message = response.choices[0].message
                         content = getattr(message, "content", None)
                         tool_calls = getattr(message, "tool_calls", None)
+                        prose = content
+                        if execute_tool_fn and not tool_calls:
+                            tool_calls = self._recover_text_tool_calls(content, formatted_tools)
+                            if tool_calls:
+                                prose = None  # the text is the call, not an answer
 
                         if not tool_calls or not execute_tool_fn:
                             # Nothing to dispatch: emit whatever prose we have.
@@ -6547,7 +6557,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # already in `messages`, so running the tool again
                         # cannot add information. Stop before dispatching.
                         fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
-                        if (not content and tool_call_count
+                        if (not prose and tool_call_count
                                 and fingerprint == last_tool_call_fingerprint):
                             logger.warning(
                                 "Provider repeated the same tool call with no answer at "
@@ -6561,8 +6571,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
                         # check so it is not lost when the limit is reached.
-                        if content:
-                            yield content
+                        if prose:
+                            yield prose
 
                         # Enforce the same per-turn guardrail the streaming and
                         # non-streaming loops apply (before recording the assistant turn, so no

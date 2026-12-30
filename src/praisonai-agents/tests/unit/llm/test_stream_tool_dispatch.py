@@ -3,11 +3,13 @@
 from types import SimpleNamespace
 
 import praisonaiagents.llm.llm as llm_module
+from praisonaiagents.llm.adapters import DefaultAdapter
 from praisonaiagents.llm.llm import LLM
 
 
 def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
     llm = LLM.__new__(LLM)
+    llm._provider_adapter = DefaultAdapter()
     llm.model = "gpt-4o"
     llm.tool_timeout_ms = None
     llm._build_messages = lambda **kwargs: ([], kwargs["prompt"])
@@ -84,6 +86,7 @@ def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
 
 def test_streaming_ollama_resolves_same_turn_tool_result_references(monkeypatch):
     llm = LLM.__new__(LLM)
+    llm._provider_adapter = DefaultAdapter()
     llm.model = "ollama/llama3"
     llm.tool_timeout_ms = None
     llm._build_messages = lambda **kwargs: ([], kwargs["prompt"])
@@ -163,6 +166,7 @@ def test_streaming_ollama_resolves_same_turn_tool_result_references(monkeypatch)
 
 def test_streaming_cancel_skips_follow_up_completion(monkeypatch):
     llm = LLM.__new__(LLM)
+    llm._provider_adapter = DefaultAdapter()
     llm.model = "gpt-4o"
     llm.tool_timeout_ms = None
     llm._build_messages = lambda **kwargs: ([], kwargs["prompt"])
