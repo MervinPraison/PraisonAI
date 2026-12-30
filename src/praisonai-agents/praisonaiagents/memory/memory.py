@@ -99,6 +99,13 @@ class Memory(MemoryCoreMixin):
       }
     }
     
+    For Chroma, set `chroma_use_configured_embedder=True` to use the same
+    configured embedder for reads and writes in a separate
+    `configured-embeddings-v1` directory under `rag_db_path`. This starts
+    with an empty collection. It leaves existing vectors in the original
+    store. Only use upgraded writers for the new directory, and choose a
+    different collection when changing its embedding model.
+
     Note: Graph memory requires "mem0ai[graph]" installation and works alongside 
     vector-based memory for enhanced relationship-aware retrieval.
     """
@@ -159,17 +166,24 @@ class Memory(MemoryCoreMixin):
         
         # Try to get preferred adapter, fallback to available ones
         adapter = None
-        provider_explicitly_requested = provider != "rag"  # "rag" is default, others are explicit
+        use_configured_embedder = (
+            adapter_name == "chroma" and self.cfg.get("chroma_use_configured_embedder") is True
+        )
+        provider_explicitly_requested = provider != "rag"
         
         try:
             adapter_config = self._get_adapter_config_for_provider(adapter_name)
             adapter = get_memory_adapter(adapter_name, **adapter_config)
         except RuntimeError as exc:
+            if use_configured_embedder:
+                raise
             self._log_verbose(
                 f"Failed to initialize '{adapter_name}': {exc}",
                 logging.WARNING,
             )
             adapter = None
+        if use_configured_embedder and adapter is None:
+            raise RuntimeError("Configured Chroma memory adapter is unavailable")
         
         if adapter is None:
             # If the provider was explicitly requested, try to give a helpful error message
@@ -246,8 +260,14 @@ class Memory(MemoryCoreMixin):
         
         # Extract embedding model for legacy compatibility
         self.embedder_config = self.cfg.get("embedder", {})
-        self.embedding_model = self._configured_embedding_model(self.embedder_config)
-        
+        if isinstance(self.embedder_config, dict):
+            embedder_model_config = self.embedder_config.get("config", {})
+            self.embedding_model = embedder_model_config.get("model", "text-embedding-3-small")
+        else:
+            self.embedding_model = "text-embedding-3-small"
+        if use_configured_embedder:
+            self.embedding_model = adapter.configured_embedding_model
+
         # Determine embedding dimensions for legacy compatibility
         self.embedding_dimensions = self._get_embedding_dimensions(self.embedding_model)
         
@@ -325,7 +345,12 @@ class Memory(MemoryCoreMixin):
         config = {}
         
         # Add embedding model configuration
-        config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
+        embedder_config = self.cfg.get("embedder", {})
+        if isinstance(embedder_config, dict):
+            embedder_model_config = embedder_config.get("config", {})
+            config["embedding_model"] = embedder_model_config.get("model", "text-embedding-3-small")
+        else:
+            config["embedding_model"] = "text-embedding-3-small"
         
         # Add project data directory paths for file-based adapters
         from ..paths import get_project_data_dir
@@ -375,6 +400,10 @@ class Memory(MemoryCoreMixin):
             return {
                 "verbose": base_config.get("verbose", 0)
             }
+        elif provider_name == "chroma" and self.cfg.get("chroma_use_configured_embedder") is True:
+            base_config["use_configured_embedder"] = True
+            base_config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
+            return base_config
         elif provider_name in ["mem0", "chroma", "mongodb"]:
             # Factory-based adapters accept full config
             return base_config
@@ -735,6 +764,8 @@ class Memory(MemoryCoreMixin):
                 adapter_success = True
                 ident = result_id  # Use adapter-provided ID
             except Exception as e:
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    raise
                 logger.warning(f"Failed to store via memory adapter, falling back to direct storage: {e}")
         
         # Only use direct storage if adapter failed or doesn't exist
@@ -1103,6 +1134,8 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_short_term"):
                 self.memory_adapter.reset_short_term()
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
                     f"{type(self.memory_adapter).__name__} does not support "
@@ -1167,6 +1200,8 @@ class Memory(MemoryCoreMixin):
                 adapter_success = True
                 ident = result_id  # Use adapter-provided ID (mirrors store_short_term)
             except Exception as e:
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    raise
                 logger.warning(f"Failed to store via memory adapter, falling back to direct storage: {e}")
 
         # Store in MongoDB if enabled (first priority)
@@ -1500,6 +1535,8 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_long_term"):
                 self.memory_adapter.reset_long_term()
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
                     f"{type(self.memory_adapter).__name__} does not support "

@@ -1,18 +1,27 @@
-"""The Chroma memory adapter embeds with the model set in the memory config."""
+"""Chroma model selection and legacy-store compatibility without provider calls."""
+import importlib
 import sys
 import types
 
 import pytest
 
+SMALL = "text-embedding-3-small"
+LARGE = "text-embedding-3-large"
+
 
 class _Collection:
-    def __init__(self):
+    def __init__(self, metadata):
+        self.metadata = metadata
         self.rows = []
 
     def add(self, documents, metadatas, ids, embeddings):
+        if self.rows and len(embeddings[0]) != len(self.rows[0][3]):
+            raise ValueError("embedding dimension differs from collection")
         self.rows.extend(zip(ids, documents, metadatas, embeddings))
 
     def query(self, query_embeddings, n_results, include=None):
+        if self.rows and len(query_embeddings[0]) != len(self.rows[0][3]):
+            raise ValueError("query dimension differs from collection")
         rows = self.rows[:n_results]
         return {
             "ids": [[r[0] for r in rows]],
@@ -22,21 +31,32 @@ class _Collection:
         }
 
 
-class _Client:
-    def __init__(self, path=None, settings=None):
-        self.collection = _Collection()
-
-    def get_collection(self, name):
-        return self.collection
-
-    def create_collection(self, name, metadata=None):
-        return self.collection
-
-
 @pytest.fixture
 def embedded_with(monkeypatch, tmp_path):
+    stores = {}
+
+    class Client:
+        def __init__(self, path, settings):
+            self.collections = stores.setdefault(path, {})
+
+        def get_collection(self, name):
+            return self.collections[name]
+
+        def create_collection(self, name, metadata=None):
+            assert name not in self.collections
+            collection = self.collections[name] = _Collection(metadata)
+            return collection
+
+        def get_or_create_collection(self, name, metadata):
+            if name in self.collections:
+                return self.collections[name]
+            return self.create_collection(name, metadata)
+
+        def delete_collection(self, name):
+            del self.collections[name]
+
     chromadb = types.ModuleType("chromadb")
-    chromadb.PersistentClient = _Client
+    chromadb.PersistentClient = Client
     config = types.ModuleType("chromadb.config")
     config.Settings = lambda **kwargs: kwargs
     chromadb.config = config
@@ -45,86 +65,101 @@ def embedded_with(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.chdir(tmp_path)
 
-    import importlib
-    embedding_module = importlib.import_module("praisonaiagents.embedding")
-
     models = []
 
     def fake_embedding(text, model=None, **kwargs):
         models.append(model)
-        return types.SimpleNamespace(embeddings=[[0.1, 0.2, 0.3]])
+        return types.SimpleNamespace(embeddings=[[0.1, 0.2, 0.3] if model == LARGE else [0.1, 0.2]])
 
+    embedding_module = importlib.import_module("praisonaiagents.embedding")
     monkeypatch.setattr(embedding_module, "embedding", fake_embedding, raising=False)
     return models
 
 
-def _memory(tmp_path):
+def _memory(tmp_path, model=LARGE, provider="openai", **options):
     from praisonaiagents.memory.memory import Memory
+
     return Memory(config={
         "provider": "chroma",
         "rag_db_path": str(tmp_path / "chroma"),
-        "embedder": {"provider": "openai", "config": {"model": "text-embedding-3-large"}},
+        "embedder": {"provider": provider, "config": {"model": model}},
+        **options,
     })
 
 
-def test_store_uses_configured_embedding_model(embedded_with, tmp_path):
-    memory = _memory(tmp_path)
-    from praisonaiagents.memory.adapters.factories import ChromaMemoryAdapter
-    assert isinstance(memory.memory_adapter, ChromaMemoryAdapter)
-
-    memory.store_long_term("the user prefers dark mode")
-    memory.store_short_term("we are talking about themes")
-
-    assert embedded_with == ["text-embedding-3-large", "text-embedding-3-large"]
-
-
-def test_store_and_search_embed_with_the_same_model(embedded_with, tmp_path):
-    memory = _memory(tmp_path)
-    memory.store_long_term("the user prefers dark mode")
-    results = memory.search_long_term("dark mode", limit=3)
-
-    assert results and "dark mode" in results[0]["text"]
-    assert embedded_with == ["text-embedding-3-large", "text-embedding-3-large"]
+def test_configured_store_preserves_legacy_data_and_reopens(embedded_with, tmp_path):
+    legacy = _memory(tmp_path, model=SMALL)
+    legacy.store_long_term("legacy text")
+    configured = _memory(tmp_path, chroma_use_configured_embedder=True)
+    assert configured.search_long_term("legacy text") == []
+    configured.store_long_term("configured text")
+    reopened = _memory(tmp_path, chroma_use_configured_embedder=True)
+    assert "configured text" in reopened.search_long_term("configured text")[0]["text"]
+    assert "legacy text" in legacy.search_long_term("legacy text")[0]["text"]
+    assert embedded_with == [SMALL, LARGE, LARGE, LARGE, LARGE, SMALL]
 
 
-def test_per_call_embedding_model_still_wins(embedded_with, tmp_path):
-    memory = _memory(tmp_path)
-    memory.memory_adapter.store_long_term("x", embedding_model="custom-model")
-    assert embedded_with == ["custom-model"]
+def test_legacy_model_routes_and_per_call_overrides_are_preserved(embedded_with, tmp_path):
+    legacy = _memory(tmp_path, model="nomic-embed-text", provider="ollama")
+    legacy.store_short_term("legacy text")
+    assert legacy.search_short_term("legacy text")[0]["text"] == "legacy text"
+    legacy.memory_adapter.store_long_term("explicit legacy override", embedding_model=None)
+    legacy.memory_adapter.search_long_term("explicit legacy override", embedding_model="")
+    assert embedded_with == [SMALL, "nomic-embed-text", None, ""]
 
 
-def test_adapter_search_uses_configured_model_and_per_call_override(embedded_with, tmp_path):
-    # Memory.search_long_term goes through the legacy Chroma path, so call the
-    # adapter's own search method to cover it.
-    memory = _memory(tmp_path)
-    adapter = memory.memory_adapter
-    adapter.store_long_term("the user prefers dark mode")
-
-    assert "dark mode" in adapter.search_long_term("dark mode", limit=3)[0]["text"]
-    adapter.search_long_term("dark mode", limit=3, embedding_model="custom-model")
-
-    assert embedded_with == ["text-embedding-3-large", "text-embedding-3-large", "custom-model"]
+def test_configured_model_is_routed_for_both_memory_tiers(embedded_with, tmp_path):
+    memory = _memory(tmp_path, model="nomic-embed-text", provider="ollama", chroma_use_configured_embedder=True)
+    memory.store_short_term("same model")
+    assert memory.search_short_term("same model")[0]["text"] == "same model"
+    memory.store_long_term("long term")
+    assert memory.search_long_term("long term")
+    assert embedded_with == ["ollama/nomic-embed-text"] * 4
 
 
-def test_non_openai_embedder_is_routed_with_its_provider(embedded_with, tmp_path):
+def test_configured_collection_rejects_other_models_even_if_dimensions_match(embedded_with, tmp_path):
+    memory = _memory(tmp_path, model="first-model", chroma_use_configured_embedder=True)
+    memory.store_long_term("existing text")
+    with pytest.raises(RuntimeError) as raised:
+        _memory(tmp_path, model="second-model", chroma_use_configured_embedder=True)
+    assert "different or unknown" in str(raised.value.__cause__)
+    with pytest.raises(ValueError, match="must match"):
+        memory.memory_adapter.store_long_term("other model", embedding_model="second-model")
+    with pytest.raises(ValueError, match="must match"):
+        memory.memory_adapter.search_long_term("other model", embedding_model=None)
+    assert embedded_with == ["first-model"]
+
+
+def test_unmarked_collection_is_never_adopted_as_configured(embedded_with, tmp_path):
     from praisonaiagents.memory.memory import Memory
-    memory = Memory(config={
-        "provider": "chroma",
-        "rag_db_path": str(tmp_path / "chroma"),
-        "embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text"}},
-    })
-    memory.store_long_term("the user prefers dark mode")
-    memory.search_long_term("dark mode", limit=3)
 
-    assert embedded_with == ["ollama/nomic-embed-text", "ollama/nomic-embed-text"]
+    Memory(config={"provider": "chroma", "rag_db_path": str(tmp_path / "chroma" / "configured-embeddings-v1")})
+    with pytest.raises(RuntimeError) as raised:
+        _memory(tmp_path, chroma_use_configured_embedder=True)
+    assert "different or unknown" in str(raised.value.__cause__)
+    assert embedded_with == []
 
 
-def test_provider_without_model_keeps_the_default_model(embedded_with, tmp_path):
-    from praisonaiagents.memory.memory import Memory
-    memory = Memory(config={
-        "provider": "chroma",
-        "rag_db_path": str(tmp_path / "chroma"),
-        "embedder": {"provider": "ollama"},
-    })
-    memory.store_long_term("the user prefers dark mode")
-    assert embedded_with == ["text-embedding-3-small"]
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_reset_recreates_model_bound_collection_and_refreshes_search(embedded_with, tmp_path, tier):
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    memory.store_long_term("before reset")
+    getattr(memory, f"reset_{tier}_term")()
+    memory.store_long_term("after reset")
+    results = getattr(memory, f"search_{tier}_term")("after reset")
+    assert len(results) == 1 and "after reset" in results[0]["text"]
+    assert embedded_with == [LARGE, LARGE, LARGE]
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_unavailable_configured_embedder_keeps_write_failure(embedded_with, tmp_path, tier, monkeypatch):
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+
+    def broken_embedding(*args, **kwargs):
+        raise LookupError("embedder unavailable")
+
+    embedding_module = importlib.import_module("praisonaiagents.embedding")
+    monkeypatch.setattr(embedding_module, "embedding", broken_embedding)
+    with pytest.raises(LookupError, match="embedder unavailable"):
+        getattr(memory, f"store_{tier}_term")("fail")
+    assert memory.chroma_col.rows == []

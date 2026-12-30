@@ -309,12 +309,12 @@ class ChromaMemoryAdapter:
         self.chromadb = chromadb
         self.chroma_settings = chroma_settings
         
-        # Configuration
         rag_path = kwargs.get("rag_db_path", "chroma_db")
+        self.configured_embedding_model = None
+        if kwargs.get("use_configured_embedder") is True:
+            rag_path = os.path.join(rag_path, "configured-embeddings-v1")
+            self.configured_embedding_model = kwargs.get("embedding_model") or "text-embedding-3-small"
         os.makedirs(rag_path, exist_ok=True)
-        # Memory passes the embedder model from its config; the legacy search
-        # path embeds queries with the same model, so stored vectors must match.
-        self.embedding_model = kwargs.get("embedding_model") or "text-embedding-3-small"
         
         # Initialize ChromaDB client
         self.client = _create_chroma_client(chromadb, chroma_settings, rag_path)
@@ -322,14 +322,35 @@ class ChromaMemoryAdapter:
         # Initialize collection
         collection_name = kwargs.get("collection_name", "memory_store")
         self.collection_name = collection_name
+        self._collection_metadata = {"hnsw:space": "cosine"}
+        if self.configured_embedding_model is not None:
+            self._collection_metadata["praisonai:embedding_model"] = self.configured_embedding_model
+            self.collection = self.client.get_or_create_collection(
+                name=collection_name, metadata=self._collection_metadata,
+            )
+            recorded_model = (self.collection.metadata or {}).get("praisonai:embedding_model")
+            if recorded_model != self.configured_embedding_model:
+                raise ValueError(
+                    f"Chroma collection {collection_name!r} has a different or unknown embedding model. "
+                    "Use its original model or select a fresh collection for the configured embedder."
+                )
+            return
         try:
             self.collection = self.client.get_collection(name=collection_name)
         except Exception:
             self.collection = self.client.create_collection(
                 name=collection_name,
-                metadata={"hnsw:space": "cosine"}
+                metadata=self._collection_metadata
             )
     
+    def _embedding_model_for_call(self, options: Dict[str, Any]) -> Any:
+        if self.configured_embedding_model is None:
+            return options.get("embedding_model", "text-embedding-3-small")
+        model = options.get("embedding_model", self.configured_embedding_model)
+        if model != self.configured_embedding_model:
+            raise ValueError("Chroma per-call embedding model must match the collection model")
+        return model
+
     def store_short_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
         """Store in ChromaDB (short-term and long-term treated the same)."""
         return self.store_long_term(text, metadata, **kwargs)
@@ -342,7 +363,7 @@ class ChromaMemoryAdapter:
         """Store text in ChromaDB with embedding."""
         # Get embedding
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model") or self.embedding_model
+        embedding_model = self._embedding_model_for_call(kwargs)
         
         result = embedding(text, model=embedding_model)
         text_embedding = result.embeddings[0] if result.embeddings else None
@@ -369,7 +390,7 @@ class ChromaMemoryAdapter:
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB using vector similarity."""
         from praisonaiagents.embedding import embedding
-        embedding_model = kwargs.get("embedding_model") or self.embedding_model
+        embedding_model = self._embedding_model_for_call(kwargs)
         
         result = embedding(query, model=embedding_model)
         query_embedding = result.embeddings[0] if result.embeddings else None
@@ -433,7 +454,7 @@ class ChromaMemoryAdapter:
             logger.debug("Could not delete Chroma collection %r before reset", self.collection_name, exc_info=True)
         self.collection = self.client.create_collection(
             name=self.collection_name,
-            metadata={"hnsw:space": "cosine"}
+            metadata=self._collection_metadata
         )
 
     def reset_short_term(self) -> None:
