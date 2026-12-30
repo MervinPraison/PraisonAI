@@ -124,7 +124,7 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
                 goal="Execute workflow steps",
                 llm=workflow_llm,
                 tools=workflow_tools,
-                verbose=1 if workflow_verbose else 0
+                output="verbose" if workflow_verbose else None
             )
             
             print(f"[bold cyan]Running workflow: {workflow_name}[/bold cyan]")
