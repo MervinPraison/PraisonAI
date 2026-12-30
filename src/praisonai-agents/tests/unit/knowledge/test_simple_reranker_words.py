@@ -1,0 +1,88 @@
+"""The knowledge SimpleReranker must count the words a question asks about.
+
+It compared whitespace words, so "deductible?" did not match "Deductible:"
+while "what", "is" and "the" counted. The registered "simple" reranker then
+ranked a passage that only repeats the question words above the answer.
+"""
+
+import pytest
+
+from praisonaiagents.knowledge.rerankers import SimpleReranker
+
+
+def _score(query, text):
+    return SimpleReranker().rerank(query, [text])[0].score
+
+
+@pytest.mark.parametrize(
+    "query, text",
+    [
+        ("What is the deductible?", "Deductible: $500."),
+        ("What is the deductible?", "**Deductible:** $500"),
+        ("What is the deductible?", 'It has a "deductible" of $500'),
+        ("Who paid $1,200.50?", "Invoice total ($1,200.50)."),
+        ("Is it open at 10:30?", "Doors: 10:30, sharp."),
+        ("Do you support C++?", "Languages: C++, Rust."),
+        ("Do you support node.js?", "Runtimes (Node.js)."),
+    ],
+)
+def test_the_word_asked_about_counts_whatever_punctuation_is_next_to_it(query, text):
+    assert _score(query, text) > 0
+
+
+def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
+    results = SimpleReranker().rerank(
+        "What is the deductible?",
+        ["Deductible: $500.", "What is the policy number."],
+    )
+    assert [result.original_index for result in results] == [0, 1]
+    assert results[0].score > 0
+    assert results[1].score == 0
+
+
+@pytest.mark.parametrize(
+    "query, text",
+    [
+        ("Do you support C++?", "Languages: C#, C."),
+        ("Who paid $1,200.50?", "Invoice total $1,200 or 200.50."),
+        ("What is the deductible?", "What is needed is the policy number."),
+        ("What's the deductible?", "What's the policy number."),
+    ],
+)
+def test_a_different_word_does_not_count(query, text):
+    assert _score(query, text) == 0
+
+
+def test_a_contraction_of_a_common_word_does_not_count():
+    # "What's" is as common as "what"; counting it let a short passage that
+    # only repeats the question outrank the long passage with the answer.
+    long_answer = (
+        "Deductible: the amount you pay for covered health care services "
+        "before your insurance plan starts to pay, for example five hundred "
+        "dollars each year for hospital visits, surgery, laboratory tests, "
+        "prescription medicines and specialist appointments combined."
+    )
+    results = SimpleReranker().rerank(
+        "What’s the deductible?",
+        [long_answer, "What’s the policy number."],
+    )
+    assert [result.original_index for result in results] == [0, 1]
+    assert results[1].score == 0
+
+
+def test_a_question_of_only_common_words_still_matches_them():
+    assert _score("What is it?", "What it is.") > 0
+    assert _score("What’s it?", "What’s it.") > 0
+
+
+@pytest.mark.asyncio
+async def test_arerank_scores_the_same_words():
+    results = await SimpleReranker().arerank(
+        "What is the deductible?", ["Deductible: $500."]
+    )
+    assert results[0].score > 0
+
+
+def test_empty_query_or_document_scores_zero():
+    assert _score("", "Deductible: $500.") == 0
+    assert _score("What is the deductible?", "") == 0

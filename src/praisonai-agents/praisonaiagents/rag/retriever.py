@@ -13,7 +13,7 @@ No heavy imports at module level.
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Set, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from .protocols import RerankerProtocol  # one definition; this import path still works
 
@@ -318,20 +318,6 @@ class SmartRetriever:
         return filtered
 
 
-# What stands between two words: spaces, brackets, quotes and sentence marks, but
-# not the marks inside "$1,200.50", "10:30", "node.js" or "co-pay", nor those of
-# "C++" and "C#".
-_WORD_BREAK_RE = re.compile(
-    r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
-    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:/]|[,:/](?!\d)"""
-)
-
-
-def _words(text: str) -> Set[str]:
-    """The lowercase words of ``text`` without the punctuation around them."""
-    return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}
-
-
 class SimpleReranker:
     """
     Simple reranker using keyword matching.
@@ -350,11 +336,10 @@ class SimpleReranker:
         top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Rerank results by keyword overlap with query."""
-        from ..storage.sqlite import _SEARCH_STOP_WORDS
+        from ..knowledge.rerankers import _query_terms, _words
 
         # "What is the ...?" is in most passages; count the words asked about.
-        query_words = _words(query)
-        query_words = query_words - _SEARCH_STOP_WORDS or query_words
+        query_words = _query_terms(query)
         
         scored = []
         for result in results:
