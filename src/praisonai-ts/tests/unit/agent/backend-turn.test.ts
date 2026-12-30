@@ -59,7 +59,7 @@ it('names what a backend cannot carry out', () => {
   const silent = process.env.PRAISONAI_PARITY_SILENT;
   delete process.env.PRAISONAI_PARITY_SILENT;
   const warnings = ([] as string[]);
-  for (const level of ['warn', 'warnAlways'] as const) jest.spyOn(Logger, level).mockImplementation(async (text: string) => { warnings.push(text); });
+  for (const level of ['warn', 'warnAlways'] as const) jest.spyOn(Logger, level).mockImplementation(async (...[text]: any[]) => { warnings.push(text); });
   jest.spyOn(console, 'warn').mockImplementation((text: string) => { warnings.push(String(text)); });
   try {
     resetParityNotices();

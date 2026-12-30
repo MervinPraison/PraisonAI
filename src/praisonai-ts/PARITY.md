@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-26
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-30
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2296 |
+| TypeScript Features | 2304 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -759,7 +759,7 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (241 exports)</summary>
+<summary><strong>agent</strong> (244 exports)</summary>
 
 ```typescript
 import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask... } from 'praisonai';
@@ -1011,10 +1011,10 @@ import { AdapterBackendNotAvailableError, AdapterClass, AdapterCreationError, Ad
 </details>
 
 <details>
-<summary><strong>workflows</strong> (70 exports)</summary>
+<summary><strong>workflows</strong> (75 exports)</summary>
 
 ```typescript
-import { AgentFlow, AgentFlowConfig, AgentFlowRunOptions, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FileStepCache, FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult... } from 'praisonai';
+import { AgentFlow, AgentFlowConfig, AgentFlowRunOptions, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FileStepCache, FlowEvent, FlowEventSource, FlowHistoryEntry, FlowPause... } from 'praisonai';
 ```
 
 </details>
