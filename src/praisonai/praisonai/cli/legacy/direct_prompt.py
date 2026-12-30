@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+
 import argparse
 import json
 import logging
@@ -71,10 +73,57 @@ def _legacy_json_error_text(exc: BaseException) -> str:
         return str(exc)
 
 
-def _write_legacy_json_envelope(envelope: dict) -> None:
+def _write_legacy_json_envelope(envelope: dict, *, stdout=None) -> None:
     """Emit a one-line JSON object without Rich markup or wrapping on stdout."""
-    sys.stdout.write(json.dumps(envelope, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    stream = sys.stdout if stdout is None else stdout
+    stream.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def _finish_vision_output(self, prompt, result):
+    if getattr(self.args, "guardrail", None):
+        from ..features.guardrail import GuardrailHandler
+        handler = GuardrailHandler(verbose=getattr(self.args, "verbose", False))
+        handler.post_process_result(result, self.args.guardrail)
+    if getattr(self.args, "save", False):
+        self._save_output(prompt, result)
+
+
+def _run_legacy_vision_json(self, prompt, llm, stdout):
+    from ..features.image import ImageHandler
+
+    start = time.monotonic()
+    model = llm.get("model") if isinstance(llm, dict) else llm
+    result = None
+    error = None
+    try:
+        handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
+        execute_result = getattr(handler, "execute_result", None)
+        if execute_result is None:
+            raise RuntimeError("Upgrade praisonai-code to use legacy vision with --output json.")
+        outcome = execute_result(prompt=prompt, image_path=self.args.image, llm=llm)
+        model = outcome.model or model
+        if outcome.error is not None:
+            raise RuntimeError(outcome.error)
+        if not outcome.text or not outcome.text.strip():
+            raise RuntimeError("Image description returned no text.")
+        _finish_vision_output(self, prompt, outcome.text)
+        result = outcome.text
+    except Exception as exc:
+        error = _legacy_json_error_text(exc)
+
+    envelope = {
+        "result": result,
+        "status": "failed" if error is not None else "ok",
+        "model": model if isinstance(model, str) else None,
+        "duration_ms": round((time.monotonic() - start) * 1000),
+    }
+    if error is not None:
+        envelope["error"] = error
+    _write_legacy_json_envelope(envelope, stdout=stdout)
+    if error is not None:
+        sys.exit(1)
+    return result
 
 
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
@@ -465,6 +514,16 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
+    args = getattr(self, "args", None)
+    if getattr(args, "image", None) and getattr(args, "output_format", None) == "json":
+        # The modern run command owns its output and does not set this legacy flag.
+        stdout = sys.stdout
+        with redirect_stdout(sys.stderr):
+            return _handle_direct_prompt(self, prompt, vision_stdout=stdout)
+    return _handle_direct_prompt(self, prompt)
+
+
+def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
     # Process @mentions in the prompt, not in the text of a file that `run --file`
     # put in front of it: that text goes to the model as it is.
     mention_context = ""
@@ -1046,27 +1105,20 @@ def handle_direct_prompt(self, prompt):
                     return result
         
         # Image Description (Vision) - analyze existing images
-        if hasattr(self, 'args') and getattr(self.args, 'image', None):
+        if hasattr(self, "args") and getattr(self.args, "image", None):
+            if vision_stdout is not None:
+                return _run_legacy_vision_json(self, prompt, agent_config.get("llm"), vision_stdout)
+
             from ..features.image import ImageHandler
-            image_handler = ImageHandler(verbose=getattr(self.args, 'verbose', False))
+            image_handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
             result = image_handler.execute(
                 prompt=prompt,
                 image_path=self.args.image,
-                llm=agent_config.get('llm')
+                llm=agent_config.get("llm"),
             )
-            
-            # Post-process with guardrail if enabled
-            if getattr(self.args, 'guardrail', None):
-                from ..features.guardrail import GuardrailHandler
-                guardrail = GuardrailHandler(verbose=getattr(self.args, 'verbose', False))
-                guardrail.post_process_result(result, self.args.guardrail)
-            
-            # Save output if --save is enabled
-            if getattr(self.args, 'save', False):
-                self._save_output(prompt, result)
-            
+            _finish_vision_output(self, prompt, result)
             return result
-        
+
         # Image Generation - create new images from text
         if hasattr(self, 'args') and getattr(self.args, 'image_generate', False):
             from ..features.image import ImageGenerateHandler
