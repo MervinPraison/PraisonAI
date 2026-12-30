@@ -125,6 +125,15 @@ _READING_VERBS = frozenset({
 })
 # ``find_and_pay`` and ``search_replace`` do more than their first word says.
 _SECOND_STEP_WORDS = frozenset({"and", "or", "then", "replace"})
+# Tools shipped with PraisonAI that only read, though their names do not start with it.
+_BUILTIN_READERS = frozenset({
+    "code_read_file", "code_list_files", "todo_list", "schedule_list", "smtp_read_inbox", "gateway_status",
+    "analyze_code", "lint_code", "disassemble_code", "ast_grep_scan", "duckduckgo", "tavily", "exa", "searxng", "ydc",
+    "crawl_web", "web_crawl", "crawl4ai", "scrape_page", "extract_text", "extract_links",
+    "tavily_extract", "tavily_map", "exa_search_contents", "exa_find_similar", "exa_answer", "ydc_contents", "ydc_news",
+    "jira_get_issue_info", "jira_search_issues", "lsp_definition", "lsp_references", "lsp_hover",
+    "lsp_document_symbols", "lsp_workspace_symbols", "lsp_implementations", "lsp_incoming_calls", "lsp_outgoing_calls",
+})
 
 
 def _name_only_reads(function_name: str, agent: Any = None) -> bool:
@@ -136,6 +145,8 @@ def _name_only_reads(function_name: str, agent: Any = None) -> bool:
 
     # An MCP server's prefix says nothing about what its tool does.
     name = next(iter(_server_names(agent, function_name)), function_name)
+    if name in _BUILTIN_READERS:
+        return True
     words = [w.lower() for w in re.split(r"[\W_]+|(?<=[a-z0-9])(?=[A-Z])", name) if w]
     return (
         bool(words)
