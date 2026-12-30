@@ -30,6 +30,13 @@ def test_tools_discover_and_sources():
     assert _run(tools, "show-sources").exit_code == 0
 
 
+def test_tools_resolve_takes_options_before_the_name(folder):
+    (folder / "local.py").write_text("def my_tool(text: str) -> str:\n    \"\"\"Mine.\"\"\"\n    return text\n")
+    assert _run(tools, "resolve", "--tools", "local.py", "my_tool").exit_code == 0
+    assert _run(tools, "resolve", "my_tool", "--tools", "local.py").exit_code == 0
+    assert _run(tools, "resolve", "--tools", "local.py").exit_code == 1
+
+
 def test_tools_resolve_tells_success_by_its_exit_code():
     assert _run(tools, "resolve", "internet_search").exit_code == 0
     assert _run(tools, "resolve", "no_such_tool").exit_code == 1
@@ -89,6 +96,15 @@ def test_eval_batch(evaluation, folder):
     assert _run(eval_commands, "batch", "--test-file", "tests.json").exit_code == 1
 
 
+def test_eval_prints_only_json_on_stdout(monkeypatch):
+    from praisonai.cli.features.eval import EvalHandler
+
+    monkeypatch.setattr(EvalHandler, "run_criteria", lambda self, **kw: print("Summary") or {"passed": True})
+    result = _run(eval_commands, "criteria", "-i", "hi", "--criteria", "polite")
+    assert json.loads(result.stdout) == {"passed": True}
+    assert "Summary" in result.stderr
+
+
 # research --------------------------------------------------------------------------------------
 
 def test_research_options(monkeypatch, folder):
@@ -129,7 +145,13 @@ def test_skills_prompt(folder):
 
 
 def test_skills_upload(folder, monkeypatch):
-    path = str(_skill(folder))
+    path = _skill(folder)
+    (path / "scripts").mkdir()
+    (path / "scripts" / "run.py").write_text("print(1)\n")
+    (path / ".env").write_text("SECRET=1\n")
+    (path / "link.txt").symlink_to(folder / "outside.txt")
+    (folder / "outside.txt").write_text("private\n")
+    path = str(path)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert _run(skills, "upload", "--path", path).exit_code == 1
     assert _run(skills, "upload", "--path", "nothere").exit_code == 1
@@ -151,6 +173,9 @@ def test_skills_upload(folder, monkeypatch):
     result = _run(skills, "upload", "--path", path, "--title", "Mine")
     assert result.exit_code == 0 and "skill_1" in result.output
     assert sent["display_title"] == "Mine"
+    assert [(name, content) for name, content, _ in sent["files"]][1:] == [("my-skill/scripts/run.py", b"print(1)\n")]
+    assert sent["files"][0][0] == "my-skill/SKILL.md"
+    assert ".env, link.txt" in result.output
     result = _run(skills, "upload", "--path", path, "--title", "Refused")
     assert result.exit_code == 1 and "refused" in result.output
 
@@ -164,6 +189,15 @@ def test_docs_create_show_delete():
     assert _run(docs, "delete", "style").exit_code == 0
     assert _run(docs, "show", "style").exit_code == 1
     assert _run(docs, "delete", "style").exit_code == 1
+
+
+def test_docs_delete_keeps_global_documents(folder):
+    from praisonaiagents.memory.docs_manager import DocsManager
+
+    DocsManager(workspace_path=str(folder)).create_doc(name="style", content="Global.", scope="global")
+    assert "Global." in _run(docs, "show", "style").output
+    assert _run(docs, "delete", "style").exit_code == 1
+    assert "Global." in _run(docs, "show", "style").output
 
 
 # schedule --------------------------------------------------------------------------------------

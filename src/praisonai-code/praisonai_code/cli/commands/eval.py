@@ -256,6 +256,8 @@ def _names(text) -> list:
 def _run_evaluation(method: str, **arguments) -> None:
     """Run one evaluation of the praisonai package and print its result as JSON."""
     import json
+    import sys
+    from contextlib import redirect_stdout
 
     from praisonai_code._wrapper_bridge import import_wrapper_module
 
@@ -264,7 +266,8 @@ def _run_evaluation(method: str, **arguments) -> None:
     except ImportError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
-    result = getattr(evaluation.EvalHandler(), method)(**arguments)
+    with redirect_stdout(sys.stderr):  # the evaluation prints a summary, and stdout is for the JSON
+        result = getattr(evaluation.EvalHandler(), method)(**arguments)
     if "error" in result:
         typer.echo(f"Error: {result['error']}", err=True)
         raise typer.Exit(1)

@@ -517,29 +517,37 @@ class AgentSchedulerHandler:
             return 1
         
         # Create YAML config from state
-        yaml_config = {
-            'framework': 'praisonai',
-            'agents': [{
-                'name': name,
-                'role': 'Task Executor',
-                'goal': state.get('task', ''),
-                'instructions': state.get('task', ''),
-                'verbose': True
-            }],
-            'task': state.get('task', ''),
+        if state.get('recipe_name'):
+            yaml_config = {'recipe': state['recipe_name']}
+        else:
+            yaml_config = {
+                'framework': 'praisonai',
+                'agents': [{
+                    'name': name,
+                    'role': 'Task Executor',
+                    'goal': state.get('task', ''),
+                    'instructions': state.get('task', ''),
+                    'verbose': True
+                }],
+                'task': state.get('task', ''),
+            }
+        yaml_config.update({
             'schedule': {
                 'interval': state.get('interval', 'hourly'),
                 'max_retries': state.get('max_retries', 3),
                 'run_immediately': True
             }
-        }
+        })
         
         # Add optional fields
         if state.get('timeout'):
             yaml_config['schedule']['timeout'] = state['timeout']
         
-        if state.get('max_cost'):
+        if state.get('max_cost') is not None:
             yaml_config['schedule']['max_cost'] = state['max_cost']
+        
+        if state.get('deliver'):
+            yaml_config['schedule']['deliver'] = state['deliver']
         
         # Write to file
         try:
@@ -619,10 +627,11 @@ class AgentSchedulerHandler:
                 # YAML mode: Load from agents.yaml
                 yaml_path = first_arg
                 print(f"🤖 Loading agent configuration from: {yaml_path}")
+                # Without these options the file decides
                 scheduler = AgentScheduler.from_yaml(
                     yaml_path=yaml_path,
-                    interval_override=interval_override,
-                    max_retries_override=max_retries_override,
+                    interval_override=getattr(args, 'schedule_interval', None),
+                    max_retries_override=getattr(args, 'schedule_max_retries', None),
                     timeout_override=timeout_override,
                     max_cost_override=max_cost_override
                 )
@@ -677,8 +686,8 @@ class AgentSchedulerHandler:
             
             if is_yaml_mode:
                 schedule_config = scheduler._yaml_schedule_config
-                interval = interval_override or schedule_config.get('interval', 'hourly')
-                max_retries = max_retries_override or schedule_config.get('max_retries', 3)
+                interval = schedule_config.get('interval', 'hourly')
+                max_retries = schedule_config.get('max_retries', 3)
             
             print(f"Schedule: {interval}")
             print(f"Max Retries: {max_retries}")

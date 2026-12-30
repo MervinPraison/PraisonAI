@@ -699,9 +699,15 @@ def start_recipe_server(
 
     from praisonai.recipe.serve import load_config
 
-    serve_config = load_config(config)
+    try:
+        serve_config = load_config(config)
+    except FileNotFoundError as exc:
+        print(f"\n\033[91mError:\033[0m {exc}", file=sys.stderr)
+        raise typer.Exit(1)
     host = host or serve_config.get("host") or "127.0.0.1"
-    port = int(port or serve_config.get("port") or 8765)
+    if port is None:
+        port = serve_config.get("port")
+    port = 8765 if port is None else int(port)
     workers = int(workers or serve_config.get("workers") or 1)
 
     print("🚀 Starting recipe server...")

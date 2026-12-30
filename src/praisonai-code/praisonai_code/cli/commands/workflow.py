@@ -145,6 +145,9 @@ def workflow_auto(
     approve: bool = typer.Option(False, "--approve", help="Add an approval step (only with --type job)"),
 ):
     """Let a model write a YAML workflow for a topic."""
+    from praisonai_code.cli.legacy.env_security import load_env_after_rules
+
+    load_env_after_rules()  # the other workflow commands do not call a model here
     argv = [topic, '--pattern', pattern, '--type', workflow_type]
     if output:
         argv.extend(['--output', output])

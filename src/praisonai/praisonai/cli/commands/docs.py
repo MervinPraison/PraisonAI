@@ -1296,8 +1296,8 @@ def docs_show(name: Optional[str] = typer.Argument(None, help="Name of the docum
 
 @app.command("delete")
 def docs_delete(name: str = typer.Argument(..., help="Name of the document")):
-    """Delete a project document."""
-    if not _project_docs().delete_doc(name):
-        typer.echo(f"Doc not found: {name}", err=True)
+    """Delete a project document (global documents stay)."""
+    if not _project_docs().delete_doc(name, scope="workspace"):
+        typer.echo(f"Project doc not found: {name}", err=True)
         raise typer.Exit(1)
     typer.echo(f"Doc deleted: {name}")

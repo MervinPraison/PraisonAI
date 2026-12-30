@@ -732,7 +732,7 @@ class RecipeHandler:
             if parsed["stream"]:
                 return self._run_stream(
                     parsed["recipe"], input_data, config,
-                    parsed["session"], options, parsed["json"]
+                    parsed["session"], options, parsed["json"], parsed["export"]
                 )
             
             result = self.recipe.run(
@@ -743,9 +743,17 @@ class RecipeHandler:
                 options=options,
             )
             
+            # Before the output, so that --json prints one document also when this fails
+            export_error = None
+            if parsed["export"] and result.ok:
+                export_error = self._export_run(result, parsed["export"], input_data, config)
+            
             # Output
             if parsed["json"]:
-                self._print_json(result.to_dict())
+                document = result.to_dict()
+                if export_error:
+                    document["export_error"] = export_error
+                self._print_json(document)
             else:
                 if result.ok:
                     self._print_success(f"Recipe '{result.recipe}' completed successfully")
@@ -763,9 +771,13 @@ class RecipeHandler:
                     print(f"  Status: {result.status}")
                     print(f"  Error: {result.error}")
             
-            # Export if requested
             if parsed["export"] and result.ok:
-                self._export_run(result, parsed["export"], input_data, config)
+                if export_error:
+                    if not parsed["json"]:
+                        self._print_error(export_error)
+                    return self.EXIT_RUNTIME_ERROR
+                if not parsed["json"]:
+                    self._print_success(f"Run exported to {parsed['export']}")
             
             return result.to_exit_code()
             
@@ -828,8 +840,10 @@ class RecipeHandler:
         session_id: Optional[str],
         options: Dict[str, Any],
         json_output: bool,
+        export: Optional[str] = None,
     ) -> int:
         """Run recipe with streaming output."""
+        run = {}
         try:
             for event in self.recipe.run_stream(
                 recipe_name,
@@ -838,6 +852,7 @@ class RecipeHandler:
                 session_id=session_id,
                 options=options,
             ):
+                run.update(event.data)
                 if json_output:
                     print(event.to_sse(), end="", flush=True)
                 else:
@@ -855,14 +870,35 @@ class RecipeHandler:
                         print(f"Error: {event.data.get('message')}")
                         return self.EXIT_RUNTIME_ERROR
             
+            if export and "output" in run and "status" in run:  # it has run to its end
+                from praisonai.recipe.models import RecipeResult
+                
+                result = RecipeResult(
+                    run_id=run["run_id"], recipe=run["recipe"], version=run["version"],
+                    status=run["status"], output=run["output"],
+                    metrics={"duration_sec": run["duration_sec"]},
+                    trace={key: run[key] for key in ("run_id", "trace_id", "session_id")},
+                )
+                export_error = self._export_run(result, export, input_data, config)
+                if export_error:
+                    print(f"Error: {export_error}", file=sys.stderr)  # stdout may hold the events
+                    return self.EXIT_RUNTIME_ERROR
+                if not json_output:
+                    self._print_success(f"Run exported to {export}")
+            
             return self.EXIT_SUCCESS
             
         except Exception as e:
             self._print_error(str(e))
             return self.EXIT_RUNTIME_ERROR
     
-    def _export_run(self, result, path: str, input_data: Dict[str, Any], config: Dict[str, Any]):
-        """Export a run to a bundle that ``recipe replay`` can start again."""
+    def _export_run(
+        self, result, path: str, input_data: Dict[str, Any], config: Dict[str, Any]
+    ) -> Optional[str]:
+        """Export a run to a bundle that ``recipe replay`` can start again.
+        
+        Returns the error message when the file cannot be written: the run is done by then.
+        """
         import json
         
         bundle = {
@@ -878,10 +914,12 @@ class RecipeHandler:
             "exported_at": self._get_timestamp(),
         }
         
-        with open(path, "w") as f:
-            json.dump(bundle, f, indent=2, default=str)
-        
-        self._print_success(f"Run exported to {path}")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(bundle, f, indent=2, default=str)
+        except (OSError, TypeError, ValueError) as e:
+            return f"Cannot export the run to {path}: {e}"
+        return None
     
     def _get_timestamp(self) -> str:
         """Get current timestamp."""
@@ -903,6 +941,13 @@ class RecipeHandler:
         
         try:
             output_dir = Path(parsed["output"]) / parsed["name"]
+            existing = [
+                name for name in ("agents.yaml", "tools.py", "README.md", ".env.example")
+                if (output_dir / name).exists()
+            ]
+            if existing:
+                self._print_error(f"{output_dir} already has {', '.join(existing)}. Choose another name or --output.")
+                return self.EXIT_VALIDATION_ERROR
             output_dir.mkdir(parents=True, exist_ok=True)
             
             # Create agents.yaml with metadata block (simplified 2-file structure)

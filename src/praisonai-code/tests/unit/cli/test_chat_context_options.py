@@ -160,3 +160,21 @@ def test_snapshot_that_cannot_be_written_does_not_end_the_chat(tmp_path):
     tui = _tui(monitor_enabled=True, monitor_path="file/c.txt")
     tui._write_context_snapshot()
     assert "Cannot write the snapshot" in tui.messages[-1].content
+
+
+def test_snapshot_after_a_tool_only(tmp_path):
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventEmitter, StreamEventType
+
+    tui = _tui(monitor_enabled=True, monitor_frequency="tool_call")
+    agent = type("FakeAgent", (), {"stream_emitter": StreamEventEmitter()})()
+
+    def turn(event_type):
+        used, stop = tui._watch_tool_use(agent)
+        agent.stream_emitter.emit(StreamEvent(type=event_type))
+        stop()
+        agent.stream_emitter.emit(StreamEvent(type=StreamEventType.TOOL_CALL_START))  # of another turn
+        tui._write_context_snapshot(used_tool=bool(used))
+        return (tmp_path / "context.txt").exists()
+
+    assert not turn(StreamEventType.DELTA_TEXT)
+    assert turn(StreamEventType.TOOL_CALL_START)

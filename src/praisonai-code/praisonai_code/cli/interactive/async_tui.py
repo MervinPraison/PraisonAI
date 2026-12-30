@@ -2217,14 +2217,31 @@ Example: /handoff code "refactor the auth module" """
             console.print(f"Cannot write the snapshot: {exc}")
         self.messages.append(ChatMessage(role="system", content=console.file.getvalue().strip()))
 
-    def _write_context_snapshot(self) -> None:
+    def _watch_tool_use(self, agent):
+        """A list that gets an entry for each tool the agent runs, and a function to stop it."""
+        used: List[bool] = []
+        mgr = self._get_context_manager()
+        emitter = None
+        if mgr is not None and mgr.config.monitor_enabled and mgr.config.monitor_frequency == "tool_call":
+            emitter = getattr(agent, "stream_emitter", None)
+
+        def note(event):
+            if getattr(getattr(event, "type", None), "value", None) == "tool_call_start":
+                used.append(True)
+
+        if emitter is None:
+            return used, lambda: None
+        emitter.add_callback(note)
+        return used, lambda: emitter.remove_callback(note)
+
+    def _write_context_snapshot(self, used_tool: bool = False) -> None:
         """Write the context snapshot of this turn, when the monitor is on."""
         mgr = self._get_context_manager()
         if mgr is None:
             return
         history, _set, _source = self._live_history()
         try:
-            mgr.after_turn(history)
+            mgr.after_turn(history, used_tool=used_tool)
         except OSError as exc:
             self.messages.append(ChatMessage(role="system", content=f"Cannot write the snapshot: {exc}"))
 
@@ -2382,6 +2399,7 @@ Example: /handoff code "refactor the auth module" """
             log_capture = _LogCapture(level=logging.WARNING)
             root_logger = logging.getLogger()
             root_logger.addHandler(log_capture)
+            used_tool, stop_watching = self._watch_tool_use(agent)
             
             try:
                 from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
@@ -2421,6 +2439,7 @@ Example: /handoff code "refactor the auth module" """
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
                 root_logger.removeHandler(log_capture)
+                stop_watching()
                 
                 # Log captured output
                 stdout_content = captured_stdout.getvalue()
@@ -2432,7 +2451,7 @@ Example: /handoff code "refactor the auth module" """
             
             logger.debug(f"Response received: {str(response)[:200] if response else 'None'}")
             if not read_only:
-                self._write_context_snapshot()
+                self._write_context_snapshot(used_tool=bool(used_tool))
 
             # Detect silent failures: some providers log an auth/permission
             # error and return None instead of raising. Surface these so the

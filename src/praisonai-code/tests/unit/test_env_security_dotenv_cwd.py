@@ -207,3 +207,9 @@ def test_gateway_keeps_its_own_order_of_env_files():
 
     # `gateway start` reads ~/.praisonai/.env first and must not find the names taken.
     assert not _PROJECT_ENV_COMMANDS & {"gateway", "bot", "onboard", "claw"}
+
+
+def test_commands_that_call_a_model_read_the_project_env():
+    from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
+
+    assert {None, "chat", "code", "eval", "research"} <= _PROJECT_ENV_COMMANDS

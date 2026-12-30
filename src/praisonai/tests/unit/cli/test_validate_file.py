@@ -115,3 +115,23 @@ def test_check_with_json(folder):
     missing = _run("check", "nowhere", "--json")
     assert missing.exit_code == 1
     assert json.loads(missing.output)["errors"] == ["Directory not found: nowhere"]
+
+
+DUPLICATES = "agents:\n  - name: writer\n    instructions: Say hi\n  - name: writer\n    instructions: Say bye\n"
+
+
+def test_a_name_used_twice(folder):
+    (folder / "agents.yaml").write_text(DUPLICATES)
+    result = _run("agents.yaml", "--json")
+    assert result.exit_code == 0, result.output
+    assert "Duplicate agent name(s): writer" in json.loads(result.output)["warnings"][0]
+    result = _run("agents.yaml", "--strict", "--json")
+    assert result.exit_code == 1
+    assert "Duplicate agent name(s): writer" in json.loads(result.output)["errors"][0]
+
+
+def test_a_name_that_is_no_text_is_reported(folder):
+    (folder / "agents.yaml").write_text("agents:\n  - name: [writer]\n    instructions: Say hi\n")
+    result = _run("agents.yaml", "--json")
+    assert result.exit_code == 1
+    assert "agents.0.name" in json.loads(result.output)["errors"][0]

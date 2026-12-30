@@ -79,6 +79,9 @@ def _forwarded(args):
     (["a", "--url", "x", "--json"], ["go", "a", "--url", "x", "--json"]),
     (["--url=x=y", "a"], ["go", "--url", "x=y", "a"]),
     (["-u", "-1"], ["go", "-u", "-1"]),
+    (["--url", "-0.5"], ["go", "--url", "-0.5"]),
+    (["--url=-x"], ["go", "--url", "-x"]),
+    (["--url=--json"], ["go", "--url", "--json"]),
 ])
 def test_arguments_are_passed_on(args, passed):
     result, calls = _forwarded(args)
@@ -86,7 +89,9 @@ def test_arguments_are_passed_on(args, passed):
     assert calls == [passed]
 
 
-@pytest.mark.parametrize("args", [["--ulr", "x"], ["-x"], ["--url"], ["--url", "--json"]])
+@pytest.mark.parametrize("args", [
+    ["--ulr", "x"], ["-x"], ["--url"], ["--url", "--json"], ["--url", "--jsno"], ["--json=false"], ["--json="],
+])
 def test_a_wrong_option_is_refused(args):
     result, calls = _forwarded(args)
     assert result.exit_code == 2

@@ -168,3 +168,48 @@ def test_daemon_command_line_really_runs_the_task(commands, tmp_path):
         proc.wait()
         server.shutdown()
         server.server_close()
+
+
+def _saved_file_run(tmp_path, monkeypatch, state, options=()):
+    """Save a scheduler and return the scheduler that its file starts."""
+    from types import SimpleNamespace
+
+    import yaml
+
+    from praisonai.cli.features.agent_scheduler import AgentSchedulerHandler
+    from praisonai.scheduler import AgentScheduler
+
+    path = tmp_path / "saved.yaml"
+    manager = SimpleNamespace(load_state=lambda name: state)
+    assert AgentSchedulerHandler._handle_save(["news", str(path)], manager) == 0
+    started = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setattr(AgentScheduler, "start_from_yaml_config", lambda self: started.append(self) and False)
+    AgentSchedulerHandler.handle_schedule_command(SimpleNamespace(**dict(options)), [str(path)])
+    return yaml.safe_load(path.read_text()), started[0]
+
+
+def test_a_saved_recipe_schedule_runs_the_recipe(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonai.recipe import bridge
+
+    monkeypatch.setattr(bridge, "resolve", lambda name, **kw: SimpleNamespace(name=name, runtime_config=None))
+    monkeypatch.setattr(bridge, "get_recipe_task_description", lambda resolved: f"Recipe {resolved.name}")
+    state = {"task": None, "recipe_name": "news-monitor", "interval": "daily", "max_retries": 5,
+             "timeout": 60, "max_cost": 0.0, "deliver": "telegram:1"}
+    content, scheduler = _saved_file_run(tmp_path, monkeypatch, state)
+    assert content["recipe"] == "news-monitor" and "agents" not in content
+    assert scheduler._recipe_name == "news-monitor"
+    assert (scheduler.timeout, scheduler.max_cost, scheduler.deliver) == (60, 0.0, "telegram:1")
+    settings = scheduler._yaml_schedule_config
+    assert (settings["interval"], settings["max_retries"], settings["run_immediately"]) == ("daily", 5, True)
+
+
+def test_the_interval_of_a_file_is_used_unless_an_option_replaces_it(tmp_path, monkeypatch):
+    state = {"task": "Check AI news", "recipe_name": None, "interval": "daily", "max_retries": 5}
+    _, scheduler = _saved_file_run(tmp_path, monkeypatch, state)
+    assert scheduler._yaml_schedule_config["interval"] == "daily"
+    assert scheduler._yaml_schedule_config["max_retries"] == 5
+    _, scheduler = _saved_file_run(tmp_path, monkeypatch, state, {"schedule_interval": "*/30m"})
+    assert scheduler._yaml_schedule_config["interval"] == "*/30m"

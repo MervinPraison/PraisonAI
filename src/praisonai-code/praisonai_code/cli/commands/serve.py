@@ -649,7 +649,7 @@ def serve_recipe(
 
         recipe_mod = import_bot_module("praisonai_bot.cli.features.recipe_gateway")
         exit_code = recipe_mod.run_recipe_gateway(
-            host=host or "127.0.0.1", port=port or 8765, recipe_name=recipe
+            host=host or "127.0.0.1", port=8765 if port is None else port, recipe_name=recipe
         )
         raise typer.Exit(exit_code)
     except typer.Exit:

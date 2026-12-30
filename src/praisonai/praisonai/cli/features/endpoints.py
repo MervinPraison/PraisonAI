@@ -529,6 +529,10 @@ Unified client CLI for interacting with PraisonAI endpoints.
                 f"Registered types: {', '.join(registry.list_names())}"
             )
             return self.EXIT_VALIDATION_ERROR
+        if parsed["dry_run"] and provider_type != "recipe":
+            # Only the recipe server can check a request without running it.
+            self._print_error(f"--dry-run is not supported for endpoints of type '{provider_type}'")
+            return self.EXIT_VALIDATION_ERROR
         # Bind the method to self and call it
         return invoke_method(self, endpoint_name, input_data, config, parsed)
     

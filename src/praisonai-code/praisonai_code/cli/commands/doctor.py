@@ -43,7 +43,14 @@ def doctor_main(
     if ctx.invoked_subcommand is not None:
         if timeout is not None:
             raise typer.BadParameter("use with the full report or --quick", param_hint="--timeout")
-        for name, value in (("--only", only), ("--skip", skip), ("--output", output_file), ("--format", output_format)):
+        if quick:
+            raise typer.BadParameter("cannot be used with a subcommand", param_hint="--quick")
+        for name, value in (
+            ("--only", only), ("--skip", skip), ("--output", output_file), ("--format", output_format),
+            ("--live", live or None), ("--deep", deep or None), ("--strict", strict or None),
+            ("--json", json_output or None), ("--list-checks", list_checks or None), ("--quiet", quiet or None),
+            ("--no-color", no_color or None),
+        ):
             if value is not None:
                 raise typer.BadParameter("write it after the name of the subcommand", param_hint=name)
         return

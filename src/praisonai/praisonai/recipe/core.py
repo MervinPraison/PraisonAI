@@ -582,6 +582,7 @@ def run_stream(
             event_type="completed",
             data={
                 "run_id": run_id,
+                "version": recipe_config.version,
                 "status": RecipeStatus.SUCCESS,
                 "duration_sec": round(duration, 2),
             },

@@ -57,8 +57,11 @@ def test_options_are_passed_on(args, passed, calls):
     assert calls == [passed]
 
 
-def test_only_before_a_command_is_refused(calls):
-    assert "after the name" in _doctor("--only", "python_version", "env", code=2)
+@pytest.mark.parametrize("option", [
+    ["--only", "python_version"], ["--list-checks"], ["--quiet"], ["--no-color"], ["--json"], ["--strict"], ["--deep"],
+])
+def test_an_option_before_a_command_is_refused(option, calls):
+    assert "after the name" in _doctor(*option, "env", code=2)
     assert calls == []
 
 

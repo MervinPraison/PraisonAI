@@ -6,10 +6,85 @@ Loads agent and schedule configuration from agents.yaml files.
 
 import yaml
 import logging
-from typing import Dict, Any, Tuple
+from typing import Any, Dict, Optional, Tuple
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _read_yaml(yaml_path: str) -> Dict[str, Any]:
+    """Return the content of a schedule file."""
+    yaml_path = Path(yaml_path)
+    
+    if not yaml_path.exists():
+        raise FileNotFoundError(f"YAML file not found: {yaml_path}")
+    
+    try:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
+            config = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        raise ValueError(f"Invalid YAML file: {e}")
+    
+    if not config:
+        raise ValueError("Empty YAML file")
+    return config
+
+
+def _read_schedule(schedule_section: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the settings of a ``schedule`` block, with the defaults filled in."""
+    # Set defaults for schedule if not provided. ``every`` is accepted as an
+    # alias for ``interval`` so the terser scheduler-block form validates too.
+    cron_expr = schedule_section.get('cron')
+    interval = schedule_section.get(
+        'interval',
+        schedule_section.get(
+            'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
+        ),
+    )
+    # YAML reads ``interval: 3600`` as an int; the schedule parsers expect
+    # the string form of raw seconds ("3600").
+    if isinstance(interval, int) and not isinstance(interval, bool):
+        interval = str(interval)
+    return {
+        'interval': interval,
+        'tz': schedule_section.get('tz', schedule_section.get('timezone')),
+        'max_retries': schedule_section.get('max_retries', 3),
+        'run_immediately': schedule_section.get('run_immediately', False),
+        'timeout': schedule_section.get('timeout'),  # Optional timeout in seconds
+        'max_cost': schedule_section.get('max_cost', 1.00),  # Default $1.00 budget limit for safety
+        # Optional delivery target token (e.g. "telegram:123456"); routed to
+        # the resolved chat target on each successful run when set.
+        'deliver': schedule_section.get('deliver', ''),
+    }
+
+
+def load_recipe_schedule(yaml_path: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """
+    Load a schedule file that runs a recipe, as ``praisonai schedule save`` writes it.
+    
+    Returns:
+        Tuple of (recipe name, schedule_config), or None when the file names no recipe.
+        A setting that the file leaves out is None, so that the recipe decides.
+        
+    Example YAML structure:
+        recipe: news-monitor
+        
+        schedule:
+          interval: "hourly"
+    """
+    config = _read_yaml(yaml_path)
+    recipe = config.get('recipe')
+    if not recipe or config.get('agents'):
+        return None
+    section = config.get('schedule') or {}
+    schedule = _read_schedule(section)
+    if not {'interval', 'every', 'cron'} & set(section):
+        schedule['interval'] = None
+    for key in ('max_retries', 'max_cost'):
+        if key not in section:
+            schedule[key] = None
+    return str(recipe), schedule
 
 
 def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -45,20 +120,7 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
           max_retries: 3
           run_immediately: true
     """
-    yaml_path = Path(yaml_path)
-    
-    if not yaml_path.exists():
-        raise FileNotFoundError(f"YAML file not found: {yaml_path}")
-    
-    try:
-        from praisonaiagents.utils.text_file import open_text
-        with open_text(yaml_path) as f:
-            config = yaml.safe_load(f)
-    except yaml.YAMLError as e:
-        raise ValueError(f"Invalid YAML file: {e}")
-    
-    if not config:
-        raise ValueError("Empty YAML file")
+    config = _read_yaml(yaml_path)
     
     # Extract agent configuration
     agent_config = {}
@@ -107,32 +169,7 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     )
     
     # Extract schedule configuration (optional)
-    schedule_section = config.get('schedule', {})
-    
-    # Set defaults for schedule if not provided. ``every`` is accepted as an
-    # alias for ``interval`` so the terser scheduler-block form validates too.
-    cron_expr = schedule_section.get('cron')
-    interval = schedule_section.get(
-        'interval',
-        schedule_section.get(
-            'every', f"cron:{cron_expr}" if cron_expr else 'hourly'
-        ),
-    )
-    # YAML reads ``interval: 3600`` as an int; the schedule parsers expect
-    # the string form of raw seconds ("3600").
-    if isinstance(interval, int) and not isinstance(interval, bool):
-        interval = str(interval)
-    schedule_config = {
-        'interval': interval,
-        'tz': schedule_section.get('tz', schedule_section.get('timezone')),
-        'max_retries': schedule_section.get('max_retries', 3),
-        'run_immediately': schedule_section.get('run_immediately', False),
-        'timeout': schedule_section.get('timeout'),  # Optional timeout in seconds
-        'max_cost': schedule_section.get('max_cost', 1.00),  # Default $1.00 budget limit for safety
-        # Optional delivery target token (e.g. "telegram:123456"); routed to
-        # the resolved chat target on each successful run when set.
-        'deliver': schedule_section.get('deliver', ''),
-    }
+    schedule_config = _read_schedule(config.get('schedule', {}))
     
     logger.info(f"Loaded agent '{agent_config.get('name', 'Unknown')}' with schedule interval '{schedule_config['interval']}'")
     

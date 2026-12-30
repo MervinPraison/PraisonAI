@@ -87,3 +87,16 @@ def test_the_older_command_still_starts_the_same_server(monkeypatch):
     assert result.exit_code == 0, result.output
     assert calls[0]["port"] == 9002
     assert calls[0]["config"]["recipes"] == ["demo"]
+
+
+def test_port_zero_is_kept(monkeypatch):
+    calls = _record(monkeypatch)
+    assert CliRunner().invoke(serve_app, ["recipe", "--port", "0"]).exit_code == 0
+    assert calls[0]["port"] == 0
+
+
+def test_a_missing_config_file_is_an_error(monkeypatch):
+    calls = _record(monkeypatch)
+    result = CliRunner().invoke(serve_app, ["recipe", "--config", "nothere.yaml"])
+    assert result.exit_code == 1
+    assert calls == []

@@ -185,13 +185,16 @@ class ContextManagerHandler:
             trigger=trigger,
         )
     
-    def after_turn(self, messages: List[Dict[str, Any]]) -> Optional[str]:
-        """Write the snapshot that the monitor frequency asks for, if any."""
+    def after_turn(self, messages: List[Dict[str, Any]], used_tool: bool = False) -> Optional[str]:
+        """Write the snapshot that the monitor frequency asks for, if any.
+
+        ``used_tool`` tells whether a tool ran in this turn (frequency ``tool_call``).
+        """
         if not self.config.monitor_enabled:
             return None
         self.track_history(messages)
         trigger = "overflow" if self.check_overflow() else "turn"
-        if trigger == "turn" and self.config.monitor_frequency == "tool_call":
+        if trigger == "turn" and used_tool and self.config.monitor_frequency == "tool_call":
             trigger = "tool_call"
         return self.write_snapshot(messages, trigger=trigger)
 

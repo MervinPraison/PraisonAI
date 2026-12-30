@@ -122,3 +122,30 @@ def test_run_passes_the_other_options(monkeypatch):
     monkeypatch.setattr(commands, "_run_recipe_handler", calls.append)
     _run("run", "demo", "--config", "{}", "--stream", "--offline", "--allow-dangerous-tools", "--save")
     assert calls == [["run", "demo", "--config", "{}", "--stream", "--offline", "--allow-dangerous-tools", "--save"]]
+
+
+def test_init_keeps_existing_files(_own_folder):
+    _run("init", "demo")
+    (_own_folder / "demo" / "agents.yaml").write_text("mine")
+    assert "already has" in _run("init", "demo", code=2)
+    assert (_own_folder / "demo" / "agents.yaml").read_text() == "mine"
+
+
+def test_export_with_json_prints_one_document(_own_folder, prompts):
+    _run("init", "demo")
+    result = json.loads(_run("run", "./demo", "--input", "hi", "--json", "--export", "run.json"))
+    assert result["ok"] is True
+    assert json.loads((_own_folder / "run.json").read_text())["run_id"] == result["run_id"]
+    # The run is done and paid for, so its result is printed all the same.
+    result = json.loads(_run("run", "./demo", "--input", "hi", "--json", "--export", "no/run.json", code=3))
+    assert result["ok"] is True and "no/run.json" in result["export_error"]
+
+
+def test_export_with_stream(_own_folder, prompts):
+    _run("init", "demo")
+    _run("run", "./demo", "--input", "hi", "--stream", "--export", "run.json")
+    bundle = json.loads((_own_folder / "run.json").read_text())
+    assert bundle["status"] == "success" and bundle["input"] == {"input": "hi"} and bundle["output"]
+    _run("replay", "run.json")
+    assert len(prompts) == 2
+    _run("run", "./demo", "--input", "hi", "--stream", "--json", "--export", "no/run.json", code=3)
