@@ -77,12 +77,13 @@ export interface LoopResult<T = any> {
  * Loop class - Iterate over items executing an agent/step for each
  */
 export class Loop<TStep = any, TItem = any, TOutput = string> {
-    readonly id: string;
+    private _id?: string;
+    /** Made at the first use: Cloudflare Workers have no random values while a module loads. */
+    get id(): string { return (this._id ??= randomUUID()); }
     readonly step: TStep;
     readonly config: Required<Omit<LoopConfig<TItem>, 'maxWorkers'>> & { maxWorkers?: number };
 
     constructor(step: TStep, config: LoopConfig<TItem> = {}) {
-        this.id = randomUUID();
         this.step = step;
         this.config = {
             over: config.over ?? '',

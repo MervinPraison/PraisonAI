@@ -169,7 +169,9 @@ export interface TaskConfig<TInput = any, TOutput = any> {
  * Workflow Step - Enhanced with Python-parity configuration
  */
 export class Task<TInput = any, TOutput = any> {
-  readonly id: string;
+  private _id?: string;
+  /** Made at the first use: Cloudflare Workers have no random values while a module loads. */
+  get id(): string { return (this._id ??= randomUUID()); }
   readonly name: string;
   readonly execute: StepFunction<TInput, TOutput>;
   readonly condition?: (context: WorkflowContext, input?: any) => boolean;
@@ -183,7 +185,6 @@ export class Task<TInput = any, TOutput = any> {
   readonly routingConfig?: StepRoutingConfig;
 
   constructor(config: TaskConfig<TInput, TOutput>) {
-    this.id = randomUUID();
     this.name = config.name;
     this.execute = config.execute;
     this.condition = config.condition;
@@ -600,7 +601,9 @@ const cachesAround = new WeakMap<Set<unknown>, CacheScope>();
  * ```
  */
 export class AgentFlow<TInput = any, TOutput = any> {
-  readonly id: string;
+  private _id?: string;
+  /** Made at the first use: Cloudflare Workers have no random values while a module loads. */
+  get id(): string { return (this._id ??= randomUUID()); }
   readonly name: string;
   readonly description: string;
   /** Default variables seeded into `context.metadata` on every run. */
@@ -618,7 +621,6 @@ export class AgentFlow<TInput = any, TOutput = any> {
   private mayPause = false;
 
   constructor(nameOrConfig: string | AgentFlowConfig = 'AgentFlow') {
-    this.id = randomUUID();
     if (typeof nameOrConfig === 'string') {
       this.name = nameOrConfig;
       this.description = '';

@@ -86,12 +86,13 @@ export interface RepeatResult {
  * Repeat class - Execute a step repeatedly until condition is met
  */
 export class Repeat<TStep = any> {
-    readonly id: string;
+    private _id?: string;
+    /** Made at the first use: Cloudflare Workers have no random values while a module loads. */
+    get id(): string { return (this._id ??= randomUUID()); }
     readonly step: TStep;
     readonly config: Required<RepeatConfig>;
 
     constructor(step: TStep, config: RepeatConfig = {}) {
-        this.id = randomUUID();
         this.step = step;
         this.config = {
             until: config.until ?? (() => false),
