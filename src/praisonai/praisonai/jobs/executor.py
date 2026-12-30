@@ -7,6 +7,9 @@ Handles background execution of agent jobs.
 import asyncio
 import logging
 import os
+import threading
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Optional, Callable, Any, Dict
 
 from .models import Job, JobStatus
@@ -61,6 +64,47 @@ def _count_steps(agent_file: str) -> Optional[int]:
         # Only the type: a YAML error quotes the file, which can hold a key.
         logger.debug(f"Could not count the steps of {agent_file}: {type(e).__name__}")
         return None
+
+
+# Takes the step text of the job that the current context runs.
+_report_step: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+    "praisonai_job_report_step", default=None
+)
+_step_hooks_lock = threading.Lock()
+_step_hooks_added = False
+
+
+def _add_step_hooks() -> None:
+    """Let every agent in this process name its steps to the job it runs in."""
+    global _step_hooks_added
+    from praisonaiagents.hooks import HookEvent, HookResult, get_default_registry
+
+    def report(hook_input: Any, text: str) -> HookResult:
+        reporter = _report_step.get()
+        if reporter is not None:  # an agent outside of a job reports nothing
+            try:
+                reporter(f"{hook_input.agent_name or 'Agent'}: {text}")
+            except Exception:  # a hook that raises would stop the agent
+                logger.warning("Could not report a step of a job", exc_info=True)
+        return HookResult.allow()
+
+    def agent_started(hook_input: Any) -> HookResult:
+        return report(hook_input, "working")
+
+    def tool_called(hook_input: Any) -> HookResult:
+        return report(hook_input, hook_input.tool_name)
+
+    def tool_finished(hook_input: Any) -> HookResult:
+        return report(hook_input, f"{hook_input.tool_name} finished")
+
+    with _step_hooks_lock:
+        if _step_hooks_added:
+            return
+        registry = get_default_registry()
+        registry.register_function(HookEvent.BEFORE_AGENT, agent_started, priority=1000)
+        registry.register_function(HookEvent.BEFORE_TOOL, tool_called, priority=1000)
+        registry.register_function(HookEvent.AFTER_TOOL, tool_finished, priority=1000)
+        _step_hooks_added = True
 
 
 class JobExecutor:
@@ -382,6 +426,51 @@ class JobExecutor:
         except Exception:
             return str(framework).lower() == "praisonai"
 
+    @asynccontextmanager
+    async def _live_progress(self, job: Job):
+        """Save the progress that a run reports while the body runs.
+
+        Yields ``report(change)``, which any thread may call: ``change`` edits
+        the job on the event loop. The steps of the agents are reported too.
+        """
+        await asyncio.to_thread(_add_step_hooks)
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        stopped = False
+
+        def apply(change):
+            if stopped or job.is_terminal:  # a worker thread can outlive its run
+                return
+            change()
+            changed.set()
+
+        def report(change):
+            loop.call_soon_threadsafe(apply, change)
+
+        async def publish():
+            while True:
+                await changed.wait()
+                changed.clear()
+                if stopped:
+                    return
+                try:
+                    await self.store.save(job)
+                    await self._notify_progress(job)
+                except Exception as e:
+                    logger.warning(f"Could not publish progress for {job.id}: {e}")
+
+        publisher = asyncio.create_task(publish())
+        token = _report_step.set(lambda step: report(lambda: job.update_progress(step=step)))
+        try:
+            yield report
+        finally:
+            _report_step.reset(token)
+            # Let a save in progress end first, so that it cannot replace the
+            # finished, failed or cancelled state that is saved next.
+            stopped = True
+            changed.set()
+            await publisher
+
     async def _run_recipe(self, job: Job) -> Any:
         """Run a recipe-based job."""
         try:
@@ -413,7 +502,8 @@ class JobExecutor:
         await self._notify_progress(job)
         
         # Execute the recipe
-        result = await asyncio.to_thread(_without_exit, execute_resolved_recipe, resolved)
+        async with self._live_progress(job):
+            result = await asyncio.to_thread(_without_exit, execute_resolved_recipe, resolved)
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
@@ -461,13 +551,7 @@ class JobExecutor:
 
         from ..framework_adapters.registry import get_default_registry
 
-        loop = asyncio.get_running_loop()
-        changed = asyncio.Event()
-        stopped = False
-
         def advance():
-            if stopped or job.is_terminal:  # a worker thread can outlive its run
-                return
             done = job.steps_completed + 1
             known = total and done <= total
             job.update_progress(
@@ -475,38 +559,14 @@ class JobExecutor:
                 step=f"Completed {done} of {total} steps" if known else f"Completed {done} step(s)",
                 steps_completed=done,
             )
-            changed.set()
 
-        def on_task_complete(_output):
-            # Runs in the worker thread of the step, so only wake the loop.
-            loop.call_soon_threadsafe(advance)
-
-        async def publish():
-            while True:
-                await changed.wait()
-                changed.clear()
-                if stopped:
-                    return
-                try:
-                    await self.store.save(job)
-                    await self._notify_progress(job)
-                except Exception as e:
-                    logger.warning(f"Could not publish progress for {job.id}: {e}")
-
-        publisher = asyncio.create_task(publish())
-        try:
+        async with self._live_progress(job) as report:
             result = await arun(
                 agent_file=agent_file,
                 framework=get_default_registry().resolve_or_default(job.framework),
                 cli_config=cli_config or None,
-                task_callback=on_task_complete,
+                task_callback=lambda _output: report(advance),
             )
-        finally:
-            # Let a save in progress end first, so that it cannot replace the
-            # finished, failed or cancelled state that is saved next.
-            stopped = True
-            changed.set()
-            await publisher
 
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
