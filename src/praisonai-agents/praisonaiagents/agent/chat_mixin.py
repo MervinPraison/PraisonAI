@@ -18,7 +18,7 @@ import threading
 import logging
 import warnings
 from praisonaiagents._logging import get_logger
-from ..errors import BudgetExceededError, PraisonAIError, ToolExecutionError, is_hook_failure, mark_hook_failure
+from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
     inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
@@ -249,56 +249,6 @@ def _check_chat_cancelled(cancel_token):
     if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
         reason = getattr(cancel_token, "reason", None) or "cancelled"
         raise InterruptedError(f"Agent chat cancelled: {reason}")
-
-
-class _CompactionInterrupted(InterruptedError, PraisonAIError):
-    """The turn cannot safely continue with its pending compacted context."""
-
-
-class _PreCompressAttempt:
-    """Keep a reservation until an actual callback failure, not waiter cancellation."""
-
-    def __init__(self, retry):
-        self._retry = retry
-        self._lock = threading.Lock()
-        self._started = False
-        self._abandoned = False
-
-    def _start(self):
-        with self._lock:
-            if self._abandoned:
-                return False
-            self._started = True
-            return True
-
-    def abandon(self):
-        with self._lock:
-            self._abandoned = True
-            started = self._started
-        if not started:
-            self._retry()
-
-    def check_waiter(self, check):
-        check()
-        with self._lock:
-            if self._abandoned:
-                raise InterruptedError("Memory notification waiter was cancelled")
-
-    def invoke(self, callback, messages):
-        if self._start():
-            try:
-                return callback(messages)
-            except BaseException:
-                self._retry()
-                raise
-
-    async def ainvoke(self, callback, messages):
-        if self._start():
-            try:
-                return await callback(messages)
-            except BaseException:
-                self._retry()
-                raise
 
 
 def _run_in_turn(agent, cancel_token, fn, *args, **kwargs):
@@ -2862,138 +2812,6 @@ class ChatMixin:
             agent_name=getattr(self, "name", None),
         )
 
-    def _pre_compress_input(self, messages, compacted):
-        """Offer only context lost by the compactor, before replacing history."""
-        memory = getattr(self, "_memory_instance", None)
-        writes_disabled = getattr(self, "_memory_writes_disabled", None)
-        if memory is None or (writes_disabled and writes_disabled()):
-            return None, []
-        if not any(callable(getattr(memory, name, None)) for name in ("on_pre_compress", "aon_pre_compress")):
-            return None, []
-        retained = {id(message) for message in compacted}
-        return memory, [message for message in messages if id(message) not in retained]
-
-    def _reserve_pre_compress(self, memory, discarded):
-        """Do not repeatedly extract the same raw-history occurrence."""
-        state = getattr(self, "_history_lock", None)
-        if state is None or not discarded:
-            return discarded, None
-        session = getattr(self, "_session_id", None)
-        with state.lock():
-            live = {id(message): message for message in state.value}
-            previous = getattr(state, "_pre_compress_seen", None)
-            if previous is None or previous[0] is not memory or previous[1] != session:
-                previous = (memory, session, {})
-                state._pre_compress_seen = previous
-            seen = previous[2]
-            self._prune_pre_compress_seen(state, live)
-            fresh = [message for message in discarded if seen.get(id(message)) is not message]
-            claimed = {id(message): message for message in fresh
-                       if live.get(id(message)) is message}
-            seen.update(claimed)
-        return fresh, (state, seen, claimed)
-
-    @staticmethod
-    def _retry_pre_compress(reservation):
-        if reservation is not None:
-            state, seen, claimed = reservation
-            with state.lock():
-                for key, message in claimed.items():
-                    if seen.get(key) is message:
-                        del seen[key]
-
-    @staticmethod
-    def _memory_pre_compress_hook(memory, name):
-        from ..memory.protocols import AgentMemoryLifecycleProtocol
-
-        callback = getattr(memory, name, None)
-        if getattr(callback, "__func__", None) is getattr(AgentMemoryLifecycleProtocol, name):
-            return None
-        return callback if callable(callback) else None
-
-    def _pre_compress_history_guard(self):
-        """Capture raw history before a potentially asynchronous memory handoff."""
-        memory = getattr(self, "_memory_instance", None)
-        state = getattr(self, "_history_lock", None)
-        if memory is None or state is None or not any(
-            self._memory_pre_compress_hook(memory, name) is not None
-            for name in ("on_pre_compress", "aon_pre_compress")
-        ):
-            return None
-        if getattr(self, "_memory_writes_disabled", lambda: False)():
-            return None
-        with state.lock():
-            return state.value, list(state.value)
-
-    def _check_pre_compress_history(self, guard):
-        if guard is not None and not self._history_snapshot_matches(*guard):
-            raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-
-    def _notify_memory_pre_compress(self, messages, compacted, history_guard=None):
-        if history_guard is None:
-            history_guard = self._pre_compress_history_guard()
-        self._check_pre_compress_history(history_guard)
-        turn = _active_turn_cancel.get()
-        token = turn[1] if turn is not None and turn[0] is self else None
-        attempt = None
-        try:
-            memory, discarded = self._pre_compress_input(messages, compacted)
-            callback = self._memory_pre_compress_hook(memory, "on_pre_compress")
-            if discarded and callback is not None:
-                discarded, reservation = self._reserve_pre_compress(memory, discarded)
-                if discarded:
-                    attempt = _PreCompressAttempt(partial(self._retry_pre_compress, reservation))
-                    if token is None:
-                        attempt.invoke(callback, discarded)
-                    else:
-                        run_limited(partial(_check_chat_cancelled, token), attempt.invoke, callback, discarded)
-        except Exception as exc:
-            if attempt is not None:
-                attempt.abandon()
-            if isinstance(exc, InterruptedError) and token is not None and token.is_set():
-                raise _CompactionInterrupted(str(exc)) from exc
-            logger.warning("Memory on_pre_compress hook failed: %s", exc)
-        self._check_pre_compress_history(history_guard)
-
-    async def _anotify_memory_pre_compress(self, messages, compacted, history_guard=None):
-        if history_guard is None:
-            history_guard = self._pre_compress_history_guard()
-        self._check_pre_compress_history(history_guard)
-        turn = _active_turn_cancel.get()
-        token = turn[1] if turn is not None and turn[0] is self else None
-        check = partial(_check_chat_cancelled, token)
-        attempt = None
-        try:
-            memory, discarded = self._pre_compress_input(messages, compacted)
-            callback = self._memory_pre_compress_hook(memory, "aon_pre_compress")
-            sync = self._memory_pre_compress_hook(memory, "on_pre_compress")
-            if not discarded or (callback is None and sync is None):
-                return
-            discarded, reservation = self._reserve_pre_compress(memory, discarded)
-            if not discarded:
-                return
-            attempt = _PreCompressAttempt(partial(self._retry_pre_compress, reservation))
-            if callback is not None:
-                await arun_limited(check, attempt.ainvoke(callback, discarded))
-            else:
-                # A bounded outer wait covers executor queue delay. The inner
-                # daemon worker lets cancellation release the shared executor
-                # even if the synchronous provider does not cooperate.
-                wait_check = partial(attempt.check_waiter, check)
-                await arun_limited(check, asyncio.to_thread(run_limited, wait_check,
-                                                          attempt.invoke, sync, discarded))
-        except asyncio.CancelledError:
-            if attempt is not None:
-                attempt.abandon()
-            raise
-        except Exception as exc:
-            if attempt is not None:
-                attempt.abandon()
-            if isinstance(exc, InterruptedError) and token is not None and token.is_set():
-                raise _CompactionInterrupted(str(exc)) from exc
-            logger.warning("Memory on_pre_compress hook failed: %s", exc)
-        self._check_pre_compress_history(history_guard)
-
     def _apply_compaction(self, messages, compactor, policy):
         """Apply standard context compaction."""
         from ..compaction.strategy import CompactionStrategy as LegacyStrategy
@@ -3017,10 +2835,8 @@ class ChatMixin:
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
         captured = getattr(self, "_compaction_view", None)
-        history_guard = self._pre_compress_history_guard()
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
-            self._notify_memory_pre_compress(messages, compacted_msgs, history_guard)
         
         logger.info(
             f"[proactive-compaction] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -3124,13 +2940,14 @@ class ChatMixin:
             logger.debug(f"Failed to persist compaction checkpoint: {e}")
 
     def _run_pre_compaction_memory_flush(self, messages, compactor):
-        """Run the default-off sync flush at the compactor's older boundary."""
+        """Offer the messages that may be dropped to the memory, then run the default-off flush."""
         try:
             execution = getattr(self, "execution", None)
             setting = getattr(execution, "pre_compaction_memory_flush", False)
             older_slice = compactor.preview_older_slice(messages)
-            from ..compaction.memory_flush import run_pre_compaction_flush_sync
+            from ..compaction.memory_flush import run_pre_compaction_flush_sync, tell_memory_sync
 
+            tell_memory_sync(self, older_slice)
             return run_pre_compaction_flush_sync(self, older_slice, setting)
         except Exception as exc:
             logger.warning(
@@ -3140,13 +2957,14 @@ class ChatMixin:
             return None
 
     async def _arun_pre_compaction_memory_flush(self, messages, compactor):
-        """Await the default-off async flush at the compactor's older boundary."""
+        """Async version of ``_run_pre_compaction_memory_flush``."""
         try:
             execution = getattr(self, "execution", None)
             setting = getattr(execution, "pre_compaction_memory_flush", False)
             older_slice = compactor.preview_older_slice(messages)
-            from ..compaction.memory_flush import run_pre_compaction_flush
+            from ..compaction.memory_flush import run_pre_compaction_flush, tell_memory
 
+            await tell_memory(self, older_slice)
             return await run_pre_compaction_flush(self, older_slice, setting)
         except Exception as exc:
             logger.warning(
@@ -3155,7 +2973,7 @@ class ChatMixin:
             )
             return None
 
-    def _apply_tool_truncation(self, messages, compactor, policy, log_tag="tool-truncation", *, notify_memory=True):
+    def _apply_tool_truncation(self, messages, compactor, policy, log_tag="tool-truncation"):
         """Apply targeted tool output truncation."""
         from ..context.policy import CompactionRoute
         import logging
@@ -3185,8 +3003,6 @@ class ChatMixin:
             f"(truncated large tool outputs)"
         )
         
-        if notify_memory:
-            self._notify_memory_pre_compress(messages, truncated_msgs)
         return CompactionRoute.TRUNCATE_TOOLS, truncated_msgs
 
     async def _compute_context_budget_and_route_async(self, messages, tools=None, system_prompt=None):
@@ -3258,10 +3074,8 @@ class ChatMixin:
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
         captured = getattr(self, "_compaction_view", None)
-        history_guard = self._pre_compress_history_guard()
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
-            await self._anotify_memory_pre_compress(messages, compacted_msgs, history_guard)
         
         logger.info(
             f"[proactive-compaction-async] {self.name}: {result.original_tokens}→{result.compacted_tokens} tokens "
@@ -3292,12 +3106,8 @@ class ChatMixin:
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
     async def _apply_tool_truncation_async(self, messages, compactor, policy):
-        """Truncate tool results and await the memory lifecycle hook."""
-        route, truncated = self._apply_tool_truncation(
-            messages, compactor, policy, log_tag="tool-truncation-async", notify_memory=False,
-        )
-        await self._anotify_memory_pre_compress(messages, truncated)
-        return route, truncated
+        """Async wrapper around _apply_tool_truncation (no awaitable work involved)."""
+        return self._apply_tool_truncation(messages, compactor, policy, log_tag="tool-truncation-async")
 
     def _get_next_fallback_model(self, fallback_index):
         """Get the next fallback model from the chain, if available.
@@ -3405,17 +3215,9 @@ class ChatMixin:
         the turn keep their order.
         """
         if history:
-            # Late completion notices may follow the stored prompt. The backend
-            # appends the prompt again; preserve the notices but omit its copy.
-            index = len(history) - 1
-            while (index >= 0 and isinstance(history[index], dict)
-                   and history[index].get("role") == "assistant"
-                   and str(history[index].get("content", "")).startswith("[deferred-result:")):
-                index -= 1
-            if index >= 0:
-                last = history[index]
-                if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
-                    return list(history[:index]) + list(history[index + 1:])
+            last = history[-1]
+            if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
+                return list(history[:-1])
         return history
 
     def _custom_llm_hook_messages(self, llm_kwargs):
@@ -4521,8 +4323,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             # Update messages in-place so callers see the changes
             messages[:] = compacted_messages
-        except InterruptedError:
-            raise
         except Exception as _ce:
             # Fallback to original messages if proactive handling fails
             if getattr(self, '_strict_hooks', False):
@@ -5652,32 +5452,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             
             # Only call on_pre_compress hook when compression will actually occur
             if needs_optimization and self._memory_instance:
-                try:
-                    # Try async version first if in async context, fallback to sync
-                    import asyncio
-                    summary = ""
-                    try:
-                        loop = asyncio.get_running_loop()
-                        # In async context - run async hook if available
-                        if hasattr(self._memory_instance, 'aon_pre_compress'):
-                            # Schedule async hook without blocking
-                            task = asyncio.create_task(self._memory_instance.aon_pre_compress(messages))
-                            # For now, we'll run sync hook to avoid blocking
-                            # TODO: Make this method async-aware or run async hook in background
-                            if hasattr(self._memory_instance, 'on_pre_compress'):
-                                summary = self._memory_instance.on_pre_compress(messages)
-                        elif hasattr(self._memory_instance, 'on_pre_compress'):
-                            summary = self._memory_instance.on_pre_compress(messages)
-                    except RuntimeError:
-                        # Not in async context - use sync hook
-                        if hasattr(self._memory_instance, 'on_pre_compress'):
-                            summary = self._memory_instance.on_pre_compress(messages)
-                    
-                    if summary:
-                        logger.debug(f"[{self.name}] Memory provider extracted: {summary[:100]}...")
-                except Exception as e:
-                    logger.warning(f"[{self.name}] Memory on_pre_compress hook failed: {e}")
-            
+                from ..compaction.memory_flush import tell_memory_sync
+
+                tell_memory_sync(self, messages)
+
             # Process through context manager
             result = self.context_manager.process(
                 messages=messages,
@@ -6203,8 +5981,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         )
                         # Use compacted history for further processing
                         working_history = compacted_history
-                    except InterruptedError:
-                        raise
                     except Exception as _ce:
                         # Fallback to original chat history if proactive handling fails
                         if getattr(self, '_strict_hooks', False):
@@ -6335,7 +6111,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError, _CompactionInterrupted):
+                except (ToolExecutionError, BudgetExceededError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -6345,9 +6121,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
-            except _CompactionInterrupted:
-                self._rollback_chat_history_to(chat_history_length)
-                raise
             except (ToolExecutionError, BudgetExceededError):
                 raise
             except Exception as e:
@@ -7020,11 +6793,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 from ..context.policy import CompactionRoute, CompactionStrategy
 
                 history = self.chat_history
-                turn_history_ref = history
                 history_snapshot = list(history)
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
-                history_compacted = False
                 try:
                     if source_view is not None:
                         policy = self._get_compaction_policy()
@@ -7037,32 +6808,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     # Keep compacted history local until success - don't mutate shared state yet
                     effective_history = history if compacted_history is history_snapshot else compacted_history
-                    history_compacted = route is CompactionRoute.COMPACT_NEEDED
                     if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
                         current_view = self._compaction_view
                         if (current_view is not source_view and current_view[1] is source_view[1]
                                 and current_view[2].as_message() in compacted_history):
                             saved_view = current_view
-                except InterruptedError:
-                    raise
                 except Exception as _ce:
                     if getattr(self, '_strict_hooks', False):
                         raise
                     logger.debug(f"[proactive-context-async] fallback: {_ce}")
                     effective_history = self.chat_history
                     
-                # The fallback mutates history in place. A reset invalidates
-                # this turn rather than allowing an old transcript to escape.
-                if not self._history_snapshot_matches(turn_history_ref, history_snapshot):
-                    raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
+                # The fallback mutates history in place. Run it only when
+                # proactive handling did not already build the model's context.
                 if effective_history is self.chat_history:
                     from ..hooks import HookEvent as _HE
                     fallback_history = list(effective_history) if source_view is not None else effective_history
                     if await self._apply_context_compaction_async(fallback_history, _HE):
                         effective_history = fallback_history
-                        history_compacted = True
-                        if fallback_history is history:
-                            history_snapshot = list(history)
 
                 # Durable replay can extend unchanged history without covering a new prefix.
                 needs_checkpoint = source_view is not None and effective_history is not self.chat_history
@@ -7153,8 +6916,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             history = history[:-1]
                         llm_kwargs["chat_history"] = history
 
-                    if not self._history_snapshot_matches(turn_history_ref, history_snapshot):
-                        raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
                     tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
@@ -7165,13 +6926,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if effective_history is not self.chat_history and (
                         not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
                     ):
-                        if self._replace_chat_history(
-                            effective_history, previous_history=history_snapshot,
-                            expected_history=turn_history_ref if history_compacted else None,
-                        ) is False:
-                            raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-                        if self._has_unsaved_compaction_notice():
-                            await asyncio.to_thread(self._auto_save_session)
+                        self._replace_chat_history(effective_history, previous_history=history_snapshot)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -7199,7 +6954,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError, _CompactionInterrupted):
+                except (ToolExecutionError, BudgetExceededError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -7265,8 +7020,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     system_prompt=None  # Already included in messages from _build_messages()
                 )
                 messages[:] = compacted_messages
-            except InterruptedError:
-                raise
             except Exception as _ce2:
                 if getattr(self, '_strict_hooks', False):
                     raise
@@ -9463,10 +9216,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             self._run_pre_compaction_memory_flush(messages, _compactor)
             
-            # Preserve late appends when compacting shared history.
-            live_history = messages is getattr(self, "chat_history", None)
-            source = list(messages) if live_history else messages
-            history_guard = self._pre_compress_history_guard()
+            # Perform compaction
             with protect_turn(getattr(self, 'interrupt_controller', None)):
                 if _strategy == CompactionStrategy.LLM_SUMMARIZE and _llm_fn:
                     # Drive the async summariser through the shared bridge so it runs
@@ -9481,22 +9231,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # failure) — compaction never hard-fails the turn.
                     from ..utils.async_bridge import run_coroutine_from_any_context
                     compacted_msgs, _cr = run_coroutine_from_any_context(
-                        _compactor.compact_async(source)
+                        _compactor.compact_async(messages)
                     )
                 else:
-                    compacted_msgs, _cr = _compactor.compact(source)
-                if live_history and not self._history_snapshot_matches(messages, source):
-                    raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-                self._notify_memory_pre_compress(source, compacted_msgs, history_guard)
+                    compacted_msgs, _cr = _compactor.compact(messages)
             
-            if live_history:
-                if self._replace_chat_history(compacted_msgs, previous_history=source,
-                                              expected_history=messages) is False:
-                    raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-                if self._has_unsaved_compaction_notice():
-                    self._auto_save_session()
-            else:
-                messages[:] = compacted_msgs
+            messages[:] = compacted_msgs  # in-place update so callers see the change
             logger.info(
                 f"[compaction] {self.name}: {_cr.original_tokens}→{_cr.compacted_tokens} tokens "
                 f"({_cr.messages_removed} messages removed, strategy={_cr.strategy_used.value})"
@@ -9512,8 +9252,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
             return True
             
-        except InterruptedError:
-            raise
         except Exception as _ce:
             if getattr(self, '_strict_hooks', False):
                 raise
@@ -9571,27 +9309,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             await self._arun_pre_compaction_memory_flush(messages, _compactor)
             
-            # Snapshot shared history before any compaction or notification await.
-            live_history = messages is self.chat_history
-            source = list(messages) if live_history else messages
-            history_guard = self._pre_compress_history_guard()
+            # Perform compaction (use async version when available)
             with protect_turn(getattr(self, 'interrupt_controller', None)):
                 if _strategy == CompactionStrategy.LLM_SUMMARIZE and _llm_fn:
-                    compacted_msgs, _cr = await _compactor.compact_async(source)
+                    compacted_msgs, _cr = await _compactor.compact_async(messages)
                 else:
-                    compacted_msgs, _cr = _compactor.compact(source)
-                if live_history and not self._history_snapshot_matches(messages, source):
-                    raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-                await self._anotify_memory_pre_compress(source, compacted_msgs, history_guard)
+                    compacted_msgs, _cr = _compactor.compact(messages)
             
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
-            if live_history:
-                if self._replace_chat_history(compacted_msgs, previous_history=source,
-                                              expected_history=messages) is False:
-                    raise _CompactionInterrupted("Agent chat cancelled: history changed during compaction")
-                if self._has_unsaved_compaction_notice():
-                    await asyncio.to_thread(self._auto_save_session)
+            if messages is self.chat_history:
+                self._replace_chat_history(compacted_msgs)
             else:
                 messages[:] = compacted_msgs
             logger.info(
@@ -9609,8 +9337,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
             return True
             
-        except InterruptedError:
-            raise
         except Exception as _ce:
             if getattr(self, '_strict_hooks', False):
                 raise

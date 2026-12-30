@@ -237,19 +237,6 @@ class MemoryMixin:
         """Remove a stream's own user message (None: it added none)."""
         self._remove_from_chat_history((prompt,))
 
-    @staticmethod
-    def _prune_pre_compress_seen(state, live=None):
-        """Drop discarded raw-history references (caller holds the state lock)."""
-        previous = getattr(state, "_pre_compress_seen", None)
-        if previous is None:
-            return
-        if live is None:
-            live = {id(message): message for message in state.value}
-        seen = previous[2]
-        for key in list(seen):
-            if live.get(key) is not seen[key]:
-                del seen[key]
-
     def _remove_from_chat_history(self, messages):
         """Remove the entries a stream added, by identity.
 
@@ -259,7 +246,6 @@ class MemoryMixin:
         with self._history_lock:
             own = {id(message) for message in messages}
             self.chat_history[:] = [m for m in self.chat_history if id(m) not in own]
-            self._prune_pre_compress_seen(self._history_lock)
 
     def _truncate_chat_history(self, length):
         """Thread-safe method to truncate chat history to specified length.
@@ -340,13 +326,11 @@ class MemoryMixin:
                     m for m in self.chat_history if id(m) not in owned_ids
                 ]
                 owned.clear()
-                self._prune_pre_compress_seen(self._history_lock)
                 return
 
             # Untracked turn (or nothing appended): safe positional rollback.
             if len(self.chat_history) > rollback_length:
                 del self.chat_history[rollback_length:]
-                self._prune_pre_compress_seen(self._history_lock)
 
     def _cache_get(self, cache_dict, key):
         """Thread-safe LRU cache get operation.
@@ -438,7 +422,6 @@ class MemoryMixin:
                     break
             try:
                 del self.chat_history[start:end]
-                self._prune_pre_compress_seen(self._history_lock)
                 # Adjust auto-save index if deletion affects saved range
                 if hasattr(self, '_auto_save_last_index'):
                     self._auto_save_last_index = min(
@@ -531,7 +514,6 @@ class MemoryMixin:
                 self.chat_history[:] = [
                     m for m in self.chat_history if id(m) in keep_ids
                 ]
-                self._prune_pre_compress_seen(self._history_lock)
 
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
@@ -1433,18 +1415,6 @@ class MemoryMixin:
             "non-trivial procedure or pattern, consider using available tools to "
             "persist this knowledge for future use. Skip if nothing noteworthy."
         )
-
-    def _has_unsaved_compaction_notice(self):
-        """A late result must be saved before per-turn persistence advances the cursor."""
-        if (not self.auto_save or self.auto_save != self._session_id
-                or self._session_store is None or self._is_ephemeral()):
-            return False
-        with self._history_lock.lock():
-            return any(
-                msg.get("role") == "assistant"
-                and str(msg.get("content", "")).startswith("[deferred-result:")
-                for msg in self._history_lock.value[getattr(self, "_auto_save_last_index", 0):]
-            )
 
     def _auto_save_session(self):
         """Auto-save session if auto_save is enabled.
