@@ -109,6 +109,10 @@ def _words(text: str) -> Set[str]:
 
     Shared with the RAG SimpleReranker so both count the same words.
     """
+    # "WHO's guidelines" is a possessive, not "who is": mark an acronym's
+    # possessive with a modifier apostrophe so it is not read as a
+    # contraction of the common word it happens to spell.
+    text = re.sub(r"\b([A-Z]{2,})['’]s\b", r"\1ʼs", text)
     return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}
 
 

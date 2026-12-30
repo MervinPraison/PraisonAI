@@ -86,6 +86,16 @@ def test_common_words_in_the_passage_do_not_dilute_the_score():
     assert sentence == plain > 0
 
 
+def test_an_acronym_possessive_is_not_a_contraction():
+    # "WHO's" is the organisation's, not "who is": dropping it as a common
+    # word ranked a generic "Guidelines" passage above the exact one.
+    results = SimpleReranker().rerank(
+        "WHO's guidelines", ["Guidelines", "WHO's guidelines"]
+    )
+    assert [result.original_index for result in results] == [1, 0]
+    assert results[0].score > results[1].score
+
+
 def test_a_question_of_only_common_words_still_matches_them():
     assert _score("What is it?", "What it is.") > 0
     assert _score("What’s it?", "What’s it.") > 0
