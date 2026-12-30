@@ -50,7 +50,7 @@ jobs:
           # nobody else, takes up to 20 s to upload and pushes other caches out.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --no-fail-fast --locked
 
   clippy:
     name: cargo clippy
@@ -69,4 +69,4 @@ jobs:
           workspaces: src/praisonai-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
