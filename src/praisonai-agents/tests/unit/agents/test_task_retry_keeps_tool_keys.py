@@ -116,6 +116,7 @@ def test_an_attempt_that_still_runs_does_not_take_a_key_from_the_next_one():
         second_of_late = late.run(call)
         assert call() == first
         assert call() == second_of_late
+    late.run(first_attempt.__exit__, None, None, None)
 
 
 def test_outside_a_task_every_call_has_its_own_key(pay, paid):
