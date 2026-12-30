@@ -5,8 +5,22 @@ Provides CLI commands for scheduling agents to run 24/7 at regular intervals.
 """
 
 import logging
+import os
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _in_folder(folder):
+    """Work in ``folder``, then go back. None stays where it is."""
+    before = os.getcwd()
+    if folder:
+        os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(before)
 
 
 class AgentSchedulerHandler:
@@ -18,14 +32,30 @@ class AgentSchedulerHandler:
         return bool(task) and task.lower().endswith(('.yaml', '.yml'))
     
     @staticmethod
+    def _check_schedule(interval, timezone, max_retries) -> None:
+        """Raise ValueError for an interval, cron expression or number of attempts that cannot run."""
+        import time
+        from praisonai.scheduler.shared import ScheduleTicker
+
+        ticker = ScheduleTicker(interval, timezone=timezone)
+        if ticker.is_cron:
+            from praisonaiagents.scheduler.due import next_fire_time
+            try:
+                next_fire_time(ticker._cron_expr(), time.time(), timezone)
+            except ImportError:
+                pass  # no cron engine: the scheduler warns and uses a plain interval
+            except (ValueError, KeyError, TypeError) as e:
+                raise ValueError(f"Invalid cron expression '{ticker._cron_expr()}': {e}") from e
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+            raise ValueError(f"max_retries must be a whole number of 1 or more, not {max_retries!r}")
+    
+    @staticmethod
     def _effective_options(task, given) -> dict:
         """The options in force: what the user gave, else the agents file, else the defaults.
         
         Building the scheduler here reports a mistake in the file or the interval at
         once. In the background process it would only reach the log.
         """
-        from praisonai.scheduler.shared import ScheduleTicker
-
         timezone = None
         options = {'interval': 'hourly', 'max_retries': 3, 'timeout': None, 'max_cost': None, 'deliver': ''}
         if AgentSchedulerHandler._is_agents_file(task):
@@ -34,7 +64,7 @@ class AgentSchedulerHandler:
             options.update({key: in_file[key] for key in options})
             timezone = in_file.get('tz')
         options.update({key: value for key, value in given.items() if value is not None})
-        ScheduleTicker(options['interval'], timezone=timezone)  # raises for a wrong one
+        AgentSchedulerHandler._check_schedule(options['interval'], timezone, options['max_retries'])
         return options
     
     @staticmethod
@@ -143,7 +173,6 @@ class AgentSchedulerHandler:
             'deliver': getattr(args, 'schedule_deliver', None) or None,
         }
         if AgentSchedulerHandler._is_agents_file(task):
-            import os
             task = os.path.abspath(task)  # so that 'restart' works from any folder
         try:
             options = AgentSchedulerHandler._effective_options(task, given)
@@ -191,6 +220,7 @@ class AgentSchedulerHandler:
             "recipe_name": recipe_name,
             **options,
             "passed": passed,  # for 'restart'
+            "cwd": os.getcwd(),  # the agent's tools.py is looked up here
             "status": "running",
             "started_at": datetime.now().isoformat(),
             "executions": 0,
@@ -419,8 +449,10 @@ class AgentSchedulerHandler:
         passed = state.get('passed') or {
             key: state.get(key) for key in ('interval', 'max_retries', 'timeout', 'max_cost', 'deliver')
         }
+        folder = state.get('cwd')  # missing in an older state file
         try:
-            state.update(AgentSchedulerHandler._effective_options(state['task'], passed))
+            with _in_folder(folder):
+                state.update(AgentSchedulerHandler._effective_options(state['task'], passed))
         except Exception as e:
             print(f"❌ Error: {e}")
             return 1
@@ -435,12 +467,13 @@ class AgentSchedulerHandler:
             time.sleep(1)
         
         # Start again
-        new_pid = daemon_manager.start_scheduler_daemon(
-            name=name,
-            task=state['task'],
-            recipe_name=state.get('recipe_name'),
-            **passed
-        )
+        with _in_folder(folder):
+            new_pid = daemon_manager.start_scheduler_daemon(
+                name=name,
+                task=state['task'],
+                recipe_name=state.get('recipe_name'),
+                **passed
+            )
         
         state['pid'] = new_pid
         state['status'] = 'running'
@@ -722,6 +755,10 @@ class AgentSchedulerHandler:
                 schedule_config = scheduler._yaml_schedule_config
                 interval = interval_override or schedule_config.get('interval', 'hourly')
                 max_retries = max_retries_override or schedule_config.get('max_retries', 3)
+                timezone = schedule_config.get('tz')
+            else:
+                timezone = None
+            AgentSchedulerHandler._check_schedule(interval, timezone, max_retries)
             
             print(f"Schedule: {interval}")
             print(f"Max Retries: {max_retries}")
@@ -735,9 +772,12 @@ class AgentSchedulerHandler:
             
             # Start scheduler
             if is_yaml_mode:
-                scheduler.start_from_yaml_config()
+                started = scheduler.start_from_yaml_config()
             else:
-                scheduler.start(schedule_expr=interval, max_retries=max_retries, run_immediately=True)
+                started = scheduler.start(schedule_expr=interval, max_retries=max_retries, run_immediately=True)
+            if not started:  # the reason is in the log
+                print("❌ Error: The scheduler did not start")
+                return 1
             
             # If daemon mode, block to keep process alive
             if daemon_mode:

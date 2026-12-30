@@ -70,11 +70,11 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     
     # Use first agent for scheduling (can be extended for multi-agent later)
     from ..framework_adapters.base import _SAFETY_FIELDS
+    # Keys of one agent written flat, not agents of these names
+    flat = (_SAFETY_FIELDS | _SCHEDULED_AGENT_FIELDS) & agents.keys() if isinstance(agents, dict) else ()
     if isinstance(agents, list):
         agent_config = agents[0]
-    elif all(isinstance(agent, dict) for agent in agents.values()) and not (
-        _SAFETY_FIELDS & agents.keys()  # one agent written flat, not an agent of that name
-    ):
+    elif not flat and all(isinstance(agent, dict) for agent in agents.values()):
         # The form of ``praisonai run``: a mapping from names to agents
         agent_name, agent = next(iter(agents.items()))
         agent_config = {'name': agent_name, **agent}

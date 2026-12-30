@@ -208,12 +208,63 @@ def test_a_wrong_interval_is_refused_before_anything_stops(commands, agents_file
     assert len(commands) == 1 and stopped == []
 
 
+@pytest.mark.parametrize("schedule, message", [
+    ("interval: 'cron:bad'", "Invalid cron expression 'bad'"),
+    ("interval: 'cron:'", "Invalid cron expression ''"),
+    ("cron: '99 99 * * *'", "Invalid cron expression '99 99 * * *'"),
+    ("max_retries: 0", "max_retries must be"),
+    ("max_retries: '3'", "max_retries must be"),
+    ("max_retries: true", "max_retries must be"),
+])
+def test_a_schedule_that_cannot_run_is_refused(commands, agents_file, monkeypatch, schedule, message):
+    from praisonai.scheduler.daemon_manager import DaemonManager
+
+    stopped = []
+    monkeypatch.setattr(DaemonManager, "stop_daemon", lambda self, pid, **kw: stopped.append(pid) or True)
+    assert _invoke("start", "news", "agents.yaml").exit_code == 0
+    agents_file.write_text(AGENTS_YAML.split("schedule:")[0] + f"schedule: {{{schedule}}}\n")
+    for args in (["restart", "news"], ["start", "other", "agents.yaml"], ["start", "agents.yaml", "--no-daemon"]):
+        result = _invoke(*args)
+        assert result.exit_code == 1 and message in result.output, (args, result.output)
+    assert len(commands) == 1 and stopped == []
+
+
+def test_a_foreground_start_that_fails_exits_1(commands, agents_file, monkeypatch):
+    from praisonai.scheduler import AgentScheduler
+
+    result = _invoke("start", "agents.yaml", "--no-daemon", "--interval", "typo")
+    assert result.exit_code == 1 and "typo" in result.output
+    monkeypatch.setattr(AgentScheduler, "start", lambda self, *args, **kwargs: False)
+    result = _invoke("start", "agents.yaml", "--no-daemon")
+    assert result.exit_code == 1 and "did not start" in result.output
+
+
+def test_restart_works_in_the_folder_of_the_first_start(commands, agents_file, monkeypatch, tmp_path_factory):
+    from praisonai.cli.features.agent_scheduler import AgentSchedulerHandler
+    from praisonai.scheduler.daemon_manager import DaemonManager
+
+    folders = []
+    monkeypatch.setattr(DaemonManager, "stop_daemon", lambda self, pid, **kw: True)
+    options, start = AgentSchedulerHandler._effective_options, DaemonManager.start_scheduler_daemon
+    monkeypatch.setattr(AgentSchedulerHandler, "_effective_options",
+                        staticmethod(lambda *a: folders.append(os.getcwd()) or options(*a)))
+    monkeypatch.setattr(DaemonManager, "start_scheduler_daemon",
+                        lambda self, **kw: folders.append(os.getcwd()) or start(self, **kw))
+    assert _invoke("start", "news", "agents.yaml").exit_code == 0
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    monkeypatch.chdir(elsewhere)
+    result = _invoke("restart", "news")
+    assert result.exit_code == 0, result.output
+    assert [os.path.realpath(folder) for folder in folders] == [os.path.realpath(agents_file.parent)] * 4
+    assert os.path.realpath(os.getcwd()) == os.path.realpath(elsewhere)
+
+
 def test_the_ending_of_an_agents_file_can_be_in_capitals(commands, agents_file, monkeypatch):
     from praisonai.scheduler import AgentScheduler
 
     started = []
     monkeypatch.setattr(AgentScheduler, "start_from_yaml_config",
-                        lambda self: started.append(self._yaml_schedule_config["interval"]) and False)
+                        lambda self: started.append(self._yaml_schedule_config["interval"]) or True)
     agents_file.rename(agents_file.with_name("NEWS.YAML"))
     assert _invoke("start", "NEWS.YAML", "--no-daemon").exit_code == 0
     assert started == ["*/2h"]
@@ -224,7 +275,7 @@ def test_an_agents_file_runs_in_the_foreground(commands, agents_file, monkeypatc
 
     started = []
     monkeypatch.setattr(AgentScheduler, "start_from_yaml_config",
-                        lambda self: started.append(self._yaml_schedule_config) and False)
+                        lambda self: started.append(self._yaml_schedule_config) or True)
     result = _invoke("start", "agents.yaml", "--no-daemon")
     assert result.exit_code == 0, result.output
     assert commands == []
@@ -237,6 +288,13 @@ def test_the_agents_of_a_file_can_be_a_mapping(agents_file):
     agents_file.write_text("agents:\n  news: {role: Reporter, instructions: Report}\ntask: x\n")
     agent = load_agent_yaml_with_schedule(str(agents_file))[0]
     assert (agent["name"], agent["role"], agent["instructions"]) == ("news", "Reporter", "Report")
+
+
+def test_a_flat_agent_with_only_tasks_is_not_an_agent_named_tasks(agents_file):
+    from praisonai.scheduler.yaml_loader import load_agent_yaml_with_schedule
+
+    agents_file.write_text("agents:\n  tasks:\n    first: {description: say hi}\n")
+    assert load_agent_yaml_with_schedule(str(agents_file))[0]["task"] == "say hi"
 
 
 def test_save_shows_a_command_that_works(commands, agents_file, capsys):
