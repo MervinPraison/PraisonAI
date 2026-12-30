@@ -1410,9 +1410,8 @@ mod tests {
             set.map_or(builder.clone(), |t| builder.temperature(t)).build().llm_config()
         };
         for (config, usual) in [(&expander as &dyn Fn(_) -> LlmConfig, 0.7), (&rewriter, 0.3)] {
-            // A gateway set in the environment does take one.
-            let takes_one = crate::llm::takes_temperature(&LlmConfig::new(CLAUDE));
-            assert_eq!(config(None).has_custom_temperature(), takes_one);
+            // Also with a gateway set in the environment.
+            assert!(!config(None).temperature_explicit);
             for chosen in [usual, 1.1] {
                 let config = config(Some(chosen));
                 assert_eq!((config.temperature, config.temperature_explicit), (chosen, true));

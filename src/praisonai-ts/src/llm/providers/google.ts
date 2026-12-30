@@ -159,9 +159,10 @@ export class GoogleProvider extends BaseProvider {
       const data = await this.read(response);
       const candidate = data.candidates?.[0];
       const text = (candidate?.content?.parts || []).map((part: any) => (part.text && !part.thought ? part.text : '')).join('');
+      const usage = geminiUsage(data.usageMetadata);
       return {
-        object: await this.objectIn<T>(text, this.mapFinishReason(candidate?.finishReason, data.promptFeedback?.blockReason), options.schema),
-        usage: geminiUsage(data.usageMetadata),
+        object: await this.objectIn<T>(text, this.mapFinishReason(candidate?.finishReason, data.promptFeedback?.blockReason), options.schema, usage),
+        usage,
         raw: data,
       };
     }), options.maxRetries, options.signal);

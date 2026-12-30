@@ -40,12 +40,7 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-tui = ["ratatui", "crossterm", "praisonai/tui"]
-
-[dependencies.ratatui]
-version = "0.29"
-optional = true
-
-[dependencies.crossterm]
-version = "0.28"
-optional = true
+# These do nothing. They stay so that a build that names them still works.
+tui = ["praisonai/tui"]
+ratatui = []
+crossterm = []

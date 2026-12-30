@@ -13,6 +13,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Union
 
 from praisonaiagents.sandbox import (
+    SandboxConfig,
     SandboxResult,
     SandboxStatus,
     ResourceLimits,
@@ -86,6 +87,7 @@ class ModalSandbox:
         image: Optional[str] = None,
         timeout: int = 300,
         app_name: Optional[str] = None,
+        config: Optional[SandboxConfig] = None,
     ):
         """Initialize the Modal sandbox.
         
@@ -94,7 +96,12 @@ class ModalSandbox:
             image: Docker image to use as base
             timeout: Maximum execution time in seconds
             app_name: Optional Modal app name
+            config: Only its security policy is read: Modal applies none, so a
+                policy with limits is refused here
         """
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("ModalSandbox", config)
         self.gpu = gpu
         # Default to the RUNNING interpreter's Python. A serialized function
         # is pickled locally and unpickled in the image, so the two Pythons

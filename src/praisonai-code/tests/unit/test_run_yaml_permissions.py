@@ -17,6 +17,9 @@ from praisonai_code.cli.commands import run as run_cmd
 
 
 class _RecordingOutput:
+    mode = "text"
+    event_stream = None
+
     def __init__(self):
         self.is_json_mode = False
 

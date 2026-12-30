@@ -195,7 +195,7 @@ impl Connection for StdioConnection {
             return Err(CallError::not_processed(self.closed_error()));
         }
         match answer.await {
-            Ok(outcome) => outcome.map_err(|e| e.into_error(method).into()),
+            Ok(outcome) => outcome.map_err(|e| CallError::reported(e, method)),
             Err(_) => {
                 let reason = self.closed_error();
                 Err(Error::tool(format!("{method} got no answer: {reason}")).into())

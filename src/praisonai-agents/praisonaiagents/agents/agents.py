@@ -2462,6 +2462,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                 getattr(task, "_last_error", None),
             )
 
+    def _loop_failed(self, task_id):
+        """True for a loop whose file cannot be read. It has no row to run, so the team applies ``on_error``."""
+        task = self.tasks[task_id]
+        return task.task_type == "loop" and task.status == "failed"
+
     async def arun_all_tasks(self):
         """Async version of run_all_tasks method"""
         self._team_stopped = False
@@ -2491,6 +2496,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             async for task_id in process.aworkflow():
                 task = self.tasks[task_id]
                 self._last_real_task_id = task_id
+                if self._loop_failed(task_id):
+                    if tasks_to_run:
+                        await self._run_async_batch(tasks_to_run)
+                        tasks_to_run = []
+                    self._enforce_on_error(task_id, task)
+                    continue
                 if task.async_execution:
                     # If this async task depends on another async task still
                     # pending in the current batch, flush first so its context
@@ -3041,6 +3052,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             if self.process == "workflow":
                 for task_id in process.workflow():
                     self._last_real_task_id = task_id
+                    if self._loop_failed(task_id):
+                        self._enforce_on_error(task_id, self.tasks[task_id])
+                        continue
                     if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
                         self.tasks[task_id].status = "failed"
                         continue

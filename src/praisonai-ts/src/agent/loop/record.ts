@@ -5,13 +5,16 @@
 import { onModelUsage, type AgentCostSummary } from '../features/budget';
 import type { TurnTranscript } from '../features/turn-transcript';
 import { PROVIDER_BLOCK_REASONS, RunOutcome, type EndedRun, type TerminalReason } from '../run-outcome';
-import { createAsyncStore, type AsyncStore } from '../run-scope';
+import { openAsyncStore, type AsyncStore } from '../run-scope';
+import { isSuspended } from '../run-suspended';
 import type { AgentEvent, AgentMessage, StopReason } from '../simple';
 import type { ModelReply, RunStep, RunToolCall } from './types';
 
 /** What the agent notes about a turn while it runs. */
 export interface TurnNotes {
-  turn?: { transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[] };
+  turn?: {
+    transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[]; restMissing?: boolean; durable?: { restored: RunToolCall[] };
+  };
   /** The answer that was given. */
   answer?: string;
   /** Set once the turn is over. */
@@ -69,7 +72,8 @@ function stepsOf({ turn, answer, calls, cached }: TurnLog): Array<Omit<RunStep, 
     // A runtime or a backend that keeps its own loop: its model calls are not seen here.
     return answer !== undefined || calls.length ? [{ text: answer ?? '', toolCalls: calls }] : [];
   }
-  const left = [...calls];
+  // Of a run that goes on after a crash, the calls from before are not told again.
+  const left = [...(turn.durable?.restored ?? []), ...calls];
   return (turn.replies ?? []).map(({ text, toolCalls = [], finishReason }) => ({
     text,
     toolCalls: toolCalls.map(({ id, function: asked }): RunToolCall => {
@@ -106,6 +110,7 @@ export interface Meter extends AgentCostSummary {
 }
 
 let current: AsyncStore<Meter> | null | undefined;
+let opening: Promise<void> | undefined;
 /** The runs in progress, where the runtime cannot say to which of them a call belongs. */
 const open = new Set<Meter>();
 
@@ -121,8 +126,8 @@ function count(meter: Meter, tokensIn: number, tokensOut: number, cost: number):
 
 /** `run`, and in `meter` what its model calls use, also those of the agents it hands work to. */
 export async function metered<T>(meter: Meter, run: () => Promise<T>): Promise<T> {
-  if (current === undefined) {
-    current = createAsyncStore<Meter>();
+  if (current === undefined) await (opening ??= openAsyncStore<Meter>().then((store) => {
+    current = store;
     onModelUsage((budget, ...used) => {
       if (current) {
         for (let one = current.getStore(); one; one = one.parent) if (!one.ownOnly || one.budget === budget) count(one, ...used);
@@ -133,7 +138,7 @@ export async function metered<T>(meter: Meter, run: () => Promise<T>): Promise<T
       const known = own.filter((one) => !one.parent).length === 1;
       for (const one of own) count(one, ...(known ? used : [NaN, NaN, NaN] as const));
     });
-  }
+  }));
   if (current) {
     meter.parent = current.getStore();
     return current.run(meter, run);
@@ -154,6 +159,7 @@ const cutBy = (stopped: StopReason | undefined) => PROVIDER_BLOCK_REASONS.find((
 /** Why a run that threw `error` ended. `stopped` is what its last turn said. */
 function reasonOf(error: unknown, stopped: StopReason | undefined): [TerminalReason, StopReason] {
   const { reason } = RunOutcome.fromException(error);
+  if (reason === 'suspended') return [reason, reason];
   if (stopped === 'timeout' || reason === 'hard_timeout') return ['hard_timeout', 'timeout'];
   if (reason === 'aborted') return ['aborted', 'cancelled'];
   if (stopped === 'cancelled' || reason === 'cancelled') return ['cancelled', 'cancelled'];
@@ -189,6 +195,7 @@ export async function recordRun<T>(budget: object, run: (log: RunLog) => Promise
     const { partialText, message } = (error ?? {}) as { partialText?: unknown; message?: unknown };
     return new RunOutcome<T>({
       ...did, reason, stopReason, cause: error,
+      ...(isSuspended(error) && { runId: error.runId, pendingApprovals: error.pendingApprovals }),
       text: typeof partialText === 'string' ? partialText : '',
       error: String(message || error),
     }) as EndedRun<T>;

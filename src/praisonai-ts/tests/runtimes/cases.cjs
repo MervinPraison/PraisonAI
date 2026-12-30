@@ -165,6 +165,32 @@ module.exports = (praisonai, testing, otherFormat) => {
     }
   });
 
+  test('an agent hands over to a handoff that the other module format made', async () => {
+    const other = await otherFormat();
+    const settings = { instructions: 'Be brief.', llm: 'gpt-4o-mini', apiKey: 'test', baseURL, verbose: false };
+    const theirs = other.handoff({ agent: new other.Agent({ ...settings, name: 'Expert' }) });
+    const own = praisonai.handoff({ agent: agent({ name: 'Expert' }) });
+    for (const one of [agent({ handoffs: [theirs] }), new other.Agent({ ...settings, handoffs: [own] })]) {
+      const said = [];
+      one.onToolCall((name) => said.push(name));
+      assert.match(await one.chat('hi'), /^heard: .*heard: /s);
+      assert.deepEqual(said, ['transfer_to_expert']);
+    }
+  });
+
+  test("'praisonai/core' and 'praisonai/mobile' have the errors that a run throws", async () => {
+    for (const small of [await import('praisonai/core'), require('praisonai/core')]) {
+      const whole = small === require('praisonai/core') ? require('praisonai') : await import('praisonai');
+      for (const name of ['PraisonAIError', 'LLMError', 'ModelAnswerError', 'BudgetExceededError']) {
+        assert.equal(typeof small[name], 'function', name);
+        assert.equal(small[name], whole[name]);
+      }
+      const one = new small.Agent({ instructions: 'Be brief.', llm: 'no-such-model', apiKey: 'test', baseURL, verbose: false });
+      await assert.rejects(one.chat('hi'), (error) => error instanceof small.LLMError && error instanceof small.PraisonAIError);
+    }
+    assert.equal(require('praisonai/mobile').LLMError, require('praisonai').LLMError);
+  });
+
   test("'praisonai/index' is 'praisonai'", async () => {
     assert.equal((await import('praisonai/index')).Agent, (await import('praisonai')).Agent);
     assert.equal(require('praisonai/index').Agent, require('praisonai').Agent);

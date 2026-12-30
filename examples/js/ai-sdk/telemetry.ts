@@ -15,7 +15,7 @@ import {
   getEvents,
   clearEvents,
   Agent,
-} from '../../../src/praisonai-ts/src';
+} from 'praisonai';
 
 async function main() {
   console.log('=== Telemetry Example ===\n');
@@ -36,7 +36,7 @@ async function main() {
   // Create a span for an operation
   console.log('\n2. Creating AI Span:');
   const span = createAISpan('generateText', {
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     provider: 'openai',
   });
 

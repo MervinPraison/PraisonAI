@@ -502,6 +502,12 @@ def test_redaction_time_grows_linearly():
         assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit
 
 
+@pytest.mark.parametrize("start", ["tvly-", "tvly-dev-", "xai-", "gsk_", "hf_"])
+def test_the_keys_of_more_services_are_masked(start):
+    assert redact_outbound(f"the key {start}{'a1B2' * 8} is wrong") == "the key [REDACTED] is wrong"
+    assert redact_outbound(f"{start}token and {start}model-name") == f"{start}token and {start}model-name"
+
+
 def test_every_credential_shape_has_its_start_listed():
     import re
 
@@ -509,7 +515,7 @@ def test_every_credential_shape_has_its_start_listed():
 
     samples = [
         "sk-ab**cd", "sk-" + "a1" * 10, "AKIA" + "A1" * 8, "ghp_" + "a1" * 10, "github_pat_" + "a1" * 12,
-        "AIza" + "a" * 35, "xoxb-" + "1" * 12, "Bearer " + "a1" * 10, "eyJ" + "a" * 9 + ".b." + "c" * 9,
+        "AIza" + "a" * 35, "xoxb-" + "1" * 12, "tvly-dev-" + "a1" * 10, "Bearer " + "a1" * 10, "eyJ" + "a" * 9 + ".b." + "c" * 9,
         "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----",
     ]
     assert len(samples) == len(secrets._CREDENTIAL_SHAPE_PATTERNS)

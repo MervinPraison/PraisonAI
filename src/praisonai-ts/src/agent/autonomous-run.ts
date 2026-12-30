@@ -12,6 +12,7 @@ import { DoomLoopTracker, type AutonomyConfig, type VerificationHook, type Verif
 import type { AgentCostSummary } from './features/budget';
 import { ranOutOfTime } from './features/turn-end';
 import type { RunStep } from './run-scope';
+import { isSuspended } from './run-suspended';
 import { throwIfCancelled, untilAborted } from './cancelled';
 import { EscalationTrigger } from '../escalation/triggers';
 import { BudgetExceededError } from '../tools/registry/types';
@@ -248,7 +249,7 @@ export async function runAutonomousLoop(
     while (iterations < maxIterations) {
       throwIfCancelled(link.signal);
       iterations++;
-      const step: RunStep = { planned: iterations > 1, toolRounds: [] };
+      const step: RunStep = { planned: iterations > 1, ownWords: Boolean(tag), toolRounds: [] };
       const response = await untilAborted(host.turn(prompt, step, link.signal), link.signal);
       const toolCalls = step.toolRounds.filter((message) => message.role === 'tool').length;
 
@@ -335,7 +336,8 @@ export async function runAutonomousLoop(
     const result = error instanceof BudgetExceededError
       ? overBudget('') ?? end('budget_exhausted', false, message, { error: message })
       : end('error', false, message, { error: message });
-    if (throwErrors) throw error;
+    // Who gets a result would not learn the questions.
+    if (throwErrors || isSuspended(error)) throw error;
     return result;
   } finally {
     clearTimeout(timer);

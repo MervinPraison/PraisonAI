@@ -84,6 +84,22 @@ describe('RAG', () => {
     expect((await late.query('refunds')).answer).toBe('Five days.');
   });
 
+  it('asks the provider that an Agent would ask', async () => {
+    const names = ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GROQ_API_KEY', 'COHERE_API_KEY', 'OLLAMA_HOST'];
+    const only = (key: string, value: string) => { for (const name of names) delete process.env[name]; process.env[key] = value; };
+    for (const [key, llm] of [['GROQ_API_KEY', undefined], ['COHERE_API_KEY', undefined], ['GROQ_API_KEY', 'groq/openai/gpt-oss-120b']] as const) {
+      only(key, 'test');
+      const provider = await new RAG({ knowledge: await shop(), llm })['model']();
+      const backend = await new Agent({ instructions: 'x', verbose: false, llm })['getBackend']();
+      expect([provider.providerId, provider.modelId]).toEqual([backend.providerId, backend.modelId]);
+      expect(provider.constructor).toBe(backend.constructor);
+    }
+    await model('Five days.');
+    only('OLLAMA_HOST', new URL(server.url).origin);
+    expect((await new RAG({ knowledge: await shop() }).query('refunds')).answer).toBe('Five days.');
+    expect(server.requests[0].body.model).toBe('llama3.2');
+  });
+
   it('throws the error of the model', async () => {
     const rag = new RAG({ knowledge: await shop(), llm: async () => { throw new Error('no credit'); } });
     await expect(rag.query('refunds')).rejects.toThrow('no credit');

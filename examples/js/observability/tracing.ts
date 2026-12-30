@@ -15,13 +15,12 @@ async function main() {
 
   // Create spans for different operations
   const llmSpan = trace.startSpan('llm-call', 'llm');
-  llmSpan.setAttribute('model', 'gpt-4o-mini');
-  llmSpan.setAttribute('tokens', 150);
+  llmSpan.setAttributes({ model: 'gpt-6-luna', tokens: 150 });
   await new Promise(r => setTimeout(r, 100)); // Simulate work
   llmSpan.end();
 
   const toolSpan = trace.startSpan('tool-execution', 'tool');
-  toolSpan.setAttribute('tool', 'calculator');
+  toolSpan.setAttributes({ tool: 'calculator' });
   toolSpan.addEvent('tool-started', { input: '2+2' });
   await new Promise(r => setTimeout(r, 50)); // Simulate work
   toolSpan.addEvent('tool-completed', { output: '4' });
@@ -33,7 +32,7 @@ async function main() {
   // Retrieve trace data
   const traceData = memoryAdapter.getTrace(trace.traceId);
   console.log('\n=== Trace Data ===');
-  console.log('Trace ID:', traceData?.traceId);
+  console.log('Trace ID:', traceData?.id);
   console.log('Spans:', traceData?.spans.length);
   console.log('Duration:', traceData?.endTime! - traceData?.startTime!, 'ms');
 

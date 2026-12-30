@@ -8,7 +8,7 @@ import { cancelledOr } from '../../llm/answer-outcome';
 import type { RulesManager } from '../../memory/rules-manager';
 import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { Logger } from '../../utils/logger';
-import { completeHooks, type HookedAgent } from '../features/agent-hooks';
+import { completeHooks, hasAnyHook, type HookedAgent } from '../features/agent-hooks';
 import type { AgentMemory } from '../features/agent-memory';
 import { withTaskContext } from '../features/chat-options';
 import type { Learning } from '../features/learning';
@@ -74,6 +74,7 @@ export async function reflectOn(
     onReflection: (round) => { void Logger.debug(`Agent ${agentName} self reflection`, round); },
   });
   turn.reflections = result.rounds;
+  turn.rewritten = result.rewritten;
   return result.response;
 }
 
@@ -96,9 +97,9 @@ export async function finishTurn(
     if (guardrails.length > 0) final = await checks.applyGuardrails(guardrails, final, { role: 'output', agentName: agent.name, sessionId, signal });
   }
   if (signal?.aborted) throw cancelledOr(undefined, signal, response);
-  final = await completeHooks(agent, prompt, final, withTaskContext({}, task));
+  if (hasAnyHook(agent.getHooks(), 'agent_complete')) final = await completeHooks(agent, prompt, final, withTaskContext({}, task));
   // A guardrail or a hook may have changed it to something that the schema of the call refuses.
-  await typed?.read(final);
+  if (typed) await typed.read(final);
   // From here on the turn is kept (context, memory, history, session): the
   // last point where a cancelled one can still leave nothing behind.
   if (signal?.aborted) throw cancelledOr(undefined, signal, response);

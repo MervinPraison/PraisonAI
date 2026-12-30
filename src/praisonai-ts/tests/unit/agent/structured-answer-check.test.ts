@@ -1,6 +1,7 @@
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
 import { processorTime } from '../../helpers/wait';
 import { z } from 'zod';
+import { z as z4 } from 'zod/v4';
 import { Agent, AgentTeam, Task } from '../../../src/index';
 import { checkAnswer } from '../../../src/schema/check-answer';
 
@@ -257,6 +258,46 @@ describe('oneOf', () => {
     [{ oneOf: [card, { ...card, title: 'other' }], discriminator: { propertyName: 'kind' } }, { card: '1' }],
   ])('leaves %j alone, where only a rule that is not checked tells the forms apart', async (schema, value) => {
     expect(await problem(schema, value)).toBeUndefined();
+  });
+});
+
+describe('null for a field that may be left out', () => {
+  const zod = z.object({ a: z.string(), b: z.string().optional() });
+  const zodFour = z4.object({ a: z4.string(), b: z4.string().optional() });
+  const json = { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: ['a'] };
+  const problemOf = async (schema: unknown, value: unknown) => ((await checkAnswer(schema, JSON.stringify(value))) as { problem?: string }).problem;
+
+  it.each([['zod 3', zod], ['zod 4', zodFour], ['JSON Schema', json]])('is left out (%s)', async (_, schema: any) => {
+    await serve(() => ({ text: '{"a":"x","b":null}' }));
+    expect(await agent().run('q', { output: schema })).toEqual({ a: 'x' });
+    const options = typeof schema.parse === 'function' ? { outputPydantic: schema } : { outputJson: schema };
+    const text = await agent().chat('q', undefined, undefined, options as any);
+    expect(text).toBe('{"a":"x"}');
+    if (typeof schema.parse === 'function') expect(schema.parse(JSON.parse(text))).toEqual({ a: 'x' });
+    expect(await problemOf(schema, { a: null, b: null })).toMatch(/^a: .*(received null|expected string)/);
+    expect(await problemOf(schema, { a: 5 })).toEqual(expect.any(String));
+  });
+
+  it.each([z, z4] as any[])('is left out deep inside, and what may be null stays', async (zz: typeof z) => {
+    const inner = zz.object({ id: zz.number(), note: zz.string().optional() });
+    const schema = zz.object({
+      list: zz.array(inner), one: zz.union([inner, zz.string()]), none: zz.string().nullable(), either: zz.number().nullish(),
+      day: zz.date(), size: zz.string().default('M'),
+    });
+    const wrote = {
+      list: [{ id: 1, note: null }, { id: 2, note: 'n' }], one: { id: 3, note: null }, none: null, either: null, day: '2026-01-02', size: null,
+    };
+    const checked: any = await checkAnswer(schema, JSON.stringify(wrote));
+    expect(checked.problem).toBeUndefined();
+    expect(checked.value).toEqual({
+      list: [{ id: 1 }, { id: 2, note: 'n' }], one: { id: 3 }, none: null, either: null, day: new Date('2026-01-02'), size: 'M',
+    });
+    expect(JSON.parse(checked.text)).toEqual({ list: [{ id: 1 }, { id: 2, note: 'n' }], one: { id: 3 }, none: null, either: null, day: '2026-01-02' });
+  });
+
+  it('is an error in a list', async () => {
+    expect(await problemOf(z.array(z.number()), [1, null])).toEqual(expect.any(String));
+    expect(await problemOf(z.object({ a: z.array(z.number()) }), { a: [1, null] })).toContain('a.1');
   });
 });
 

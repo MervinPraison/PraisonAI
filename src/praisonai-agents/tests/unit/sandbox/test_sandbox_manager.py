@@ -354,15 +354,22 @@ class TestConstructorIntrospection:
 
     @pytest.mark.asyncio
     async def test_a_backend_that_takes_no_config_is_not_handed_one(self):
-        import inspect
+        """Every built-in backend takes one by now; a plugin's need not."""
+        from praisonaiagents.sandbox import SandboxConfig, SandboxManager
 
-        from praisonaiagents.sandbox._sandbox_bridge import resolve_sandbox_class
+        class NoConfig:
+            is_available = True
 
-        for name in ("ssh", "modal"):
-            params = inspect.signature(resolve_sandbox_class(name).__init__).parameters
-            assert "config" not in params, (
-                f"{name} grew a config= parameter; this guard can be simplified"
-            )
+            def __init__(self, gpu=None):
+                self.started = False
+
+            async def start(self):
+                self.started = True
+
+        with patch("praisonaiagents.sandbox._sandbox_bridge.resolve_sandbox_class", return_value=NoConfig):
+            sandbox = await SandboxManager(SandboxConfig(sandbox_type="plugin"))._create_sandbox()
+
+        assert sandbox.started
 
     @pytest.mark.asyncio
     async def test_a_missing_required_argument_says_what_to_build(self):

@@ -21,6 +21,8 @@ export interface RerankConfig {
   model?: string;
   topK?: number;
   threshold?: number;
+  /** Cancels the requests. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -40,6 +42,9 @@ export abstract class BaseReranker {
   ): Promise<RerankResult[]>;
 }
 
+/** Whether `config` asks for no results at all, so no reranker need do any work. */
+const noneWanted = (config?: RerankConfig) => config?.topK !== undefined && config.topK <= 0;
+
 /** The results for these scores: best first, those below the threshold left out, `topK` at most. */
 function ranked(
   documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
@@ -47,7 +52,7 @@ function ranked(
   config?: RerankConfig
 ): RerankResult[] {
   const threshold = config?.threshold || 0;
-  const topK = config?.topK || documents.length;
+  const topK = Math.max(0, config?.topK ?? documents.length);
 
   return scores
     .sort((a, b) => b.score - a.score)
@@ -81,6 +86,7 @@ export class CohereReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     if (!this.apiKey) {
       throw new Error('Cohere API key required for reranking');
     }
@@ -95,9 +101,10 @@ export class CohereReranker extends BaseReranker {
         model: config?.model || this.model,
         query,
         documents: documents.map(d => d.content),
-        top_n: config?.topK || documents.length,
+        top_n: config?.topK ?? documents.length,
         return_documents: true
-      })
+      }),
+      signal: config?.signal,
     });
 
     if (!response.ok) {
@@ -128,6 +135,7 @@ export class CrossEncoderReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     if (!this.embedFn) {
       // Fallback to simple keyword matching
       return this.keywordRerank(query, documents, config);
@@ -165,13 +173,15 @@ export class CrossEncoderReranker extends BaseReranker {
 
 }
 
+type GenerateFn = (prompt: string, signal?: AbortSignal) => Promise<string>;
+
 /**
  * LLM Reranker - Uses an LLM to score relevance
  */
 export class LLMReranker extends BaseReranker {
-  private generateFn: (prompt: string) => Promise<string>;
+  private generateFn: GenerateFn;
 
-  constructor(config: { generateFn: (prompt: string) => Promise<string> }) {
+  constructor(config: { generateFn: GenerateFn }) {
     super('LLMReranker');
     this.generateFn = config.generateFn;
   }
@@ -181,6 +191,7 @@ export class LLMReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     const scores: Array<{ index: number; score: number }> = [];
 
     // Score each document
@@ -193,7 +204,7 @@ Document: ${doc.content.slice(0, 500)}
 Respond with only a number between 0 and 10.`;
 
       // A failed call is thrown: as a score of 0 it would look like a text that does not fit.
-      const response = await this.generateFn(prompt);
+      const response = await this.generateFn(prompt, config?.signal);
       const score = parseFloat(response.trim()) / 10;
       scores.push({ index: i, score: isNaN(score) ? 0 : Math.min(1, Math.max(0, score)) });
     }
@@ -218,7 +229,7 @@ function providerOf(model: string | undefined): string {
  * `api_key` and `base_url` of `config`, else through `ask` (an agent passes its own), else as the environment says.
  */
 export function createReranker(
-  settings: { provider?: string; config?: Record<string, any> } = {}, ask?: (prompt: string, model?: string) => Promise<string>,
+  settings: { provider?: string; config?: Record<string, any> } = {}, ask?: (prompt: string, model?: string, signal?: AbortSignal) => Promise<string>,
 ): BaseReranker {
   const { model: named, api_key: apiKey } = settings.config ?? {};
   const provider = settings.provider ?? providerOf(named);
@@ -230,12 +241,16 @@ export function createReranker(
       return new CohereReranker({ apiKey, model });
     case 'llm':
       return new LLMReranker({
-        generateFn: async (prompt) => {
+        generateFn: async (prompt, signal) => {
           const { apiKey, baseURL } = connectionOf(settings.config ?? {});
-          if (ask && !apiKey && !baseURL) return ask(prompt, model);
-          const { createProvider } = await import('../llm/providers/create');
+          if (ask && !apiKey && !baseURL) return ask(prompt, model, signal);
+          const { providerFor } = await import('../llm/backend-resolver');
+          const { parseModelString } = await import('../llm/model-string');
           const { resolveDefaultModel } = await import('../llm/default-model');
-          return (await createProvider(model ?? resolveDefaultModel(), { apiKey, baseUrl: baseURL }).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
+          const name = model ?? resolveDefaultModel();
+          // Claude and Gemini keep their own protocol at an address of yours.
+          const asked = baseURL && !name.includes('/') ? `${parseModelString(name, baseURL).providerId}/${name}` : name;
+          return (await (await providerFor(asked, { apiKey, baseURL })).generateText({ messages: [{ role: 'user', content: prompt }], signal })).text;
         },
       });
     default:
@@ -252,6 +267,6 @@ export function createCrossEncoderReranker(config?: { embedFn?: (texts: string[]
   return new CrossEncoderReranker(config);
 }
 
-export function createLLMReranker(config: { generateFn: (prompt: string) => Promise<string> }): LLMReranker {
+export function createLLMReranker(config: { generateFn: GenerateFn }): LLMReranker {
   return new LLMReranker(config);
 }

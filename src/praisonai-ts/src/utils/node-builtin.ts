@@ -7,6 +7,7 @@
  * package.json.)
  */
 interface Builtins {
+  async_hooks: typeof import('async_hooks');
   child_process: typeof import('child_process');
   crypto: typeof import('crypto');
   dns: typeof import('dns');

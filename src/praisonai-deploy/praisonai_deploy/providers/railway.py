@@ -20,7 +20,7 @@ class RailwayProvider(BaseProvider):
     """Deploy to Railway via railway CLI."""
 
     def doctor(self) -> DoctorReport:
-        return DoctorReport(checks=[_check_cli("railway", ["--version"])])
+        return DoctorReport(checks=[_check_cli("railway", ["--version"], "https://docs.railway.com/cli")])
 
     def plan(self) -> Dict[str, Any]:
         return {

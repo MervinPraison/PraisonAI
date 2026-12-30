@@ -35,7 +35,7 @@ What changed in each release of the `praisonai` npm package.
 - A Discord bot whose address for resuming does not answer tries the general address and that one in turn. It tried the
   same one again and again before, and stayed offline.
 - A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
-  connection has ended, so the bot waited 30 seconds each time.
+  connection has ended, so the bot waited 30 seconds each time. The gateway client tries again at once too.
 - These failures no longer end the program. They are logged, and the work goes on: a callback
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
@@ -69,6 +69,181 @@ What changed in each release of the `praisonai` npm package.
 - Code in a compute sandbox runs where `base64` is the one of macOS.
 - When a provider refuses a request and only says "Error", the message names the provider and the
   status: "anthropic answered 429 and gave no reason."
+- `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
+  new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
+  language reads what the other wrote. `deleteEndedRuns()` removes the runs that have ended.
+- `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
+  model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
+  `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
+  `context.idempotencyKey`, one key for all attempts at a call. If the file cannot be written, the tool does
+  not run and the run ends with an error that says so. Only Node.js.
+- A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
+  and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
+  it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
+  nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
+  done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
+  run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- A run can end at an approval and go on after the answer, in another process and days later: `new Agent({ durable:
+  true, approval: true, onApproval: 'suspend' })`. `start(task, { returnOutcome: true })` gives `reason: 'suspended'`,
+  `runId` and `pendingApprovals`; without `returnOutcome` it throws a `RunSuspendedError` with the same. `await
+  agent.resolveApproval(runId, id, { approved, reason, modifiedArgs })` writes the answer down, once, and
+  `agent.start(task, { resumeRunId: runId })` goes on: the tool runs once with the arguments that were shown, or with
+  `modifiedArgs`, and after a no the model reads the reason. All calls of one answer of the model that need a yes are
+  asked about together. An agent that is a tool or a handoff of another one can wait too, when both have `'suspend'`; a
+  team or a flow ends with the error. The default is `'wait'`, as before.
+- A whole team goes on after a crash: `new AgentTeam({ name, agents, tasks, durable: true })`, then
+  `team.start(input, { resumeRunId })`, also with `chat()` and `streamEvents()`. Tasks that had ended do not run
+  again, and the one that was at work goes on inside its agent, where finished tools do not run again. It works with
+  every `process`, with routes and loops, `planning`, `guardrails`, typed answers, `context` and `setState()`; what the
+  manager and the planner had decided is not asked again. A `handler` that was at work runs again, and sees
+  `context.resumed`. In the journal it is one run, `team.lastDurableRunId`, not one for each member.
+  Its answer is in the journal when it has ended, as that of an agent. The `maxBudget` of a team counts from zero when a run is
+  resumed. Not in a YAML workflow, which now says that `durable` there has no effect.
+- The journal keeps the answer: `(await journal.runMeta(id)).answer` has it from the moment that the run has succeeded, as
+  the JSON of a call that gave a schema as `output`. `journal.endedRuns()` lists the runs that have ended. `attempts` and
+  `lastError` there say how often a run was tried and what ended it, so that a program can give up on one.
+- A run whose prompt had pictures says so when it is resumed without them, since the journal does not keep them.
+- An agent that a tool or a handoff of a `durable` one calls gives its tools `context.runId` and `context.idempotencyKey`
+  too. The key is the same when the outer tool is tried again and the inner agent makes the same call.
+- `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, `run --resume <id>`
+  goes on with one, and `run --delete-ended` removes those that have ended.
+- An answer that the output token limit cut off is asked for further, and the parts are put
+  together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
+  `execution:` in YAML, says how often: 3 times unless you set a number, and `retry` repeats each that fails. When that is not
+  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
+  `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
+  budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.
+- `new AgentTeam({ agents, tasks, execution: { maxBudget: 0.5 } })` stops the whole team at half a
+  dollar and keeps what was finished; until now the setting was ignored. All model calls of the run
+  count together, also those of the manager, the planner, guardrail judges, handoffs and teams inside
+  the team. `onBudgetExceeded` is `'stop'` (default), `'warn'` or a function, and `result.usage` says
+  what the run cost. A run that goes on from a checkpoint goes on counting. Fields of `execution` that
+  nothing reads are named in a warning.
+- With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
+  spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
+- `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
+  AI SDK that does not fit its schema. The `usage` of a run and the `maxBudget` of a team also count the judge
+  of an `LLMGuardrail` with a model of its own; the `maxBudget` of the agent that it judges does not. An agent
+  of a `RouterAgent` counts at the price of the model that answered, not of the first one in its list.
+- `agent.streamEvents(prompt, { output: Person })` shows the object while the model writes it: `partial` events have
+  what is written so far in `event.partial`, with its type (`PartialAnswer`). Nothing in it is checked; the
+  checked answer is still `event.output` of `finish`. Each one replaces the one before. OpenAI and compatible
+  servers with streaming on; other models give `finish` alone, as before.
+- An OpenAI-compatible server may leave `choices` out of a streamed chunk. `OpenAIProvider` stopped there with a `TypeError`.
+- **A typed answer of an agent with tools costs one request less on OpenAI**, as in Python: the
+  schema goes along with the tools, and the model writes the answer once, as JSON. `text` events
+  of `streamEvents()` have that JSON as a draft; the answer is still `output` of `finish`.
+  Compatible servers, Claude, Gemini and AI SDK models get the schema in a request of its own, as before.
+- A streamed answer in which OpenAI's model refuses, in words, to answer a schema rejects with the
+  code `REFUSED`, as one that is not streamed.
+- When a provider's filter, or the model, refuses and leaves no text, `lastStopReason` is `content_filtered`
+  instead of `error`, as in Python. The call still rejects with the code `REFUSED`.
+- `praisonai/testing` has three new helpers. `mockAgents(team, { writer: [...] })` gives each agent of a team
+  that your program made a script of its own, and the manager of a hierarchical team too. `crash()`, in a script
+  or in a tool, ends a program as if it were killed, inside `untilCrash(() => …)`, which gives the ids of the
+  durable runs that it cut off. So one test, in one process, shows that an agent does nothing twice after a crash.
+- A chat page built with `useChat` can show which agent of a team is at work: with `showTasks: true`,
+  `toUIMessageStreamResponse()`, `pipeUIMessageStreamToResponse()` and a route with
+  `streaming: 'ui-message'` give a `data-task` part for each task (`running`, `retrying`,
+  `completed`, `failed` or `cancelled`), and for a flow a `data-step` part for each step. A tool call
+  names its agent in `callProviderMetadata.praisonai`. The types are `TaskDataPart` and
+  `StepDataPart`. Without the option a page gets what it got before, and no name of an agent or a task.
+- `new ResumableStreams()` lets a page with `useChat({ resume: true })` pick up a running answer
+  after a reload or a lost connection. `start(chatId, (signal) => agent.streamEvents(text, { signal }))`
+  answers the question, `resume(chatId)` serves `GET /api/chat/:id/stream`, and `stop(chatId)` is
+  for the stop button. The agent runs once, and stops when no page reads for two minutes.
+  Answers are kept in memory, within limits you can set. See `examples/ai-sdk/resumable-chat.ts`.
+- `toUIMessageStreamResponse(stream, { messageId })` gives the message of the page your own id.
+- `new AgentFlow({ steps, cache: true })` keeps what each step returned. When a flow stopped
+  at step 3, mend the cause and call `run()` again: steps 1 and 2 are not paid for a second
+  time. A step runs again when its input, a variable, its text or its agent has changed. The
+  agents still know what they said in the steps that were skipped. `new InMemoryStepCache(1000)`
+  or an object with `get()` and `set()` may be given in place of `true`. Such a step has
+  `cached: true` in the results and in the events of `streamEvents()`.
+- `cache: new FileStepCache('run.json')` keeps the steps of a flow in a file, so that it goes
+  on after a crash or a new start of the program. Several processes may use one file.
+  `praisonai-ts workflow flow.yaml --cache` does so for a YAML file, in `~/.praisonai/runs`
+  or in the file you name.
+- `pause({ name, message, output })` is a step that waits for a person or for something outside,
+  also for days. The run ends there with `paused: { step, message, id }`, and
+  `flow.answer(data, input)` goes on, in any process with the same `cache`. The steps before it
+  do not run again. `output` is a schema for the data. It works in routes, loops, parallel
+  branches and included flows, in `streamEvents()` (last event `paused`), as `pause:` in a YAML
+  file and with `praisonai-ts workflow flow.yaml --cache --answer '{"ok":true}'`, where `--json`
+  has `paused` too. `--pause-id` says which pause the answer is for.
+- An async `onIteration` or `onError` of a loop or repeat that fails no longer ends the program:
+  the failure is logged, and the flow goes on.
+- Two commands that waited for the lock of a killed one could both get it, and the later one
+  then wrote over what the other had saved.
+- `praisonai-ts gateway stop` ends the gateway that runs on `--host` and `--port`, also one that
+  Python started. It finds the process in the file that Python uses,
+  `~/.praisonai/gateway-<host>-<port>.pid`, and leaves a program alone that only got the
+  process id of a gateway that crashed. Without `--host` it also finds one that listens on every
+  address, as in a container. `--force` ends a gateway that hangs.
+- `praisonai-ts gateway status` says whether the gateway answers, since when, and which agents and
+  bots run in it, also for a gateway of Python. With `--json` the names are the ones of Python. The exit code is 0
+  when the gateway is healthy. `GATEWAY_AUTH_TOKEN` is sent to this machine only.
+- A second `praisonai-ts gateway start` on the same address names the process that has it. In a
+  folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
+- `await gateway.reload(() => readGatewayConfig('gateway.yaml'))` gives a running gateway the
+  changed agents, bots and hooks. Clients stay connected, unchanged agents keep their
+  conversations, and a running answer is finished by the agent that began it. The bot from
+  before runs on when the platform refuses the new one, but only for people whom both settings
+  let in. The result, also in `health().reload`, says what changed and which settings need a
+  restart. New: `gateway.removeChannel(name)` and `bot.stop({ answers: 'finish' })`.
+- `praisonai-ts gateway start` uses `gateway.yaml` again when it, or a file it includes, is
+  saved, and on SIGHUP. It prints what changed. A file with an error changes nothing: the
+  gateway runs on and says why. `--no-watch` turns the watching off. In your own program:
+  `watchGatewayConfig(files, onChange)` from `praisonai/gateway/watch`.
+- The gateway can keep open approvals through a restart: `new WebSocketGateway({ approvalStore: new
+  ApprovalStore() })` with `ApprovalStore` from `praisonai/approval/sqlite-store`, or `gateway.approval_store:
+  <path>` in `gateway.yaml`. Operators see a question again after a restart, marked `orphaned`, and their
+  answer is recorded; the run that asked is gone, so it starts nothing. The file keeps every decision for seven
+  days and is the one of Python's `ApprovalStore`: gateways of both languages can share it. The first answer
+  counts, but a refusal always refuses, wherever it is given. A tool runs only after a yes at the gateway that
+  asked. A relative path starts at the directory of `gateway.yaml`. With `approval_store` in the file, `praisonai-ts
+  gateway start` asks the operators instead of the terminal. With a store `gateway.approvals.answer()` returns a
+  promise, so await it.
+- The gateway goes on with a turn that ended at an approval, for agents with `durable` and `onApproval: 'suspend'`.
+  The client gets a final `response` with `outcome.status: 'suspended'`, and `GatewayClient.send()` throws an error
+  that says so. The operators see the question until one of them answers, with an `approvalStore` also after a
+  restart. Then the run goes on in its session, and the answer comes as a `response` with the same `request_id`
+  (`onFrame` of the client). Not for webhooks and chat bots. A gateway that is started again goes on by itself with a
+  turn that had its answers when the one before ended.
+- The gateway asks about arguments with a `BigInt`, a `Map` or a `Set`; until now the call failed. Arguments that
+  cannot be shown in full are refused.
+- Several people can write in one session of the gateway: `sessionVisibility: 'shared'`, and
+  `new GatewayClient({ sessionId, role: 'member' })` for those who join. Their token needs `read`
+  and `write`. Everybody sees each question, with its `sender`, and each answer. Messages are
+  answered in the order they came in; up to 50 of each person may wait. Give each person a token of
+  their own in `authScopes`.
+- Approve a tool from your phone: `setApprovalBackend(new TelegramApproval({ bot, chatId: '123456789' }))`
+  sends the tool, its risk and all its arguments to Telegram with the buttons "✅ Approve" and
+  "❌ Deny". Only the people you name can press them. No answer in time, a cancelled run and
+  arguments that are too long to show all mean that the tool does not run. `SlackApproval` and
+  `DiscordApproval` do the same in Slack and Discord. For Slack, turn on "Interactivity" in the
+  settings of your app; for Discord, leave its "Interactions Endpoint URL" empty.
+- `approvals: { chatId, allowedApprovers }` does the same for the agents of one Telegram, Slack or Discord bot, and
+  `autoApproveTools: false` asks about every tool, in the chat where the message came from. Those who may
+  approve are `allowedApprovers`, else the `ownerUserId` of the bot; being in `allowedUsers` is not enough.
+  **Changed:** a bot with `autoApproveTools: false` and an `ownerUserId` asks its owner in the chat, also for an
+  agent with `approval: true` that was asked about on the terminal until now. A backend or handler for approvals
+  that your program has set still answers, unless the bot has `approvals`. A bot that
+  cannot ask, or has nobody who may approve, takes only agents that ask by themselves (`approval`), and
+  no bot takes an agent whose tools run elsewhere, such as in a managed backend. In `gateway.yaml`:
+  `auto_approve_tools: false`, `approval_users` and `approval_channel`.
+- `bot.onAction(handler)` tells you when somebody presses a button that your bot sent. Everybody who sees the
+  message can press it, so look at `action.userId`. A Telegram bot
+  now asks for presses as well as messages. If you register its webhook yourself, call `setWebhook()` once more.
+- New entry `praisonai/kanban`: `SQLiteKanbanStore` is a task board in a SQLite file, the same
+  one that Python's `praisonai kanban` uses. Workers in several processes and in both languages
+  `claimTask()` from it: one gets the task, and when that process dies the task goes back.
+  `linkTasks()` holds a task back until those before it are done, also one that a worker gives back, and comments and the history of
+  attempts are kept.
+- `getKanbanTools()` from `praisonai/kanban` lets agents plan and do the work of that board, with the
+  tools of Python: `kanban_create`, `kanban_list`, `kanban_complete` and six more. As in Python,
+  `kanban_create` and `kanban_link` ask for approval.
+- `praisonai-ts kanban list|show|create|move|complete` shows and changes the board.
 
 ### Teams and workflows
 
@@ -76,6 +251,73 @@ What changed in each release of the `praisonai` npm package.
   `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
   `variables` given to `resume()` win over the saved ones, so they can answer a step that
   waited for an approval. `streamEvents()` takes the same options.
+
+### Fixed
+
+- `onReconnectPaused`, `onFrame` or `onToken` of a `GatewayClient` that throws or rejects no longer
+  ends the program. It is logged, and the answer still arrives.
+- `gateway.stop()` while `start()` opens the port closes it again. It did nothing. Ctrl+C ends
+  `praisonai-ts gateway start` also while a platform does not answer.
+- A bot that is stopped while it starts stays offline, and when it is started again it connects once.
+- `maxBudget` and `costSummary` know the prices of gpt-5, o3, o4-mini, gemini-2.5 and others. `gpt-5` was counted at
+  about an eighth of its price. A model without a known price now warns once when there is a `maxBudget`, and models
+  of `ollama/` and `lm-studio/` cost nothing.
+- Tool calls run when a server gives all of them the same id, or sends their arguments as an object.
+- A guardrail of a task may replace the answer with an object, a list or a number. It was dropped.
+- With `cache: true`, a call never gets a cached answer that its schema refuses, such as one that misses a `.refine()`.
+- The answer of a managed `backend` passes the `guardrails` and the `outputSchema` of the agent. Nobody checked it.
+  `reflection`, `maxBudget`, `maxTokens` and `fallbackModels` say that they have no effect there.
+- Conditions read `not contains`, `does not contain` and `not in`. They took the wrong way without a warning.
+  `evaluateCondition()` from the main import reads `contains` and `in` too.
+- A second gateway on macOS no longer starts on a port that another one uses.
+- With `runtime: 'praisonai'`, `lastStopReason`, `returnOutcome` and the errors are the same as without a runtime.
+  An answer cut off at the token limit read as complete there.
+- `/stop` in a chat with a bot also stops a team.
+- When the caller of a JSON route leaves, the agent, team or flow stops. This holds for `AgentOS`,
+  `createRouteHandler()` and `createPagesHandler()`. Only the streaming routes did so before.
+- An error of a run has the `agentId` of the agent that failed and the `runId`. Both were `unknown` when the model failed.
+- A structured answer may have `null` for a field that may be left out. The field is left out then. Arguments of
+  tools could do so already.
+- A handoff works when it was made by the CommonJS build of the package and the agent by the ES module build, or
+  the other way round.
+- `import { Agent } from 'praisonai'` works on Cloudflare Workers with the flag `nodejs_compat`, and from
+  compatibility date 2026-09-01 without it. A flow may be a constant of the module. `praisonai/core` needs neither.
+- `RAG` answers with every provider that an `Agent` can use. It asked for an OpenAI key.
+- `GatewayClient` notices a connection that is gone without a close, and connects again. `send()` waited for ever.
+- A second `run()` of an `AgentLoop` answers its own prompt. It returned the answer to the first.
+- A key in a workflow file that nothing reads gives a warning, with the key that was meant: `actoin`, did you
+  mean `action`?
+- `getModel()` and `generateText()` send a plain model name to the provider that an `Agent` sends it to, and to your
+  own server when `OPENAI_BASE_URL` is set. For `llama3.2` at OpenAI, the error says to write `ollama/llama3.2`.
+- Claude through the AI SDK, also on Vertex, answers schemas with a `z.record()` or other parts that its API does not
+  take as a schema. They came back empty.
+- `seed` and `temperature` of a call count for its plan too.
+- `new EnhancedAgent({ stream: true })` streams, and its `tools` take an `Agent`.
+- `embedding.provider` of an `EmbeddingAgent` chooses the provider. It was ignored.
+- `loadTools(['tavily_search'])` gives the tool under that name.
+- `praisonai/core` and `praisonai/mobile` export the error classes, so `instanceof` works there.
+- `promptCaching: true` works for Claude on Bedrock.
+- Requests to an MCP server that find the token expired at the same time share one refresh. Each used up the refresh
+  token before, and some failed.
+- A tool definition without the wrapper `function: { ... }` is taken. One without a name gives an error that says so.
+- Two chats that save to one history file keep the lines of both.
+- The `signal` of a call also stops the requests that search the knowledge: the search query, the reranker and `RAG`.
+- An autonomous run is not finished when a guardrail or a reflection took the word out that said so.
+- `restoreSessionState()` of a team that starts to run meanwhile throws and changes nothing. It could restore a part.
+- On Node 18, `usage` and `maxBudget` of a run count handoffs and agents that are tools.
+- An answer of Claude or Gemini that is only an empty JSON string is an error, as an empty answer is.
+- A `handler` of a task may return `null` when its schema allows it.
+- A turn of a simple agent makes 80 promises instead of the 131 of 1.14.0, and takes 53 kB of memory instead of 63.
+
+### Behaviour changes in 1.15.0
+
+- **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
+  each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
+  each request, not the whole answer. For one request and the first part, use
+  `outputContinuation: false`. An answer that has to fit a schema is never continued.
+- **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
+  and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
+  server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.
 
 ## 1.14.0 (December 2026)
 

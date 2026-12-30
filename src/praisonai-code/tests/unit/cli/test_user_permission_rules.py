@@ -1296,3 +1296,17 @@ def test_a_rule_of_a_permissions_file_leaves_the_question_of_a_managed_policy(
     agent = Agent(name="a", instructions="i")
     assert not agent._user_rules_allow("execute_command", {"command": "git log x"})
     assert agent._user_rules_allow("write_file", {"filepath": "a.md", "content": "x"})
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "move_file"])
+@pytest.mark.parametrize("extra, approved", [
+    ({}, True), ({"write:b.md": "ask"}, False), ({"write:b.md": "deny"}, False), ({"write:*": "ask"}, False),
+    ({"write:other.md": "ask"}, True), ({"*": "ask"}, True)])
+def test_a_rule_on_the_file_that_a_copy_writes_counts_in_the_terminal(tmp_path, tool, extra, approved):
+    import asyncio
+
+    from praisonaiagents.approval import ApprovalRequest
+
+    backend = _backend(tmp_path, {f"{tool[:4]}:*": "allow", "read:*": "allow", **extra})
+    request = ApprovalRequest(tool_name=tool, arguments={"src": "a.md", "dst": "b.md"}, risk_level="high")
+    assert asyncio.run(backend.request_approval(request)).approved is approved

@@ -113,8 +113,10 @@ class VisionAgent(_MediaAgentHelpers):
                 - VisionConfig: Full configuration object
             verbose: Verbosity level for output
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "VisionAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "VisionAgent", base_url, api_key
+        )
         
         self.name = name or "VisionAgent"
         self.instructions = instructions

@@ -304,7 +304,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             # Add channel type for pairing system
             bot_message._channel_type = "discord"
             
-            if self.fire_message_received(bot_message).get("drop"):
+            if (await self.afire_message_received(bot_message)).get("drop"):
                 logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                 return
             
@@ -588,7 +588,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                     chat_type=bot_message.channel.channel_type,
                                     stream_callback=streamer.on_event,
                                 )
-                                send_result = self.fire_message_sending(
+                                send_result = await self.afire_message_sending(
                                     channel_id, str(response),
                                 )
                                 if send_result["cancel"]:
@@ -605,7 +605,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                 message.channel, final_content,
                                 inbound_was_voice=inbound_was_voice,
                             )
-                            self.fire_message_sent(channel_id, final_content)
+                            await self.afire_message_sent(channel_id, final_content)
                             if ack_ctx:
                                 await self._ack.done(
                                     ack_ctx, react_fn=_discord_react,
@@ -621,7 +621,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             message_id=str(message.id),
                             account=getattr(self.config, "account", "default"),
                         )
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             channel_id, str(response),
                         )
                         if send_result["cancel"]:
@@ -631,7 +631,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             message.channel, send_result["content"],
                             inbound_was_voice=inbound_was_voice,
                         )
-                        self.fire_message_sent(channel_id, send_result["content"])
+                        await self.afire_message_sent(channel_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
                             await self._ack.done(ack_ctx, react_fn=_discord_react, unreact_fn=_discord_unreact)
@@ -817,13 +817,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
         send_kwargs = {"reference": reference} if reference is not None else {}
-        sent = await self.deliver_outbound(
-            lambda: channel.send(text, **send_kwargs),
-            channel_id=channel_id,
-            reply_text=text,
-            thread_id=thread_id,
-            reply_to=reply_to,
-        )
+        for chunk in self._chunk_message(text):
+            sent = await self.deliver_outbound(
+                partial(channel.send, chunk, **send_kwargs),
+                channel_id=channel_id,
+                reply_text=text,  # a resend starts from the first part
+                thread_id=thread_id,
+                reply_to=reply_to,
+            )
+            send_kwargs = {}
         
         return BotMessage(
             message_id=str(sent.id),
@@ -891,20 +893,22 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             author="bot" if self._is_reply_to_bot(message) else "user",
         )
 
-    async def _send_long_message(self, channel, text: str, reference=None) -> None:
-        """Send a long message, splitting with markdown-aware chunking."""
+    def _chunk_message(self, text: str) -> List[str]:
+        """The markdown-aware parts of ``text`` that fit into one message each."""
+        max_len = min(self.config.max_message_length, 2000)
+        if len(text) <= max_len:
+            return [text]
         from ._chunk import chunk_message, enforce_hard_cap
 
-        max_len = min(self.config.max_message_length, 2000)
-        
-        if len(text) <= max_len:
-            chunks = [text]
-        else:
-            chunks = chunk_message(text, max_length=max_len, preserve_fences=True)
-            # Guarantee no chunk exceeds the 2000-char cap; an over-cap code
-            # fence would otherwise raise a 400 and drop the entire reply
-            # (Issue #4319).
-            chunks = enforce_hard_cap(chunks, max_len)
+        # Guarantee no chunk exceeds the 2000-char cap; an over-cap code
+        # fence would otherwise raise a 400 and drop the entire reply
+        # (Issue #4319).
+        chunks = chunk_message(text, max_length=max_len, preserve_fences=True)
+        return enforce_hard_cap(chunks, max_len) or [text]
+
+    async def _send_long_message(self, channel, text: str, reference=None) -> None:
+        """Send a long message, splitting with markdown-aware chunking."""
+        chunks = self._chunk_message(text)
         channel_id = str(channel.id)
         async with self.stored_parts(chunks, channel_id=channel_id):
             for i, chunk in enumerate(chunks):

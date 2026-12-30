@@ -565,6 +565,7 @@ Return empty arrays if nothing is found for a category."""
                 response = llm_instance.get_response(
                     prompt=extraction_prompt,
                     output_json=True,
+                    verbose=False,
                 )
             
             # Parse response - handle both string and dict responses
@@ -673,6 +674,7 @@ Return empty arrays if nothing is found for a category."""
                 lambda: llm_instance.get_response(
                     prompt=extraction_prompt,
                     output_json=True,
+                    verbose=False,
                 )
             )
             

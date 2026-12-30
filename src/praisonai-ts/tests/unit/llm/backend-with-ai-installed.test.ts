@@ -321,3 +321,17 @@ describe('options of the built-in clients', () => {
     }
   });
 });
+
+it('asks your own server at OPENAI_BASE_URL for a bare name of any vendor, as Agent does', async () => {
+  server.setScript(() => ({ text: 'hello' }));
+  Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'given-key' });
+  const names = ['mistral-small', 'llama-3.3-70b-versatile', 'command-r', 'gpt-6-luna'];
+  for (const aiInstalled of [true, false]) {
+    const { resolver } = load(aiInstalled);
+    for (const model of names) {
+      const provider = await resolver.providerFor(model, {});
+      expect((await provider.generateText({ messages: [{ role: 'user', content: 'Hi' }] })).text).toBe('hello');
+    }
+  }
+  expect(server.requests.map(({ body }) => body.model)).toEqual([...names, ...names]);
+});
