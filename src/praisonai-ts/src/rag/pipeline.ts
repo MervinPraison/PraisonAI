@@ -286,9 +286,9 @@ export class RAG {
   private model(): Promise<LLMProvider> {
     this.provider ??= (async () => {
       if (typeof this.llm === 'object') return this.llm as LLMProvider;
-      const { createProvider } = await import('../llm/providers/create');
+      const { providerFor } = await import('../llm/provider-for');
       const { resolveDefaultModel } = await import('../llm/default-model');
-      return createProvider((this.llm as string | undefined) ?? this.config.model ?? resolveDefaultModel());
+      return providerFor((this.llm as string | undefined) ?? this.config.model ?? resolveDefaultModel(), {});
     })().catch((error) => {
       this.provider = undefined; // a key may be set later
       throw Object.assign(new Error(

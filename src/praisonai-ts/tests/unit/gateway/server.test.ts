@@ -236,6 +236,74 @@ describe('what must not wait for ever', () => {
     expect(tokens.join('')).toBe('heard one two');
   });
 
+  describe('a gateway that says nothing any more', () => {
+    const HEARTBEAT = 100;
+    const hello = (socket: WebSocket, policy?: object) => socket.send(JSON.stringify({ type: 'hello_ok', session_id: 's', cursor: 0, policy }));
+    const answer = (socket: WebSocket, frame: any) => socket.send(JSON.stringify({ type: 'response', request_id: frame.request_id, status: 'ok', content: `heard ${frame.content}` }));
+
+    it('is left for a new connection, which gets what waits', async () => {
+      const seen: string[] = [];
+      let first: WebSocket | undefined;
+      const { url } = await fake((socket, frame) => {
+        first ??= socket;
+        seen.push(`${socket === first ? 1 : 2} ${frame.type}`);
+        if (frame.type === 'hello') hello(socket, { heartbeat_ms: HEARTBEAT });
+        else if (socket !== first && frame.type === 'ping') socket.send('{"type":"pong"}');
+        else if (socket !== first) answer(socket, frame);
+      });
+      const frames: string[] = [];
+      const client = await connect({ url, onFrame: (frame: any) => { frames.push(frame.type); } });
+      expect(await client.send('hi')).toBe('heard hi');
+      expect(seen).toEqual(expect.arrayContaining(['1 ping', '2 hello', '2 message']));
+      const { length } = seen;
+      await until(() => seen.length >= length + 5);
+      expect(seen.slice(length)).toEqual(Array(5).fill('2 ping'));
+      expect(frames).not.toContain('pong');
+    });
+
+    it('gets one more interval when this computer slept', async () => {
+      const connections: WebSocket[] = [];
+      let quiet = false;
+      const { url } = await fake((socket, frame) => {
+        if (frame.type === 'hello') { connections.push(socket); hello(socket, { heartbeat_ms: HEARTBEAT }); }
+        if (frame.type === 'ping' && !quiet) socket.send('{"type":"pong"}');
+      });
+      await connect({ url });
+      const { now } = Date;
+      let asleep = 0;
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + asleep);
+      asleep = 3_600_000;
+      await new Promise((resolve) => setTimeout(resolve, 5 * HEARTBEAT));
+      expect(connections).toHaveLength(1);
+      quiet = true;
+      asleep += 3_600_000;
+      await until(() => connections.length === 2);
+      clock.mockRestore();
+    });
+
+    it.each([undefined, {}, { heartbeat_ms: 0 }, { heartbeat_ms: 'often' }])('is not asked with the policy %j', async (policy) => {
+      const seen: string[] = [];
+      const { url } = await fake((socket, frame) => {
+        seen.push(frame.type);
+        if (frame.type === 'hello') hello(socket, policy);
+      });
+      await connect({ url });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(seen).toEqual(['hello']);
+    });
+
+    it('no timer is left after close()', async () => {
+      const { url } = await fake((socket, frame) => { if (frame.type === 'hello') hello(socket, { heartbeat_ms: 60_000 }); });
+      const [set, clear] = [jest.spyOn(globalThis, 'setInterval'), jest.spyOn(globalThis, 'clearInterval')];
+      const client = await connect({ url });
+      const timer = set.mock.results[set.mock.calls.findIndex(([, every]) => every === 60_000)].value;
+      client.close();
+      expect(clear).toHaveBeenCalledWith(timer);
+      set.mockRestore();
+      clear.mockRestore();
+    });
+  });
+
   it("'/stop' cancels the running answer, and '/stop all' also what waits", async () => {
     model.setScript([{ hang: true }, { hang: true }]);
     gateway = new WebSocketGateway({ port: 0, agents: [makeAgent()] });

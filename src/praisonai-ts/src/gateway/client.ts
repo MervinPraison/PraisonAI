@@ -242,7 +242,10 @@ export class GatewayClient {
     const socket = await openWebSocket('The gateway client', target.toString());
     await new Promise<void>((resolve, reject) => {
       let greeted = 0;
-      const quit = (error: Error) => (reject(error), socket.close(1000));
+      // When the gateway was last heard of, and the timer that asks it.
+      let heard = 0;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const quit = (error: Error) => (clearInterval(heartbeat), reject(error), socket.close(1000));
       const closed = () => quit(new Error('The gateway client was closed.'));
       const silent = setTimeout(() => quit(new Error(`The gateway at ${target.host} did not answer.`)), GREETING_MS);
       signal.addEventListener('abort', closed);
@@ -263,6 +266,7 @@ export class GatewayClient {
         if (ended) return;
         ended = true;
         clearTimeout(silent);
+        clearInterval(heartbeat);
         signal.removeEventListener('abort', closed);
         if (this.socket === socket) this.socket = undefined;
         if (!greeted) return reject(new Error(`The gateway at ${target.host} closed the connection (${event?.code ?? 1006}).`));
@@ -278,7 +282,26 @@ export class GatewayClient {
         if (Date.now() - greeted > WORKED_MS) this.attempt = 0;
         void this.reconnect(signal);
       };
+      /** The network can go without a word, and a dead socket may take minutes to say so. */
+      const watch = (every: number) => {
+        let due = Date.now() + every;
+        heartbeat = setInterval(() => {
+          const now = Date.now();
+          // This computer slept: what came meanwhile is only read now, so the gateway gets one more interval.
+          if (now - due > 2 * every) heard = now - every;
+          due = now + every;
+          if (now - heard < 2 * every) return this.write({ type: 'ping' });
+          const { onclose } = socket;
+          socket.onmessage = socket.onclose = null;
+          socket.onerror = () => {};
+          if (socket.terminate) socket.terminate();
+          else socket.close();
+          onclose({});
+        }, every);
+        heartbeat.unref?.();
+      };
       socket.onmessage = (event: { data: unknown }) => {
+        heard = Date.now();
         let frame: any;
         try {
           frame = JSON.parse(String(event.data));
@@ -300,11 +323,13 @@ export class GatewayClient {
           if (!frame.resumed) this.cursor = frame.cursor ?? 0;
           if (frame.resync_required) this.failAll(new Error('The connection was lost for too long, and the answer with it.'));
           this.socket = socket;
+          const every = Number(frame.policy?.heartbeat_ms);
+          if (every > 0) watch(Math.min(every, 2 ** 31 - 1));
           // The gateway knows a request by its id, so one that arrived before is not run twice.
           for (const [id, { content }] of this.requests) this.post(id, content);
           return resolve();
         }
-        if (this.socket === socket) this.onFrame(frame);
+        if (this.socket === socket && frame.type !== 'pong') this.onFrame(frame);
       };
     });
   }
