@@ -315,7 +315,7 @@ Generates images using AI models (GPT Image, Stable Diffusion).
 ```yaml
 agents:
   artist:
-    type: image  # Use ImageAgent
+    agent: ImageAgent
     role: Image Generator
     goal: Create images from descriptions
     llm: openai/gpt-image-2.5-flare
@@ -326,11 +326,12 @@ Text-to-Speech (TTS) and Speech-to-Text (STT) capabilities.
 ```yaml
 agents:
   narrator:
-    type: audio  # Use AudioAgent
+    agent: AudioAgent
     role: Audio Narrator
     goal: Convert text to speech
     llm: openai/gpt-audio-1.5
-    voice: alloy  # alloy, echo, fable, onyx, nova, shimmer
+    audio:
+      voice: alloy  # alloy, echo, fable, onyx, nova, shimmer
 ```
 
 ### VideoAgent
@@ -338,7 +339,7 @@ Generates videos using AI models (Veo, Runway).
 ```yaml
 agents:
   video_creator:
-    type: video  # Use VideoAgent
+    agent: VideoAgent
     role: Video Generator
     goal: Create videos from descriptions
     llm: vertex_ai/veo-3.1-generate-001  # needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
@@ -349,7 +350,7 @@ Automated deep research using specialized APIs.
 ```yaml
 agents:
   researcher:
-    type: deep_research  # Use DeepResearchAgent
+    agent: DeepResearchAgent
     role: Deep Researcher
     goal: Conduct comprehensive research
     llm: gpt-5.6-sol
@@ -360,7 +361,7 @@ Extract text from documents and images.
 ```yaml
 agents:
   document_reader:
-    type: ocr  # Use OCRAgent
+    agent: OCRAgent
     role: Document Reader
     goal: Extract text from images and PDFs
     llm: mistral/mistral-ocr-latest  # needs MISTRAL_API_KEY
@@ -371,7 +372,7 @@ Dynamically routes to different models based on task.
 ```yaml
 agents:
   smart_router:
-    type: router  # Use RouterAgent
+    agent: RouterAgent
     role: Smart Router
     goal: Route tasks to optimal models
     models:

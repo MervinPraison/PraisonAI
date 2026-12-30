@@ -653,30 +653,50 @@ class ExecutionMixin:
         else:
             result = self._execute_backend_sync(prompt, **kwargs)
         
-        # ── Chat history & session linkage ──
-        # Record prompt+response in chat_history so SessionStore/auto_save works
+        if inspect.isgenerator(result):
+            return self._record_backend_stream(message, result)
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": message})
-            self._append_to_chat_history({"role": "assistant", "content": str(result)})
-            # Link managed session ID into SessionStore gateway_session_id
-            if hasattr(self.backend, 'managed_session_id'):
-                msid = self.backend.managed_session_id
-                if msid and self._session_store is not None:
-                    try:
-                        sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
-                        if sid and hasattr(self._session_store, 'set_gateway_info'):
-                            self._session_store.set_gateway_info(sid, gateway_session_id=msid)
-                    except Exception as e:
-                        # Log session linkage failures for debugging
-                        logger.warning(
-                            "Session gateway linkage failed: %s",
-                            e,
-                            extra={"session_id": sid, "managed_session_id": msid},
-                            exc_info=True,
-                        )
-            self._auto_save_session()
-        
+            self._record_backend_turn(message, str(result))
         return result
+
+    def _record_backend_stream(self, prompt: str, chunks):
+        """Pass the pieces of an answer on, and record the turn when it is complete."""
+        parts = []
+        try:
+            for chunk in chunks:
+                parts.append(chunk)
+                yield chunk
+        finally:
+            # Also reached when the caller stops early: close the backend stream.
+            chunks.close()
+        self._record_backend_turn(prompt, "".join(parts))
+
+    def _record_backend_turn(self, prompt: str, answer: str) -> None:
+        """Keep a turn of a managed backend the way chat() keeps its own turns.
+
+        The turn goes to chat_history and to the database or the session store of
+        the agent, and the ID of the managed session is linked to the session.
+        """
+        self._init_db_session()
+        self._init_session_store()
+        for role, content in (("user", prompt), ("assistant", answer)):
+            self._append_to_chat_history({"role": role, "content": content})
+            self._persist_message(role, content)
+        msid = getattr(self.backend, 'managed_session_id', None)
+        if msid and self._session_store is not None:
+            sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
+            try:
+                if sid and hasattr(self._session_store, 'set_gateway_info'):
+                    self._session_store.set_gateway_info(sid, gateway_session_id=msid)
+            except Exception as e:
+                # Log session linkage failures for debugging
+                logger.warning(
+                    "Session gateway linkage failed: %s",
+                    e,
+                    extra={"session_id": sid, "managed_session_id": msid},
+                    exc_info=True,
+                )
+        self._auto_save_session()
 
     async def _adelegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
         """Async delegation to an external managed backend (async parity with
@@ -691,24 +711,8 @@ class ExecutionMixin:
         result = await self.backend.execute(prompt, **kwargs)
 
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
-            self._append_to_chat_history({"role": "assistant", "content": str(result)})
-            if hasattr(self.backend, 'managed_session_id'):
-                msid = self.backend.managed_session_id
-                if msid and self._session_store is not None:
-                    try:
-                        sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
-                        if sid and hasattr(self._session_store, 'set_gateway_info'):
-                            self._session_store.set_gateway_info(sid, gateway_session_id=msid)
-                    except Exception as e:
-                        logger.warning(
-                            "Session gateway linkage failed: %s",
-                            e,
-                            extra={"session_id": sid, "managed_session_id": msid},
-                            exc_info=True,
-                        )
-            # Offload the blocking session write off the event loop.
-            await asyncio.to_thread(self._auto_save_session)
+            # Offload the blocking session writes off the event loop.
+            await asyncio.to_thread(self._record_backend_turn, prompt, str(result))
 
         return result
 

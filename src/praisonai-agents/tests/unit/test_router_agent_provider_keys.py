@@ -1,0 +1,68 @@
+"""Without models=, RouterAgent offers only models of providers that have a key."""
+import pytest
+
+from praisonaiagents.agent import RouterAgent
+from praisonaiagents.llm import ModelRouter
+from praisonaiagents.llm.model_router import ModelProfile, TaskComplexity
+
+KEYS = [
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY",
+]
+COMPLEX_TASK = "Refactor this Python module"
+
+
+@pytest.fixture(autouse=True)
+def no_keys(monkeypatch):
+    for key in KEYS + ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MODEL_NAME"]:
+        monkeypatch.delenv(key, raising=False)
+
+
+def _agent(**kwargs):
+    return RouterAgent(name="Router", rules=False, output="silent", **kwargs)
+
+
+def _providers(agent):
+    return {agent.model_router.get_model_info(name).provider for name in agent.available_models}
+
+
+@pytest.mark.parametrize("strategy", ["auto", "cost-optimized", "performance-optimized"])
+def test_only_an_openai_key_selects_an_openai_model(monkeypatch, strategy):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    agent = _agent(routing_strategy=strategy)
+    assert _providers(agent) == {"openai"}
+    assert agent._select_model_for_task(COMPLEX_TASK) == "gpt-6.2-sol"
+
+
+def test_each_key_adds_its_provider(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-fake")
+    assert _providers(_agent()) == {"openai", "google"}
+
+
+def test_without_any_key_all_models_stay():
+    agent = _agent(primary_model="gpt-6-luna")
+    assert list(agent.available_models) == [m.name for m in ModelRouter.DEFAULT_MODELS]
+
+
+def test_own_endpoint_and_named_models_are_not_filtered(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    gateway = _agent(base_url="http://127.0.0.1:9/v1", api_key="k")
+    assert len(gateway.available_models) == len(ModelRouter.DEFAULT_MODELS)
+    named = _agent(models=["gpt-6-luna", "claude-sonnet-5-5"])
+    assert list(named.available_models) == ["gpt-6-luna", "claude-sonnet-5-5"]
+
+
+def test_own_profiles_are_not_filtered(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    profile = ModelProfile(
+        name="ollama/llama3.2",
+        provider="ollama",
+        complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.VERY_COMPLEX),
+        cost_per_1k_tokens=0.0,
+        strengths=[],
+        capabilities=["text"],
+        context_window=128000,
+    )
+    agent = _agent(model_router=ModelRouter(models=[profile]))
+    assert list(agent.available_models) == ["ollama/llama3.2"]

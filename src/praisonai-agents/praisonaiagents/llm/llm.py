@@ -620,13 +620,13 @@ def _sdk_retry_delay(error, attempt) -> Optional[float]:
 
     None too when the server names the wait: the general policy honours that one.
     """
-    from .error_classifier import extract_retry_after
+    from .error_classifier import _is_billing_error, extract_retry_after
     for _ in range(8):  # LiteLLM wraps the SDK's error
         if error is None or type(error).__module__.split(".")[0] == "openai":
             break
         error = error.__cause__ or error.__context__
     status = getattr(error, "status_code", None)
-    if not isinstance(status, int) or extract_retry_after(error) is not None:
+    if not isinstance(status, int) or extract_retry_after(error) is not None or _is_billing_error(error):
         return None
     verdict = (getattr(getattr(error, "response", None), "headers", None) or {}).get("x-should-retry")
     retry = verdict == "true" if verdict in ("true", "false") else status in (408, 409, 429) or status >= 500
@@ -1429,8 +1429,10 @@ Respond with ONLY a valid JSON tool call in this format:
         # test_rate_limit_backward_compat. The two silently diverged when that
         # classifier learned 'quota exceeded' (Gemini's phrasing for a
         # per-minute limit) and this list did not.
+        from .error_classifier import _status_in_text
+        if re.search(_status_in_text(429), f"{error_type} {error_str}"):
+            return True
         indicators = [
-            '429',
             'rate limit',
             'ratelimit',
             'too many request',
@@ -1473,6 +1475,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
     def _classify_error_kind_from_text(self, error: Exception) -> AgentErrorKind:
         """Message-substring fallback used when no status code / type is known."""
+        from .error_classifier import _status_in_text
         error_str = str(error).lower()
         error_type = type(error).__name__.lower()
         
@@ -1503,8 +1506,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # Rate limiting 
         if any(indicator in error_str for indicator in [
             "rate limit", "ratelimit", "too many request", "resource_exhausted",
-            "usage limit", "429"
-        ]) or "429" in str(getattr(error, "status_code", "")):
+            "usage limit",
+        ]) or re.search(_status_in_text(429), f"{error_str} {getattr(error, 'status_code', '')}"):
             return "rate_limit"
         
         # Context length exceeded
@@ -1543,8 +1546,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if any(indicator in error_str for indicator in [
             "overloaded", "service unavailable", "temporarily unavailable",
             "server overloaded", "server busy", "try again later",
-            "503", "502", "500"
-        ]):
+        ]) or re.search(_status_in_text(500, 502, 503), error_str):
             return "overloaded"
         
         # Timeout (potential idle timeout)

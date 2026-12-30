@@ -1,0 +1,80 @@
+"""A turn of a managed backend is kept like a turn of chat()."""
+
+import asyncio
+
+import pytest
+
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.session.store import DefaultSessionStore
+
+
+class Backend:
+    """The smallest managed backend."""
+
+    managed_session_id = "managed-1"
+
+    async def execute(self, prompt, **kwargs):
+        return f"answer to {prompt}"
+
+    async def stream(self, prompt, **kwargs):
+        for part in ("answer ", "to ", prompt):
+            yield part
+
+
+class MemoryDb:
+    """A database adapter that keeps the messages in a dictionary."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def on_agent_start(self, agent_name, session_id, user_id=None, metadata=None):
+        return []
+
+    def on_user_message(self, session_id, content, metadata=None):
+        self.rows.setdefault(session_id, []).append(("user", content))
+
+    def on_agent_message(self, session_id, content, metadata=None):
+        self.rows.setdefault(session_id, []).append(("assistant", content))
+
+
+TURN = [("user", "hello"), ("assistant", "answer to hello")]
+
+
+def ask(agent, how):
+    if how == "sync":
+        return agent.chat("hello", stream=False)
+    if how == "async":
+        return asyncio.run(agent.achat("hello"))
+    return "".join(agent.start("hello", stream=True))
+
+
+@pytest.mark.parametrize("how", ["sync", "async", "stream"])
+def test_the_database_gets_the_turn(how):
+    db = MemoryDb()
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(db=db, session_id="s1"))
+    assert ask(agent, how) == "answer to hello"
+    assert db.rows == {"s1": TURN}
+    assert [(m["role"], m["content"]) for m in agent.chat_history] == TURN
+
+
+@pytest.mark.parametrize("how", ["sync", "async", "stream"])
+def test_the_session_store_gets_the_turn_once(how, tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    monkeypatch.setattr("praisonaiagents.session.store.get_default_session_store", lambda: store)
+    monkeypatch.setattr("praisonaiagents.session.get_default_session_store", lambda: store)
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(session_id="s2", auto_save="s2"))
+    ask(agent, how)
+    assert [(m["role"], m["content"]) for m in store.get_chat_history("s2")] == TURN
+    assert store.get_session("s2").gateway_session_id == "managed-1"
+
+
+def test_a_stream_that_is_closed_early_is_not_recorded():
+    db = MemoryDb()
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(db=db, session_id="s3"))
+    stream = agent.start("hello", stream=True)
+    next(stream)
+    stream.close()
+    assert db.rows == {}

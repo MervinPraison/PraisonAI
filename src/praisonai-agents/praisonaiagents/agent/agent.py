@@ -994,6 +994,10 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 "max_retry_limit": "moved into execution=; use execution=ExecutionConfig(max_retry_limit=...).",
                 "max_execution_time": "moved into execution=; use execution=ExecutionConfig(max_execution_time=...).",
                 "user_id": "moved into memory=; use memory=MemoryConfig(user_id=...).",
+                "session_store": (
+                    "it belongs to memory=; use "
+                    "memory=MemoryConfig(session_store=..., session_id=...)."
+                ),
                 # Same migration, different container: these two were flat
                 # kwargs before they were grouped into tool_config. Without a
                 # hint the user gets a bare "unexpected keyword argument" and
@@ -1063,9 +1067,9 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                     "Please install with: pip install \"praisonaiagents[memory]\""
                 )
 
-        # Handle backward compatibility for required fields
+        # Agent(tools=[...]) or Agent(model=...) alone is a plain assistant
         if all(x is None for x in [name, role, goal, backstory, instructions]):
-            raise ValueError("At least one of name, role, goal, backstory, or instructions must be provided")
+            instructions = "You are a helpful assistant."
 
         # Configure logging only once at the class level
         if not hasattr(Agent, '_logging_configured'):
@@ -2327,7 +2331,7 @@ Your Role: {self.role}
         
         # Session store for JSON-based persistence (lazy - no imports until used)
         # Used when session_id is provided but no DB adapter
-        self._session_store = None
+        self._session_store = getattr(_memory_config, "session_store", None)
         self._session_store_initialized = False
         
         # History injection settings (for auto-injecting session history into context)

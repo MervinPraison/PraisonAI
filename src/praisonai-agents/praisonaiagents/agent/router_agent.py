@@ -19,6 +19,14 @@ from ..trace.protocol import get_default_emitter
 
 logger = get_logger(__name__)
 
+# Environment variables that hold a key for each provider in ModelRouter.DEFAULT_MODELS.
+_PROVIDER_KEY_VARS: Dict[str, tuple] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+}
+
 class RouterAgent(Agent):
     """
     An enhanced agent that can dynamically select and use different LLM models
@@ -55,7 +63,9 @@ class RouterAgent(Agent):
         self.routing_strategy = routing_strategy
 
         # Process models configuration
-        self.available_models = self._process_models_config(models)
+        self.available_models = self._process_models_config(
+            models, has_own_endpoint=bool(kwargs.get('base_url') or kwargs.get('api_key'))
+        )
 
         # Set primary model for parent class initialization
         if primary_model:
@@ -123,11 +133,25 @@ class RouterAgent(Agent):
         else:
             self._base_llm = value
 
-    def _process_models_config(self, models: Optional[Union[List[str], Dict[str, Any]]]) -> Dict[str, Any]:
+    def _process_models_config(
+        self,
+        models: Optional[Union[List[str], Dict[str, Any]]],
+        has_own_endpoint: bool = False,
+    ) -> Dict[str, Any]:
         """Process the models configuration into a standardized format."""
         if not models:
             # Use default models from router
-            return {m.name: {} for m in self.model_router.models}
+            profiles = self.model_router.models
+            if profiles is ModelRouter.DEFAULT_MODELS and not has_own_endpoint:
+                # The built-in list spans several providers. Offer only models
+                # that this environment has a key for; without any key keep all,
+                # so that the error names the missing key.
+                usable = [
+                    m for m in profiles
+                    if any(os.getenv(key) for key in _PROVIDER_KEY_VARS.get(m.provider, ()))
+                ]
+                profiles = usable or profiles
+            return {m.name: {} for m in profiles}
         
         if isinstance(models, list):
             # Simple list of model names

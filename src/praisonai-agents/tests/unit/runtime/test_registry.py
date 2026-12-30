@@ -1,5 +1,7 @@
 """Tests for runtime registry."""
 
+from unittest.mock import patch
+
 import pytest
 from praisonaiagents.runtime.registry import (
     register_runtime, unregister_runtime, list_runtimes, resolve_runtime,
@@ -163,16 +165,14 @@ async def test_builtin_runtime_protocol_compliance():
     assert runtime.supports() is True
     assert runtime.supports("gpt-4") is True
     
-    # Test run_turn (may fail if no OpenAI key, but should not crash)
-    try:
+    async def _answer(self, prompt, **kwargs):  # no real, billed call
+        return "Hello"
+
+    with patch("praisonaiagents.agent.agent.Agent.achat", _answer):
         result = await runtime.run_turn("Hello test")
-        assert isinstance(result, RuntimeResult)
-        # Content might be empty if no API key, but should be string
-        assert isinstance(result.content, str)
-        assert isinstance(result.metadata, dict)
-    except Exception:
-        # It's OK if this fails due to missing API keys in tests
-        pass
+    assert isinstance(result, RuntimeResult)
+    assert result.content == "Hello"
+    assert isinstance(result.metadata, dict)
 
 
 def test_runtime_registry_class():

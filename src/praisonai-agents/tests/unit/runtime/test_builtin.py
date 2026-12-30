@@ -32,8 +32,11 @@ async def test_praisonai_runtime_run_turn():
     """Test PraisonAI runtime run_turn method."""
     runtime = PraisonAIRuntime()
     
-    # Test basic execution - runtime should handle errors gracefully
-    result = await runtime.run_turn("Hello test")
+    async def _answer(self, prompt, **kwargs):  # no real, billed call
+        return "Hello"
+
+    with patch("praisonaiagents.agent.agent.Agent.achat", _answer):
+        result = await runtime.run_turn("Hello test")
     
     # Always verify result structure, even if there's an error
     assert isinstance(result, RuntimeResult)
@@ -119,20 +122,16 @@ async def test_praisonai_runtime_error_handling():
     """Test PraisonAI runtime error handling."""
     runtime = PraisonAIRuntime()
     
-    # Test with invalid parameters that should cause an error
-    result = await runtime.run_turn(
-        "Hello test",
-        model_ref="definitely-not-a-real-model-12345",
-        max_tokens=-1  # Invalid parameter
-    )
-    
+    async def _refused(self, prompt, **kwargs):  # no real call
+        raise ValueError("model not found")
+
+    with patch("praisonaiagents.agent.agent.Agent.achat", _refused):
+        result = await runtime.run_turn("Hello test", model_ref="definitely-not-a-real-model-12345")
+
     # Should return a RuntimeResult with error, not raise exception
     assert isinstance(result, RuntimeResult)
-    
-    # If there was an error, it should be captured
-    if result.error:
-        assert isinstance(result.error, str)
-        assert len(result.error) > 0
+    assert result.content == ""
+    assert result.error == "model not found"
 
 
 def test_praisonai_runtime_metadata():

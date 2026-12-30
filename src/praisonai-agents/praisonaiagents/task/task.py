@@ -150,6 +150,7 @@ class Task:
         # Failure handling policy configuration
         fail_on_callback_error: bool = False,
         fail_on_memory_error: bool = False,
+        max_retry_delay: float = 300.0,  # Longest wait in seconds between two retries in an AgentTeam
     ):
         # Add check if memory config is provided
         if memory is not None or (config and config.get('memory_config')):
@@ -270,6 +271,7 @@ class Task:
         # ============================================================
         self.skip_on_failure = skip_on_failure
         self.retry_delay = retry_delay
+        self.max_retry_delay = max_retry_delay
 
         # ============================================================
         # NEW PARAMS FROM WORKFLOWSTEP (Phase 4 Consolidation)
