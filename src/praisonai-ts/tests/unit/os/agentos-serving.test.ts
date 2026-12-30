@@ -1,7 +1,7 @@
 /** AgentOS over real HTTP, with a model on a local socket: streaming, teams, flows, CORS, errors. */
 import http from 'http';
 import { startModelServer, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
-import { Agent, AgentFlow, AgentOS, AgentTeam } from '../../../src';
+import { Agent, AgentFlow, AgentOS, AgentTeam, Loop, pause } from '../../../src';
 import { Logger } from '../../../src/utils/logger';
 
 let model: ModelServer;
@@ -96,6 +96,42 @@ describe('POST /api/chat/stream', () => {
   });
 });
 
+describe('a caller that leaves', () => {
+  /** The model holds its first answer back; the caller leaves meanwhile. Only the later answers come at once. */
+  async function leave(path: string, body: object = {}) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = 0;
+    model.setScript(() => (asked++ === 0 ? { text: 'late', waitFor: held } : { text: 'next' }));
+    const client = new AbortController();
+    const { aborted } = model;
+    const { length } = model.requests;
+    const answer = post(path, { message: 'go', ...body }, { signal: client.signal }).catch((error) => error.name);
+    await model.waitForRequests(length + 1);
+    client.abort();
+    expect(await answer).toBe('AbortError');
+    await model.waitForAborts(aborted + 1);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(model.requests).toHaveLength(length + 1);
+    expect(console.error).not.toHaveBeenCalled();
+  }
+
+  it('stops an agent, a team and a flow', async () => {
+    const team = new AgentTeam({ name: 'news', agents: [newAgent({ name: 'a' }), newAgent({ name: 'b' })], verbose: false } as any);
+    const flow = new AgentFlow({ name: 'story', steps: [newAgent({ name: 'c' }), newAgent({ name: 'd' })] });
+    await serve({ agents: [newAgent()], teams: [team], flows: [flow] });
+    for (const path of ['/api/chat', '/api/teams/news/run', '/api/flows/story/run']) await leave(path);
+  });
+
+  it('can go on with the session', async () => {
+    await serve({ agents: [newAgent()] });
+    await leave('/api/chat', { session_id: 's1' });
+    expect(await (await post('/api/chat', { message: 'again', session_id: 's1' })).json()).toMatchObject({ response: 'next' });
+    expect(said(model.requests.at(-1)!).pop()).toBe('again');
+  });
+});
+
 describe('teams and flows', () => {
   it('runs a team and a flow by name; no visitor sees another one\'s run', async () => {
     const writer = newAgent({ name: 'writer' });
@@ -123,6 +159,28 @@ describe('teams and flows', () => {
     expect((await post('/api/flows/none/run', { message: 'x' })).status).toBe(404);
     expect((await post('/api/teams/none/run', { message: 'x' })).status).toBe(404);
     expect((await post('/api/teams/news/run', {})).status).toBe(400);
+  });
+
+  it('a flow that waits says what it asks, also when an item before it failed', async () => {
+    const send = (_: unknown, { metadata }: any) => { if (metadata.item === 'a') throw new Error('no'); return 'sent'; };
+    await serve({ flows: [new AgentFlow({
+      name: 'mail', cache: true, variables: { items: ['a', 'b'] },
+      steps: [new Loop([send], { over: 'items', continueOnError: true }), pause({ name: 'check', message: 'Go on?' })],
+    })] });
+    const response = await post('/api/flows/mail/run', { message: 'x' });
+    expect([response.status, await response.json()]).toEqual([200, {
+      flow: 'mail', result: '', paused: { step: 'check', message: 'Go on?', id: expect.any(String) },
+    }]);
+  });
+
+  it('a pause that one session answered is asked of another one', async () => {
+    const flow = new AgentFlow({ name: 'pay', cache: true, steps: [pause({ name: 'check', message: 'Pay?' }), () => 'paid'] });
+    await serve({ flows: [flow] });
+    const run = async (session_id: string) => (await post('/api/flows/pay/run', { message: 'x', session_id })).json() as Promise<any>;
+    expect((await run('a')).paused).toMatchObject({ step: 'check' });
+    await flow.answer('yes', 'x', { variables: { session_id: 'a' } });
+    expect(await run('a')).toMatchObject({ result: 'paid' });
+    expect((await run('b')).paused).toMatchObject({ step: 'check' });
   });
 
   it('answers 500 when a run fails', async () => {

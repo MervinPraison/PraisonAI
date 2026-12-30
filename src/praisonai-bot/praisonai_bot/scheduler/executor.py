@@ -173,7 +173,8 @@ class ScheduledAgentExecutor:
         runner: An SDK ``ScheduleRunner`` instance.
         agent_resolver: A callable ``(agent_id: str | None) -> Agent``
             that returns an agent for the given ID.  May return ``None``
-            if no agent is available.
+            if no agent is available.  A resolver with a ``job`` parameter
+            also gets the job, so it can build an agent with the job's model.
         delivery_handler: Optional async callable
             ``(delivery: DeliveryTarget, text: str) -> None``.
             Called after successful execution when the job has a
@@ -427,7 +428,7 @@ class ScheduledAgentExecutor:
 
         # Resolve the agent
         try:
-            agent = self._resolve(agent_id)
+            agent = self._resolve(agent_id, **self._resolver_options(agent_id, job))
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
@@ -472,6 +473,17 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    def _resolver_options(self, agent_id: Optional[str], job: "ScheduleJob") -> Dict[str, Any]:
+        """``job`` for a resolver that takes it by name next to the agent id, else nothing."""
+        try:
+            signature = inspect.signature(self._resolve)
+            if "job" not in signature.parameters:
+                return {}
+            signature.bind(agent_id, job=job)
+        except (TypeError, ValueError):  # its "job" is the agent id, or is positional only
+            return {}
+        return {"job": job}
 
     @staticmethod
     async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
@@ -1451,7 +1463,8 @@ class ScheduledAgentExecutor:
         an explicit ``provider`` is absent and the model carries a ``/`` prefix,
         the prefix is lifted out so a provider-qualified pin and a bare-model
         resolution (or vice versa) compare as the same provider/model — avoiding
-        a false drift purely from representation. Only the *first* ``/`` splits
+        a false drift purely from representation. A prefix that repeats the
+        explicit ``provider`` is dropped too. Only the *first* ``/`` splits
         (model paths like ``"openai/ft:gpt-4o:org::id"`` keep their tail).
         """
         if not isinstance(model, str) or not model:
@@ -1462,6 +1475,8 @@ class ScheduledAgentExecutor:
             head, _, tail = model.partition("/")
             if head and tail:
                 provider, model = head, tail
+        elif provider and model:
+            model = model.removeprefix(f"{provider}/") or model
         return provider, model
 
     @classmethod

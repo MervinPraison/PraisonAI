@@ -2,7 +2,7 @@
  * Voice/TTS Example
  */
 
-import { createOpenAIVoice } from '../../../src/praisonai-ts/src';
+import { createOpenAIVoice } from 'praisonai';
 import { writeFileSync } from 'fs';
 
 async function main() {

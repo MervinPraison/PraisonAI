@@ -2,7 +2,7 @@
  * Redis Database Example
  */
 
-import { createMemoryRedis } from '../../../src/praisonai-ts/src';
+import { createMemoryRedis } from 'praisonai';
 
 async function main() {
   // Use in-memory Redis for this example

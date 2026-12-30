@@ -123,6 +123,13 @@ class ImageAgent(Agent):
             llm=llm,
             **kwargs
         )
+        from ..utils.model_alias import resolve_model_connection
+        chosen = kwargs.get("model") if llm is None else llm
+        image_model, api_base, api_key = resolve_model_connection(
+            chosen, None, "ImageAgent", api_base or kwargs.get("base_url"), api_key
+        )
+        if isinstance(chosen, dict):
+            api_version = api_version or chosen.get("api_version")
         # Store image generation configuration
         self.image_config = ImageGenerationConfig(
             style=style,
@@ -134,7 +141,7 @@ class ImageAgent(Agent):
         )
         
         # Only an explicit llm=/model= names an image model; the base Agent's chat default must not leak into image calls
-        self._image_llm_set = llm is not None or kwargs.get("model") is not None
+        self._image_llm_set = image_model is not None
 
         # Lazy load litellm
         self._litellm = None

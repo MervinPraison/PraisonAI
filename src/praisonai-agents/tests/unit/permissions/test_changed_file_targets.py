@@ -142,3 +142,68 @@ def test_a_patch_is_judged_by_its_files_when_all_else_is_denied():
     assert _decide(agent, "apply_patch", patch="not a patch") == "deny"
     named = _agent({"edit:a.txt": "allow", "apply_patch": "deny", "*": "deny"})
     assert _decide(named, "apply_patch", patch=patch.format("a.txt")) == "deny"
+
+
+@pytest.mark.parametrize("user", [True, False])
+@pytest.mark.parametrize("tool", ["copy_file", "move_file"])
+@pytest.mark.parametrize("path", ["secret.md", "./secret.md", "docs/../secret.md", "{work}/secret.md", "link.md"])
+def test_a_write_rule_counts_for_the_file_that_a_copy_or_move_creates(tmp_path, tool, path, user):
+    path = path.format(work=tmp_path / "work")
+    for action in ("deny", "ask"):
+        assert _decide(_agent({"write:secret.md": action}, user), tool, src="new.md", dst=path) == action
+        assert _decide(_agent({f"{tool[:4]}:*": "allow", "write:secret.md": action}, user),
+                       tool, src="new.md", dst=path) == action
+    assert _decide(_agent({"write:other.md": "deny"}, user), tool, src="new.md", dst=path) is None
+
+
+@pytest.mark.parametrize("folder", ["docs", "docs/", "./docs"])
+def test_a_copy_into_a_folder_keeps_its_name(folder):
+    assert _decide(_agent({"write:docs/new.md": "deny"}), "copy_file", src="a/new.md", dst=folder) == "deny"
+    assert _decide(_agent({"write:docs/new.md": "deny"}), "copy_file", src="a/old.md", dst=folder) is None
+
+
+def test_a_catch_all_is_not_about_the_destination():
+    rules = {"copy:*": "allow", "read:*": "allow", "*": "deny"}
+    assert _decide(_agent(rules), "copy_file", src="a.md", dst="b.md") == "allow"
+    assert _decide(_agent({"write:b.md": "deny", **rules}), "copy_file", src="a.md", dst="b.md") == "deny"
+
+
+@pytest.mark.parametrize("user", [True, False])
+@pytest.mark.parametrize("tool, arguments", [
+    ("copy_file", {"src": ".env", "dst": "notes.txt"}), ("move_file", {"src": "docs/../.env", "dst": "notes.txt"}),
+    ("copy_file", {"src": "keys.txt", "dst": "notes.txt"}), ("lsp_symbols", {"file_path": ".env"})])
+def test_a_secret_file_asks_as_a_read_does(tmp_path, tool, arguments, user):
+    (tmp_path / "work" / ".env").write_text("K=1")
+    (tmp_path / "work" / "keys.txt").symlink_to(".env")
+    assert _decide(_agent({"read:*": "allow"}, user), tool, **arguments) == "ask"
+    assert _decide(_agent({"read:*": "allow", tool: "allow"}, user), tool, **arguments) == "ask"
+    assert _decide(_agent({"read:*": "allow", "read:.env": "allow"}, user), tool, **arguments) != "ask"
+    assert _decide(_agent({"bash:git *": "allow"}, user), tool, **arguments) != "ask"
+
+
+@pytest.mark.parametrize("user", [True, False])
+@pytest.mark.parametrize("kind, tool", [
+    ("write", "code_write_file"), ("edit", "code_apply_diff"), ("edit", "code_search_replace")])
+def test_rules_cover_the_code_tools_from_their_own_workspace(tmp_path, monkeypatch, kind, tool, user):
+    monkeypatch.chdir(tmp_path)
+
+    def run(path):
+        return path
+
+    run.__name__, run.read_root = tool, lambda: str(tmp_path / "work")
+    for path in ("secret.md", "docs/../secret.md", "link.md", str(tmp_path / "work" / "secret.md")):
+        for action in ("deny", "ask"):
+            for rule in (f"{kind}:secret.md", f"{kind}:{tmp_path}/work/secret.md"):
+                agent = _agent({rule: action}, user)
+                agent.tools = [run]
+                assert _decide(agent, tool, path=path) == action, (rule, path)
+
+
+def test_a_copy_into_a_folder_of_the_agents_workspace(tmp_path, monkeypatch):
+    (tmp_path / "work" / "alias.md").symlink_to("secret.md")
+    monkeypatch.chdir(tmp_path)
+    for rule, src in (("write:docs/new.md", "new.md"), ("write:docs/secret.md", "alias.md")):
+        agent = _agent({rule: "deny"})
+        agent._workspace = SimpleNamespace(root=tmp_path / "work")
+        assert _decide(agent, "copy_file", src=src, dst="docs") == "deny"
+        assert _decide(agent, "copy_file", src="old.md", dst="docs") is None

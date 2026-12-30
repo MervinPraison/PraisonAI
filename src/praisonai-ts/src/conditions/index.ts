@@ -9,6 +9,7 @@
  * - Condition evaluation
  */
 
+import { evaluateWhen } from '../agent/engine/conditions';
 import { matchesRegex } from '../utils/matches-regex';
 
 // ============================================================================
@@ -154,7 +155,8 @@ export class ExpressionCondition implements ConditionProtocol {
       return Boolean(context[expr]);
     }
     
-    return false;
+    // `contains`, `in` and `{{ }}`, as in a workflow. What cannot be read is false, with a warning.
+    return !/^\w+$/.test(expr) && evaluateWhen(expr, context);
   }
 
   evaluate(context: Record<string, any>): boolean {

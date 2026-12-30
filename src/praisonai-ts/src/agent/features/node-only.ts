@@ -20,8 +20,7 @@ export async function loadNodeOnly<T>(path: string): Promise<T> {
     }
   }
   if (!NOT_FOUND.test(failure!.message)) throw failure;
-  const onNode = typeof process !== 'undefined' && Boolean(process.versions?.node) && typeof document === 'undefined';
-  if (!onNode) {
+  if (!isOnNode()) {
     throw new Error(
       `praisonai/${path} needs Node.js, so it does not work in a web page or a phone app. ` +
       'Use this feature in an agent on your server, and let the app call that server.',
@@ -32,6 +31,9 @@ export async function loadNodeOnly<T>(path: string): Promise<T> {
     `bundle (Next.js: serverExternalPackages; esbuild: --external:praisonai). ${failure!.message}`,
   );
 }
+
+/** Not in a web page or a phone app. */
+export const isOnNode = (): boolean => typeof process !== 'undefined' && Boolean(process.versions?.node) && typeof document === 'undefined';
 
 /** In the words of Node, then of Chrome, Firefox and Safari. */
 const NOT_FOUND = /find module|find package|directory import|dynamically imported module|importing a module script/i;

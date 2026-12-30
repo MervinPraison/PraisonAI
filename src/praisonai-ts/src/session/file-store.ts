@@ -65,7 +65,7 @@ export class SessionFileStore implements SessionStore {
       throw error;
     }
     let session: DbSession | undefined;
-    const messages: DbMessage[] = [];
+    let messages: DbMessage[] = [];
     const broken: number[] = [];
     text.split('\n').forEach((line, index) => {
       if (!line.trim()) return;
@@ -82,6 +82,9 @@ export class SessionFileStore implements SessionStore {
       if (entry.session) session = entry.session;
       if (entry.message) messages.push(entry.message);
     });
+    // A run that was resumed writes the rows again that it had written: the last one counts.
+    const latest = new Map(messages.map((message) => [message.id, message]));
+    if (latest.size < messages.length) messages = messages.filter((message) => !message.id || latest.get(message.id) === message);
     // Turns that overlap write their lines among each other's. As in a database, the time says what belongs together.
     messages.sort((a, b) => a.createdAt - b.createdAt);
     if (broken.length > 0 && !reported.has(file)) {

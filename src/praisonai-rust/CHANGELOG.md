@@ -5,6 +5,16 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 ## Unreleased
 
 - Formatting options such as the width in `{:>12}` work for the enums that print the name they have in JSON, such as `Role` and `HookEvent`. Before, they were ignored.
+- The MCP client speaks the revision 2026-07-28 over HTTP too, with the headers that this revision asks for.
+- The MCP client speaks the revision 2026-07-28 with servers that it starts itself. It asks with `server/discover` first, and goes on with `initialize` where the server is older. A server that never answers the question is connected one second later than before, and one that ends because of it is started a second time.
+- `MCPServer` also answers clients of the MCP revision 2026-07-28, which has no `initialize`.
+- The specialized agents made with `Default` are not verbose, like those made with `new().build()`. `AGUIEvent::with("runId", ...)` removes a run ID that was written into `data` by hand.
+- The packages contain the license text. The features `tui`, `ratatui` and `crossterm`, which did nothing, no longer bring in dependencies.
+- **Breaking:** the JSON of `ProviderStatus` is the name that it prints, such as `rate_limited`. The old names, such as `RateLimited`, can still be read.
+- **Breaking:** an `LlmConfig` with an unknown key, such as `max_token`, is refused when it is read. Before, the key was ignored without a word.
+- The newer Claude models with a window of 1,000,000 tokens (`claude-opus-4-6` and later, `claude-sonnet-4-6` and later, `claude-haiku-5`, `claude-fable-5`, `claude-mythos-5`) are known to `get_model_limit`. Before, `context_config` cut their conversations at 200,000 tokens.
+- Claude models get no temperature that nobody chose, behind a gateway too. Newer ones refuse the parameter, so `VisionAgent`, `JudgeConfig` and `RouterConfig` could not use them there, and agents needed a second request.
+- With `rotate_on_success`, each request of a `FailoverProvider` takes the next profile when it starts. Before, requests that overlapped all went to the same profile, and the count then skipped others.
 
 ## 0.5.1
 

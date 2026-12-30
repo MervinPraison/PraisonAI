@@ -206,3 +206,31 @@ async def test_drain_timeout_distinguishes_scheduled_and_session_work(caplog):
 
     assert await botos.drain(timeout=0.01) == 2
     assert "agent_turns=1, scheduled_runs=1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_bot_with_another_kind_of_drain_does_not_stop_the_drain_of_the_others(monkeypatch):
+    from praisonai_bot.bots import _session
+
+    monkeypatch.setattr(_session, "_REPLY_GRACE_SECONDS", 0)
+    bots = {name: _FakeBot(_session.BotSessionManager(platform=name)) for name in ("sync", "unrelated", "fails", "own")}
+
+    async def unrelated():
+        """Takes no time."""
+
+    async def fails(timeout):
+        raise RuntimeError("no connection")
+
+    async def own(timeout):
+        assert bots["own"]._session._draining  # it already turns new messages away
+        return 2
+
+    called = []
+    bots["sync"].drain = called.append  # not a coroutine, so something else is meant
+    bots["unrelated"].drain, bots["fails"].drain, bots["own"].drain = unrelated, fails, own
+    botos = BotOS()
+    botos._bots = bots
+    botos._running_schedules = 1
+
+    assert await botos.drain(timeout=0.2) == 3  # two turns that a bot cut, and the scheduled run
+    assert all(bot._session._draining for bot in bots.values()) and not called

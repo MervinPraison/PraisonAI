@@ -422,8 +422,7 @@ export class AnthropicManagedAgent implements ManagedBackendProtocol {
   }
 
   private warnAbout(kwargs: ManagedBackendKwargs): void {
-    // Not `temperature`: an agent always passes one, so it says nothing about what the caller set.
-    const hosted = ['tools', 'outputJson', 'outputPydantic', 'attachments', 'toolChoice', 'reasoningSteps', 'config'];
+    const hosted = ['temperature', 'tools', 'outputJson', 'outputPydantic', 'attachments', 'toolChoice', 'reasoningSteps', 'config'];
     const ignored = hosted.filter((name) => kwargs[name] !== undefined && kwargs[name] !== false);
     if (ignored.length) this.warnOnce(`${ignored.join(', ')} cannot be set for one call of a managed agent, and ${ignored.length > 1 ? 'are' : 'is'} ignored; use its config`);
   }

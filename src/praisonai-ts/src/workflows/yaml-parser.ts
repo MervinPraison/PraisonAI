@@ -3,16 +3,17 @@
  * Parse YAML workflow definitions into executable workflows
  */
 
-import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
+import { AgentFlow, Task, TaskConfig, type AgentFlowConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
-import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
+import { chatInScope, noteContents, noteNamesake, noteStepAgent, type StepContents } from './loop-scope';
 import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
 import { getTool } from '../tools/decorator';
 import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
+import { misspelt } from '../utils/misspelt';
 
 export interface YAMLWorkflowDefinition {
   name: string;
@@ -50,6 +51,9 @@ const ALLOWED_STEP_KEYS = new Set([
   'type', 'agent', 'tool', 'input', 'output', 'condition',
   'onError', 'maxRetries', 'timeout', 'loopCondition', 'maxIterations',
 ]);
+
+/** The keys that `parseYAMLWorkflow` did not take over, for `validateWorkflowDefinition`. */
+const leftOut = new WeakMap<object, string[]>();
 
 /**
  * Parse YAML string into workflow definition
@@ -102,6 +106,7 @@ export function parseYAMLWorkflow(yamlContent: string): YAMLWorkflowDefinition {
       // Step properties — whitelist allowed keys to prevent injection
       if (!ALLOWED_STEP_KEYS.has(key)) {
         // Ignore unknown keys — do not allow arbitrary property injection
+        leftOut.set(currentStep, [...(leftOut.get(currentStep) ?? []), key]);
         continue;
       }
       if (key === 'type') currentStep.type = value as any;
@@ -166,6 +171,7 @@ function createStepConfig(
   const { name, type, agent, tool, onError, maxRetries, timeout, condition } = stepDef;
 
   let execute: any;
+  let holds: StepContents | undefined;
 
   switch (type) {
     case 'agent':
@@ -178,6 +184,7 @@ function createStepConfig(
         errors.push(`Step ${name}: agent '${agent}' not found`);
         return null;
       }
+      holds = typeof agentInstance.chat === 'function' ? { agent: agentInstance } : { run: agentInstance };
       execute = async (input: any, context: WorkflowContext) => {
         if (typeof agentInstance.chat === 'function') {
           return chatInScope(agentInstance, typeof input === 'string' ? input : JSON.stringify(input), context);
@@ -196,6 +203,7 @@ function createStepConfig(
         errors.push(`Step ${name}: tool '${tool}' not found`);
         return null;
       }
+      holds = { run: toolInstance.execute ?? toolInstance.run ?? toolInstance };
       execute = async (input: any) => {
         if (typeof toolInstance.execute === 'function') {
           return toolInstance.execute(input);
@@ -230,7 +238,7 @@ function createStepConfig(
 
   return {
     name,
-    execute,
+    execute: noteContents(execute, { ...holds, type, template }),
     onError,
     maxRetries,
     timeout,
@@ -342,6 +350,9 @@ export function validateWorkflowDefinition(definition: YAMLWorkflowDefinition): 
       stepNames.add(step.name);
     }
 
+    const slip = unknownKeys(`Step '${step.name}'`, 'a step', [...Object.keys(step), ...(leftOut.get(step) ?? [])], ['name', 'steps', ...ALLOWED_STEP_KEYS]);
+    if (slip) errors.push(slip);
+
     if (!step.type) {
       errors.push(`Step ${step.name}: must have a type`);
     }
@@ -365,11 +376,11 @@ export function validateWorkflowDefinition(definition: YAMLWorkflowDefinition): 
 // ============================================================================
 
 import { Agent } from '../agent/simple';
-import { unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
+import { onOff, unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
-  If, Parallel, Route, Include,
+  If, Parallel, Route, Include, Pause,
   evaluateWorkflowCondition, substituteWorkflowVariables,
   type FlowStep, type ParallelOnFailure, type AgentLikeStep,
 } from './patterns';
@@ -719,14 +730,65 @@ export function parseYamlDocument(text: string): any {
 
 type ToolFn = (...args: any[]) => any;
 
-const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if'] as const;
+const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if', 'pause'] as const;
 
-/** Keys that Python reads and this parser does not, by where they stand. */
+/** Keys that this parser does not read, but Python does or `new AgentTeam()`, by where they stand. */
 const UNSUPPORTED = {
-  workflow: ['manager_llm', 'approve', 'tools_run_on', 'run_on', 'context', 'mcp_servers', 'mcp'],
-  settings: ['planning', 'planning_llm', 'reasoning', 'memory_config', 'output'],
-  step: ['context', 'output_pydantic', 'guardrail', 'callback', 'async_execution'],
+  workflow: ['manager_llm', 'approve', 'tools_run_on', 'run_on', 'context', 'mcp_servers', 'mcp', 'durable'],
+  settings: ['planning', 'planning_llm', 'reasoning', 'memory', 'memory_config', 'output', 'durable'],
+  step: ['context', 'output_pydantic', 'guardrail', 'callback', 'async_execution', 'durable', 'approve', 'judge', 'tools', 'config', 'dependencies'],
 } as const;
+
+/** The keys that are read, by where they stand. Any other is a slip, unless it is in {@link UNSUPPORTED}. */
+const KEYS = {
+  workflow: [
+    'name', 'description', 'framework', 'process', 'input', 'topic', 'variables', 'workflow', 'agents', 'roles', 'steps', 'includes', 'callbacks', 'history',
+  ],
+  settings: ['verbose', 'default_llm', 'llm', 'name', 'description'],
+  step: [
+    'name', 'agent', 'tool', 'action', 'description', 'task', 'expected_output', 'condition', 'on_error', 'on_failure', 'skip_on_failure', 'max_retries',
+    'retry_delay', 'timeout', 'output_variable', 'output_file', 'output_json', 'create_directory', 'step', 'steps', ...PATTERN_KEYS,
+  ],
+  loop: ['over', 'from_csv', 'from_file', 'var_name', 'parallel', 'max_workers', 'step', 'steps'],
+  repeat: ['until', 'max_iterations', 'steps'],
+  parallel: ['steps', 'max_workers', 'on_failure', 'timeout'],
+  include: ['recipe', 'input', 'workflow'],
+  if: ['condition', 'then', 'else'],
+} as const;
+
+/** Of Python's recipes and of the command line: about the file, or read before it gets here. */
+const ABOUT_THE_FILE = [
+  'version', 'schema_version', 'metadata', 'author', 'license', 'tags', 'requires', 'dependencies', 'config', 'defaults', 'runtime', 'cli',
+  'deploy', 'schedule', 'planning', 'permissions', 'task', 'examples',
+];
+
+/** What is wrong with the keys of `config`, in one sentence. A key that begins with `x-` or `_` is a note of the user's own. */
+function unknownKeys(place: string, what: string, keys: string[], known: readonly string[], ignored: readonly string[] = []): string | undefined {
+  const wrong = keys.filter((key) => !known.includes(key) && !ignored.includes(key) && !/^(x-|_)/.test(key));
+  if (wrong.length === 0) return undefined;
+  const meant = [...new Set(wrong.map((key) => misspelt(key, known)).filter(Boolean))];
+  return `${place}: ${wrong.map((key) => `'${key}'`).join(', ')} ${wrong.length > 1 ? 'are not keys' : 'is not a key'} of ${what}.`
+    + (meant.length > 0 ? ` Did you mean ${meant.map((key) => `'${key}'`).join(', ')}?` : '');
+}
+
+/** Name the slips in one block of a workflow. */
+function warnUnknown(place: string, what: string, kind: keyof typeof KEYS, config: Record<string, any>): void {
+  const unsupported = kind in UNSUPPORTED ? UNSUPPORTED[kind as keyof typeof UNSUPPORTED] : [];
+  const said = unknownKeys(place, what, Object.keys(config), KEYS[kind], kind === 'workflow' ? [...unsupported, ...ABOUT_THE_FILE] : unsupported);
+  if (said) warn(said);
+}
+
+/** Name the slips in a step, and in the pattern it holds. */
+function warnUnknownStep(step: any): void {
+  if (!step || typeof step !== 'object' || 'pause' in step) return; // A pause refuses them.
+  const pattern = PATTERN_KEYS.find((key) => key in step);
+  const name = step.name ?? step.agent ?? step.tool ?? pattern ?? step.action ?? step.description;
+  const place = name ? `Step '${name}'` : 'A step without a name';
+  warnUnknown(place, 'a step', 'step', step);
+  for (const kind of ['loop', 'repeat', 'parallel', 'include', 'if'] as const) {
+    if (step[kind] && typeof step[kind] === 'object' && !Array.isArray(step[kind])) warnUnknown(place, `'${kind}:'`, kind, step[kind]);
+  }
+}
 
 /** The keys of an agent that do something. */
 const AGENT_KEYS = new Set([
@@ -745,10 +807,6 @@ function warnUnsupported(place: string, kind: keyof typeof UNSUPPORTED | 'agent'
     : UNSUPPORTED[kind].filter((key) => config[key]);
   if (found.length > 0) warn(`${place}: ${found.map((key) => `'${key}'`).join(', ')} has no effect in a YAML workflow of the JavaScript SDK`);
 }
-
-/** `yes`, `no`, `on` and `off` where a setting is on or off, as Python reads them. Anything else stays as it is. */
-const onOff = (value: any): any =>
-  (typeof value !== 'string' ? value : /^(yes|on)$/i.test(value) ? true : /^(no|off)$/i.test(value) ? false : value);
 
 const warn = (message: string): void => { void Logger.warnAlways(message); };
 
@@ -817,6 +875,8 @@ function answerSchema(asked: any): Record<string, any> | undefined {
 export class YAMLWorkflowParser {
   /** Tool functions referenced by name from `agents.<id>.tools`. */
   toolRegistry: Record<string, ToolFn>;
+  /** The `cache` of the flows this parser makes: see {@link AgentFlowConfig.cache}. */
+  cache?: AgentFlowConfig['cache'];
   private _agents: Record<string, AgentLikeStep> = {};
   private _callbacks: Record<string, ToolFn | null> = {};
   private _registeredAgents: Record<string, AgentLikeStep> = {};
@@ -959,6 +1019,7 @@ export class YAMLWorkflowParser {
       if (!tasks || typeof tasks !== 'object') continue;
       for (const [taskId, taskConfig] of Object.entries<any>(tasks)) {
         const step: Record<string, any> = { name: taskId, agent: roleId };
+        if (taskConfig && typeof taskConfig === 'object') warnUnknown(`Task '${taskId}'`, 'a task', 'step', taskConfig);
         if (taskConfig?.description !== undefined) step.action = taskConfig.description;
         else if (taskConfig?.action !== undefined) step.action = taskConfig.action;
         for (const field of copied) {
@@ -1015,6 +1076,8 @@ export class YAMLWorkflowParser {
     this._defaults = { llm: settings.llm ?? settings.default_llm ?? undefined, verbose: onOff(settings.verbose) === true };
     warnUnsupported(`Workflow '${name}'`, 'workflow', data);
     warnUnsupported(`Workflow '${name}'`, 'settings', settings);
+    warnUnknown(`Workflow '${name}'`, 'a workflow', 'workflow', data);
+    warnUnknown(`Workflow '${name}'`, "'workflow:'", 'settings', settings);
     if (data.process && !['sequential', 'workflow'].includes(data.process)) {
       warn(`Workflow '${name}': process '${data.process}' is not supported here, so the steps run in order. Use an AgentTeam`);
     }
@@ -1029,7 +1092,7 @@ export class YAMLWorkflowParser {
     const input = data.input ?? data.topic ?? undefined;
 
     return new AgentFlow({
-      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true,
+      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true, cache: this.cache,
       defaultInput: typeof input === 'string' ? substituteWorkflowVariables(input, variables) : input,
     });
   }
@@ -1130,6 +1193,7 @@ export class YAMLWorkflowParser {
     const names = new Set<string>(stepsData.map((step) => step?.name).filter(Boolean));
     const given = new Set(names);
     for (const stepData of stepsData) {
+      warnUnknownStep(stepData);
       const named = this.withOwnName(stepData, names, steps.length + 1);
       const step = this.parseSingleStep(named);
       if (step && named !== stepData) {
@@ -1163,10 +1227,11 @@ export class YAMLWorkflowParser {
       }
       for (const key of ['on_error', 'timeout']) {
         if (stepData[key] && !(key === 'timeout' && pattern === 'parallel')) {
-          warn(`'${key}' on a '${pattern}' step has no effect: set it on the steps inside it`);
+          warn(`'${key}' on a '${pattern}' step has no effect${pattern === 'pause' ? '' : ': set it on the steps inside it'}`);
         }
       }
     }
+    if ('pause' in stepData) return this.parsePauseStep(stepData);
     if ('route' in stepData) return this.parseRouteStep(stepData);
     if ('parallel' in stepData) return this.parseParallelStep(stepData);
     if ('loop' in stepData) return this.parseLoopStep(stepData);
@@ -1184,6 +1249,7 @@ export class YAMLWorkflowParser {
    * in several steps with different actions.
    */
   private agentTask(agent: AgentLikeStep, agentId: string, stepData: Record<string, any>): Task {
+    if ('pause' in stepData) this.parsePauseStep(stepData); // Refuses it: the agent would run without the question.
     const action: string | undefined = stepData.action ?? stepData.description ?? stepData.task ?? undefined;
     const outputJson = Boolean(onOff(stepData.output_json));
     // As an AgentTeam says it.
@@ -1193,11 +1259,11 @@ export class YAMLWorkflowParser {
 
     const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         const prompt = action ? actionPrompt(action + expected, input, context) : inputPrompt(input, context) + fillTask(expected, input, context);
         const toolChoice = this._toolChoices.get(agent);
         return chatInScope(agent, prompt, context, toolChoice || schema ? { toolChoice, outputJson: schema } : undefined);
-      },
+      }, { action, expected, schema, toolChoice: this._toolChoices.get(agent) }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file || outputJson ? {
         outputVariable: stepData.output_variable ?? undefined,
@@ -1269,6 +1335,23 @@ export class YAMLWorkflowParser {
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
   }
 
+  /**
+   * `pause: {name, message, output}`, `pause: name`, or `name:` next to it. `output` is written as `output_json` of an agent step.
+   * Throws for any other key: a flow must not go past a question, or ask another one, because of a slip.
+   */
+  parsePauseStep(stepData: Record<string, any>): Pause {
+    // These two only warn, as on every pattern.
+    const { pause, on_error: _onError, timeout: _timeout, ...beside } = stepData;
+    const written: Record<string, any> = typeof pause === 'string' ? { name: pause } : pause ?? {};
+    const { name = beside.name, message, output, ...inside } = written;
+    if (beside.name === name) delete beside.name;
+    const wrong = typeof written === 'object' ? [...Object.keys(beside), ...Object.keys(inside)][0] : String(pause);
+    if (wrong !== undefined) {
+      throw new Error(`'${wrong}' does not belong to the pause '${name}'. Write 'pause:' with a 'name', a 'message' and an 'output' under it, and anything else as a step of its own`);
+    }
+    return new Pause({ name, message: message ?? undefined, output: answerSchema(output) ?? output ?? undefined });
+  }
+
   /** Python: _parse_route_step — values are agent ids (or lists of ids). */
   parseRouteStep(stepData: Record<string, any>): Route {
     const cfg = stepData.route ?? {};
@@ -1315,6 +1398,7 @@ export class YAMLWorkflowParser {
 
     const steps: FlowStep[] = [];
     for (const item of items) {
+      warnUnknownStep(item);
       if (item && typeof item === 'object' && 'agent' in item) {
         const agentId = String(item.agent);
         steps.push(this.agentTask(this.requireAgent(agentId, 'parallel'), agentId, item));
@@ -1356,6 +1440,7 @@ export class YAMLWorkflowParser {
 
     if ('step' in stepData) {
       const def = stepData.step;
+      warnUnknownStep(def);
       if (def && typeof def === 'object' && 'agent' in def && this._agents[def.agent]) {
         stepToRun = this.agentTask(this._agents[def.agent], def.agent, def);
       } else if (typeof def === 'string' && this._agents[def]) {
@@ -1424,14 +1509,14 @@ export class YAMLWorkflowParser {
 
     return new Task({
       name,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         if (tool) {
           return tool(action ? fillTask(action, input, context) : input, context);
         }
         throw new Error(
           `Step '${name}' has no agent, tool or pattern to execute` + (toolName ? `: call registerTool('${toolName}', fn) on the parser` : '')
         );
-      },
+      }, { tool, action }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file ? {
         outputVariable: stepData.output_variable ?? undefined,

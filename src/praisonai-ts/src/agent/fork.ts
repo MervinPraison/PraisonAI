@@ -30,6 +30,11 @@ export function isSdkAgent(agent: any): agent is Agent {
     return typeof agent?.getHistory === 'function' && typeof agent?.setHistory === 'function';
 }
 
+/** An `AgentTeam`, whose `chat()` takes options as that of an Agent does. */
+export function isSdkTeam(agent: any): agent is { chat(prompt: string, options?: { signal?: AbortSignal }): Promise<unknown> } {
+    return Array.isArray(agent?.agents) && typeof agent.streamEvents === 'function';
+}
+
 /** Same class and field values, with its own arrays, maps, sets and plain records. */
 function copyInstance<T extends object>(source: T): T {
     const copy = Object.create(Object.getPrototypeOf(source), Object.getOwnPropertyDescriptors(source));

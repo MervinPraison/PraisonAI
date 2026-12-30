@@ -22,16 +22,16 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Agent | 132 | 7 | 3379 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
-| ✅ Approval | 18 | 1 | 459 |
+| ✅ Approval | 20 | 1 | 459 |
 | ✅ Audio | 8 | 1 | 216 |
 | ✅ Auto Generation | 17 | 3 | 512 |
 | ✅ Autonomy | 7 | 1 | 341 |
-| ✅ Bots | 21 | 1 | 409 |
+| ✅ Bots | 23 | 1 | 409 |
 | ✅ Budget | 2 | 1 | 391 |
 | ✅ CLI | 14 | 1 | 274 |
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 192 |
-| ✅ Chat | 7 | 1 | 196 |
+| ✅ Chat | 9 | 1 | 196 |
 | ✅ Chunking | 3 | 2 | 322 |
 | ✅ Citations | 3 | 1 | 197 |
 | ✅ Code Execution | 11 | 4 | 704 |
@@ -46,8 +46,8 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Events | 4 | 1 | 171 |
 | ✅ Execution | 6 | 1 | 178 |
 | ✅ Failover | 5 | 1 | 141 |
-| ✅ Files | 17 | 1 | 156 |
-| ✅ Flow | 9 | 1 | 234 |
+| ✅ Files | 18 | 1 | 156 |
+| ✅ Flow | 11 | 1 | 234 |
 | ✅ Gateway | 10 | 1 | 725 |
 | ✅ Guardrails | 19 | 3 | 671 |
 | ✅ Handoffs | 17 | 1 | 490 |
@@ -82,7 +82,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Sessions | 22 | 2 | 330 |
 | ✅ Skills | 10 | 2 | 332 |
 | ✅ Streaming | 2 | 4 | 745 |
-| ✅ Tasks | 10 | 1 | 490 |
+| ✅ Tasks | 11 | 1 | 490 |
 | ✅ Teams | 11 | 1 | 203 |
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |

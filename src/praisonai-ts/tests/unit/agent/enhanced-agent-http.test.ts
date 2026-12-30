@@ -1,6 +1,7 @@
 /** EnhancedAgent over a real local model server: what the model is told, and what the caller gets. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { EnhancedAgent, type EnhancedAgentConfig } from '../../../src/agent/enhanced';
+import { Agent } from '../../../src/agent/simple';
 import { tool } from '../../../src/tools/decorator';
 import { z } from 'zod';
 
@@ -176,4 +177,27 @@ it('streams a structured answer in one piece, and no draft of it', async () => {
   expect(await ask({})).toEqual(['{"sum":3}']);
   start([{ tools: [callAdd(2)] }, { text: 'It is three.' }, { text: '{"sum":3}' }]);
   expect(await ask({ tools: [add] })).toEqual(['{"sum":3}']);
+});
+
+it('gives the text to onToken as it arrives, unless the settings or the call say no', async () => {
+  const sent = start(() => ({ text: 'one two' }));
+  const heard = async (config: object, options: object = {}) => {
+    const tokens: string[] = [];
+    await agentWith(config).chat('q', { onToken: (token: string) => { tokens.push(token); }, ...options });
+    return tokens.join('');
+  };
+  expect(await heard({})).toBe('one two');
+  expect(await heard({ stream: false })).toBe('');
+  expect(await heard({ stream: false }, { stream: true })).toBe('one two');
+  expect(await heard({ stream: true }, { stream: false })).toBe('');
+  expect(sent().map(({ body }) => Boolean(body.stream))).toEqual([true, false, true, false]);
+});
+
+it('offers an Agent in `tools` as a tool, as Agent does', async () => {
+  const spec = new Agent({ name: 'Spec', instructions: 'SPEC', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false, stream: false });
+  const sent = start(({ body, toolMessages }) => (body.messages[0].content.startsWith('SPEC') ? { text: 'from spec' }
+    : toolMessages.length ? { text: 'done' } : { tools: [{ name: 'invoke_spec', args: { [Object.keys(body.tools[0].function.parameters.properties)[0]]: 'go' } }] }));
+  expect((await agentWith({ tools: [spec as any] }).chat('hi')).text).toBe('done');
+  expect(sent()).toHaveLength(3);
+  expect(sent()[2].toolMessages[0].content).toContain('from spec');
 });
