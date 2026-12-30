@@ -253,21 +253,23 @@ export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, for
   try {
     for (const [target, file] of files) {
       const { bytes, exists } = before.get(target)!;
-      if (file) {
-        undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
-        await place.write(target, file);
-      } else if (exists) {
+      // Without its bytes, a file could not be written back.
+      if (exists && !(file && bytes)) {
         const aside = place.aside(target);
         undo.push(aside.back);
         await aside.take();
         deleted.push(aside);
+      }
+      if (file) {
+        undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
+        await place.write(target, file);
       }
     }
   } catch (error) {
     for (const restore of undo.reverse()) await restore().catch(() => undefined); // the other files can still be put back
     throw new Error(`No file was changed: ${(error as Error).message}`);
   }
-  for (const [target, file] of files) if (file) place.remember(before.get(target)!, file.text);
   for (const { drop } of deleted) await drop();
+  for (const [target, file] of files) if (file) place.remember(before.get(target)!, file.text);
   return report;
 }

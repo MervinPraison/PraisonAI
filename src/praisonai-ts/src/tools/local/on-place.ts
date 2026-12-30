@@ -134,6 +134,9 @@ export interface FileThere extends There, Found {
 const nameOf = (path: string, root: string) => posix.relative(root, path) || '.';
 
 export class FolderOnPlace {
+  /** Whether the last command has ended. After a cancellation it may still be on its way. */
+  private over = true;
+
   constructor(
     private readonly workspace: Workspace,
     private readonly execute: Parameters<RunOnPlace>[1],
@@ -154,6 +157,9 @@ export class FolderOnPlace {
     const signal = this.context?.signal;
     signal?.throwIfAborted();
     const work = this.execute(PRELUDE + script, seconds);
+    this.over = false;
+    const ended = () => { this.over = true; };
+    work.then(ended, ended);
     const result = await (change ? work : untilAborted(work, signal));
     if (result.exitCode !== 0 || result.timedOut) throw this.failure(result, about, seconds);
     return result.stdout;
@@ -265,12 +271,10 @@ if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say 
   ): Promise<string> {
     this.context?.signal?.throwIfAborted();
     const text = bytes.toString('base64');
-    let sent = `${name}\n${make}`, late = '';
+    let sent = `${name}\n${make}`;
     try {
       for (let at = 0; ; at += SENT) {
         const last = at + SENT >= text.length;
-        this.context?.signal?.throwIfAborted();
-        if (last) late = 'yes';
         const output = await this.run(`${sent}
 printf %s '${text.slice(at, at + SENT)}' | base64 -d >> "$tmp"
 ${last ? end : 'say "$tmp"'}
@@ -279,8 +283,12 @@ ${last ? end : 'say "$tmp"'}
         sent = `tmp=${shellQuote(said(output, 1)[0])}`;
       }
     } catch (error) {
-      if (!this.context?.signal?.aborted) late = '';
-      await this.regardless().run(`${name}\nlate=${late}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
+      const cleanUp = (late: boolean) =>
+        this.regardless().run(`${name}\nlate=${late ? 'yes' : ''}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
+      const late = !this.over;
+      await cleanUp(late);
+      // It ended in the meantime, so nobody takes away what was left for it.
+      if (late && this.over) await cleanUp(false);
       throw error;
     }
   }

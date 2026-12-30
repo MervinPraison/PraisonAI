@@ -226,6 +226,19 @@ describe('writing and reading', () => {
     expect(fs.readdirSync(there)).toEqual(['b.txt']);
   });
 
+  it('brings back a large file that a failed patch had replaced', async () => {
+    const large = Buffer.alloc(21 * 1024 * 1024, 7);
+    put(there, 'big.bin', large);
+    put(there, 'block', 'a file');
+    const replace = '*** Delete File: big.bin\n*** Add File: big.bin\nsmall';
+    await expect(call('apply_patch', { patch: `${replace}\n*** Add File: block/x\nx` })).rejects.toThrow('No file was changed');
+    expect(fs.readFileSync(at('big.bin')).equals(large)).toBe(true);
+    await call('apply_patch', { patch: replace });
+    expect([text('big.bin').trim(), fs.readdirSync(there).sort()]).toEqual(['small', ['big.bin', 'block']]);
+    put(there, 'big.bin', 'changed by somebody');
+    await expect(call('write_file', { filepath: 'big.bin', content: 'x' })).rejects.toThrow('changed since it was read');
+  });
+
   it('keeps the files of two places with the same name apart', async () => {
     put(there, 'a.txt', 'one');
     const second = new ComputeToolPlace(shell(() => there));
@@ -455,6 +468,30 @@ describe('a cancelled run', () => {
     expect(commands[0]).toContain('sleep 1');
     expect((await first!).exitCode).not.toBe(0);
     expect(fs.existsSync(at('ran'))).toBe(false);
+    expect(folders()).toEqual(before);
+  });
+
+  it('leaves no folder when Python had just finished', async () => {
+    const folders = () => fs.readdirSync(os.tmpdir()).filter((name) => /^praisonai-[0-9a-f]{8}-/.test(name));
+    const before = folders();
+    const run = new AbortController();
+    const provider = shell(() => there);
+    let count = 0;
+    let answer: () => void;
+    place = new ComputeToolPlace({ ...provider, execute: async (...given) => {
+      const nth = ++count;
+      const result = await provider.execute(...given);
+      if (nth === 1) {
+        // Its answer is still on the way when the run is cancelled, and arrives during the first cleanup.
+        run.abort(new Error('cancelled by the test'));
+        await new Promise<void>((resolve) => { answer = resolve; });
+      } else if (nth === 2) {
+        answer();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return result;
+    } });
+    await expect(place.runTool('execute_code', { code: '1' }, async () => undefined, tools.execute_code, { agentName: 'a', signal: run.signal } as any)).rejects.toThrow();
     expect(folders()).toEqual(before);
   });
 
