@@ -223,7 +223,7 @@ def langfuse_start(
             console.print(f"[dim]If you already signed up as {default_email}, your own password still applies.[/dim]")
     elif default_password == "admin12345":
         console.print("[yellow]⚠️  This login was made with the old default password. "
-                      "If you still use it, change it in the web UI.[/yellow]")
+                      "Change it in the web UI if you still use it.[/yellow]")
     
     # Start Docker Compose
     console.print(f"[blue]🚀 Starting Langfuse on {host}:{port}[/blue]")
