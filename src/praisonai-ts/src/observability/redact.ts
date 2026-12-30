@@ -26,6 +26,9 @@ const NAMED_KEY = /\b(api key(?: provided| supplied| given)?\s*[:=]\s*["']?|(?:B
 /** A key on its own, as provider errors quote them: OpenAI, Anthropic, Groq, xAI, Google, GitHub, Slack, AWS. */
 const BARE_KEY = /\b(?:sk-|gsk_|xai-|AIza|gh[oprsu]_|github_pat_|xox[abeoprs]-|AKIA)[A-Za-z0-9_-]{12,}/g;
 
+/** The data of a picture or a file. It fills a trace and tells nobody anything. */
+const BASE64 = /[A-Za-z0-9+/]{2000,}={0,2}/g;
+
 const REDACTED = '[REDACTED]';
 /** Longest text kept, as in Python (`DEFAULT_TOOL_RESULT_LIMIT`). */
 const TEXT_LIMIT = 50_000;
@@ -36,6 +39,7 @@ const MAX_OBJECTS = 10_000;
 export function redactText(text: string): string {
   const kept = text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : text;
   return kept
+    .replace(BASE64, (data) => `[${data.length} characters of base64]`)
     .replace(HEADER_VALUE, `$1${REDACTED}$2`)
     .replace(URL_USER, `$1${REDACTED}@`)
     .replace(URL_BOT_TOKEN, `/bot${REDACTED}`)

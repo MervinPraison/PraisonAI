@@ -4,6 +4,10 @@ What changed in each release of the `praisonai` npm package.
 
 ## Unreleased
 
+- A tool can return a picture, as `{ type: 'image', data, mimeType }`, alone or in a list with text parts,
+  and the model sees it. `computer_screenshot` and the tools of MCP servers use this. Hooks get the list
+  of parts for such a result.
+- From the fourth equal result of the same tool call on, the model is told that it repeats itself.
 - Langfuse gets the traces of agents again. They went through the `langfuse` package, which sends to a
   route that Langfuse Cloud has removed. They are now sent by OpenTelemetry, and no package is needed.
   A server of your own needs Langfuse 3.22.0 or later. Spans recorded by hand with

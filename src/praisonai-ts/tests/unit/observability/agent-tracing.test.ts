@@ -269,6 +269,7 @@ describe('what a trace may contain', () => {
     const keys = ['sk-proj-abcdefghijkl', 'gsk_abcdefghijklmnop', 'AIzaSyabcdefghijklmnop', 'ghp_abcdefghijklmnop', 'xoxb-123456789012-ab', 'AKIAIOSFODNN7EXAMPLE'];
     for (const key of keys) expect(redactText(`refused: ${key}.`)).toBe('refused: [REDACTED].');
     expect(redactText('a task-list for gsk_ and AIza')).toBe('a task-list for gsk_ and AIza');
+    expect(redactText(`data:image/png;base64,${'A'.repeat(3000)}`)).toBe('data:image/png;base64,[3000 characters of base64]');
   });
 
   it.each([

@@ -223,9 +223,9 @@ function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, re
   return result.usage ? { ...result, usage: { ...result.usage, model } } : result;
 }
 
-/** The text of the last message that the user wrote. */
+/** The text of the last message that the user wrote. What follows a tool result comes from the agent. */
 function lastQuestion(messages: GenerateTextOptions['messages']): string {
-  const content: unknown = [...messages].reverse().find(({ role }) => role === 'user')?.content;
+  const content: unknown = messages.filter(({ role }, i) => role === 'user' && messages[i - 1]?.role !== 'tool').pop()?.content;
   if (typeof content === 'string') return content;
   return Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '';
 }
