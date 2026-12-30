@@ -268,53 +268,38 @@ class WorkerPool:
                 except Exception:
                     pass
             
-            # Try streaming first
-            try:
-                async for chunk in self._stream_agent(agent, run.input_content):
-                    # Check for cancellation
+            # Once a provider attempt starts, surface its failure without replaying it.
+            async for chunk in self._stream_agent(agent, run.input_content):
+                # Check for cancellation
+                if self.scheduler.is_cancelled(run.run_id):
+                    logger.debug(f"Run {run.run_id} cancelled during execution")
+                    self.scheduler.clear_cancel_token(run.run_id)
+                    return
+
+                # Check for pause
+                while run.state == RunState.PAUSED:
+                    await asyncio.sleep(0.1)
                     if self.scheduler.is_cancelled(run.run_id):
-                        logger.debug(f"Run {run.run_id} cancelled during execution")
-                        self.scheduler.clear_cancel_token(run.run_id)
                         return
-                    
-                    # Check for pause
-                    while run.state == RunState.PAUSED:
-                        await asyncio.sleep(0.1)
-                        if self.scheduler.is_cancelled(run.run_id):
-                            return
-                    
-                    output_chunks.append(chunk)
-                    
-                    # Buffer the chunk
-                    stream_chunk = StreamChunk(
-                        run_id=run.run_id,
-                        content=chunk,
-                        chunk_index=chunk_index,
-                    )
-                    await buffer.push(stream_chunk)
-                    chunk_index += 1
-                    
-                    # Emit output callback
-                    if self.on_output:
-                        try:
-                            await self.on_output(run.run_id, chunk)
-                        except Exception as e:
-                            logger.error(f"Error in output callback: {e}")
-                            
-            except Exception as stream_error:
-                if not callable(getattr(agent, "astream", None) or getattr(agent, "stream", None)):
-                    raise  # achat() has already asked the model; do not ask twice
-                # Fallback to non-streaming
-                logger.debug(f"Streaming failed, falling back to sync: {stream_error}")
-                result = agent.chat(run.input_content)
-                output_chunks = [result]
-                
+
+                output_chunks.append(chunk)
+
+                # Buffer the chunk
+                stream_chunk = StreamChunk(
+                    run_id=run.run_id,
+                    content=chunk,
+                    chunk_index=chunk_index,
+                )
+                await buffer.push(stream_chunk)
+                chunk_index += 1
+
+                # Emit output callback
                 if self.on_output:
                     try:
-                        await self.on_output(run.run_id, result)
+                        await self.on_output(run.run_id, chunk)
                     except Exception as e:
                         logger.error(f"Error in output callback: {e}")
-            
+
             if not output_chunks:
                 raise getattr(agent, "_last_error", None) or RuntimeError("The model gave no answer")
             
@@ -373,9 +358,10 @@ class WorkerPool:
         
         Yields chunks of output text.
         """
-        # Try to use agent's async streaming if available
-        if hasattr(agent, 'astream'):
-            async for chunk in agent.astream(input_content):
+        # Choose the available route before invoking the agent.
+        async_stream = getattr(agent, "astream", None)
+        if callable(async_stream):
+            async for chunk in async_stream(input_content):
                 yield chunk
         elif callable(getattr(agent, 'stream', None)):  # Agent.stream is a flag
             # Wrap sync stream in async
