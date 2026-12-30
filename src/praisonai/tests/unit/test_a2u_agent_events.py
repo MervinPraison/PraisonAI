@@ -1,6 +1,8 @@
 """The A2U stream carries the events of the agents that ``serve unified`` runs."""
 
 import asyncio
+import json
+import threading
 
 import pytest
 
@@ -138,3 +140,43 @@ def test_the_hooks_are_added_once(bus):
 
 def test_arguments_that_json_does_not_know_do_not_end_the_stream():
     assert "Path" in a2u_server.A2UEvent("agent.tool_call", {"arguments": {"x": type("Path", (), {})()}}).to_sse()
+
+
+def test_arguments_with_strange_keys_or_a_loop_do_not_end_the_stream():
+    loop = {"a": 1}
+    loop["self"] = loop
+    for arguments in ({(1, 2): "pair"}, loop):
+        text = a2u_server.A2UEvent("agent.tool_call", {"tool": "t", "arguments": arguments}).to_sse()
+        data = json.loads(text.split("data: ", 1)[1].split("\n", 1)[0])
+        assert data == {"tool": "t", "arguments": str(arguments)}
+
+
+def test_a_blocked_server_holds_a_limited_number_of_events(bus, monkeypatch):
+    monkeypatch.setattr(a2u_server, "_QUEUE_MAX", 5)
+
+    async def go():
+        scheduled = []
+        subscription = bus.subscribe().subscription_id
+        events = bus.get_events(subscription)
+        first = asyncio.create_task(events.__anext__())
+        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        schedule = loop.call_soon_threadsafe
+        monkeypatch.setattr(loop, "call_soon_threadsafe", lambda *args: (scheduled.append(1), schedule(*args)))
+
+        def flood():
+            for number in range(50):
+                bus.post(a2u_server.A2UEvent("n", {"number": number}))
+        thread = threading.Thread(target=flood)
+        thread.start()
+        thread.join()  # the loop is blocked while the events come
+        assert len(scheduled) == 5
+        got = [(await first).data["number"]] + [(await events.__anext__()).data["number"] for _ in range(4)]
+        assert got == [0, 1, 2, 3, 4]
+        flood_again = threading.Thread(target=bus.post, args=(a2u_server.A2UEvent("n", {"number": 99}),))
+        flood_again.start()
+        flood_again.join()
+        assert (await events.__anext__()).data["number"] == 99
+        await events.aclose()
+
+    asyncio.run(asyncio.wait_for(go(), timeout=20))

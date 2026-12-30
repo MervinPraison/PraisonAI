@@ -54,6 +54,21 @@ _QUEUE_MAX = _positive_int_env("PRAISONAI_A2U_QUEUE_MAX", 1000)
 _IDLE_SECONDS = 3600
 
 
+def _to_json(data: Dict[str, Any]) -> str:
+    """JSON of ``data``; a field that JSON cannot hold becomes its text."""
+    try:
+        return json.dumps(data, default=str)
+    except (TypeError, ValueError, RecursionError):  # such as a tuple as a key, or a loop
+        parts = []
+        for key, value in data.items():
+            try:
+                text = json.dumps(value, default=str)
+            except (TypeError, ValueError, RecursionError):
+                text = json.dumps(str(value))
+            parts.append(f"{json.dumps(str(key))}: {text}")
+        return "{" + ", ".join(parts) + "}"
+
+
 @dataclass
 class A2UEvent:
     """An event in the A2U stream."""
@@ -64,7 +79,7 @@ class A2UEvent:
     
     def to_sse(self) -> str:
         """Convert to SSE format."""
-        return f"event: {self.event_type}\ndata: {json.dumps(self.data, default=str)}\nid: {self.event_id}\n\n"
+        return f"event: {self.event_type}\ndata: {_to_json(self.data)}\nid: {self.event_id}\n\n"
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -117,6 +132,9 @@ class A2UEventBus:
         # instead of being dropped, then drain into the queue on first consume.
         # Bounded by _QUEUE_MAX so an idle subscription can't grow without limit.
         self._pending: Dict[str, Deque[A2UEvent]] = {}
+        # subscription_id -> events on their way to another loop. While that loop
+        # is busy they count towards _QUEUE_MAX as well.
+        self._in_flight: Dict[str, int] = {}
         self._streams: Dict[str, Set[str]] = {}  # stream_name -> subscription_ids
     
     def subscribe(
@@ -214,6 +232,7 @@ class A2UEventBus:
             self._streams.get(subscription.stream_name, set()).discard(subscription_id)
             self._queues.pop(subscription_id, None)  # May not exist due to lazy creation
             self._pending.pop(subscription_id, None)  # Discard any undrained buffer
+            self._in_flight.pop(subscription_id, None)
         
         logger.debug(f"Removed subscription {subscription_id}")
         return True
@@ -312,9 +331,18 @@ class A2UEventBus:
                     # A completion Future carries the real outcome back so the
                     # returned count reflects events actually enqueued, not merely
                     # scheduled — a deferred put can still hit QueueFull.
+                    if self._in_flight.get(sub_id, 0) + queue.qsize() >= _QUEUE_MAX:
+                        logger.warning(
+                            "A2U queue full for %s — dropping event %s",
+                            sub_id, event.event_type,
+                        )
+                        continue
                     done: "concurrent.futures.Future" = concurrent.futures.Future()
 
                     def _put(q=queue, e=event, sid=sub_id, fut=done):
+                        with self._lock:
+                            if sid in self._in_flight:
+                                self._in_flight[sid] -= 1
                         try:
                             q.put_nowait(e)
                             fut.set_result(True)
@@ -329,6 +357,7 @@ class A2UEventBus:
 
                     try:
                         owner_loop.call_soon_threadsafe(_put)
+                        self._in_flight[sub_id] = self._in_flight.get(sub_id, 0) + 1
                         deferred.append(done)
                     except RuntimeError:
                         # Owning loop is closed/stopped — consumer is gone.
