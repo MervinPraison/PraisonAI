@@ -69,8 +69,15 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         raise ValueError("No agents defined in YAML file")
     
     # Use first agent for scheduling (can be extended for multi-agent later)
+    from ..framework_adapters.base import _SAFETY_FIELDS
     if isinstance(agents, list):
         agent_config = agents[0]
+    elif all(isinstance(agent, dict) for agent in agents.values()) and not (
+        _SAFETY_FIELDS & agents.keys()  # one agent written flat, not an agent of that name
+    ):
+        # The form of ``praisonai run``: a mapping from names to agents
+        agent_name, agent = next(iter(agents.items()))
+        agent_config = {'name': agent_name, **agent}
     else:
         agent_config = agents
         for name, agent in agents.items():

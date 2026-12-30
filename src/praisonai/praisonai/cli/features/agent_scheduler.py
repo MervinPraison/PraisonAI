@@ -13,6 +13,31 @@ class AgentSchedulerHandler:
     """Handler for agent scheduler CLI commands."""
     
     @staticmethod
+    def _is_agents_file(task) -> bool:
+        """Whether a scheduler runs an agents YAML file, not a prompt."""
+        return bool(task) and task.lower().endswith(('.yaml', '.yml'))
+    
+    @staticmethod
+    def _effective_options(task, given) -> dict:
+        """The options in force: what the user gave, else the agents file, else the defaults.
+        
+        Building the scheduler here reports a mistake in the file or the interval at
+        once. In the background process it would only reach the log.
+        """
+        from praisonai.scheduler.shared import ScheduleTicker
+
+        timezone = None
+        options = {'interval': 'hourly', 'max_retries': 3, 'timeout': None, 'max_cost': None, 'deliver': ''}
+        if AgentSchedulerHandler._is_agents_file(task):
+            from praisonai.scheduler import AgentScheduler
+            in_file = AgentScheduler.from_yaml(task)._yaml_schedule_config
+            options.update({key: in_file[key] for key in options})
+            timezone = in_file.get('tz')
+        options.update({key: value for key, value in given.items() if value is not None})
+        ScheduleTicker(options['interval'], timezone=timezone)  # raises for a wrong one
+        return options
+    
+    @staticmethod
     def handle_daemon_command(subcommand: str, args, unknown_args=None) -> int:
         """
         Handle daemon management commands (start, list, stop, logs, restart).
@@ -110,11 +135,21 @@ class AgentSchedulerHandler:
                 return 1
         
         # Get options
-        interval = getattr(args, 'schedule_interval', None) or 'hourly'
-        max_retries = getattr(args, 'schedule_max_retries', None) or 3
-        timeout = getattr(args, 'timeout', None)
-        max_cost = getattr(args, 'max_cost', None)
-        deliver = getattr(args, 'schedule_deliver', None) or ''
+        given = {
+            'interval': getattr(args, 'schedule_interval', None) or None,
+            'max_retries': getattr(args, 'schedule_max_retries', None) or None,
+            'timeout': getattr(args, 'timeout', None),
+            'max_cost': getattr(args, 'max_cost', None),
+            'deliver': getattr(args, 'schedule_deliver', None) or None,
+        }
+        if AgentSchedulerHandler._is_agents_file(task):
+            import os
+            task = os.path.abspath(task)  # so that 'restart' works from any folder
+        try:
+            options = AgentSchedulerHandler._effective_options(task, given)
+        except Exception as e:
+            print(f"❌ Error: {e}")
+            return 1
         
         # Check if name already exists. Use is_process_alive with the recorded
         # start_time (not a PID-only probe) so a stale state whose PID was reused
@@ -133,21 +168,19 @@ class AgentSchedulerHandler:
             print(f"   Recipe: {recipe_name}")
         else:
             print(f"   Task: {task}")
-        print(f"   Interval: {interval}")
-        if timeout:
-            print(f"   Timeout: {timeout}s")
-        if max_cost:
-            print(f"   Budget: ${max_cost}")
+        print(f"   Interval: {options['interval']}")
+        if options['timeout']:
+            print(f"   Timeout: {options['timeout']}s")
+        if options['max_cost']:
+            print(f"   Budget: ${options['max_cost']}")
         
+        # An agents file keeps its own values, except where the user gave an option.
+        passed = given if AgentSchedulerHandler._is_agents_file(task) else options
         pid = daemon_manager.start_scheduler_daemon(
             name=name,
             task=task,
             recipe_name=recipe_name,
-            interval=interval,
-            max_cost=max_cost,
-            timeout=timeout,
-            max_retries=max_retries,
-            deliver=deliver
+            **passed
         )
         
         # Save state
@@ -156,11 +189,8 @@ class AgentSchedulerHandler:
             "pid": pid,
             "task": task,
             "recipe_name": recipe_name,
-            "interval": interval,
-            "timeout": timeout,
-            "max_cost": max_cost,
-            "max_retries": max_retries,
-            "deliver": deliver,
+            **options,
+            "passed": passed,  # for 'restart'
             "status": "running",
             "started_at": datetime.now().isoformat(),
             "executions": 0,
@@ -385,6 +415,16 @@ class AgentSchedulerHandler:
             print(f"❌ Error: Scheduler '{name}' not found")
             return 1
         
+        # A state file of an older version has no 'passed'.
+        passed = state.get('passed') or {
+            key: state.get(key) for key in ('interval', 'max_retries', 'timeout', 'max_cost', 'deliver')
+        }
+        try:
+            state.update(AgentSchedulerHandler._effective_options(state['task'], passed))
+        except Exception as e:
+            print(f"❌ Error: {e}")
+            return 1
+        
         print(f"🔄 Restarting scheduler '{name}'...")
         
         # Stop if running
@@ -399,11 +439,7 @@ class AgentSchedulerHandler:
             name=name,
             task=state['task'],
             recipe_name=state.get('recipe_name'),
-            interval=state['interval'],
-            max_cost=state.get('max_cost'),
-            timeout=state.get('timeout'),
-            max_retries=state.get('max_retries', 3),
-            deliver=state.get('deliver', '')
+            **passed
         )
         
         state['pid'] = new_pid
@@ -516,6 +552,10 @@ class AgentSchedulerHandler:
             print(f"❌ Error: Scheduler '{name}' not found")
             return 1
         
+        if AgentSchedulerHandler._is_agents_file(state.get('task')):
+            print(f"❌ Error: Scheduler '{name}' already runs from a file: {state['task']}")
+            return 1
+        
         # Create YAML config from state
         yaml_config = {
             'framework': 'praisonai',
@@ -548,7 +588,7 @@ class AgentSchedulerHandler:
             
             print(f"✅ Configuration saved to: {output_file}")
             print(f"\nRun with:")
-            print(f"  praisonai schedule {output_file}")
+            print(f"  praisonai schedule start {output_file}")
             return 0
         except Exception as e:
             print(f"❌ Error saving configuration: {e}")
@@ -559,9 +599,9 @@ class AgentSchedulerHandler:
         """
         Handle the schedule command for running agents periodically.
         
-        Supports two modes:
-        1. YAML mode: praisonai schedule agents.yaml
-        2. Prompt mode: praisonai schedule "Your task here" --interval hourly
+        The background process of 'schedule start' runs this, and so does
+        'schedule start agents.yaml --no-daemon'. The first argument is an
+        agents YAML file, a recipe name or a prompt.
         
         Args:
             args: Parsed command-line arguments
@@ -581,11 +621,14 @@ class AgentSchedulerHandler:
         
         # Check if first arg is a YAML file or a prompt
         first_arg = unknown_args[0] if unknown_args else None
-        is_yaml_mode = first_arg and (first_arg.endswith('.yaml') or first_arg.endswith('.yml'))
+        is_yaml_mode = AgentSchedulerHandler._is_agents_file(first_arg)
         
         # Get overrides from CLI
-        interval_override = getattr(args, 'schedule_interval', None) or 'hourly'
-        max_retries_override = getattr(args, 'schedule_max_retries', None) or 3
+        interval_override = getattr(args, 'schedule_interval', None) or None
+        max_retries_override = getattr(args, 'schedule_max_retries', None) or None
+        if not is_yaml_mode:  # a file has its own values
+            interval_override = interval_override or 'hourly'
+            max_retries_override = max_retries_override or 3
         timeout_override = getattr(args, 'timeout', None)
         max_cost_override = getattr(args, 'max_cost', None)
         deliver_override = getattr(args, 'schedule_deliver', None) or ''
@@ -641,9 +684,9 @@ class AgentSchedulerHandler:
                 if not first_arg:
                     print("❌ Error: Please provide either a YAML file, recipe name, or a task prompt")
                     print("\nExamples:")
-                    print("  praisonai schedule agents.yaml")
-                    print("  praisonai schedule my-recipe --interval hourly")
-                    print('  praisonai schedule "Check news every hour" --interval hourly')
+                    print("  praisonai schedule start agents.yaml")
+                    print("  praisonai schedule start news --recipe my-recipe --interval hourly")
+                    print('  praisonai schedule start news "Check the news" --interval hourly')
                     return 1
                 
                 task = first_arg
