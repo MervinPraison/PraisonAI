@@ -7,7 +7,7 @@ from praisonaiagents import Agent
 # Initialize Agent with Google Vertex AI
 agent = Agent(
     instructions="You are a helpful assistant",
-    model="vertex_ai/gemini-1.5-pro",
+    model="vertex_ai/gemini-3.8-flash",
 )
 
 # Example conversation

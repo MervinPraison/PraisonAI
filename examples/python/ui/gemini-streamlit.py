@@ -8,7 +8,7 @@ st.title("Gemini 2.0 Thinking AI Agent")
 @st.cache_resource
 def get_agent():
     llm_config = {
-        "model": "gemini/gemini-2.0-flash-thinking-exp-01-21",
+        "model": "gemini/gemini-3.8-flash",
         "response_format": {"type": "text"}
     }
     

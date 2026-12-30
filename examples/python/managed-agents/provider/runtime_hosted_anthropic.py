@@ -25,7 +25,7 @@ from praisonai.integrations import HostedAgent, HostedAgentConfig
 hosted = HostedAgent(
     provider="anthropic",
     config=HostedAgentConfig(
-        model="claude-3-5-sonnet-latest",
+        model="claude-sonnet-5-5",
         system="You are a helpful coding assistant. Be concise.",
         name="AnthropicHostedAgent",
         tools=[{"type": "agent_toolset_20260401"}],
