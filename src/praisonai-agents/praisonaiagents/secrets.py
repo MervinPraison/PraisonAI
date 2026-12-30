@@ -355,6 +355,8 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"\bAIza[0-9A-Za-z_-]{35}\b",
     # Slack token
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
+    # Tavily, xAI, Groq and Hugging Face keys
+    r"\b(?:tvly-|xai-|gsk_|hf_)[A-Za-z0-9-]{20,}\b",
     # Bearer token in an Authorization-style value
     r"\bBearer\s+[A-Za-z0-9._-]{16,}\b",
     # JSON Web Token: three (signed) or five (encrypted) base64url parts
@@ -369,7 +371,7 @@ _CREDENTIAL_SHAPE_PATTERNS = (
 # How each of the patterns above starts. Text without any of these is not searched
 # for them, so a new pattern needs its start here as well.
 _CREDENTIAL_START_PATTERN = (
-    r"s(?<=\bs)k-|A(?:KIA|Iza)|g(?:h[pousr]_|ithub_pat_)|xox[baprs]-|Bearer\s|eyJ|-----BEGIN "
+    r"s(?<=\bs)k-|A(?:KIA|Iza)|g(?:h[pousr]_|ithub_pat_)|xox[baprs]-|t(?<=\bt)vly-|xai-|(?:gsk|hf)_|Bearer\s|eyJ|-----BEGIN "
 )
 
 _credential_shape_re = None

@@ -11,7 +11,8 @@ from praisonai_code.cli.features.profiler.core import (
 )
 
 X = "a1B2" * 8
-KEYS = [f"sk-{X}", f"sk-proj-{X}", f"sk-svcacct-{X}", f"sk-ant-{X}", f"gho_{X}", f"xoxb-{X}", f"tvly-{X}", f"Bearer {X}"]
+KEYS = [f"sk-{X}", f"sk-proj-{X}", f"sk-svcacct-{X}", f"sk-ant-{X}", f"gho_{X}", f"xoxb-{X}", f"tvly-{X}", f"Bearer {X}", f"AIza{X}a1B",
+        f"xai-{X}", f"gsk_{X}", f"hf_{X}"]
 
 
 @pytest.mark.parametrize("key", KEYS)

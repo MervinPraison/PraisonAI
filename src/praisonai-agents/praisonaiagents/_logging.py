@@ -306,7 +306,7 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
 
 # What the patterns of ``redact_outbound`` need, in lower case. Most messages have none of it.
 _NAME_WORDS = ("pass", "pwd", "secret", "token", "author", "key")
-_SHAPE_WORDS = ("://", "sk-", "akia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+_SHAPE_WORDS = ("://", "sk-", "akia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "tvly-", "xai-", "gsk_", "hf_",
                 "aiza", "xox", "bearer", "eyj", "private key")
 
 
