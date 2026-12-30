@@ -783,7 +783,7 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
                 self._channel = channel
 
     def _emit_request(self, request_id: str, request: ApprovalRequest) -> None:
-        from praisonai_code.cli.output.console import StreamEvent
+        from praisonai_code.cli.output.console import StreamEvent, get_output_controller
         from praisonai_code.cli.output.event_bridge import SCHEMA_VERSION
 
         preview = self._render_preview(request)
@@ -796,7 +796,8 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
             "pattern": self._allow_pattern(request),
             "preview": preview.strip() if preview else None,
         })
-        out = self._events or sys.stdout
+        # stdout is redirected during an NDJSON run; the client reads the real one.
+        out = self._events or get_output_controller().event_stream or sys.stdout
         out.write(event.to_json() + "\n")
         out.flush()
 

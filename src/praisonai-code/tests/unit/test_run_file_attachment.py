@@ -243,7 +243,7 @@ def test_file_is_refused_outside_a_direct_prompt(env, monkeypatch, tmp_path, arg
 
 
 @pytest.mark.parametrize("extra", [[], ["--no-save"], ["--file", "notes.txt"]])
-@pytest.mark.parametrize("mode", ["jsno", "jsonl", "editor", ""])
+@pytest.mark.parametrize("mode", ["jsno", "editor", ""])
 def test_an_unknown_output_mode_is_refused_with_a_file(env, mode, extra):
     result = _invoke("Summarise", "--file", "notes.txt", "--output", mode, *extra)
 
@@ -252,7 +252,7 @@ def test_an_unknown_output_mode_is_refused_with_a_file(env, mode, extra):
 
 
 @pytest.mark.parametrize(
-    "mode", ["actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"]
+    "mode", ["actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"]
 )
 def test_every_known_output_mode_runs_with_a_file(env, mode):
     result = _invoke("Summarise", "--file", "notes.txt", "--output", mode)

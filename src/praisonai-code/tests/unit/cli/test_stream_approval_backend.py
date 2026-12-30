@@ -143,3 +143,21 @@ def test_independent_backends_share_the_stdin_reader(make_backend, monkeypatch):
     assert first._channel is second._channel
     assert allowed.approved
     assert not denied.approved and denied.feedback == "separate backend"
+
+
+def test_the_request_reaches_the_real_stdout_of_an_ndjson_run(make_backend, monkeypatch):
+    """Such a run redirects sys.stdout; the client would wait for ever."""
+    import io
+
+    from praisonai_code.cli.output.console import get_output_controller
+
+    sup = _Supervisor({"bash": {"decision": "allow-once"}})
+    redirected = io.StringIO()
+    monkeypatch.setattr(get_output_controller(), "event_stream", sup)
+    monkeypatch.setattr("sys.stdout", redirected)
+
+    decision = asyncio.run(make_backend(sup, None).request_approval(_req("bash", command="ls")))
+
+    assert decision.approved
+    assert [event["event"] for event in sup.events] == ["approval.request"]
+    assert redirected.getvalue() == ""
