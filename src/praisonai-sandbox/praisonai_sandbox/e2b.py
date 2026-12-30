@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Union
@@ -50,6 +51,7 @@ class E2BSandbox:
         """
         self.config = config or SandboxConfig.e2b()
         self._sandbox = None
+        self._contexts: Dict[str, Any] = {}
         self._is_running = False
         
     @property
@@ -90,7 +92,7 @@ class E2BSandbox:
             raise ValueError("E2B_API_KEY environment variable not set")
         
         # Create E2B sandbox (this starts a cloud VM)
-        self._sandbox = Sandbox(api_key=api_key)
+        self._sandbox = await asyncio.to_thread(Sandbox.create, api_key=api_key)
         self._is_running = True
         logger.info("E2B sandbox initialized")
     
@@ -105,6 +107,7 @@ class E2BSandbox:
             except Exception as e:
                 logger.warning(f"Failed to kill E2B sandbox: {e}")
             self._sandbox = None
+            self._contexts = {}
         
         self._is_running = False
         logger.info("E2B sandbox stopped")
@@ -126,13 +129,11 @@ class E2BSandbox:
         started_at = time.time()
         
         try:
-            if language == "python":
-                result = await self._execute_python_code(code, limits, env)
-            elif language == "bash":
+            if language == "bash":
                 result = await self._execute_bash_command(code, limits, env, working_dir)
             else:
                 # Default to Python for other languages
-                result = await self._execute_python_code(code, limits, env)
+                result = await self._execute_python_code(code, limits, env, working_dir)
             
             result.execution_id = execution_id
             result.started_at = started_at
@@ -151,34 +152,64 @@ class E2BSandbox:
                 completed_at=time.time(),
             )
     
+    async def _keep_alive(self, limits: ResourceLimits) -> None:
+        """Start the lifetime of the VM again, long enough for one command.
+
+        E2B switches a VM off 300 s after its start, also while it is in use,
+        unless the lifetime is set again.
+        """
+        try:
+            await asyncio.to_thread(
+                self._sandbox.set_timeout, max(300, limits.timeout_seconds + 60)
+            )
+        except Exception as e:
+            logger.warning(f"Could not extend the lifetime of the E2B sandbox: {e}")
+    
     async def _execute_python_code(
         self,
         code: str,
         limits: ResourceLimits,
         env: Optional[Dict[str, str]],
+        working_dir: Optional[str] = None,
     ) -> SandboxResult:
         """Execute Python code using E2B code interpreter."""
+        await self._keep_alive(limits)
         try:
+            context = None
+            if working_dir:
+                # The code interpreter takes the directory from its context.
+                # One context for each directory, so that variables survive
+                # between calls as they do in the default context.
+                context = self._contexts.get(working_dir)
+                if context is None:
+                    context = await asyncio.to_thread(
+                        self._sandbox.create_code_context, cwd=working_dir
+                    )
+                    self._contexts[working_dir] = context
+
             # Run in executor to avoid blocking the event loop
             execution = await asyncio.to_thread(
-                self._sandbox.run_code, code, timeout=limits.timeout_seconds
+                self._sandbox.run_code,
+                code,
+                context=context,
+                envs=env,
+                timeout=limits.timeout_seconds,
             )
             
-            # Extract results from E2B execution
-            stdout_parts = []
-            stderr_parts = []
-            
-            for result in execution.results:
-                if hasattr(result, 'text') and result.text:
-                    stdout_parts.append(str(result.text))
-                elif hasattr(result, 'logs'):
-                    # Handle different result types from E2B
-                    for log in result.logs:
-                        if hasattr(log, 'line'):
-                            stdout_parts.append(str(log.line))
+            # Printed text comes in chunks that keep their own line ends. The
+            # value of the last expression comes separately, in results.
+            stdout = "".join(execution.logs.stdout)
+            stderr = "".join(execution.logs.stderr)
+            values = [str(r.text) for r in execution.results if r.text]
+            if values:
+                if stdout and not stdout.endswith("\n"):
+                    stdout += "\n"
+                stdout += "\n".join(values)
             
             if execution.error:
-                stderr_parts.append(execution.error.traceback if execution.error.traceback else str(execution.error))
+                if stderr and not stderr.endswith("\n"):
+                    stderr += "\n"
+                stderr += execution.error.traceback or str(execution.error)
                 exit_code = 1
                 status = SandboxStatus.FAILED
             else:
@@ -188,8 +219,8 @@ class E2BSandbox:
             return SandboxResult(
                 status=status,
                 exit_code=exit_code,
-                stdout="\n".join(stdout_parts) if stdout_parts else "",
-                stderr="\n".join(stderr_parts) if stderr_parts else "",
+                stdout=stdout,
+                stderr=stderr,
             )
             
         except Exception as e:
@@ -212,25 +243,16 @@ class E2BSandbox:
         working_dir: Optional[str],
     ) -> SandboxResult:
         """Execute bash command using E2B terminal."""
+        await self._keep_alive(limits)
         try:
-            # Set environment variables
-            if env:
-                import shlex
-                for key, value in env.items():
-                    await asyncio.to_thread(
-                        self._sandbox.commands.run, f"export {shlex.quote(key)}={shlex.quote(value)}", timeout=5
-                    )
-            
-            # Change directory if needed
-            if working_dir:
-                import shlex
-                await asyncio.to_thread(
-                    self._sandbox.commands.run, f"cd {shlex.quote(working_dir)}", timeout=5
-                )
-            
-            # Execute the command
+            # Every run() is a new shell, so the environment and the directory
+            # have to travel with the command itself.
             result = await asyncio.to_thread(
-                self._sandbox.commands.run, command, timeout=limits.timeout_seconds
+                self._sandbox.commands.run,
+                command,
+                envs=env,
+                cwd=working_dir,
+                timeout=limits.timeout_seconds,
             )
             
             return SandboxResult(
@@ -241,6 +263,17 @@ class E2BSandbox:
             )
             
         except Exception as e:
+            # E2B raises for every command that ends with an error code. The
+            # exception carries the result. Check this before the text: what
+            # the command printed may contain the word "timeout".
+            exit_code = getattr(e, "exit_code", None)
+            if isinstance(exit_code, int):
+                return SandboxResult(
+                    status=SandboxStatus.FAILED,
+                    exit_code=exit_code,
+                    stdout=getattr(e, "stdout", None) or "",
+                    stderr=getattr(e, "stderr", None) or "",
+                )
             if "timeout" in str(e).lower():
                 return SandboxResult(
                     status=SandboxStatus.TIMEOUT,
@@ -261,17 +294,25 @@ class E2BSandbox:
     ) -> SandboxResult:
         """Execute a file in the sandbox."""
         try:
-            # Read file content and execute
-            with open(file_path, "r") as f:
+            with open(file_path, "r", encoding="utf-8") as f:
                 code = f.read()
             
-            if file_path.endswith(".py"):
-                return await self.execute(code, language="python", limits=limits, env=env)
-            elif file_path.endswith((".sh", ".bash")):
-                return await self.execute(code, language="bash", limits=limits, env=env)
-            else:
-                # Try to execute as Python
-                return await self.execute(code, language="python", limits=limits, env=env)
+            # Everything that is not a shell file is run as Python
+            language = "bash" if file_path.endswith((".sh", ".bash")) else "python"
+            if not args:
+                return await self.execute(code, language=language, limits=limits, env=env)
+            
+            # Arguments need a real file in the sandbox
+            remote_path = f"/tmp/{uuid.uuid4().hex}_{os.path.basename(file_path)}"
+            if not await self.write_file(remote_path, code):
+                return SandboxResult(
+                    status=SandboxStatus.FAILED,
+                    error=f"Could not upload {file_path} to sandbox",
+                )
+            interpreter = "bash" if language == "bash" else "python3"
+            return await self.run_command(
+                [interpreter, remote_path, *args], limits=limits, env=env
+            )
                 
         except FileNotFoundError:
             return SandboxResult(
@@ -296,7 +337,6 @@ class E2BSandbox:
             await self.start()
         
         if isinstance(command, list):
-            import shlex
             command = shlex.join(command)
         
         return await self._execute_bash_command(command, limits or self.config.resource_limits, env, working_dir)
@@ -311,9 +351,6 @@ class E2BSandbox:
             await self.start()
         
         try:
-            if isinstance(content, bytes):
-                content = content.decode("utf-8")
-            
             await asyncio.to_thread(self._sandbox.files.write, path, content)
             return True
         except Exception as e:
@@ -329,8 +366,13 @@ class E2BSandbox:
             await self.start()
         
         try:
-            content = await asyncio.to_thread(self._sandbox.files.read, path)
-            return content
+            data = bytes(
+                await asyncio.to_thread(self._sandbox.files.read, path, format="bytes")
+            )
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                return data
         except Exception as e:
             logger.warning(f"Failed to read file {path}: {e}")
             return None
@@ -344,12 +386,10 @@ class E2BSandbox:
             await self.start()
         
         try:
-            # Use ls command to list files
-            result = await self.run_command(f"find {path} -type f")
-            if result.success:
-                files = [f.strip() for f in result.stdout.split("\n") if f.strip()]
-                return files
-            return []
+            # find ends with code 1 when it may not read one of the folders, but
+            # still prints the rest, so the exit code is not checked.
+            result = await self.run_command(["find", path, "-type", "f"])
+            return [f for f in result.stdout.splitlines() if f.strip()]
         except Exception:
             return []
     
