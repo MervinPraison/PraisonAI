@@ -924,3 +924,31 @@ def test_named_agent_run_prints_only_events_on_stdout(ndjson_run, monkeypatch, m
     assert frames[1]["data"]["target"] == "hi"
     assert "agent.message" in events
     assert "run.result" in events
+
+
+@pytest.mark.parametrize(
+    "options, output_format",
+    [
+        ({}, None),  # the wrapper's own display shows the answer
+        ({"output_mode": "silent"}, "silent"),
+        ({"output_mode": "plain", "verbose": True}, "silent"),
+    ],
+)
+def test_wrapper_run_passes_the_output_mode_on(monkeypatch, options, output_format):
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
+    )
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)
+    monkeypatch.setattr(run_cmd, "get_output_controller", _RecordingOutput)
+    captured = {}
+    _install_fake_praisonai(monkeypatch)
+    fake = sys.modules["praisonai_code.cli.main"].PraisonAI
+    monkeypatch.setattr(
+        fake, "handle_direct_prompt",
+        lambda self, prompt: captured.setdefault("args", self.args) and "wrapper answer",
+    )
+
+    run_cmd._run_prompt("hi", no_save=True, **options)
+
+    assert captured["args"].output_format == output_format
+    assert not (output_format and captured["args"].verbose)

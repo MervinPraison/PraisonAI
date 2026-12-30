@@ -7,10 +7,11 @@ import copy
 import json
 import os
 import subprocess
-from typing import AsyncIterator, List, Optional
+from typing import AsyncIterator, List, Optional, Tuple
 
 from ._errors import called_process_error_message
 from ._process import communicate
+from ._sessions import ToolSessions, json_objects, reported_error
 
 try:
     from praisonaiagents import (
@@ -44,6 +45,7 @@ class CodexBackend:
 
     def __init__(self, config: Optional[CliBackendConfig] = None):
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        self._sessions = ToolSessions()
 
     async def execute(
         self,
@@ -64,7 +66,7 @@ class CodexBackend:
         try:
             content = await self._execute_subprocess(cmd)
             return CliBackendResult(
-                content=content.strip(),
+                content=self._sessions.remember(session, self._read_reply(content)),
                 session_id=session.session_id if session else None,
                 metadata={"command": cmd},
             )
@@ -97,17 +99,16 @@ class CodexBackend:
         system_prompt: Optional[str] = None,
         **kwargs,
     ) -> List[str]:
-        # ``resume`` is a subcommand of ``exec`` and must come immediately
-        # after it, before exec's own flags (``codex exec resume <id> ...``).
-        if session and session.session_id and getattr(session, "is_resume", False):
-            args = list(self.config.args)
-            insert_at = args.index("exec") + 1 if "exec" in args else 0
-            args[insert_at:insert_at] = ["resume", session.session_id]
-            cmd = [self.config.command, *args]
-        else:
-            cmd = [self.config.command, *self.config.args]
-
+        cmd = [self.config.command, *self.config.args]
+        if "--json" not in cmd:
+            cmd.append("--json")  # the only output that names the thread
         cmd.extend(["-C", kwargs.get("cwd") or os.getcwd()])
+
+        # ``resume`` is a subcommand of ``exec``. Codex wants exec's own flags,
+        # such as ``-C`` and ``--sandbox``, before it.
+        thread_id = self._sessions.to_resume(session)
+        if thread_id:
+            cmd.extend(["resume", thread_id])
 
         model = kwargs.get("model")
         if model:
@@ -123,9 +124,25 @@ class CodexBackend:
                 cmd.extend(["--image", image_path])
 
         if self.config.input == "arg":
-            cmd.append(prompt)
+            # ``--image`` takes every word that follows; ``--`` ends its list.
+            cmd.extend(["--", prompt])
 
         return cmd
+
+    @staticmethod
+    def _read_reply(output: str) -> Tuple[str, Optional[str]]:
+        """The last agent message and the thread id of a ``--json`` run."""
+        events = json_objects(output)
+        if not any("type" in event for event in events):
+            return output, None  # not the event stream: plain text
+        answer, thread_id = "", None
+        for event in events:
+            item = event.get("item") or {}
+            if event.get("type") == "thread.started":
+                thread_id = event.get("thread_id")
+            elif event.get("type") == "item.completed" and item.get("type") == "agent_message":
+                answer = item.get("text") or ""
+        return answer, thread_id
 
     async def _execute_subprocess(self, cmd: List[str]) -> str:
         process = await asyncio.create_subprocess_exec(
@@ -141,7 +158,8 @@ class CodexBackend:
             raise TimeoutError(f"Codex CLI timed out after {self.config.timeout_ms}ms") from exc
 
         if process.returncode != 0:
-            error_msg = stderr.decode() if stderr else f"Exit code {process.returncode}"
+            error_msg = reported_error(stdout.decode()) or (
+                stderr.decode() if stderr else f"Exit code {process.returncode}")
             raise subprocess.CalledProcessError(process.returncode, cmd, stderr=error_msg)
 
         return stdout.decode()

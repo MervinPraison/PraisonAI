@@ -12786,19 +12786,20 @@ class WebSocketGateway:
         limit = getattr(capabilities, "max_message_length", 0)
         unit = getattr(capabilities, "length_unit", "codepoints")
 
+        def _label(text: str) -> str:
+            labelled = text if text.startswith(RECOVERED_NOTE) else RECOVERED_NOTE + text
+            if (
+                not isinstance(limit, int)
+                or limit <= 0
+                or _calculate_length(labelled, unit) <= limit
+            ):
+                return labelled
+            return text
+
         async def _send(entry: Any) -> Any:
-            text = entry.reply_text
-            if not text.startswith(RECOVERED_NOTE):
-                labelled = RECOVERED_NOTE + text
-                if (
-                    not isinstance(limit, int)
-                    or limit <= 0
-                    or _calculate_length(labelled, unit) <= limit
-                ):
-                    text = labelled
             sent = await send_message(
                 entry.channel_id,
-                text,
+                entry.reply_text,
                 reply_to=entry.reply_to or None,
                 thread_id=entry.thread_id or None,
             )
@@ -12809,7 +12810,7 @@ class WebSocketGateway:
             return sent
 
         try:
-            redelivered = await dlq.redeliver(_send)
+            redelivered = await dlq.redeliver(_send, prepare=_label)
         except Exception as exc:  # pragma: no cover — recovery is best-effort
             logger.debug("Outbound crash-replay skipped: %s", exc)
             return

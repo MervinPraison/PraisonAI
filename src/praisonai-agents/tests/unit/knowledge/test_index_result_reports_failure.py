@@ -149,6 +149,16 @@ def test_success_is_false_on_a_partial_chunk_failure():
         assert result.success is False
 
 
+@pytest.mark.parametrize("options", [{}, {"force": True}, {"incremental": False}])
+def test_a_missing_path_is_an_error_and_creates_nothing(tmp_path, options):
+    missing = tmp_path / "missing.md"
+    result = Knowledge.__new__(Knowledge).index(str(missing), **options)
+    assert result.success is False
+    assert result.errors == [f"{missing}: no such file or directory"]
+    assert result.total_files == 0
+    assert list(tmp_path.iterdir()) == []
+
+
 def _add_page(monkeypatch, stored):
     """``add()`` of a page with two chunks, whose store calls answer ``stored``."""
     from types import SimpleNamespace

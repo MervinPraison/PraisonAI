@@ -379,7 +379,7 @@ def create_agent_centric_tools(
             
             prompt = f"run command: {safe_cmd}"
             
-            result = await orchestrator.create_plan(prompt)
+            result = await orchestrator.create_plan(prompt, command=safe_cmd)
             if not result.success:
                 return json.dumps({
                     "success": False,

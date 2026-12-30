@@ -9,6 +9,7 @@ Tests the user-friendly editor-style output mode with:
 - Thread safety
 """
 
+import io
 import pytest
 import threading
 from unittest.mock import MagicMock, patch
@@ -66,6 +67,30 @@ class TestEditorOutputBasic:
         time.sleep(0.1)
         elapsed = editor.elapsed_time()
         assert elapsed >= 0.1
+
+
+class TestAnswerText:
+    """The answer of a model is shown as it is, not read as Rich markup."""
+
+    @pytest.mark.parametrize("method", ["output", "narrative"])
+    @pytest.mark.parametrize("terminal", [True, False])
+    def test_square_brackets_stay(self, method, terminal):
+        from rich.console import Console
+        from praisonaiagents.output.editor import EditorOutput
+
+        stream = io.StringIO()
+        console = Console(file=stream, width=80, force_terminal=terminal, color_system=None)
+        getattr(EditorOutput(console=console), method)("Use list[int], a[i] and [/b].")
+        assert "Use list[int], a[i] and [/b]." in stream.getvalue()
+
+    @pytest.mark.parametrize("method", ["output", "narrative"])
+    def test_long_lines_are_not_broken_in_a_pipe(self, method):
+        from rich.console import Console
+        from praisonaiagents.output.editor import EditorOutput
+
+        stream, line = io.StringIO(), "word " * 40 + "end"
+        getattr(EditorOutput(console=Console(file=stream, width=80)), method)(line)
+        assert line in stream.getvalue()
 
 
 class TestToolCall:

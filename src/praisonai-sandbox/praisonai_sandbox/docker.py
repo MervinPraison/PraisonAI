@@ -55,6 +55,28 @@ def _sandbox_relative(path: str) -> str:
         return "/" + path[len(prefix):]
     return path
 
+async def _kill_container(container_name: str, proc) -> None:
+    """Kill the container, not just the client.
+
+    Ending the docker CLI leaves the container that it started running, and
+    nothing would stop it any more.
+    """
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "docker", "kill", container_name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await killer.wait()
+    except Exception:  # best effort: the container may already be gone
+        logger.warning("Could not kill container %s", container_name)
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    await proc.wait()
+
+
 class DockerSandbox:
     """Docker-based sandbox for safe code execution.
     
@@ -349,20 +371,7 @@ class DockerSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the container, not just the client. proc.kill() ends the
-                # docker CLI while the container it started keeps running,
-                # unnamed and unreachable.
-                try:
-                    killer = await asyncio.create_subprocess_exec(
-                        "docker", "kill", container_name,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await killer.wait()
-                except Exception:  # pragma: no cover - best effort teardown
-                    logger.warning("Could not kill container %s", container_name)
-                proc.kill()
-                await proc.wait()
+                await _kill_container(container_name, proc)
 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -372,6 +381,9 @@ class DockerSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_container(container_name, proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -489,9 +501,8 @@ class DockerSandbox:
         
         docker_cmd.extend(self._network_args(limits))
         
-        if env:
-            for key, value in env.items():
-                docker_cmd.extend(["-e", f"{key}={value}"])
+        for key, value in {**self.config.env, **(env or {})}.items():
+            docker_cmd.extend(["-e", f"{key}={value}"])
         
         if working_dir and working_dir != SANDBOX_ROOT:
             docker_cmd.extend(["-w", working_dir])
@@ -529,20 +540,8 @@ class DockerSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the container, not just the client
-                try:
-                    kill_proc = await asyncio.create_subprocess_exec(
-                        "docker", "kill", container_name,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL
-                    )
-                    await kill_proc.wait()
-                except Exception:
-                    pass  # Container may already be gone
-                
-                proc.kill()
-                await proc.wait()
-                
+                await _kill_container(container_name, proc)
+
                 return SandboxResult(
                     execution_id=execution_id,
                     status=SandboxStatus.TIMEOUT,
@@ -551,6 +550,9 @@ class DockerSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_container(container_name, proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -688,9 +690,8 @@ class DockerSandbox:
         
         docker_cmd.extend(self._network_args(limits))
         
-        if env:
-            for key, value in env.items():
-                docker_cmd.extend(["-e", f"{key}={value}"])
+        for key, value in {**self.config.env, **(env or {})}.items():
+            docker_cmd.extend(["-e", f"{key}={value}"])
         
         docker_cmd.extend(["-w", working_dir or SANDBOX_ROOT])
         

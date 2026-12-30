@@ -394,6 +394,43 @@ def _request_stop_reason(method):
     return sync_call
 
 
+class _ChatStreamEvents:
+    """The stream events of one Chat Completions reply, as the plain OpenAI client sends them."""
+
+    def __init__(self, callback, model):
+        """``callback`` is None when nobody listens; every method is a no-op then."""
+        self._callback, self._model = callback, model
+        self.answer_sent = False
+
+    def _send(self, kind, **fields):
+        if self._callback is not None:
+            from ..streaming.events import StreamEvent, StreamEventType
+            self._callback(StreamEvent(type=StreamEventType[kind], timestamp=time.perf_counter(), **fields))
+
+    def start(self):
+        self._send("REQUEST_START", metadata={"model": self._model, "provider": "litellm"})
+
+    def delta(self, delta):
+        """Send what one chunk brought: reasoning, answer text and pieces of tool calls."""
+        if self._callback is None:
+            return
+        reasoning = getattr(delta, "reasoning_content", None)
+        if reasoning:
+            self._send("DELTA_TEXT", content=reasoning, is_reasoning=True)
+        if delta.content:
+            self._send("DELTA_TEXT" if self.answer_sent else "FIRST_TOKEN", content=delta.content)
+            self.answer_sent = True
+        for call in getattr(delta, "tool_calls", None) or ():
+            self._send("DELTA_TOOL_CALL", tool_call={
+                "index": call.index, "id": call.id,
+                "name": call.function.name, "arguments": call.function.arguments})
+
+    def end(self):
+        if self.answer_sent:
+            self._send("LAST_TOKEN")
+        self._send("STREAM_END")
+
+
 def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     """Return whether a raw Ollama callback result is safe to chain.
 
@@ -7304,8 +7341,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if use_streaming:
                         # Streaming approach (with or without tools)
                         tool_calls = []
-                        
-                        if verbose:
+                        events = _ChatStreamEvents(
+                            kwargs.get("stream_callback") if kwargs.get("emit_events") else None, self.model)
+                        events.start()
+                        try:
                             async for chunk in await self._acompletion_with_retry(
                                 **self._build_completion_params(
                                     messages=messages,
@@ -7323,35 +7362,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     response_text, tool_calls = self._process_stream_delta(
                                         delta, response_text, tool_calls, formatted_tools
                                     )
-                                    if delta.content:
-                                        print("\033[K", end="\r")  
+                                    events.delta(delta)
+                                    if verbose and delta.content:
+                                        print("\033[K", end="\r")
                                         print(f"Generating... {time.time() - start_time:.1f}s", end="\r")
+                            events.end()
+                        except (BudgetExceededError, InterruptedError):
+                            raise
+                        except Exception as streaming_error:
+                            # As get_response(): ask once more without streaming when a chunk
+                            # cannot be read. Not after a listener got text, it would come twice.
+                            if events.answer_sent or not self._is_streaming_error_recoverable(streaming_error):
+                                raise
+                            logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
+                            use_streaming = False
 
-                        else:
-                            # Non-verbose streaming
-                            async for chunk in await self._acompletion_with_retry(
-                                **self._build_completion_params(
-                                    messages=messages,
-                                    temperature=temperature,
-                                    stream=True,
-                                    tools=formatted_tools,
-                                    output_json=output_json,
-                                    output_pydantic=output_pydantic,
-                                    **kwargs
-                                )
-                            ):
-                                self._record_stream_finish(chunk)
-                                if chunk and chunk.choices and chunk.choices[0].delta:
-                                    delta = chunk.choices[0].delta
-                                    response_text, tool_calls = self._process_stream_delta(
-                                        delta, response_text, tool_calls, formatted_tools
-                                    )
-                        
+                    if use_streaming:
                         reasoning = _reasoning_key(self.model, None, tool_calls)
                         # A continuation seam keeps even a part that is only spaces.
                         if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
                             response_text = _unless_blank(response_text)
-                        
+
                         # We already have tool_calls from streaming if supported
                         # No need for a second API call!
                     else:

@@ -672,10 +672,11 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
         else:
             agent_config["tools"] = []  # Explicitly set empty tools
         
-        # Add llm if specified
-        if hasattr(self, 'args') and self.args.llm:
+        # Add llm if specified. A limit that the user typed needs a model to go with.
+        max_tokens_typed = hasattr(self, 'args') and getattr(self.args, '_max_tokens_explicit', False)
+        if hasattr(self, 'args') and (self.args.llm or max_tokens_typed):
             # Build LLM config dict
-            llm_config = {"model": self.args.llm}
+            llm_config = {"model": self.args.llm or PraisonAgent._get_default_model()}
             
             # Add max_tokens if specified
             max_tokens = getattr(self.args, 'max_tokens', 16000)
@@ -949,6 +950,10 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                 provider = getattr(self.args, 'router_provider', None)
                 selected_model = router.select_model(prompt, provider)
                 agent_config["llm"] = selected_model
+                if max_tokens_typed:
+                    from praisonai_code.cli.commands.run import _llm_spec_with_max_tokens, _resolve_max_tokens
+                    agent_config["llm"] = _llm_spec_with_max_tokens(
+                        selected_model, None, _resolve_max_tokens(selected_model, self.args.max_tokens))
 
             if getattr(self.args, "server_side_conversation", False):
                 llm = agent_config.get("llm")

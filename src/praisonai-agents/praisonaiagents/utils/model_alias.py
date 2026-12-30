@@ -8,6 +8,7 @@ everywhere with one directed message.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional, Tuple
 
 
@@ -49,6 +50,9 @@ def resolve_model_connection(
     chosen = resolve_model_alias(llm, model, owner)
     if isinstance(chosen, dict):
         read = chosen.get
+        ignored = sorted(set(chosen) - {"model", "base_url", "api_base", "api_key", "api_version"})
+        if ignored:  # names only: a value can be a secret
+            logging.getLogger(__name__).warning("%s ignores these llm settings: %s", owner, ", ".join(ignored))
     elif chosen is not None and hasattr(chosen, "model"):
         def read(key: str) -> Any:
             return getattr(chosen, key, None)

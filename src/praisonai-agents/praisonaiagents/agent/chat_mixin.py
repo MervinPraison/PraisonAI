@@ -3635,6 +3635,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        heard = {"answer_streamed": False}
+        emitter = getattr(self, 'stream_emitter', None)
+        if llm_kwargs.get("stream") and emitter is not None and (
+                emitter.has_callbacks or emitter.get_metrics() is not None):
+            llm_kwargs = {**llm_kwargs, "emit_events": True,
+                          "stream_callback": self._track_recovery_stream(llm_kwargs.get("stream_callback"), heard)}
         internal = llm_kwargs.pop("internal", False)
         if internal and self._reflection_config and self._reflection_config.llm:
             current = self._reflection_config.llm
@@ -3654,7 +3660,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
-                if tools_ran:
+                if tools_ran or heard["answer_streamed"]:  # a restart would repeat either
                     raise
                 next_model, category = self._classify_custom_llm_fallback(e, current, index)
                 if next_model is None:

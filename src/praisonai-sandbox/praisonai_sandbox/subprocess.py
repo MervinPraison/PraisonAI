@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -24,6 +25,21 @@ from praisonaiagents.sandbox import (
 from praisonaiagents.sandbox.config import SecurityPolicy
 
 logger = logging.getLogger(__name__)
+
+
+async def _kill_group(proc) -> None:
+    """Kill the whole process group, not just the leader."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:  # the group is gone, or is not ours
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
 
 
 class SubprocessSandbox:
@@ -400,16 +416,7 @@ class SubprocessSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the whole process group, not just the leader
-                try:
-                    if os.name == "posix":
-                        import signal
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except (ProcessLookupError, PermissionError, OSError):
-                    proc.kill()
-                await proc.wait()
+                await _kill_group(proc)
                 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -419,6 +426,9 @@ class SubprocessSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_group(proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -537,16 +547,7 @@ class SubprocessSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the whole process group, not just the leader
-                try:
-                    if os.name == "posix":
-                        import signal
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except (ProcessLookupError, PermissionError, OSError):
-                    proc.kill()
-                await proc.wait()
+                await _kill_group(proc)
                 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -556,6 +557,9 @@ class SubprocessSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_group(proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,

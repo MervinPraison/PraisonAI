@@ -210,6 +210,15 @@ class SessionCheckpointManager:
         except Exception:
             pass
 
+    def forget_conversation(self) -> None:
+        """Let the turns so far rewind files only.
+
+        Call it when another conversation takes the place of the current one:
+        the noted message counts do not fit the new messages.
+        """
+        for turn in self._turns:
+            turn.message_count = None
+
     def checkpoint_turn(self, message: str) -> Optional[str]:
         """
         Save a checkpoint for the upcoming turn and record it on the timeline.

@@ -115,7 +115,11 @@ def _llm_spec_with_max_tokens(
     if not spec.get("model"):
         spec["model"] = llm_spec if isinstance(llm_spec, str) else model
     if not spec.get("model"):
-        return llm_spec
+        if max_tokens == DEFAULT_MAX_TOKENS:
+            return llm_spec  # nobody asked for a limit: the agent picks its own model
+        from praisonaiagents import Agent
+
+        spec["model"] = Agent._get_default_model()
     spec["max_tokens"] = max_tokens
     return spec
 
@@ -3511,12 +3515,16 @@ def _run_prompt(
         
         args = Args()
         args.llm = model
-        args.verbose = verbose
+        # Without this the wrapper falls back to its step-by-step editor display.
+        answer_only = output_mode in ("plain", "silent")
+        args.output_format = "silent" if answer_only else None
+        args.verbose = verbose and not answer_only
         args.memory = memory
         args.tools = tools
         args.toolset = toolset
         args.max_tokens = max_tokens
-        args._max_tokens_explicit = max_tokens is not None
+        # An omitted --max-tokens has become the default by now.
+        args._max_tokens_explicit = max_tokens not in (None, DEFAULT_MAX_TOKENS)
         args.web_search = False
         args.web_fetch = False
         args.prompt_caching = False

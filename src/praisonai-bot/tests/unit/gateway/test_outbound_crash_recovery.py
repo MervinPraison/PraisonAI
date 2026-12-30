@@ -71,6 +71,46 @@ async def test_sweep_keeps_reply_when_transport_still_down(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reply_that_fails_at_every_start_is_stored_and_sent_once(tmp_path, monkeypatch):
+    """Like a real adapter, the bot stores the text that it could not send."""
+    from praisonai_bot.bots import _resilience
+    from praisonai_bot.bots._outbound_resilience import OutboundResilienceMixin
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(_resilience.asyncio, "sleep", no_wait)
+
+    class _RealDeliveryBot(OutboundResilienceMixin, _FakeBot):
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            async def send():
+                return await _FakeBot.send_message(self, channel_id, content, reply_to, thread_id)
+
+            return await self.deliver_outbound(
+                send, channel_id=channel_id, reply_text=content, thread_id=thread_id, reply_to=reply_to)
+
+    dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+    await dlq.enqueue_outbound(
+        platform="slack", channel_id="C1", reply_text="the answer",
+        error="HTTP 503", thread_id="t1", reply_to="r1",
+    )
+    bot = _RealDeliveryBot(dlq, fail=True)
+    bot._outbound_platform = "slack"
+    bot._outbound_backoff = _resilience.BackoffPolicy(max_attempts=2)
+    bot._outbound_resilience_ready = True
+
+    for start in (1, 2, 3):
+        await WebSocketGateway._replay_outbound_dlq(bot)
+        assert [(entry.reply_text, entry.attempts) for entry in dlq.list()] == [("the answer", start)]
+
+    bot._fail = False
+    await WebSocketGateway._replay_outbound_dlq(bot)
+    assert dlq.size() == 0
+    assert len(bot.sent) == 1
+    assert bot.sent[0][1].count("duplicate") == 1
+
+
+@pytest.mark.asyncio
 async def test_sweep_noop_without_dlq(tmp_path):
     class _NoDLQBot:
         async def send_message(self, *a, **k):  # pragma: no cover
