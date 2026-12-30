@@ -10,9 +10,12 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
+//! use praisonai::embedding::EmbeddingAgent;
 //! use praisonai::knowledge::{Knowledge, RetrieverProtocol};
+//! use std::sync::Arc;
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! // Keyword search, no network:
 //! let mut knowledge = Knowledge::new().build()?;
 //! knowledge.add("Some document content", None)?;
@@ -25,6 +28,8 @@
 //! knowledge.add_file("handbook.md")?;
 //! knowledge.index().await?;
 //! let nearest = knowledge.retrieve("How long do refunds take?", 5).await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use async_trait::async_trait;
@@ -169,7 +174,7 @@ impl SearchResultItem {
 }
 
 /// Container for search results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SearchResult {
     /// List of result items
     pub results: Vec<SearchResultItem>,
@@ -179,17 +184,6 @@ pub struct SearchResult {
     pub query: String,
     /// Total count (may differ from results.len() if paginated)
     pub total_count: Option<usize>,
-}
-
-impl Default for SearchResult {
-    fn default() -> Self {
-        Self {
-            results: Vec::new(),
-            metadata: HashMap::new(),
-            query: String::new(),
-            total_count: None,
-        }
-    }
 }
 
 impl SearchResult {

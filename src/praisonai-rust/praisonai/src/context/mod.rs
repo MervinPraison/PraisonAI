@@ -1173,7 +1173,7 @@ mod tests {
     fn test_token_estimation() {
         let text = "Hello, world!"; // 13 chars
         let tokens = estimate_tokens_heuristic(text);
-        assert!(tokens >= 3 && tokens <= 5);
+        assert!((3..=5).contains(&tokens));
     }
 
     #[test]

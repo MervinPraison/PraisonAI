@@ -4,9 +4,10 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
 //! use praisonai::eval::{AccuracyEvaluator, Evaluator, Judge};
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! // Compares words, without a model.
 //! let result = AccuracyEvaluator::new()
 //!     .input("What is 2+2?")
@@ -21,6 +22,8 @@
 //!     .judge_async("What is 2+2?", "It is four.", Some("4"))
 //!     .await?;
 //! println!("{}: {}", verdict.passed, verdict.reasoning);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Nothing passes by default: an evaluator that has nothing to check, or lacks
@@ -581,7 +584,7 @@ impl PerformanceEvaluatorBuilder {
 // =============================================================================
 
 /// Evaluator for reliability (tool call verification).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReliabilityEvaluator {
     /// Expected tool calls
     expected_tools: Vec<String>,
@@ -633,15 +636,6 @@ impl ReliabilityEvaluator {
     }
 }
 
-impl Default for ReliabilityEvaluator {
-    fn default() -> Self {
-        Self {
-            expected_tools: Vec::new(),
-            config: EvaluatorConfig::default(),
-        }
-    }
-}
-
 /// Builder for ReliabilityEvaluator.
 #[derive(Debug, Default)]
 pub struct ReliabilityEvaluatorBuilder {
@@ -676,7 +670,7 @@ impl ReliabilityEvaluatorBuilder {
 // =============================================================================
 
 /// Evaluator for custom criteria.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CriteriaEvaluator {
     /// Criteria to evaluate
     criteria: Vec<String>,
@@ -717,15 +711,6 @@ impl CriteriaEvaluator {
             score: eval_score,
             criteria: criteria_scores,
             passed,
-        }
-    }
-}
-
-impl Default for CriteriaEvaluator {
-    fn default() -> Self {
-        Self {
-            criteria: Vec::new(),
-            config: EvaluatorConfig::default(),
         }
     }
 }
@@ -1228,7 +1213,7 @@ mod tests {
             .expect_tool("search")
             .build();
         let search = "search".to_string();
-        let once = evaluator.evaluate(&[search.clone()]);
+        let once = evaluator.evaluate(std::slice::from_ref(&search));
         assert_eq!((once.score.value, once.passed), (0.5, false));
         assert!(evaluator.evaluate(&[search.clone(), search]).passed);
     }

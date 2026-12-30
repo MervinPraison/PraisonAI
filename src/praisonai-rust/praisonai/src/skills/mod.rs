@@ -5,8 +5,8 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::skills::{SkillManager, SkillProperties};
+//! ```rust
+//! use praisonai::skills::SkillManager;
 //!
 //! let mut manager = SkillManager::new();
 //! manager.discover(&["./skills"]);
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 // =============================================================================
 
 /// Properties of a skill parsed from SKILL.md frontmatter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SkillProperties {
     /// Skill name (1-64 chars, lowercase, hyphens only)
     pub name: String,
@@ -81,21 +81,6 @@ fn text_or_list<'de, D: serde::Deserializer<'de>>(
         TextOrList::Text(text) => text,
         TextOrList::List(items) => items.join(", "),
     }))
-}
-
-impl Default for SkillProperties {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            description: String::new(),
-            license: None,
-            compatibility: None,
-            allowed_tools: None,
-            metadata: HashMap::new(),
-            path: None,
-            instructions: None,
-        }
-    }
 }
 
 impl SkillProperties {

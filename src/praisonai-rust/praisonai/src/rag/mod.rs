@@ -9,10 +9,15 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
+//! use praisonai::knowledge::Knowledge;
+//! use praisonai::llm::{provider_for, LlmConfig};
 //! use praisonai::rag::RAG;
 //!
-//! // `knowledge` is a `Knowledge` with documents in it.
+//! # async fn demo() -> praisonai::Result<()> {
+//! let mut knowledge = Knowledge::new().build()?;
+//! knowledge.add_file("report.md")?;
+//!
 //! let rag = RAG::new().build()?;
 //! let llm = provider_for(LlmConfig::new(&rag.model));
 //! let result = rag.aquery("What is the main finding?", &knowledge, &*llm).await?;
@@ -20,6 +25,8 @@
 //! for citation in &result.citations {
 //!     println!("{} {}", citation.id, citation.source);
 //! }
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};

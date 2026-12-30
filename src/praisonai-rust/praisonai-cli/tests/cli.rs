@@ -443,6 +443,9 @@ async fn the_config_file_names_the_model_and_the_server() {
         other.requests(),
         [("gpt-6-luna".to_string(), "hello".to_string())]
     );
+    // It is for every model, also one that is chosen for a single command.
+    let output = run(&server, &empty, &["hello", "-m", "anthropic/claude-x"]).await;
+    assert_eq!(out(&output), "anthropic/claude-x heard: hello\n");
 
     // An empty key means none, not the one of the environment.
     let without = content.replace("\"k\"", "\"\"");
@@ -451,13 +454,15 @@ async fn the_config_file_names_the_model_and_the_server() {
     let keys: Vec<_> = (other.requests.lock().unwrap().drain(..))
         .map(|request| request["key"].clone())
         .collect();
-    assert_eq!(keys, [json!("k"), Value::Null]);
+    assert_eq!(keys, [json!("k"), json!("k"), Value::Null]);
 
     // Nobody says which server a key alone is for.
     let alone = folder("alone", "config.toml", "[defaults]\napi_key = \"k\"\n");
     let output = run(&alone, &empty, &["hello"]).await;
     assert!(output.status.success());
     assert!(err(&output).contains("no base_url"), "{}", err(&output));
+    let last = model.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(last["key"], KEY, "{last}");
 
     // A project can choose the model, but not where the key goes.
     let project = folder(

@@ -645,6 +645,8 @@ async fn stdio_client_finds_out_what_the_server_speaks() {
 struct SlowServer {
     asked: tokio::sync::Notify,
     refuses: bool,
+    /// Whether it answers the question about the revision at all
+    answers: bool,
 }
 
 #[async_trait::async_trait]
@@ -658,6 +660,9 @@ impl session::Connection for SlowServer {
             std::future::pending::<()>().await;
         }
         self.asked.notified().await;
+        if !self.answers {
+            std::future::pending::<()>().await;
+        }
         tokio::time::sleep(Duration::from_millis(1200)).await;
         Ok(json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}))
     }
@@ -673,12 +678,27 @@ impl session::Connection for SlowServer {
 
 #[tokio::test]
 async fn a_late_answer_about_the_revision_counts() {
-    let connect = |refuses| {
-        let asked = tokio::sync::Notify::new();
-        let server = Arc::new(SlowServer { asked, refuses });
-        session::Session::agree(server, Duration::from_secs(20))
+    let connect = |refuses, answers| {
+        let server = Arc::new(SlowServer {
+            asked: tokio::sync::Notify::new(),
+            refuses,
+            answers,
+        });
+        session::Session::agree(server, Duration::from_secs(600))
     };
-    let (refused, ignored) = tokio::join!(connect(true), connect(false));
+    let all = async {
+        tokio::join!(
+            connect(true, true),
+            connect(false, true),
+            connect(true, false)
+        )
+    };
+    // Long before the request would time out.
+    let (refused, ignored, never) = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .unwrap();
+    let error = never.err().unwrap().to_string();
+    assert!(error.contains("refused"), "{error}");
     for session in [refused.unwrap(), ignored.unwrap()] {
         assert!(session.is_stateless());
         assert!(session.offers("tools"));
@@ -1216,6 +1236,26 @@ async fn http_client_speaks_the_stateless_revision() {
     for request in seen.iter() {
         assert_eq!(request.headers["authorization"], "Bearer SECRET");
     }
+}
+
+/// The server refuses a call, and then does not say which headers it wants.
+#[tokio::test]
+async fn http_refusal_is_named_when_the_tool_list_fails() {
+    let (url, _) = http_listener(false, |r| match r.body["method"].as_str() {
+        Some("tools/list") => http("500 Internal Server Error", "", ""),
+        _ => stateless_answer(r),
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    let arguments = json!({"region": "eu", "sql": "select 1"});
+    let error = call(&mcp, "query", arguments)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Header mismatch") && error.contains("500"),
+        "{error}"
+    );
 }
 
 /// Neither resumed nor repeated: the tool may have run.

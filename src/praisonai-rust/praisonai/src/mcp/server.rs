@@ -26,10 +26,20 @@ const DRAIN: Duration = Duration::from_secs(2);
 
 /// MCP server for exposing tools.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use praisonai::{tool, MCPServer};
+///
+/// #[tool(description = "Add two numbers")]
+/// async fn add(a: i64, b: i64) -> i64 {
+///     a + b
+/// }
+///
+/// # async fn demo() -> praisonai::Result<()> {
 /// let mut server = MCPServer::new("my-tools");
-/// server.add_tool(MyTool);
+/// server.add_tool(AddTool);
 /// server.serve().await?; // until the client closes stdin
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// Standard output carries the protocol, so tools must not print to it.

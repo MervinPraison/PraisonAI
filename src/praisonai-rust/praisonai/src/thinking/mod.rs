@@ -8,8 +8,8 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::thinking::{ThinkingBudget, BudgetLevel, ThinkingTracker};
+//! ```rust
+//! use praisonai::thinking::{ThinkingBudget, ThinkingTracker};
 //!
 //! // Create a thinking budget
 //! let budget = ThinkingBudget::high();
@@ -34,7 +34,7 @@ use std::time::Instant;
 // =============================================================================
 
 /// Predefined budget levels for thinking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetLevel {
     /// Minimal budget (2000 tokens)
@@ -42,6 +42,7 @@ pub enum BudgetLevel {
     /// Low budget (4000 tokens)
     Low,
     /// Medium budget (8000 tokens)
+    #[default]
     Medium,
     /// High budget (16000 tokens)
     High,
@@ -59,12 +60,6 @@ impl BudgetLevel {
             BudgetLevel::High => 16000,
             BudgetLevel::Maximum => 32000,
         }
-    }
-}
-
-impl Default for BudgetLevel {
-    fn default() -> Self {
-        BudgetLevel::Medium
     }
 }
 
@@ -244,7 +239,7 @@ impl ThinkingBudgetBuilder {
 // =============================================================================
 
 /// Configuration for thinking behavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ThinkingConfig {
     /// Whether thinking is enabled
@@ -255,17 +250,6 @@ pub struct ThinkingConfig {
     pub show_thinking: bool,
     /// Whether to log thinking usage
     pub log_usage: bool,
-}
-
-impl Default for ThinkingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            budget: ThinkingBudget::default(),
-            show_thinking: false,
-            log_usage: false,
-        }
-    }
 }
 
 impl ThinkingConfig {
