@@ -96,6 +96,8 @@ describe.each(databases)('%s keeps what an agent saves', (_name, urlOf) => {
     await writer.saveMessage(message('first', 1));
     expect((await reader.getMessages(s)).map((m) => m.content)).toEqual(['first', 'd', 'c', 'b', 'a']);
     expect((await reader.getMessages(s, 2)).map((m) => m.content)).toEqual(['b', 'a']);
+    expect(await reader.getMessages(s, 0)).toEqual([]);
+    expect(await reader.getMessages(s, -1)).toEqual([]);
   });
 
   it('a session once, however often it is made or changed', async () => {

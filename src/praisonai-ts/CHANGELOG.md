@@ -308,6 +308,9 @@ What changed in each release of the `praisonai` npm package.
 - Two chats that save to one history file keep the lines of both.
 - The `signal` of a call also stops the requests that search the knowledge: the search query, the reranker and `RAG`.
 - A reranker with `topK` of 0 or less returns nothing, and asks no provider. (Thanks to @r1shabhsharma05.)
+- `historyLimit: 0`, or `getMessages(id, 0)` on a database or a session store, gives no messages. It gave the
+  whole conversation. `PostgresSessionStorage` and `SQLiteAdapter` with a limit give the last messages in
+  the order they were said. They gave the first ones, or the last ones backwards. (Thanks to @r1shabhsharma05.)
 - An autonomous run is not finished when a guardrail or a reflection took the word out that said so.
 - `restoreSessionState()` of a team that starts to run meanwhile throws and changes nothing. It could restore a part.
 - On Node 18, `usage` and `maxBudget` of a run count handoffs and agents that are tools.
