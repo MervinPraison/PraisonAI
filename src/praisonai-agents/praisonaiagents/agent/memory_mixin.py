@@ -206,7 +206,7 @@ class MemoryMixin:
             if owned is not None:
                 owned.append(msg)
 
-    def _add_to_chat_history_if_not_duplicate(self, role, content, *, staging=False) -> Optional[dict]:
+    def _add_to_chat_history_if_not_duplicate(self, role, content, prompt=None, *, staging=False) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
         
         Atomically checks for duplicate and adds message under the same lock to prevent TOCTOU races.
@@ -214,6 +214,8 @@ class MemoryMixin:
         Args:
             role: Message role ("user", "assistant", "system") 
             content: Message content
+            prompt: What the model gets for this message, if that is more than the text.
+                Its images are kept with the message, for the next requests.
             
         Returns:
             The message that was added, or None if it is a duplicate of the last one
@@ -229,6 +231,13 @@ class MemoryMixin:
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}
+            if isinstance(prompt, list):
+                from .attachments import forget_old_images, remember_images, resolve_attachment_model_name
+                msg = remember_images(msg, prompt, resolve_attachment_model_name(self))
+                if type(msg) is not dict:
+                    # Before this turn, which may fail: finished turns decide what is too old.
+                    live = _live_turn_message_ids()
+                    forget_old_images([m for m in self.chat_history if id(m) not in live])
             self.chat_history.append(msg)
             owned = _active_turn_owned.get()
             if owned is not None:
@@ -491,6 +500,7 @@ class MemoryMixin:
         # block's snapshot still holds everything that predates it.
         with self._history_lock:
             snapshot_ids = {id(m) for m in self.chat_history}
+            pictures = [(m, m.images) for m in self.chat_history if getattr(m, "images", None)]
 
         block = [True]
         eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + ((self, block),))
@@ -505,6 +515,8 @@ class MemoryMixin:
                 self.chat_history[:] = [
                     m for m in self.chat_history if id(m) in keep_ids
                 ]
+                for message, images in pictures:  # newer ones in the block may have replaced them
+                    message.images = images
 
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
