@@ -58,6 +58,11 @@ def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
     assert results[1].score == 0
 
 
+def test_the_marks_of_a_route_are_no_word():
+    assert _score("login", "#/2fa login") == _score("login", "/2fa login") == 0.5
+    assert _score("#/users", "#/admin") == 0
+
+
 @pytest.mark.parametrize(
     "query, text",
     [

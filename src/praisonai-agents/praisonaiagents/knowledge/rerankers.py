@@ -100,7 +100,7 @@ def get_reranker_registry() -> RerankerRegistry:
 # or a fraction; other slashes ("and/or", "/2fa", "#/2fa") separate words.
 _WORD_BREAK_RE = re.compile(
     r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
-    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|(?<![\w+#])/|(?<!\w#)(?<=#)/|/(?!\d)"""
+    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:]|[,:](?!\d)|(?<![\w+#])#*/|/(?!\d)"""
 )
 
 
