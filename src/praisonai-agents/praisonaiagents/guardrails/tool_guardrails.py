@@ -257,9 +257,11 @@ class ToolGuardrailChain(GuardrailChain):
 def _coerce_one(item: Any, direction: str):
     """Turn one user-supplied entry into a protocol-conforming guardrail."""
     method_name = _METHOD_FOR[direction]
+    if type(item) is GuardrailChain:
+        return build_tool_guardrails(item, direction)  # awaits its members and keeps their reasons
     if callable(getattr(item, method_name, None)):
-        # Already speaks the protocol (a GuardrailProtocol object, a
-        # GuardrailChain, another ToolGuardrailChain) - reuse it verbatim.
+        # Already speaks the protocol (a GuardrailProtocol object,
+        # another ToolGuardrailChain) - reuse it verbatim.
         return item
     if callable(item):
         adapter = ToolInputGuardrail if direction == INPUT else ToolOutputGuardrail
@@ -285,7 +287,8 @@ def build_tool_guardrails(spec: Any, direction: str) -> Optional[ToolGuardrailCh
     if isinstance(spec, GuardrailChain):
         # Reuse the chain's contents and its fail_open posture; only the
         # reason-reporting behaviour differs. A plain function is adapted, as in a list.
-        members = [_coerce_one(g, direction) if is_plain_function(g) else g for g in spec.guardrails]
+        members = [_coerce_one(g, direction) if is_plain_function(g) or type(g) is GuardrailChain else g
+                   for g in spec.guardrails]
         return ToolGuardrailChain(members, fail_open=spec.fail_open,
                                   direction=direction)
     if isinstance(spec, (str, bytes)) or not isinstance(spec, (list, tuple, set)):

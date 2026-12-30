@@ -5077,6 +5077,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         calls = (call for m in list(self.chat_history) for call in m.get("tool_calls") or ())
         return any((call.get("id") if isinstance(call, dict) else getattr(call, "id", None)) == call_id for call in calls)
 
+    def _add_deferred_result(self, add, message):
+        """``add`` a late result if its call is stored; the history can't be cleared in between."""
+        with self._history_lock:
+            if self._tool_call_is_stored(message["tool_call_id"]):
+                add(message)
+
     def _append_deferred_tool_message(self, message):
         """Append the result to the history that owns the tool call."""
         self._append_to_chat_history(message)
@@ -6276,8 +6282,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
             _add_result = self._deferred_result_sink()
-            _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
+            _deferred = _DeferredResults(partial(self._add_deferred_result, _add_result))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -7092,8 +7097,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._begin_turn_tracking()
             # As in chat(): late results come after the calls that this turn stores with its reply.
             _add_result = self._deferred_result_sink()
-            _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
+            _deferred = _DeferredResults(partial(self._add_deferred_result, _add_result))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 

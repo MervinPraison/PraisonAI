@@ -1,5 +1,6 @@
 """The note and the late result of an external tool that defers are marked like its other results."""
 import json
+import threading
 
 import pytest
 
@@ -94,3 +95,31 @@ def test_wrap_keeps_the_handle():
     wrapped = wrap_if_external("web_search", deferred)
     assert (wrapped.handle_id, wrapped.note, deferred.note) == ("h", _fenced(NOTE), NOTE)
     assert wrap_if_external("local_lookup", deferred) is deferred
+
+
+@pytest.mark.parametrize("lines", [1, 2])
+def test_line_limit_leaves_out_the_markers(stub, lines):  # noqa: F811
+    agent = _agent("openai_client", stub, tools=[_tool("web_search", f"lines-{lines}")],
+                   tool_config=ToolConfig(output_max_lines=lines))
+    _turn(agent, "chat")
+    assert json.loads(_tool_outputs()[0]) == _fenced(NOTE)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_late_result_does_not_outlive_its_call(stub, mode, monkeypatch):  # noqa: F811
+    """Clearing the history waits until a late result is in, or the result finds no call."""
+    agent = _agent("openai_client", stub, tools=[_tool("local_lookup", f"cleared-{mode}")])
+    _turn(agent, mode)
+    clearing = threading.Thread(target=agent.clear_history)
+    stored = agent._tool_call_is_stored
+
+    def pause(call_id):
+        found = stored(call_id)
+        clearing.start()
+        clearing.join(0.3)
+        return found
+
+    monkeypatch.setattr(agent, "_tool_call_is_stored", pause)
+    get_deferred_resolver().resolve(f"cleared-{mode}", LATE)
+    clearing.join(10)
+    assert agent.chat_history == []

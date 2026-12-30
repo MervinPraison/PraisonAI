@@ -706,6 +706,20 @@ class TestAsyncAndRetryVerdicts:
 
         assert self._run(INPUT, Guard(), {}) == (False, "wrong tool")
 
+    @pytest.mark.parametrize("nest", [lambda g: g, lambda g: GuardrailChain([g])], ids=["in a list", "in a chain"])
+    def test_member_of_a_nested_chain_counts_the_same(self, nest):
+        from praisonaiagents import GuardrailRetry
+
+        class Guard:
+            async def validate_tool_call(self, tool_name, arguments, **kwargs):
+                if "b" in arguments:
+                    raise GuardrailRetry("leave b out")
+                return True, {**arguments, "seen": 1}
+
+        chain = nest(GuardrailChain([Guard()]))
+        assert self._run(INPUT, chain, {"a": 1}) == (True, {"a": 1, "seen": 1})
+        assert self._run(INPUT, chain, {"b": 1}) == (False, "leave b out")
+
     @pytest.mark.parametrize("raised", [False, True])
     def test_guardrail_retry_feedback_reaches_the_model(self, raised):
         from praisonaiagents import GuardrailRetry
