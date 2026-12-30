@@ -1736,12 +1736,22 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        async def drained(owner: Any) -> int:
+            drain = getattr(owner, "drain", None)
+            if not asyncio.iscoroutinefunction(drain):
+                return 0
+            try:
+                return int(await asyncio.wait_for(drain(timeout), timeout + 5) or 0)
+            except Exception as e:
+                logger.warning("BotOS: error draining a bot: %r", e)
+                return 0
+
         # Each bot turns new messages away and sends the replies of its last turns.
-        sessions = [self._find_session_manager(bot) for bot in self._bots.values()]
-        replies = asyncio.gather(
-            *[s.drain(timeout) for s in sessions if callable(getattr(s, "drain", None))],
-            return_exceptions=True,
-        )
+        # An adapter's own ``drain()`` may also tell the senders that it could not answer.
+        replies = asyncio.gather(*[
+            drained(owner) for bot in self._bots.values()
+            for owner in (self._find_session_manager(bot), getattr(bot, "_adapter", None) or bot)
+        ])
 
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
@@ -1760,7 +1770,8 @@ class BotOS:
                 seconds_elapsed=time.monotonic() - start,
             )
 
-        await replies
+        cut = await replies
+        cut = sum(map(max, cut[::2], cut[1::2]))  # a session and its adapter count the same turns
 
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)
@@ -1773,14 +1784,13 @@ class BotOS:
                 logger.warning("BotOS: outbox flush during drain failed: %s", e)
 
         running, _ = self._probe_activity()
-        abandoned = max(0, running)
+        abandoned = self._running_schedules + max(0, running - self._running_schedules, cut)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d)",
                 abandoned,
                 abandoned - self._running_schedules,
                 self._running_schedules,
-                decision.reason,
             )
         else:
             logger.info("BotOS: drain complete — no turns in flight")
