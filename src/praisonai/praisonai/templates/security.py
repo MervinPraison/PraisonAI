@@ -6,11 +6,14 @@ Includes checksum verification, allowlists, and safe path handling.
 """
 
 import hashlib
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -307,7 +310,8 @@ class TemplateSecurity:
         """
         Sanitize template configuration.
         
-        Removes potentially dangerous fields and validates structure.
+        Removes potentially dangerous fields and validates structure. A
+        warning names each field that has no effect.
         
         Args:
             config: Raw template configuration
@@ -319,13 +323,27 @@ class TemplateSecurity:
         safe_fields = {
             "name", "description", "version", "author", "license",
             "tags", "requires", "config", "workflow", "agents",
-            "skills", "cli", "metadata"
+            "skills", "cli", "metadata",
+            "defaults", "outputs", "governance", "data_policy",
         }
         
         sanitized = {}
+        ignored = []
         for key, value in config.items():
             if key in safe_fields:
                 sanitized[key] = value
+            elif key == "tools" and isinstance(value, dict):
+                # A recipe may forbid tools here. It can't lift a default limit.
+                if value.get("deny") is not None:
+                    sanitized[key] = {"deny": value["deny"]}
+                ignored += [f"tools.{name}" for name in value if name != "deny"]
+            else:
+                ignored.append(str(key))
+        if config.get("governance"):
+            ignored.append("governance")
+        if ignored:
+            logger.warning("Settings in TEMPLATE.yaml of %s without effect: %s",
+                           config.get("name", "a recipe"), ", ".join(ignored))
         
         return sanitized
     
