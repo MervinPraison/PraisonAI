@@ -11,6 +11,7 @@ Discord and Slack instead of each adapter re-deriving it inline.
 from __future__ import annotations
 
 import logging
+from typing import Optional
 
 from praisonaiagents.bots.admission import (
     IngressDecision,
@@ -53,15 +54,18 @@ def decide_group_admission(
     )
 
 
-def record_passive_group_message(bot, message) -> None:
+def record_passive_group_message(bot, message, thread_id: Optional[str] = None) -> None:
     """Record an unmentioned group message as passive session context.
 
     Issue #3380: used by the ``observe`` group policy so that unmentioned
     messages are retained in the transcript (without triggering an agent run)
     and are visible to the agent when it is next addressed. Best-effort — a
     missing session manager or any failure is swallowed so inbound handling is
-    never broken by observation.
+    never broken by observation. *thread_id* is the one that this adapter gives
+    its turns, when that is not the one of the message.
     """
+    if thread_id is None:
+        thread_id = str(getattr(message, "thread_id", None) or "")
     session_mgr = getattr(bot, "_session", None)
     if session_mgr is None or not hasattr(session_mgr, "record_passive"):
         return
@@ -78,7 +82,7 @@ def record_passive_group_message(bot, message) -> None:
             content,
             sender=sender,
             chat_id=str(message.channel.channel_id) if message.channel and message.channel.channel_id else "",
-            thread_id=str(message.thread_id) if getattr(message, "thread_id", None) else "",
+            thread_id=thread_id,
             account=getattr(bot.config, "account", "default"),
         )
     except Exception as e:  # pragma: no cover — defensive

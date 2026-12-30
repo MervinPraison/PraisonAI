@@ -62,6 +62,7 @@ class GradeResult:
         output: The output that was graded
         expected_output: Optional expected output
         timestamp: When grading occurred
+        error: Why the grading call failed, or None when the judge answered
     """
     score: float
     reasoning: str
@@ -70,6 +71,7 @@ class GradeResult:
     output: str = ""
     expected_output: Optional[str] = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    error: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -86,6 +88,7 @@ class GradeResult:
             output=data.get("output", ""),
             expected_output=data.get("expected_output"),
             timestamp=data.get("timestamp", datetime.now(timezone.utc).isoformat()),
+            error=data.get("error"),
         )
 
 class BaseLLMGrader:
@@ -273,14 +276,16 @@ EXPECTED OUTPUT (ideal response):
         output: str,
         expected_output: Optional[str],
     ) -> GradeResult:
-        """Build the result for a grading call that failed."""
+        """Build the result for a grading call that failed: no score, and the reason."""
+        message = str(error) or type(error).__name__
         return GradeResult(
-            score=5.0,
-            reasoning=f"Grading error: {str(error)}",
+            score=0.0,
+            reasoning=f"Grading error: {message}",
             suggestions=[],
             input_text=input_text,
             output=output,
             expected_output=expected_output,
+            error=message,
         )
     
     def _make_llm_call(self, messages: List[Dict[str, str]]) -> str:

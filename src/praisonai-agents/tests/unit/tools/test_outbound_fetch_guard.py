@@ -200,6 +200,7 @@ VENDOR = frozenset({
     "praisonai-bot/praisonai_bot/bots/telegram.py::TelegramBot.probe::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot._start_cloud_mode::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot._start_web_mode::aiohttp.ClientSession",
+    "praisonai-bot/praisonai_bot/bots/whatsapp.py::WhatsAppBot.probe::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/scheduler/_standalone_sender.py::_slack_send._send::urlopen",
     "praisonai-code/praisonai_code/cli/commands/github.py::fetch_github_api::urlopen",
     "praisonai-code/praisonai_code/cli/commands/github.py::github_triage::urlopen",
@@ -218,6 +219,8 @@ LOCAL = frozenset({
     "praisonai-bot/praisonai_bot/cli/commands/gateway.py::_fetch_gateway::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler._print_version_skew::urlopen",
     "praisonai-bot/praisonai_bot/cli/features/gateway.py::GatewayHandler.status::urlopen",
+    # `gateway portal open`: the operator picks the port, the host is always 127.0.0.1.
+    "praisonai-bot/praisonai_bot/gateway/portals.py::proxy_request::aiohttp.ClientSession",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::_http_get_json::urlopen",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::_scrape_metrics_counter::urlopen",
     "praisonai-bot/praisonai_bot/gateway/preflight.py::check_gateway_running::urlopen",

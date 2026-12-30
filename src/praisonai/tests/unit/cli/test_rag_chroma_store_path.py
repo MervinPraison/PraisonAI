@@ -30,7 +30,7 @@ def test_rag_index_preserves_the_existing_collection(src_dir, monkeypatch, tmp_p
         def __init__(self, config=None, verbose=False):
             seen["config"] = config
 
-        def add(self, source):
+        def add(self, source, **scope):
             return {"results": ["id1"]}
 
     monkeypatch.setattr(knowledge_module, "Knowledge", _K)

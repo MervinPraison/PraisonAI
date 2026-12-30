@@ -154,7 +154,7 @@ def test_cancelled_close_waiter_leaves_shared_cleanup_running(http_lifecycle):
 def test_startup_timeout_exits_entered_contexts(http_lifecycle, monkeypatch, stall_at):
     from concurrent.futures import TimeoutError as StartupTimeoutError
 
-    from praisonaiagents.mcp import mcp_http_stream as transport
+    from praisonaiagents.mcp import _remote_client as transport
 
     connect, stream_closed, exited, startup_stalled, _ = http_lifecycle
     wait_for_startup = transport.wait_for_mcp_startup

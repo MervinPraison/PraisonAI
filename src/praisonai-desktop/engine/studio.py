@@ -19,16 +19,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from media import check_video_model_retirement, vertex_sign_in
+
 DEFAULT_MODELS = [
     {
-        "id": "gemini/veo-3.1-generate-preview",
-        "label": "Gemini Veo 3.1",
-        "provider": "google",
+        "id": "vertex_ai/veo-3.1-generate-001",
+        "label": "Veo 3.1 (Vertex AI)",
+        "provider": "vertex",
     },
     {
-        "id": "gemini/veo-3.1-fast-generate-preview",
-        "label": "Gemini Veo 3.1 Fast",
-        "provider": "google",
+        "id": "vertex_ai/veo-3.1-fast-generate-001",
+        "label": "Veo 3.1 Fast (Vertex AI)",
+        "provider": "vertex",
     },
     {"id": "runwayml/gen4_turbo", "label": "Runway Gen-4 Turbo", "provider": "runway"},
 ]
@@ -115,6 +117,7 @@ class StudioJob:
     asset_ids: List[str] = field(default_factory=list)
     image_quality: Optional[str] = None
     image_size: Optional[str] = None
+    sign_in: Dict[str, str] = field(default_factory=dict)
     created_at: float = field(default_factory=_now)
     finished_at: Optional[float] = None
 
@@ -207,6 +210,7 @@ def _generate_video_litellm(
     prompt: str,
     seconds: str,
     ref_path: Optional[str] = None,
+    sign_in: Optional[Dict[str, str]] = None,
     poll_interval: int = 10,
     max_wait: int = 600,
 ) -> bytes:
@@ -216,6 +220,7 @@ def _generate_video_litellm(
     except ImportError as exc:
         raise RuntimeError("litellm video support is required for studio video") from exc
 
+    sign_in = sign_in or {}
     params: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,
@@ -223,17 +228,17 @@ def _generate_video_litellm(
     }
     if ref_path:
         params["input_reference"] = ref_path
-    created = video_generation(**params)
+    created = video_generation(**params, **sign_in)
     video_id = _video_field(created, "id")
     if not video_id:
         raise RuntimeError("video generation returned no id")
 
     start = time.time()
     while time.time() - start < max_wait:
-        st = video_status(video_id=video_id)
+        st = video_status(video_id=video_id, **sign_in)
         status = _video_field(st, "status", "")
         if status == "completed":
-            return video_content(video_id=video_id)
+            return video_content(video_id=video_id, **sign_in)
         if status == "failed":
             err = _video_field(st, "error") or "video generation failed"
             raise RuntimeError(str(err))
@@ -405,6 +410,10 @@ class StudioManager:
             raise ValueError("model and prompt are required")
         n_variants = max(1, min(int(n_variants), 4))
         self._load_project(project_id)  # validate exists
+        if kind == "video":
+            check_video_model_retirement(model.strip())
+        # Read here: a job can wait for a slot while the settings change.
+        sign_in = vertex_sign_in() if model.strip().startswith("vertex_ai/") else {}
 
         jobs: List[StudioJob] = []
         for _ in range(n_variants):
@@ -417,6 +426,7 @@ class StudioManager:
                 prompt=prompt.strip(),
                 image_quality=image_quality,
                 image_size=image_size,
+                sign_in=sign_in,
             )
             with self._lock:
                 self._jobs[jid] = job
@@ -477,6 +487,7 @@ class StudioManager:
             job.prompt,
             str(seconds),
             ref_path=ref_path,
+            sign_in=job.sign_in,
         )
 
         aid = _new_id("asset")
@@ -635,11 +646,6 @@ def credential_hints() -> Dict[str, Any]:
             "url": "https://platform.openai.com/api-keys",
             "billing_note": IMAGE_COST_NOTICE,
         },
-        "google": {
-            "env": ["GOOGLE_API_KEY", "GEMINI_API_KEY"],
-            "models": ["gemini/veo-3.1-generate-preview"],
-            "url": "https://aistudio.google.com/app/apikey",
-        },
         "runway": {
             "env": ["RUNWAYML_API_SECRET"],
             "models": ["runwayml/gen4_turbo"],
@@ -647,7 +653,10 @@ def credential_hints() -> Dict[str, Any]:
         },
         "vertex": {
             "env": ["GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"],
-            "models": ["vertex_ai/veo-3.1-generate-001"],
+            "models": [
+                "vertex_ai/veo-3.1-generate-001",
+                "vertex_ai/veo-3.1-fast-generate-001",
+            ],
             "url": "https://cloud.google.com/vertex-ai",
         },
         "azure_openai": {
