@@ -396,6 +396,7 @@ def test_an_edited_action_runs_as_edited(monkeypatch, edits, removed, clicked):
             return ApprovalDecision(approved=True, modified_args=edits, removed_args=removed)
 
     screen = MagicMock()
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.setattr(computer_tools, "_approval_callback", None)
     monkeypatch.setattr(computer_tools, "_get_backend", lambda: screen)
     monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())
@@ -403,7 +404,8 @@ def test_an_edited_action_runs_as_edited(monkeypatch, edits, removed, clicked):
     screen.click.assert_called_once_with(**clicked)
 
 
-def test_an_edited_screenshot_path_stays_in_the_working_folder(monkeypatch, tmp_path):
+@pytest.mark.parametrize("edited", ["../out.png", 7])
+def test_an_edited_screenshot_path_stays_in_the_working_folder(monkeypatch, tmp_path, edited):
     from unittest.mock import MagicMock
 
     from praisonaiagents.approval import get_approval_registry
@@ -412,10 +414,11 @@ def test_an_edited_screenshot_path_stays_in_the_working_folder(monkeypatch, tmp_
 
     class _Editor:
         def request_approval_sync(self, request, timeout=None):
-            return ApprovalDecision(approved=True, modified_args={"path": "../out.png"})
+            return ApprovalDecision(approved=True, modified_args={"path": edited})
 
     screen = MagicMock()
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.setattr(computer_tools, "_approval_callback", None)
     monkeypatch.setattr(computer_tools, "_get_backend", lambda: screen)
     monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())

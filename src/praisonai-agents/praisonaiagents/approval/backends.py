@@ -437,7 +437,10 @@ class ConsoleBackend:
             if i >= max_lines:
                 rendered.append(f"[dim]... ({len(lines) - max_lines} more lines)[/dim]")
                 break
-            safe = escape(visible(line))
+            text = visible(line)
+            body = text.rstrip("\\")
+            # Before the closing tag Rich reads two backslashes as one.
+            safe = escape(body) + "\\\\" * (len(text) - len(body))
             if line.startswith("+++") or line.startswith("---"):
                 rendered.append(f"[bold]{safe}[/bold]")
             elif line.startswith("@@"):

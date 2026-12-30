@@ -51,6 +51,11 @@ def user_permissions_dir(project_dir: Optional[str] = None) -> str:
 _NO_ANSWER = tuple([False, False, "command", None])
 
 
+def _visible_name(name: Any) -> str:
+    """An argument's name on one line, so that it cannot pass for another line of the prompt."""
+    return _visible(name).replace("\n", "\\n")
+
+
 def _visible(value: Any) -> str:
     """*value* as text, with control codes as escapes, so that it cannot rewrite the prompt."""
     text = str(value).replace("\r\n", "\n")
@@ -173,7 +178,7 @@ class InteractiveCLIApprovalBackend:
                 if len(shown) > self._SHOWN_CHARACTERS:
                     hidden = len(shown) - self._SHOWN_CHARACTERS
                     shown = f"{shown[:self._SHOWN_CHARACTERS]}... ({hidden:,} more characters)"
-                arg_strs.append(f"{key}={shown}")
+                arg_strs.append(f"{_visible_name(key)}={shown}")
             args_display = ", ".join(arg_strs)
         else:
             args_display = ""
@@ -261,7 +266,7 @@ class InteractiveCLIApprovalBackend:
     def _print_whole_call(request: ApprovalRequest) -> None:
         """Print every argument in full, with control codes as escapes."""
         for key, value in (request.arguments or {}).items():
-            print(f"  {key}: " + _visible(value).replace("\n", "\n    "))
+            print(f"  {_visible_name(key)}: " + _visible(value).replace("\n", "\n    "))
 
     def _read_answer(self, prompt: str) -> str:
         if self.ready_answers_only:

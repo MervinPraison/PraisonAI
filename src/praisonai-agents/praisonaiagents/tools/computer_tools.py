@@ -160,7 +160,7 @@ def computer_screenshot(path: str = "", return_image: bool = False) -> Union[str
             path = args.get("path")  # without one, nothing is saved
             try:
                 path = resolve_inside(None, path) if path else ""
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 return f"Action denied: {exc}"
     backend = _get_backend()
     if backend is None:

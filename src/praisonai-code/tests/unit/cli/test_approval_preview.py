@@ -149,3 +149,11 @@ def test_control_codes_of_a_change_are_shown_as_escapes(tmp_path, monkeypatch, c
     InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
     shown = capsys.readouterr().out
     assert "+one\\x1b[2K" in shown and "one\x1b" not in shown and "+three" in shown
+
+
+def test_an_argument_name_cannot_pass_for_a_line_of_the_prompt(capsys):
+    request = ApprovalRequest(tool_name="t", arguments={"a\x1b[2K\nRisk: low": "x"}, risk_level="high")
+    shown = InteractiveCLIApprovalBackend()._format_tool_call(request)
+    InteractiveCLIApprovalBackend._print_whole_call(request)
+    for text in (shown, capsys.readouterr().out.rstrip("\n")):
+        assert "\x1b" not in text and "\n" not in text

@@ -34,6 +34,7 @@ async def _async_tool(name):
 def test_two_identical_calls(monkeypatch, call, reuse, asked):
     backend, registry = _Backend(reuse), get_approval_registry()
     monkeypatch.setattr(registry, "_global_backend", backend)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
 
     def run():
         if call is _sync_tool:
