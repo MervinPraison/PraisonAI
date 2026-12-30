@@ -56,6 +56,9 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # ``(agent, window)`` while an autonomous run is in a turn: its iterations share one window.
 _run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=None)
 
+# ``(agent, text)``: what chat_with_context() retrieved for the turn it starts.
+_turn_context = contextvars.ContextVar("praisonai_turn_context", default=None)
+
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
@@ -1180,6 +1183,36 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
+    def _take_turn_context(self) -> Optional[str]:
+        """The text that chat_with_context() gave this turn. Only the turn it started gets it,
+        not one that a hook, a guardrail or a tool starts inside it."""
+        given = _turn_context.get()
+        if given is None or given[0] is not self:
+            return None
+        _turn_context.set(None)
+        return given[1]
+
+    def _with_context_block(self, llm_prompt: Any, context: Optional[str]) -> Any:
+        """Return ``llm_prompt`` plus ``context`` in the configured template. Neither is stored."""
+        if not context:
+            return llm_prompt
+        config = self._retrieval_config
+        template = (config.context_template if config is not None else "") or (
+            "<retrieved_context>\n{context}\n</retrieved_context>"
+        )
+        try:
+            block = template.format(context=context)
+        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
+            block = template.replace("{context}", context)
+        if not isinstance(llm_prompt, list):
+            return f"{llm_prompt}\n\n{block}"
+        parts = list(llm_prompt)
+        for i in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
+                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
+                return parts
+        return [*parts, {"type": "text", "text": block}]
+
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
 
@@ -1200,23 +1233,7 @@ class ChatMixin:
         if not wanted or not self.knowledge:
             return llm_prompt
         context, _ = self._get_knowledge_context(query, use_rag=True)
-        if not context:
-            return llm_prompt
-        template = (config.context_template if config is not None else "") or (
-            "<retrieved_context>\n{context}\n</retrieved_context>"
-        )
-        try:
-            block = template.format(context=context)
-        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
-            block = template.replace("{context}", context)
-        if not isinstance(llm_prompt, list):
-            return f"{llm_prompt}\n\n{block}"
-        parts = list(llm_prompt)
-        for i in range(len(parts) - 1, -1, -1):
-            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
-                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
-                return parts
-        return [*parts, {"type": "text", "text": block}]
+        return self._with_context_block(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:
         """Best-effort asynchronous turn-start retrieval."""
@@ -5702,6 +5719,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         'required' forces the LLM to call a tool before responding.
             ...other args...
         """
+        turn_context = self._take_turn_context()
+
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -5760,7 +5779,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             }
             with self._backend_turn(cancel_token) as _cancel:
                 _acquire_slot(self._rate_limiter, _cancel)
-                return self._delegate_to_backend(prompt, **delegation_kwargs)
+                return self._delegate_to_backend(prompt, context=turn_context, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5799,7 +5818,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self._start_run(prompt if isinstance(prompt, str) else str(prompt))
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
+                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel, turn_context=turn_context)
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
@@ -5848,7 +5867,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     _note_stopped_turn(self, _cancel)
                     _cancel.close()
 
-    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, turn_context=None):
         """Internal chat implementation (extracted for trace wrapping)."""
         # The stream this turn replaces may have stored the prompt already; a turn
         # started inside this one still stores its own.
@@ -5884,7 +5903,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return run_coroutine_from_any_context(
                 self._chat_via_cli_backend(
                     prompt, attachments=attachments, cancel_token=cancel_token,
-                    output_pydantic=output_pydantic,
+                    output_pydantic=output_pydantic, context=turn_context,
                 ), timeout=None,
             )
 
@@ -5922,9 +5941,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # guard returns before touching the backend.
         memory_prefetch_context = self._prefetch_memory(prompt)
         
-        llm_prompt = self._add_knowledge_context(
-            prompt, llm_prompt, force=force_retrieval, skip=skip_retrieval,
-        )
+        if turn_context is not None:  # the caller searched already
+            llm_prompt = self._with_context_block(llm_prompt, turn_context)
+        else:
+            llm_prompt = self._add_knowledge_context(
+                prompt, llm_prompt, force=force_retrieval, skip=skip_retrieval,
+            )
         model_prompt = self._apply_prompt_templates(llm_prompt)
         if self._using_custom_llm:
             # Track messages THIS turn appends so a failure rolls back only our

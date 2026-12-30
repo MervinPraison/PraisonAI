@@ -618,14 +618,15 @@ class ExecutionMixin:
             return RunOutcome.from_exception(exc)
         return self._outcome_for_result(result, _turn_error(turns, self))
 
-    def _delegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
+    def _delegate_to_backend(self, prompt: str, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Delegate execution to external managed backend (e.g., ManagedAgentIntegration).
         
         Also records the prompt and response in the Agent's chat_history so that
         PraisonAI's session management (SessionStore, auto_save) stays consistent
-        with managed-backend conversations.
+        with managed-backend conversations. ``context`` goes to the backend only.
         """
         import asyncio
+        message, prompt = prompt, self._with_context_block(prompt, context)
         
         # Check if backend satisfies ManagedBackendProtocol
         from praisonaiagents.agent.protocols import ManagedBackendProtocol
@@ -649,7 +650,7 @@ class ExecutionMixin:
         # ── Chat history & session linkage ──
         # Record prompt+response in chat_history so SessionStore/auto_save works
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
+            self._append_to_chat_history({"role": "user", "content": message})
             self._append_to_chat_history({"role": "assistant", "content": str(result)})
             # Link managed session ID into SessionStore gateway_session_id
             if hasattr(self.backend, 'managed_session_id'):
