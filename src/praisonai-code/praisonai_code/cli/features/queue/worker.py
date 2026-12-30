@@ -229,26 +229,21 @@ class WorkerPool:
             # Get tools from runtime registry (not from config, as functions can't be serialized)
             tools = QueueManager.get_tools_for_run(run.run_id)
             
-            # Create agent with session_id for history persistence
-            # Agent automatically restores history from JSON store when session_id is provided
             # Note: Agent uses 'llm' parameter, not 'model'
             agent = Agent(
                 name=agent_name,
                 instructions=agent_config.get("instructions", "You are a helpful assistant."),
                 llm=agent_config.get("model"),
                 tools=tools,
-                verbose=agent_config.get("verbose", False),
-                session_id=agent_config.get("session_id") or run.session_id,  # Use session for history
+                output="verbose" if agent_config.get("verbose") else None,
             )
             from .._approval_bridge import attach_file_permissions
             attach_file_permissions(agent, agent_config, {})
             
-            # Legacy: Inject chat history if provided (for backward compatibility)
-            # This is no longer needed as Agent now has built-in JSON persistence
-            # but we keep it for cases where chat_history is explicitly passed
+            # The caller keeps the session and passes its earlier messages
             if run.chat_history and not agent.chat_history:
                 agent.chat_history = list(run.chat_history)
-                logger.debug(f"Injected {len(run.chat_history)} messages from run.chat_history (legacy)")
+                logger.debug(f"Injected {len(run.chat_history)} messages from run.chat_history")
             
             # Check for cancellation before starting
             if self.scheduler.is_cancelled(run.run_id):
@@ -273,50 +268,39 @@ class WorkerPool:
                 except Exception:
                     pass
             
-            # Try streaming first
-            try:
-                async for chunk in self._stream_agent(agent, run.input_content):
-                    # Check for cancellation
+            # Once a provider attempt starts, surface its failure without replaying it.
+            async for chunk in self._stream_agent(agent, run.input_content):
+                # Check for cancellation
+                if self.scheduler.is_cancelled(run.run_id):
+                    logger.debug(f"Run {run.run_id} cancelled during execution")
+                    return
+
+                # Check for pause
+                while run.state == RunState.PAUSED:
+                    await asyncio.sleep(0.1)
                     if self.scheduler.is_cancelled(run.run_id):
-                        logger.debug(f"Run {run.run_id} cancelled during execution")
-                        self.scheduler.clear_cancel_token(run.run_id)
                         return
-                    
-                    # Check for pause
-                    while run.state == RunState.PAUSED:
-                        await asyncio.sleep(0.1)
-                        if self.scheduler.is_cancelled(run.run_id):
-                            return
-                    
-                    output_chunks.append(chunk)
-                    
-                    # Buffer the chunk
-                    stream_chunk = StreamChunk(
-                        run_id=run.run_id,
-                        content=chunk,
-                        chunk_index=chunk_index,
-                    )
-                    await buffer.push(stream_chunk)
-                    chunk_index += 1
-                    
-                    # Emit output callback
-                    if self.on_output:
-                        try:
-                            await self.on_output(run.run_id, chunk)
-                        except Exception as e:
-                            logger.error(f"Error in output callback: {e}")
-                            
-            except Exception as stream_error:
-                # Fallback to non-streaming
-                logger.debug(f"Streaming failed, falling back to sync: {stream_error}")
-                result = agent.chat(run.input_content)
-                output_chunks = [result]
-                
+
+                output_chunks.append(chunk)
+
+                # Buffer the chunk
+                stream_chunk = StreamChunk(
+                    run_id=run.run_id,
+                    content=chunk,
+                    chunk_index=chunk_index,
+                )
+                await buffer.push(stream_chunk)
+                chunk_index += 1
+
+                # Emit output callback
                 if self.on_output:
                     try:
-                        await self.on_output(run.run_id, result)
+                        await self.on_output(run.run_id, chunk)
                     except Exception as e:
                         logger.error(f"Error in output callback: {e}")
+
+            if not output_chunks:
+                raise getattr(agent, "_last_error", None) or RuntimeError("The model gave no answer")
             
             # Combine output
             full_output = "".join(output_chunks)
@@ -352,11 +336,10 @@ class WorkerPool:
             raise
             
         except Exception as e:
+            if await self.scheduler.fail(run.run_id, str(e)) is None:
+                return  # Cancellation already made the run terminal.
+
             logger.error(f"Run {run.run_id} failed: {e}", exc_info=True)
-            
-            # Mark as failed
-            failed_run = await self.scheduler.fail(run.run_id, str(e))
-            
             if self.on_error:
                 try:
                     await self.on_error(run.run_id, e)
@@ -364,7 +347,7 @@ class WorkerPool:
                     logger.error(f"Error in error callback: {callback_error}")
                     
         finally:
-            # Cleanup buffer
+            self.scheduler.clear_cancel_token(run.run_id)
             self._stream_buffers.pop(run.run_id, None)
     
     async def _stream_agent(self, agent, input_content: str):
@@ -373,19 +356,21 @@ class WorkerPool:
         
         Yields chunks of output text.
         """
-        # Try to use agent's async streaming if available
-        if hasattr(agent, 'astream'):
-            async for chunk in agent.astream(input_content):
+        # Choose the available route before invoking the agent.
+        async_stream = getattr(agent, "astream", None)
+        if callable(async_stream):
+            async for chunk in async_stream(input_content):
                 yield chunk
-        elif hasattr(agent, 'stream'):
+        elif callable(getattr(agent, 'stream', None)):  # Agent.stream is a flag
             # Wrap sync stream in async
             for chunk in agent.stream(input_content):
                 yield chunk
                 await asyncio.sleep(0)  # Yield control
         else:
             # No streaming available: yield full response at once (don't fake-stream)
-            result = agent.chat(input_content)
-            yield result
+            result = await agent.achat(input_content)
+            if result is not None:
+                yield result
     
     def get_stream_buffer(self, run_id: str) -> Optional[StreamBuffer]:
         """Get the stream buffer for a run."""
