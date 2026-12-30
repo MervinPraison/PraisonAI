@@ -370,15 +370,14 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             Dictionary with execution stats
         """
         if self._stats_lock is None:
-            # Not yet started: stats are all zero, no lock needed
-            execs, success, failed, total_cost = 0, 0, 0, 0.0
-        else:
-            # Take atomic snapshot of all counters
-            async with self._stats_lock:
-                execs = self._execution_count
-                success = self._success_count
-                failed = self._failure_count
-                total_cost = self._total_cost
+            # Never started: only execute_once() can have counted something
+            return self.get_stats_sync()
+        # Take atomic snapshot of all counters
+        async with self._stats_lock:
+            execs = self._execution_count
+            success = self._success_count
+            failed = self._failure_count
+            total_cost = self._total_cost
         
         return self._build_stats(
             execs=execs, success=success, failed=failed, total_cost=total_cost

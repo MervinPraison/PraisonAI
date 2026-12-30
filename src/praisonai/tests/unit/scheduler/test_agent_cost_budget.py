@@ -103,6 +103,9 @@ def test_execute_once_counts_its_cost_and_stops_at_the_budget(run_once):
     scheduler, answers = run_once(agent, times=4)
     assert answers == ["hello", "hello", None, None]
     assert scheduler._total_cost == pytest.approx(agent.total_cost) == pytest.approx(0.3)
+    stats = scheduler.get_stats()
+    stats = asyncio.run(stats) if asyncio.iscoroutine(stats) else stats
+    assert stats["total_cost_usd"] == pytest.approx(0.3)
 
 
 def test_a_failed_execute_once_is_billed_too(run_once, monkeypatch):
