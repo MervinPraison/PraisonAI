@@ -306,8 +306,9 @@ class ApprovalRegistry:
         self._active_scope: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
             "active_approval_scope", default=None
         )
-        self._yaml_approved_tools: contextvars.ContextVar[Set[str]] = contextvars.ContextVar(
-            "yaml_approved_tools", default=set()
+        # ``{tool: whether an ask rule still asks}``
+        self._yaml_approved_tools: contextvars.ContextVar[Dict[str, bool]] = contextvars.ContextVar(
+            "yaml_approved_tools", default={}
         )
 
         # Timeout for async approval calls
@@ -838,29 +839,29 @@ class ApprovalRegistry:
             )
 
     def set_yaml_approved_tools(self, tools: List[str]) -> contextvars.Token:
-        return self._yaml_approved_tools.set(set(tools))
+        return self._yaml_approved_tools.set(dict.fromkeys(tools, False))
 
-    def add_yaml_approved_tools(self, tools: List[str]) -> contextvars.Token:
+    def add_yaml_approved_tools(self, tools: List[str], unless_asked: bool = False) -> contextvars.Token:
         """Merge ``tools`` into the YAML-approved set without clobbering it.
+
+        With *unless_asked*, for tools that an app approves by default, an ``ask`` rule
+        about the call still asks.
 
         Unlike :meth:`set_yaml_approved_tools`, this preserves any tools already
         approved in the current context. Returns a token that can be passed to
         :meth:`reset_yaml_approved_tools` to restore the prior approval set.
         """
-        try:
-            current = set(self._yaml_approved_tools.get())
-        except LookupError:
-            current = set()
-        return self._yaml_approved_tools.set(current | set(tools))
+        current = self._yaml_approved_tools.get()
+        added = {tool: unless_asked and current.get(tool, True) for tool in tools}
+        return self._yaml_approved_tools.set({**current, **added})
 
     def reset_yaml_approved_tools(self, token: contextvars.Token) -> None:
         self._yaml_approved_tools.reset(token)
 
-    def is_yaml_approved(self, tool_name: str) -> bool:
-        try:
-            if tool_name not in self._yaml_approved_tools.get():
-                return False
-        except LookupError:
+    def is_yaml_approved(self, tool_name: str, asked: bool = False) -> bool:
+        """Whether *tool_name* is approved in this context; *asked* if a rule asks about this call."""
+        unless_asked = self._yaml_approved_tools.get().get(tool_name)
+        if unless_asked is None or (asked and unless_asked):
             return False
         if self.get_risk_level(tool_name) == "critical":
             return False
@@ -949,7 +950,7 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
         # YAML auto-approve
-        if self.is_yaml_approved(tool_name):
+        if self.is_yaml_approved(tool_name, asked=force):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
@@ -1055,7 +1056,7 @@ class ApprovalRegistry:
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
-        if self.is_yaml_approved(tool_name):
+        if self.is_yaml_approved(tool_name, asked=force):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 

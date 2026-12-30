@@ -3318,7 +3318,8 @@ class ToolExecutionMixin:
                                   and not self._is_interactive_session()
                                   and self._resolve_default_deny_set().intersection(
                                       (tool_name, *_server_names(self, tool_name, remote=True)))))
-                        or approval_registry.is_yaml_approved(tool_name)
+                        or approval_registry.is_yaml_approved(
+                            tool_name, asked=bool(manager_forces_approval or mcp_risk or own_name_risk))
                         or approval_registry._skill_grant_covers(tool_name, own_scope)
                         or (sticky and approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
