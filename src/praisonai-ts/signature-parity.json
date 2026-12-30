@@ -2001,7 +2001,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1286",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1299",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -5457,14 +5457,14 @@
     "Task.__init__": {
       "counts": {
         "alias": 0,
-        "camelCase": 31,
+        "camelCase": 32,
         "exact": 31,
         "flattened": 0,
         "mismatches": 7,
         "missing": 0,
-        "params": 62,
+        "params": 63,
         "ts_only": 2,
-        "ts_total": 65,
+        "ts_total": 66,
         "waived": 7
       },
       "params": [
@@ -7116,6 +7116,32 @@
           "type_text": "bool",
           "waived": null,
           "warnings": []
+        },
+        {
+          "canonical": "maxRetryDelay",
+          "default": 300,
+          "default_kind": "literal",
+          "gap": null,
+          "kind": "positional",
+          "match": "camelCase",
+          "name": "max_retry_delay",
+          "required": false,
+          "ts": {
+            "canonical": "maxRetryDelay",
+            "default": 300,
+            "default_kind": "literal",
+            "kind": "property",
+            "name": "maxRetryDelay",
+            "required": false,
+            "type_class": "number",
+            "type_text": "number"
+          },
+          "ts_members": null,
+          "ts_name": "maxRetryDelay",
+          "type_class": "number",
+          "type_text": "float",
+          "waived": null,
+          "warnings": []
         }
       ],
       "python": {
@@ -7146,7 +7172,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/types.ts:437",
+        "ctor_location": "src/praisonai-ts/src/agent/types.ts:441",
         "location": "src/praisonai-ts/src/agent/types.ts:131",
         "options_parameters": [
           "config"
@@ -7728,15 +7754,15 @@
   },
   "totals": {
     "alias": 8,
-    "camelCase": 93,
+    "camelCase": 94,
     "exact": 124,
     "flattened": 2,
     "mismatches": 28,
     "missing": 1,
-    "params": 228,
+    "params": 229,
     "surfaces": 17,
     "ts_only": 109,
-    "ts_total": 345,
+    "ts_total": 346,
     "waived": 29
   },
   "waivers": [

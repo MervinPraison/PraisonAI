@@ -68,11 +68,16 @@ def _in_order(*parts: str) -> str:
     return rf"(?m)^{found}.*{parts[-1]}"
 
 
+def _status_in_text(*codes: int) -> str:
+    """Pattern for an HTTP status code that stands alone, not inside a port, an id or an amount."""
+    return rf"(?:(?<![\w.,])|(?<=http))(?:{'|'.join(map(str, codes))})(?!\w|[.,]\d)"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
         r"rate.?limit",
-        r"429",
+        _status_in_text(429),
         r"too.?many.?request",
         r"resource.?exhausted", 
         r"quota.?exceeded",
@@ -88,15 +93,14 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"input.?too.?long",
         r"sequence.?too.?long",
         r"context.?window",
-        r"413",  # Request Entity Too Large
+        _status_in_text(413),  # Request Entity Too Large
         r"payload.?too.?large",
     ],
     
     ErrorCategory.AUTH: [
         r"authenticat",
         r"authoriz",
-        r"401", 
-        r"403",
+        _status_in_text(401, 403),
         r"invalid.?api.?key",
         _in_order("api.?key", "invalid"),
         r"permission.?denied", 
@@ -110,7 +114,7 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.INVALID_REQUEST: [
         _in_order("invalid", "request"),
         r"bad.?request",
-        r"400",
+        _status_in_text(400),
         r"malformed",
         _in_order("invalid", "parameter"),
         _in_order("unsupported", "model"),
@@ -122,7 +126,7 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.TRANSIENT: [
         r"timeout",
         r"timed.?out",
-        r"500", r"502", r"503", r"504",
+        _status_in_text(500, 502, 503, 504),
         r"internal.?server.?error",
         r"bad.?gateway", 
         r"service.?unavailable",

@@ -51,6 +51,7 @@ export function inheritedExecutionConfig(task: Task): Partial<TaskConfig> {
     if (task.execution !== undefined) inherited.execution = task.execution;
     if (task.hasOwnRetryLimit) inherited.maxRetries = task.maxRetries;
     inherited.retryDelay = task.retryDelay;
+    inherited.maxRetryDelay = task.maxRetryDelay;
     inherited.onError = task.onError;
     inherited.skipOnFailure = task.skipOnFailure;
     inherited.retainFullContext = task.retainFullContext;

@@ -181,6 +181,14 @@ class TestAgainstTheRealStore:
         back = store.get_chat_history("s1")[0]
         assert back["tool_calls"] == tool_calls
 
+    def test_an_empty_stream_leaves_no_blank_reply(self, key, tmp_path):
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = EncryptedSessionStore(DefaultSessionStore(session_dir=str(tmp_path)), key=key)
+        store.add_message("s1", "user", SECRET)
+        store.upsert_partial_assistant_message("s1", "", finalize=True)
+        assert [m["content"] for m in store.get_chat_history("s1")] == [SECRET]
+
     @pytest.mark.parametrize("strict", [False, True])
     def test_get_session_returns_decrypted_messages(self, key, tmp_path, strict, monkeypatch):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
@@ -206,3 +214,76 @@ class TestAgainstTheRealStore:
         monkeypatch.setattr(inner, "_load_session_from_disk", unreadable)
         with pytest.raises(OSError, match="temporary session read error"):
             store.get_session_strict("s1")
+
+
+class TestRecapsAndReplacedHistory:
+    @pytest.fixture
+    def stores(self, tmp_path, key, monkeypatch):
+        from praisonaiagents.session import DefaultSessionStore
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        inner = DefaultSessionStore(session_dir=str(tmp_path))
+        return tmp_path, inner, EncryptedSessionStore(inner, key=key)
+
+    @staticmethod
+    def _on_disk(folder):
+        return "".join(p.read_text() for p in folder.rglob("*") if p.is_file())
+
+    def test_the_recap_of_a_long_chat_is_encrypted(self, stores):
+        folder, _, store = stores
+        store.add_message("s1", "user", "hello")
+        assert store.append_compaction_checkpoint("s1", SECRET, tokens_before=9, metadata={"note": SECRET})
+        store.add_message("s1", "user", "next")
+
+        assert SECRET not in self._on_disk(folder)
+        assert [m["content"] for m in store.get_working_history("s1")] == [SECRET, "next"]
+        checkpoint = store.get_session("s1").last_compaction
+        assert (checkpoint.summary, checkpoint.metadata) == (SECRET, {"note": SECRET})
+
+    def test_an_empty_recap_is_not_written(self, stores):
+        _, inner, store = stores
+        store.add_message("s1", "user", "hello")
+        assert store.append_compaction_checkpoint("s1", "  ") is False
+        assert inner.get_session("s1").last_compaction is None
+
+    def test_a_replaced_history_is_encrypted(self, stores):
+        folder, _, store = stores
+        calls = [{"id": "c1", "type": "function", "function": {"name": "pay", "arguments": SECRET}}]
+        history = [
+            {"role": "user", "content": SECRET},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+        ]
+        assert store.set_chat_history("s1", history)
+
+        assert SECRET not in self._on_disk(folder)
+        rows = store.get_chat_history("s1")
+        assert rows[0]["content"] == SECRET
+        assert rows[1]["tool_calls"] == calls
+
+    def test_reading_a_session_leaves_the_store_encrypted(self, stores):
+        folder, inner, store = stores
+        store.add_message("s1", "user", SECRET)
+        assert store.get_session("s1").messages[0].content == SECRET
+        assert all(SECRET not in m.content for m in inner._cache["s1"].messages)
+
+
+def test_a_lean_store_looks_as_lean_when_it_is_wrapped(key):
+    """Callers check for a method and have another way without it."""
+    from praisonaiagents.session import DefaultSessionStore
+
+    class Lean:
+        def add_message(self, session_id, role, content, metadata=None):
+            return True
+
+        def get_chat_history(self, session_id, max_messages=None):
+            return []
+
+    wrapped = EncryptedSessionStore(Lean(), key=key)
+    for name in (
+        "get_working_history", "set_chat_history", "append_compaction_checkpoint",
+        "upsert_partial_assistant_message", "discard_partial_assistant_message",
+    ):
+        assert not hasattr(wrapped, name), name
+        assert callable(getattr(EncryptedSessionStore, name))
+        assert hasattr(DefaultSessionStore, name), name

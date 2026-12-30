@@ -2,7 +2,8 @@
  * Point an Agent at another model: for one turn when its own model is down
  * (`llm: { model, fallbackModels }`), or for good (`agent.switchModel()`).
  */
-import { parseModelString } from '../../llm/model-string';
+import { isVendor, parseModelString } from '../../llm/model-string';
+import { isOpenAIHost } from '../../llm/openaiClientOptions';
 import { isTransientError } from '../../llm/retry';
 import { Logger } from '../../utils/logger';
 import { setHidden } from '../../utils/hidden';
@@ -24,6 +25,13 @@ export interface Home extends Connection { providers: string[] }
 export const providerOf = (model: string, baseURL?: string): string =>
   (baseURL && !model.includes('/') ? 'openai' : parseModelString(model).providerId);
 
+/** Whether the agent talks to a server of the caller's own in OpenAI's format, as with `meta-llama/Llama-3.3-70B` and a `baseURL`. */
+function isOnOwnServer(agent: Agent): boolean {
+  const baseURL = agent['_baseURL'];
+  return agent['_backend']?.providerId === 'openai'
+    || Boolean(baseURL && !isOpenAIHost(baseURL)) && !isVendor(providerOf(agent['llm'], baseURL));
+}
+
 /**
  * `agent` now asks `model`. The key, the address and the headers are only for the provider they were
  * given for; `connection` takes their place when it is known better.
@@ -31,8 +39,7 @@ export const providerOf = (model: string, baseURL?: string): string =>
 export function pointAtModel(agent: Agent, model: string, connection?: Connection): void {
   if (typeof model !== 'string' || !model.trim()) throw new TypeError('The model must be a name, such as "gpt-6-luna" or "anthropic/claude-sonnet-5-5".');
   const now: Home = {
-    // The client that serves `meta-llama/Llama-3.3-70B` on the caller's own server is the one for `openai`.
-    providers: [providerOf(agent['llm'], agent['_baseURL']), ...(agent['_backend']?.providerId === 'openai' ? ['openai'] : [])],
+    providers: [providerOf(agent['llm'], agent['_baseURL']), ...(isOnOwnServer(agent) ? ['openai'] : [])],
     apiKey: agent['_apiKey'], baseURL: agent['_baseURL'], auth: agent.auth, fetch: agent['_plainFetch'],
   };
   const home = agent['_home'] ?? now;

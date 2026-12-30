@@ -60,6 +60,7 @@ describe('Task parity: construction and defaults', () => {
     expect(t.loopVar).toBe('item');
     expect(t.onError).toBe('stop');
     expect(t.retryDelay).toBe(0);
+    expect(t.maxRetryDelay).toBe(300);
     expect(t.taskType).toBe('task');
     expect(t.asyncExecution).toBe(false);
     expect(t.createDirectory).toBe(false);
@@ -155,6 +156,7 @@ describe('Task parity: every new field round-trips', () => {
       variables: { topic: 'AI' },
       skipOnFailure: true,
       retryDelay: 1.5,
+      maxRetryDelay: 20,
       onError: 'continue',
       handler,
       shouldRun,
@@ -215,6 +217,7 @@ describe('Task parity: every new field round-trips', () => {
     expect(t.variables).toEqual({ topic: 'AI' });
     expect(t.skipOnFailure).toBe(true);
     expect(t.retryDelay).toBe(1.5);
+    expect(t.maxRetryDelay).toBe(20);
     expect(t.onError).toBe('continue');
     expect(t.handler).toBe(handler);
     expect(t.shouldRun).toBe(shouldRun);

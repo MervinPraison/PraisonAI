@@ -185,7 +185,7 @@ export function planTasks(
   };
   const agents = plan.steps.map((step) => named(step.metadata.agent) ?? members[0]);
   const configs = plan.steps.map((step, index): TaskConfig => {
-    const task = originals.find(({ agent }) => agent?.name === agents[index]?.name)?.task;
+    const task = originals.find(({ agent, task: own }) => own && agent?.name === agents[index]?.name)?.task;
     return {
       name: `Plan Step ${index + 1}`,
       description: step.description,
@@ -199,6 +199,8 @@ export function planTasks(
         humanInput: task.humanInput,
         humanReviewPrompt: task.humanReviewPrompt,
         maxRetries: task.hasOwnRetryLimit ? task.maxRetries : undefined,
+        retryDelay: task.retryDelay,
+        maxRetryDelay: task.maxRetryDelay,
         outputJson: task.outputJson,
         outputPydantic: task.outputPydantic,
         config: task.config,
