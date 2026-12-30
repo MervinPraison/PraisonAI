@@ -1326,8 +1326,14 @@ export class Agent {
     await this._authPromise;
   }
 
+  /** Whether tools of `web` or `toolsets` wait to be attached, or were. */
+  private get hasConfiguredTools(): boolean {
+    return this._toolsLoading !== undefined || this._webInput !== undefined || this._toolsetToolNames.length > 0;
+  }
+
   /** Attach the `web` and `toolsets` tools once. A turn that starts meanwhile waits for them. */
-  private loadConfiguredTools(): Promise<void> {
+  private loadConfiguredTools(): Promise<void> | undefined {
+    if (!this.hasConfiguredTools) return undefined;
     return (this._toolsLoading ??= this.ensureToolsetTools().catch((error) => {
       this._toolsLoading = undefined;
       throw error;
@@ -1336,7 +1342,6 @@ export class Agent {
 
   private async ensureToolsetTools(): Promise<void> {
     const web = this._webInput;
-    if (web === undefined && this._toolsetToolNames.length === 0) return;
     attachedTools ??= await import('./features/attached-tools');
     // Each is tried once: what fails now would fail again on every turn.
     this._webInput = undefined;
@@ -1616,9 +1621,10 @@ export class Agent {
   }
 
   /**
-   * Initialize DB session - restore history on first chat (lazy)
+   * Initialize DB session - restore history on first chat (lazy). Most agents have none, and nothing to wait for.
    */
-  private initDbSession(): Promise<void> {
+  private initDbSession(): Promise<void> | undefined {
+    if (!this._dbRestore && (this.dbInitialized || !(this.dbAdapter ? this.autoRestore : this._sessionFiles))) return undefined;
     return (this._dbRestore ??= this.restoreDbSession().then(() => {
       if (this._savedUnrestored) this._dbRestore = undefined;
     }));
@@ -2153,7 +2159,7 @@ export class Agent {
    * A run marked with a `RunScope` (a team task, a handoff) is not part of this
    * agent's conversation and leaves no trace in it.
    */
-  private async runRecorded(
+  private runRecorded(
     prompt: string,
     previousResult: string | undefined,
     onToken: ((token: string) => void) | undefined,
@@ -2166,8 +2172,14 @@ export class Agent {
       this.runAndRecord(asked, previousResult, onToken, signal, onEvent, own));
     if (options?.resumeRunId !== undefined) this.checkDurable(true);
     else if (!this.durable) return run();
+    return this.runInJournal(previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run, signal ?? this.signal);
+  }
+
+  private async runInJournal(
+    prompt: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>, signal: AbortSignal | undefined,
+  ): Promise<string> {
     durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
-    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run, signal ?? this.signal);
+    return durableRuns.runDurably(this, prompt, options, run, signal);
   }
 
   private async runAndRecord(
@@ -2180,7 +2192,8 @@ export class Agent {
   ): Promise<string> {
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
-    await this.initDbSession();
+    const restoring = this.initDbSession();
+    if (restoring) await restoring;
     const askedAt = Date.now();
     const { durable, log } = runMarkOf(options) ?? {};
 
@@ -2275,12 +2288,14 @@ export class Agent {
       // What a tool or a hook that did not look at the signal still does after a cancelled turn is not told.
       onEvent = (event) => { if (!over) next(event); };
     }
-    return this.runAndNoteEnd(signal, notes, async (own, bounded) => {
+    const answering = this.runAndNoteEnd(signal, notes, async (own, bounded) => {
       const output = this.outputOf(options);
       const printer = !onToken && output.print ? answerPrinter() : undefined;
-      const run = (events = onEvent) => tracedTurn(this, prompt, events, own, (sink) =>
-        bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)),
-      ).finally(() => printer?.end());
+      const run = (events = onEvent) => {
+        const traced = tracedTurn(this, prompt, events, own, (sink) =>
+          bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)));
+        return printer ? traced.finally(() => printer.end()) : traced;
+      };
       const agent = { name: this.name, model: this.llm, budget: this._budget, meter: log?.meter };
       // Who takes the tokens prints the answer.
       const answer = await Logger.duringRun(onToken ? Logger.withoutAnswers(output.logs) : output.logs, () =>
@@ -2288,7 +2303,8 @@ export class Agent {
       // The one place that sets it, so that `getResult()` is right for every entry
       // point. A turn that throws leaves the previous answer in place.
       return (this._lastResult = notes.answer = answer);
-    }).finally(() => { over = true; });
+    });
+    return onEvent ? answering.finally(() => { over = true; }) : answering;
   }
 
   /** What this turn prints. */
@@ -2366,7 +2382,7 @@ export class Agent {
       if (step) step.said = turn.answerSchema && `${turn.transcript.answer}\n${response}`;
       try {
         const fitted = turn.answerSchema && !turn.answerFits ? await this.fitAnswer(turn, response) : response;
-        reflected = await this.applyReflection(turn, fitted, signal);
+        reflected = this._reflectionConfig ? await this.applyReflection(turn, fitted, signal) : fitted;
         // Reflection rewrites as free text. What no longer fits the schema is not an improvement.
         const said = reflected;
         if (turn.answerSchema && reflected !== fitted) reflected = await this.fitAnswer(turn, reflected).catch(() => fitted);
@@ -2450,13 +2466,17 @@ export class Agent {
     return { outputSchema, answerSchema };
   }
 
-  /** Load what the agent was given and every turn needs. Most have none of it. */
-  private async loadWhatTurnsNeed(): Promise<ProjectInstructions | null | undefined> {
+  /** Load what the agent was given and every turn needs. */
+  private async loadWhatTurnsNeed(): Promise<void> {
     if (this.auth !== undefined) await this.ensureAuthCredentials();
     if (this._projectInstructions === undefined) await this.ensureProjectInstructions();
     if (this._skillsInput !== undefined) await this.ensureSkills();
     await this.loadConfiguredTools();
-    return this._projectInstructions;
+  }
+
+  /** Whether there is nothing to load, as with most agents after their first turn. */
+  private get hasWhatTurnsNeed(): boolean {
+    return this.auth === undefined && this._projectInstructions !== undefined && this._skillsInput === undefined && !this.hasConfiguredTools;
   }
 
   /** Everything that comes before the first model call: see `loop/prepare.ts`. */
@@ -2471,7 +2491,8 @@ export class Agent {
       doomLoop: this._doomLoop,
       sendsSeed: this._useAISDKBackend || this._fetchWrapped,
       begin: (task) => { this._taskContext = task; },
-      ready: () => this.loadWhatTurnsNeed(),
+      ready: () => (this.hasWhatTurnsNeed ? undefined : this.loadWhatTurnsNeed()),
+      projectInstructions: () => this._projectInstructions,
       draftPlan: this.planning ? (asked, own) => this.draftPlan(asked, own, options) : undefined,
       defaults: () => ({
         temperature: this.defaultTemperature, streaming: this.streamEnabled, tools: this.tools, functions: this.toolFunctions, history: this.messages,
@@ -2528,7 +2549,7 @@ export class Agent {
     signal: AbortSignal | undefined,
     onEvent: ((event: AgentEvent) => void) | undefined,
   ): Promise<string> {
-    await Logger.debug(`Agent ${this.name} starting with prompt: ${turn.prompt}`);
+    if (Logger.debugging) await Logger.debug(`Agent ${this.name} starting with prompt: ${turn.prompt}`);
     const { transcript, tools } = turn;
     const history = turn.scope?.history ?? this.messages;
     try {
@@ -2546,7 +2567,8 @@ export class Agent {
         this._window?.fit(transcript, this.contextManager, tools);
         return this._window?.summarize(transcript, this.contextManager, (content) => this.askForSummary(content, messages, signal), signal);
       };
-      await fitContext();
+      const fitting = fitContext();
+      if (fitting) await fitting;
       if (!roundsDone) this._budget.ensureAffordable(billedName(this.llm), messages, this.defaultMaxTokens);
 
       // Until the run ends, so that callers can tell a completed run from a truncated one.
@@ -2908,14 +2930,13 @@ export class Agent {
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
     // Lazy init: restore history on first chat (like Python SDK)
-    await this.initDbSession();
-    
+    const restoring = this.initDbSession();
+    if (restoring) await restoring;
+
     // Check cache first. previousResult is part of the key: it is substituted
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
-    const run = async (own = options) => {
-      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
-    };
+    const run = (own = options) => this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
     if (!this.cache || options?.resumeRunId !== undefined) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run, prompt, options);
   }
@@ -3300,8 +3321,11 @@ export class Agent {
   }
 
   /** A run between the two states of the files that {@link undo} compares. */
-  private async savingFiles<T>(run: () => Promise<T>): Promise<T> {
-    if (!this._autonomyConfig?.snapshot) return run();
+  private savingFiles<T>(run: () => Promise<T>): Promise<T> {
+    return this._autonomyConfig?.snapshot ? this.betweenSnapshots(run) : run();
+  }
+
+  private async betweenSnapshots<T>(run: () => Promise<T>): Promise<T> {
     const failed = (error: any) => void Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`);
     const files = await this.fileHistory().catch(failed);
     const saved = await files?.begin().catch(failed);

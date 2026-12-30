@@ -98,9 +98,10 @@ export class OpenAIFetchClient implements ChatClient {
   }
 
   private async ask(path: string, params: any, options: RequestOptions, asked: AskedModel): Promise<any> {
+    const { apiKey } = this.options;
     const headers = joinHeaders(
       this.defaults,
-      { authorization: `Bearer ${await this.apiKey()}` },
+      { authorization: `Bearer ${typeof apiKey === 'function' ? await keyFrom(apiKey) : apiKey}` },
       this.options.defaultHeaders,
       { 'content-type': 'application/json' },
       options.headers
@@ -147,20 +148,18 @@ export class OpenAIFetchClient implements ChatClient {
       clearTimeout(timer);
     }
   }
+}
 
-  private async apiKey(): Promise<string> {
-    const { apiKey } = this.options;
-    if (typeof apiKey !== 'function') return apiKey!;
-    let key: unknown;
-    try {
-      key = await apiKey();
-    } catch (error: any) {
-      if (error instanceof OpenAIError) throw error;
-      throw Object.assign(new OpenAIError(`Failed to get token from 'apiKey' function: ${error?.message}`), { cause: error });
-    }
-    if (typeof key === 'string' && key) return key;
-    throw new OpenAIError(`Expected 'apiKey' function argument to return a string but it returned ${key}`);
+async function keyFrom(ask: () => unknown): Promise<string> {
+  let key: unknown;
+  try {
+    key = await ask();
+  } catch (error: any) {
+    if (error instanceof OpenAIError) throw error;
+    throw Object.assign(new OpenAIError(`Failed to get token from 'apiKey' function: ${error?.message}`), { cause: error });
   }
+  if (typeof key === 'string' && key) return key;
+  throw new OpenAIError(`Expected 'apiKey' function argument to return a string but it returned ${key}`);
 }
 
 /** The chunks of a streamed answer. Leaving early closes the connection. */

@@ -364,8 +364,8 @@ export class Logger {
         return this.runVerbosity?.getStore() ?? (this.unmarked.count > 0 ? this.unmarked.logs : this.outsideRuns);
     }
 
-    /** Whether lines that are no warning, which go to stdout, are left out. */
-    private static get silent(): boolean {
+    /** Whether lines that are no warning, which go to stdout, are left out. @internal */
+    static get silent(): boolean {
         return this.allowed !== 'all';
     }
 
@@ -473,6 +473,11 @@ export class Logger {
         }
     }
 
+    /** Whether debug lines are printed: a line that is not costs nothing when nobody makes it. @internal */
+    static get debugging(): boolean {
+        return this.level === LogLevel.DEBUG;
+    }
+
     static debug(message: string, context?: any): Promise<void> {
         return LogLevel.DEBUG < this.level ? NOTHING : this.log(LogLevel.DEBUG, message, context);
     }
@@ -527,11 +532,13 @@ export class Logger {
         }
     }
 
-    static async stopSpinner(success: boolean = true): Promise<void> {
-        // Not `silent`: a spinner started before a mute must still stop.
-        if (!this.verbose) return;
+    /** Not `silent`: a spinner started before a mute must still stop. @internal */
+    static get mayHaveSpinner(): boolean {
+        return this.verbose && this.pretty;
+    }
 
-        if (this.pretty) {
+    static async stopSpinner(success: boolean = true): Promise<void> {
+        if (this.mayHaveSpinner) {
             await (await prettyLogger()).stopSpinner(success);
         } else {
             // Already logged in startSpinner

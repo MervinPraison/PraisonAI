@@ -11,7 +11,7 @@ import type { Plan } from '../../planning';
 import type { ToolSearchConfig } from '../../config';
 import { Logger } from '../../utils/logger';
 import { notYetHonoured, unhonouredFor } from '../../utils/parity-notice';
-import { startHooks, type HookedAgent } from '../features/agent-hooks';
+import { hasAnyHook, startHooks, type HookedAgent } from '../features/agent-hooks';
 import type { AgentMemory } from '../features/agent-memory';
 import type { DoomLoopTracker } from '../features/autonomy';
 import { buildMultimodalPrompt, resolveTaskContext, withTaskContext, type PromptPart, type TaskContext } from '../features/chat-options';
@@ -112,7 +112,9 @@ export interface PrepareHost {
   /** Hears what the turn is about before any hook runs. */
   begin(task: TaskContext | undefined): void;
   /** Loads, once, what the agent was given and every turn needs. */
-  ready(): Promise<ProjectInstructions | null | undefined>;
+  ready(): Promise<void> | undefined;
+  /** Known once it is ready. */
+  projectInstructions(): ProjectInstructions | null | undefined;
   /** Only with `planning`. */
   draftPlan?(prompt: string, signal?: AbortSignal): Promise<Plan>;
   /** The agent's own settings, asked for once it is ready. */
@@ -140,16 +142,18 @@ export async function prepareTurn(
   // for the whole turn. Hooks are this SDK's observers, so they travel with those.
   const task = resolveTaskContext(opts);
   host.begin(task);
-  prompt = await startHooks(agent, prompt, withTaskContext({}, task));
+  if (hasAnyHook(agent.getHooks(), 'agent_start')) prompt = await startHooks(agent, prompt, withTaskContext({}, task));
 
   const extraSystem: string[] = [];
-  const instructions = await host.ready();
+  const loading = host.ready();
+  if (loading) await loading;
+  const instructions = host.projectInstructions();
   if (instructions?.forFilesIn) {
     const said = [...(runScopeOf(opts)?.history ?? host.defaults().history).map((m: any) => m.content), prompt];
     const forFiles = instructions.forFilesIn(said.filter((text) => typeof text === 'string').join('\n'));
     if (forFiles) extraSystem.push(forFiles);
   }
-  if (!opts.skipRetrieval) extraSystem.push(...await retrieveFor(host, prompt, signal));
+  if (!opts.skipRetrieval && (host.knowledge || host.memory)) extraSystem.push(...await retrieveFor(host, prompt, signal));
   if (host.learning) {
     learning ??= await import('../features/learning');
     extraSystem.push(...await learning.learnedSoFar(host.learning, agent.name));

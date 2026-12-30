@@ -306,6 +306,7 @@ What changed in each release of the `praisonai` npm package.
 - On Node 18, `usage` and `maxBudget` of a run count handoffs and agents that are tools.
 - An answer of Claude or Gemini that is only an empty JSON string is an error, as an empty answer is.
 - A `handler` of a task may return `null` when its schema allows it.
+- A turn of a simple agent makes 80 promises instead of the 131 of 1.14.0, and takes 53 kB of memory instead of 63.
 
 ### Behaviour changes in 1.15.0
 

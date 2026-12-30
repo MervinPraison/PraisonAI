@@ -398,14 +398,16 @@ export class OpenAIService {
         try {
             // Before the first await: after it, the stack no longer leads to the code that asked, which a blocked request names.
             checkModelRequest(this.model);
-            await (streaming
-                ? Logger.debug('Starting chat stream...', { model: this.model, messageCount: call.messages.length })
-                : Logger.startSpinner(call.onePrompt ? 'Generating text with OpenAI...' : 'Generating chat response...'));
+            if (streaming) {
+                if (Logger.debugging) await Logger.debug('Starting chat stream...', { model: this.model, messageCount: call.messages.length });
+            } else if (!Logger.silent) await Logger.startSpinner(call.onePrompt ? 'Generating text with OpenAI...' : 'Generating chat response...');
             const answer = await this.ask(call);
             const result = read(answer);
-            if (!streaming) await Logger.stopSpinner(true);
-            if (answer.tool_calls) await Logger.debug('Tool calls detected', { tool_calls: answer.tool_calls });
-            await (streaming ? Logger.debug('Chat stream completed') : Logger.section(call.onePrompt ? 'Generated Response' : 'Chat Response', answer.content));
+            if (!streaming && Logger.mayHaveSpinner) await Logger.stopSpinner(true);
+            if (answer.tool_calls && Logger.debugging) await Logger.debug('Tool calls detected', { tool_calls: answer.tool_calls });
+            if (streaming) {
+                if (Logger.debugging) await Logger.debug('Chat stream completed');
+            } else if (!Logger.silent) await Logger.section(call.onePrompt ? 'Generated Response' : 'Chat Response', answer.content);
             return result;
         } catch (error) {
             if (!streaming) await Logger.stopSpinner(false);
@@ -419,7 +421,7 @@ export class OpenAIService {
         const { signal, onToken, onToolCall, onFinish } = call;
         const messages = call.messages.map(convertToOpenAIMessage);
         const tools = call.tools?.map(convertToOpenAITool);
-        const client = await this.getClient();
+        const client = this.client ?? await this.getClient();
         let format = call.responseFormat;
         let wrapped = false;
         // The pieces of a streamed answer still have the wrapper around them; the answer that is returned has not.
