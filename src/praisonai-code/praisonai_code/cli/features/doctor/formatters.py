@@ -71,8 +71,10 @@ def redact_secrets(text: str, show_prefix_suffix: bool = False) -> str:
         result = pattern.sub(replace_match, result)
     
     # The kinds of keys that the list above does not name, as everywhere else
-    from praisonaiagents.secrets import redact_outbound
-
+    try:
+        from praisonaiagents.secrets import redact_outbound
+    except ImportError:  # doctor also reports a missing or broken praisonaiagents
+        return result
     return redact_outbound(result, assignments=not show_prefix_suffix)
 
 

@@ -1,6 +1,7 @@
 """The reports of ``doctor`` and the profiler mask every kind of key that the core knows."""
 
 import json
+import sys
 
 import pytest
 
@@ -20,6 +21,11 @@ def test_doctor(key, ends):
     assert X not in redact_secrets(text, ends)
     shown = json.dumps(redact_dict({"details": text, "list": [text, {"deep": text}]}, ends))
     assert X not in shown and "is wrong" in shown
+
+
+def test_doctor_reports_without_the_core_package(monkeypatch):
+    monkeypatch.setitem(sys.modules, "praisonaiagents.secrets", None)
+    assert redact_secrets(f"praisonaiagents is missing, key sk-{X}") == "praisonaiagents is missing, key ***REDACTED***"
 
 
 def test_doctor_leaves_its_own_words():
