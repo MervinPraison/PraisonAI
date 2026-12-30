@@ -3062,7 +3062,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         from ..agent.tool_execution import try_append_multimodal_tool_result
         return try_append_multimodal_tool_result(
-            messages, tool_result, tool_call_id, function_name, deferred_followups
+            messages, tool_result, tool_call_id, function_name, deferred_followups, model=self.model
         )
 
     def _get_tool_names_for_prompt(self, formatted_tools: Optional[List]) -> str:

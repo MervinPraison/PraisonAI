@@ -961,6 +961,7 @@ def format_tool_result_messages(
 # The text of a media-only tool reply: while the media is attached, and in later turns.
 MEDIA_ATTACHED_NOTE = "[tool returned media; see attached content]"
 MEDIA_DROPPED_NOTE = "[tool returned media; not kept in history]"
+MEDIA_UNREADABLE_NOTE = "[tool returned an image, which this model cannot read]"
 
 
 def build_tool_result_message_pair(
@@ -968,6 +969,7 @@ def build_tool_result_message_pair(
     tool_call_id: str,
     text_fallback: Optional[str] = None,
     function_name: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Optional[tuple]:
     """Return ``(tool_message, followup_user_message)`` for a multimodal result.
 
@@ -975,6 +977,9 @@ def build_tool_result_message_pair(
     that process multiple tool calls in one assistant turn keep all ``tool``
     replies consecutive (the provider contract) and append the media
     ``user`` message(s) only after the whole batch is handled.
+
+    For a ``model`` that is known to read no images there is no follow-up
+    (``None``); the ``tool`` reply has the text and says that an image is missing.
 
     Returns ``None`` for plain text/JSON results (existing path, no regression).
     """
@@ -1013,6 +1018,11 @@ def build_tool_result_message_pair(
         return None
 
     text_summary = "\n".join(c for c in text_summary_chunks if c).strip()
+    if model:
+        from ..llm.model_capabilities import cannot_read_images
+        if cannot_read_images(model):
+            text = "\n".join(filter(None, (text_fallback or text_summary, MEDIA_UNREADABLE_NOTE)))
+            return {"role": "tool", "tool_call_id": tool_call_id, "content": text}, None
     tool_text = text_fallback or text_summary or MEDIA_ATTACHED_NOTE
 
     tool_message = {
@@ -1028,7 +1038,7 @@ def build_tool_result_message_pair(
 
 
 def try_append_multimodal_tool_result(
-    messages, tool_result, tool_call_id, function_name=None, deferred_followups=None
+    messages, tool_result, tool_call_id, function_name=None, deferred_followups=None, model=None
 ) -> bool:
     """Append a multimodal (image/file) tool result if present.
 
@@ -1036,18 +1046,21 @@ def try_append_multimodal_tool_result(
     assistant turn stay consecutive (provider contract). The media-bearing
     ``user`` follow-up is collected into ``deferred_followups`` for the caller
     to flush after the whole batch; if no collector is supplied it is appended
-    directly. External tool text parts are fenced via ``function_name``.
+    directly. External tool text parts are fenced via ``function_name``. A
+    ``model`` that is known to read no images gets the text only.
 
     Returns True if the result was multimodal (caller should skip its default
     text-only tool message); False otherwise for the unchanged path.
     """
     try:
         pair = build_tool_result_message_pair(
-            tool_result, tool_call_id, function_name=function_name
+            tool_result, tool_call_id, function_name=function_name, model=model
         )
         if pair:
             tool_message, followup_message = pair
             messages.append(tool_message)
+            if followup_message is None:
+                return True
             if deferred_followups is not None:
                 deferred_followups.append(followup_message)
             else:

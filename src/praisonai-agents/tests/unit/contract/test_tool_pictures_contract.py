@@ -4,7 +4,8 @@ import base64
 
 import pytest
 
-from praisonaiagents import MemoryConfig
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.llm import model_capabilities
 from praisonaiagents.session import get_default_session_store
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, STATE, _agent, _cells, _tool_outputs, _turn, stub,
@@ -66,3 +67,24 @@ def test_continued_conversation_sends_the_picture(stub, mode):
     last = REQUESTS[-1][1]
     assert last["previous_response_id"] == "resp_1"
     assert [_kind(i) for i in last["input"]] == ["result", "picture"]
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_a_model_that_reads_no_images_gets_the_text(stub, monkeypatch, mode, route):
+    if route == "openai_client":
+        agent = Agent(name="c", instructions="hi", llm="o3-mini", tools=[screenshot], output="silent")
+    else:
+        model = {"litellm_chat": "openai/gpt-3.5-local", "litellm_responses": "openai/o3-mini"}[route]
+        monkeypatch.setitem(model_capabilities._get_litellm().model_cost, "openai/gpt-3.5-local",
+                            {"litellm_provider": "openai", "mode": "chat", "supports_vision": False})
+        agent = _agent(route, stub, tools=[screenshot], llm=model)
+    assert _turn(agent, mode) == "hello"
+    assert _tool_outputs()[-1] == "screen\n[tool returned an image, which this model cannot read]"
+    assert PNG not in str(REQUESTS)
+
+
+@pytest.mark.parametrize("model, expected", [
+    ("openai/o3-mini", True), ("o3-mini", True), ("gpt-4o-mini", False), ("azure/o3-mini-2025-01-31", True), ("o3", False),
+    ("openai/gpt-4o-mini-new", False), ("openai/local-model", False), ("", False)])
+def test_only_a_model_that_is_listed_as_blind_counts_as_blind(model, expected):
+    assert model_capabilities.cannot_read_images(model) is expected
