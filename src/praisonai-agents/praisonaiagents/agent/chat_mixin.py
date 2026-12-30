@@ -7855,8 +7855,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             finally:
                 self._exit_turn_tool_scope(scope_token)
 
+        durable_context = self._get_durable_run_context()
+
         def _restore_stream_history(messages):
-            durable_context = self._get_durable_run_context()
             if durable_context is None:
                 return messages
             scope_token = self._enter_turn_tool_scope(tools)
