@@ -739,7 +739,12 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             elif text == "/retry":
                 user_id = event.get("user", "unknown")
                 await self.route_turn(bot_message)
-                last_user_msg = get_last_user_message(self._session, user_id)
+                route = {
+                    "account": getattr(self.config, "account", "default"),
+                    "chat_id": str(event.get("channel", "")),
+                    "thread_id": event.get("thread_ts", "") or "",
+                }
+                last_user_msg = get_last_user_message(self._session, user_id, **route)
                 if not last_user_msg:
                     await say(
                         text="ℹ️ Nothing to retry — no previous message found.",
@@ -750,10 +755,8 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 try:
                     response = await self._session.chat(
                         self._agent, user_id, last_user_msg,
-                        chat_id=str(event.get("channel", "")),
-                        thread_id=event.get("thread_ts", "") or "",
                         message_id=event.get("ts", ""),
-                        account=getattr(self.config, "account", "default"),
+                        **route,
                     )
                     await say(text=response, thread_ts=event.get("ts"))
                 except Exception as e:  # noqa: BLE001 - surface a friendly message

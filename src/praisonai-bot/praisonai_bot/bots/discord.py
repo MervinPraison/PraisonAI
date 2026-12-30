@@ -356,6 +356,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         user_id,
                         account=getattr(self.config, "account", "default"),
                         chat_id=str(message.channel.id),
+                        chat_type=bot_message.channel.channel_type,
                     )
                     await message.reply("Session reset. Starting fresh conversation.")
                     return
@@ -424,7 +425,12 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                 elif command == "retry":
                     user_id = str(message.author.id)
                     await self.route_turn(bot_message)
-                    last_user_msg = get_last_user_message(self._session, user_id)
+                    route = {
+                        "account": getattr(self.config, "account", "default"),
+                        "chat_id": str(message.channel.id),
+                        "chat_type": bot_message.channel.channel_type,
+                    }
+                    last_user_msg = get_last_user_message(self._session, user_id, **route)
                     if not last_user_msg:
                         await message.reply(
                             "ℹ️ Nothing to retry — no previous message found."
@@ -434,10 +440,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                     try:
                         response = await self._session.chat(
                             self._agent, user_id, last_user_msg,
-                            chat_id=str(message.channel.id),
                             user_name=str(getattr(message.author, "name", "")),
                             message_id=str(message.id),
-                            account=getattr(self.config, "account", "default"),
+                            **route,
                         )
                         await message.reply(response)
                     except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -579,6 +584,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                     user_name=str(getattr(message.author, "name", "")),
                                     message_id=str(message.id),
                                     account=getattr(self.config, "account", "default"),
+                                    chat_type=bot_message.channel.channel_type,
                                     stream_callback=streamer.on_event,
                                 )
                                 send_result = self.fire_message_sending(
@@ -609,6 +615,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         response = await self._session.chat(
                             self._agent, user_id, text_to_send,
                             chat_id=channel_id,
+                            chat_type=bot_message.channel.channel_type,
                             user_name=str(getattr(message.author, "name", "")),
                             message_id=str(message.id),
                             account=getattr(self.config, "account", "default"),

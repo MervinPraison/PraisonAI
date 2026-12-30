@@ -105,7 +105,7 @@ class _Discord:
     async def start(self):
         await self.bot.start()
 
-    async def send(self, user, text, ts):
+    async def send(self, user, text, ts, group=""):
         async def _react(*_a):
             await asyncio.sleep(0.01)
 
@@ -115,8 +115,8 @@ class _Discord:
         author = SimpleNamespace(id=int(user), name=user, display_name=user, bot=False)
         await self.handlers["on_message"](
             SimpleNamespace(
-                id=ts, author=author, guild=None, content=text, attachments=[],
-                channel=SimpleNamespace(id=int(user) * 10, name="dm"), created_at=None,
+                id=ts, author=author, guild=group or None, content=text, attachments=[],
+                channel=SimpleNamespace(id=group or int(user) * 10, name="dm"), created_at=None,
                 reference=None, add_reaction=_react, remove_reaction=_react, reply=_reply,
             )
         )
@@ -164,7 +164,7 @@ class _Slack:
     async def start(self):
         await self.bot.start()
 
-    async def send(self, user, text, ts):
+    async def send(self, user, text, ts, group=""):
         async def _say(text="", **_kw):
             self.sent.setdefault(user, []).append(text)
 
@@ -172,7 +172,8 @@ class _Slack:
             lambda channel, say, response, **_kw: say(text=response)
         )
         await self.handlers["message"](
-            {"user": user, "channel": f"D{user}", "channel_type": "im", "ts": str(ts), "text": text},
+            {"user": user, "channel": group or f"D{user}", "channel_type": "channel" if group else "im",
+             "ts": str(ts), "text": text},
             _say,
         )
 
@@ -227,6 +228,20 @@ async def test_retry_runs_on_the_route_of_its_message(monkeypatch, adapter, prof
     assert chat.sent[ALICE][-1] == "main answers hi with search"
     key = f"profile:guests:{ALICE}" if profile else ALICE
     assert set(chat.bot._session._histories) == {key, BOB}
+
+
+@ADAPTERS
+async def test_retry_repeats_the_last_message_of_this_chat(monkeypatch, adapter):
+    chat = adapter(monkeypatch, group_policy="respond_all")
+    await chat.start()
+    chat.bot._session._session_scope = "per_chat"
+    chat.bot._session._attribution = ""
+    chat.bot.set_agent(_Agent("main"))
+    await chat.send(ALICE, "in the group", 1, group="C7")
+    await chat.send(BOB, "in private", 2)
+    for ts, where, text in ((3, "C7", "in the group"), (4, "", "in private")):
+        await chat.send(BOB, "/retry", ts, group=where)
+        assert chat.sent[BOB][-1].startswith(f"main answers {text} with")
 
 
 @ADAPTERS
