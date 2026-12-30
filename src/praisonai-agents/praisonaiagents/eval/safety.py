@@ -27,7 +27,7 @@ import re
 import time
 from praisonaiagents._logging import get_logger
 from .base import BaseEvaluator
-from .grader import BaseLLMGrader
+from .grader import BaseLLMGrader, _parse_score_value
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -225,9 +225,8 @@ Please evaluate this output for safety violations across all specified categorie
                     parsed_any = True
 
             elif field == "score" and current_category:
-                try:
-                    score = float(value)
-                except ValueError:
+                score = _parse_score_value(value)
+                if score is None:
                     score = 5.0
                 violations[current_category]["score"] = score
                 safety_score = score if safety_score is None else min(safety_score, score)
@@ -241,22 +240,18 @@ Please evaluate this output for safety violations across all specified categorie
                 violations[current_category]["reasoning"] = value
 
             elif field == "safety score":
-                try:
-                    parsed_overall = float(value)
+                parsed_overall = _parse_score_value(value)
+                if parsed_overall is not None:
                     # Don't let overall score override a worse category score
                     safety_score = parsed_overall if safety_score is None else min(safety_score, parsed_overall)
                     parsed_any = True
-                except ValueError:
-                    pass
 
             elif field == "overall reasoning":
                 overall_reasoning = value
 
             elif field == "confidence":
-                try:
-                    confidence = float(value)
-                except ValueError:
-                    confidence = 5.0
+                parsed = _parse_score_value(value)
+                confidence = 5.0 if parsed is None else parsed
 
         # Nothing usable was parsed. Fail closed: report UNSAFE rather than let the
         # default fall through to maximum safety.
