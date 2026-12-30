@@ -292,6 +292,9 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         self._streaming_config = config
         logger.debug("SlackBot: streaming configured, mode=%s", config.mode)
 
+    def _outbound_account(self) -> str:
+        return self._token.rpartition("-")[0]  # xoxb-<team>-<bot>, without the secret
+
     def _reply_needs_thread(self, thread_id: str) -> bool:
         """Whether a reply must be posted into a thread rather than the root.
 
@@ -739,7 +742,12 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             elif text == "/retry":
                 user_id = event.get("user", "unknown")
                 await self.route_turn(bot_message)
-                last_user_msg = get_last_user_message(self._session, user_id)
+                route = {
+                    "account": getattr(self.config, "account", "default"),
+                    "chat_id": str(event.get("channel", "")),
+                    "thread_id": event.get("thread_ts", "") or "",
+                }
+                last_user_msg = get_last_user_message(self._session, user_id, **route)
                 if not last_user_msg:
                     await say(
                         text="ℹ️ Nothing to retry — no previous message found.",
@@ -750,10 +758,9 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 try:
                     response = await self._session.chat(
                         self._agent, user_id, last_user_msg,
-                        chat_id=str(event.get("channel", "")),
-                        thread_id=event.get("thread_ts", "") or "",
                         message_id=event.get("ts", ""),
-                        account=getattr(self.config, "account", "default"),
+                        replay=True,
+                        **route,
                     )
                     await say(text=response, thread_ts=event.get("ts"))
                 except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -1291,8 +1298,13 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 return True
         return False
     
-    async def _send_long_message(self, say, text: str, thread_ts: Optional[str] = None) -> None:
-        """Send a long message, splitting with markdown-aware chunking."""
+    async def _send_long_message(
+        self, say, text: str, thread_ts: Optional[str] = None, *, channel_id: str = "",
+    ) -> None:
+        """Send a long message, splitting with markdown-aware chunking.
+
+        With ``channel_id`` it is stored first, retried and kept if it fails.
+        """
         from ._chunk import chunk_message, enforce_hard_cap
 
         max_len = min(self.config.max_message_length, 4000)
@@ -1302,16 +1314,24 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             return
 
         if len(text) <= max_len:
-            await say(text=text.strip(), thread_ts=thread_ts)
+            chunks = [text]
         else:
             chunks = chunk_message(text, max_length=max_len, preserve_fences=True)
             # Guarantee no chunk exceeds the platform cap; an over-cap code
             # fence would otherwise raise "msg_too_long" and drop the entire
             # reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len)
+        chunks = [chunk.strip() for chunk in chunks if chunk and chunk.strip()]
+        if not channel_id:
             for chunk in chunks:
-                if chunk and chunk.strip():
-                    await say(text=chunk.strip(), thread_ts=thread_ts)
+                await say(text=chunk, thread_ts=thread_ts)
+            return
+        async with self.stored_parts(chunks, channel_id=channel_id, thread_id=thread_ts or ""):
+            for chunk in chunks:
+                await self.deliver_outbound(
+                    lambda chunk=chunk: say(text=chunk, thread_ts=thread_ts),
+                    channel_id=channel_id, reply_text=chunk, thread_id=thread_ts,
+                )
     
     async def _send_response_with_media(
         self,
@@ -1329,7 +1349,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
 
         # Send text first if present
         if text:
-            await self._send_long_message(say, text, thread_ts=thread_ts)
+            await self._send_long_message(say, text, thread_ts=thread_ts, channel_id=channel_id)
         await self._maybe_send_voice_reply(
             channel_id, text, thread_ts=thread_ts,
             inbound_was_voice=inbound_was_voice,

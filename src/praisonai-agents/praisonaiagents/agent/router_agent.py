@@ -6,25 +6,18 @@ model selection based on task characteristics.
 """
 
 import os
-from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
+from contextvars import copy_context
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
 from .turn_lock import serial_aturn, serial_turn
+from .turn_model import TurnModelMixin, names_model
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..llm.model_router import ModelRouter
 from ..llm import LLM
 from ..trace.protocol import get_default_emitter
 
 logger = get_logger(__name__)
-
-# Per-turn model routing override, keyed by id(router_agent), so concurrent
-# turns (sync or async) on a shared RouterAgent never leak their selected model
-# into each other or mutate the shared base agent state.
-_TURN_MODEL_STATE: ContextVar[Optional[Dict[int, Dict[str, Any]]]] = ContextVar(
-    "praisonai_router_turn_model_state", default=None
-)
 
 class RouterAgent(Agent):
     """
@@ -110,20 +103,7 @@ class RouterAgent(Agent):
         # Lazily populated cache for models requiring the custom LLM backend
         self._llm_instances: Dict[str, LLM] = {}
 
-    def _active_turn_state(self) -> Optional[Dict[str, Any]]:
-        mapping = _TURN_MODEL_STATE.get()
-        if mapping is None:
-            return None
-        return mapping.get(id(self))
-
-    @property
-    def llm(self):
-        state = self._active_turn_state()
-        if state is not None:
-            return state["model"]
-        return self._base_llm
-
-    @llm.setter
+    @TurnModelMixin.llm.setter
     def llm(self, value):
         state = self._active_turn_state()
         if state is not None:
@@ -143,51 +123,6 @@ class RouterAgent(Agent):
         else:
             self._base_llm = value
 
-    @property
-    def _using_custom_llm(self):
-        state = self._active_turn_state()
-        if state is not None:
-            return state["using_custom_llm"]
-        return self._base_using_custom_llm
-
-    @_using_custom_llm.setter
-    def _using_custom_llm(self, value):
-        state = self._active_turn_state()
-        if state is not None:
-            state["using_custom_llm"] = value
-        else:
-            self._base_using_custom_llm = value
-
-    @property
-    def llm_instance(self):
-        state = self._active_turn_state()
-        if state is not None and state["llm_instance"] is not None:
-            return state["llm_instance"]
-        return super().llm_instance
-
-    @llm_instance.setter
-    def llm_instance(self, value):
-        state = self._active_turn_state()
-        if state is not None:
-            state["llm_instance"] = value
-        else:
-            Agent.llm_instance.fset(self, value)
-
-    @property
-    def _unified_dispatcher(self):
-        state = self._active_turn_state()
-        if state is not None:
-            return state["dispatcher"]
-        return self._base_unified_dispatcher
-
-    @_unified_dispatcher.setter
-    def _unified_dispatcher(self, value):
-        state = self._active_turn_state()
-        if state is not None:
-            state["dispatcher"] = value
-        else:
-            self._base_unified_dispatcher = value
-    
     def _process_models_config(self, models: Optional[Union[List[str], Dict[str, Any]]]) -> Dict[str, Any]:
         """Process the models configuration into a standardized format."""
         if not models:
@@ -290,7 +225,7 @@ class RouterAgent(Agent):
             return {
                 "model": model_name,
                 "using_custom_llm": True,
-                "llm_instance": super().llm_instance,
+                "llm_instance": self._ensure_llm_instance(),
                 "dispatcher": None,
                 "effective_model": model_name,
             }
@@ -345,19 +280,12 @@ class RouterAgent(Agent):
             state["effective_model"] = to_model
         return await super()._aemit_model_fallback(from_model, to_model, *args, **kwargs)
 
-    @contextmanager
-    def _turn_model(self, model_name: str):
-        """Scope model selection to the current turn without mutating shared agent state."""
-        prev = _TURN_MODEL_STATE.get()
-        state = self._build_turn_model_state(model_name)
-        state.update(original_model=model_name, usage_by_model={})
-        updated = {**(prev or {}), id(self): state}
-        token = _TURN_MODEL_STATE.set(updated)
-        try:
-            yield state
-        finally:
-            _TURN_MODEL_STATE.reset(token)
-            self._record_usage(state)
+    def _new_turn_model(self, model_name: str) -> Dict[str, Any]:
+        return {**super()._new_turn_model(model_name), "original_model": model_name, "usage_by_model": {}}
+
+    def _end_turn_model(self, state: Dict[str, Any]) -> None:
+        super()._end_turn_model(state)
+        self._record_usage(state)
 
     def _select_model_for_task(
         self,
@@ -496,9 +424,15 @@ class RouterAgent(Agent):
         except Exception as trace_error:
             logger.debug(f"Failed to emit trace event: {trace_error}")
 
+    def _model_is_given(self, config) -> bool:
+        """Whether ``config`` already names the model of this turn, so that routing has no say."""
+        return names_model(config) or bool((self._active_turn_state() or {}).get("configured"))
+
     @serial_turn
     def chat(self, prompt: str, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
+        if self._model_is_given(args[9] if len(args) > 9 else kwargs.get("config")):
+            return super().chat(prompt, *args, **kwargs)
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         with self._turn_model(selected_model):
             return super().chat(prompt, *args, **kwargs)
@@ -506,6 +440,8 @@ class RouterAgent(Agent):
     @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):
         """Async variant of routed chat() with turn-scoped model isolation."""
+        if self._model_is_given(args[9] if len(args) > 9 else kwargs.get("config")):
+            return await super().achat(prompt, *args, **kwargs)
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         with self._turn_model(selected_model):
             return await super().achat(prompt, *args, **kwargs)
@@ -513,6 +449,8 @@ class RouterAgent(Agent):
     def _start_stream_turn(self, prompt: str, **kwargs):
         """Route the streamed turn inside its own context across generator yields."""
         base_stream = super()._start_stream_turn
+        if self._model_is_given(kwargs.get("config")):
+            return (yield from base_stream(prompt, **kwargs))
 
         def routed_stream():
             selected_model = self._route(prompt, kwargs.get("tools"))

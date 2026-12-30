@@ -10,6 +10,7 @@ Provides commands for database persistence configuration and management:
 import os
 import sys
 import logging
+from contextlib import closing
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -290,7 +291,7 @@ def handle_run(args: list) -> bool:
     
     # Run agent with persistence
     try:
-        from praisonaiagents import Agent, db
+        from praisonaiagents import Agent, MemoryConfig, db
         
         db_instance = db(
             database_url=config["conversation_url"],
@@ -301,13 +302,13 @@ def handle_run(args: list) -> bool:
         agent = Agent(
             name=config["agent_name"],
             instructions=config["agent_instructions"],
-            db=db_instance,
-            session_id=config["session_id"],
-            verbose=True
+            memory=MemoryConfig(
+                db=db_instance, session_id=config["session_id"], user_id=config["user_id"]),
+            output="verbose"
         )
         
-        print(f"\n[Session: {agent.session_id}]")
         response = agent.chat(config["prompt"])
+        print(f"\n[Session: {agent.session_id()}]")
         print(f"\nAgent: {response}")
         
         db_instance.close()
@@ -335,42 +336,41 @@ def handle_resume(args: list) -> bool:
     try:
         from praisonaiagents import db
         
-        db_instance = db(database_url=config["conversation_url"])
-        
-        # Get session history
-        history = db_instance.on_agent_start(
-            agent_name="Resume",
-            session_id=config["session_id"],
-            user_id=config["user_id"]
-        )
-        
-        print(f"\n[Session: {config['session_id']}]")
-        print(f"Messages in history: {len(history)}")
-        
-        if config["show_history"]:
-            print("\n--- Conversation History ---")
-            for msg in history:
-                role = msg.role.upper()
-                content = msg.content[:100] + "..." if len(msg.content) > 100 else msg.content
-                print(f"[{role}] {content}")
-            print("--- End History ---\n")
-        
-        if config["continue_prompt"]:
-            from praisonaiagents import Agent
-            
-            agent = Agent(
-                name=config["agent_name"],
-                instructions=config["agent_instructions"],
-                db=db_instance,
-                session_id=config["session_id"],
-                verbose=True
-            )
-            
-            response = agent.chat(config["continue_prompt"])
-            print(f"\nAgent: {response}")
-        
-        db_instance.close()
-        
+        session_id = config["session_id"]
+        with closing(db(database_url=config["conversation_url"])) as db_instance:
+            session = db_instance.export_session(session_id)
+            if not session:
+                print(f"Error: Session {session_id} not found")
+                return True
+
+            history = session["messages"]
+            print(f"\n[Session: {session_id}]")
+            print(f"Messages in history: {len(history)}")
+
+            if config["show_history"]:
+                print("\n--- Conversation History ---")
+                for msg in history:
+                    role = msg["role"].upper()
+                    content = msg["content"]
+                    if len(content) > 100:
+                        content = content[:100] + "..."
+                    print(f"[{role}] {content}")
+                print("--- End History ---\n")
+
+            if config["continue_prompt"]:
+                from praisonaiagents import Agent, MemoryConfig
+
+                agent = Agent(
+                    name=config["agent_name"],
+                    instructions=config["agent_instructions"],
+                    memory=MemoryConfig(
+                        db=db_instance, session_id=session_id, user_id=config["user_id"]),
+                    output="verbose"
+                )
+
+                response = agent.chat(config["continue_prompt"])
+                print(f"\nAgent: {response}")
+
     except Exception as e:
         print(f"Error: {e}")
         return True

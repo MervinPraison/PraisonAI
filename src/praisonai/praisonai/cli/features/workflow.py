@@ -454,6 +454,7 @@ Example:
             return None
         
         # Detect type: job or hybrid → route to appropriate executor
+        workflow_type = None
         try:
             import yaml
             from praisonaiagents.utils.text_file import open_text
@@ -463,7 +464,7 @@ Example:
                 workflow_type = raw_data.get("type")
                 # Security: Block job/hybrid workflows unless explicitly allowed
                 if workflow_type in ("job", "hybrid"):
-                    if os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
+                    if "--dry-run" not in args and os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
                         self.print_status(
                             "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
                             "error"
@@ -484,8 +485,11 @@ Example:
                         from .hybrid_workflow import HybridWorkflowExecutor
                         executor = HybridWorkflowExecutor(raw_data, file_path)
                         return executor.run(args)
-        except Exception:
-            pass  # Fall through to agent workflow
+        except Exception as e:
+            if workflow_type in ("job", "hybrid"):
+                self.print_status(f"Workflow failed: {e}", "error")
+                return None
+            # Fall through to agent workflow
         
         manager = self._get_manager()
         if not manager:
@@ -587,10 +591,6 @@ Example:
             self.print_status(f"File not found: {file_path}", "error")
             return False
         
-        parser = self._get_parser()
-        if not parser:
-            return False
-        
         self.print_status(f"Validating: {file_path}", "info")
         
         try:
@@ -599,12 +599,22 @@ Example:
             from praisonaiagents.utils.text_file import open_text
             with open_text(file_path) as f:
                 raw_data = yaml.safe_load(f)
-            
+            if isinstance(raw_data, dict) and raw_data.get("type") in ("job", "hybrid"):
+                self._validate_job_workflow(raw_data, file_path)
+                return True
+
+            parser = self._get_parser()
+            if not parser:
+                return False
+
             # Check for non-canonical names and suggest canonical ones
             suggestions = self._get_canonical_suggestions(raw_data)
             
             workflow = parser.parse_file(file_path)
-            
+            if not workflow.steps:
+                self.print_status("Workflow has no steps to run. Add steps: to the file.", "error")
+                return False
+
             # Print validation results
             from rich import print as rprint
             from rich.table import Table
@@ -638,6 +648,12 @@ Example:
             self.print_status(f"✗ Validation failed: {e}", "error")
             return False
     
+    def _validate_job_workflow(self, data: Dict, file_path: str) -> None:
+        from praisonai_code.cli.features.hybrid_workflow import _validate_job_workflow_steps
+
+        _validate_job_workflow_steps(data, file_path)
+        self.print_status("✓ Workflow is valid!", "success")
+
     def _get_canonical_suggestions(self, data: Dict) -> List[str]:
         """
         Check for non-canonical field names and return suggestions.

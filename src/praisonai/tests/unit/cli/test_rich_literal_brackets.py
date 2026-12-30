@@ -121,6 +121,7 @@ def test_metrics_json_is_plain_text(monkeypatch, capsys, failure):
     from praisonai.cli.main import PraisonAI
 
     agent = Mock()
+    agent.run.return_value = "done"
     agent.start.return_value = "done"
     monkeypatch.setattr(praisonaiagents, "Agent", Mock(return_value=agent))
     model = "provider/model[variant]"

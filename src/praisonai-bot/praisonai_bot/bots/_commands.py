@@ -1154,10 +1154,13 @@ def check_code_skew(session_manager) -> Optional[str]:
     return None
 
 
-def _storage_key_for(session_manager, user_id: str) -> str:
-    """The key *user_id*'s session is stored under, or the user id itself."""
+def _storage_key_for(session_manager, user_id: str, **route: str) -> str:
+    """The key *user_id*'s session is stored under, or the user id itself.
+
+    *route* is what the turn gives ``chat()``: with ``per_chat`` the chat has the session.
+    """
     try:
-        return session_manager._storage_key(user_id)
+        return session_manager._storage_key(user_id, **route)
     except Exception:
         return user_id
 
@@ -1431,6 +1434,7 @@ def handle_recap_command(
     session_manager,
     user_id: str,
     agent: Optional["Agent"] = None,
+    **route: str,
 ) -> str:
     """Handle /recap — a read-only session summary on demand.
 
@@ -1443,11 +1447,12 @@ def handle_recap_command(
         session_manager: BotSessionManager instance.
         user_id: User ID issuing the command.
         agent: Current agent instance (unused; kept for dispatch symmetry).
+        route: ``account``, ``chat_id``, ``thread_id``, as the turn gives them.
 
     Returns:
         A short recap block, or guidance when there is nothing to recap.
     """
-    storage_key = _storage_key_for(session_manager, user_id)
+    storage_key = _storage_key_for(session_manager, user_id, **route)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1877,6 +1882,7 @@ def handle_resume_command(
 def get_last_user_message(
     session_manager,
     user_id: str,
+    **route: str,
 ) -> Optional[str]:
     """Return the most recent non-empty user message for *user_id*, or None.
 
@@ -1887,11 +1893,13 @@ def get_last_user_message(
     Args:
         session_manager: BotSessionManager instance.
         user_id: User ID issuing the command.
+        route: ``account``, ``chat_id``, ``thread_id``, ``chat_type``, as the
+            turn gives them.
 
     Returns:
         The previous user message text, or ``None`` if there is nothing to retry.
     """
-    storage_key = _storage_key_for(session_manager, user_id)
+    storage_key = _storage_key_for(session_manager, user_id, **route)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):

@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -32,6 +32,7 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -92,6 +93,23 @@ def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
     if "agent_id" in kwargs:  # The caller chose, also with None: every entry of the user
         scope.pop("visible_to", None)
     return {**scope, **kwargs}
+
+
+class _AgentAnswerModel:
+    """The model of an agent's own RAG: one call without tools, on the route ``chat()`` uses."""
+
+    def __init__(self, agent: "Agent"):
+        self._agent = agent
+
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None) -> str:
+        response = self._agent._chat_completion(
+            messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
+        )
+        if isinstance(response, str):  # a hook or model middleware answered
+            return response
+        if response is None:
+            raise RuntimeError("The model call returned no response; the log has the cause.")
+        return self._agent._extract_llm_response_content(response) or ""
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
@@ -297,7 +315,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -386,8 +404,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "cohere/command-r"),
+        ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "cohere/command-a-03-2025"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
     )
 
@@ -525,7 +543,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):
@@ -753,11 +772,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-5-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-5-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-5-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -5861,11 +5880,6 @@ Summary:"""
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # Get LLM instance for RAG
-                    llm = None
-                    if hasattr(self, 'llm_instance') and self.llm_instance:
-                        llm = self.llm_instance
-                    
                     # rerank=True without rerank_model has no backend reranker,
                     # so use the zero-dependency keyword reranker; with
                     # rerank_model the vector store already reranks.
@@ -5877,7 +5891,7 @@ Summary:"""
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,
                         config=rag_config_obj,
-                        llm=llm,
+                        llm=_AgentAnswerModel(self),
                         reranker=reranker,
                     )
                 except ImportError:
@@ -6090,21 +6104,22 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # The context gets the same input check as the message, by itself.
+        allowed, text, error = self._validate_input_with_guardrail(context.context)
+        if not allowed:
+            logger.warning("Agent %s: context blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._guardrail_blocked_message(error)
+        # For the request of this turn only: the history keeps the message itself.
+        token = _turn_context.set((self, text))
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context.reset(token)
 
-Context:
-{context.context}
-
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if isinstance(response, str) and citations_mode == "append" and context.has_citations:
+        answered = isinstance(response, str) and response != self._guardrail_blocked_message()
+        if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
@@ -7036,7 +7051,7 @@ Answer:"""
         keys in ``provider_runtime_configs``.
 
         Args:
-            model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
+            model_name: Model name string (e.g., "anthropic/claude-sonnet-5-5")
 
         Returns:
             Provider name if detectable, None otherwise
@@ -7083,7 +7098,7 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7169,7 +7184,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=self._apply_prompt_templates(prompt),
+                prompt=self._apply_prompt_templates(self._with_context_block(prompt, context)),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,
