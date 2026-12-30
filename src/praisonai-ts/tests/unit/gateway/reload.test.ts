@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { gatewayFromConfig, readGatewayConfig } from '../../../src/gateway/config';
+import { gatewayFromConfig, makeGateway, readGatewayConfig } from '../../../src/gateway/config';
 import { GatewayClient } from '../../../src/gateway/client';
 import { changedPaths, classifyReload } from '../../../src/gateway/reload';
 import { WebSocketGateway } from '../../../src/gateway/server';
@@ -400,6 +400,41 @@ it('stops a bot that was connecting when the gateway stopped', async () => {
   await new Promise((resolve) => setTimeout(resolve, 40));
   expect(api.to('getUpdates')).toHaveLength(polls);
   expect(adapter.isRunning).toBe(false);
+});
+
+it('stops the gateway while a removed bot is still disconnecting', async () => {
+  const loaded = await readGatewayConfig(file({ channels: { tg: telegram() } }));
+  gateway = makeGateway(loaded);
+  await gateway.start();
+  const bot = loaded.channels.tg;
+  const adapter = await bot.adapter() as any;
+  const disconnect = adapter.disconnect.bind(adapter);
+  let begin = () => {};
+  let release = () => {};
+  const began = new Promise<void>((resolve) => (begin = resolve));
+  const drain = new Promise<void>((resolve) => (release = resolve));
+  let disconnected: Promise<void> | undefined;
+  adapter.disconnect = () => {
+    begin();
+    return (disconnected = drain.then(disconnect));
+  };
+  const stoppingBot = jest.spyOn(bot, 'stop');
+
+  const reloading = reload(file({ channels: {} }));
+  await began;
+  const stopping = gateway.stop();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), 1000)));
+    expect(await Promise.race([stopping.then(() => true), deadline])).toBe(true);
+    expect(stoppingBot.mock.calls).toEqual([[{ answers: 'finish' }], []]);
+    expect(gateway.health().channels).toEqual({});
+    expect(await reloading).toMatchObject({ last_result: 'ok', changed_paths: ['channels.tg'] });
+  } finally {
+    clearTimeout(timer);
+    release();
+    await Promise.all([stopping, reloading, disconnected]);
+  }
 });
 
 it('removes a channel by hand', async () => {

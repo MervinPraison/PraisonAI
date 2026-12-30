@@ -205,8 +205,10 @@ export class GatewayReloads {
       applied.push(`channels.${name}`);
       if (host.channels.get(name) !== bot) return; // The program took it out, or put another one there.
       host.channels.delete(name);
-      await this.takeOffline(bot);
-      this.letGo(bot, true);
+      if (await within(this.takeOffline(bot), signal) === LATE) {
+        // Shutdown cancels the removed bot even if its transport is still disconnecting.
+        void bot.stop().catch(() => undefined);
+      } else this.letGo(bot, true);
     });
     for (const path of Object.keys(this.hooks)) if (!(path in sources.hooks)) {
       host.unregisterHook(path);
