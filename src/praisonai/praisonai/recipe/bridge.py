@@ -162,8 +162,13 @@ def execute_resolved_recipe(
         
     Returns:
         Recipe execution result
+
+    Raises:
+        RecipeExecutionError: The recipe did not succeed. ``details["status"]``
+            holds its status.
     """
     from praisonai.recipe.core import run
+    from praisonai.recipe.exceptions import RecipeExecutionError
     
     # Build options dict
     options = {
@@ -175,13 +180,19 @@ def execute_resolved_recipe(
     
     # Execute using core recipe.run
     result = run(
-        resolved.name,
+        str(Path(resolved.path).resolve()) if resolved.path else resolved.name,
         input=resolved.input_data,
         config=resolved.config,
         session_id=resolved.session_id,
         options=options,
     )
     
+    if not result.ok:
+        raise RecipeExecutionError(
+            result.error or f"Recipe ended with status {result.status}",
+            recipe=result.recipe,
+            details=result.to_dict(),
+        )
     return result
 
 
@@ -210,7 +221,7 @@ def execute_resolved_recipe_stream(
     
     # Execute using core recipe.run_stream
     for event in run_stream(
-        resolved.name,
+        str(Path(resolved.path).resolve()) if resolved.path else resolved.name,
         input=resolved.input_data,
         config=resolved.config,
         session_id=resolved.session_id,

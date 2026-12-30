@@ -12,6 +12,7 @@ import typer
 from typing import Optional
 from pathlib import Path
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(
@@ -1135,7 +1136,7 @@ def execute_javascript(
     try:
         result = asyncio.run(execute_js(page_id, code, port))
     except Exception as e:
-        console.print(f"[red]JavaScript error:[/red] {e}")
+        console.print(f"[red]JavaScript error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     
     console.print(f"[bold]Result:[/bold]")
@@ -1239,10 +1240,15 @@ def navigate_tab(
             console.print(f"[red]Error:[/red] {result['error'].get('message', result['error'])}")
             raise typer.Exit(1)
         
-        frame_id = result.get("result", {}).get("frameId", "")
+        error = result.get("result", {}).get("errorText")
+        if error:
+            console.print(f"[red]Error:[/red] {escape(error)}")
+            raise typer.Exit(1)
         console.print(f"[green]✓ Navigated to:[/green] {url}")
         console.print(f"   Tab: {target.get('title', 'Unknown')[:40]}")
         
+    except typer.Exit:
+        raise
     except asyncio.TimeoutError:
         console.print("[red]Timeout during navigation[/red]")
         raise typer.Exit(1)
@@ -1281,7 +1287,13 @@ def execute_script(
             console.print(f"[red]Error:[/red] {result['error'].get('message', result['error'])}")
             raise typer.Exit(1)
         
-        res = result.get("result", {}).get("result", {})
+        reply = result.get("result", {})
+        if "exceptionDetails" in reply:
+            from praisonai_browser.cdp_utils import js_error
+            console.print(f"[red]JavaScript error:[/red] {escape(js_error(reply['exceptionDetails']))}")
+            raise typer.Exit(1)
+
+        res = reply.get("result", {})
         value = res.get("value")
         res_type = res.get("type", "undefined")
         
@@ -1298,6 +1310,8 @@ def execute_script(
         else:
             console.print(f"[cyan]{value}[/cyan]")
             
+    except typer.Exit:
+        raise
     except asyncio.TimeoutError:
         console.print("[red]Timeout executing script[/red]")
         raise typer.Exit(1)
@@ -1351,6 +1365,8 @@ def capture_screenshot(
         console.print(f"   Tab: {target.get('title', 'Unknown')[:40]}")
         console.print(f"   Size: {len(img_bytes) // 1024} KB")
         
+    except typer.Exit:
+        raise
     except asyncio.TimeoutError:
         console.print("[red]Timeout capturing screenshot[/red]")
         raise typer.Exit(1)
@@ -2277,6 +2293,8 @@ def doctor_flow(
     
     if json_output:
         console.print(json_lib.dumps(results, indent=2))
+        if not results["summary"]["all_pass"]:
+            raise typer.Exit(1)
         return
     
     # Display results

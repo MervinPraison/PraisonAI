@@ -108,6 +108,12 @@ async def _connect_to_page(page_id: str, port: int = 9222):
     return await websockets.connect(ws_url)
 
 
+def js_error(details: Dict[str, Any]) -> str:
+    """The message of a Runtime.evaluate ``exceptionDetails``: a thrown error or value."""
+    thrown = details.get("exception", {})
+    return str(thrown.get("description") or thrown.get("value") or details.get("text") or "JavaScript error")
+
+
 async def execute_js(
     page_id: str,
     code: str,
@@ -148,7 +154,11 @@ async def execute_js(
         if "error" in response:
             raise RuntimeError(f"CDP error: {response['error']}")
         
-        result = response.get("result", {}).get("result", {})
+        reply = response.get("result", {})
+        if "exceptionDetails" in reply:
+            raise RuntimeError(js_error(reply["exceptionDetails"]))
+
+        result = reply.get("result", {})
         if result.get("type") == "undefined":
             return None
         return result.get("value", result)

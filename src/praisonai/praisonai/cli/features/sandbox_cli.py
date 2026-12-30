@@ -77,20 +77,20 @@ class SandboxHandler:
         """
         if not code and not file:
             print("Error: Provide code via --code or --file")
-            return
+            sys.exit(2)
         
         _ensure_backends()
         
         if file:
             if not os.path.exists(file):
                 print(f"Error: File not found: {file}")
-                return
+                sys.exit(1)
             with open(file, "r") as f:
                 code = f.read()
         
         sandbox = self._open_sandbox(sandbox_type, image)
         if sandbox is None:
-            return
+            sys.exit(1)
         from praisonaiagents.sandbox import ResourceLimits
         
         limits = ResourceLimits(timeout_seconds=timeout)
@@ -112,7 +112,9 @@ class SandboxHandler:
                     if result.error:
                         print(f"Error: {result.error}")
                 
-                return result.exit_code or 0
+                if result.status.value == "timeout":
+                    return 124
+                return result.exit_code or (0 if result.status.value == "completed" else 1)
             finally:
                 await sandbox.stop()
         
@@ -134,7 +136,7 @@ class SandboxHandler:
         _ensure_backends()
         sandbox = self._open_sandbox(sandbox_type, image)
         if sandbox is None:
-            return
+            sys.exit(1)
         from praisonaiagents.sandbox import ResourceLimits
         
         print(f"Starting {sandbox_type} sandbox shell...")
