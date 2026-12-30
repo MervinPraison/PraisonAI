@@ -49,6 +49,9 @@ class E2BSandbox:
             config: Optional sandbox configuration
         """
         self.config = config or SandboxConfig.e2b()
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("E2BSandbox", self.config)
         self._sandbox = None
         self._is_running = False
         
