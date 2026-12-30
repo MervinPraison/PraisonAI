@@ -12,7 +12,7 @@ let failure: Error;
 jest.mock('better-sqlite3', () => function Database() { throw failure; });
 
 const [major, minor] = process.versions.node.split('.').map(Number);
-const onNodeWithSqlite = major > 22 || (major === 22 && minor >= 13) ? it.each : it.skip.each;
+const onNodeWithSqlite = major > 22 || (major === 22 && minor >= 13) ? it : it.skip;
 
 describe('the learn store with a better-sqlite3 that cannot open a file', () => {
   let dir: string;
@@ -22,7 +22,7 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
   const unbuilt = new Error('Could not locate the bindings file. Tried: ...');
   const otherNode = Object.assign(new Error('was compiled against a different Node.js version'), { code: 'ERR_DLOPEN_FAILED' });
 
-  onNodeWithSqlite([['not built', unbuilt], ['built for another Node', otherNode]])('%s: saves to the file with Node\'s own SQLite', (_why, error) => {
+  onNodeWithSqlite.each([['not built', unbuilt], ['built for another Node', otherNode]])('%s: saves to the file with Node\'s own SQLite', (_why, error) => {
     failure = error;
     const file = path.join(dir, 'new', 'learn.db');
     const first = new SQLiteLearnBackend(file);
@@ -33,7 +33,7 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     again.close();
   });
 
-  onNodeWithSqlite([
+  onNodeWithSqlite.each([
     ['the default folder, for an agent', {}, { agentName: 'Learner' }],
     ['the default folder, for a user of an agent', {}, { agentName: 'Learner', userId: 'ann' }],
     ['a folder of its own', { storeDir: true }, { agentName: 'Learner' }],
@@ -57,6 +57,19 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     } finally {
       if (home === undefined) delete process.env.PRAISONAI_HOME; else process.env.PRAISONAI_HOME = home;
     }
+  });
+
+  onNodeWithSqlite('has both what was in SQLite before the driver broke, and what went to a file since', () => {
+    failure = unbuilt;
+    const storeDir = path.join(dir, 'notes');
+    const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
+    new PersonaStore({ backend }).add('Prefers metric units');
+    new PersonaStore({ agentName: 'Learner', storeDir }).add('Lives in Oslo');
+    const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend });
+    const known = () => open().listAll().map(({ content }) => content).sort();
+    expect(known()).toEqual(['Lives in Oslo', 'Prefers metric units']);
+    open().add('Is called Ann');
+    expect(known()).toEqual(['Is called Ann', 'Lives in Oslo', 'Prefers metric units']);
   });
 
   it('reports what is wrong with the file, and does not try another driver', () => {

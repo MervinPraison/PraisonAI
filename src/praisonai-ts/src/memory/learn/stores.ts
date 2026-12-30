@@ -391,8 +391,8 @@ const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`,
- * and else what is in `files`.
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`
+ * and what is in `files`.
  */
 class JSONStore {
   readonly storagePath: string;
@@ -414,15 +414,16 @@ class JSONStore {
   readsOld(): boolean {
     if (!this._old) return false;
     if (!this._backend) return !fs.existsSync(this.storagePath);
-    return !this._backend.exists(this._key) && (!this._files || this._backend.exists(this._old.key) || this._files.readsOld());
+    return !this._backend.exists(this._key) && (this._backend.exists(this._old.key) || Boolean(this._files?.readsOld()));
   }
 
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      const key = this.readsOld() ? this._old!.key : this._key;
-      return this._backend.load(key) ?? (this._files && !this._backend.exists(key) ? this._files.load() : null) ?? {};
+      const own = this._backend.load(this._key);
+      if (own || this._backend.exists(this._key)) return own ?? {};
+      return { ...(this._old && this._backend.load(this._old.key)), ...this._files?.load() };
     }
     const file = this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
     let text: string;
