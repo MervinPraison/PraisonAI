@@ -4533,6 +4533,7 @@ CONCISE SUMMARY:"""
         import concurrent.futures
 
         if not parallel_step.steps:  # as an if_() without a matching branch
+            all_variables["parallel_outputs"] = []
             return {"steps": [], "output": previous_output, "variables": all_variables, "stop": False, "failed": False}
         
         results = []

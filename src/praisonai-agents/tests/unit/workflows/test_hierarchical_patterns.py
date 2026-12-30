@@ -170,6 +170,15 @@ def test_an_empty_parallel_block_hands_the_earlier_output_on(process, agent, ask
     assert "first answer" in asked[-1][1]
 
 
+def test_an_empty_parallel_block_clears_the_outputs_of_the_block_before(agent, manager):
+    seen = []
+    look = Task(name="look", handler=lambda context: seen.append(context.variables["parallel_outputs"]) or "ok")
+
+    run([parallel([agent("p1")]), parallel([]), look])
+
+    assert seen == [[]]
+
+
 def test_pattern_calls_each_hook_once_with_its_name(agent, manager):
     events = []
     hooks = WorkflowHooksConfig(
