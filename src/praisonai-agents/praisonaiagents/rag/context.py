@@ -126,8 +126,11 @@ def deduplicate_chunks(
         if not isinstance(metadata, dict):
             metadata = {}
         
+        # Filename-only stores still identify distinct sources for citations.
         source = _extract_metadata_value(result, metadata, "source", "")
-        
+        if not source:
+            source = _extract_metadata_value(result, metadata, "filename", "")
+
         chunk_id = _chunk_hash(text, source)
         
         if chunk_id not in seen_hashes:
