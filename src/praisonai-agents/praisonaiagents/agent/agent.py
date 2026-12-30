@@ -6316,6 +6316,8 @@ Your Role: {self.role}
         it stays auditable without reaching the caller. The rejection is also
         exposed programmatically via :attr:`last_guardrail_error`.
         """
+        if isinstance(error, (BudgetExceededError, InterruptedError)):
+            raise error  # the turn was stopped; no guardrail refused anything
         self._mark_db_run_error()
         self._mark_planned_turn_blocked()
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
@@ -6597,7 +6599,7 @@ Your Role: {self.role}
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            time.sleep(total_delay)
+            self._wait_in_turn(total_delay)
 
             # Regenerate response for retry
             try:
@@ -6621,6 +6623,8 @@ Your Role: {self.role}
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -6645,6 +6649,7 @@ Your Role: {self.role}
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .retry_utils import interruptible_sleep
         from .tool_execution import _active_turn_cancel
 
         turn = _active_turn_cancel.get()
@@ -6694,7 +6699,7 @@ Your Role: {self.role}
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            await asyncio.sleep(total_delay)
+            await interruptible_sleep(total_delay, check_interval=0.05, interrupt_fn=self._turn_is_over)
 
             # Regenerate response for retry (async version)
             try:
@@ -6719,6 +6724,8 @@ Your Role: {self.role}
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
