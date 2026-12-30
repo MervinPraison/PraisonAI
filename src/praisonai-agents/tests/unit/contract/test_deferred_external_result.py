@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.tools.call_executor import defer, get_deferred_resolver
 from praisonaiagents.tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN, wrap_if_external
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
@@ -17,12 +18,12 @@ def _fenced(text):
     return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{text}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
 
 
-def _tool(name, handle, ready=False):
+def _tool(name, handle, ready=False, note=NOTE):
     def tool(query: str):
         """Look something up."""
         if ready:
             get_deferred_resolver().resolve(handle, LATE)
-        return defer(note=NOTE, handle_id=handle)
+        return defer(note=note, handle_id=handle)
 
     tool.__name__ = name
     return tool
@@ -39,8 +40,7 @@ def test_note_and_late_result(stub, route, mode, name):  # noqa: F811
     assert [json.loads(sent) for sent in _tool_outputs()] == [mark(NOTE)]
 
     assert get_deferred_resolver().resolve(handle, LATE)
-    if (route, mode) != ("openai_client", "achat"):  # keeps only a result that comes during the turn
-        assert agent.chat_history[-1]["content"] == f"[deferred:{name}] {mark(LATE)}"
+    assert agent.chat_history[-1]["content"] == f"[deferred:{name}] {mark(LATE)}"
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -58,6 +58,35 @@ def test_structured_late_result(stub, value):  # noqa: F811
     _turn(agent, "chat")
     get_deferred_resolver().resolve("external-structured", value)
     assert agent.chat_history[-1]["content"] == f"[deferred:web_search] {_fenced(value)}"
+
+
+def test_short_note_and_late_result_are_marked_too():
+    wrapped = wrap_if_external("web_search", defer(note="queued", handle_id="h"))
+    assert wrapped.note == _fenced("queued")
+    assert wrapped.late_message("web_search", "done") == f"[deferred:web_search] {_fenced('done')}"
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("route", ROUTES)
+def test_output_limit_keeps_the_late_result(stub, route, mode):  # noqa: F811
+    handle = f"limited-{route}-{mode}"
+    agent = _agent(route, stub, tools=[_tool("local_lookup", handle, note=NOTE * 9)],
+                   tool_config=ToolConfig(output_limit=200))
+    assert _turn(agent, mode) == "hello"
+    note = json.loads(_tool_outputs()[0])
+    assert note.startswith(NOTE) and len(note) < len(NOTE * 9)
+    assert get_deferred_resolver().resolve(handle, LATE)
+    assert agent.chat_history[-1]["content"] == f"[deferred:local_lookup] {LATE}"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_late_result_follows_its_call(stub, mode):  # noqa: F811
+    agent = _agent("openai_client", stub, tools=[_tool("local_lookup", f"order-{mode}", ready=True)])
+    _turn(agent, mode)
+    late = f"[deferred:local_lookup] {LATE}"
+    kinds = ["late" if m["content"] == late else "call" if m.get("tool_calls") else m["role"]
+             for m in agent.chat_history]
+    assert kinds == ["user", "call", "tool", "late", "assistant"]
 
 
 def test_wrap_keeps_the_handle():

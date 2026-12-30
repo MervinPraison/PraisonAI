@@ -1907,7 +1907,7 @@ class ChatMixin:
         else:
             self._persist_message("assistant", text)
 
-    async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):
+    async def _acommit_assistant_messages(self, reply, persist, tool_turns=(), deferred=None):
         for turn in tool_turns:
             normalized = self._normalize_tool_turn(turn)
             self._append_to_chat_history(normalized)
@@ -1917,6 +1917,8 @@ class ChatMixin:
                 tool_calls=normalized.get("tool_calls"),
                 tool_call_id=normalized.get("tool_call_id"),
             )
+        if deferred is not None:
+            deferred.release()
         if reply is _STOPPED_TURN:
             return
         text = self._assistant_reply_text(reply)
@@ -1924,7 +1926,7 @@ class ChatMixin:
         if persist:
             await self._apersist_message("assistant", text)
 
-    async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None, session_prompt=None):
+    async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None, session_prompt=None, deferred=None):
         """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
         if tool_turns or session_prompt is not None:
             # Finish the exchange even if the caller cancels during the write.
@@ -1932,11 +1934,11 @@ class ChatMixin:
                 self._async_db_hook(name)
                 for name in ("on_assistant_message", "on_tool_message", "on_agent_message")
             ):
-                commit = self._acommit_assistant_messages(reply, persist, tool_turns)
+                commit = self._acommit_assistant_messages(reply, persist, tool_turns or (), deferred)
             else:
                 commit = asyncio.to_thread(
                     self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
-                    session_prompt=session_prompt,
+                    deferred=deferred, session_prompt=session_prompt,
                 )
             pending = asyncio.create_task(commit)
             try:
@@ -5337,6 +5339,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             self._mark_planned_turn_blocked()
             return f"[LLM request blocked by hook: {_block_reason}]"
 
+        # As on the sync path: a late result goes to the history that a later turn replays.
+        turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
+        if turn_agent is not self:
+            deferred_sink = self._deferred_result_sink()
+
         # Execute unified async dispatch with all necessary parameters
         # Includes all parameters from both legacy paths to ensure full compatibility
         try:
@@ -5344,9 +5351,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             adapter = getattr(dispatcher, "adapter", None)
             dispatched_llm = adapter.llm if isinstance(adapter, LiteLLMAdapter) else None
-            usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else self._loop_usage_kwargs(
-                sync_rate_limit=_sync_rate_limit, model=dispatched_model
-            )
+            usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else {
+                "deferred_history_sink": deferred_sink,
+                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit, model=dispatched_model),
+            }
             dispatch_kwargs = dict(
                 **usage_kwargs,
                 cancel_token=cancel_token,
@@ -6854,7 +6862,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
-        chat_history_length = None
+        chat_history_length = _deferred = None
 
         # Async adapters are awaited (sync adapters are offloaded by
         # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
@@ -7082,6 +7090,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # _clear_turn_tracking() ran at the top of this turn, so this list is
             # cleaned up when the next turn on this task starts.
             self._begin_turn_tracking()
+            # As in chat(): late results come after the calls that this turn stores with its reply.
+            _add_result = self._deferred_result_sink()
+            _deferred = _DeferredResults(
+                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
+            _deferred.hold()
+            _deferred_token = _turn_deferred.set((self, _deferred))
 
             # Store chat history length for potential rollback
             chat_history_length = len(self.chat_history)
@@ -7092,7 +7106,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Extract text from multimodal prompts
                 normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
             
-            commit_reply = await self._astage_prompt(normalized_content, llm_prompt)
+            commit_reply = partial(await self._astage_prompt(normalized_content, llm_prompt), deferred=_deferred)
 
             # --- Proactive Context Budget Management (async standard OpenAI path) ---
             try:
@@ -7579,6 +7593,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # cleanup treated its committed messages as still live. Rollback in
             # the except blocks above already read ownership before this runs.
             self._clear_turn_tracking()
+            if _deferred is not None:
+                _turn_deferred.reset(_deferred_token)
+                _deferred.release()
 
     async def _achat_completion(self, response, tools, reasoning_steps=False, messages=None, *, tool_turns=None):
         """Async version of _chat_completion method.

@@ -2010,6 +2010,11 @@ class ToolExecutionMixin:
         and async tool paths so both send the model the same bounded result.
         Never raises: on any failure the result is returned unchanged.
         """
+        from ..tools.call_executor import DeferredToolResult
+        if isinstance(result, DeferredToolResult):
+            # Only the note goes to the model now; the handle brings the late result.
+            note = self._truncate_tool_result(function_name, str(result.note), tool_call_id)
+            return result if note == result.note else dataclasses.replace(result, note=note)
         try:
             result_str = str(result)
             

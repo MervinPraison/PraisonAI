@@ -43,6 +43,8 @@ already used everywhere else in this package (``Agent(guardrail=fn)``,
   the user.
 * A bare ``True`` / ``False`` works too, as does a
   :class:`~praisonaiagents.guardrails.GuardrailResult`.
+* A :class:`~praisonaiagents.guardrails.GuardrailRetry`, returned or raised, blocks
+  with its feedback as the reason. The function may also be ``async def``.
 * ``None`` (a validator that only ever returns ``False`` to object, and falls
   off the end otherwise) means "no opinion" - allow unchanged. The deny path is
   explicit, so nothing is lost by being permissive here.
@@ -57,11 +59,13 @@ reuse an existing guardrail unchanged.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from .chain import GuardrailChain, is_plain_function
 from .guardrail_result import GuardrailResult
+from .retry import GuardrailRetry
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +93,14 @@ ATTR_FOR = {INPUT: "input_guardrails", OUTPUT: "output_guardrails"}
 _CACHE_ATTR = "_praison_tool_guardrail_chains"
 
 
+def _settled(outcome: Any) -> Any:
+    """The verdict itself: that of an ``async def`` guardrail is awaited."""
+    if inspect.isawaitable(outcome):
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        return run_coroutine_from_any_context(outcome)
+    return outcome
+
+
 def _interpret(outcome: Any, original: Any, default_reason: str) -> Tuple[bool, Any, str]:
     """Normalise a user guardrail's return value into ``(ok, value, reason)``.
 
@@ -99,6 +111,9 @@ def _interpret(outcome: Any, original: Any, default_reason: str) -> Tuple[bool, 
         # "No opinion": a validator that objects explicitly (returns False or
         # raises) and simply falls off the end on the happy path.
         return True, original, ""
+
+    if isinstance(outcome, GuardrailRetry):
+        return False, original, outcome.feedback
 
     if isinstance(outcome, GuardrailResult):
         if outcome.success:
@@ -144,7 +159,7 @@ class _CallableToolGuardrail:
         self.name = name or getattr(fn, "__name__", None) or type(fn).__name__
 
     def _run(self, value: Any) -> Tuple[bool, Any, str]:
-        return _interpret(self._fn(value), value, _DEFAULT_REASON[self.direction])
+        return _interpret(_settled(self._fn(value)), value, _DEFAULT_REASON[self.direction])
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<{type(self).__name__} {self.name}>"
@@ -219,7 +234,9 @@ class ToolGuardrailChain(GuardrailChain):
             if method is None:
                 continue
             try:
-                ok, processed = method(tool_name, value, **kwargs)
+                ok, processed = _settled(method(tool_name, value, **kwargs))
+            except GuardrailRetry as e:
+                return False, e.feedback  # the author's message to the model, as it is
             except Exception as e:  # noqa: BLE001
                 name = getattr(guardrail, "name", type(guardrail).__name__)
                 if self.fail_open:
