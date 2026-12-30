@@ -673,3 +673,31 @@ def test_generation_status_detects_missing_answers_and_preserves_empty_text(asyn
         assert empty.metadata["generation_failed"] is False
         assert empty.answer == ""
         assert empty.citations
+
+
+def test_retrieve_keeps_identical_passages_from_different_filenames():
+    from praisonaiagents.knowledge.models import SearchResultItem
+    from praisonaiagents.rag.pipeline import RAG
+
+    store = MagicMock()
+    store.search.return_value = [
+        SearchResultItem(text="Net 30", filename="a.pdf", score=1.0),
+        {"text": "Net 30", "metadata": {"filename": "b.pdf"}, "score": 0.9},
+        {"text": "Net 30", "filename": "a.pdf", "score": 0.8},
+    ]
+    pack = RAG(knowledge=store).retrieve("payment terms", top_k=3)
+
+    assert [c.source for c in pack.citations] == ["a.pdf", "b.pdf"]
+    assert [pack.context[a:b] for a, b in pack.metadata["chunk_spans"]] == ["Net 30", "Net 30"]
+
+
+def test_retrieve_prefers_source_path_over_shared_basename():
+    from praisonaiagents.rag.pipeline import RAG
+
+    store = MagicMock()
+    store.search.return_value = [
+        {"text": "Net 30", "filename": "terms.pdf", "source": path, "score": 1.0}
+        for path in ("a/terms.pdf", "b/terms.pdf", "a/terms.pdf")
+    ]
+    pack = RAG(knowledge=store).retrieve("payment terms", top_k=3)
+    assert len(pack.citations) == 2
