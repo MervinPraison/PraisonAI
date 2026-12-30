@@ -1232,8 +1232,6 @@ def handle_direct_prompt(self, prompt):
             
             elif display_mode == 'json':
                 # --output json: JSON envelope output (align with modern ``run -o json``)
-                import json as json_mod
-
                 start_time = time.time()
                 result = None
                 try:
@@ -1279,8 +1277,12 @@ def handle_direct_prompt(self, prompt):
                     envelope["stop_reason"] = stop
                 _write_legacy_json_envelope(envelope)
                 if status == "failed":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
                     sys.exit(1)
                 if status != "ok":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
                     sys.exit(2)
             
             elif display_mode == 'flow':
