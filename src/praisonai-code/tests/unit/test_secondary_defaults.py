@@ -233,7 +233,8 @@ def test_compare_reports_agent_selected_model_when_unset(monkeypatch):
     fake_agent = MagicMock()
     fake_agent.llm = "gpt-4o-mini"
     fake_agent.tools = []
-    fake_agent.start.return_value = "done"
+    from praisonaiagents.agent.run_outcome import RunOutcome
+    fake_agent.run.return_value = RunOutcome.completed("done")
 
     with patch("praisonaiagents.Agent", return_value=fake_agent):
         res = CompareHandler()._run_mode("hello", "basic", model=None)
@@ -264,3 +265,20 @@ a5 = Agent(role="R5", model=Gemini(api_key=os.getenv("GKEY", get_api_key())))
     assert 'a3 = Agent(role="R3", llm="gpt-6-luna")' in res.converted_code
     assert 'a4 = Agent(role="R4", llm="gemini/gemini-2.5-flash")' in res.converted_code
     assert 'a5 = Agent(role="R5", llm="gemini/gemini-3.8-flash")' in res.converted_code
+
+
+def test_compare_reports_typed_failure_and_preserves_empty_success():
+    from praisonai_code.cli.features.compare import CompareHandler
+    from praisonaiagents.agent.run_outcome import RunOutcome
+
+    with patch("praisonaiagents.Agent") as agent:
+        agent.return_value.run.side_effect = [
+            RunOutcome(reason="failed", error="Backend unavailable"),
+            RunOutcome(reason="completed", output=None),
+        ]
+        handler = CompareHandler()
+        failed = handler.compare("hello", ["basic"]).comparisons[0]
+        succeeded = handler.compare("hello", ["basic"]).comparisons[0]
+
+    assert (failed.output, failed.error) == ("", "Backend unavailable")
+    assert (succeeded.output, succeeded.error) == ("None", None)

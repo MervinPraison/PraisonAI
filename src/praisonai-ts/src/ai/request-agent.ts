@@ -6,7 +6,7 @@
  * its own copy, which starts with the conversation the request itself brings.
  * Tools, knowledge, the model client and a memory file stay shared.
  */
-import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
+import { forkAgent, isSdkAgent, isSdkTeam, prepareAgent, sharesMemory } from '../agent/fork';
 import type { Agent } from '../agent/simple';
 import { linkAbortSignal } from '../utils/abort-link';
 
@@ -158,7 +158,8 @@ export async function runAgentRequest(
 }
 
 async function replyText(own: RouteAgent, prompt: string, deadline?: AbortSignal, visitor?: AbortSignal): Promise<string> {
-  const link = (deadline ?? visitor) && isSdkAgent(own) ? linkAbortSignal(own['signal'], deadline, visitor) : undefined;
+  const agent = isSdkAgent(own);
+  const link = (deadline ?? visitor) && (agent || isSdkTeam(own)) ? linkAbortSignal(agent ? own['signal'] : undefined, deadline, visitor) : undefined;
   try {
     const reply: any = await (link ? (own as Agent).chat(prompt, { signal: link.signal }) : own.chat(prompt));
     return typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply);

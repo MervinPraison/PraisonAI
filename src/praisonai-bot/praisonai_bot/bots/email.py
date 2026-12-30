@@ -38,7 +38,7 @@ from praisonaiagents.bots import (
 
 from ._session import BotSessionManager
 from ._unknown_user import is_sender_allowed
-from ._email_utils import is_auto_reply, is_blocked_sender
+from ._email_utils import decode_header_value, is_auto_reply, is_blocked_sender
 from ._outbound_resilience import OutboundResilienceMixin
 
 logger = logging.getLogger(__name__)
@@ -305,6 +305,9 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     # Parse sender
                     from_header = email_message.get("From", "")
                     sender_name, sender_email = email.utils.parseaddr(from_header)
+                    # A non-ASCII name or subject arrives as RFC 2047 encoded
+                    # words (``=?utf-8?b?...?=``); hand the agent the text.
+                    sender_name = decode_header_value(sender_name)
                     
                     # Check for blocked senders
                     if self._is_blocked_sender(sender_email):
@@ -314,7 +317,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     
                     # Extract body
                     body = self._extract_body(email_message)
-                    subject = email_message.get("Subject", "(No Subject)")
+                    subject = decode_header_value(email_message.get("Subject", "(No Subject)"))
                     message_id = email_message.get("Message-ID", uid)
                     references = email_message.get("References", "")
                     in_reply_to = email_message.get("In-Reply-To", "")
@@ -401,8 +404,9 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         # Check command prefix in subject
         subject = message.metadata.get("subject", "")
         if subject.startswith(self.config.command_prefix):
-            command = subject[len(self.config.command_prefix):].split()[0].lower()
-            if command in self._command_handlers:
+            parts = subject[len(self.config.command_prefix):].split(maxsplit=1)
+            command = parts[0].lower() if parts else ""
+            if command and command in self._command_handlers:
                 try:
                     if denial := self.command_denial(sender, command):
                         await self.send_message(
@@ -439,6 +443,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     message.sender.user_id,
                     body,
                     chat_id=message.sender.user_id,
+                    chat_type="dm",
                     user_name=message.sender.display_name or "",
                     message_id=message.message_id,
                     account=getattr(self.config, "account", "default"),

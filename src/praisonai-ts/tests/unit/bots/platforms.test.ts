@@ -7,7 +7,7 @@ import { createHmac } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
+import { Agent, AgentTeam, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
 import { until } from '../../helpers/wait';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
@@ -154,6 +154,17 @@ describe('Telegram', () => {
     await model.waitForAborts(1);
     await api.waitFor('/sendMessage', 5);
     expect(answers()[4][1]).toBe('Current task cancelled.');
+  });
+
+  it('cancels a team on /stop', async () => {
+    await bot({ agent: new AgentTeam({ agents: [makeAgent()], verbose: false }) as any }).start();
+    model.setScript([{ hang: true }]);
+    push({ ...from(1), text: 'slow' });
+    await model.waitForRequests(1);
+    push({ ...from(1), text: '/stop' });
+    await model.waitForAborts(1);
+    await api.waitFor('/sendMessage', 1);
+    expect(answers().map((a) => a[1])).toEqual(['Current task cancelled.']);
   });
 
   it('with autoApproveTools: false, an agent that got a tool later does not answer', async () => {

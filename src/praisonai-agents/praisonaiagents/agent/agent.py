@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -32,6 +32,7 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -297,7 +298,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -525,7 +526,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):
@@ -6088,21 +6090,22 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # The context gets the same input check as the message, by itself.
+        allowed, text, error = self._validate_input_with_guardrail(context.context)
+        if not allowed:
+            logger.warning("Agent %s: context blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._guardrail_blocked_message(error)
+        # For the request of this turn only: the history keeps the message itself.
+        token = _turn_context.set((self, text))
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context.reset(token)
 
-Context:
-{context.context}
-
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if isinstance(response, str) and citations_mode == "append" and context.has_citations:
+        answered = isinstance(response, str) and response != self._guardrail_blocked_message()
+        if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
@@ -7081,7 +7084,7 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7167,7 +7170,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=self._apply_prompt_templates(prompt),
+                prompt=self._apply_prompt_templates(self._with_context_block(prompt, context)),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

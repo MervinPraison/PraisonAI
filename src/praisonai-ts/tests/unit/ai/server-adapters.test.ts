@@ -5,7 +5,7 @@ import type { AddressInfo } from 'net';
 import { createOpenAI } from '@ai-sdk/openai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { Agent } from '../../../src';
+import { Agent, AgentTeam } from '../../../src';
 import {
   createExpressHandler, createFastifyHandler, createHonoHandler, createHttpHandler, createNestHandler, createPagesHandler,
   createRouteHandler, streamText, type ServerHandlerConfig,
@@ -307,7 +307,8 @@ describe('Next.js handlers', () => {
       seen.push(context!.signal);
       return newAgent().chat(input.message, { signal: context!.signal });
     };
-    for (const config of [{ agent: newAgent() }, { handler }]) {
+    const team = () => new AgentTeam({ agents: [newAgent()], verbose: false });
+    for (const config of [{ agent: newAgent() }, { agent: team }, { handler }]) {
       for (const router of ['app', 'pages']) {
         model.setScript([{ chunks: (async function* () { await new Promise(() => {}); })() }]);
         const { aborted, requests: { length } } = model;

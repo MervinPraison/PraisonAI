@@ -272,6 +272,7 @@ What changed in each release of the `praisonai` npm package.
 - A second gateway on macOS no longer starts on a port that another one uses.
 - With `runtime: 'praisonai'`, `lastStopReason`, `returnOutcome` and the errors are the same as without a runtime.
   An answer cut off at the token limit read as complete there.
+- `/stop` in a chat with a bot also stops a team.
 - When the caller of a JSON route leaves, the agent, team or flow stops. This holds for `AgentOS`,
   `createRouteHandler()` and `createPagesHandler()`. Only the streaming routes did so before.
 - An error of a run has the `agentId` of the agent that failed and the `runId`. Both were `unknown` when the model failed.

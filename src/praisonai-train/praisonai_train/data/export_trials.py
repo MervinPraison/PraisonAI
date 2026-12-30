@@ -37,10 +37,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from praisonai_train.data._util import stage_text_replacement
 
 
 @dataclass
@@ -293,7 +296,8 @@ def export_trials(
     Args:
         report: a report object, a dict, or a path to serialised report JSON.
         path: destination ``.jsonl`` (a ``{path}.meta.json`` sidecar is written
-            alongside).
+            alongside). Regular files are prepared before either output is published.
+            With no row to export, existing files are kept.
         only_passed: keep only verifier-passed attempts (rejection sampling).
         frontier_only: keep only cases with ``0 < pass_rate < 1``.
         format: ``"messages"`` (ShareGPT ``conversations``) or ``"alpaca"``.
@@ -334,11 +338,9 @@ def export_trials(
         summary.skipped_qc = before - len(lines)
         summary.qc_drops = drops
 
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        for ln in lines:
-            fh.write(json.dumps(ln.row, ensure_ascii=False) + "\n")
+    if not lines:
+        return summary
+    corpus = "".join(json.dumps(ln.row, ensure_ascii=False) + "\n" for ln in lines)
     summary.written = len(lines)
 
     meta = {
@@ -356,9 +358,14 @@ def export_trials(
             for ln in lines
         ],
     }
-    Path(f"{out_path}.meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    sidecar = f"{os.fspath(path)}.meta.json"
+    provenance = json.dumps(meta, ensure_ascii=False, indent=2)
+    with (
+        stage_text_replacement(path, corpus) as publish_corpus,
+        stage_text_replacement(sidecar, provenance) as publish_sidecar,
+    ):
+        publish_corpus()
+        publish_sidecar()
     return summary
 
 
