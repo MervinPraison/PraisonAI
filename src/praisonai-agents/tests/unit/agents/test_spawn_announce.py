@@ -227,3 +227,41 @@ class TestSpawnAnnouncePattern:
 if __name__ == "__main__":
     # Allow running as script for development
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("task, prompt", [
+    (Task(description="find the price"), "find the price"),
+    ("find the price", "find the price"),
+])
+def test_both_spawn_methods_send_the_same_prompt_and_event(monkeypatch, task, prompt):
+    import asyncio
+
+    prompts = []
+    agent = Agent(name="f", instructions="x", llm="gpt-4o-mini", api_key="sk-test", output="silent")
+
+    def start(text, **kwargs):
+        prompts.append(text)
+        return "ok"
+
+    async def astart(text, **kwargs):
+        return start(text)
+
+    monkeypatch.setattr(agent, "start", start)
+    monkeypatch.setattr(agent, "astart", astart)
+    team = AgentTeam(agents=[], output="silent")
+
+    first = team.spawn_sub_agent(agent, task, metadata={"k": 1})
+    assert team.wait_for_completions(timeout=5)
+
+    async def spawn():
+        spawned = await team.aspawn_sub_agent(agent, task, metadata={"k": 1})
+        assert await team.await_for_completions(timeout=5)
+        return spawned
+
+    second = asyncio.run(spawn())
+    assert prompts == [prompt, prompt]
+
+    events = [e.data for e in team._event_bus.get_history() if e.type == "subagent.spawned"]
+    assert [e["agent_id"] for e in events] == [first.agent_id, second.agent_id]
+    assert events[0].keys() == events[1].keys()
+    assert [(e["agent_name"], e["metadata"]) for e in events] == [("f", {"k": 1})] * 2

@@ -2829,6 +2829,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         else:
             await self.arun_all_tasks()
 
+        self._show_token_usage_if_asked()
+
         # When planning ran, results live in the executed plan-step tasks
         # (self.tasks is restored to the user's original set for reuse).
         result_tasks = getattr(self, "_plan_tasks", None) if self.planning else None
@@ -3397,16 +3399,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             else:
                 self.run_all_tasks()
         
-        # Auto-display token metrics if any agent has metrics=True
-        metrics_enabled = any(getattr(agent, 'metrics', False) for agent in self.agents)
-        if metrics_enabled:
-            try:
-                self.display_token_usage()
-            except (ImportError, AttributeError) as e:
-                logger.debug(f"Could not auto-display token usage: {e}")
-            except Exception as e:
-                logger.debug(f"Unexpected error in token metrics display: {e}")
-        
+        self._show_token_usage_if_asked()
+
         # When planning ran, results live in the executed plan-step tasks
         # (self.tasks is restored to the user's original set for reuse).
         result_tasks = getattr(self, "_plan_tasks", None) if self.planning else None
@@ -4325,6 +4319,14 @@ class AgentTeam(SpawnAnnounceProtocol):
             }
         }
     
+    def _show_token_usage_if_asked(self) -> None:
+        """Print the token summary after a run when an agent has ``metrics=True``."""
+        if any(getattr(agent, 'metrics', False) for agent in self.agents):
+            try:
+                self.display_token_usage()
+            except Exception as e:
+                logger.debug(f"Could not auto-display token usage: {e}")
+
     def display_token_usage(self):
         """Display token usage in a formatted table."""
         if not get_token_collector:
@@ -5168,6 +5170,25 @@ class AgentTeam(SpawnAnnounceProtocol):
                 logger.warning(f"Context manager cleanup failed: {e}")
 
     # Spawn-Announce Protocol Implementation
+    @staticmethod
+    def _spawn_prompt(task: Any) -> str:
+        """What a spawned agent is asked: the task's description, or the task as text."""
+        return task.description if hasattr(task, 'description') else str(task)
+
+    def _publish_spawned(self, spawned: SpawnedSubAgent) -> None:
+        """Publish the spawn event. The caller holds ``_spawn_lock``."""
+        self._event_bus.publish(
+            EventType.SUBAGENT_SPAWNED.value,
+            {
+                "agent_id": spawned.agent_id,
+                "task_id": spawned.task_id,
+                "parent_id": self._team_id,
+                "agent_name": getattr(spawned.agent, 'name', 'unknown'),
+                "spawn_time": spawned.spawn_time,
+                "metadata": spawned.metadata
+            }
+        )
+
     def spawn_sub_agent(
         self,
         agent: Agent,
@@ -5219,19 +5240,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             if completion_callback:
                 self._completion_callbacks[agent_id] = completion_callback
             
-            # Publish spawn event
-            self._event_bus.publish(
-                EventType.SUBAGENT_SPAWNED.value,
-                {
-                    "agent_id": agent_id,
-                    "task_id": task_id,
-                    "parent_id": self._team_id,
-                    "agent_name": getattr(agent, 'name', 'unknown'),
-                    "spawn_time": spawned.spawn_time,
-                    "metadata": spawned.metadata
-                }
-            )
-            
+            self._publish_spawned(spawned)
+
             # Start the sub-agent asynchronously
             import threading
             def _execute_sub_agent():
@@ -5439,19 +5449,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             if completion_callback:
                 self._completion_callbacks[agent_id] = completion_callback
             
-            # Publish spawn event
-            if self._event_bus:
-                self._event_bus.publish(
-                    EventType.SUBAGENT_SPAWNED,
-                    {
-                        "agent_id": agent_id,
-                        "task_id": task_id,
-                        "parent_id": self._team_id,
-                        "spawn_time": spawned.spawn_time,
-                        "metadata": spawned.metadata
-                    }
-                )
-        
+            self._publish_spawned(spawned)
+
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
             from ..agent.chat_mixin import _achat_or_raise

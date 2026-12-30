@@ -54,6 +54,20 @@ _JOIN_RE = re.compile(r"\s*(?:\([^)]*\)\s*)?(?:and\b|or\b|&|=+|/)\s*")
 _BUT_WINS_RE = re.compile(
     r"\bbut\s+(?:output|agent|model)[\s_-]*([ab])\s+(?:wins|is (?:slightly )?better)\b"
 )
+# The judge named the other side first: "Output B is worse than Output A",
+# "Output A loses". Only words that directly follow the label are read, so that a
+# remark such as "Output A, less wordy" still names the winner.
+_GOOD = r"(?:good|strong|accurate|clear|helpful|useful|complete|correct)"
+_VERDICT_RE = re.compile(
+    r"(?:\s*\([^)]*\))?"
+    r"(?:\s+(?:is|was|are|were|seems|looks|performs|performed|does|did|clearly|slightly|much|far"
+    r"|somewhat|significantly|marginally|overall|a|bit|little|the))*\s+"
+    rf"(?:(?P<loses>worse|worst|weaker|weakest|inferior|loses|lost|loser|less\s+{_GOOD}"
+    rf"|(?:not|isn't|wasn't)\s+(?:as|so)\s+{_GOOD})"
+    r"|(?:not|isn't|wasn't|doesn't|didn't)\s+(?:\w+ly\s+|the\s+)?"
+    r"(?:worse|weaker|inferior|lose|better|stronger|superior|best|win|winner))\b"
+    r"(?P<rest>.*)"
+)
 
 
 def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
@@ -86,7 +100,16 @@ def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
         other = joined and _WINNER_RE.match(text, joined.end())
         if other and other[other.lastindex] != label[label.lastindex]:
             label = _BUT_WINS_RE.search(text, other.end())
-        return f"agent_{label[label.lastindex]}" if label else "tie"
+        if not label:
+            return "tie"
+        side = label[label.lastindex]
+        verdict = _VERDICT_RE.match(text, label.end())
+        if verdict:
+            # "is not worse" and "is worse on style, but ..." name no winner.
+            if not verdict["loses"] or re.search(r"\b(?:but|however|though|although|yet)\b", verdict["rest"]):
+                return "tie"
+            side = "b" if side == "a" else "a"
+        return f"agent_{side}"
     return "tie"
 
 
@@ -107,9 +130,11 @@ class ComparisonResult:
     overall_score_b: float
     confidence: float
     duration: float
+    error: Optional[str] = None  # why the judge gave no verdict; None after a comparison
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert result to dictionary."""
+        """Convert result to dictionary; ``error`` is a key only after a failure."""
+        failure = {"error": self.error} if self.error else {}
         return {
             "input_text": self.input_text,
             "outputs": {
@@ -125,7 +150,8 @@ class ComparisonResult:
                 self.agent_b_name: self.overall_score_b
             },
             "confidence": self.confidence,
-            "duration": self.duration
+            "duration": self.duration,
+            **failure,
         }
 
 class ComparisonGrader(BaseLLMGrader):
@@ -173,7 +199,7 @@ Output B Score: [1-10]
 Reasoning: [detailed explanation]
 
 Final Assessment:
-Overall Winner: [A/B/Tie]
+Overall Winner: [only one word, the better output: A, B or Tie]
 Confidence: [1-10]
 Summary: [brief explanation of decision]"""
 
@@ -201,11 +227,12 @@ Please evaluate these outputs across the specified criteria."""
             logger.error(f"Comparison grading failed: {e}")
             # Return default scores
             return {
-                "scores": {criterion: {agent_a_name: 5.0, agent_b_name: 5.0} for criterion in criteria},
-                "reasoning": {criterion: f"Error during evaluation: {e}" for criterion in criteria},
+                "scores": {criterion.lower(): {agent_a_name: 5.0, agent_b_name: 5.0} for criterion in criteria},
+                "reasoning": {criterion.lower(): f"Error during evaluation: {e}" for criterion in criteria},
                 "winner": "tie",
                 "confidence": 1.0,
-                "summary": f"Evaluation failed: {e}"
+                "summary": f"Evaluation failed: {e}",
+                "error": str(e) or type(e).__name__,
             }
     
     def _parse_comparison_response(
@@ -346,6 +373,10 @@ class ComparisonEval(BaseEvaluator):
             # Generate outputs if needed
             output_a, agent_a_name = self._get_output_a()
             output_b, agent_b_name = self._get_output_b()
+            # The scores are kept by name, so each side needs its own.
+            agent_a_name, agent_b_name = agent_a_name or "Agent_A", agent_b_name or "Agent_B"
+            if agent_a_name == agent_b_name:
+                agent_a_name, agent_b_name = f"{agent_a_name} (A)", f"{agent_b_name} (B)"
             
             # Run comparison
             comparison_data = self.grader.compare_outputs(
@@ -374,7 +405,8 @@ class ComparisonEval(BaseEvaluator):
                 overall_score_a=overall_score_a,
                 overall_score_b=overall_score_b,
                 confidence=comparison_data["confidence"],
-                duration=time.time() - start_time
+                duration=time.time() - start_time,
+                error=comparison_data.get("error"),
             )
             
             if print_summary:
@@ -431,6 +463,8 @@ class ComparisonEval(BaseEvaluator):
         print(f"{'='*80}")
         print(f"Input: {result.input_text[:100]}{'...' if len(result.input_text) > 100 else ''}")
         print(f"Duration: {result.duration:.2f}s")
+        if result.error:
+            print(f"❌ No comparison took place: {result.error}")
         print()
         
         # Overall scores

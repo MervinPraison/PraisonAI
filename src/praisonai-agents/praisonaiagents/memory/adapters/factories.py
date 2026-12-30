@@ -21,6 +21,7 @@ import threading
 from asyncio import CancelledError
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 from ..protocols import MemoryProtocol
 
 logger = logging.getLogger(__name__)
@@ -450,8 +451,7 @@ class ChromaMemoryAdapter:
             raise RuntimeError("Failed to generate embedding for text")
         
         # Generate ID and store
-        import time
-        doc_id = str(time.time_ns())
+        doc_id = uuid4().hex
         
         # Sanitize metadata for ChromaDB
         sanitized_metadata = self._sanitize_metadata(metadata or {})
@@ -662,9 +662,8 @@ class MongoDBMemoryAdapter:
         """Store a document in the given collection, attaching an embedding
         when vector search is enabled (shared by short/long term tiers)."""
         from datetime import datetime, timezone
-        import time
         
-        doc_id = str(time.time_ns())
+        doc_id = uuid4().hex
         doc = {
             "_id": doc_id,
             "content": text,

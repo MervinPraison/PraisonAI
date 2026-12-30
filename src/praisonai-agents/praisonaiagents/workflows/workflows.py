@@ -4036,15 +4036,24 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
     def _retry_backoff(step, retry_count, max_retries, error, verbose):
         """Sleep with exponential backoff and print retry progress.
 
-        Shared by the top-level loop and ``_apply_step_policies`` so the
-        retry-delay/print is defined exactly once. Behaviour is byte-for-byte
-        identical to the previous inline copies: backoff is ``2**(retry_count-1)``
-        seconds with the same verbose progress line.
+        Shared by the top-level loop and ``_apply_step_policies``. The wait
+        doubles with every retry. It starts at the step's ``retry_delay`` and is
+        at most 300 seconds, as in an AgentTeam. Without a ``retry_delay`` it
+        starts at one second.
         """
+        from ..agent.chat_mixin import _run_is_over
+
         backoff_seconds = 2 ** (retry_count - 1)
+        retry_delay = getattr(step, "retry_delay", None) or 0
+        if retry_delay > 0:
+            backoff_seconds = min(retry_delay * backoff_seconds, 300)
         if verbose:
             print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
-        time.sleep(backoff_seconds)
+        # In short pieces: a branch that its Parallel block has given up must not
+        # keep the process alive for minutes.
+        while backoff_seconds > 0 and not _run_is_over():
+            time.sleep(min(backoff_seconds, 1))
+            backoff_seconds -= 1
         _raise_if_stopped()
 
     def _notify_step_error(self, step, error):
@@ -4344,9 +4353,9 @@ CONCISE SUMMARY:"""
 
     def _output_names(self, step: Any, index: int = 0) -> List[str]:
         """Output variables written by ``step``, or by the steps inside it."""
-        if step is None or isinstance(step, (Include, Discussion)):
+        if step is None or isinstance(step, Include):
             return []
-        children = _child_steps(step)
+        children = step.agents if isinstance(step, Discussion) else _child_steps(step)
         if children is not None:
             return [n for i, child in enumerate(children) for n in self._output_names(child, i)]
         task = self._normalize_single_step(step, index)
@@ -5313,7 +5322,10 @@ CONCISE SUMMARY:"""
                 speaker_name = getattr(speaker, "name", getattr(speaker, "__name__", step_result["step"]))
                 # The transcript is what makes this a conversation rather than N
                 # independent answers: each speaker is handed what came before.
-                transcript.append(f"{speaker_name}: {output}")
+                # A turn that failed or was skipped said nothing; output may then be
+                # None, a refused answer or the words of the speaker before.
+                if _has_value(output) and not (step_result.get("failed") or step_result.get("skipped")):
+                    transcript.append(f"{speaker_name}: {output}")
                 all_variables.update(step_result.get("variables", {}))
                 all_variables["discussion_transcript"] = "\n".join(transcript)
                 results.append(_nested_record(
