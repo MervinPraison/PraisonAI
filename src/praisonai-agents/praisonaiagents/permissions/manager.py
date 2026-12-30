@@ -531,6 +531,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     manager._host_ids |= added
     served.update({r.id: PermissionAction(asked[r.pattern]) for r in manager._rules
                    if r.id in added and r.pattern in asked})
+    served.update({f"arguments:{i}": action for i, action in served.items()})  # its twin for the command itself
     manager._served_actions = {**manager._served_actions, **served}
     # A backend with rules of its own answers for this agent, so it needs these too:
     # above the user's rules there (75), of which the stricter counts, and below
@@ -652,8 +653,10 @@ class PermissionManager:
         the rule. Once others call the agents of this process, the file's action is back.
         """
         if self._served_actions and not user_rules_approve():
-            self._own_rules = [replace(r, action=self._served_actions.get(r.id, r.action)) for r in self._own_rules]
-            self._served_actions = {}
+            with self._lock:
+                self._own_rules = [
+                    replace(r, action=self._served_actions.get(r.id, r.action)) for r in self._own_rules]
+                self._served_actions = {}
         return self._own_rules
 
     @_rules.setter

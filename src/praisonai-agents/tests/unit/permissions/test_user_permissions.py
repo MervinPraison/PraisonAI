@@ -1011,12 +1011,12 @@ def test_an_allow_of_the_user_does_not_replace_a_file_rule_of_an_agent_for_other
 
 @pytest.mark.parametrize("action", ["ask", "deny"])
 @pytest.mark.parametrize("built_with_it", [True, False])
-def test_the_rule_of_a_file_is_back_when_serving_starts_later(no_answer, action, built_with_it):
-    set_user_permissions({"lookup": "allow"})
-    rules = {"permissions": {"lookup": action}}
+@pytest.mark.parametrize("pattern, call", [("lookup", ("lookup", {"q": "x"})), ("execute_command:*", STATUS)])
+def test_the_rule_of_a_file_is_back_when_serving_starts_later(no_answer, action, built_with_it, pattern, call):
+    set_user_permissions({pattern: "allow"})
+    rules = {"permissions": {pattern: action}}
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(**rules) if built_with_it else None)
     attach_file_permissions(agent, {}, rules)
-    call = ("lookup", {"q": "x"})
     assert _outcome(agent, call) is None
     let_user_rules_approve(False)
     for one in (agent, agent.clone_for_channel()):
