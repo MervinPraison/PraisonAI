@@ -35,8 +35,10 @@ export class FileMemory {
   private writeQueue: Promise<void> = Promise.resolve();
   private appendNeedsSeparator: boolean = false;
   private folderMade: boolean = false;
-  /** How often clear() or fromJSON() has replaced all entries. */
-  private replaced: number = 0;
+  /** Numbers add(), update(), clear() and fromJSON() in the order they were asked for. */
+  private asked = 0;
+  /** The number of the newest clear() or fromJSON() that was carried out. */
+  private replacedAt = 0;
   /** The last update() of each entry whose embedding is being made or saved. */
   private updating: Map<string, Promise<unknown>> = new Map();
 
@@ -126,6 +128,7 @@ export class FileMemory {
     metadata?: Record<string, any>
   ): Promise<MemoryEntry> {
     await this.initialize();
+    const turn = ++this.asked;
 
     const id = this.generateId();
     const entry: FileMemoryEntry = {
@@ -141,6 +144,8 @@ export class FileMemory {
 
     // Memory changes only after the write, so a failed one leaves both as they were.
     return this.inTurn(async () => {
+      // A clear() or fromJSON() asked for later ran while this one was embedded
+      if (this.replacedAt > turn) return entry;
       const active = [...this.activeEntries(), entry];
       const evicted = active.slice(0, Math.max(0, Math.ceil(active.length - this.maxEntries)));
       const saved = this.saveEvictions ? evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry) : [];
@@ -159,7 +164,7 @@ export class FileMemory {
    * Get a memory entry by ID
    */
   async get(id: string): Promise<MemoryEntry | undefined> {
-    await this.settled();
+    await this.settled(id);
     const entry = this.entries.get(id);
     return entry && !entry.deleted ? entry : undefined;
   }
@@ -215,6 +220,7 @@ export class FileMemory {
    */
   async clear(): Promise<void> {
     await this.initialize();
+    const turn = ++this.asked;
 
     await this.inTurn(async () => {
       const fs = await import('fs/promises');
@@ -222,7 +228,7 @@ export class FileMemory {
       await fs.writeFile(this.filePath, '');
       this.appendNeedsSeparator = false;
       this.entries.clear();
-      this.replaced++;
+      this.replacedAt = turn;
     });
   }
 
@@ -273,6 +279,7 @@ export class FileMemory {
    */
   async fromJSON(entries: MemoryEntry[]): Promise<void> {
     await this.initialize();
+    const turn = ++this.asked;
     const imported = new Map(entries.map(entry => [entry.id, entry as FileMemoryEntry]));
     await this.inTurn(async () => {
       // One rename replaces the old file, so a failure leaves it as it was.
@@ -280,7 +287,7 @@ export class FileMemory {
       await this.writeCompactedFile(imported);
       this.appendNeedsSeparator = false;
       this.entries = imported;
-      this.replaced++;
+      this.replacedAt = turn;
     });
   }
 
@@ -316,10 +323,14 @@ export class FileMemory {
     return write;
   }
 
-  /** For reading: loaded, and with every write that was asked for before. */
-  private async settled(): Promise<void> {
+  /**
+   * For reading: loaded, and with every write that has reached the queue. An
+   * add() or update() that is still being embedded has not, so that a slow
+   * request does not hold up reads; only a read of the entry `id` waits for it.
+   */
+  private async settled(id?: string): Promise<void> {
     await this.initialize();
-    if (this.updating.size) await Promise.allSettled([...this.updating.values()]);
+    if (id !== undefined) await this.updating.get(id)?.catch(() => {});
     await this.writeQueue;
   }
 
@@ -349,7 +360,7 @@ export class FileMemory {
    * Get version history for an entry
    */
   async getVersions(id: string): Promise<MemoryEntry[]> {
-    await this.settled();
+    await this.settled(id);
     return this.versions.get(id) ?? [];
   }
 
@@ -361,13 +372,16 @@ export class FileMemory {
 
     const known = this.entries.get(id);
     if (!known || known.deleted) return null;
-    const { replaced } = this;
+    const turn = ++this.asked;
+    const { replacedAt } = this;
     const timestamp = Date.now();
 
     const save = (embedding?: number[]) => this.inTurn(async () => {
       // Other writes came first. An entry that the default limit has hidden is
-      // still in the file and is changed there; one that is deleted stays deleted.
-      const existing = this.entries.get(id) ?? (replaced === this.replaced ? known : undefined);
+      // still in the file and is changed there; one that is deleted stays deleted,
+      // and a clear() or fromJSON() asked for later is not written over.
+      if (this.replacedAt > turn) return null;
+      const existing = this.entries.get(id) ?? (replacedAt === this.replacedAt ? known : undefined);
       if (!existing || existing.deleted) return null;
 
       const changed: FileMemoryEntry = { ...existing, content, timestamp };

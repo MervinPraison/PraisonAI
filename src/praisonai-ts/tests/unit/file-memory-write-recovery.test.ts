@@ -252,4 +252,51 @@ describe('FileMemory write recovery', () => {
     expect((await read)?.content).toBe('second');
     expect((await new FileMemory({ filePath }).get(id))?.content).toBe('second');
   });
+
+  /** A memory whose embedding of the text 'slow' waits for finish(). */
+  function heldMemory() {
+    const filePath = path.join(tempDir, 'memory.jsonl');
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const embed = async (text: string) => { if (text === 'slow') await held; return [1]; };
+    const memory = new FileMemory({ filePath, embeddingProvider: { embed, embedBatch: async () => [] } });
+    return { filePath, memory, finish };
+  }
+
+  test('a slow update() does not hold up the reads of other entries', async () => {
+    const { memory, finish } = heldMemory();
+    const first = await memory.add('one', 'user');
+    const second = await memory.add('two', 'user');
+
+    const update = memory.update(first.id, 'slow');
+    expect((await memory.get(second.id))?.content).toBe('two');
+    expect((await memory.getAll()).map(entry => entry.content)).toEqual(['one', 'two']);
+    finish();
+    await update;
+  });
+
+  test('clear() also removes an entry whose add() is still being embedded', async () => {
+    const { filePath, memory, finish } = heldMemory();
+
+    const added = memory.add('slow', 'user');
+    await memory.clear();
+    finish();
+    await added;
+
+    expect(await memory.getAll()).toEqual([]);
+    expect(await new FileMemory({ filePath }).getAll()).toEqual([]);
+  });
+
+  test('an update() does not write over entries imported after it was asked for', async () => {
+    const { filePath, memory, finish } = heldMemory();
+    const entry = await memory.add('old', 'user');
+
+    const update = memory.update(entry.id, 'slow');
+    await memory.fromJSON([{ ...entry, content: 'imported' }]);
+    finish();
+
+    expect(await update).toBeNull();
+    expect((await memory.get(entry.id))?.content).toBe('imported');
+    expect((await new FileMemory({ filePath }).get(entry.id))?.content).toBe('imported');
+  });
 });
