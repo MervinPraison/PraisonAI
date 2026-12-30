@@ -995,7 +995,9 @@ class ConfigResolver:
         provenance view: for any value a CLI-first developer can see exactly
         which file (and layer) supplied it.
         """
+        from .loader import _separate_mcp_servers
         provenance: Dict[str, Dict[str, Any]] = {}
+        mcp: Any = {}  # the section as merged so far
 
         def _record(layer: str, source: Optional[str], data: Dict[str, Any]) -> None:
             for dotted, value in self._flatten(data).items():
@@ -1004,6 +1006,16 @@ class ConfigResolver:
                     "layer": layer,
                     "source": source,
                 }
+
+        def _record_restricted(layer: str, data: Dict[str, Any]) -> None:
+            """As :meth:`_merge_restricted`: what a project's MCP server replaces is not reported."""
+            nonlocal mcp
+            own, data = _separate_mcp_servers(mcp, data, data["_source"])
+            for dotted in self._flatten({"mcp": mcp}).keys() - self._flatten({"mcp": own}).keys():
+                provenance.pop(dotted, None)
+            _record(layer, data["_source"], data)
+            section = data.get("mcp")
+            mcp = self._deep_merge(own, section) if isinstance(section, dict) else own
 
         managed = self._load_managed_config()
         managed_source = managed.get("_source") if managed else None
@@ -1015,6 +1027,7 @@ class ConfigResolver:
         # Layer 2: managed non-policy defaults (below local).
         if managed_defaults:
             _record(f"managed:{managed_source}", managed_source, managed_defaults)
+            mcp = section if isinstance(section := managed_defaults.get("mcp"), dict) else mcp
 
         # Layers 3-5: user-config layer. An env-supplied config
         # (PRAISONAI_CONFIG_CONTENT / PRAISONAI_CONFIG) stands in for the global,
@@ -1032,17 +1045,18 @@ class ConfigResolver:
             if global_config:
                 source = global_config.get("_source")
                 _record("global", source, {k: v for k, v in global_config.items() if k != "_source"})
+                if isinstance(section := global_config.get("mcp"), dict):
+                    mcp = self._deep_merge(mcp, section)
 
             # Layer 4: project config (walk-up discovery).
             project_config = self._load_project_config()
             if project_config:
-                source = project_config.get("_source")
-                _record("project", source, {k: v for k, v in project_config.items() if k != "_source"})
+                _record_restricted("project", project_config)
 
             # Layer 5: personal config (this user, this repository).
             personal_config = self._load_personal_config()
             if personal_config:
-                _record("personal", personal_config["_source"], personal_config)
+                _record_restricted("personal", personal_config)
 
         # Layer 6: environment variables.
         env_config = self._load_env_config()
