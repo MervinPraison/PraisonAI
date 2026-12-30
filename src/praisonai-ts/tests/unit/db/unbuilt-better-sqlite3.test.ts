@@ -89,7 +89,17 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
     new PersonaStore({ storeDir, backend, scope: 'shared' }).add('Lives in Oslo');
     const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend });
-    expect(open().listAll().map(({ content }) => content)).toContain('Prefers metric units');
+    const known = () => open().listAll().map(({ content }) => content);
+    expect(known()).toContain('Prefers metric units');
+    // Without any SQLite, a file is written also after the agent has a row of its own.
+    open().add('Is called Ann');
+    const since = new PersonaStore({ agentName: 'Learner', storeDir });
+    since.add('Has a cat');
+    fs.utimesSync(own.storePath, 1, 1);
+    expect(known()).not.toContain('Has a cat');
+    const later = Date.now() / 1000 + 60;
+    fs.utimesSync(own.storePath, later, later);
+    expect(known()).toEqual(expect.arrayContaining(['Has a cat', 'Is called Ann']));
   });
 
   onNodeWithSqlite('does not bring back for a new agent what was cleared for all after the move', () => {
