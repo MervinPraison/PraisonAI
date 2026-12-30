@@ -36,7 +36,7 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    _answer_open_calls, _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
@@ -359,6 +359,16 @@ def _stage_tool_turns(turns, messages, start, skipped_ids):
         # Only the approved final reply owns the text, including streamed preambles.
         turns.append({**messages[start], "content": "", "tool_calls": calls})
         turns.extend(results)
+
+
+def _keep_tool_turns(error, turns, messages, skipped_ids):
+    """Hand the tool rounds of a turn to the agent with the tool error that ends it."""
+    if turns is None:
+        return
+    start = _answer_open_calls(error, messages, skipped_ids)
+    if start is not None:
+        _stage_tool_turns(turns, messages, start, skipped_ids)
+    error._praisonai_tool_turns = turns
 
 
 # Claude models that think within a token budget. Newer ones think adaptively.
@@ -5819,6 +5829,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
+            if isinstance(error, ToolExecutionError):
+                _keep_tool_turns(error, tool_turns, messages, skipped_ids)
             _get_display_functions()['display_error'](f"Error in get_response: {str(error)}")
             raise
 
@@ -6714,6 +6726,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             yield f"Task interrupted: {cancelled}"
         except Exception as e:
+            if isinstance(e, ToolExecutionError):
+                _keep_tool_turns(e, tool_turns, messages, skipped_ids)
             logger.error(f"Error in get_response_stream: {e}")
             raise
 
@@ -7727,6 +7741,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except _AgentRequestCancelled as cancelled:
             return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
+            if isinstance(error, ToolExecutionError):
+                _keep_tool_turns(error, tool_turns, messages, skipped_ids)
             if LLMContextLengthExceededException(str(error))._is_context_limit_error(str(error)):
                 raise LLMContextLengthExceededException(str(error))
             _get_display_functions()['display_error'](f"Error in get_response_async: {str(error)}")
