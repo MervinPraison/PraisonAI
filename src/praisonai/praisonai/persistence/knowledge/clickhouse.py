@@ -6,9 +6,10 @@ Install: pip install clickhouse-connect
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
+from .base import metadata_from_text, metadata_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
             secure=secure,
         )
         self.database = database
+        self._metadata_tables: Set[str] = set()  # tables known to have the metadata column
         
         # Create database if not exists
         self._client.command(f"CREATE DATABASE IF NOT EXISTS {database}")
@@ -60,6 +62,20 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         # Validate collection name to prevent SQL injection
         validate_identifier(collection, "collection")
         return f"{self.database}.praison_vec_{collection}"
+    
+    def _add_metadata_column(self, table: str) -> bool:
+        """Add the metadata column to a table made before it existed. Returns False if that fails."""
+        if table in self._metadata_tables:
+            return True
+        columns = {row[0] for row in self._client.query(f"DESCRIBE TABLE {table}").result_rows}
+        if "metadata" not in columns:
+            try:
+                self._client.command(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata String")
+            except Exception as e:
+                logger.warning(f"Metadata is not saved, because {table} has no metadata column: {e}")
+                return False
+        self._metadata_tables.add(table)
+        return True
     
     def create_collection(
         self,
@@ -77,7 +93,8 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
                 content String,
                 content_hash String,
                 created_at Float64,
-                embedding Array(Float32)
+                embedding Array(Float32),
+                metadata String
             ) ENGINE = MergeTree()
             ORDER BY id
         """)
@@ -115,24 +132,32 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         """Insert documents."""
         table = self._table_name(collection)
         
+        columns = ["id", "content", "content_hash", "created_at", "embedding"]
+        with_metadata = self._add_metadata_column(table)
+        if with_metadata:
+            columns.append("metadata")
+        
         data = []
         ids = []
         for doc in documents:
             if doc.embedding is None:
                 raise ValueError(f"Document {doc.id} has no embedding")
-            data.append([
+            row = [
                 doc.id,
                 doc.content,
                 doc.content_hash or "",
                 doc.created_at,
                 doc.embedding,
-            ])
+            ]
+            if with_metadata:
+                row.append(metadata_to_text(doc.metadata))
+            data.append(row)
             ids.append(doc.id)
         
         self._client.insert(
             table,
             data,
-            column_names=["id", "content", "content_hash", "created_at", "embedding"]
+            column_names=columns
         )
         return ids
     
@@ -166,7 +191,7 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         
         query = f"""
             SELECT 
-                id, content, content_hash, created_at,
+                * EXCEPT (embedding),
                 1 - cosineDistance(embedding, {embedding_str}) as score
             FROM {table}
         """
@@ -179,14 +204,14 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         result = self._client.query(query)
         
         documents = []
-        for row in result.result_rows:
+        for row in result.named_results():
             doc = KnowledgeDocument(
-                id=row[0],
-                content=row[1],
+                id=row["id"],
+                content=row["content"],
                 embedding=None,
-                metadata={},
-                content_hash=row[2],
-                created_at=row[3],
+                metadata=metadata_from_text(row.get("metadata")),
+                content_hash=row["content_hash"],
+                created_at=row["created_at"],
             )
             documents.append(doc)
         
@@ -202,19 +227,18 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         
         # The driver quotes the ids; a tuple becomes the list after IN.
         result = self._client.query(f"""
-            SELECT id, content, content_hash, created_at, embedding
-            FROM {table} WHERE id IN %(ids)s
+            SELECT * FROM {table} WHERE id IN %(ids)s
         """, parameters={"ids": tuple(ids)})
         
         documents = []
-        for row in result.result_rows:
+        for row in result.named_results():
             doc = KnowledgeDocument(
-                id=row[0],
-                content=row[1],
-                embedding=list(row[4]) if row[4] else None,
-                metadata={},
-                content_hash=row[2],
-                created_at=row[3],
+                id=row["id"],
+                content=row["content"],
+                embedding=list(row["embedding"]) if row["embedding"] else None,
+                metadata=metadata_from_text(row.get("metadata")),
+                content_hash=row["content_hash"],
+                created_at=row["created_at"],
             )
             documents.append(doc)
         

@@ -7,9 +7,10 @@ Install: pip install pymilvus
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters, validate_identifier
+from .base import metadata_from_text, metadata_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
             "DataType": DataType,
             "utility": utility,
         }
+        self._warned_collections: Set[str] = set()
         
         if url:
             # Parse milvus://host:port
@@ -96,6 +98,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
             FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=64),
             FieldSchema(name="created_at", dtype=DataType.DOUBLE),
             FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=dimension),
+            FieldSchema(name="metadata", dtype=DataType.VARCHAR, max_length=65535),
         ]
         
         schema = CollectionSchema(fields=fields, description="PraisonAI knowledge store")
@@ -131,6 +134,30 @@ class MilvusKnowledgeStore(KnowledgeStore):
         utility = self._pymilvus["utility"]
         return utility.list_collections()
     
+    @staticmethod
+    def _has_metadata_field(col: Any) -> bool:
+        """Collections made by earlier versions have no metadata field."""
+        return any(field.name == "metadata" for field in col.schema.fields)
+    
+    def _to_columns(self, col: Any, collection: str, documents: List[KnowledgeDocument]) -> List[list]:
+        """One list for each field, in the order of the fields in create_collection."""
+        columns = [
+            [doc.id for doc in documents],
+            [doc.content for doc in documents],
+            [doc.content_hash or "" for doc in documents],
+            [doc.created_at for doc in documents],
+            [doc.embedding for doc in documents],
+        ]
+        if self._has_metadata_field(col):
+            columns.append([metadata_to_text(doc.metadata) for doc in documents])
+        elif collection not in self._warned_collections and any(doc.metadata for doc in documents):
+            self._warned_collections.add(collection)
+            logger.warning(
+                f"Metadata is not saved, because the Milvus collection {collection} was made without "
+                "a metadata field. Make a new collection and add the documents again to keep it."
+            )
+        return columns
+    
     def insert(
         self,
         collection: str,
@@ -141,15 +168,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
         col = Collection(collection)
         col.load()
         
-        data = [
-            [doc.id for doc in documents],
-            [doc.content for doc in documents],
-            [doc.content_hash or "" for doc in documents],
-            [doc.created_at for doc in documents],
-            [doc.embedding for doc in documents],
-        ]
-        
-        col.insert(data)
+        col.insert(self._to_columns(col, collection, documents))
         col.flush()
         return [doc.id for doc in documents]
     
@@ -163,15 +182,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
         col = Collection(collection)
         col.load()
         
-        data = [
-            [doc.id for doc in documents],
-            [doc.content for doc in documents],
-            [doc.content_hash or "" for doc in documents],
-            [doc.created_at for doc in documents],
-            [doc.embedding for doc in documents],
-        ]
-        
-        col.upsert(data)
+        col.upsert(self._to_columns(col, collection, documents))
         col.flush()
         return [doc.id for doc in documents]
     
@@ -188,6 +199,10 @@ class MilvusKnowledgeStore(KnowledgeStore):
         col = Collection(collection)
         col.load()
         
+        output_fields = ["id", "content", "content_hash", "created_at"]
+        if self._has_metadata_field(col):
+            output_fields.append("metadata")
+        
         search_params = {"metric_type": "COSINE", "params": {"ef": 64}}
         
         expr = None
@@ -200,7 +215,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
             param=search_params,
             limit=limit,
             expr=expr,
-            output_fields=["id", "content", "content_hash", "created_at"],
+            output_fields=output_fields,
         )
         
         documents = []
@@ -213,7 +228,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
                     id=hit.entity.get("id"),
                     content=hit.entity.get("content", ""),
                     embedding=None,
-                    metadata={},
+                    metadata=metadata_from_text(hit.entity.get("metadata")),
                     content_hash=hit.entity.get("content_hash"),
                     created_at=hit.entity.get("created_at", 0),
                 )
@@ -234,9 +249,13 @@ class MilvusKnowledgeStore(KnowledgeStore):
         id_list = ", ".join(_quote(i) for i in ids)
         expr = f"id in [{id_list}]"
         
+        output_fields = ["id", "content", "content_hash", "created_at", "vector"]
+        if self._has_metadata_field(col):
+            output_fields.append("metadata")
+        
         results = col.query(
             expr=expr,
-            output_fields=["id", "content", "content_hash", "created_at", "vector"],
+            output_fields=output_fields,
         )
         
         documents = []
@@ -245,7 +264,7 @@ class MilvusKnowledgeStore(KnowledgeStore):
                 id=row["id"],
                 content=row.get("content", ""),
                 embedding=row.get("vector"),
-                metadata={},
+                metadata=metadata_from_text(row.get("metadata")),
                 content_hash=row.get("content_hash"),
                 created_at=row.get("created_at", 0),
             )

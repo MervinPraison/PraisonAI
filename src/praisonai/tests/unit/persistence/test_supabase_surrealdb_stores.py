@@ -71,25 +71,22 @@ class _SupabaseQuery:
 
 
 class _SurrealClient:
-    """Runs the few statements that the store sends, on lists of dicts."""
+    """Runs the few statements that the store sends, on lists of dicts. Blocking, like the released client."""
 
     def __init__(self, tables):
         self._tables = tables
 
-    async def connect(self):
+    def use(self, *_):
         pass
 
-    async def use(self, *_):
+    def close(self):
         pass
 
-    async def close(self):
-        pass
-
-    async def create(self, table, data):
-        self._tables[table].append({"id": f"{table}:generated", **data})
-
-    async def query(self, sql, params):
+    def query(self, sql, params):
         table = re.search(r"praison_\w+", sql).group()
+        if sql.startswith("CREATE"):
+            self._tables[table].append({"id": "generated", **params["data"]})
+            return self._tables[table][-1:]
         rows = [row for row in self._tables[table] if self._matches(row, sql, params)]
         if sql.startswith("DELETE"):
             for row in rows:
@@ -100,7 +97,7 @@ class _SurrealClient:
                 row.update({column: params[name] for column, name in assignments})
         elif order := re.search(r"ORDER BY (\w+) (\w+)", sql):
             rows.sort(key=lambda row: row[order[1]], reverse=order[2] == "DESC")
-        return [{"result": rows}]
+        return rows
 
     @staticmethod
     def _matches(row, sql, params):
@@ -126,7 +123,9 @@ def store(request, monkeypatch, tables):
         monkeypatch.setitem(sys.modules, "supabase", SimpleNamespace(create_client=lambda *_: client, Client=object))
         from praisonai.persistence.conversation.supabase import SupabaseConversationStore
         return SupabaseConversationStore(url="https://x.supabase.co", key="key")
-    monkeypatch.setitem(sys.modules, "surrealdb", SimpleNamespace(Surreal=lambda _: _SurrealClient(tables)))
+    monkeypatch.setitem(sys.modules, "surrealdb", SimpleNamespace(
+        Surreal=lambda _: _SurrealClient(tables), RecordID=lambda table, key: key,
+    ))
     from praisonai.persistence.conversation.surrealdb import SurrealDBConversationStore
     return SurrealDBConversationStore()
 
@@ -192,7 +191,7 @@ def test_delete_messages(store):
         store.add_message("s1", _message(f"m{number}", float(number)))
     assert store.delete_messages("s1", ["m1"]) == 1
     assert [message.id for message in store.get_messages("s1")] == ["m2", "m3"]
-    store.delete_messages("s1")
+    assert store.delete_messages("s1") == 2
     assert store.get_messages("s1") == []
 
 
