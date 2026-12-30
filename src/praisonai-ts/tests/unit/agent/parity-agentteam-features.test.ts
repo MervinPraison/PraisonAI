@@ -303,8 +303,11 @@ describe('AgentTeam planning', () => {
     const agent = new Agent({ name: 'one', instructions: 'a', llm: 'member-model', ...quiet });
     const task = new Task({ name: 't', description: 'research', agent, retryDelay: 10, maxRetryDelay: 15 });
     const plan = { steps: [{ id: 's1', description: 'Gather sources', dependencies: [], metadata: { agent: 'one' } }] } as any;
-    const [step] = planTasks(plan, [agent], [{ task, agent }], (config) => new Task(config));
-    expect([step.retryDelay, step.maxRetryDelay]).toEqual([10, 15]);
+    // A task given as a string has no settings of its own.
+    for (const originals of [[{ task, agent }], [{ agent }, { task, agent }]]) {
+      const [step] = planTasks(plan, [agent], originals, (config) => new Task(config));
+      expect([step.retryDelay, step.maxRetryDelay]).toEqual([10, 15]);
+    }
   });
 
   it('control: without planning the original task runs and no planner is asked', async () => {

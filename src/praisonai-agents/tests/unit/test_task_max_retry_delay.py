@@ -7,6 +7,12 @@ from praisonaiagents import Agent, AgentTeam, Task
 import praisonaiagents.agents.agents as agents_module
 
 
+@pytest.fixture(autouse=True)
+def own_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _team(monkeypatch, **task_kwargs):
     agent = Agent(name="Worker", instructions="Work", output="silent")
     monkeypatch.setattr(agent, "chat", lambda *a, **k: "")

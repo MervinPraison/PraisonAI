@@ -96,12 +96,12 @@ class PickyDb(MemoryDb):
 class PickyStore:
     """A store with only the two required methods, which refuses the first message."""
 
-    def __init__(self):
-        self.rows, self.refused = [], 0
+    def __init__(self, refuse=1):
+        self.rows, self.refuse = [], refuse
 
     def add_message(self, session_id, role, content, metadata=None):
-        if not self.refused:
-            self.refused += 1
+        if self.refuse:
+            self.refuse -= 1
             return False
         self.rows.append((role, content))
         return True
@@ -124,3 +124,15 @@ def test_auto_save_writes_a_refused_turn_again_and_in_order():
                   memory=MemoryConfig(session_store=store, session_id="s5", auto_save="s5"))
     ask(agent, "sync")
     assert store.rows == TURN
+
+
+def test_a_turn_that_was_refused_is_saved_before_the_next_one():
+    store = PickyStore()
+    agent = Agent(name="A", instructions="i", backend=Backend(),
+                  memory=MemoryConfig(session_store=store, session_id="s6", auto_save="s6"))
+    store.refuse = 100
+    ask(agent, "sync")
+    assert store.rows == []
+    store.refuse = 0
+    ask(agent, "sync")
+    assert store.rows == TURN + TURN

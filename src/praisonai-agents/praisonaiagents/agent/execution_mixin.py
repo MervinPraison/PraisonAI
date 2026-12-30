@@ -683,7 +683,12 @@ class ExecutionMixin:
         self._append_to_chat_history(*turn)
         # An answer is never written without its question.
         if self._db is None:
-            self._persist_messages([{**turn[0], "_staged_at": None}, turn[1]])
+            if self.auto_save and self.auto_save == self._session_id:
+                # Writes earlier turns that the store refused first. The call
+                # at the end tries once more if this one is refused.
+                self._auto_save_session()
+            else:
+                self._persist_messages([{**turn[0], "_staged_at": None}, turn[1]])
         elif self._persist_message("user", prompt):
             self._persist_message("assistant", answer)
         msid = getattr(self.backend, 'managed_session_id', None)

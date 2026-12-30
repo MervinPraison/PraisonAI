@@ -79,3 +79,34 @@ def test_own_profiles_are_not_filtered(monkeypatch):
     )
     agent = _agent(model_router=ModelRouter(models=[profile]))
     assert list(agent.available_models) == ["ollama/llama3.2"]
+
+
+def test_the_fallback_is_a_model_that_is_offered(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a-fake")
+    agent = _agent()
+    assert _providers(agent) == {"anthropic"}
+    assert agent.fallback_model in agent.available_models
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "my-model")
+    assert _agent().fallback_model == "my-model"
+
+
+@pytest.mark.parametrize("auth, primary, providers", [
+    ("codex", "gpt-6-luna", {"openai"}),
+    ("codex", None, {"openai"}),
+    ("claude-code", None, {"anthropic"}),
+])
+def test_a_subscription_keeps_its_provider(monkeypatch, auth, primary, providers):
+    monkeypatch.setattr("praisonaiagents.auth.resolve_subscription_credentials", lambda *a, **k: None)
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.setenv(key, "fake")
+    agent = _agent(auth=auth, **({"primary_model": primary} if primary else {}))
+    assert _providers(agent) == providers
+    assert agent.fallback_model in agent.available_models
+
+
+def test_a_subscription_of_a_vendor_that_is_not_listed(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.auth.resolve_subscription_credentials", lambda *a, **k: None)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    agent = _agent(auth="qwen-cli")
+    assert list(agent.available_models) == ["openai/qwen3-coder-plus"]
+    assert agent.fallback_model == "openai/qwen3-coder-plus"

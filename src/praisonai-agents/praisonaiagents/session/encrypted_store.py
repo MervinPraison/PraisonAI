@@ -200,8 +200,10 @@ class EncryptedSessionStore:
         # Streamed partial/finalized turns must be encrypted like any other
         # content; left to __getattr__ this would forward plaintext straight to
         # the inner store's disk write, defeating the encrypted store (Issue
-        # #5407).
-        return self._store.upsert_partial_assistant_message(session_id, self._encrypt(content), finalize=finalize)
+        # #5407). An empty text stays empty, so that the inner store can skip it.
+        return self._store.upsert_partial_assistant_message(
+            session_id, self._encrypt(content) if content else content, finalize=finalize
+        )
 
     @_if_store_has
     def discard_partial_assistant_message(self, session_id: str) -> bool:

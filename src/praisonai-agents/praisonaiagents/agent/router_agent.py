@@ -65,7 +65,8 @@ class RouterAgent(Agent):
 
         # Process models configuration
         self.available_models = self._process_models_config(
-            models, has_own_endpoint=bool(kwargs.get('base_url') or kwargs.get('api_key'))
+            models, has_own_endpoint=bool(kwargs.get('base_url') or kwargs.get('api_key')),
+            subscription_model=self._subscription_model(kwargs.get('auth'), primary_model),
         )
 
         # Set primary model for parent class initialization
@@ -80,15 +81,19 @@ class RouterAgent(Agent):
             )
             kwargs['llm'] = cheapest_model
 
+        named_model = None if kwargs.get('auth') else os.getenv('OPENAI_MODEL_NAME')
         if fallback_model:
             self.fallback_model = fallback_model
-        elif models and self.available_models:
+        elif not models and named_model:
+            self.fallback_model = named_model
+        elif not models and DEFAULT_MODEL in self.available_models:
+            self.fallback_model = DEFAULT_MODEL
+        else:
+            # Never a model that is not offered: it may have no key.
             primary = kwargs.get('llm')
             if isinstance(primary, dict):  # a model with its settings
                 primary = primary.get('model')
-            self.fallback_model = primary or next(iter(self.available_models))
-        else:
-            self.fallback_model = os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
+            self.fallback_model = primary or next(iter(self.available_models), DEFAULT_MODEL)
 
         # Store the original llm parameter for later use
         self._llm_config = kwargs.get('llm')
@@ -137,15 +142,31 @@ class RouterAgent(Agent):
         else:
             self._base_llm = value
 
+    def _subscription_model(self, auth: Optional[str], primary_model: Any) -> Optional[str]:
+        """The model that ``auth=`` belongs to, or None without ``auth``."""
+        if not auth:
+            return None
+        if isinstance(primary_model, dict):  # a model with its settings
+            primary_model = primary_model.get('model')
+        return primary_model or self._AUTH_DEFAULT_MODELS.get(auth) or DEFAULT_MODEL
+
     def _process_models_config(
         self,
         models: Optional[Union[List[str], Dict[str, Any]]],
         has_own_endpoint: bool = False,
+        subscription_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Process the models configuration into a standardized format."""
         if not models:
             # Use default models from router
             profiles = self.model_router.models
+            if subscription_model:
+                # A subscription pays for one provider. Another provider's model
+                # would be billed to an API key instead. A model that is not in the
+                # list may be another vendor's (openai/qwen...): it stays alone.
+                listed = {m.name: m.provider for m in profiles}
+                provider = listed.get(subscription_model.rsplit("/", 1)[-1])
+                return {n: {} for n, p in listed.items() if p == provider} or {subscription_model: {}}
             if profiles is ModelRouter.DEFAULT_MODELS and not has_own_endpoint:
                 # The built-in list spans several providers. Offer only models
                 # that this environment has a key for; without any key keep all,

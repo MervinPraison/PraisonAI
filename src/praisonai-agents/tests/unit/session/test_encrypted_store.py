@@ -181,6 +181,14 @@ class TestAgainstTheRealStore:
         back = store.get_chat_history("s1")[0]
         assert back["tool_calls"] == tool_calls
 
+    def test_an_empty_stream_leaves_no_blank_reply(self, key, tmp_path):
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = EncryptedSessionStore(DefaultSessionStore(session_dir=str(tmp_path)), key=key)
+        store.add_message("s1", "user", SECRET)
+        store.upsert_partial_assistant_message("s1", "", finalize=True)
+        assert [m["content"] for m in store.get_chat_history("s1")] == [SECRET]
+
     @pytest.mark.parametrize("strict", [False, True])
     def test_get_session_returns_decrypted_messages(self, key, tmp_path, strict, monkeypatch):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
