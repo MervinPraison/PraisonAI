@@ -3337,84 +3337,43 @@ Your Role: {self.role}
             monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
-    def _create_llm_summarize_fn(self) -> Optional[Callable]:
+    def _create_llm_summarize_fn(self) -> Callable:
         """
-        Create an LLM summarization function using the agent's LLM.
-        
-        Returns a function that can be used by the context optimizer to
-        intelligently summarize conversation history.
-        
+        Create the summarization function of the context manager.
+
         Returns:
-            Callable that takes (messages, max_tokens) and returns summary string,
-            or None if LLM is not available.
+            ``summarize(content, max_tokens)`` for a list of old messages or the text of
+            one long tool output. It raises when the model gives no summary: the optimizers
+            then shorten the messages without a model. ``summarize.ask(prompt)`` sends a
+            prompt as it is, for the conversation analyzer.
         """
-        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
-            """Summarize conversation messages or a single raw tool result."""
-            tool_output = isinstance(messages, str)
+        def ask(prompt: str, max_tokens: Optional[int] = None) -> str:
             try:
-                # Resolve the auxiliary model before budgeting its request.
-                primary_model = self.llm if isinstance(self.llm, str) else None
-                try:
-                    from ..config.loader import get_small_model
-                    model_name = get_small_model(
-                        primary_model=primary_model, fallback=DEFAULT_MODEL
-                    ) or DEFAULT_MODEL
-                except Exception:
-                    model_name = primary_model or DEFAULT_MODEL
-
-                prompt_template = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{{}}
-
-Summary:"""
-                if tool_output:
-                    from ..context.budgeter import resolved_model_limit
-                    from ..context.manager import _fit_user_message
-                    from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
-
-                    # Leave room for the request framing and the generated summary.
-                    # Unknown model names use a conservative window.
-                    model_limit = resolved_model_limit(model_name) or 8192
-                    frame = {"role": "user", "content": prompt_template.format("tool: ")}
-                    input_budget = model_limit - max_tokens - estimate_messages_tokens([frame])
-                    evidence = {"role": "user", "content": messages}
-                    if estimate_message_tokens(evidence) > input_budget:
-                        evidence = _fit_user_message(evidence, input_budget)
-                        if evidence is None:
-                            return ""
-                    conversation_text = f"tool: {evidence['content']}"
-                else:
-                    conversation_text = "\n".join([
-                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                        for m in messages if m.get('content')
-                    ])
-
-                client = _get_llm_functions()['get_openai_client'](
-                    api_key=self.api_key, base_url=self.base_url
-                )
-                # Native OpenAI summaries need no retrievable response.
-                client_base_url = getattr(client, "base_url", self.base_url)
-                storage = {"store": False} if not client_base_url else {}
-                response = client.create_completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
-                    max_tokens=max_tokens,
-                    temperature=0.3,
-                    **storage,
-                )
-
-                summary = response.choices[0].message.content
-                if tool_output:
-                    # An empty summary tells the optimizer to keep the original tool result.
-                    return summary if isinstance(summary, str) and summary.strip() else ""
-                return summary or "[Summary unavailable]"
+                return self._ask_helper_model(prompt, max_tokens=max_tokens)
             except Exception as e:
-                logger.debug(f"LLM summarization failed: {e}")
-                if tool_output:
-                    return ""
-                return f"[Previous conversation summary - {len(messages)} messages]"
-        
+                logger.warning("The model gave no summary, so the context is only shortened: %s", e)
+                raise
+
+        def llm_summarize(content: Any, max_tokens: int = 500) -> str:
+            """Summarize messages or one text with this agent's model, or its ``small_model``."""
+            is_tool_output = isinstance(content, str)
+            kind = "tool output" if is_tool_output else "conversation"
+            template = (
+                f"Summarize the following {kind} in a concise way that preserves key information, "
+                f"decisions, and context. Keep the summary under {max_tokens} tokens.\n\n"
+                f"{kind.capitalize()}:\n{{}}\n\nSummary:"
+            )
+            if is_tool_output:
+                content = self._fit_helper_input(content, template.format(""), max_tokens)
+                if content is None:
+                    return ""  # no room for any of it: the optimizer keeps the original
+            else:
+                content = "\n".join(
+                    f"{m.get('role', 'unknown')}: {str(m['content'])[:500]}" for m in content if m.get("content")
+                )
+            return ask(template.format(content), max_tokens)
+
+        llm_summarize.ask = ask
         return llm_summarize
 
     @property
