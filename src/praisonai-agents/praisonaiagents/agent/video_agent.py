@@ -201,8 +201,10 @@ class VideoAgent:
             verbose: Verbosity level for output
             output: Output preset ("silent", "verbose", etc.)
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "VideoAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "VideoAgent", base_url, api_key
+        )
         
         # Store core identity
         self.name = name or "VideoAgent"
