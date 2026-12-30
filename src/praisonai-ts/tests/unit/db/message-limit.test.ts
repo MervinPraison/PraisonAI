@@ -107,4 +107,14 @@ describe('legacy stores with the same method', () => {
     expect((await store.getMessages('s', 2)).map((m) => m.content)).toEqual(['2', '3']);
     expect(queries[0]).toMatch(/ORDER BY created_at DESC LIMIT 2/);
   });
+
+  it('PostgresSessionStorage over the in-memory adapter gives the last messages', async () => {
+    const store = new PostgresSessionStorage(new MemoryPostgresAdapter());
+    await store.createSession('s');
+    for (const id of ['1', '2', '3']) {
+      await store.addMessage('s', { id, role: 'user', content: id });
+    }
+    expect((await store.getMessages('s', 2)).map((m) => m.content)).toEqual(['2', '3']);
+    expect((await store.getMessages('s')).map((m) => m.content)).toEqual(['1', '2', '3']);
+  });
 });
