@@ -1,6 +1,7 @@
 import { cancelledOr } from '../llm/answer-outcome';
 import { isSchemaObject, jsonSchemaOf, looksLikeJsonSchema } from '../schema/to-json-schema';
 import { namedFunctionTool, normalizeTools, pluginTools, type AgentTools } from '../tools/agent-tools';
+import { wasFlat } from '../tools/tool-definition';
 import { OpenAIService } from '../llm/openai-service';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -847,9 +848,11 @@ export class Agent {
     // Register directly provided tool functions if any
     if (config.toolFunctions) {
       for (const [name, func] of Object.entries(config.toolFunctions)) {
-        const undescribed = this.hasToolDefinition(name) ? undefined : namedFunctionTool(name, func);
-        this.registerToolFunction(name, undescribed?.run ?? func);
-        if (undescribed) (this.tools ??= []).push(undescribed.definition);
+        const described = this.tools?.find((tool) => tool.type === 'function' && tool.function?.name === name);
+        // Next to a flat definition, a function that takes the values themselves got them too.
+        const named = !described || wasFlat(described) ? namedFunctionTool(name, func) : undefined;
+        this.registerToolFunction(name, named?.run ?? func);
+        if (named && !described) (this.tools ??= []).push(named.definition);
       }
     }
     for (const tool of pluginTools) {

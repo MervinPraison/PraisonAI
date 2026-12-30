@@ -411,4 +411,19 @@ describe('a definition without a function to call', () => {
       else expect(offered).toMatchObject({ name: 'weather', description: 'The weather', input_schema: parameters });
     }
   });
+
+  it('of a flat one, `toolFunctions` may take the values themselves or the object', async () => {
+    const seen: unknown[] = [];
+    const callbacks = [(city: string) => { seen.push(city.trim()); return 'dry'; }, ({ city }: { city: string }) => { seen.push(city.trim()); return 'dry'; }];
+    for (const weather of callbacks) {
+      model.setScript([{ tools: [{ name: 'weather', args: { city: 'Paris ' } }] }, { text: 'done' }]);
+      const agent = new Agent({
+        instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: model.url, stream: false, verbose: false,
+        tools: [{ type: 'function', name: 'weather', description: 'The weather', parameters }], toolFunctions: { weather },
+      } as any);
+      await agent.chat('go');
+      expect(model.requests.at(-1)!.body.tools).toEqual([nested]);
+    }
+    expect(seen).toEqual(['Paris', 'Paris']);
+  });
 });
