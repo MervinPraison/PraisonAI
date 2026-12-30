@@ -24,7 +24,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import chain
 from types import SimpleNamespace
@@ -10250,6 +10250,45 @@ class WebSocketGateway:
             return channel
         return _format_route_key(channel, getattr(delivery, "account", None))
 
+    def _home_target(self, delivery: Any, name: str) -> Optional[Any]:
+        """``delivery`` with the home chat of channel ``name``, or the chat of an alias.
+
+        The home chat is the channel's ``home_channel`` in the config, else the one
+        that a send without a gateway uses, else the one in the router's directory.
+        """
+        from praisonai_bot.scheduler._standalone_sender import _with_home
+
+        if not name:
+            return None
+        channels = (self._loaded_config or {}).get("channels") or {}
+        directory = getattr(self.delivery_router, "directory", None)
+        found = replace(delivery, channel=name)
+        route = self._delivery_channel(found)
+        bot = self._resolve_channel_bot(route)
+        if bot is None:
+            for channel, settings in channels.items():
+                chat = ((settings or {}).get("aliases") or {}).get(name)
+                if chat:
+                    return replace(delivery, channel=channel, channel_id=str(chat))
+            alias = directory.resolve_alias(name) if directory is not None else None
+            return replace(delivery, channel=alias[0], channel_id=str(alias[1])) if alias else None
+
+        own = next(channel for channel, candidate in self._channel_bots.items() if candidate is bot)
+        found.channel_id = str((channels.get(own) or {}).get("home_channel") or "")
+        names = [route]
+        platform = str(getattr(bot, "platform", "") or "").lower()
+        # The platform's home chat is this channel's only if the platform means this channel.
+        if platform and self._resolve_channel_bot(platform) is bot:
+            names.append(platform)
+        for candidate in names:
+            if not found.channel_id and "/" not in candidate:
+                found = _with_home(found, candidate.lower(), f"{candidate.upper()}_HOME_CHANNEL")
+        for candidate in names:
+            if not found.channel_id and directory is not None:
+                found.channel_id = directory.get_home_channel(candidate) or ""
+        found.thread_id = found.thread_id or None
+        return found if found.channel_id else None
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
         run_key: Optional[str] = None,
@@ -10271,7 +10310,23 @@ class WebSocketGateway:
         """
         from praisonai_bot.bots._provenance import delivery_sender
         from praisonai_bot.bots.delivery import _read_channel_id
-        from praisonai_bot.scheduler._handoff import conversation
+        from praisonai_bot.scheduler._handoff import conversation, run_key_for
+
+        if not getattr(delivery, "channel_id", ""):
+            token = str(getattr(delivery, "deliver", "") or "").strip().lower()
+            if token == "all" and not getattr(delivery, "channel", ""):
+                homes = [home for name in self._channel_bots
+                         if (home := self._home_target(delivery, name)) is not None]
+                if not homes:
+                    logger.warning("deliver='all' found no channel with a home chat, skipping")
+                sent = [
+                    await self._deliver_scheduled_result(
+                        home, text, authored_by, run_key_for(run_key, home),
+                    )
+                    for home in homes
+                ]
+                return any(sent)
+            delivery = self._home_target(delivery, delivery.channel) or delivery
 
         channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -10279,7 +10334,10 @@ class WebSocketGateway:
         session_id = getattr(delivery, "session_id", None)
 
         if not channel or not channel_id:
-            logger.warning("Delivery target missing channel or channel_id, skipping")
+            logger.warning(
+                "No chat found for scheduled delivery target %r, skipping",
+                getattr(delivery, "deliver", "") or channel or "(empty)",
+            )
             return False
 
         # The reply session below is looked up under today's form of the id.
