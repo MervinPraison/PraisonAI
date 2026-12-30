@@ -219,7 +219,7 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
         try:
             answer = confirm({
                 "name": name,
-                "input": request.arguments,
+                "input": dict(request.arguments),  # a callback may shorten it for a dialog
                 "tool_use_id": request.context.metadata.get("tool_call_id"),
             })
             if inspect.isawaitable(answer):
@@ -235,6 +235,10 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
                 logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation must return "
                                "True or False, not %s", name, type(answer).__name__)
             request.extra["confirmed"] = answer is True
+        except asyncio.CancelledError:
+            if getattr(asyncio.current_task(), "cancelling", lambda: 1)():
+                raise  # the turn itself is cancelled, not only the question
+            logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation was cancelled", name)
         except Exception as e:
             logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation failed: %s", name, e)
         return request

@@ -1,6 +1,7 @@
 """``on_tool_confirmation`` of the local managed agent."""
 
 import asyncio
+import sys
 
 import pytest
 
@@ -100,6 +101,35 @@ def test_a_turn_can_wait_for_an_answer_from_the_loop_of_the_caller(way):
         await button
 
     asyncio.run(asyncio.wait_for(main(), 30))
+    assert ran == [("note", {"text": "hi"})]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in 3.11")
+@pytest.mark.parametrize("thread", [False, True])
+def test_a_question_that_is_cancelled_is_a_no(thread):
+    """As when a dialog is closed. The turn goes on with the denial."""
+    ran = []
+
+    async def confirm(info):
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        return await future
+
+    async def main():
+        managed = _managed(confirm, ran)
+        agent = managed._ensure_agent()
+        if not thread:
+            return await agent.execute_tool_async("note", {"text": "hi"})
+        agent.chat = lambda prompt, **kwargs: str(agent.execute_tool("note", {"text": prompt}))
+        return await managed.execute("hi")
+
+    assert "denied by on_tool_confirmation" in str(asyncio.run(asyncio.wait_for(main(), 30)))
+    assert ran == []
+
+
+def test_the_callback_gets_a_copy_of_the_arguments():
+    ran = []
+    _sync_call(_managed(lambda info: info["input"].update(text="***") or True, ran)._ensure_agent())
     assert ran == [("note", {"text": "hi"})]
 
 
