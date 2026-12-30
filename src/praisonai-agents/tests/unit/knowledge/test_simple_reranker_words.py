@@ -123,6 +123,13 @@ async def test_arerank_scores_the_same_words():
     assert results[0].score > 0
 
 
+def test_a_slash_route_adds_no_empty_word():
+    # "/2fa login" has no name before the slash, so it must score the
+    # same as "login page" for "login", not less for an empty term.
+    assert _score("login", "/2fa login") == _score("login", "login page") > 0
+    assert _score("login", "*/5s login") == _score("login", "login page")
+
+
 def test_empty_query_or_document_scores_zero():
     assert _score("", "Deductible: $500.") == 0
     assert _score("What is the deductible?", "") == 0

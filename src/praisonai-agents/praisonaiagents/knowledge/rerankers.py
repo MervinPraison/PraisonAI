@@ -138,9 +138,10 @@ def _document_terms(text: str) -> Set[str]:
     """
     terms = _words(text)
     return terms | {
-        term.split("/", 1)[0]
+        prefix
         for term in terms
         if re.search(r"/\d", term)
+        and (prefix := term.split("/", 1)[0])
     }
 
 
