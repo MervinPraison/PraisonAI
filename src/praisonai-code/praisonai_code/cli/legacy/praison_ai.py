@@ -77,7 +77,7 @@ def _get_call_module():
     import importlib.util
     if not importlib.util.find_spec("praisonai.api.call"):
         raise ImportError(
-            "Call feature is not installed. Install with: pip install \"praisonai[call]\""
+            "Call feature is not installed. Install with: pip install \"praisonai\\[call]\""
         )
     from praisonai_code._wrapper_bridge import import_wrapper_module
     _mod = import_wrapper_module('praisonai.api')
@@ -2614,7 +2614,10 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
+            print(
+                'ERROR: PraisonAI UI is not installed. '
+                'Install with: pip install "praisonai\\[ui]"'
+            )
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module
