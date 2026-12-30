@@ -1892,7 +1892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5765",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5809",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -4944,7 +4944,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:974",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:981",
         "resolved_class": "LLM"
       },
       "ts_only": [

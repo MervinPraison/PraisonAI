@@ -18,7 +18,7 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 719 |
-| ✅ Agent | 22 | 67 | 21182 |
+| ✅ Agent | 22 | 67 | 21186 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
 | ✅ Approval | 1 | 10 | 5441 |
@@ -27,7 +27,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3174 |
 | ✅ Bots | 7 | 42 | 17919 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39862 |
+| ✅ CLI | 5 | 128 | 39863 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4712 |
@@ -50,8 +50,8 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Image | 1 | 12 | 1935 |
 | ✅ Knowledge | 4 | 17 | 5388 |
 | ✅ LLM | 3 | 19 | 7442 |
-| ✅ Loops | 4 | 5 | 1650 |
-| ✅ MCP | 1 | 72 | 19436 |
+| ✅ Loops | 4 | 5 | 1699 |
+| ✅ MCP | 1 | 72 | 19470 |
 | ✅ Memory | 6 | 18 | 6828 |
 | ✅ OCR | 2 | 1 | 255 |
 | ✅ Observability | 2 | 24 | 2980 |
@@ -61,14 +61,14 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 2079 |
 | ✅ Plugins | 8 | 10 | 5757 |
 | ✅ Prompts | 2 | 9 | 2166 |
-| ✅ Providers | 1 | 52 | 9043 |
+| ✅ Providers | 1 | 52 | 9045 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2938 |
 | ✅ Realtime | 2 | 5 | 696 |
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1054 |
 | ✅ Routing | 1 | 2 | 434 |
-| ✅ Sandbox | 5 | 7 | 3831 |
+| ✅ Sandbox | 5 | 7 | 4001 |
 | ✅ Security | 1 | 3 | 3434 |
 | ✅ Sessions | 4 | 20 | 8760 |
 | ✅ Skills | 6 | 15 | 5977 |
@@ -78,7 +78,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tools | 13 | 138 | 45297 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
-| ✅ Video | 2 | 13 | 1988 |
+| ✅ Video | 2 | 13 | 2054 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 2968 |
 | ✅ Workflows | 5 | 22 | 10494 |

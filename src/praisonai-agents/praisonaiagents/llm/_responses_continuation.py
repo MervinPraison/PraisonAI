@@ -121,7 +121,14 @@ class _Request:
                 self.params["previous_response_id"] = response_id
                 self.params["input"] = params["input"][len(prefix) :]
 
-    def fallback(self, error):
+    def without_continuation(self, params):
+        """``params`` with the caller's own input and ``store`` in place of the ones set here."""
+        ours = ("input", "store", "previous_response_id")
+        return {**{k: v for k, v in params.items() if k not in ours}, **{k: self.full[k] for k in ours if k in self.full}}
+
+    @staticmethod
+    def refusal(error):
+        """``(what, expired)`` when the provider refused the stored conversation, else None."""
         body = getattr(error, "body", None) or {}
         # Some LiteLLM adapters retain the provider's JSON only in the message.
         if not body:
@@ -150,16 +157,22 @@ class _Request:
             and code != "previous_response_not_found"
         ):
             return None
-        missing = code == "previous_response_not_found" or (
+        return param or code, code == "previous_response_not_found" or (
             param == "previous_response_id"
             and (getattr(error, "status_code", None) == 404 or "not found" in message)
         )
-        if missing and "previous_response_id" in self.params:
+
+    def fallback(self, error):
+        refusal = self.refusal(error)
+        if refusal is None:
+            return None
+        what, expired = refusal
+        if expired and "previous_response_id" in self.params:
             self._replay_full_input()
         else:
             self.remember = False
             logger.info(
-                "Responses continuation disabled: provider rejected %s", param or code
+                "Responses continuation disabled: provider rejected %s", what
             )
             self.owner.save(self.key, False)
             self.params = dict(self.full)

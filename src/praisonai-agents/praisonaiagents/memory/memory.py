@@ -51,6 +51,21 @@ _ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
 
 
+def _mongo_vector_documents(collection, pipeline):
+    """Fall back to text when MongoDB rejects the vector query."""
+    try:
+        return list(collection.aggregate(pipeline))
+    except Exception as exc:
+        try:
+            from pymongo.errors import OperationFailure
+        except ImportError:
+            raise exc from None
+        if not isinstance(exc, OperationFailure):
+            raise
+        logger.warning("MongoDB vector search failed (%s); falling back to text search", type(exc).__name__)
+        return []
+
+
 class Memory(MemoryCoreMixin):
     """
     A single-file memory manager covering:
@@ -414,8 +429,19 @@ class Memory(MemoryCoreMixin):
             base_config["use_configured_embedder"] = True
             base_config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
             return base_config
-        elif provider_name in ["mem0", "chroma", "mongodb"]:
-            # Factory-based adapters accept full config
+        elif provider_name in ["mem0", "mongodb", "dakera"]:
+            # These adapters read their own keys (connection_string, api_key,
+            # url, ...) from a nested "config". MemoryConfig(config={...}) puts
+            # the same keys next to "provider", so collect them from there.
+            if "config" not in base_config:
+                own = {
+                    key: value for key, value in self.cfg.items()
+                    if key not in base_config and key not in ("provider", "db_path", "learn", "user_id")
+                }
+                if own:
+                    base_config["config"] = own
+            return base_config
+        elif provider_name == "chroma":
             return base_config
         else:
             # Default: return base config and let adapter handle filtering
@@ -1007,7 +1033,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_short_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_short_term, pipeline):
                             results.append({
                                 "id": str(doc["_id"]),
                                 "text": doc["content"],
@@ -1336,7 +1362,7 @@ class Memory(MemoryCoreMixin):
         if self.use_mem0 and hasattr(self, "mem0_client"):
             results = self._mem0_search(query, fetch_limit, metadata_filter, rerank=rerank, **kwargs)
             # Filter by quality
-            filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
+            filtered = [r for r in results if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
             found.extend(filtered)
 
@@ -1372,7 +1398,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_long_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_long_term, pipeline):
                             text = doc["content"]
                             # Add memory record citation
                             if "(Memory record:" not in text:

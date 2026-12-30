@@ -31,7 +31,7 @@ TRUST_KEYS: Dict[str, str] = {
 _CODE, _OPTIONS = "Agent(execution=ExecutionConfig(...))", "PluginManager.set_plugin_options()"
 #: Settings that say on which server a memory or knowledge store runs.
 _STORE_ADDRESS = ("url", "uri", "dsn", "connection_string", "host", "hosts", "hostname", "endpoint", "address",
-                  "contact_points", "cloud_id", "service_name", "bucket_name")
+                  "contact_points", "proxies", "cloud_id", "service_name", "bucket_name", "secure_connect_bundle")
 #: Grants by dotted pattern (``*`` spans any depth, so a plugin name or a nested model block).
 GRANT_PATTERNS: Dict[str, str] = {
     "plugins.*.allow_conversation": _OPTIONS, "plugins.*.allow_surfaces": _OPTIONS,
@@ -93,7 +93,8 @@ def _stays_here(address: Any) -> bool:
 #: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
 _READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
     **dict.fromkeys(_STORE_ADDRESS, _stays_here),
-    **dict.fromkeys(("cloud_id", "service_name", "bucket_name"), lambda value: not value),  # names of cloud services
+    **dict.fromkeys(("cloud_id", "service_name", "bucket_name", "secure_connect_bundle"),  # they name a cloud service
+                    lambda value: not value),
     "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
     "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
     **dict.fromkeys(("allow_surfaces", "allow_project_plugins", "code_execution", "code_tools",

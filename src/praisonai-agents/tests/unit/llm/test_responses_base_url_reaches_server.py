@@ -75,7 +75,7 @@ def _serve(monkeypatch, responses_status):
             missing = self.path.endswith("/responses") and response_status != 200
             content_type = "application/json"
             if missing:
-                body = json.dumps({
+                body = json.dumps({"detail": "Method Not Allowed"} if response_status == 405 else {
                     "error": {"message": "Not Found", "type": "invalid_request_error", "code": "not_found"},
                 }).encode()
                 status = response_status
@@ -214,10 +214,11 @@ def _run(llm, mode, **kwargs):
     raise AssertionError(mode)
 
 
+@pytest.mark.parametrize("stored", [False, True], ids=["plain", "server_side_conversation"])
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "async-stream"])
-def test_custom_base_url_falls_back_when_responses_missing(missing, mode):
+def test_custom_base_url_falls_back_when_responses_missing(missing, mode, stored):
     base, hits = missing
-    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x", server_side_conversation=stored)
     assert llm._supports_responses_api()
     result = _run(llm, mode)
     assert result == "hello"
@@ -274,6 +275,60 @@ def test_lazy_stream_missing_route_respects_emitted_output(monkeypatch, mode, af
     assert [e.content for e in emitted] == (["partial"] if after_output else [])
     if after_output:
         assert raised.value is error
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("refused", ["route", "store"])
+def test_a_stored_conversation_tells_a_missing_route_from_a_refused_store(monkeypatch, mode, refused):
+    """The first turn is stored; the second one continues it and gets the error."""
+    import litellm
+
+    from praisonaiagents.llm.llm import _ResponsesEndpointMissing
+
+    class ServerError(Exception):
+        status_code = 405 if refused == "route" else 404
+        body = {"error": {"message": "Method Not Allowed"} if refused == "route"
+                else {"message": "Unsupported parameter: store", "param": "store"}}
+
+    sent = []
+
+    def responses(**params):
+        sent.append(params)
+        if len(sent) > 1 and "store" in params:
+            raise ServerError("refused")
+        return [{"type": "response.output_text.delta", "delta": "hello"},
+                {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": []}}]
+
+    async def aresponses(**params):
+        async def stream(events):
+            for event in events:
+                yield event
+
+        return stream(responses(**params))
+
+    def turn(*messages):
+        params = llm._build_responses_params([{"role": role, "content": text} for role, text in messages])
+        if mode == "sync":
+            return llm._stream_responses_api_impl(params, verbose=False)[0]
+        return asyncio.run(llm._stream_responses_api_async_impl(params))[0]
+
+    monkeypatch.setattr(litellm, "responses", responses)
+    monkeypatch.setattr(litellm, "aresponses", aresponses)
+    base = "http://127.0.0.1:9/v1"
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x", server_side_conversation=True)
+    llm._retry_delay = 0.01
+    history = [("user", "one"), ("assistant", "hello"), ("user", "two")]
+    assert turn(history[0]) == "hello"
+    if refused == "route":
+        with pytest.raises(_ResponsesEndpointMissing):
+            turn(*history)
+        assert len(sent) == 2
+    else:
+        assert turn(*history) == "hello"
+        assert len(sent) == 3
+        assert "previous_response_id" not in sent[2] and len(sent[2]["input"]) == 3
+    assert sent[1]["previous_response_id"] == "resp_1"
+    assert llm._responses_fallback_marked(base) == (refused == "route")
 
 
 def test_fallback_chat_request_carries_response_format(missing_404):

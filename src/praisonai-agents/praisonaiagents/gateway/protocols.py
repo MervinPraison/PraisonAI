@@ -2699,12 +2699,18 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def resolve_auth_mode(bind_host: str, configured: Optional[AuthMode] = None) -> AuthMode:
+def resolve_auth_mode(
+    bind_host: str,
+    configured: Optional[AuthMode] = None,
+    *,
+    trusted_proxy_enabled: bool = False,
+) -> AuthMode:
     """Resolve authentication mode based on bind host and explicit configuration.
     
     Args:
         bind_host: Host/IP that the service is bound to
         configured: Explicitly configured auth mode (takes precedence)
+        trusted_proxy_enabled: Whether trusted-proxy authentication is configured
         
     Returns:
         The resolved authentication mode
@@ -2716,10 +2722,15 @@ def resolve_auth_mode(bind_host: str, configured: Optional[AuthMode] = None) -> 
         'token'
         >>> resolve_auth_mode("127.0.0.1", "token")
         'token'
+        >>> resolve_auth_mode("0.0.0.0", trusted_proxy_enabled=True)
+        'trusted-proxy'
     """
     if configured is not None:
         return configured
-    
+
+    if trusted_proxy_enabled:
+        return "trusted-proxy"
+
     return "local" if is_loopback(bind_host) else "token"
 
 
@@ -3018,6 +3029,82 @@ def resolve_ingress_attribution(
         via_proxy=True,
         fail_closed=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Trusted-proxy operator authentication contract (Issue #8279)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class OperatorPrincipal:
+    """Authenticated operator principal asserted by a gateway sign-in method.
+
+    Attributes:
+        identity: Stable non-secret operator identifier.
+        scopes: Validated :class:`OperatorScope` names granted to this operator.
+        agents: Optional tuple of agent IDs the operator is confined to
+            (``None`` means unconfined / every agent).
+    """
+
+    identity: str
+    scopes: Tuple[str, ...]
+    agents: Optional[Tuple[str, ...]] = None
+
+
+def _extract_single_header_case_insensitive(
+    headers: Mapping[str, Any], header_name: str
+) -> Optional[str]:
+    """Read a single ``header_name`` value regardless of casing, failing closed on duplicates."""
+    target = header_name.lower()
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = list(getlist(header_name))
+        if len(values) != 1:
+            return None
+        return str(values[0])
+
+    matches = [v for k, v in headers.items() if str(k).lower() == target]
+    if len(matches) != 1:
+        return None
+    val = matches[0]
+    if isinstance(val, (list, tuple)):
+        if len(val) != 1:
+            return None
+        val = val[0]
+    if val is None:
+        return None
+    return str(val)
+
+
+def resolve_trusted_proxy_auth(
+    *,
+    peer_ip: str,
+    headers: Mapping[str, Any],
+    trusted_proxies: "Sequence[str]",
+    identity_header: str = "X-Operator-Id",
+    authenticate: Callable[[str], Optional[OperatorPrincipal]],
+) -> Optional[OperatorPrincipal]:
+    """Authenticate an operator from a fronting trusted proxy's identity header.
+
+    Fail-closed contract:
+      * ``peer_ip`` must be a member of ``trusted_proxies`` (empty list or
+        untrusted peer always returns ``None``).
+      * ``identity_header`` must appear exactly once (repeated headers are
+        refused), be non-empty, and be free of CR/LF control characters.
+      * ``authenticate(identity)`` must resolve an authorized
+        :class:`OperatorPrincipal`; returning ``None`` refuses the request.
+    """
+    if not peer_ip or not trusted_proxies or not _is_trusted_hop(peer_ip, trusted_proxies):
+        return None
+    raw_identity = _extract_single_header_case_insensitive(headers, identity_header)
+    if raw_identity is None:
+        return None
+    if "\r" in raw_identity or "\n" in raw_identity:
+        return None
+    identity = raw_identity.strip()
+    if not identity:
+        return None
+    return authenticate(identity)
 
 
 # ---------------------------------------------------------------------------

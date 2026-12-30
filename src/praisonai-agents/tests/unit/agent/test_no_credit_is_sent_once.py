@@ -66,7 +66,7 @@ def test_rate_limit_is_still_repeated(refuse):
     refuse("rate_limit_exceeded")
     agent, events, _ = _agent(retry=RetryBackoffConfig(max_retries=1, base_delay=0.01, max_delay=0.02))
     assert agent.chat("hi") is None
-    assert len(HITS) == 6  # 2 tries of the agent, each sent 3 times by the SDK
+    assert len(HITS) == 4  # sent 3 times by the SDK, then the retry of the agent
     assert len(events) == 1
 
 
@@ -74,7 +74,7 @@ def test_failed_stream_of_a_rate_limit_is_still_asked_again_without_streaming(re
     refuse("rate_limit_exceeded")
     agent, _, _ = _agent(retry=RetryBackoffConfig(max_retries=1, base_delay=0.01, max_delay=0.02))
     assert list(agent.iter_stream("hi")) == []
-    assert len(HITS) == 9  # the stream, sent 3 times by the SDK, then the 6 requests of chat()
+    assert len(HITS) == 7  # the stream, sent 3 times by the SDK, then the 4 requests of chat()
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["sdk-helpers", "public-rules"])

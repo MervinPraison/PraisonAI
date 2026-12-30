@@ -131,3 +131,16 @@ def test_diff_context_renders_literal_text(monkeypatch):
     assert "-old[x]" in rendered
     assert "+new[/]keep" in rendered
     assert "[bold]" not in rendered and "[dim]" not in rendered
+
+
+def test_names_stay_on_their_own_line(monkeypatch):
+    output, prompt = StringIO(), Mock()
+    prompt.ask.return_value = "n"
+    monkeypatch.setattr(backends, "_get_rich_console", lambda: lambda: Console(file=output, width=200, no_color=True))
+    monkeypatch.setattr(backends, "_get_rich_prompt", lambda: prompt)
+    monkeypatch.setattr(backends, "_suggest_scope_pattern", lambda request: "p\nfake")
+    ConsoleBackend().request_approval_sync(ApprovalRequest(
+        tool_name="t\nfake\x1b[2K", arguments={"k\nfake": "v"}, risk_level="high", agent_name="a\nfake"))
+    rendered = output.getvalue()
+    assert "\x1b" not in rendered and "Function: t\\nfake\\x1b[2K" in rendered
+    assert not [line for line in rendered.splitlines() if line.strip(" │").startswith("fake")]
