@@ -5,7 +5,7 @@ This module provides the DeepResearchAgent class for automating complex research
 workflows using Deep Research APIs from multiple providers:
 
 - **OpenAI**: gpt-5.6-sol with web search (via Responses API)
-- **Gemini**: deep-research-pro (via Interactions API)
+- **Gemini**: deep-research-preview-04-2026 (via Interactions API)
 
 The agent automatically detects the provider based on the model name and uses
 the appropriate API.
@@ -159,7 +159,7 @@ class DeepResearchAgent:
     
     Supports:
     - **OpenAI Deep Research**: gpt-5.6-sol
-    - **Gemini Deep Research**: deep-research-pro-preview
+    - **Gemini Deep Research**: deep-research-preview-04-2026
     - **LiteLLM**: Unified interface for OpenAI models
     
     The provider is auto-detected based on the model name, or can be explicitly set.
@@ -173,7 +173,7 @@ class DeepResearchAgent:
         
         # Gemini
         agent = DeepResearchAgent(
-            model="deep-research-pro",
+            model="deep-research-preview-04-2026",
             instructions="You are a professional researcher."
         )
         
@@ -196,17 +196,18 @@ class DeepResearchAgent:
         "o4-mini-deep-research-2025-06-26": "o4-mini-deep-research-2025-06-26",
     }
     
-    # Gemini Deep Research models
+    # Google switched deep-research-pro-preview-12-2025 off on 2026-10-23.
+    # The old names now ask for its replacement.
     GEMINI_MODELS = {
-        "deep-research-pro": "deep-research-pro-preview-12-2025",
-        "deep-research-pro-preview": "deep-research-pro-preview-12-2025",
-        "deep-research-pro-preview-12-2025": "deep-research-pro-preview-12-2025",
-        "gemini-deep-research": "deep-research-pro-preview-12-2025",
+        "deep-research-pro": "deep-research-preview-04-2026",
+        "deep-research-pro-preview": "deep-research-preview-04-2026",
+        "deep-research-pro-preview-12-2025": "deep-research-preview-04-2026",
+        "gemini-deep-research": "deep-research-preview-04-2026",
     }
     
     # Default models
     DEFAULT_OPENAI_MODEL = "gpt-5.6-sol"
-    DEFAULT_GEMINI_MODEL = "deep-research-pro-preview-12-2025"
+    DEFAULT_GEMINI_MODEL = "deep-research-preview-04-2026"
     
     def __init__(
         self,
@@ -235,7 +236,7 @@ class DeepResearchAgent:
             instructions: System instructions that define the agent's behavior
             model: Deep Research model to use:
                 - OpenAI: "gpt-5.6-sol" (default)
-                - Gemini: "deep-research-pro", "deep-research-pro-preview"
+                - Gemini: "deep-research-preview-04-2026" (default with provider="gemini")
             provider: Provider to use ("openai", "gemini", "litellm", or "auto")
             api_key: API key (defaults to OPENAI_API_KEY or GEMINI_API_KEY)
             base_url: Custom base URL for API endpoints
@@ -279,6 +280,8 @@ You are a professional research analyst. When conducting research:
         
         # Resolve model name
         if self.provider == Provider.GEMINI:
+            if model == self.DEFAULT_OPENAI_MODEL:  # Gemini chosen by provider= alone
+                model = self.DEFAULT_GEMINI_MODEL
             self.model = self.GEMINI_MODELS.get(model, model)
         else:
             self.model = self.OPENAI_MODELS.get(model, model)
@@ -314,7 +317,7 @@ You are a professional research analyst. When conducting research:
         # Auto-detect from model name
         model_lower = model.lower()
         
-        if any(g in model_lower for g in ["gemini", "deep-research-pro"]):
+        if "gemini" in model_lower or model_lower.startswith("deep-research-"):
             return Provider.GEMINI
         elif self.use_litellm:
             return Provider.LITELLM
@@ -880,7 +883,7 @@ You are a professional research analyst. When conducting research:
         system = instructions or self.instructions
         params: Dict[str, Any] = {
             "input": f"{system}\n\n{query}" if system else query,
-            "agent": model or self.model,
+            "agent": self.GEMINI_MODELS.get(model, model) or self.model,
             "background": True,
         }
         tools = self._build_gemini_tools(file_search=file_search, file_search_stores=file_search_stores)

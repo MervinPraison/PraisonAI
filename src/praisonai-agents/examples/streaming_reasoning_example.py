@@ -60,7 +60,7 @@ def example_basic_streaming():
     agent = Agent(
         name="thinker",
         instructions="Think step by step before answering.",
-        llm="gpt-4o-mini"  # Change to o1-mini for actual reasoning
+        llm="gpt-6-luna"
     )
     
     # Add styled callback
@@ -89,7 +89,7 @@ def example_collect_separately():
     agent = Agent(
         name="analyzer",
         instructions="Analyze the problem carefully.",
-        llm="gpt-4o-mini"
+        llm="gpt-6-luna"
     )
     
     # Create collecting callback
@@ -126,7 +126,7 @@ def example_with_metrics():
         elif event.type == StreamEventType.STREAM_END:
             print()
     
-    agent = Agent(name="assistant", llm="gpt-4o-mini")
+    agent = Agent(name="assistant", llm="gpt-6-luna")
     agent.stream_emitter.add_callback(metrics_callback)
     
     response = agent.start("Write a haiku about coding.", stream=True)
@@ -155,7 +155,7 @@ def example_multi_agent_context():
             print()
     
     # Note: agent_id is populated when using multi-agent workflows
-    agent = Agent(name="helper", llm="gpt-4o-mini")
+    agent = Agent(name="helper", llm="gpt-6-luna")
     agent.stream_emitter.add_callback(context_callback)
     
     response = agent.start("Say hello!", stream=True)

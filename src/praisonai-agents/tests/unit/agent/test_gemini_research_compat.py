@@ -207,3 +207,31 @@ def test_gemini_resume_clean_stream_end_consumes_retry_budget(monkeypatch):
 
     assert result.report == "POLLED REPORT"
     assert stream_attempts == 3
+
+
+CURRENT = "deep-research-preview-04-2026"
+
+
+@pytest.mark.parametrize("choice", [
+    {"model": "deep-research-pro"},
+    {"model": "deep-research-pro-preview-12-2025"},
+    {"provider": "gemini"},
+    {"model": CURRENT},
+], ids=["old-name", "ended-name", "provider-only", "current-name"])
+def test_gemini_asks_for_a_research_agent_that_is_still_offered(choice):
+    client = MagicMock()
+    client.interactions.create.return_value = SimpleNamespace(id="interaction-1")
+    client.interactions.get.return_value = _completed_interaction()
+    agent = DeepResearchAgent(api_key="test-key", verbose=False, **choice)
+    agent._gemini_client = client
+
+    agent.research("a question", stream=False)
+    agent.research("a question", model="deep-research-pro", stream=False)
+
+    assert agent.provider.value == "gemini"
+    assert [c.kwargs["agent"] for c in client.interactions.create.call_args_list] == [CURRENT, CURRENT]
+
+
+@pytest.mark.parametrize("model", ["o3-deep-research", "o4-mini-deep-research", "gpt-5.6-sol"])
+def test_openai_research_models_stay_with_openai(model):
+    assert DeepResearchAgent(model=model, api_key="test-key", verbose=False).provider.value == "openai"

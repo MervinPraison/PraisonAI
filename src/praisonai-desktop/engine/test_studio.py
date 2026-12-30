@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,9 @@ class BuildImageKwargsTests(unittest.TestCase):
         video_ids = [m["id"] for m in studio.DEFAULT_MODELS]
         self.assertNotIn("openai/sora-2", video_ids)
         self.assertNotIn("openai/sora-2-pro", video_ids)
+        hinted = [m for h in studio.credential_hints().values() for m in h["models"]]
+        for model_id in video_ids + hinted:
+            self.assertFalse(model_id.startswith("gemini/veo-"), model_id)
         openai_hint_models = studio.credential_hints()["openai"]["models"]
         self.assertNotIn("openai/dall-e-3", openai_hint_models)
         self.assertNotIn("openai/sora-2", openai_hint_models)
@@ -34,6 +38,82 @@ class BuildImageKwargsTests(unittest.TestCase):
         # Explicit dall-e-3 backward-compat kwarg mapping remains intact
         kw = studio.build_image_kwargs("openai/dall-e-3", quality="high")
         self.assertEqual(kw["quality"], "hd")
+
+
+class VideoModelCompatibilityTests(unittest.TestCase):
+    def test_studio_rejects_retired_model_ids_before_queuing(self):
+        models = (
+            "openai/sora-2",
+            "openai/sora-2-pro",
+            "gemini/veo-3.1-generate-preview",
+            "gemini/veo-3.1-fast-generate-preview",
+            "gemini/veo-3.1-lite-generate-preview",
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("studio.threading.Thread") as thread:
+            manager = studio.StudioManager(Path(tmp))
+            project_id = manager.create_project("Clips")["id"]
+            for model in models:
+                with self.subTest(model=model), self.assertRaisesRegex(ValueError, "has been retired"):
+                    manager.start_generate(project_id, kind="video", model=f" {model} ", prompt="a cat")
+            thread.assert_not_called()
+
+    def test_studio_preserves_supported_video_models(self):
+        models = ("azure/sora-2", "vertex_ai/veo-3.1-generate-001", "runwayml/gen4_turbo")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("studio.threading.Thread") as thread,
+            mock.patch("studio.vertex_sign_in", return_value={}) as sign_in,
+        ):
+            manager = studio.StudioManager(Path(tmp))
+            project_id = manager.create_project("Clips")["id"]
+            for model in models:
+                with self.subTest(model=model):
+                    job, = manager.start_generate(project_id, kind="video", model=model, prompt="a cat")
+                    self.assertEqual(job.model, model)
+            self.assertEqual(thread.call_count, len(models))
+            sign_in.assert_called_once_with()
+
+
+class VertexSetupTests(unittest.TestCase):
+    def test_vertex_job_keeps_the_sign_in_it_was_asked_for_with(self):
+        """Read from ~/.praisonai/.env at the request, also when it waits for a slot."""
+        seen = []
+
+        def call(answer):
+            def run(**params):
+                seen.append([params.get("vertex_credentials"), params.get("vertex_project")])
+                return answer
+            return run
+
+        videos = SimpleNamespace(
+            video_generation=call({"id": "video_1"}),
+            video_status=call({"status": "completed"}),
+            video_content=call(b"mp4"),
+        )
+        fakes = {"litellm": SimpleNamespace(videos=videos), "litellm.videos": videos}
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".praisonai" / ".env"
+            env_file.parent.mkdir()
+            line = "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json\nVERTEXAI_PROJECT={}\n"
+            env_file.write_text(line.format("first"), encoding="utf-8")
+            mgr = studio.StudioManager(Path(tmp))
+            mgr._active = studio.MAX_CONCURRENT_JOBS
+            with mock.patch.dict(sys.modules, fakes), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch("pathlib.Path.home", return_value=Path(tmp)):
+                (job,) = mgr.start_generate(
+                    mgr.create_project("Veo")["id"],
+                    kind="video", model="vertex_ai/veo-3.1-generate-001", prompt="a cat",
+                )
+                env_file.write_text(line.format("second"), encoding="utf-8")
+                self.assertEqual((job.status, seen), ("queued", []))
+                mgr._release_slot()
+                deadline = time.monotonic() + 10
+                while job.finished_at is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+        self.assertEqual((job.status, job.error), ("completed", None))
+        self.assertEqual(seen, [["/keys/google.json", "first"]] * 3)
+        self.assertNotIn("/keys/google.json", json.dumps(job.summary()))
 
 
 class StudioProjectTests(unittest.TestCase):

@@ -620,6 +620,7 @@ def test_gateway_new_resets_per_chat_session(fake_ptb, monkeypatch):
         "777",
         account=getattr(bot.config, "account", "default"),
         chat_id="-100555",
+        thread_id="",
     )
 
 

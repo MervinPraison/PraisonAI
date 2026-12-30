@@ -7,7 +7,7 @@ snippets directly within the conversation for dynamic computation and validation
 
 Prerequisites:
 - Set GEMINI_API_KEY environment variable
-- Use a Gemini model that supports internal tools (gemini-2.0-flash, etc.)
+- Use a Gemini model that supports internal tools (gemini-3.8-flash, etc.)
 
 Features:
 - Direct Python code execution within the model
@@ -28,7 +28,7 @@ def main():
         Use the Code Execution tool to perform calculations, analyze data, create visualizations,
         and validate logic. Always show your work by executing relevant code snippets.""",
         
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         
         # Enable Code Execution internal tool
         tools=[{"codeExecution": {}}])
@@ -80,7 +80,7 @@ def demonstrate_direct_usage():
     os.environ["GEMINI_API_KEY"] = "your-api-key"
     
     response = litellm.completion(
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         messages=[{
             "role": "user", 
             "content": "Calculate the factorial of 10 and show the code"

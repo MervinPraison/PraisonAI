@@ -17,7 +17,7 @@ Usage::
     agent = Agent(name="a", backend=HostedAgent(
         provider="anthropic",
         config=HostedAgentConfig(
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-5-5",
             system="You are a concise assistant.",
         ),
     ))

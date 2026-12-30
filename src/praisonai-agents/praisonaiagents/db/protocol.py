@@ -104,7 +104,8 @@ class DbAdapter(Protocol):
     Implementations must provide these methods. The agent will call them
     at appropriate lifecycle points if a db adapter is provided.
     
-    All methods are synchronous. Async support can be added via wrapper.
+    The methods may also be ``async def`` (see ``AsyncDbAdapter``). ``achat()`` awaits
+    them; ``chat()`` and streams run them on one background event loop and wait.
     """
     
     def on_agent_start(
@@ -169,7 +170,11 @@ class DbAdapter(Protocol):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Called when a tool is executed.
+        Record a tool call.
+
+        The Agent does not call this method. It stores tool calls and results as
+        messages, with ``on_assistant_message`` and ``on_tool_message`` of
+        ``ToolTurnDbAdapterProtocol``. The method stays for code that calls it itself.
         
         Args:
             session_id: Session identifier
@@ -197,7 +202,10 @@ class DbAdapter(Protocol):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Called when agent session ends.
+        Close a session.
+
+        The Agent does not call this method, because it cannot know when a session is
+        over. ``on_run_end`` marks the end of each turn.
         
         Args:
             session_id: Session identifier

@@ -373,8 +373,6 @@ def _started_by_gateway(platform, channel, tmp_path, monkeypatch):
     gateway = WebSocketGateway(host="127.0.0.1", port=8899)
     gateway._agents["default"] = Agent(name="a", instructions="x")
     channels = gateway.load_gateway_config(str(path))["channels"]
-    if platform == "whatsapp":
-        channels[platform]["mode"] = "cloud"  # the loader fills in "poll"
 
     async def run():
         with patch.object(gateway, "_run_bot_safe", new=AsyncMock()):
