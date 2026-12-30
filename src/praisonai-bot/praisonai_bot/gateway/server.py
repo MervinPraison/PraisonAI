@@ -546,48 +546,6 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
         config_kwargs["bot_loop_protection"] = dict(_raw_loop)
 
 
-def _apply_outbound_resilience(config: Any, ch_cfg: Mapping[str, Any]) -> None:
-    """Put a channel's validated ``outbound_resilience:`` block on its BotConfig.
-
-    The adapters read the attribute; it is not a BotConfig field, so it is set
-    after construction. A channel without the block keeps the defaults.
-    """
-    raw = ch_cfg.get("outbound_resilience")
-    if raw is not None:
-        from praisonai_bot.bots._config_schema import OutboundResilienceSchema
-
-        config.outbound_resilience = OutboundResilienceSchema.model_validate(raw)
-
-
-def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
-    """Fold a channel's busy mode, debounce and acknowledgement settings into BotConfig.
-
-    Only keys that are written are set, so BotConfig keeps the defaults.
-    """
-    busy_mode = ch_cfg.get("busy_mode")
-    if busy_mode in ("queue", "interrupt", "steer"):
-        config_kwargs["busy_mode"] = busy_mode
-    elif busy_mode is not None:
-        logger.warning("Ignoring busy_mode %r: use queue, interrupt or steer", busy_mode)
-    for key in ("ack_emoji", "done_emoji", "ack_scope"):
-        value = ch_cfg.get(key)
-        if value is not None:
-            # YAML reads a bare ``off`` as False.
-            config_kwargs[key] = "off" if key == "ack_scope" and value is False else value
-    raw = ch_cfg.get("debounce_ms")
-    if raw is None:
-        return
-    try:
-        # A ``${VAR}`` arrives as text.
-        debounce_ms = int(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        debounce_ms = None
-    if isinstance(debounce_ms, int) and not isinstance(debounce_ms, bool) and debounce_ms >= 0:
-        config_kwargs["debounce_ms"] = debounce_ms
-    else:
-        logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
-
-
 def _apply_session_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
     """Hand a channel's ``session:`` block to ``build_session_manager``.
 
@@ -12096,7 +12054,9 @@ class WebSocketGateway:
             channels_cfg: The ``channels`` section of gateway.yaml.
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
+        from praisonai_bot.bots._channel_access import (
+            access_note, channel_access_kwargs, with_settings,
+        )
 
         self._prune_degraded_channels(channels_cfg)
         for channel_name, ch_cfg in channels_cfg.items():
@@ -12165,62 +12125,11 @@ class WebSocketGateway:
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
             # runaway A<->B reply loop using the per-pair sliding-window budget.
             _apply_bot_loop_config(config_kwargs, ch_cfg)
-            _apply_turn_settings(config_kwargs, ch_cfg)
             _apply_session_settings(config_kwargs, ch_cfg)
 
-            # Only pass default_tools when the channel explicitly overrides it,
-            # so BotConfig's own default_factory stays the single source of truth.
-            _raw_yaml_tools = ch_cfg.get("default_tools")
-            if isinstance(_raw_yaml_tools, list):
-                config_kwargs["default_tools"] = _raw_yaml_tools
-            
-            config = BotConfig(**config_kwargs)
-            _apply_outbound_resilience(config, ch_cfg)
-
-            # Carry the inbound STT policy (Issue #2721) through the config's
-            # metadata passthrough (BotConfig has no native ``stt`` field),
-            # mirroring how ``max_inbound_media_bytes`` flows. On by default so
-            # voice notes are transcribed out of the box; ``stt.enabled: false``
-            # opts out. A bare ``stt: true/false`` shorthand is also accepted.
-            _raw_stt = ch_cfg.get("stt")
-            if _raw_stt is not None:
-                try:
-                    config.metadata["stt"] = _raw_stt
-                except Exception:  # pragma: no cover — defensive
-                    pass
-
-            # Carry the outbound voice-reply policy (Issue #3623) through the
-            # same metadata passthrough — the symmetric counterpart to ``stt``.
-            # Off by default; ``voice.mode`` selects always vs. match_inbound.
-            _raw_voice = ch_cfg.get("voice", ch_cfg.get("tts"))
-            if _raw_voice is not None:
-                try:
-                    config.metadata["voice"] = _raw_voice
-                except Exception:  # pragma: no cover — defensive
-                    pass
-
-            # Carry the session-learning opt-out (Issue #4864) through the same
-            # metadata passthrough. Gateway/bot session learning is on by
-            # default; ``learn: false`` (or ``session_learning: false``) in the
-            # channel config opts a channel out. BotConfig has no native field,
-            # so apply_bot_smart_defaults reads it back from config.metadata.
-            _raw_learn = ch_cfg.get("learn", ch_cfg.get("session_learning"))
-            if _raw_learn is not None:
-                try:
-                    config.metadata["learn"] = _raw_learn
-                except Exception:  # pragma: no cover — defensive
-                    pass
-
-            # Carry the inbound platform-event opt-in (Issue #5161) through the
-            # same metadata passthrough so ``events: [reactions, edits, …]`` in
-            # gateway.yaml actually reaches the adapter's ``_event_classes()``.
-            # Off by default; BotConfig has no native field for it.
-            _raw_events = ch_cfg.get("events")
-            if _raw_events is not None:
-                try:
-                    config.metadata["events"] = _raw_events
-                except Exception:  # pragma: no cover — defensive
-                    pass
+            # Everything else the channel sets, in one place for start, reload, ``bot start``
+            # and BotOS, so none of them drops a setting that the others apply.
+            config = with_settings(BotConfig(**config_kwargs), ch_cfg)
 
             # Warn if no allowlist is configured. Issue #2855: the message must
             # reflect the effective ``unknown_user_policy`` — an empty allowlist
@@ -14337,7 +14246,9 @@ class WebSocketGateway:
             ch_cfg: Channel configuration
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
+        from praisonai_bot.bots._channel_access import (
+            access_note, channel_access_kwargs, with_settings,
+        )
         
         channel_type = ch_cfg.get("platform", channel_name).lower()
         token = ch_cfg.get("token", "")
@@ -14398,44 +14309,9 @@ class WebSocketGateway:
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
-        _apply_turn_settings(config_kwargs, ch_cfg)
         _apply_session_settings(config_kwargs, ch_cfg)
 
-        # Only pass default_tools when the channel explicitly overrides it
-        _raw_yaml_tools = ch_cfg.get("default_tools")
-        if isinstance(_raw_yaml_tools, list):
-            config_kwargs["default_tools"] = _raw_yaml_tools
-        
-        config = BotConfig(**config_kwargs)
-        _apply_outbound_resilience(config, ch_cfg)
-
-        # Issue #2721: carry the inbound STT policy through metadata (same as
-        # start_channels) so a hot-reloaded channel still transcribes voice.
-        _raw_stt = ch_cfg.get("stt")
-        if _raw_stt is not None:
-            try:
-                config.metadata["stt"] = _raw_stt
-            except Exception:  # pragma: no cover — defensive
-                pass
-
-        # Issue #3623: carry the outbound voice-reply policy through metadata
-        # too, so a hot-reloaded channel still speaks its replies.
-        _raw_voice = ch_cfg.get("voice", ch_cfg.get("tts"))
-        if _raw_voice is not None:
-            try:
-                config.metadata["voice"] = _raw_voice
-            except Exception:  # pragma: no cover — defensive
-                pass
-
-        # Issue #5161: carry the inbound platform-event opt-in through metadata
-        # on hot-reload too, so a reloaded channel keeps subscribing to the same
-        # ``events: [...]`` classes as start_channels().
-        _raw_events = ch_cfg.get("events")
-        if _raw_events is not None:
-            try:
-                config.metadata["events"] = _raw_events
-            except Exception:  # pragma: no cover — defensive
-                pass
+        config = with_settings(BotConfig(**config_kwargs), ch_cfg)
 
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
         if not config.allowed_users and not access_note(config, channel_type):

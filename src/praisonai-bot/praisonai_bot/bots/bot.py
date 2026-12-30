@@ -204,23 +204,37 @@ class Bot:
         DEPRECATED: Use apply_bot_smart_defaults from ._defaults module directly.
         This method is kept for backward compatibility.
         """
-        from ._defaults import apply_bot_smart_defaults
+        from ._defaults import _workspace_is_set, apply_bot_smart_defaults, written_settings
         # Generate session key if not provided
         if session_key is None:
             import uuid
             session_key = str(uuid.uuid4())[:8]
-        return apply_bot_smart_defaults(agent, self._config, session_key=session_key)
+        if self._config is None:
+            config = written_settings(self._kwargs)
+        else:
+            from ._channel_access import with_settings
+            config = with_settings(self._config, self._kwargs)
+        if _workspace_is_set(config) and hasattr(agent, "clone_for_channel"):
+            # Another platform may share the agent.
+            agent, user_id = agent.clone_for_channel(), getattr(agent, "user_id", None)
+            if user_id:  # the copy does not carry it
+                agent.user_id = user_id
+        return apply_bot_smart_defaults(agent, config, session_key=session_key)
 
     def _adapter_config(self) -> Optional[Any]:
-        """The given config with the channel's access settings, else one built from them."""
-        from ._channel_access import channel_access_kwargs, with_access
+        """The given config with the settings passed next to it, else one built from them."""
+        from ._channel_access import (
+            channel_access_kwargs, channel_settings, with_access, with_settings,
+        )
 
         access = channel_access_kwargs(self._kwargs)
-        if self._config is not None or not access:
-            return with_access(self._config, access)
+        if self._config is not None:
+            return with_settings(with_access(self._config, access), self._kwargs)
+        if not access and not channel_settings(self._kwargs):
+            return None
         from praisonaiagents.bots import BotConfig
 
-        return BotConfig(token=self.token, **access)
+        return with_settings(BotConfig(token=self.token, **access), self._kwargs)
 
     def _build_adapter(self) -> Any:
         """Lazy-resolve and instantiate the platform adapter."""
@@ -246,7 +260,7 @@ class Bot:
             self._apply_pending_commands(relay)
             return relay
 
-        from ._channel_access import ACCESS_KEYS, accepts
+        from ._channel_access import ACCESS_KEYS, CONFIG_ONLY, accepts
         from ._registry import resolve_adapter
 
         adapter_cls = resolve_adapter(self._platform)
@@ -283,7 +297,7 @@ class Bot:
         # Merge user kwargs (override defaults)
         init_kwargs.update({
             key: value for key, value in self._kwargs.items()
-            if key not in ACCESS_KEYS or accepts(adapter_cls, key)
+            if key not in (*ACCESS_KEYS, *CONFIG_ONLY) or accepts(adapter_cls, key)
         })
         supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
         streaming = init_kwargs.pop("streaming", None) if supports_streaming else None

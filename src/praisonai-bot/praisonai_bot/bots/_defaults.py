@@ -9,6 +9,7 @@ consistent behavior across all entry points.
 import logging
 import os
 import re
+from types import SimpleNamespace
 from typing import Any, Optional, List, Dict
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,60 @@ def mark_served_to_others() -> None:
     except ImportError:  # older core: an allow rule answers no default approval
         return
     let_user_rules_approve(False)
+
+
+def _workspace_is_set(config: Optional[Any]) -> bool:
+    """Whether the channel names a folder, or limits the access to it."""
+    return bool(getattr(config, "workspace_dir", None)) or getattr(config, "workspace_access", "rw") != "rw"
+
+
+def _bind_file_tools(agent: Any, workspace: Any) -> None:
+    """Make the agent's own file tools work in *workspace*, as the default ones do."""
+    from praisonaiagents.tools import edit_tools
+    from praisonaiagents.tools.file_tools import FileTools, create_file_tools
+
+    files, edits = create_file_tools(workspace=workspace), edit_tools.create_edit_tools(workspace=workspace)
+    own_edits = (edit_tools.edit_file, edit_tools.apply_patch, edit_tools.search_files)
+
+    def bound(tool: Any) -> Any:
+        if tool in own_edits:
+            return getattr(edits, tool.__name__)
+        owner = getattr(tool, "__self__", None)
+        if isinstance(owner, FileTools) and owner._workspace is None:
+            return getattr(files, tool.__name__)
+        return tool
+
+    if tools := getattr(agent, "tools", None):
+        agent.tools = [bound(tool) for tool in tools]
+
+
+def written_settings(cfg: Any) -> Any:
+    """The settings that a channel block outside a gateway writes, for the agent.
+
+    A bot asks before a tool runs there, also with ``auto_approve_tools: true``:
+    its agent may have the shell, which the gateway keeps apart.
+    """
+    from ._channel_access import with_settings
+
+    config = with_settings(SimpleNamespace(), cfg)
+    if vars(config).pop("auto_approve_tools", False):
+        logger.warning(
+            "auto_approve_tools: true applies to channels of a gateway. This bot asks before a tool "
+            "runs, unless its agent approves by itself (auto_approve: true in the agent block of bot start)."
+        )
+    return config
+
+
+def apply_channel_workspace(agent: Any, cfg: Any, session_key: str) -> Any:
+    """Give the agent of ``bot start`` the workspace that its channel block writes."""
+    from praisonaiagents import Agent
+    from praisonaiagents.workspace import Workspace
+
+    config = written_settings(cfg)
+    if isinstance(agent, Agent) and _workspace_is_set(config):
+        agent._workspace = Workspace.from_config(config, session_key=session_key)
+        _bind_file_tools(agent, agent._workspace)
+    return agent
 
 
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
@@ -119,7 +174,11 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(f"Failed to root snapshot at workspace: {e}")
         logger.debug(f"Bot: configured workspace at {workspace.root} for agent '{getattr(agent, 'name', '?')}'")
+        if _workspace_is_set(config):
+            _bind_file_tools(agent, workspace)
     except Exception as e:
+        if _workspace_is_set(config):  # not without the folder or the limit that was asked for
+            raise
         logger.warning(f"Failed to setup workspace: {e}")
     
     # Add default tools if agent has none (unless explicitly set to empty)
