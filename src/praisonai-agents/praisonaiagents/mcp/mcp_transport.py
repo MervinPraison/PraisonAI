@@ -16,6 +16,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, List, Type
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -131,8 +132,9 @@ def get_transport_type(target: str) -> str:
     
     # HTTP URLs
     if re.match(r'^https?://', target, re.IGNORECASE):
-        # Legacy SSE endpoint
-        if target.endswith('/sse'):
+        # Legacy SSE endpoint. Match on the path so a query string or
+        # fragment (``/sse?api_key=...``) does not hide it.
+        if urlsplit(target).path.endswith('/sse'):
             return "sse"
         # Default to Streamable HTTP
         return "http_stream"

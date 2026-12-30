@@ -129,6 +129,30 @@ def _start_agent(agent: Any, prompt: str) -> Any:
     return chat_or_raise_if_cut(agent, prompt, _method="start")
 
 
+def _suppress_agent_display_errors_cm(enabled: bool):
+    """Bracket agent runs; no-op when the installed SDK lacks the helper."""
+    from contextlib import nullcontext
+
+    if not enabled:
+        return nullcontext()
+    try:
+        from praisonaiagents.main import suppress_agent_display_errors
+    except ImportError:
+        return nullcontext()
+    return suppress_agent_display_errors(True)
+
+
+def _wrapper_result_text(result: Any) -> Optional[str]:
+    """Text rendered for wrapper return-only paths (e.g. vision)."""
+    if result is None:
+        return None
+    if hasattr(result, "output"):
+        out = result.output
+        return str(out) if out not in (None, "") else None
+    text = str(result).strip()
+    return text or None
+
+
 def _run_was_truncated(agent: Any) -> bool:
     """Whether the agent's last run stopped by hitting the step/iteration limit.
 
@@ -3218,7 +3242,8 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = _start_agent(agent, prompt)
+                with _suppress_agent_display_errors_cm(_json_stdout):
+                    result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 
@@ -3380,17 +3405,48 @@ def _run_prompt(
         # existing users see no change.
         result = praison.handle_direct_prompt(prompt)
 
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name,
+            model,
+            output,
+            suppress_info=_json_stdout or getattr(output, "is_quiet", False),
+        )
         succeeded = _run_succeeded(result)
         if not succeeded:
-            _report_run_failure(output)
+            # ``handle_direct_prompt`` already prints a JSON envelope on failure
+            # when ``display_mode == 'json'``; don't add a second human/Rich layer.
+            try:
+                _wrapper_display = praison._resolve_display_mode()
+            except Exception:
+                _wrapper_display = None
+            if _wrapper_display == "json":
+                raise typer.Exit(1)
+            _suppress_failure_human = _json_stdout or getattr(
+                output, "is_quiet", False
+            ) or _wrapper_display in ("quiet", "silent", "jsonl")
+            _report_run_failure(output, suppress_human=_suppress_failure_human)
         output.emit_result(
             message="Prompt completed",
             data={"result": str(result) if result else None}
         )
 
-        if result and not output.is_json_mode:
-            print(result)
+        # ``handle_direct_prompt`` owns stdout for normal agent display modes. Vision
+        # returns early without printing; restore stdout for ``--image`` only.
+        if image and succeeded:
+            try:
+                _wrapper_display = praison._resolve_display_mode()
+            except Exception:
+                _wrapper_display = None
+            if (
+                _wrapper_display not in ("silent", "json", "jsonl")
+                and not _json_stdout
+                and not getattr(output, "is_json_mode", False)
+            ):
+                _vision_text = _wrapper_result_text(result)
+                if _vision_text:
+                    print(_vision_text)
+
+        # Text paths: ``handle_direct_prompt`` already printed (no duplicate echo).
     
     except typer.Exit:
         raise

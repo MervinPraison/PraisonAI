@@ -292,24 +292,6 @@ class OpenAICompatProvider(BaseProvider):
                 "owned_by": "openai",
             },
             {
-                "id": "gpt-4o-mini",
-                "object": "model",
-                "created": int(time.time()),
-                "owned_by": "openai",
-            },
-            {
-                "id": "gpt-4o",
-                "object": "model", 
-                "created": int(time.time()),
-                "owned_by": "openai",
-            },
-            {
-                "id": "gpt-3.5-turbo",
-                "object": "model",
-                "created": int(time.time()),
-                "owned_by": "openai",
-            },
-            {
                 "id": "claude-sonnet-5-5",
                 "object": "model",
                 "created": int(time.time()),

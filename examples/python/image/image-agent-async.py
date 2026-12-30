@@ -2,14 +2,11 @@ import asyncio
 from praisonaiagents import ImageAgent
 
 async def main():
-    agent = ImageAgent(
-        name="ImageCreator",
-        llm="dall-e-3",
-        style="natural"
-    )
+    agent = ImageAgent(name="ImageCreator", llm="openai/gpt-image-2.5-flare")
 
-    result = await agent.achat("A cute baby sea otter playing with a laptop")
-    print(f"Image generation result: {result}")
+    result = await agent.agenerate("A cute baby sea otter playing with a laptop")
+    result.save("otter.png")
+    print("Saved otter.png")
 
 if __name__ == "__main__":
     asyncio.run(main())

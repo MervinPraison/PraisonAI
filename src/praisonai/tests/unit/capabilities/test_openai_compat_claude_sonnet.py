@@ -23,6 +23,13 @@ def _fake_completion_response(model: str = "anthropic/claude-sonnet-5-5"):
     )
 
 
+def test_the_model_list_offers_no_ended_model():
+    models = OpenAICompatProvider()._handle_models().data["data"]
+    ids = {model["id"] for model in models}
+    assert {"gpt-6-luna", "claude-sonnet-5-5"} <= ids
+    assert not ids & {"gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"}
+
+
 def test_openai_compat_chat_completions_prefixes_claude_sonnet_5_5_and_omits_temperature(monkeypatch):
     seen = {}
 

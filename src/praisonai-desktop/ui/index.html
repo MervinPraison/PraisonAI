@@ -4209,10 +4209,10 @@ async function loadStudioModels(){
           sCredHint.appendChild(a);
         }
       }else{
-        sCredHint.textContent='API keys: Settings → Models (OpenAI for Sora/Flare, Google for Veo, Runway secret for Runway).';
+        sCredHint.textContent='API keys: Settings → Models (OpenAI for Flare, Runway secret for Runway). Veo needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT in ~/.praisonai/.env.';
       }
     }catch{
-      sCredHint.textContent='API keys: Settings → Models (OpenAI for Sora/Flare, Google for Veo, Runway secret for Runway).';
+      sCredHint.textContent='API keys: Settings → Models (OpenAI for Flare, Runway secret for Runway). Veo needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT in ~/.praisonai/.env.';
     }
   }catch(e){
     sCredHint.textContent='Studio API unavailable — is the engine running?';

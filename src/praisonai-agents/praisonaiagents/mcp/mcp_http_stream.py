@@ -6,11 +6,9 @@ over HTTP Stream transport, implementing the Streamable HTTP transport protocol.
 
 import asyncio
 import atexit
-from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeoutError
 import os
 import sys
 from praisonaiagents._logging import get_logger
-import threading
 import json
 import logging
 import time
@@ -40,8 +38,9 @@ logger = get_logger("mcp-http-stream")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, get_running_loop_or_none
+from ._remote_client import LifecycleClient
 from .mcp_session import parse_sse_event
-from .mcp_utils import list_all_tools, wait_for_mcp_startup
+from .mcp_utils import list_all_tools
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -488,9 +487,11 @@ class HTTPStreamTransport:
             return response
         return _write
 
-class HTTPStreamMCPClient:
+class HTTPStreamMCPClient(LifecycleClient):
     """A client for connecting to an MCP server over HTTP Stream transport."""
-    
+
+    _LABEL = "HTTP-stream"
+
     def __init__(self, server_url: str, debug: bool = False, timeout: int = 60, options: Optional[Dict[str, Any]] = None):
         """
         Initialize an HTTP Stream MCP client.
@@ -538,7 +539,7 @@ class HTTPStreamMCPClient:
         self.session = None
         self.tools = []
         self.transport = None
-        self._closed = False
+        self._init_reconnect(server_url)
         
         # Set up logging
         if debug:
@@ -555,57 +556,11 @@ class HTTPStreamMCPClient:
         
     def _initialize(self):
         """Initialize the connection and tools."""
-        loop = get_event_loop()
-        self._loop = loop
+        self._loop = get_event_loop()
         self.loop_thread = None
-        if not loop.is_running():
-            def run_event_loop():
-                asyncio.set_event_loop(loop)
-                loop.run_forever()
+        self.tools = self._start_lifecycle(reconnecting=False)
 
-            self.loop_thread = threading.Thread(target=run_event_loop, daemon=True)
-            self.loop_thread.start()
-
-        ready = Future()
-        self._close_event = asyncio.Event()
-        self._lifecycle = asyncio.run_coroutine_threadsafe(
-            self._run_lifecycle(ready, self._close_event), loop
-        )
-        try:
-            self.tools = wait_for_mcp_startup(ready, self.timeout)
-        except BaseException:
-            if not ready.done() or ready.cancelled():
-                self._lifecycle.cancel()
-            else:
-                self._force_cleanup()
-            raise
-
-    async def _run_lifecycle(self, ready, close_event):
-        """Enter and exit MCP's AnyIO contexts in the same task."""
-        try:
-            tools = await self._async_initialize()
-        except BaseException as error:
-            await self._cleanup_contexts()
-            if ready.set_running_or_notify_cancel():
-                ready.set_exception(error)
-            return
-
-        client_ref = weakref.ref(self)
-        contexts = self._session_context, self._streams_context
-        del self  # The task must not keep the client alive until signalled.
-        try:
-            if ready.set_running_or_notify_cancel():
-                ready.set_result(tools)
-                del ready, tools  # The tools lead back to the client.
-                await close_event.wait()
-        finally:
-            client = client_ref()
-            if client is None:
-                await HTTPStreamMCPClient._exit_contexts(*contexts)
-            else:
-                await client._cleanup_contexts()
-    
-    async def _async_initialize(self):
+    async def _async_initialize(self, *, reconnecting: bool = False):
         """Asynchronously initialize the connection and tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.base_url)}")
 
@@ -646,11 +601,13 @@ class HTTPStreamMCPClient:
         logger.debug("Listing tools...")
         tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
-        
+        if reconnecting:
+            return tools_data
+
         return [
             HTTPStreamMCPTool.from_listed(
                 tool, self.session, self.timeout, server_url=self.base_url,
-                annotations=getattr(tool, 'annotations', None)
+                client=self, annotations=getattr(tool, 'annotations', None)
             )
             for tool in tools_data
         ]
@@ -671,12 +628,6 @@ class HTTPStreamMCPClient:
         """Async context manager exit."""
         await self.aclose()
     
-    async def _cleanup_contexts(self):
-        """Exit any entered SDK contexts, tolerating partial initialization."""
-        contexts = getattr(self, "_session_context", None), getattr(self, "_streams_context", None)
-        self._session_context = self._streams_context = self.session = None
-        await self._exit_contexts(*contexts)
-
     @staticmethod
     async def _exit_contexts(session_context, streams_context):
         async def exit_context(label, context):
@@ -699,40 +650,6 @@ class HTTPStreamMCPClient:
                 finally:
                     sdk_logger.removeFilter(teardown_filter)
 
-    async def aclose(self):
-        """Async cleanup method to close all resources."""
-        lifecycle = self._signal_close()
-        if lifecycle is not None:
-            await asyncio.shield(asyncio.wrap_future(lifecycle))
-
-    def _signal_close(self):
-        self._closed = True
-        loop = getattr(self, "_loop", None)
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is None or lifecycle.done() or loop is None or loop.is_closed() or sys.is_finalizing():
-            return None
-        try:
-            loop.call_soon_threadsafe(self._close_event.set)
-        except RuntimeError:  # Loop closed concurrently.
-            return None
-        return lifecycle
-
-    def close(self):
-        """Signal teardown and wait briefly when called from synchronous code."""
-        lifecycle = self._signal_close()
-        if lifecycle is None or get_running_loop_or_none() is not None or not self._loop.is_running():
-            return
-        try:
-            lifecycle.result(timeout=5)
-        except CancelledError:
-            logger.debug("HTTP-stream MCP: teardown task was cancelled")
-        except FutureTimeoutError:
-            logger.debug("HTTP-stream MCP: teardown continues after close timed out")
-
-    def _force_cleanup(self):
-        """Signal teardown without waiting from finalizers."""
-        self._signal_close()
-    
     def __del__(self):
         """Cleanup when object is garbage collected."""
         try:

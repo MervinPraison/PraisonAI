@@ -879,3 +879,101 @@ def test_scheduler_tick_drains_the_outbox(monkeypatch):
         gw._scheduler_task.cancel()
 
     asyncio.run(asyncio.wait_for(scenario(), 20))
+
+
+# ── the user can reply to a result that was sent from the queue ──
+
+
+def _session_of(bot):
+    """Give ``bot`` a session manager and return the conversation of a chat."""
+    from praisonai_bot.bots._session import BotSessionManager
+
+    bot._session = BotSessionManager(platform=bot.platform)
+    return lambda chat: [
+        (turn["role"], turn["content"]) for turn in bot._session._histories.get(chat, [])
+    ]
+
+
+async def _drain_until_sent(gw):
+    for _ in range(200):
+        await gw._drain_scheduled_outbox()
+        if all(row.status == "sent" for row in _rows()):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError([(row.status, row.error) for row in _rows()])
+
+
+@pytest.mark.parametrize("fail_times", [0, 1], ids=["sent-at-once", "sent-from-the-queue"])
+@pytest.mark.parametrize("continuable", [True, False])
+@pytest.mark.parametrize("author, turn", [
+    ("agent", ("assistant", "report")), ("external", ("user", "[cron] report")),
+])
+def test_a_sent_result_joins_its_conversation_once(fail_times, continuable, author, turn):
+    bot = _Bot("whatsapp", fail_times=fail_times)
+    gw, history = _gateway(whatsapp=bot), _session_of(bot)
+    target = DeliveryTarget(channel="whatsapp", channel_id="15550100", continuable=continuable)
+
+    expected = [turn] if continuable else []
+
+    async def deliver():
+        first = await gw._deliver_scheduled_result(target, "report", author, run_key="j:1")
+        assert first is (fail_times == 0)
+        await _drain_until_sent(gw)
+        await asyncio.sleep(0.05)  # the gateway adds the turn on its own loop
+        assert history("15550100") == expected
+        # The same run again, as after a crash: it was sent, so nothing changes.
+        assert await gw._deliver_scheduled_result(target, "report", author, run_key="j:1") is True
+        await asyncio.sleep(0.05)
+
+    asyncio.run(deliver())
+    assert bot.sent == [("15550100", "report")]
+    assert history("15550100") == expected
+
+
+@pytest.mark.parametrize("target", ["whatsapp:15550100", "whatsapp"], ids=["chat", "home-chat"])
+def test_a_result_from_another_process_joins_its_conversation(live, monkeypatch, target):
+    monkeypatch.setenv("WHATSAPP_HOME_CHANNEL", "15550100")
+    bot = _Bot("whatsapp")
+    gw = live(_gateway(whatsapp=bot))
+    history = _session_of(bot)
+
+    async def run():
+        await _run_with(gw, _job(target))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert history("15550100") == [("assistant", "echo:hi")]
+
+
+def test_a_kept_result_that_the_gateway_sends_joins_its_conversation(telegram):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    bot = _Bot("telegram")
+    gw, history = _gateway(telegram=bot), _session_of(bot)
+
+    async def send():
+        await _drain_until_sent(gw)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(send())
+    assert history("7") == [("assistant", _KEPT_TEXT)]
+
+
+@pytest.mark.parametrize("conversation", [None, {"channel": "whatsapp"}, "broken"])
+def test_a_row_without_a_usable_conversation_is_sent_once(conversation):
+    """Rows of notices and of older versions have none; an error must not repeat the send."""
+    bot = _Bot("whatsapp")
+    gw, history = _gateway(whatsapp=bot), _session_of(bot)
+    payload = {"text": "report", "idempotency_key": "k"}
+    if conversation is not None:
+        payload["conversation"] = conversation
+
+    async def send():
+        await gw.scheduled_outbox.enqueue("k", "whatsapp:15550100", payload)
+        await _drain_until_sent(gw)
+        await gw._drain_scheduled_outbox()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(send())
+    assert bot.sent == [("15550100", "report")]
+    assert history("15550100") == []
