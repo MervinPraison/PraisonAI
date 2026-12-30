@@ -227,7 +227,21 @@ fn input_problem(input: &[Value]) -> Option<String> {
                     return wrong("a call has no output");
                 }
                 let known = ["type", "role", "content"];
-                if unknown_key(item, &known).is_some() || !item["content"].is_string() {
+                let is_part = |part: &Value| match part["type"].as_str() {
+                    Some("input_text") => {
+                        unknown_key(part, &["type", "text"]).is_none() && part["text"].is_string()
+                    }
+                    Some("input_image") => {
+                        let known = ["type", "image_url", "detail"];
+                        unknown_key(part, &known).is_none() && part["image_url"].is_string()
+                    }
+                    _ => false,
+                };
+                let is_right = match &item["content"] {
+                    Value::Array(parts) => !parts.is_empty() && parts.iter().all(is_part),
+                    content => content.is_string(),
+                };
+                if unknown_key(item, &known).is_some() || !is_right {
                     return wrong("malformed");
                 }
             }
