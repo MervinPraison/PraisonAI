@@ -933,6 +933,7 @@ class BotHandler:
         bot = LinearBot(
             token=token,
             agent=agent,
+            config=self._policy_config(token, capabilities),
             signing_secret=signing_secret,
             webhook_port=webhook_port,
         )
