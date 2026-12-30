@@ -2754,8 +2754,8 @@ Your Role: {self.role}
             # Tool configuration - use consolidated config when available  
             'tool_config': getattr(self, '_tool_config', None),
             
-            # Retry configuration
-            'retry': getattr(self, '_retry_config', None),
+            # Only what the user set: the default must not become an explicit policy
+            'retry': None if self._explicit_retries() is None else self._retry_config or False,
             
             # CLI backend
             'cli_backend': getattr(self, '_cli_backend', None),
@@ -3577,17 +3577,14 @@ Your Role: {self.role}
         deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
         branch on the terminal reason instead of parsing a magic string.
         """
-        # The OpenAI-native routes record their reason on the agent: agents share
-        # the client, whose own field may describe another agent's turn. Prefer it
-        # so a provider block/refusal isn't masked by a backend default of "completed".
+        # Each turn records its reason on the agent: agents may share the OpenAI client
+        # or an LLM object, whose own field may describe another agent's turn.
         own = getattr(self, '_last_stop_reason', None)
-        # Prefer a specific agent-owned provider block/refusal/truncation before
-        # any backend fallback so a stale backend reason (e.g. ``max_steps``)
-        # cannot mask the OpenAI-native classification recorded for this turn.
-        if own and own != "completed":
-            return own
-        reason = getattr(getattr(self, 'llm_instance', None), '_last_stop_reason', None)
-        return reason or own or "completed"
+        llm = getattr(self, 'llm_instance', None)
+        if (own and own != "completed") or hasattr(type(llm), '_report_stop_reason'):
+            return own or "completed"
+        # An LLM look-alike does not report to the agent.
+        return getattr(llm, '_last_stop_reason', None) or own or "completed"
 
     @property
     def agent_id(self) -> str:

@@ -132,11 +132,12 @@ def test_shutdown_closes_the_connection(local):
 
 def test_clients_of_one_thread_share_one_loop_thread(local, thread_errors):
     first, second = local("one"), local("two")
-    before = threading.active_count()
+    before = set(threading.enumerate())
     one = MCP(first.url, timeout=10)
-    with_one = threading.active_count()
+    with_one = set(threading.enumerate())
     two = MCP(second.url, timeout=10)
-    assert threading.active_count() == with_one <= before + 1
+    assert len(with_one - before) <= 1  # not a count of all: threads of earlier tests may end here
+    assert not set(threading.enumerate()) - with_one - before
     assert list(two)[0](q="a") == "two: a"
     two.shutdown()
     wait_until(lambda: second.open == 0)

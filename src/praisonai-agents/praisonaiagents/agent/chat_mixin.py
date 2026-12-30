@@ -442,6 +442,19 @@ async def _aacquire_slot(limiter, cancel_token, *, on_thread=False):
     await arun_limited(partial(_check_chat_cancelled, cancel_token), wait)
 
 
+# The agent that sends its request again after a failure, on the OpenAI client.
+_retrying_agent = contextvars.ContextVar("praisonai_retrying_agent", default=None)
+
+
+@contextlib.contextmanager
+def _retrying(agent):
+    token = _retrying_agent.set(agent)
+    try:
+        yield
+    finally:
+        _retrying_agent.reset(token)
+
+
 def _note_stopped_turn(agent, cancel_token):
     """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
     if getattr(cancel_token, "timed_out", False):
@@ -3541,7 +3554,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if self._custom_llm_reply_complete(reply):
             return reply
         if hasattr(self.llm_instance, "_last_stop_reason"):
-            self.llm_instance._last_stop_reason = "completed"
+            self.llm_instance._last_stop_reason = self._last_stop_reason = "completed"
         return None
 
     def _custom_llm_reflect(self, llm_kwargs, answer):
@@ -3845,27 +3858,49 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if (cfg is None or not classification.is_retryable or classification.should_compress_context
                 or retry_depth >= cfg.max_retries):
             return None
+        return self._policy_backoff(exc, retry_depth)
+
+    def _policy_backoff(self, exc, retry_depth):
+        """Seconds the ``retry=`` policy waits before a retry, raised to the server's ``Retry-After``."""
         from .retry_utils import jittered_backoff
         from ..llm.error_classifier import extract_retry_after
+        cfg = self._retry_config
         delay = jittered_backoff(retry_depth, base_delay=cfg.base_delay, max_delay=cfg.max_delay,
                                  jitter_ratio=cfg.jitter_ratio)
         return max(delay, extract_retry_after(exc, cap_seconds=cfg.max_delay) or 0.0)
 
-    def _retry_hook_input(self, exc, retry_depth, delay, operation):
-        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``."""
+    def _retry_hook_input(self, exc, retry_depth, delay, operation, max_retries=None):
+        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``, or by an LLM with ``max_retries``."""
         from ..hooks import HookEvent, OnRetryInput
         return OnRetryInput(
             session_id=getattr(self, '_session_id', 'default'), cwd=os.getcwd(),
             event_name=HookEvent.ON_RETRY, timestamp=str(time.time()), agent_name=self.name,
-            retry_count=retry_depth + 1, max_retries=self._retry_config.max_retries,
+            retry_count=retry_depth + 1,
+            max_retries=self._retry_config.max_retries if max_retries is None else max_retries,
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
+
+    def _notify_llm_retry(self, error, attempt, delay, max_retries=None):
+        """Fire ``ON_RETRY`` for a model request. A custom LLM that retries itself passes its ``max_retries``."""
+        from ..hooks import HookEvent
+        self._hook_runner.execute_sync(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    async def _anotify_llm_retry(self, error, attempt, delay, max_retries=None):
+        """Async twin of :meth:`_notify_llm_retry`."""
+        from ..hooks import HookEvent
+        await self._hook_runner.execute_async(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    def _explicit_retries(self):
+        """``max_retries`` of the ``retry=`` the user set; None when none was set (or just ``True``)."""
+        return getattr(self, "_llm_option_kwargs", {}).get("max_retries")
 
     def _native_endpoint_retries(self):
         """Use the configured budget on explicit native endpoints and zero on any native route with retries off."""
         if getattr(self, "_using_custom_llm", False):
             return None
-        retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
+        retries = self._explicit_retries()
         # retry=False also covers the default and environment-only routes.
         return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
@@ -3880,8 +3915,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         delay = self._followup_delay(error, attempt)
         if delay is None:
             return False
-        from ..hooks import HookEvent
-        await self._hook_runner.execute_async(HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request"))
+        await self._anotify_llm_retry(error, attempt, delay)
         await self._aemit_retry_stream_event(attempt=attempt + 1, max_attempts=self._retry_config.max_retries + 1,
                                              delay=delay, reason=str(error))
         if not await _abackoff(self, delay, cancel_token):
@@ -3940,6 +3974,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup,
                   "_usage_agent": usage_agent,
                   "_on_stop_reason": partial(setattr, self, "_last_stop_reason")}
+        if _retrying_agent.get() is self:
+            kwargs["_single_try"] = True
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
@@ -4090,7 +4126,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import LLM, _bind_deferred_tool_history, _usage_sink
+        from ..llm.llm import (
+            LLM, _bind_deferred_tool_history, _retry_hook_sink, _stop_reason_sink, _usage_sink,
+        )
         from ..utils.cost_utils import _lookup_model_pricing
 
         llm = llm if llm is not None else self.llm_instance
@@ -4121,10 +4159,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         @contextlib.contextmanager
         def bind():
             token = _usage_sink.set((llm, record))
+            retry_token = _retry_hook_sink.set((llm, self._notify_llm_retry, self._anotify_llm_retry,
+                                                self._policy_backoff if self._explicit_retries() else None))
+            stops = _stop_reason_sink.set((llm, partial(setattr, self, "_last_stop_reason")))
             try:
                 with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
+                _stop_reason_sink.reset(stops)
+                _retry_hook_sink.reset(retry_token)
                 _usage_sink.reset(token)
         return bind
 
@@ -4515,7 +4558,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     return self._chat_completion_with_retry(**kwargs)
 
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
-        streaming_response = None
+        streaming_response = request_error = None
         if stream is None or stream is True:
             # Auto-detect (stream=None) and explicit stream=True both attempt streaming
             # first; sync adapters raise "Streaming is not supported", which must not
@@ -4565,9 +4608,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
                 self._raise_if_stream_replay_unsafe(e, formatted_tools, _tool_runs_at_start)
-                # For any other exception, fall back to non-streaming
-                logger.debug(f"{self.name}: Streaming attempt failed, falling back to non-streaming")
-                stream = False  # Set for the main execution below
+                # The attempt already ended in a request without streaming: the retry layer below decides.
+                request_error, stream = e, False
         
         # If stream was explicitly set or fallback occurred, use the specified/fallback value
         try:
@@ -4575,6 +4617,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
             stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+            if request_error is not None:
+                raise request_error
             if streaming_response is not None:
                 final_response = streaming_response
             else:
@@ -4804,24 +4848,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # fallback chain is empty, which used to give up without a retry.
             _delay = self._retry_delay(e, classification, _retry_depth)
             if _delay is not None:
-                from ..hooks import HookEvent
                 logger.info(f"[{self.name}] {type(e).__name__}: retrying in {_delay:.1f}s ({_retry_depth + 1}/{self._retry_config.max_retries})")
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, self._retry_hook_input(e, _retry_depth, _delay, "llm_request"))
+                self._notify_llm_retry(e, _retry_depth, _delay)
                 self._emit_retry_stream_event(attempt=_retry_depth + 1, max_attempts=self._retry_config.max_retries + 1,
                                               delay=_delay, reason=str(e))
                 _sleep_unless_cancelled(
                     _delay,
                     cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
                 )
-                return self._chat_completion(
-                    messages, temperature, tools, stream, 
-                    reasoning_steps, task_name, task_description, task_id, response_format, 
-                    _retry_depth=_retry_depth + 1,
-                    _fallback_index=_fallback_index,
-                    cancel_token=cancel_token,
-                    _recovery_state=_recovery_state,
-                    _skip_accounting=_skip_accounting,
-                )
+                with _retrying(self):
+                    return self._chat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        _retry_depth=_retry_depth + 1,
+                        _fallback_index=_fallback_index,
+                        cancel_token=cancel_token,
+                        _recovery_state=_recovery_state,
+                        _skip_accounting=_skip_accounting,
+                    )
 
             # Final bounded tier: retries, fallbacks and ordinary backoff are all
             # spent. Park the live turn through a transient provider outage and
@@ -8763,6 +8807,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             _deferred.release(_store_round)
                             _round_open = False
+                            self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
 
                             # Ask the model for the answer now that the tools have
                             # run. Without this the generator ends here: the tool
@@ -9097,6 +9142,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             if getattr(e, '_praisonai_stream_fallback_exhausted', False):
                 raise
+            # The LLM has asked without streaming too, so chat() helps only with what it adds.
+            if getattr(e, '_praisonai_retries_spent', False) and not (
+                    self._get_next_fallback_model(0) or getattr(self._retry_config, 'recovery_cycles', 0)):
+                _no_replay = True
             if _no_replay or is_hook_failure(e):
                 # Match chat's failed-turn contract without another request.
                 self._last_stop_reason = "error"
@@ -9834,9 +9883,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                        cancel_token=cancel_token)
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff
-        from ..hooks import HookEvent, OnRetryInput
-        import time
         
         max_attempts = retry_config.max_retries + 1
         
@@ -9875,29 +9921,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, retry_input)
+                # Never sooner than the server asked (Retry-After), as on the async path.
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                self._notify_llm_retry(e, attempt, delay)
                 
                 # Surface the retry as a first-class stream event so CLI/UI
                 # consumers can show a live "retrying in Ns" status instead of
@@ -10016,23 +10042,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff, interruptible_sleep
-        from ..hooks import HookEvent, OnRetryInput
-        import time
-        import asyncio
-        
+        from .retry_utils import interruptible_sleep
+        from ..hooks import HookEvent
         max_attempts = retry_config.max_retries + 1
         
         resume = {}  # filled in by _handle_async_llm_error
         for attempt in range(max_attempts):
             try:
                 # Call the underlying unified chat completion directly to avoid infinite recursion
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream, reasoning_steps,
-                    task_name, task_description, task_id, response_format,
-                    stream_callback=stream_callback, emit_events=emit_events,
-                    cancel_token=cancel_token, _resume=resume, **resume,
-                )
+                with _retrying(self if attempt else None):
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream, reasoning_steps,
+                        task_name, task_description, task_id, response_format,
+                        stream_callback=stream_callback, emit_events=emit_events,
+                        cancel_token=cancel_token, _resume=resume, **resume,
+                    )
             
             except Exception as e:
                 from ..errors import LLMError
@@ -10065,32 +10089,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
                 # Never sooner than the server asked (Retry-After), as on the sync path.
-                from ..llm.error_classifier import extract_retry_after
-                delay = max(delay, extract_retry_after(e.__cause__ or e, cap_seconds=retry_config.max_delay) or 0.0)
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="async_llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                await self._hook_runner.execute_async(HookEvent.ON_RETRY, retry_input)
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                await self._hook_runner.execute_async(
+                    HookEvent.ON_RETRY, self._retry_hook_input(e, attempt, delay, "async_llm_request"))
                 
                 # Surface a streaming RETRY event (see sync path for rationale).
                 # Use the async emitter so async-only consumers registered via

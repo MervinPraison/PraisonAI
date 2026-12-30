@@ -547,8 +547,15 @@ from ..tools.hosted import is_hosted_tool  # noqa: E402
 # tracked call made by that ``llm`` reports its response to ``callback`` so the
 # Agent's cost/token counters and ``max_budget`` cover the whole tool loop.
 _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
+# (llm, callable(reason)) of the Agent whose turn runs in this context: agents may share an LLM.
+_stop_reason_sink = contextvars.ContextVar("praisonai_llm_stop_reason_sink", default=None)
+_outer_stop_reason_sink = contextvars.ContextVar("praisonai_llm_outer_stop_reason_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
+# ``(llm, notify, anotify, backoff)``: the owning Agent's ``ON_RETRY`` hooks and the waits of its ``retry=``.
+_retry_hook_sink = contextvars.ContextVar("praisonai_llm_retry_hook_sink", default=None)
+# The LLM whose next request is sent only once: its retries are already used up.
+_single_try = contextvars.ContextVar("praisonai_llm_single_try", default=None)
 
 
 @contextmanager
@@ -1122,6 +1129,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # Rate limiting and retry settings
         self._rate_limiter = extra_settings.get('rate_limiter', None)
         self._max_retries = extra_settings.get('max_retries', 3)
+        self._max_retries_explicit = 'max_retries' in extra_settings
         # Fixed delay applies only when explicitly configured; otherwise use jitter.
         self._retry_delay = extra_settings.get('retry_delay', 60)
         self._retry_delay_explicit = 'retry_delay' in extra_settings
@@ -1761,7 +1769,7 @@ Respond with ONLY a valid JSON tool call in this format:
             model = getattr(response, "model", None)
         return model or self.model
 
-    def _select_active_profile(self, kwargs: dict):
+    def _select_active_profile(self, kwargs: dict, profile: Optional["AuthProfile"] = None):
         """Pick the profile a fresh call should start on, honoring rotation.
 
         Defaults to the construction-time ``self._current_profile`` so existing
@@ -1771,7 +1779,10 @@ Respond with ONLY a valid JSON tool call in this format:
         long-lived, shared ``LLM`` actually spreads successful traffic across
         the equal-priority tier instead of pinning its first profile forever.
         The chosen profile travels in per-call kwargs, never on ``self``.
+        A follow-up of a refused request passes the ``profile`` it was sent with.
         """
+        if profile is not None:
+            return profile, kwargs if profile == self._current_profile else self._apply_profile_to_kwargs(profile, kwargs)
         profile = self._current_profile
         manager = self._failover_manager
         if manager is None:
@@ -2001,7 +2012,9 @@ Respond with ONLY a valid JSON tool call in this format:
         # no tools (pure completion) has no external side effects, so replaying a
         # post-dispatch failure is safe (at most re-bills the completion, which
         # the provider already dedupes far less than a double tool action).
-        side_effecting = bool(kwargs.get("tools"))
+        # With a retry policy the loop also makes the repeats of the SDK, which
+        # never had this limit: without them one timeout would end the turn.
+        side_effecting = bool(kwargs.get("tools")) and not self._retries_for_sdk(kwargs)
 
         from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
@@ -2021,6 +2034,9 @@ Respond with ONLY a valid JSON tool call in this format:
         category = decision.reason
         can_retry = decision.is_retryable
         retry_delay = decision.backoff_ms / 1000.0  # Convert ms to seconds
+        hooks = self._retry_hooks()
+        if hooks is not None and hooks[2] and decision.action == "retry" and not self._retry_delay_explicit:
+            retry_delay = hooks[2](e, attempt)  # as retry= says; a switch of profile below does not wait
 
         # Apply refreshed subscription credentials (refresh I/O is done by the
         # caller so the async loop can offload it off the event loop).
@@ -2088,6 +2104,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 retry_delay = 0.0
                 logger.info(f"Failover: switched to profile '{next_profile.name}'")
 
+        if "messages" in kwargs:
+            # The SDK inside LiteLLM made its quick retries on the first try. Each later
+            # try is one request, so the two budgets add up instead of multiplying.
+            kwargs = {**kwargs, "max_retries": 0}
         should_raise = decision.action == "surface_error" or not can_retry
         return should_raise, category, retry_delay, error_str, kwargs, active_profile
 
@@ -2110,6 +2130,24 @@ Respond with ONLY a valid JSON tool call in this format:
             return None
         state["n"] = state.get("n", 0) + 1
         return min(2.0 * 2 ** (state["n"] - 1), 30.0, deadline - now)
+
+    def _retries_for_sdk(self, params):
+        """Whether the retry loop makes the configured retries, and the SDK inside LiteLLM none on top."""
+        return self._max_retries_explicit and "max_retries" in params
+
+    def _note_spent_retries(self, error, attempt):
+        """Mark an error that outlasted the retries, so that the fallbacks of a stream do not start new ones."""
+        from .error_classifier import ErrorCategory, classify_error
+        category = classify_error(error)
+        if category is ErrorCategory.CONTEXT_LIMIT:
+            return  # chat() can still shorten the prompt
+        if attempt or (self._max_retries == 0 and category in (ErrorCategory.RATE_LIMIT, ErrorCategory.TRANSIENT)):
+            error._praisonai_retries_spent = True
+
+    def _retry_hooks(self):
+        """``(notify, anotify, backoff)`` of the owning Agent, when a retry policy was set explicitly."""
+        sink = _retry_hook_sink.get()
+        return sink[1:] if sink is not None and sink[0] is self and self._max_retries_explicit else None
 
     def _additional_request_limiter(self):
         binding = _agent_request_limiter.get()
@@ -2216,12 +2254,14 @@ Respond with ONLY a valid JSON tool call in this format:
                 await self._ain_turn(limiter.acquire_async())
                 self._check_bound_request_cancelled()
 
-    def _call_with_retry(self, func, *args, **kwargs):
+    def _call_with_retry(self, func, *args, _state=None, **kwargs):
         """Call a function with automatic retry on rate limit errors and failover support.
 
         Args:
             func: The function to call (e.g., litellm.completion)
             *args: Positional arguments for the function
+            _state: Dict whose ``profile`` names the auth profile to start with, and
+                is updated to the one of each attempt
             **kwargs: Keyword arguments for the function
 
         Returns:
@@ -2236,10 +2276,14 @@ Respond with ONLY a valid JSON tool call in this format:
         # failover bookkeeping (issue #3613 gap 2). When rotate_on_success is
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
-        active_profile, kwargs = self._select_active_profile(kwargs)
+        _state = {} if _state is None else _state
+        active_profile, kwargs = self._select_active_profile(kwargs, _state.get("profile"))
+        single = _single_try.get() is self
+        if single or self._retries_for_sdk(kwargs):
+            kwargs["max_retries"] = 0
 
         network_state: Dict[str, float] = {}
-        attempt = 0
+        attempt = self._max_retries if single else 0
         agent_limiter = self._additional_request_limiter()
         while attempt <= self._max_retries:
             if agent_limiter is not None:
@@ -2251,6 +2295,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     self._in_turn(self._rate_limiter.acquire)
                     self._check_bound_request_cancelled()
 
+                _state["profile"] = active_profile
                 result = self._send_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
@@ -2301,6 +2346,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
 
                 if should_raise:
+                    self._note_spent_retries(e, attempt)
                     raise
 
                 if attempt < self._max_retries:
@@ -2321,6 +2367,9 @@ Respond with ONLY a valid JSON tool call in this format:
                     except ImportError:
                         pass
 
+                    hooks = self._retry_hooks()
+                    if hooks is not None:
+                        hooks[0](e, attempt, retry_delay, self._max_retries)
                     if self._rate_limiter is not None:
                         self._in_turn(self._rate_limiter.wait_for_retry, retry_delay)
                     else:
@@ -2332,12 +2381,14 @@ Respond with ONLY a valid JSON tool call in this format:
 
         raise last_error
 
-    async def _call_with_retry_async(self, func, *args, **kwargs):
+    async def _call_with_retry_async(self, func, *args, _state=None, **kwargs):
         """Async version of _call_with_retry with failover support.
 
         Args:
             func: The async function to call
             *args: Positional arguments for the function
+            _state: Dict whose ``profile`` names the auth profile to start with, and
+                is updated to the one of each attempt
             **kwargs: Keyword arguments for the function
 
         Returns:
@@ -2352,7 +2403,10 @@ Respond with ONLY a valid JSON tool call in this format:
         # failover bookkeeping (issue #3613 gap 2). When rotate_on_success is
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
-        active_profile, kwargs = self._select_active_profile(kwargs)
+        _state = {} if _state is None else _state
+        active_profile, kwargs = self._select_active_profile(kwargs, _state.get("profile"))
+        if self._retries_for_sdk(kwargs):
+            kwargs["max_retries"] = 0
 
         network_state: Dict[str, float] = {}
         attempt = 0
@@ -2367,6 +2421,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     await self._ain_turn(self._rate_limiter.acquire_async())
                     self._check_bound_request_cancelled()
 
+                _state["profile"] = active_profile
                 result = await self._asend_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
@@ -2443,6 +2498,9 @@ Respond with ONLY a valid JSON tool call in this format:
                     except ImportError:
                         pass
 
+                    hooks = self._retry_hooks()
+                    if hooks is not None:
+                        await hooks[1](e, attempt, retry_delay, self._max_retries)
                     if self._rate_limiter is not None:
                         await self._ain_turn(self._rate_limiter.wait_for_retry_async(retry_delay))
                     else:
@@ -5934,6 +5992,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
             inject_steering(messages, steering_drain)
             self._notify_llm_start(agent_name)
+            single = False
             if use_streaming:
                 # Real-time streaming approach with tool call support
                 stream_committed = False
@@ -6279,6 +6338,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield self._finalise_on_limit(
                                         messages, "", temperature=temperature, agent_name=agent_name, **kwargs)
                                     break
+                                self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                                 self._notify_llm_start(agent_name)
 
                                 follow_up_response = self._completion_with_retry(
@@ -6507,6 +6567,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         raise
                     
+                    # After the retries, ask only once more, or not at all with retries off.
+                    single = getattr(e, "_praisonai_retries_spent", False)
+                    if single and self._max_retries == 0:
+                        raise
+
                     # Fall back to non-streaming if streaming fails
                     use_streaming = False
             
@@ -6538,22 +6603,28 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
                             inject_steering(messages, steering_drain)
+                            self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)
                         # Chaining references are scoped to one assistant turn;
                         # do not let a later turn reuse an earlier result.
                         ollama_tool_result_mapping = {}
-                        response = self._completion_with_retry(
-                            **self._build_completion_params(
-                                messages=messages,
-                                tools=formatted_tools,
-                                temperature=temperature,
-                                stream=False,
-                                output_json=output_json,
-                                output_pydantic=output_pydantic,
-                                **kwargs
+                        once = _single_try.set(self if single else None)
+                        single = False
+                        try:
+                            response = self._completion_with_retry(
+                                **self._build_completion_params(
+                                    messages=messages,
+                                    tools=formatted_tools,
+                                    temperature=temperature,
+                                    stream=False,
+                                    output_json=output_json,
+                                    output_pydantic=output_pydantic,
+                                    **kwargs
+                                )
                             )
-                        )
+                        finally:
+                            _single_try.reset(once)
 
                         if not (response and response.choices):
                             raise LLMResponseError("The model server returned no choices.")
@@ -8012,7 +8083,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     @contextmanager
     def _stop_reason_scope(self):
-        """Restore an active parent's binding when a nested call returns."""
+        """Restore an active parent's binding when a nested call returns.
+
+        A call that ends normally reports its reason again: a tool may have run
+        another turn of the same agent, which reported its own meanwhile.
+        """
         owner = self._stop_reason_context()
         active = getattr(self, "_stop_reason_active_var", None)
         if active is None:
@@ -8025,14 +8100,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             reason = contextvars.ContextVar("last_stop_reason", default=None)
             self._last_stop_reason_var = reason
         reason_token = reason.set((owner, "completed"))
+        sink = _stop_reason_sink.get()
+        own_call = nested and _outer_stop_reason_sink.get() is sink  # not another agent's turn
+        sink_token = _outer_stop_reason_sink.set(sink)
         try:
             yield
+            if not own_call:
+                self._report_stop_reason(reason.get()[1])
         finally:
+            _outer_stop_reason_sink.reset(sink_token)
             result = reason.get()
             reason.reset(reason_token)
             active.reset(active_token)
             if nested:
                 self._last_stop_reason_fallback = reason.get()
+                if own_call:
+                    self._report_stop_reason(reason.get()[1])
             else:
                 reason.set(result)
                 self._last_stop_reason_fallback = result
@@ -8073,6 +8156,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         binding = (self._stop_reason_context(), reason)
         var.set(binding)
         self._last_stop_reason_fallback = binding
+        self._report_stop_reason(reason)
+
+    def _report_stop_reason(self, reason: str) -> None:
+        """Tell the Agent whose turn this LLM serves, if any, why it stopped."""
+        sink = _stop_reason_sink.get()
+        if sink is not None and sink[0] is self:
+            sink[1](reason)
 
     @property
     def current_agent_name(self) -> Optional[str]:
@@ -8690,9 +8780,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             kind = spec.pop("type", None)
             params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
 
-    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
-        """Remember a server without /responses and send the caller to Chat Completions."""
-        if self._custom_responses_missing(error, params):
+    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any], request: Any = None) -> None:
+        """Remember a server without /responses and send the caller to Chat Completions.
+
+        A server that only refused the stored conversation of ``request`` has the route.
+        """
+        if (request is None or request.refusal(error) is None) and self._custom_responses_missing(error, params):
             self._mark_responses_fallback(self._responses_target_url(params))
             raise _ResponsesEndpointMissing("this base_url has no /responses route") from error
 
@@ -9031,7 +9124,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Tracing must never break a model call.
             logger.debug("Replay tracing could not read a Responses API result", exc_info=True)
 
-    def _call_responses_api_impl(self, **params) -> Any:
+    def _call_responses_api_impl(self, *, _state: Optional[Dict[str, Any]] = None, **params) -> Any:
         """
         Call ``litellm.responses()`` synchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -9060,7 +9153,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._raise_if_responses_missing(exc, provider_params)
                 raise
 
-        return self._call_with_retry(call_responses, **params)
+        return self._call_with_retry(call_responses, _state=_state, **params)
 
     @around_responses
     async def _call_responses_api_async(self, **params) -> Any:
@@ -9077,7 +9170,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
+    async def _call_responses_api_async_impl(
+        self, *, _track_usage: bool = True, _state: Optional[Dict[str, Any]] = None, **params
+    ) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -9106,7 +9201,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._raise_if_responses_missing(exc, provider_params)
                 raise
 
-        response = await self._call_with_retry_async(call_responses, **params)
+        response = await self._call_with_retry_async(call_responses, _state=_state, **params)
         if _track_usage:
             self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
@@ -9422,16 +9517,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _emit = emit_events and stream_callback is not None
 
         def send(**provider_params):
-            state["sent"] = provider_params
+            state["sent"] = provider_params if request is None else request.without_continuation(provider_params)
             try:
                 return litellm.responses(**provider_params)
             except Exception as exc:
-                if request is None:  # else it may only have refused the stored conversation
-                    self._raise_if_responses_missing(exc, provider_params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
                 raise
 
         # Repeats a request that got no reply, as for one that does not stream.
-        submit = partial(self._call_with_retry, send)
+        submit = partial(self._call_with_retry, send, _state=state)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9448,11 +9542,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, state["sent"])
-            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(
+                exc, logger, state["sent"].get("model", self.model), self, state["sent"])
             if fb is None:
                 raise
-            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(_state=state, **fb), stream_callback, _emit)
             if text:
                 if on_text_delta is not None:
                     on_text_delta()
@@ -9506,15 +9601,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _emit = emit_events and stream_callback is not None
 
         async def send(**provider_params):
-            state["sent"] = provider_params
+            state["sent"] = provider_params if request is None else request.without_continuation(provider_params)
             try:
                 return await litellm.aresponses(**provider_params)
             except Exception as exc:
-                if request is None:  # else it may only have refused the stored conversation
-                    self._raise_if_responses_missing(exc, provider_params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
                 raise
 
-        submit = partial(self._call_with_retry_async, send)
+        submit = partial(self._call_with_retry_async, send, _state=state)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9527,12 +9621,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, state["sent"])
-            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(
+                exc, logger, state["sent"].get("model", self.model), self, state["sent"])
             if fb is None:
                 raise
             return self._emit_responses_fallback(
-                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                await self._call_responses_api_async_impl(_track_usage=False, _state=state, **fb),
                 stream_callback,
                 _emit,
             )
