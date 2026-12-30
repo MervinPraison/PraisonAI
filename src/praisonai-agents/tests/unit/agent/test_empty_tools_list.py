@@ -99,6 +99,17 @@ def test_autonomy_adds_its_tools_only_when_none_were_given():
         assert not agent.clone_for_channel().tools
 
 
+def test_a_step_with_an_empty_list_gets_no_tools():
+    from praisonaiagents import Task, Workflow
+
+    flow = Workflow(steps=[], autonomy=True, default_agent_config={"tools": [lookup]})
+    assert flow._action_agent(Task(name="a", action="x"), "gpt-6-luna").tools == [lookup]
+    assert not flow._action_agent(Task(name="a", action="x", tools=[]), "gpt-6-luna").tools
+    flow.default_agent_config = None
+    assert flow._action_agent(Task(name="a", action="x"), "gpt-6-luna").tools
+    assert not flow._action_agent(Task(name="a", action="x", tools=[]), "gpt-6-luna").tools
+
+
 def test_tools_named_for_autonomy_are_still_added():
     agent = Agent(instructions="x", tools=[], autonomy={"default_tools": [lookup]})
     assert agent.tools == [lookup]

@@ -181,6 +181,7 @@ class Task:
         self.expected_output = expected_output if expected_output is not None else "Complete the task successfully"
         self.agent = agent
         self.tools = tools if tools else []
+        self._no_tools = tools is not None and not tools  # an empty list was given: not even default tools
         # A TaskContextConfig (markdown workflows build one) carries settings, not
         # tasks: unpack it so the engine sees context_from / retain_full_context
         # and .context stays a list of tasks (F-20).

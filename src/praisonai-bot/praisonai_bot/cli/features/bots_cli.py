@@ -127,6 +127,7 @@ class BotCapabilities:
     
     # Tools and skills
     tools: List[str] = field(default_factory=list)
+    default_tools: bool = True  # False after an empty ``tools:`` list in the agent settings
     skills: List[str] = field(default_factory=list)
     skills_dir: Optional[str] = None
     
@@ -316,6 +317,8 @@ class BotHandler:
         agent_config = validated_config.agent
         if agent_config:
             agent_config_dict = agent_config.model_dump()
+            if "tools" not in agent_config.model_fields_set:
+                del agent_config_dict["tools"]  # left out is not the same as an empty list
             # Resolve an unset/"auto" model to the detected provider's default
             # (Issue #5609) so a non-OpenAI operator is not handed gpt-4o-mini.
             agent_config_dict["model"] = agent_config.resolved_model()
@@ -330,7 +333,7 @@ class BotHandler:
             web_search_provider=agent_config_dict.get("web_search_provider", "duckduckgo"),
             # Taken out of the block: ``_load_agent`` adds the tools of both. A file
             # tool is a new object each time, so the agent refused the second one.
-            tools=agent_config_dict.pop("tools", None) or [],
+            tools=agent_config_dict.pop("tools") if agent_config_dict.get("tools") else [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
             auto_approve=agent_config_dict.get("auto_approve", False),
             stream=channel.streaming.mode != "off" if channel.streaming else False,
@@ -1212,17 +1215,24 @@ class BotHandler:
             from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
             return RecipeBotAdapter(recipe_name=capabilities.recipe)
             
+        if not agent_config_dict and file_path:
+            agent_config_dict = self._read_agent_file(file_path)
+        if capabilities and self._names_no_tools(agent_config_dict):
+            capabilities.default_tools = False
+
         # Build tools list from capabilities
         tools = self._build_tools(capabilities) if capabilities else []
         
         # Get agent kwargs from capabilities (DRY)
         agent_kwargs = self._get_agent_kwargs(capabilities)
-        
-        if not agent_config_dict and file_path:
-            agent_config_dict = self._read_agent_file(file_path)
 
         # Neither a file nor a block gives the default assistant
         return self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+
+    @staticmethod
+    def _names_no_tools(config: Optional[Dict[str, Any]]) -> bool:
+        """Whether the agent settings hold an empty ``tools:`` list, which means no tools."""
+        return isinstance((config or {}).get("tools"), list) and not config["tools"]
 
     @staticmethod
     def _read_agent_file(file_path: str) -> Dict[str, Any]:
@@ -1311,21 +1321,22 @@ class BotHandler:
             os.environ["WEB_SEARCH_PROVIDER"] = capabilities.web_search_provider
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
-        # Default tools: execute_command, search_web, schedule tools (always enabled)
-        try:
-            from praisonaiagents.tools import execute_command, search_web
-            tools.append(execute_command)
-            tools.append(search_web)
-            logger.info("Default tools enabled: execute_command, search_web")
-        except ImportError:
-            logger.warning("Default tools not available from praisonaiagents.tools")
+        # Default tools: execute_command, search_web, schedule tools
+        if capabilities.default_tools:
+            try:
+                from praisonaiagents.tools import execute_command, search_web
+                tools.append(execute_command)
+                tools.append(search_web)
+                logger.info("Default tools enabled: execute_command, search_web")
+            except ImportError:
+                logger.warning("Default tools not available from praisonaiagents.tools")
         
-        try:
-            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
-            tools.extend([schedule_add, schedule_list, schedule_remove])
-            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
-        except ImportError:
-            logger.warning("Schedule tools not available from praisonaiagents.tools")
+            try:
+                from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
+                tools.extend([schedule_add, schedule_list, schedule_remove])
+                logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
+            except ImportError:
+                logger.warning("Schedule tools not available from praisonaiagents.tools")
         
         # Browser tool: prefer praisonai-browser local (Playwright) automation
         # so navigate/snapshot/click work without cloud credentials. Fall back to

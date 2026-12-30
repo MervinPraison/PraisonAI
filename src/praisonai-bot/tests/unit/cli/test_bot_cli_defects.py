@@ -160,7 +160,9 @@ def test_each_tool_of_the_agent_block_is_added_once(clean_env, tmp_path, capsys,
     BotHandler().start_from_config(str(config_file))
 
     tools = [getattr(tool, "__name__", "") for tool in started[0]._agent.tools]
-    assert set(names) | {"execute_command", "search_web"} <= set(tools)
+    default = {"execute_command", "search_web"} if names else set()  # an empty list means no tools
+    assert set(names) | default <= set(tools)
+    assert bool(tools) is bool(names)
     assert len(tools) == len(set(tools))
     assert (f"tools ({len(names)})" in capsys.readouterr().out) is bool(names)
 
