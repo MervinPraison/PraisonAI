@@ -7,11 +7,17 @@ Install: pip install redis
 
 import json
 import logging
+import struct
 from typing import Any, Dict, List, Optional
 
 from .base import KnowledgeStore, KnowledgeDocument, validate_dimension
 
 logger = logging.getLogger(__name__)
+
+
+def _to_float32_bytes(vector: List[float]) -> bytes:
+    """The bytes that a FLOAT32 vector field of Redis holds."""
+    return struct.pack(f"{len(vector)}f", *vector)
 
 
 class RedisVectorKnowledgeStore(KnowledgeStore):
@@ -37,8 +43,11 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         try:
             import redis
             from redis.commands.search.field import VectorField, TextField, NumericField
-            from redis.commands.search.indexDefinition import IndexDefinition, IndexType
             from redis.commands.search.query import Query
+            try:
+                from redis.commands.search.index_definition import IndexDefinition, IndexType
+            except ImportError:  # redis 5 and older
+                from redis.commands.search.indexDefinition import IndexDefinition, IndexType
         except ImportError:
             raise ImportError(
                 "redis is required for Redis Vector support. "
@@ -55,12 +64,13 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         
         self.prefix = prefix
         
+        # redis 8.0 speaks RESP3 by default and then finds no rows in a search
+        # reply that is not decoded; RESP2 is read by every version.
+        options = {"decode_responses": False, "protocol": 2}
         if url:
-            self._client = redis.from_url(url, decode_responses=False)
+            self._client = redis.from_url(url, **options)
         else:
-            self._client = redis.Redis(
-                host=host, port=port, password=password, decode_responses=False
-            )
+            self._client = redis.Redis(host=host, port=port, password=password, **options)
         
         self._client.ping()
         logger.info(f"Connected to Redis at {url or f'{host}:{port}'}")
@@ -148,8 +158,6 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Insert documents."""
-        import numpy as np
-        
         ids = []
         pipe = self._client.pipeline()
         
@@ -158,7 +166,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
                 raise ValueError(f"Document {doc.id} has no embedding")
             
             key = self._doc_key(collection, doc.id)
-            embedding_bytes = np.array(doc.embedding, dtype=np.float32).tobytes()
+            embedding_bytes = _to_float32_bytes(doc.embedding)
             
             pipe.hset(key, mapping={
                 "content": doc.content,
@@ -188,10 +196,8 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
-        import numpy as np
-        
         index_name = self._index_name(collection)
-        query_bytes = np.array(query_embedding, dtype=np.float32).tobytes()
+        query_bytes = _to_float32_bytes(query_embedding)
         
         limit = validate_dimension(limit, name="limit")  # written into the KNN clause
         query_str = f"*=>[KNN {limit} @embedding $vec AS score]"
@@ -201,6 +207,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
             .return_fields("content", "content_hash", "created_at", "score")
             .sort_by("score")
             .dialect(2)
+            .paging(0, limit)  # without this Redis returns ten rows at most
         )
         
         results = self._client.ft(index_name).search(
@@ -208,6 +215,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         )
         
         documents = []
+        key_prefix = self._doc_key(collection, "")
         for doc in results.docs:
             score = float(doc.score) if hasattr(doc, "score") else 0
             # Redis returns distance, convert to similarity for cosine
@@ -217,7 +225,7 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
                 continue
             
             doc_id = doc.id.decode() if isinstance(doc.id, bytes) else doc.id
-            doc_id = doc_id.split(":")[-1]  # Remove prefix
+            doc_id = doc_id.removeprefix(key_prefix)
             
             knowledge_doc = KnowledgeDocument(
                 id=doc_id,
@@ -237,8 +245,6 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         ids: List[str]
     ) -> List[KnowledgeDocument]:
         """Get documents by IDs."""
-        import numpy as np
-        
         documents = []
         for doc_id in ids:
             key = self._doc_key(collection, doc_id)
@@ -247,7 +253,8 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
             if data:
                 embedding = None
                 if b"embedding" in data:
-                    embedding = np.frombuffer(data[b"embedding"], dtype=np.float32).tolist()
+                    raw = data[b"embedding"]
+                    embedding = list(struct.unpack(f"{len(raw) // 4}f", raw))
                 
                 doc = KnowledgeDocument(
                     id=doc_id,

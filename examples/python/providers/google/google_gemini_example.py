@@ -7,7 +7,7 @@ from praisonaiagents import Agent
 # Initialize Agent with Google Gemini
 agent = Agent(
     instructions="You are a helpful assistant",
-    model="google/gemini-1.5-pro",
+    model="google/gemini-3.8-flash",
 )
 
 # Example conversation

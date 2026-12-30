@@ -95,6 +95,23 @@ def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return {**scope, **kwargs}
 
 
+class _AgentAnswerModel:
+    """The model of an agent's own RAG: one call without tools, on the route ``chat()`` uses."""
+
+    def __init__(self, agent: "Agent"):
+        self._agent = agent
+
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None) -> str:
+        response = self._agent._chat_completion(
+            messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
+        )
+        if isinstance(response, str):  # a hook or model middleware answered
+            return response
+        if response is None:
+            raise RuntimeError("The model call returned no response; the log has the cause.")
+        return self._agent._extract_llm_response_content(response) or ""
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
@@ -755,11 +772,11 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-5-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-5-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-5-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -5861,11 +5878,6 @@ Summary:"""
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # Get LLM instance for RAG
-                    llm = None
-                    if hasattr(self, 'llm_instance') and self.llm_instance:
-                        llm = self.llm_instance
-                    
                     # rerank=True without rerank_model has no backend reranker,
                     # so use the zero-dependency keyword reranker; with
                     # rerank_model the vector store already reranks.
@@ -5877,7 +5889,7 @@ Summary:"""
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,
                         config=rag_config_obj,
-                        llm=llm,
+                        llm=_AgentAnswerModel(self),
                         reranker=reranker,
                     )
                 except ImportError:
@@ -7037,7 +7049,7 @@ Summary:"""
         keys in ``provider_runtime_configs``.
 
         Args:
-            model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
+            model_name: Model name string (e.g., "anthropic/claude-sonnet-5-5")
 
         Returns:
             Provider name if detectable, None otherwise

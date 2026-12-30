@@ -24,8 +24,8 @@ with st.sidebar:
         "Choose LLM Model",
         options=[
             "gpt-6-luna",
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022"
+            "claude-sonnet-5-5",
+            "claude-haiku-4-5-20251001"
         ],
         index=0,
         help="Select the language model to use. Avoid provider/model format like 'ollama/llama3.2' in Streamlit."

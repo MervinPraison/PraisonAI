@@ -26,6 +26,9 @@ def _make_fake_mcp_class(tools):
         def get_tools(self):
             return list(tools)
 
+        def shutdown(self):
+            pass
+
     return FakeMCP, calls
 
 

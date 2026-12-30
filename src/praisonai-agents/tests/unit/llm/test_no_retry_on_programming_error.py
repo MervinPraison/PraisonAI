@@ -4,6 +4,8 @@ A ``TypeError`` (e.g. an unexpected keyword argument) was classified "unknown"
 and called two more times, although each call fails the same way.
 """
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -32,10 +34,20 @@ def _run(monkeypatch, is_async, error):
     async def afail():
         fail()
 
-    async def asleep(seconds):
+    # The patches reach every thread, and one left by an earlier test may sleep too.
+    this_thread, real_sleep, real_asleep = threading.get_ident(), time.sleep, asyncio.sleep
+
+    def sleep(seconds):
+        if threading.get_ident() != this_thread:
+            return real_sleep(seconds)
         sleeps.append(seconds)
 
-    monkeypatch.setattr("praisonaiagents.llm.llm.time.sleep", sleeps.append)
+    async def asleep(seconds, *args):
+        if threading.get_ident() != this_thread:
+            return await real_asleep(seconds, *args)
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("praisonaiagents.llm.llm.time.sleep", sleep)
     monkeypatch.setattr("praisonaiagents.llm.llm.asyncio.sleep", asleep)
     with pytest.raises(type(error)) as raised:
         if is_async:

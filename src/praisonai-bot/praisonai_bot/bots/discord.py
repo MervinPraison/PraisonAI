@@ -775,6 +775,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         
         logger.info("Discord bot stopped")
     
+    def _outbound_account(self) -> str:
+        return self._token.partition(".")[0]  # the id of the bot, without the secret
+
     def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
@@ -905,11 +908,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
 
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
-        for i, chunk in enumerate(self._chunk_message(text)):
-            if i == 0 and reference:
-                await channel.send(chunk, reference=reference)
-            else:
-                await channel.send(chunk)
+        chunks = self._chunk_message(text)
+        channel_id = str(channel.id)
+        async with self.stored_parts(chunks, channel_id=channel_id):
+            for i, chunk in enumerate(chunks):
+                kwargs = {"reference": reference} if i == 0 and reference else {}
+                await self.deliver_outbound(
+                    lambda chunk=chunk, kwargs=kwargs: channel.send(chunk, **kwargs),
+                    channel_id=channel_id, reply_text=chunk,
+                )
     
     async def edit_message(
         self,

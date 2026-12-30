@@ -7,12 +7,14 @@ lifecycle, execution, filesystem, status, and cleanup code paths.
 """
 
 import os
+import shlex
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
 from praisonai_sandbox.e2b import E2BSandbox
-from praisonaiagents.sandbox import SandboxConfig, SandboxStatus
+from praisonaiagents.sandbox import ResourceLimits, SandboxConfig, SandboxStatus
 
 
 def _available(value: bool):
@@ -62,7 +64,9 @@ class TestE2BSandbox:
     async def test_start_success(self):
         """Test successful sandbox start."""
         mock_instance = Mock()
-        mock_sandbox_class = Mock(return_value=mock_instance)
+        # Since version 2 of the package only create() accepts api_key.
+        mock_sandbox_class = Mock(side_effect=TypeError("unexpected keyword 'api_key'"))
+        mock_sandbox_class.create.return_value = mock_instance
         mock_module = Mock(Sandbox=mock_sandbox_class)
 
         sandbox = E2BSandbox()
@@ -73,7 +77,7 @@ class TestE2BSandbox:
 
         assert sandbox._is_running
         assert sandbox._sandbox is mock_instance
-        mock_sandbox_class.assert_called_once_with(api_key="test-key")
+        mock_sandbox_class.create.assert_called_once_with(api_key="test-key")
 
     @pytest.mark.asyncio
     async def test_start_not_available(self):
@@ -143,6 +147,7 @@ class TestE2BSandbox:
         mock_result.text = "Hello, World!"
         mock_execution = Mock()
         mock_execution.results = [mock_result]
+        mock_execution.logs = Mock(stdout=[], stderr=[])
         mock_execution.error = None
 
         mock_e2b = Mock()
@@ -165,6 +170,7 @@ class TestE2BSandbox:
         mock_error.traceback = "Traceback: error"
         mock_execution = Mock()
         mock_execution.results = []
+        mock_execution.logs = Mock(stdout=[], stderr=[])
         mock_execution.error = mock_error
 
         mock_e2b = Mock()
@@ -224,10 +230,12 @@ class TestE2BSandbox:
         )
 
         assert result.status == SandboxStatus.COMPLETED
-        # export/cd/command are quoted via shlex — verify they were issued.
-        issued = [c.args[0] for c in mock_e2b.commands.run.call_args_list]
-        assert any("export" in cmd and "TEST_VAR" in cmd for cmd in issued)
-        assert any(cmd.startswith("cd ") for cmd in issued)
+        # Every run() is a new shell: one call has to carry everything.
+        mock_e2b.commands.run.assert_called_once()
+        call = mock_e2b.commands.run.call_args
+        assert call.args == ("echo $TEST_VAR",)
+        assert call.kwargs["envs"] == env
+        assert call.kwargs["cwd"] == working_dir
 
     @pytest.mark.asyncio
     async def test_execute_timeout(self):
@@ -278,7 +286,7 @@ class TestE2BSandbox:
         sandbox._is_running = True
 
         mock_e2b = Mock()
-        mock_e2b.files.read.return_value = "file content"
+        mock_e2b.files.read.return_value = bytearray(b"file content")
         sandbox._sandbox = mock_e2b
 
         content = await sandbox.read_file("/test.txt")
@@ -362,3 +370,143 @@ class TestE2BSandbox:
 
         mock_stop.assert_called_once()
         mock_start.assert_called_once()
+
+
+class _ExitError(Exception):
+    """Same shape as e2b.CommandExitException."""
+
+    def __init__(self, exit_code, stdout="", stderr=""):
+        super().__init__(f"Command exited with code {exit_code} and error:\n{stderr}")
+        self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
+
+
+def _execution(stdout=(), stderr=(), values=(), traceback=None):
+    """Same shape as e2b_code_interpreter's Execution."""
+    return SimpleNamespace(
+        results=[SimpleNamespace(text=v) for v in values],
+        logs=SimpleNamespace(stdout=list(stdout), stderr=list(stderr)),
+        error=SimpleNamespace(traceback=traceback) if traceback else None,
+    )
+
+
+@pytest.fixture
+def running():
+    sandbox = E2BSandbox()
+    sandbox._is_running = True
+    sandbox._sandbox = Mock()
+    return sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["python", "bash"])
+@pytest.mark.parametrize("limit, lifetime", [(60, 300), (900, 960)])
+async def test_every_command_starts_the_lifetime_again(running, language, limit, lifetime):
+    running._sandbox.run_code.return_value = _execution()
+    running._sandbox.commands.run.return_value = Mock(exit_code=0, stdout="", stderr="")
+    limits = ResourceLimits(timeout_seconds=limit)
+
+    await running.execute("...", language=language, limits=limits)
+    running._sandbox.set_timeout.assert_called_once_with(lifetime)
+
+    running._sandbox.set_timeout.side_effect = Exception("API not reachable")
+    result = await running.execute("...", language=language, limits=limits)
+    assert result.status == SandboxStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_printed_text_is_returned(running):
+    running._sandbox.run_code.return_value = _execution(
+        stdout=["a", "b\n", "c"], stderr=["warn\n"], values=["42"])
+
+    result = await running.execute("...", env={"A": "1"})
+
+    assert result.stdout == "ab\nc\n42"
+    assert result.stderr == "warn\n"
+    assert running._sandbox.run_code.call_args.kwargs["envs"] == {"A": "1"}
+    assert running._sandbox.run_code.call_args.kwargs["context"] is None
+
+
+@pytest.mark.asyncio
+async def test_output_before_a_python_error_is_kept(running):
+    running._sandbox.run_code.return_value = _execution(
+        stdout=["step 1\n"], stderr=["warn"], traceback="ValueError: x")
+
+    result = await running.execute("...")
+
+    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 1)
+    assert result.stdout == "step 1\n"
+    assert result.stderr == "warn\nValueError: x"
+
+
+@pytest.mark.asyncio
+async def test_python_working_dir_uses_one_context_for_each_directory(running):
+    running._sandbox.run_code.return_value = _execution()
+    contexts = {"/a": object(), "/b": object()}
+    running._sandbox.create_code_context.side_effect = lambda cwd: contexts[cwd]
+
+    for directory in ("/a", "/b", "/a"):
+        await running.execute("...", working_dir=directory)
+
+    used = [c.kwargs["context"] for c in running._sandbox.run_code.call_args_list]
+    assert used == [contexts["/a"], contexts["/b"], contexts["/a"]]
+    assert running._sandbox.create_code_context.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failing_command_keeps_exit_code_and_output(running):
+    # The word "timeout" in the output must not turn this into a time limit.
+    running._sandbox.commands.run.side_effect = _ExitError(3, "2 failed\n", "connect timeout\n")
+
+    result = await running.run_command("pytest")
+
+    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 3)
+    assert result.stdout == "2 failed\n"
+    assert result.stderr == "connect timeout\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, interpreter", [("a.py", "python3"), ("a.sh", "bash")])
+async def test_execute_file_passes_arguments(running, tmp_path, name, interpreter):
+    script = tmp_path / name
+    script.write_text("code")
+    running._sandbox.commands.run.return_value = Mock(exit_code=0, stdout="", stderr="")
+
+    await running.execute_file(str(script), args=["one two", "$X;id"], env={"A": "1"})
+
+    remote_path, content = running._sandbox.files.write.call_args.args
+    assert content == "code"
+    call = running._sandbox.commands.run.call_args
+    assert shlex.split(call.args[0]) == [interpreter, remote_path, "one two", "$X;id"]
+    assert call.kwargs["envs"] == {"A": "1"}
+    running._sandbox.files.remove.assert_called_once_with(remote_path)
+
+
+@pytest.mark.asyncio
+async def test_a_script_that_cannot_be_removed_keeps_its_result(running, tmp_path):
+    script = tmp_path / "a.py"
+    script.write_text("code")
+    running._sandbox.commands.run.return_value = Mock(exit_code=0, stdout="done", stderr="")
+    running._sandbox.files.remove.side_effect = RuntimeError("the VM is gone")
+
+    assert (await running.execute_file(str(script), args=["x"])).stdout == "done"
+
+
+@pytest.mark.asyncio
+async def test_binary_files(running):
+    data = b"\x89PNG\xff\x00"
+    running._sandbox.files.read.return_value = bytearray(data)
+
+    assert await running.write_file("/a.png", data) is True
+    running._sandbox.files.write.assert_called_once_with("/a.png", data)
+    assert await running.read_file("/a.png") == data
+    running._sandbox.files.read.assert_called_once_with("/a.png", format="bytes")
+
+
+@pytest.mark.asyncio
+async def test_list_files_quotes_the_path_and_survives_unreadable_folders(running):
+    running._sandbox.commands.run.side_effect = _ExitError(
+        1, "/a b/x.txt\n", "find: '/a b/root': Permission denied\n")
+
+    assert await running.list_files("/a b") == ["/a b/x.txt"]
+    assert shlex.split(running._sandbox.commands.run.call_args.args[0]) == [
+        "find", "/a b", "-type", "f"]

@@ -21,7 +21,7 @@ managed = ManagedAgent(
     provider="gemini",
     config=LocalManagedConfig(
         # Use explicit litellm prefix to guarantee routing to Google
-        model="gemini/gemini-2.0-flash-exp",
+        model="gemini/gemini-3.8-flash",
         system="You are a concise assistant. One-sentence answers.",
         name="GeminiRuntimeAgent",
     ),

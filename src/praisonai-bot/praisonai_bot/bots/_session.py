@@ -1819,6 +1819,16 @@ class BotSessionManager:
                 self._pending_profile_namespaces.pop(key, None)
 
     @staticmethod
+    def use_profile(profile: Optional[str]) -> None:
+        """Act on the history of ``profile`` for the rest of the current task.
+
+        A channel handles each message in a task of its own, so two messages
+        never see each other's profile. No profile is recorded as an empty text,
+        which also hides a profile that another message has staged.
+        """
+        _ACTIVE_PROFILE_NS.set(str(profile or "").strip())
+
+    @staticmethod
     def _apply_tool_policy(
         agent: "Agent", tool_policy: Optional[Any]
     ) -> Optional[Any]:
@@ -2134,6 +2144,8 @@ class BotSessionManager:
             staged_profile = self._staged_profile_namespace
         if routed:
             staged_profile = routed[3]
+        elif staged_profile is None:  # /retry runs a turn before anything is staged
+            staged_profile = _ACTIVE_PROFILE_NS.get()
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
         if not job_turn:

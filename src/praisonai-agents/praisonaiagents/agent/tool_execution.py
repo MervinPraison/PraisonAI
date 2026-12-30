@@ -14,6 +14,7 @@ import functools
 import typing
 import time
 import json
+import re
 from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
@@ -1073,6 +1074,21 @@ def _file_root(agent, function_name) -> dict:
     root = getattr(getattr(agent, "_workspace", None), "root", None)
     return {"root": str(root)} if root and (
         function_name == "apply_patch" or function_name in _FILE_TOOL_PREFIXES) else {}
+
+
+# Phrases that name a temporary failure. Whole phrases: "corporate spending limit",
+# "printer is disconnected" and "network fee" are no reason to run a tool again.
+_RATE_LIMIT_TEXT = re.compile(
+    r"(?<![a-z])(?:rates?[\s_-]?limit|requests?[\s_-]rate\b.{0,40}\blimit)|too many requests"
+)
+_CONNECTION_TEXT = re.compile(
+    r"connect(?:ion)?[\s_-]?(?:was |is |has been |attempts? |call )?"
+    r"(?:error|refused|reset|aborted|closed|fail|lost|broken|dropped|terminated)"
+    r"|(?:closed|lost|dropped|reset|establish)(?: the| a)?(?: new)? connection"
+    r"|(?:cannot|can't|can not|could not|couldn't|unable to|failed to|fail to) (?:re)?connect(?![a-z])"
+    r"|(?:error|problem|failure) connecting|no connection could be made|server disconnected"
+    r"|network[\s_-]?(?:error|failure|(?:is |was )?(?:unreachable|down))"
+)
 
 
 class ToolExecutionMixin:
@@ -6124,9 +6140,9 @@ class ToolExecutionMixin:
             error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"
-            elif ("rate" in error_msg and "limit" in error_msg) or "too many requests" in error_msg:
+            elif _RATE_LIMIT_TEXT.search(error_msg):
                 return "rate_limit"
-            elif "connect" in error_msg or "network" in error_msg:
+            elif _CONNECTION_TEXT.search(error_msg):
                 return "connection_error"
         
         # Check exception type
@@ -6134,12 +6150,11 @@ class ToolExecutionMixin:
             exc_msg = str(exception).lower()
             exc_type = type(exception).__name__.lower()
             
-            if "timeout" in exc_msg or "timeout" in exc_type:
+            if "timeout" in exc_msg or "timed out" in exc_msg or "timeout" in exc_type:
                 return "timeout"
-            elif ("rate" in exc_msg and "limit" in exc_msg) or "too many requests" in exc_msg:
+            elif _RATE_LIMIT_TEXT.search(exc_msg):
                 return "rate_limit"  
-            elif ("connect" in exc_msg or "network" in exc_msg or
-                  "connect" in exc_type):
+            elif _CONNECTION_TEXT.search(exc_msg) or "connect" in exc_type:
                 return "connection_error"
         
         return "unknown"
