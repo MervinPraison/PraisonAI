@@ -173,11 +173,9 @@ fn mock_server_process() {
                 id,
                 json!({"resultType": "input_required", "inputRequests": {}, "content": []}),
             ),
-            Some("initialize") if stateless => {
-                assert_eq!(mode, "late", "not needed");
-                send(json!({"jsonrpc": "2.0", "id": id,
-                    "error": {"code": -32602, "message": "_meta is missing"}}));
-            }
+            // Comes when this process took long to start.
+            Some("initialize") if stateless => send(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32602, "message": "_meta is missing"}})),
             Some("initialize") if mode == "silent" => {}
             Some("initialize") if mode == "modern" => send(json!({
                 "jsonrpc": "2.0", "id": id,
@@ -640,6 +638,51 @@ async fn stdio_client_finds_out_what_the_server_speaks() {
         .unwrap();
     let error = mcp.connect().await.unwrap_err().to_string();
     assert!(error.contains("2999-01-01"), "{error}");
+}
+
+/// A new server that needs long for its first answer, as one that has to be
+/// woken up over HTTP. It gets `initialize` first, and refuses or ignores it.
+struct SlowServer {
+    asked: tokio::sync::Notify,
+    refuses: bool,
+}
+
+#[async_trait::async_trait]
+impl session::Connection for SlowServer {
+    async fn request(&self, _: u64, method: &str, _: Value) -> session::CallResult<Value> {
+        if method == "initialize" {
+            self.asked.notify_one();
+            if self.refuses {
+                return Err(Error::tool("refused").into());
+            }
+            std::future::pending::<()>().await;
+        }
+        self.asked.notified().await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        Ok(json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}))
+    }
+    async fn notify(&self, _: Value) -> Result<()> {
+        Ok(())
+    }
+    fn notify_detached(&self, _: Value) {}
+    fn closed(&self) -> Option<String> {
+        None
+    }
+    async fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_late_answer_about_the_revision_counts() {
+    let connect = |refuses| {
+        let asked = tokio::sync::Notify::new();
+        let server = Arc::new(SlowServer { asked, refuses });
+        session::Session::agree(server, Duration::from_secs(20))
+    };
+    let (refused, ignored) = tokio::join!(connect(true), connect(false));
+    for session in [refused.unwrap(), ignored.unwrap()] {
+        assert!(session.is_stateless());
+        assert!(session.offers("tools"));
+    }
 }
 
 /// The result has content, but it is not the answer yet.

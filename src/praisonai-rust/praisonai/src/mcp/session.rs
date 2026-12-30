@@ -23,7 +23,7 @@ const MAX_PAGES: usize = 1000;
 
 /// Time for a server to say whether it speaks the stateless revision. Some older
 /// servers never answer a method that they do not know. Being too early is no
-/// problem: `initialize` then goes out as well, and either answer will do.
+/// problem: `initialize` then goes out as well, and the question stays open.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// An error that only a server of the stateless revision sends: the client does
@@ -201,8 +201,10 @@ impl Session {
     async fn open_stdio(config: &MCPConfig, timeout: Duration) -> Result<Self> {
         let session = Self::new(Arc::new(StdioConnection::spawn(config)?), timeout);
         let agreed = session.probe().await;
-        if agreed.is_err() && session.closed().is_some() {
+        let refused = matches!(agreed, Err(Error::Unsupported(_)));
+        if agreed.is_err() && !refused && session.closed().is_some() {
             // Some older servers end when the first message is not `initialize`.
+            // The process is gone: the connection counts as closed only then.
             let connection = Arc::new(StdioConnection::spawn(config)?);
             return Self::handshake(connection, timeout).await;
         }
@@ -257,26 +259,30 @@ impl Session {
     /// server's capabilities.
     async fn probe(&self) -> Result<(bool, Value)> {
         let discover = self.request("server/discover", json!({"_meta": request_meta()}));
-        tokio::pin!(discover);
-        if let Ok(answer) = tokio::time::timeout(PROBE_TIMEOUT, &mut discover).await {
-            return match discovered(answer)? {
-                Some(capabilities) => Ok((true, capabilities)),
-                None => Ok((false, self.initialize().await?)),
-            };
-        }
-        // An older server that ignores the question, or any server that is still
-        // starting. The first takes `initialize`. A new one refuses it, but has
-        // answered the question by then.
-        let error = match self.initialize().await {
-            Ok(capabilities) => return Ok((false, capabilities)),
-            Err(error) => error,
-        };
-        match tokio::time::timeout(PROBE_TIMEOUT, discover).await {
-            Ok(answer) => match discovered(answer)? {
-                Some(capabilities) => Ok((true, capabilities)),
-                None => Err(error),
+        let initialize = self.initialize();
+        tokio::pin!(discover, initialize);
+        let answer = match tokio::time::timeout(PROBE_TIMEOUT, &mut discover).await {
+            Ok(answer) => answer,
+            // An older server that ignores the question, or any server that is
+            // slow. The first takes `initialize`. A new one may refuse it, and
+            // its answer to the question counts whenever it comes.
+            Err(_) => tokio::select! {
+                biased;
+                answer = &mut discover => answer,
+                opened = &mut initialize => match opened {
+                    Ok(capabilities) => return Ok((false, capabilities)),
+                    Err(error) => {
+                        return match discovered(discover.await)? {
+                            Some(capabilities) => Ok((true, capabilities)),
+                            None => Err(error),
+                        }
+                    }
+                },
             },
-            Err(_) => Err(error),
+        };
+        match discovered(answer)? {
+            Some(capabilities) => Ok((true, capabilities)),
+            None => Ok((false, initialize.await?)),
         }
     }
 

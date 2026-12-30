@@ -295,9 +295,7 @@ impl Service {
 
     /// The answer to `server/discover`
     fn discover(&self) -> Value {
-        let mut versions = vec![STATELESS_VERSION];
-        versions.extend(PROTOCOL_VERSIONS);
-        json!({"supportedVersions": versions, "capabilities": {"tools": {}}})
+        json!({"supportedVersions": supported_versions(), "capabilities": {"tools": {}}})
     }
 
     /// Add what the stateless revision wants in every result.
@@ -498,15 +496,20 @@ fn check_meta(id: &Value, params: &Value) -> std::result::Result<(), Value> {
             UNSUPPORTED_PROTOCOL_VERSION,
             "Unsupported protocol version",
         );
-        let mut supported = vec![STATELESS_VERSION];
-        supported.extend(PROTOCOL_VERSIONS);
-        failure["error"]["data"] = json!({"supported": supported, "requested": version});
+        failure["error"]["data"] = json!({"supported": supported_versions(), "requested": version});
         return Err(failure);
     }
     if !meta[META_CAPABILITIES].is_object() {
         return invalid(META_CAPABILITIES);
     }
     Ok(())
+}
+
+/// Every version that the server speaks, the newest first
+fn supported_versions() -> Vec<&'static str> {
+    let mut versions = vec![STATELESS_VERSION];
+    versions.extend(PROTOCOL_VERSIONS);
+    versions
 }
 
 /// The client's version if we speak it, else our newest.

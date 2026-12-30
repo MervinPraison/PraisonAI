@@ -342,8 +342,9 @@ impl Connection for HttpConnection {
         true
     }
 
-    /// A tool whose annotations break the rules must not be used, as a proxy
-    /// could then see other values than the server.
+    /// A tool whose annotations break the rules must not be offered, as a proxy
+    /// could then see other values than the server. Called by name all the same,
+    /// it goes out without the headers, and the server refuses it.
     fn learn_tools(&self, tools: &mut Vec<Value>) {
         self.update(|state| {
             tools.retain(|tool| {
@@ -354,6 +355,7 @@ impl Connection for HttpConnection {
                         true
                     }
                     Err(reason) => {
+                        state.param_headers.remove(name);
                         tracing::warn!("left out the MCP tool {name:?}: {reason}");
                         false
                     }
