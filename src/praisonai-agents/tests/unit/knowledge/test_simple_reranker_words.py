@@ -25,6 +25,17 @@ def _score(query, text):
         ("Do you support C++?", "Languages: C++, Rust."),
         ("Do you support node.js?", "Runtimes (Node.js)."),
         ("Do you support HTTP/2?", "Protocols: HTTP/2, HTTP/1.1."),
+        # The name before a version counts in a passage: "Python/3.11"
+        # is about Python, and "TLS/1.3" is about TLS.
+        ("Python", "Runs on Python/3.11"),
+        ("What Python version?", "Runs on Python/3.11"),
+        ("TLS", "Requires TLS/1.3 or later."),
+        # Curly and straight apostrophes are the same word.
+        ("company's deductible", "company’s deductible is $500."),
+        ("company’s deductible", "company's deductible is $500."),
+        # An acronym possessive matches however it is capitalised.
+        ("NASA's mission", "NASA'S EXPLORATION MISSION"),
+        ("WHO's guidelines", "WHO'S GUIDELINES"),
     ],
 )
 def test_the_word_asked_about_counts_whatever_punctuation_is_next_to_it(query, text):
@@ -48,6 +59,7 @@ def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
         # "HTTP/2" is one word: a passage about HTTP/1.1 does not answer it,
         # and neither does one that merely contains the number 2.
         ("Do you support HTTP/2?", "Protocols: HTTP/1.1."),
+        ("Do you support HTTP/2?", "Protocols: HTTP/3."),
         ("Do you support HTTP/2?", "There are 2 protocols."),
         ("Who paid $1,200.50?", "Invoice total $1,200 or 200.50."),
         ("What is the deductible?", "What is needed is the policy number."),

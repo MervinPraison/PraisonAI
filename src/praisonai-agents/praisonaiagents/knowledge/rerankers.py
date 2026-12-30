@@ -111,9 +111,27 @@ def _words(text: str) -> Set[str]:
     """
     # "WHO's guidelines" is a possessive, not "who is": mark an acronym's
     # possessive with a modifier apostrophe so it is not read as a
-    # contraction of the common word it happens to spell.
-    text = re.sub(r"\b([A-Z]{2,})['’]s\b", r"\1ʼs", text)
+    # contraction of the common word it happens to spell. The possessive
+    # "s" may itself be uppercase in a heading ("NASA'S MISSION").
+    text = re.sub(r"\b([A-Z]{2,})['’][sS]\b", r"\1ʼs", text)
+    # A curly apostrophe is the same word as a straight one.
+    text = text.replace("’", "'")
     return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}
+
+
+def _document_terms(text: str) -> Set[str]:
+    """The words of a document, plus the name before a version.
+
+    "Runs on Python/3.11" is about Python, so a search for "Python"
+    must find it; but the prefix is added on the document side only,
+    so a search for "HTTP/2" still does not match "HTTP/3".
+    """
+    terms = _words(text)
+    return terms | {
+        term.split("/", 1)[0]
+        for term in terms
+        if re.search(r"/\d", term)
+    }
 
 
 # "what's" asks no more than "what": a contraction of a common word is common.
@@ -176,7 +194,7 @@ class SimpleReranker:
 
         results = []
         for i, doc in enumerate(documents):
-            doc_terms = _words(doc)
+            doc_terms = _document_terms(doc)
             if asked_about:
                 doc_terms = _without_common_words(doc_terms)
             
