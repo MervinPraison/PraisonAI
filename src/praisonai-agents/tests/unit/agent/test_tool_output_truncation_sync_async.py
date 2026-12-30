@@ -205,3 +205,57 @@ def test_context_cap_keeps_the_tool_failure_and_retry_category(monkeypatch, budg
     actual = agent._truncate_tool_result("tool", original)
     assert actual["error"]
     assert agent._classify_error_type(actual, None) == expected
+
+
+@pytest.mark.parametrize("rewrite_error", [False, True])
+def test_durable_replay_keeps_truncated_tool_error_classification(monkeypatch, tmp_path, rewrite_error):
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.durable import DurableRunContext
+    from praisonaiagents.context.manager import ContextManager
+    from praisonaiagents.runtime import tool_output_store
+    from praisonaiagents.runtime.journal import JournalEvent, KIND_TOOL_RESULT, RunJournal
+    from praisonaiagents.tools.result_encoding import serialize_tool_result
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(tool_output_store, "get_tool_output_store", Mock(side_effect=OSError))
+    agent = Agent(name="capped", model="gpt-4o-mini", context=False)
+    manager = ContextManager()
+    manager.set_tool_budget("inspect", max_tokens=0)
+    agent.context_manager = manager
+    result = agent._truncate_tool_result("inspect", {"error": "rate limit"}, "call")
+    if rewrite_error:
+        result["error"] = "timed out"
+    category = "timeout" if rewrite_error else "rate_limit"
+    assert agent._classify_error_type(result, None) == category
+    serialized = serialize_tool_result(result)
+
+    db = str(tmp_path / "journal.db")
+    with closing(RunJournal(db)) as journal:
+        journal.open_run("run-1", task="inspect")
+        execute = DurableRunContext(journal, "run-1", replaying=False).wrap_sync(
+            lambda *args, **kwargs: result
+        )
+        execute("inspect", {}, tool_call_id="call")
+
+    with closing(RunJournal(db)) as journal:
+        context = DurableRunContext(journal, "run-1", replaying=True)
+        tool = Mock(side_effect=AssertionError("Already completed"))
+        resumed = context.wrap_sync(tool)("inspect", {}, tool_call_id="call")
+        tool.assert_not_called()
+        assert agent._classify_error_type(resumed, None) == category
+        assert serialize_tool_result(resumed) == serialized
+        messages = context.restore_messages([{"role": "user", "content": "inspect"}])
+        assert messages[-1]["content"] == serialized
+
+        # Results written before the metadata field existed keep their old shape.
+        event = next(event for event in journal.events("run-1") if event.kind == KIND_TOOL_RESULT)
+        legacy_payload = dict(event.payload)
+        legacy_payload.pop("truncated_error_type", None)
+        journal.append(JournalEvent("run-1", event.seq, event.kind, legacy_payload))
+        legacy = DurableRunContext(journal, "run-1", replaying=True)
+        legacy_result = legacy.wrap_sync(tool)("inspect", {}, tool_call_id="call")
+        assert type(legacy_result) is dict
+        assert serialize_tool_result(legacy_result) == serialized
