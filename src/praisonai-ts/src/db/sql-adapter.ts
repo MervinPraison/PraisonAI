@@ -358,7 +358,7 @@ export abstract class SqlDbAdapter implements DbAdapter {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
-    const messages = await this.of('messages', 'session_id', sessionId, 'created_at', limit || undefined);
+    const messages = await this.of('messages', 'session_id', sessionId, 'created_at', limit);
     return messages.map((m) => ({ ...m, content: m.content ?? null }));
   }
 
