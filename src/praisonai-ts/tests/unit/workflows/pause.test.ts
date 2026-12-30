@@ -154,6 +154,14 @@ describe('what answer() refuses is not kept', () => {
     expect((await flowOf(steps()).answer({ ok: true }, 'x')).output).toBe('send({"ok":true})');
   });
 
+  it('null for a field that has no null, also when the field has a default', async () => {
+    const steps = () => [pause({ name: 'check', output: z.object({ ok: z.boolean().default(true), note: z.string().nullable() }) }), step('send')];
+    await flowOf(steps()).run('x');
+    await expect(flowOf(steps()).answer({ ok: null, note: null }, 'x')).rejects.toThrow('The answer does not fit the pause "check": ok: ');
+    expect(took()).toEqual([]);
+    expect((await flowOf(steps()).answer({ note: null }, 'x')).output).toBe('send({"ok":true,"note":null})');
+  });
+
   it('with another input or other variables, before a step runs', async () => {
     await flowOf(steps()).run('x', { variables: { who: 'Ada' } });
     took();

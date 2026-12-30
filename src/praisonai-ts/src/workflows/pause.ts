@@ -22,7 +22,7 @@ const toError = (error: unknown): Error => (error instanceof Error ? error : new
 /** The output of `step` for `data`: what its schema makes of it. Throws when it does not fit. */
 async function outputOf(step: Pause, data: unknown): Promise<unknown> {
   if (step.output === undefined) return data;
-  const checked = await checkValue(step.output, data, '');
+  const checked = await checkValue(step.output, data, '', false);
   if ('problem' in checked) throw new TypeError(`The answer does not fit the pause "${step.name}": ${checked.problem}`);
   return checked.value;
 }

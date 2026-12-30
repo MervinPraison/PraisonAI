@@ -411,7 +411,7 @@ export class Judge implements JudgeProtocol {
    */
   protected async getProvider(): Promise<any> {
     // Lazy import to avoid performance impact
-    const { providerFor } = await import('../llm/provider-for');
+    const { providerFor } = await import('../llm/backend-resolver');
     return providerFor(this.model, {});
   }
 

@@ -233,9 +233,13 @@ export function createReranker(
         generateFn: async (prompt) => {
           const { apiKey, baseURL } = connectionOf(settings.config ?? {});
           if (ask && !apiKey && !baseURL) return ask(prompt, model);
-          const { providerFor } = await import('../llm/provider-for');
+          const { providerFor } = await import('../llm/backend-resolver');
+          const { parseModelString } = await import('../llm/model-string');
           const { resolveDefaultModel } = await import('../llm/default-model');
-          return (await (await providerFor(model ?? resolveDefaultModel(), { apiKey, baseURL })).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
+          const name = model ?? resolveDefaultModel();
+          // Claude and Gemini keep their own protocol at an address of yours.
+          const asked = baseURL && !name.includes('/') ? `${parseModelString(name, baseURL).providerId}/${name}` : name;
+          return (await (await providerFor(asked, { apiKey, baseURL })).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
         },
       });
     default:

@@ -49,6 +49,14 @@ it('a model of yours', async () => {
   expect(ranked.map((r) => [r.id, r.score])).toEqual([['b', 0.9], ['a', 0.1]]);
 });
 
+it.each([
+  ['claude-haiku-5-5', 'anthropic'], ['anthropic/claude-haiku-5-5', 'anthropic'], ['llama3', 'openai'],
+])('a chat model at an address of yours: %s', async (model, protocol) => {
+  server = await startModelServer([{ text: '9' }]);
+  await createReranker({ provider: 'llm', config: { model, api_key: 'k', base_url: server.url } }).rerank('q', [{ id: 'a', content: 'x' }]);
+  expect(server.requests.map((request) => [request.protocol, request.body.model])).toEqual([[protocol, model.split('/').at(-1)]]);
+});
+
 it.each(['gpt-6-luna', 'openai/gpt-6-luna'])('a chat model by its name: %s', async (rerankModel) => {
   server = await startModelServer((request) => ({ text: /two/.test(JSON.stringify(request.messages)) ? '9' : '1' }));
   Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });

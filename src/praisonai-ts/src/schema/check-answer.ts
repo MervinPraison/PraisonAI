@@ -4,7 +4,7 @@
  * JSON cannot hold, such as a date, counts in its JSON form. The one exception is
  * null for a field that may be left out: it is left out, in the text as well.
  */
-import { check, describeIssues, placeOf, readAnswer, type Limits } from './check-arguments';
+import { check, describeIssues, placeOf, readAnswer, readJsonForm, type Limits } from './check-arguments';
 import { allJsonIn } from './json-in-text';
 
 /** `value` is what the schema made of the answer: defaults filled in, transforms applied. */
@@ -34,9 +34,9 @@ export async function checkAnswer(schema: any, answer: string, decoded = false):
   return 'text' in checked ? checked : misfit ?? { problem: 'it is not valid JSON' };
 }
 
-/** Whether `value`, as JSON holds it, fits `schema`. */
-export async function checkValue(schema: any, value: unknown, text: string): Promise<CheckedAnswer> {
-  const outcome = await check(schema, value, readAnswer, limits);
+/** Whether `value`, as JSON holds it, fits `schema`. `ofModel` is false for what a person or a program gave: null stays null there. */
+export async function checkValue(schema: any, value: unknown, text: string, ofModel = true): Promise<CheckedAnswer> {
+  const outcome = await check(schema, value, ofModel ? readAnswer : readJsonForm, limits);
   if ('issues' in outcome) {
     // A field that has to be there and is null was taken out on trial. Say what the model wrote, not that it is missing.
     const before = new Map(outcome.first?.map((issue) => [placeOf(issue), issue]));
