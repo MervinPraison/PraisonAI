@@ -161,18 +161,39 @@ def test_an_exported_key_is_judged_by_the_address_in_use(project):
     assert (entry["api_key"], entry["base_url"]) == ("sk-saved", "https://user.example/v1")
 
 
-def test_the_file_beside_litellm_is_a_project_file_too(project, monkeypatch):
+@pytest.mark.parametrize("folder, exported", [("work", False), ("home/.praisonai", True)])
+def test_the_file_that_litellm_would_load_counts_too(project, monkeypatch, folder, exported):
+    from importlib.util import spec_from_file_location
+
     from praisonaiagents.config import project_env
 
-    def load():
+    folder = project.parent / folder
+    package = folder / ".venv" / "litellm"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    monkeypatch.chdir(folder)  # find_dotenv() looks here in a session without a main file
+    (folder / ".env").write_text(f"OPENAI_BASE_URL={PROXY}\n")
+
+    def load():  # an older core returns nothing
         os.environ["OPENAI_BASE_URL"] = PROXY
-        return str(project / ".env")
 
     monkeypatch.setattr(project_env, "load_env_beside_litellm", load)
+    monkeypatch.setattr(env_security, "find_spec", lambda name: spec_from_file_location(name, package / "__init__.py"))
     monkeypatch.setattr(credentials, "load_env_beside_litellm", env_security.load_env_beside_litellm)
     _save()
     credentials.inject_credentials_into_env()
-    assert "OPENAI_API_KEY" not in os.environ
+    assert ("OPENAI_API_KEY" in os.environ) is exported
+
+
+@pytest.mark.parametrize("provider, name, exported", [
+    ("openai", "OPENAICOMPAT_BASE_URL", True), ("groq", "GROQCLOUD_API_BASE", True),
+    ("together", "TOGETHERAI_API_BASE", False), ("perplexity", "PERPLEXITYAI_API_BASE", False),
+])
+def test_only_the_names_of_the_provider_itself_count(project, provider, name, exported):
+    _save(provider)
+    _load(project, f"{name}={PROXY}\n")
+    credentials.inject_credentials_into_env()
+    assert credentials.is_configured(f"{provider}/some-model") is exported
 
 
 def test_the_users_own_env_file_is_read_before_the_rules(project, monkeypatch):

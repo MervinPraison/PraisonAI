@@ -42,6 +42,14 @@ _USUAL_SERVERS = {
     "tavily": ("https://api.tavily.com",),
 }
 
+#: How the variables of a provider start, where that is not just its name.
+_OWN_PREFIXES = {
+    "google": ("GOOGLE_", "GEMINI_"),
+    "gemini": ("GOOGLE_", "GEMINI_"),
+    "together": ("TOGETHER_", "TOGETHERAI_"),
+    "perplexity": ("PERPLEXITY_", "PERPLEXITYAI_"),
+}
+
 # Variables whose stored credential gave no usable token to the last run that asked.
 _refused_vars: set = set()
 
@@ -60,7 +68,7 @@ def _project_address(credential, shared: tuple = ()) -> Optional[str]:
     if credential is None:
         return None
     provider = credential.provider.lower()
-    own = ("GOOGLE_", "GEMINI_") if provider in ("google", "gemini") else provider.upper().replace("-", "_")
+    own = _OWN_PREFIXES.get(provider, provider.upper().replace("-", "_") + "_")
     in_use = next((name for name in shared if os.environ.get(name)), None)
     for name, value in project_addresses.items():
         if not (name.startswith(own) or name == in_use) or os.environ.get(name) != value:

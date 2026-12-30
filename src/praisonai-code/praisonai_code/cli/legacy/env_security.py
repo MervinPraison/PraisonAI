@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib.util import find_spec
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -81,9 +82,19 @@ def load_env_beside_litellm() -> None:
     except ImportError:  # an older praisonaiagents
         return
     before = set(os.environ)
-    path = load()
-    if path:
-        _note_project_addresses(path, before)
+    load()
+    if set(os.environ) - before:
+        _note_project_addresses(_env_file_beside_litellm(), before)
+
+
+def _env_file_beside_litellm() -> str:
+    """The file that litellm's own ``find_dotenv()`` finds, or ``""``. The core loader doesn't say which one it read."""
+    try:
+        spec = find_spec("litellm")
+        # find_dotenv() looks at the file of its caller, so call it as code of litellm's file.
+        return eval(compile("find_dotenv()", spec.origin, "eval"), {"find_dotenv": find_dotenv})
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return ""
 
 
 def load_env_after_rules() -> None:
