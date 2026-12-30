@@ -438,6 +438,26 @@ describe('a cancelled run', () => {
     expect(fs.readdirSync(os.tmpdir()).filter((name) => /^praisonai-[0-9a-f]{8}-/.test(name))).toEqual(before);
   });
 
+  it('does not start Python when it is cancelled just before', async () => {
+    const folders = () => fs.readdirSync(os.tmpdir()).filter((name) => /^praisonai-[0-9a-f]{8}-/.test(name));
+    const before = folders();
+    const run = new AbortController();
+    const provider = shell(() => there);
+    let first: Promise<any> | undefined;
+    place = new ComputeToolPlace({ ...provider, execute: (id, command, config) => {
+      // The program is in its folder, but has not begun when the other command looks for it.
+      const work = provider.execute(id, first ? command : command.replace("sh -c 'echo", "sleep 1; sh -c 'echo"), config);
+      if (!first) setTimeout(() => run.abort(new Error('cancelled by the test')), 400);
+      first ??= work;
+      return work;
+    } });
+    await expect(place.runTool('execute_code', { code: `open(${JSON.stringify(at('ran'))}, 'w')` }, async () => undefined, tools.execute_code, { agentName: 'a', signal: run.signal } as any)).rejects.toThrow();
+    expect(commands[0]).toContain('sleep 1');
+    expect((await first!).exitCode).not.toBe(0);
+    expect(fs.existsSync(at('ran'))).toBe(false);
+    expect(folders()).toEqual(before);
+  });
+
   it('leaves no part of a file that was on its way', async () => {
     put(there, 'a.txt', 'old');
     let count = 0;

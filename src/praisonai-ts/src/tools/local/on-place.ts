@@ -258,17 +258,19 @@ if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say 
 
   /**
    * Send `bytes` to the file `$tmp`, which `name` sets and `make` creates, and then run `end`. After an error, `clean`
-   * removes it. `$late` is set when a command may not have begun yet, because nobody waited for it.
+   * removes it. `$late` is set when `end` may still be on its way, because a cancelled run does not wait for it.
    */
   private async send(
     bytes: Buffer, { name, make, end, clean }: Record<'name' | 'make' | 'end' | 'clean', string>, about: string[], options: { seconds?: number; change?: boolean },
   ): Promise<string> {
     this.context?.signal?.throwIfAborted();
     const text = bytes.toString('base64');
-    let sent = `${name}\n${make}`;
+    let sent = `${name}\n${make}`, late = '';
     try {
       for (let at = 0; ; at += SENT) {
         const last = at + SENT >= text.length;
+        this.context?.signal?.throwIfAborted();
+        if (last) late = 'yes';
         const output = await this.run(`${sent}
 printf %s '${text.slice(at, at + SENT)}' | base64 -d >> "$tmp"
 ${last ? end : 'say "$tmp"'}
@@ -277,7 +279,7 @@ ${last ? end : 'say "$tmp"'}
         sent = `tmp=${shellQuote(said(output, 1)[0])}`;
       }
     } catch (error) {
-      const late = this.context?.signal?.aborted ? 'yes' : '';
+      if (!this.context?.signal?.aborted) late = '';
       await this.regardless().run(`${name}\nlate=${late}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
       throw error;
     }
@@ -450,17 +452,19 @@ rm -f -- "$real"; say "$real"
     try {
       return await this.send(Buffer.from(input), {
         name: `tmp=\${TMPDIR:-/tmp}/praisonai-${randomUUID()}/input`,
-        // The folder is there already when `clean` came first: then nobody waits for the answer.
+        // `clean` made the folder when it came first.
         make: `command -v python3 >/dev/null || fail "needs python3"\n(umask 077; mkdir -- "\${tmp%/*}") || { rmdir -- "\${tmp%/*}"; exit 1; }\n: > "$tmp"`,
         end: `cd -- "\${tmp%/*}"
 printf %s '${Buffer.from(program).toString('base64')}' | base64 -d > program.py
-sh -c 'echo $$ > pid && exec python3 -I program.py < input' &
+sh -c 'echo $$ > pid && [ ! -e stop ] && exec python3 -I program.py < input' &
 status=0; wait $! || status=$?
 cd / && rm -rf -- "\${tmp%/*}"
 exit $status`,
-        // Also ends a program that nobody waits for any more, or keeps it from starting.
-        clean: `cd -- "\${tmp%/*}" 2>/dev/null || { [ -z "$late" ] || mkdir -- "\${tmp%/*}"; exit 0; }
-[ ! -s pid ] || kill -9 "$(cat pid)" 2>/dev/null || :
+        // Ends a program that nobody waits for any more. One that has not begun sees the folder or `stop`, and then cleans up itself.
+        clean: `[ -z "$late" ] || ! mkdir -- "\${tmp%/*}" 2>/dev/null || exit 0
+cd -- "\${tmp%/*}" 2>/dev/null || exit 0
+: > stop
+if [ -s pid ]; then kill -9 "$(cat pid)" 2>/dev/null || :; elif [ -n "$late" ]; then exit 0; fi
 cd / && rm -rf -- "\${tmp%/*}"`,
       }, [], { seconds: Math.ceil(seconds) });
     } catch (error) {
