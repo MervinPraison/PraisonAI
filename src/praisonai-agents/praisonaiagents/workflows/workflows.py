@@ -3087,7 +3087,14 @@ class AgentFlow:
                     failure = RuntimeError(failure_reason)
                     if stop or produced_nothing:
                         break
-                    continue
+                    if not is_pattern:
+                        # As in the sequential loop, a pattern that follows sees
+                        # no earlier output, not the one before the failed step.
+                        has_output = False
+                    if not (is_pattern and output):
+                        continue
+                    # The manager reviews what the good branches produced, before
+                    # the next step uses it. The run stays failed.
                 
                 if stop:
                     terminal_status = "completed"
@@ -3219,7 +3226,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 # A pattern has set its own variables, as in the sequential loop.
                 if not is_pattern:
                     all_variables[f"{step_name}_output"] = output
-                terminal_status = "completed"
+                terminal_status = "failed" if failure else "completed"
                 
             except Exception as e:
                 error_msg = str(e)
@@ -4524,6 +4531,9 @@ CONCISE SUMMARY:"""
     ) -> Dict[str, Any]:
         """Execute steps in parallel using ThreadPoolExecutor."""
         import concurrent.futures
+
+        if not parallel_step.steps:  # as an if_() without a matching branch
+            return {"steps": [], "output": previous_output, "variables": all_variables, "stop": False, "failed": False}
         
         results = []
         outputs = []

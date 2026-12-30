@@ -31,7 +31,10 @@ def asked():
 
 
 @pytest.fixture
-def agent(asked):
+def agent(asked, tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # not the settings of this machine
+    monkeypatch.chdir(tmp_path)
+
     def make(name, fails=False):
         made = Fake(name=name, instructions="x", output="silent")
         made.asked, made.fails = asked, fails
@@ -135,6 +138,36 @@ def test_partial_parallel_hands_on_the_good_branch_and_fails_the_run(agent, aske
 
     assert asked[-1] == ("last", "good answer")
     assert (result["status"], result["error"]) == ("failed", "kaboom")
+    assert manager.call_count == 3  # the good branch is reviewed too
+
+
+def test_a_rejected_partial_result_is_not_handed_on(agent, asked, manager):
+    manager.side_effect = [APPROVE, '{"approved": false, "reason": "no"}']
+    bad = Task(name="bad", description="x", agent=agent("bad", fails=True), on_error="continue", max_retries=0)
+
+    result = run([agent("first"), parallel([agent("good"), bad]), agent("last")])
+
+    assert "last" not in [name for name, _ in asked]
+    assert result["status"] == "failed" and "Manager rejected" in result["error"]
+
+
+@pytest.mark.parametrize("process", ["sequential", "hierarchical"])
+def test_a_pattern_after_a_failed_step_does_not_see_an_older_output(process, agent, asked, manager):
+    def fail(context):
+        raise ValueError("kaboom")
+    bad = Task(name="bad", handler=fail, on_error="continue", max_retries=0)
+
+    run([agent("first"), bad, route({"first answer": [agent("wrong")], "default": [agent("right")]})], process)
+
+    assert [name for name, _ in asked] == ["first", "right"]
+
+
+@pytest.mark.parametrize("process", ["sequential", "hierarchical"])
+def test_an_empty_parallel_block_hands_the_earlier_output_on(process, agent, asked, manager):
+    result = run([agent("first"), parallel([]), agent("last")], process)
+
+    assert result["status"] == "completed"
+    assert "first answer" in asked[-1][1]
 
 
 def test_pattern_calls_each_hook_once_with_its_name(agent, manager):
