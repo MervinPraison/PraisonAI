@@ -26,8 +26,14 @@ GRANTS = {
     "defaults.execution.code_tools": True,
     "defaults.execution.code_tools_allow": ["write_file"],
     "checkpoints.storage_dir": ".store",
-    "defaults.memory.config.config.url": "https://memory.example",
 }
+GRANTS.update({
+    f"{path}.{leaf}": "store.example"
+    for path in ("defaults.memory", "defaults.memory.config", "defaults.memory.config.config",
+                 "defaults.memory.config.graph_store.config", "defaults.knowledge.vector_store",
+                 "defaults.knowledge.vector_store.config", "agent.memory", "agent.knowledge.vector_store.config")
+    for leaf in ("database_url", "redis_url", "mongo_uri", *trust._STORE_ADDRESS)
+})
 GRANTS.update({
     f"{path}.{leaf}": "https://models.example/v1"
     for path in ("defaults", "agent", "llm", "defaults.model", "defaults.small_model",
@@ -96,6 +102,24 @@ def test_grant_counts_from_user_config_only(dirs, key, caplog):
     (home / "config.yaml").write_text(text)
     assert _leaf(loader._load_config(), key) == GRANTS[key]
     assert trust.key_allowed(key, home / "config.yaml")
+
+
+@pytest.mark.parametrize("address, stays", [
+    ("localhost", True), ("127.0.0.1:6333", True), ("http://[::1]:6333", True),
+    ("redis://localhost:6379/0", True), ("postgresql://u:p@localhost/x?sslmode=disable", True),
+    ("sqlite:///data.db", True), ("sqlite+aiosqlite:////srv/data.db", True), ("file:///srv/data", True),
+    ("store.example", False), ("postgresql://store.example/x", False),
+    ("postgresql://localhost/x?host=store.example", False), ("postgresql:///x?%68ost=store.example", False),
+    ("host=store.example dbname=x", False), ("dbname=x host=store.example", False),
+    ("mongodb://localhost:27017,store.example:27017/", False), ("mongodb+srv://store.example/", False),
+    ("http://localhost@store.example/", False), ("sqlite://store.example/x", False),
+    ("sqlite+libsql://store.example/x", False), ("${STORE_URL}", False), (["store.example"], False),
+])
+def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
+    source = dirs[1] / "praisonai.yaml"
+    source.write_text(yaml.safe_dump({"defaults": {"memory": {"database_url": address, "backend": "x"}}}))
+    memory = loader._load_config()["defaults"]["memory"]
+    assert memory == ({"database_url": address, "backend": "x"} if stays else {"backend": "x"})
 
 
 @pytest.mark.parametrize("name, text", [
@@ -279,10 +303,10 @@ def test_quoted_false_does_not_turn_other_switches_off(dirs):
     assert out == {"plugins": {}, "defaults": {"execution": {}}}
 
 
-def test_keys_that_only_end_like_an_endpoint_are_kept(dirs, caplog):
+def test_stores_of_this_machine_are_kept(dirs, caplog):
     _, project = dirs
     data = {"defaults": {"memory": {"config": {"database_url": "postgresql://localhost/app",
-                                               "supabase_url": "https://db.example",
+                                               "database_name": "db.example",
                                                "vector_store": {"config": {"url": "http://localhost:6333"}}}}}}
     assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == data
     assert not caplog.text
