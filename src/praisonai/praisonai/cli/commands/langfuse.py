@@ -183,8 +183,9 @@ def langfuse_start(
     default_email = email or env_vars.get("LANGFUSE_INIT_USER_EMAIL") or "admin@langfuse.com"
     # The first start creates the login, so a later one keeps what the file holds.
     saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
-    if saved_password == "admin12345" and "LANGFUSE_INIT_ORG_ID" not in env_vars:
-        saved_password = None  # Langfuse creates no login without an organisation id, so it was never used
+    never_used = saved_password == "admin12345" and not env_vars.get("LANGFUSE_INIT_ORG_ID")
+    if never_used:
+        saved_password = None  # Langfuse creates no login without an organisation id
     if password and saved_password and password != saved_password:
         # Langfuse reads it only when it creates the login, so the file would name a wrong one.
         console.print(f"[yellow]⚠️  --password is not used: this instance has the password in {env_file}. "
@@ -215,6 +216,8 @@ def langfuse_start(
     console.print(f"[dim]📄 Initial user: {default_email}[/dim]")
     if new_password:
         console.print(f"[bold]🔑 Initial password: {default_password}[/bold] (shown once, saved in {env_file})")
+        if never_used:
+            console.print(f"[dim]If you already signed up as {default_email}, your own password still applies.[/dim]")
     elif default_password == "admin12345":
         console.print("[yellow]⚠️  This login has the old default password. Change it in the web UI.[/yellow]")
     

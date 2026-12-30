@@ -683,11 +683,13 @@ def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
     assert "LANGFUSE_INIT_ORG_ID=o" in env.read_text().splitlines()
 
 
-def test_the_login_is_created_with_an_organisation(tmp_path):
+@pytest.mark.parametrize("empty", ["", "LANGFUSE_INIT_ORG_ID=\n"])
+def test_the_login_is_created_with_an_organisation(tmp_path, empty):
     # An older file has no organisation id, so Langfuse never created the login it names.
     (tmp_path / "langfuse").mkdir()
     env = tmp_path / "langfuse" / ".env"
-    env.write_text("LANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    env.write_text(empty + "LANGFUSE_INIT_USER_PASSWORD=admin12345\n")
     shown, saved = _start(tmp_path)
     assert "LANGFUSE_INIT_ORG_ID=default-org" in env.read_text().splitlines()
     assert saved != "admin12345" and shown.count(saved) == 1
+    assert "your own password still applies" in shown
