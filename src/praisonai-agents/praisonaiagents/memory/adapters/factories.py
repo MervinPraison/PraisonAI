@@ -300,10 +300,14 @@ def _create_chroma_client(chromadb, chroma_settings, path):
 
 
 _CHROMA_MEMORY_TIER = "praisonai:memory_tier:v1"
+_CHROMA_RECORD_MODEL = "praisonai:record_embedding_model:v1"
 
 
 def _chroma_public_metadata(metadata):
-    return {key: value for key, value in (metadata or {}).items() if key != _CHROMA_MEMORY_TIER}
+    return {
+        key: value for key, value in (metadata or {}).items()
+        if key not in (_CHROMA_MEMORY_TIER, _CHROMA_RECORD_MODEL)
+    }
 
 
 class ChromaMemoryAdapter:
@@ -392,6 +396,10 @@ class ChromaMemoryAdapter:
         # Sanitize metadata for ChromaDB
         sanitized_metadata = self._sanitize_metadata(metadata or {})
         sanitized_metadata[_CHROMA_MEMORY_TIER] = tier
+        # A legacy override may use a different vector space with the same dimensions.
+        sanitized_metadata.pop(_CHROMA_RECORD_MODEL, None)
+        if isinstance(embedding_model, str) and embedding_model:
+            sanitized_metadata[_CHROMA_RECORD_MODEL] = embedding_model
         
         self.collection.add(
             documents=[text],
@@ -405,6 +413,15 @@ class ChromaMemoryAdapter:
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB using vector similarity."""
         return self._search_vectors(query, limit, kwargs)
+
+    def _search_vectors_for_deletion(self, query, limit, where):
+        """Select only rows comparable to the adapter's default query model."""
+        options = {}
+        if self.configured_embedding_model is None:
+            # The legacy collection can contain per-call overrides or unknown models.
+            model_filter = {_CHROMA_RECORD_MODEL: self._embedding_model_for_call(options)}
+            where = {"$and": [where, model_filter]} if where else model_filter
+        return self._search_vectors(query, limit, options, where=where)
 
     def _search_vectors(self, query, limit, options, where=None):
         from praisonaiagents.embedding import embedding

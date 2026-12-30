@@ -443,3 +443,30 @@ def test_chroma_untyped_bulk_cleans_unmarked_rows_and_mirrors(embedded_with, tmp
     assert memory.delete_memories_matching("legacy", limit=1) == 1
     assert memory.chroma_col.get(ids=[ident], include=[])["ids"] == []
     assert conn.execute("SELECT id FROM long_mem").fetchall() == []
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_bulk_delete_uses_the_adapter_write_model(embedded_with, tmp_path, configured):
+    memory = _memory(tmp_path, model=LARGE, chroma_use_configured_embedder=configured)
+    expected = LARGE if configured else SMALL
+    short_id = memory.store_short_term("short example")
+    long_id = memory.store_long_term("long example")
+
+    assert memory.delete_memories_matching("example", memory_type="short_term") == 1
+    assert memory.delete_memories_matching("example", memory_type="long_term") == 1
+    assert memory.chroma_col.get(ids=[short_id, long_id], include=[])["ids"] == []
+    assert embedded_with == [expected] * 4
+
+
+def test_legacy_bulk_delete_skips_other_models_and_unknown_model_rows(embedded_with, tmp_path):
+    memory = _memory(tmp_path, model=SMALL)
+    memory.owner_id = "writer"
+    owner = {"user_id": "writer", "praisonai:record_embedding_model:v1": SMALL}
+    override = memory.memory_adapter.store_short_term("override", metadata=owner, embedding_model="other-model")
+    unknown = memory.memory_adapter.store_short_term("unknown", metadata=owner, embedding_model=None)
+    default = memory.store_short_term("default")
+
+    assert memory.delete_memories_matching("example", memory_type="short_term") == 1
+    assert set(memory.chroma_col.get(ids=[default, override, unknown], include=[])["ids"]) == {override, unknown}
+    assert memory.delete_short_term(override) is True
+    assert memory.delete_short_term(unknown) is True
+    assert embedded_with == ["other-model", None, SMALL, SMALL]

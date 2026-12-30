@@ -1869,12 +1869,12 @@ class Memory(MemoryCoreMixin):
             if memory_type in ("short_term", "long_term"):
                 tier = "short" if memory_type == "short_term" else "long"
                 adapter = getattr(self, "memory_adapter", None)
-                search = getattr(adapter, "_search_vectors", None)
+                search = getattr(adapter, "_search_vectors_for_deletion", None)
                 if search is None:
                     return 0
                 try:
                     results = search(
-                        query, limit, {"embedding_model": self.embedding_model},
+                        query, limit,
                         where=self._chroma_memory_filter(self._default_user_id, tier),
                     )
                 except Exception as exc:
